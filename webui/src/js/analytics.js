@@ -13,10 +13,12 @@ import uPlot from 'uplot';
 import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
   formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine, stripCells, sparkPath,
-  ringArcs, biliTotals, biliStateLabel, rangeAudience, watchedSourceLabel, sessionDuration, formatSessionDuration,
-  expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonLabel,
-  formatMonthDay, formatClockShort, localHourOffset, sessionEnd,
+  ringArcs, biliStateLabel, rangeAudience, watchedSourceLabel, formatSessionDuration,
+  expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
+  formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
+  channelShareKey, areaShareKey, activityRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
+  stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
 
@@ -40,7 +42,23 @@ let refreshController = null;
 let detailController = null;
 let eventsController = null;
 const charts = new Map();
-const view = { status: null, sessions: [], summary: null, range: null, eventsCursor: null };
+// The figure element of each chart panel, so a repaint that only changes the
+// samples reuses the mounted instance instead of rebuilding the panel (R3).
+const figures = new Map();
+// Each payload in `view` remembers the range it was fetched for; a paint reads
+// it back only when the key still matches (R5, see renderAudience).
+const view = { status: null, sessions: [], sessionsKey: null, summary: null, summaryKey: null, stats: null, statsKey: null, range: null, eventsCursor: null };
+// Payload signatures of the last paint, per panel: a revalidation that returns
+// exactly what is already on screen repaints nothing (R3), while a new range
+// key or a different payload always repaints.
+const painted = new Map();
+function paintChanged(name, key, payload) {
+  const signature = JSON.stringify(payload) ?? 'null';
+  const last = painted.get(name);
+  if (last && last.key === key && last.signature === signature) return false;
+  painted.set(name, { key, signature });
+  return true;
+}
 
 const prefs = {
   range: readPref('analyticsRange', { preset: '7d' }),
@@ -62,7 +80,11 @@ function writePref(key, value) {
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = text;
+  if (text !== undefined && text !== null) {
+    // textContent would stringify a node into "[object HTMLElement]"; compose nodes with .append().
+    if (text instanceof Node) throw new TypeError(`el(${tag}) takes text, not nodes — use .append()`);
+    node.textContent = text;
+  }
   return node;
 }
 function svg(tag, attrs = {}) {
@@ -77,9 +99,12 @@ const bodyOf = key => moduleEl(key)?.querySelector('.panel__body');
 function setBody(key, ...children) {
   const body = bodyOf(key);
   if (!body) return;
-  destroyChartsIn(body);
+  // A chart host the new children re-insert was reused on purpose (see
+  // chartFigure's `prior`); only the hosts left detached lose their instance.
+  const swapped = [...charts.keys()].filter(host => body.contains(host));
   body.setAttribute('aria-busy', 'false');
   body.replaceChildren(...children);
+  for (const host of swapped) if (!host.isConnected) destroyChart(host);
 }
 function setEmpty(key, text, action) {
   const box = el('div', 'empty-state', text);
@@ -88,9 +113,35 @@ function setEmpty(key, text, action) {
 }
 function setLoading(key) {
   const body = bodyOf(key);
-  if (!body || body.dataset.loaded) return; // refresh keeps old data (W4)
+  if (!body || body.dataset.loaded) return; // keep loaded data during refresh (R11)
   body.setAttribute('aria-busy', 'true');
   body.replaceChildren(el('div', 'empty-state', '正在加载…'));
+}
+// The refresh cue is a badge over cached content, or the loading line before
+// the first paint (R4): neither grows the panel, and an error tone replaces
+// the removed in-flow 刷新失败 paragraph.
+function setPending(key, tone = '') {
+  const body = bodyOf(key);
+  if (!body) return;
+  if (!body.dataset.loaded) {
+    body.setAttribute('aria-busy', 'true');
+    body.replaceChildren(el('div', 'empty-state', '正在加载…'));
+    return;
+  }
+  body.classList.add('panel__body--pending');
+  body.setAttribute('aria-busy', 'true');
+  if (tone) body.dataset.pendingTone = tone;
+  else delete body.dataset.pendingTone;
+}
+function clearPending(key) {
+  const body = bodyOf(key);
+  if (!body) return;
+  body.classList.remove('panel__body--pending');
+  delete body.dataset.pendingTone;
+  body.setAttribute('aria-busy', 'false');
+}
+function errorText(error) {
+  return (error && error.message) || '未知错误';
 }
 function setError(key, error) {
   const retry = el('button', 'btn-secondary compact-btn analytics-module-retry', '重试');
@@ -102,33 +153,10 @@ function markLoaded(key) {
   const body = bodyOf(key);
   if (body) body.dataset.loaded = '1';
 }
-function errorText(error) {
-  return (error && error.message) || '未知错误';
-}
 function valueWithUnit(className, value, unit) {
   const node = el('span', className, value);
   if (unit && value !== DASH) node.append(el('small', '', unit));
   return node;
-}
-function dataTable(head, rows) {
-  const details = el('details', 'analytics-data');
-  details.append(el('summary', '', '查看数据表'));
-  const scroll = el('div', 'analytics-data-scroll');
-  const table = el('table');
-  const thead = el('thead');
-  const tr = el('tr');
-  for (const h of head) tr.append(el('th', '', h));
-  thead.append(tr);
-  const tbody = el('tbody');
-  for (const row of rows) {
-    const line = el('tr');
-    for (const cell of row) line.append(el('td', '', cell));
-    tbody.append(line);
-  }
-  table.append(thead, tbody);
-  scroll.append(table);
-  details.append(scroll);
-  return details;
 }
 
 // ---------- data ----------
@@ -206,8 +234,8 @@ const KPI_DEFS = [
   { key: 'live_secs', name: '推流时长', unit: '小时', fmt: formatHours, delta: (a, b) => (a - b) / 3600, dUnit: ' 小时' },
   { key: 'availability', name: '推流可用率', unit: '', fmt: formatPercent, delta: (a, b) => (a - b) * 100, dUnit: '%' },
   { key: 'failures', name: '异常重启', unit: '次', fmt: formatCount, delta: (a, b) => a - b, dUnit: '', invert: true, tone: 'warn' },
-  { key: 'recover_secs_avg', name: '平均恢复', unit: '秒', fmt: formatCount, delta: (a, b) => a - b, dUnit: ' 秒', invert: true },
-  { key: 'sessions', name: '开播场次', unit: '场', fmt: formatCount, delta: (a, b) => a - b, dUnit: '' },
+  { key: 'danmu', name: '弹幕', unit: '条', fmt: formatCount, delta: (a, b) => a - b, dUnit: '' },
+  { key: 'add_fans', name: '新增粉丝', unit: '人', fmt: formatCount, delta: (a, b) => a - b, dUnit: '' },
   { key: 'notify_sent', name: 'QQ 通知', unit: '条', fmt: formatCount, delta: null },
 ];
 function deltaPrefix(r) {
@@ -216,6 +244,8 @@ function deltaPrefix(r) {
   return '较上一时段';
 }
 function renderKpis(summary, r, empty = false) {
+  // Same payload, same range: nothing to replace (R3).
+  if (!paintChanged('kpis', rangeKey(r), [summary, empty])) return;
   const grid = $('analytics-kpis');
   grid.setAttribute('aria-busy', 'false');
   const k = summary?.kpis || {};
@@ -254,7 +284,29 @@ function kpiBucketValue(key, b) {
 }
 
 // ---------- 2 转播状态 ----------
+// A hit cell is a real button (Enter/Space come for free); a cell without a
+// 场次 stays inert, so no cell fakes an affordance (R1).
+function stripCellSpan(cell) {
+  const c = el('span', 'analytics-strip-cell');
+  c.dataset.state = cell.state;
+  return c;
+}
+function stripCellButton(group, cell, hit, r) {
+  const c = el('button', 'analytics-strip-cell analytics-strip-cell--hit');
+  c.type = 'button';
+  c.dataset.state = cell.state;
+  c.setAttribute('aria-label', stripCellName(group.name, cell.state, stripClock(r, cell.start)));
+  c.addEventListener('click', () => openSessionDetail(hit.id));
+  return c;
+}
+// A 24 小时 range buckets by hours, longer ranges by day: name the cell with
+// the precision the range actually has.
+function stripClock(r, start) {
+  return r.to - r.from <= DAY ? formatClockShort(start) : `${formatMonthDay(start)} ${formatClockShort(start)}`;
+}
 function renderStrips(sessions, r, coverageFrom) {
+  // Same 场次 and same coverage: the strip (and its scroll position) stays (R3).
+  if (!paintChanged('strip', rangeKey(r), [sessions, coverageFrom])) return;
   const groups = new Map();
   for (const s of sessions) {
     const key = `${s.platform}:${s.channel_id}`;
@@ -265,8 +317,9 @@ function renderStrips(sessions, r, coverageFrom) {
   const hours = (r.to - r.from) / 48 / 3600;
   $('analytics-strip-sub').textContent = `每格 ${hours >= 1 ? formatCount(Math.round(hours * 10) / 10) : formatCount(hours * 60)} ${hours >= 1 ? '小时' : '分钟'} · 按频道`;
   const list = el('ol', 'analytics-strips');
-  const tableRows = [];
+  let liveCount = 0, downCount = 0, totalChannels = 0;
   for (const g of groups.values()) {
+    totalChannels++;
     const cells = stripCells(g.list, r.from, r.to, 48, coverageFrom);
     const failures = g.list.reduce((n, s) => n + (Number(s.failures) || 0), 0);
     let live = 0, down = 0;
@@ -276,6 +329,7 @@ function renderStrips(sessions, r, coverageFrom) {
       for (const [ga, gb, kind] of s.gaps || []) if (kind === 'failed') down += Math.max(0, Math.min(b, gb ?? b) - Math.max(a, ga));
     }
     const uptime = live > 0 ? (live - down) / live : null;
+    if (live > 0) liveCount++; else downCount++;
     const summaryText = failures ? `异常 ${formatCount(failures)} 次` : '无异常';
     const row = el('li', 'analytics-strip-row');
     const name = el('span', 'analytics-strip-name', g.name);
@@ -286,32 +340,52 @@ function renderStrips(sessions, r, coverageFrom) {
     small.append(dot, document.createTextNode(platformName(g.platform)));
     name.append(small);
     const strip = el('span', 'analytics-strip');
-    strip.setAttribute('role', 'img');
-    strip.setAttribute('aria-label', `${g.name}，${platformName(g.platform)}：可用率 ${formatPercent(uptime)}，${summaryText}`);
+    // One text equivalent per channel, on a role="group": a role="img"
+    // container may not hold the focusable cell buttons (R1).
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', stripChannelSummary(g.name, platformName(g.platform), uptime, failures));
     for (const cell of cells) {
-      const c = el('span', 'analytics-strip-cell');
-      c.dataset.state = cell.state;
       const hit = g.list.find(s => s.started_at < cell.end && (s.ended_at ?? r.to) > cell.start);
-      if (hit) c.addEventListener('click', () => openSessionDetail(hit.id));
-      strip.append(c);
+      strip.append(hit ? stripCellButton(g, cell, hit, r) : stripCellSpan(cell));
     }
     const sum = el('span', 'analytics-strip-sum', formatPercent(uptime));
     sum.append(el('small', '', summaryText));
     row.append(name, strip, sum);
     list.append(row);
-    tableRows.push([g.name, platformName(g.platform), formatPercent(uptime), formatCount(failures)]);
   }
+  // Compact summary row
+  const trouble = totalChannels - liveCount;
+  const summaryRow = el('div', 'analytics-strip-summary',
+    `${formatCount(totalChannels)} 个频道 · ${formatCount(liveCount)} 转播中${trouble > 0 ? ` · ${formatCount(trouble)} 无活动` : ''}`);
+  // Bounded scroll wrapper: a named, focusable landmark, so the whole strip is
+  // one tab stop and the cells inside follow it (R1).
+  const previous = bodyOf('strip')?.querySelector('.analytics-strip-scroll');
+  const scrollTop = previous?.scrollTop ?? 0;
+  const keepFocus = previous?.contains(document.activeElement) ?? false;
+  const scroll = el('div', 'analytics-strip-scroll');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('role', 'group');
+  scroll.setAttribute('aria-label', stripScrollLabel(totalChannels));
+  scroll.append(list);
   const legend = el('ul', 'analytics-legend');
-  for (const [state, label] of [['live', '转播中'], ['warn', '重连'], ['fail', '异常中断'], ['idle', '源未开播'], ['gap', '未记录']]) {
+  for (const state of ['live', 'warn', 'fail', 'idle', 'gap']) {
     const li = el('li');
     const sw = el('span', 'analytics-strip-cell analytics-swatch');
     sw.dataset.state = state;
-    li.append(sw, document.createTextNode(label));
+    li.append(sw, document.createTextNode(stripStateLabel(state)));
     legend.append(li);
   }
   const fig = el('figure', 'analytics-chart');
-  fig.append(list, legend, dataTable(['频道', '平台', '可用率', '异常'], tableRows));
+  fig.append(summaryRow, scroll, legend);
   setBody('strip', fig);
+  // Every paint recreates the scroll box: put the reader back where they were
+  // (R3). scroll-behavior: smooth would animate the restore, so pin it first.
+  if (scrollTop) {
+    scroll.style.scrollBehavior = 'auto';
+    scroll.scrollTop = scrollTop;
+    scroll.style.scrollBehavior = '';
+  }
+  if (keepFocus) scroll.focus();
   markLoaded('strip');
 }
 function thirtyDaysButton() {
@@ -323,6 +397,8 @@ function thirtyDaysButton() {
 
 // ---------- 3 推流时长 ----------
 function renderHours(summary, r) {
+  // Identical payload: the bars, the legend and the sub line stay (R3).
+  if (!paintChanged('hours', rangeKey(r), [summary])) return;
   const buckets = summary?.buckets || [];
   const b = bucketFor(r);
   $('analytics-hours-sub').textContent = `${b.label} · 按来源平台`;
@@ -331,13 +407,10 @@ function renderHours(summary, r) {
   const max = Math.max(1, ...buckets.map(total));
   const bars = el('div', 'analytics-bars');
   bars.style.setProperty('--n', String(buckets.length));
-  bars.setAttribute('role', 'img');
-  const sums = { YT: 0, TW: 0, NC: 0 };
   for (const bucket of buckets) {
     const col = el('div', 'analytics-bar');
     for (const p of ['YT', 'TW', 'NC']) {
       const secs = Number(bucket.live_secs?.[p]) || 0;
-      sums[p] += secs;
       if (!secs) continue;
       const seg = el('span');
       seg.dataset.platform = platformKey(p);
@@ -346,9 +419,7 @@ function renderHours(summary, r) {
     }
     bars.append(col);
   }
-  const all = sums.YT + sums.TW + sums.NC;
-  const top = Object.entries(sums).sort((x, y) => y[1] - x[1])[0];
-  bars.setAttribute('aria-label', `本范围推流 ${formatHours(all)} 小时，${platformName(top[0])} 占 ${formatPercent(top[1] / all)}`);
+  const ariaSummary = hoursFigureSummary(buckets);
   const legend = el('ul', 'analytics-legend');
   for (const p of ['YT', 'TW', 'NC']) {
     const li = el('li');
@@ -357,15 +428,353 @@ function renderHours(summary, r) {
     li.append(sw, document.createTextNode(platformName(p)));
     legend.append(li);
   }
-  const label = x => (b.bucket === 'day' ? formatMonthDay(x.start) : `${formatMonthDay(x.start)} ${formatClockShort(x.start)}`);
+  // One accessible summary per figure: the tab stop carries it, the bars stay
+  // decorative so a reader does not hear the same sentence twice (R2).
   const fig = el('figure', 'analytics-chart');
-  fig.append(bars, legend, dataTable(['时段', 'YouTube（小时）', 'Twitch（小时）', 'Niconico（小时）'],
-    buckets.map(x => [label(x), formatHours(x.live_secs?.YT), formatHours(x.live_secs?.TW), formatHours(x.live_secs?.NC)])));
+  fig.setAttribute('tabindex', '0');
+  fig.setAttribute('role', 'group');
+  if (ariaSummary) fig.setAttribute('aria-label', ariaSummary);
+  fig.append(bars, legend);
   setBody('hours', fig);
   markLoaded('hours');
 }
 
-// ---------- 4 观众 ----------
+// ---------- ③ 时长与排行 (R1–R5) ----------
+
+const TREEMAP_MAX = 9;
+// A full podium needs three entries; below that the column stays a plain list.
+// RANK_MAX = podium + two rows (R4: bounded).
+const PODIUM_MAX = 3;
+const RANK_MAX = 5;
+// Squarified layout box; CSS keeps the map at this 2:1 ratio, so tiles render
+// at the shape they were laid out for.
+const TILE_BOX = { width: 100, height: 50 };
+// The value line only where a second text line fits (box units, 50 tall).
+const TILE_VALUE_H = 10;
+// One ramp per map, largest tile first: the shading carries the order.
+const TILE_MIX = [46, 36, 28, 21, 16, 12, 9, 6, 4];
+// The ring is a thinner canvas than a tile, so its ramp starts higher.
+const RING_MIX = [72, 60, 50, 41, 33, 26, 20, 15, 11];
+// r = 15.9155 of a 42 viewBox makes the circumference exactly 100 units, so
+// dasharray/dashoffset are plain percentages.
+const RING_VIEW = 42;
+const RING_R = 15.9155;
+// Shares render as a ring by default; the button flips both maps to the map
+// view for the calls that read area rather than order better.
+let shareView = 'ring';
+let lastShareRange = null;
+
+// A 段 groups sessions of one channel; its members carry the session fields.
+function segmentFirst(segment) {
+  return segment.members?.[0] || null;
+}
+
+/** `key → 显示名`: the summary shares win, the loaded sessions fill the rest. */
+function shareLabels(summary, broadcasts) {
+  const labels = new Map();
+  const put = (key, label, platform) => {
+    if (key && label && !labels.has(key)) labels.set(key, platform ? `${label} · ${platformName(platform)}` : label);
+  };
+  for (const row of [...(summary?.channel_shares || []), ...(summary?.area_shares || [])]) put(row.key, row.label, row.platform);
+  for (const broadcast of broadcasts) {
+    for (const segment of broadcast.segments) {
+      const s = segmentFirst(segment);
+      if (!s) continue;
+      put(channelShareKey(s), s.channel_name || s.channel_id, s.platform);
+      put(areaShareKey(s), s.area_name);
+    }
+  }
+  return labels;
+}
+
+function renderDurationRank(r) {
+  const panel = moduleEl('duration-rank');
+  if (!bodyOf('duration-rank')) return;
+  lastShareRange = r;
+
+  // Only payloads fetched for this range may be shown (R5), and the ring/treemap
+  // choice is part of the signature, so flipping it always repaints (R3).
+  const key = rangeKey(r);
+  const summary = view.summaryKey === key ? view.summary : null;
+  const broadcasts = broadcastGroups(view.sessionsKey === key ? view.sessions || [] : []);
+  const channels = treemapRows(summary?.channel_shares, TREEMAP_MAX);
+  const areas = treemapRows(summary?.area_shares, TREEMAP_MAX);
+  if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView])) return;
+  if (!channels.length && !areas.length && !broadcasts.length) {
+    return setEmpty('duration-rank', (panel && panel.dataset.empty) || '暂无记录。');
+  }
+
+  const kpis = summary?.kpis || {};
+  const sub = [];
+  if (Number.isFinite(kpis.live_secs) && kpis.live_secs > 0) sub.push(`${formatHours(kpis.live_secs)} 小时`);
+  if (Number.isFinite(kpis.sessions) && kpis.sessions > 0) sub.push(`${formatCount(kpis.sessions)} 场`);
+  $('analytics-duration-rank-sub').textContent = sub.length ? `本范围 ${sub.join(' · ')}` : '暂无时长记录';
+
+  const labels = shareLabels(summary, broadcasts);
+  const children = [];
+  if (channels.length || areas.length) {
+    const shares = el('div', 'analytics-shares');
+    shares.append(shareMap('频道时长', channels, 'brand'), shareMap('分区时长', areas, 'teal'));
+    children.push(shares);
+  }
+  if (broadcasts.length) {
+    children.push(
+      activitySection('弹幕排行', 'danmu', '条', broadcasts, labels, r, 'brand'),
+      activitySection('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'),
+    );
+  }
+  setBody('duration-rank', ...children);
+  markLoaded('duration-rank');
+}
+
+// ---- Shares: one ring (default) or one squarified treemap per grouping ----
+function shareMap(title, rows, tone) {
+  const section = el('section', 'analytics-share');
+  section.dataset.tone = tone;
+  const head = el('div', 'analytics-share-head');
+  head.append(el('h3', 'analytics-share-title', title), shareViewButton());
+  section.append(head);
+  if (!rows.length) {
+    section.append(el('p', 'empty-state', '暂无数据'));
+    return section;
+  }
+  section.append(shareView === 'treemap' ? shareTreemap(rows) : shareRing(rows));
+  return section;
+}
+
+/** The icon shows the view the click leads to, never the one on screen. */
+function shareViewButton() {
+  const map = shareView === 'treemap';
+  const button = el('button', 'analytics-share-view');
+  button.type = 'button';
+  button.setAttribute('aria-pressed', String(map));
+  button.setAttribute('aria-label', map ? '切换为环形图' : '切换为矩形树图');
+  button.title = map ? '环形图：按占比画弧，图例逐项列出时长' : '矩形树图：区块面积按时长占比划分，形状越方越大';
+  button.append(shareViewIcon(map ? 'ring' : 'treemap'));
+  button.addEventListener('click', () => {
+    shareView = map ? 'ring' : 'treemap';
+    if (lastShareRange) renderDurationRank(lastShareRange);
+  });
+  return button;
+}
+
+function shareViewIcon(target) {
+  const icon = svg('svg', { viewBox: '0 0 16 16', width: 16, height: 16, 'aria-hidden': 'true', focusable: 'false' });
+  if (target === 'treemap') {
+    for (const [x, y, w, h] of [[1.2, 1.2, 8, 6], [10.6, 1.2, 4.2, 6], [1.2, 8.6, 5, 6.2], [7.6, 8.6, 7.2, 6.2]]) {
+      icon.append(svg('rect', { x, y, width: w, height: h, rx: 1 }));
+    }
+    return icon;
+  }
+  icon.append(
+    svg('circle', { cx: 8, cy: 8, r: 6, 'stroke-width': 2.6, opacity: 0.4 }),
+    svg('circle', { cx: 8, cy: 8, r: 6, 'stroke-width': 3.2, pathLength: 100, 'stroke-dasharray': '58 42', transform: 'rotate(-90 8 8)' }),
+  );
+  return icon;
+}
+
+const ringMix = i => `${RING_MIX[i] ?? RING_MIX[RING_MIX.length - 1]}%`;
+
+// Ring: the arcs carry the order, the legend carries the values. Each legend
+// row pins its arc, so the two stay readable apart at narrow widths.
+function shareRing(rows) {
+  const slices = ringSlices(rows);
+  const total = slices.reduce((n, slice) => n + Number(slice.seconds), 0);
+  const wrap = el('div', 'analytics-share-ring');
+
+  const chart = el('div', 'analytics-share-chart');
+  const plot = svg('svg', { viewBox: `0 0 ${RING_VIEW} ${RING_VIEW}`, 'aria-hidden': 'true', focusable: 'false' });
+  plot.append(svg('circle', { class: 'analytics-share-arc-track', cx: RING_VIEW / 2, cy: RING_VIEW / 2, r: RING_R }));
+  const arcs = slices.map((slice, i) => {
+    const arc = svg('circle', {
+      class: slice.tail ? 'analytics-share-arc analytics-share-arc--tail' : 'analytics-share-arc',
+      cx: RING_VIEW / 2, cy: RING_VIEW / 2, r: RING_R,
+      pathLength: 100,
+      'stroke-dasharray': slice.dash,
+      'stroke-dashoffset': slice.offset,
+      transform: `rotate(-90 ${RING_VIEW / 2} ${RING_VIEW / 2})`,
+    });
+    if (!slice.tail) arc.style.setProperty('--mix', ringMix(i));
+    plot.append(arc);
+    return arc;
+  });
+  const center = el('div', 'analytics-share-center');
+  center.append(el('b', '', `${formatHours(total)} 小时`), el('small', '', '本范围转播时长'));
+  chart.append(plot, center);
+
+  const legend = el('ul', 'analytics-share-legend');
+  slices.forEach((slice, i) => legend.append(shareKey(slice, i, arcs[i])));
+  wrap.append(chart, legend);
+  return wrap;
+}
+
+/** One legend row: dot, name, hours, share track and the share itself. */
+function shareKey(slice, i, arc) {
+  const item = el('li', 'analytics-share-key');
+  const text = `${slice.label} ${formatHours(slice.seconds)} 小时 · ${formatPercent(slice.share)}`;
+  if (!slice.tail) item.style.setProperty('--mix', ringMix(i));
+
+  const button = el('button', 'analytics-share-key-btn');
+  button.type = 'button';
+  button.title = `${text}（点击固定高亮）`;
+  button.setAttribute('aria-label', text);
+  button.setAttribute('aria-pressed', 'false');
+
+  const body = el('span', 'analytics-share-keybody');
+  const track = el('span', 'analytics-share-track');
+  const fill = el('i', 'analytics-share-fill');
+  fill.style.setProperty('--w', `${slice.percent.toFixed(2)}%`);
+  track.append(fill);
+  body.append(el('span', 'analytics-share-name', slice.label), el('small', 'analytics-share-amount', `${formatHours(slice.seconds)} 小时`), track);
+  button.append(el('i', 'analytics-share-dot'), body, el('span', 'analytics-share-pct', formatPercent(slice.share)));
+
+  const state = { hover: false, focus: false, pinned: false };
+  const sync = () => {
+    const on = state.hover || state.focus || state.pinned;
+    button.setAttribute('aria-pressed', String(state.pinned));
+    for (const node of [item, arc]) {
+      if (on) node.dataset.active = ''; else delete node.dataset.active;
+    }
+  };
+  button.addEventListener('mouseenter', () => { state.hover = true; sync(); });
+  button.addEventListener('mouseleave', () => { state.hover = false; sync(); });
+  button.addEventListener('focus', () => { state.focus = true; sync(); });
+  button.addEventListener('blur', () => { state.focus = false; sync(); });
+  button.addEventListener('click', () => { state.pinned = !state.pinned; sync(); });
+
+  item.append(button);
+  return item;
+}
+
+function shareTreemap(rows) {
+  const map = el('div', 'analytics-treemap');
+  map.setAttribute('role', 'list');
+  treemapTiles(rows, TILE_BOX.width, TILE_BOX.height).forEach((tile, i) => map.append(shareTile(tile, i)));
+  return map;
+}
+
+function shareTile(tile, i) {
+  const node = el('div', tile.tail ? 'analytics-tile analytics-tile--tail' : 'analytics-tile');
+  node.setAttribute('role', 'listitem');
+  const text = `${tile.label} ${formatHours(tile.seconds)} 小时 · ${formatPercent(tile.share)}`;
+  node.title = text;
+  node.setAttribute('aria-label', text);
+  node.style.left = `${tile.x}%`;
+  node.style.top = `${(tile.y / TILE_BOX.height) * 100}%`;
+  node.style.width = `${tile.w}%`;
+  node.style.height = `${(tile.h / TILE_BOX.height) * 100}%`;
+  if (!tile.tail) node.style.setProperty('--mix', `${TILE_MIX[i] ?? TILE_MIX[TILE_MIX.length - 1]}%`);
+  node.append(el('span', 'analytics-tile-name', tile.label));
+  if (tile.h >= TILE_VALUE_H) {
+    node.append(el('span', 'analytics-tile-value', `${formatHours(tile.seconds)} 小时 · ${formatPercent(tile.share)}`));
+  }
+  return node;
+}
+
+// ---- Ranks: one leaderboard per column — a podium for the top three, then
+// gradient heatbars; a hatched bar means the value was apportioned ----
+function activitySection(title, field, unit, broadcasts, labels, r, tone) {
+  const section = el('section', 'analytics-activity');
+  const head = el('div', 'analytics-activity-head');
+  head.append(el('h3', 'analytics-share-title', title), el('span', 'analytics-note', '占比为该列合计 · 斜纹为按转播时长分摊'));
+  const channelKeys = segment => channelShareKey(segmentFirst(segment));
+  const areaKeys = segment => areaShareKey(segmentFirst(segment));
+  const channelRank = activityRank(broadcasts, field, channelKeys, r);
+  const areaRank = activityRank(broadcasts, field, areaKeys, r);
+  const grid = el('div', 'analytics-rank-grid');
+  grid.append(
+    rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone),
+    rankBoard('按分区', areaRank, key => labels.get(key) || areaLabel(key), unit, tone),
+  );
+  section.append(head, grid);
+  return section;
+}
+
+/** One column: podium for the top three, gradient-heatbar rows for the rest.
+ *  The podium only renders when it can be filled (three entries); with one or
+ *  two entries the column stays a plain list, so no half-empty podium shows. */
+function rankBoard(title, rank, labelOf, unit, tone) {
+  const rows = rankRows(rank, RANK_MAX);
+  const column = el('div', 'analytics-rank-col');
+  column.dataset.tone = tone;
+  column.append(el('h4', 'analytics-rank-title', title));
+  if (!rows.length) {
+    column.append(el('p', 'empty-state', '暂无数据'));
+    return column;
+  }
+  // Shares stay true to the whole column even though only RANK_MAX rows render.
+  const total = rankTotal(rank);
+  const share = row => (total > 0 ? row.value / total : 0);
+  const ctx = { labelOf, share, unit, total };
+  const full = rows.length >= PODIUM_MAX;
+  const listed = full ? rows.slice(PODIUM_MAX) : rows;
+  if (full) {
+    const podium = el('ol', 'analytics-podium');
+    podium.setAttribute('role', 'list');
+    rows.slice(0, PODIUM_MAX).forEach((row, i) => podium.append(podiumSlot(row, i, ctx)));
+    column.append(podium);
+  }
+  if (listed.length) {
+    const first = full ? PODIUM_MAX + 1 : 1;
+    const list = el('ol', 'analytics-rank-list');
+    list.setAttribute('role', 'list');
+    list.setAttribute('start', String(first));
+    const ctxList = { ...ctx, max: rows[0].value };
+    listed.forEach((row, i) => list.append(rankItem(row, first - 1 + i, ctxList)));
+    column.append(list);
+  }
+  return column;
+}
+
+/** Visible value, share and accessible text for one ranked row. */
+function rankText(row, i, { labelOf, share, unit, total }) {
+  const name = labelOf(row.key);
+  const value = formatCount(Math.round(row.value));
+  const pct = formatPercent(share(row));
+  const amount = `${value} ${unit}`;
+  const ratio = `${value} / ${formatCount(Math.round(total))} ${unit}`;
+  const aria = `第 ${i + 1} 名 ${name}，${amount}，占 ${pct}${row.estimated ? '，按转播时长分摊' : ''}`;
+  return { name, amount, pct, ratio, aria };
+}
+
+function podiumSlot(row, i, ctx) {
+  const text = rankText(row, i, ctx);
+  const slot = el('li', 'analytics-podium-slot');
+  slot.dataset.tier = String(i + 1);
+  if (row.estimated) slot.dataset.estimated = '';
+  slot.setAttribute('aria-label', text.aria);
+  slot.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
+  slot.append(
+    el('span', 'analytics-podium-rank', `${i + 1}`),
+    el('span', 'analytics-podium-name', text.name),
+    el('b', 'analytics-podium-share', text.pct),
+    el('small', 'analytics-podium-value', text.amount),
+  );
+  return slot;
+}
+
+function rankItem(row, i, ctx) {
+  const text = rankText(row, i, ctx);
+  const item = el('li', 'analytics-rank-item');
+  if (row.estimated) item.dataset.estimated = '';
+  item.setAttribute('aria-label', text.aria);
+  item.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
+  const bar = el('span', 'analytics-rank-bar');
+  bar.setAttribute('aria-hidden', 'true');
+  const fill = el('i', 'analytics-rank-fill');
+  fill.style.setProperty('--t', String(ctx.max > 0 ? row.value / ctx.max : 0));
+  bar.append(fill);
+  item.append(
+    el('span', 'analytics-rank-idx', `${i + 1}`),
+    el('span', 'analytics-rank-name', text.name),
+    el('span', 'analytics-rank-value', text.amount),
+    bar,
+    el('span', 'analytics-rank-share', text.pct),
+  );
+  return item;
+}
+
+// ---------- ④ 观众 ----------
 function audienceTiles(t, { sessions = null, summarizedSub = '' } = {}) {
   const tiles = el('div', 'analytics-stats');
   tiles.setAttribute('aria-label', '观众汇总');
@@ -389,9 +798,18 @@ function selectedBroadcast() {
   return broadcastGroups(view.sessions).find(b => b.id === id) || null;
 }
 function renderAudience(stats, r) {
+  const key = rangeKey(r);
   const select = $('analytics-aud-session');
-  const broadcasts = broadcastGroups(view.sessions);
+  // 场次 must belong to this range before the panel claims anything (R5): a
+  // stats-before-sessions paint keeps the current contents (or the loading line)
+  // instead of blanking the audience panel.
+  if (view.sessionsKey !== key) return;
   const keep = select.value;
+  // One paint per distinct input set; the chosen 场次 is part of it, so picking
+  // another 场次 always repaints (R3).
+  if (!paintChanged('audience', key, [stats, view.sessions, view.summaryKey === key ? view.summary : null, keep])) return;
+  const broadcasts = broadcastGroups(view.sessions);
+  const summary = view.summaryKey === key ? view.summary : null;
   select.replaceChildren(new Option('全部场次（本范围）', ''));
   for (const b of broadcasts) {
     // 10-17 20:00 频道甲 频道乙 — every channel this broadcast carried.
@@ -401,26 +819,30 @@ function renderAudience(stats, r) {
   select.value = broadcasts.some(b => b.id === keep) ? keep : '';
   syncDetailButton();
   if (!broadcasts.length) return setEmpty('audience', '此时间范围内没有转播。', thirtyDaysButton());
-  let totals;
+  let totals = null;
   let sub = '';
   const chosen = broadcasts.find(b => b.id === select.value);
   if (chosen) totals = chosen.bili;
-  else {
-    totals = rangeAudience(view.summary?.kpis);
+  else if (summary) {
+    totals = rangeAudience(summary.kpis);
     sub = '本范围合计';
   }
-  const children = [audienceTiles(totals, { summarizedSub: sub })];
+  const children = [];
+  if (totals) children.push(audienceTiles(totals, { summarizedSub: sub }));
   const online = stats?.series?.online;
   const watched = stats?.series?.watched;
   if (stats?.ts?.length && (online || watched)) {
     const caption = `${formatRange(r.from, r.to)} · ${resolutionLabel(stats.resolution || expectedResolution(r.from, r.to, view.status?.retention))}`;
+    const broadcastBand = chosen ? { from: chosen.started_at, to: chosen.ended_at ?? r.to } : null;
     children.push(chartFigure('audience', caption, stats, [
       { key: 'online', label: '在线', tone: '--brand' },
       { key: 'watched', label: '看过（累计）', tone: '--teal' },
-    ], r.to - r.from, `在线峰值 ${orDash(totals.online_peak)}，看过人数 ${orDash(totals.watched)}。`));
-  } else if (totals.state === 'none' || !Number.isFinite(totals.online_peak)) {
+    ], r.to - r.from, `在线峰值 ${orDash(totals?.online_peak)}，看过人数 ${orDash(totals?.watched)}。`, [], broadcastBand));
+  } else if (totals && (totals.state === 'none' || !Number.isFinite(totals.online_peak))) {
     children.push(el('p', 'empty-state', '此时间范围内没有 B 站观众数据。'));
   }
+  // 摘要 not landed and no samples either: nothing truthful to draw yet.
+  if (!children.length) return;
   children.push(el('small', 'settings-help-text', AUDIENCE_HINT));
   setBody('audience', ...children);
   markLoaded('audience');
@@ -439,24 +861,44 @@ function cssVar(name) {
 function mix(color, alpha) {
   return `color-mix(in srgb, ${color} ${Math.round(alpha * 100)}%, transparent)`;
 }
-function chartFigure(id, caption, stats, series, span, summary, marks = []) {
+// Same panel, same span, same series, same marks: only the samples differ, so
+// the figure can be repainted in place (R3).
+function sameChartShape(old, next) {
+  return old.id === next.id
+    && old.span === next.span
+    && old.series.length === next.series.length
+    && JSON.stringify(old.marks) === JSON.stringify(next.marks)
+    && JSON.stringify(old.broadcastBand ?? null) === JSON.stringify(next.broadcastBand ?? null);
+}
+function chartFigure(id, caption, stats, series, span, summary, marks = [], broadcastBand = null) {
+  const spec = { id, stats, series, span, marks, broadcastBand };
+  const prior = figures.get(id);
+  const host = prior?.querySelector('.analytics-uplot');
+  if (host?._spec && sameChartShape(host._spec, spec)) {
+    const cap = prior.querySelector('.analytics-caption');
+    if (cap) cap.replaceChildren(document.createTextNode(caption), chartLegend(series, marks, broadcastBand));
+    const sr = prior.querySelector('.sr-only');
+    if (sr) sr.textContent = summary;
+    setChartData(host, spec);
+    return prior;
+  }
   const fig = el('figure', 'analytics-chart analytics-section');
   const cap = el('figcaption', 'analytics-caption', caption);
   cap.id = `analytics-${id}-cap`;
-  cap.append(chartLegend(series, marks));
-  const host = el('div', 'analytics-uplot');
-  host.id = `analytics-${id}-chart`;
-  host.tabIndex = 0;
-  host.setAttribute('role', 'img');
-  host.setAttribute('aria-labelledby', cap.id);
+  cap.append(chartLegend(series, marks, broadcastBand));
+  const fresh = el('div', 'analytics-uplot');
+  fresh.id = `analytics-${id}-chart`;
+  fresh.tabIndex = 0;
+  fresh.setAttribute('role', 'img');
+  fresh.setAttribute('aria-labelledby', cap.id);
   const sr = el('p', 'sr-only', summary);
   sr.id = `analytics-${id}-sum`;
-  host.setAttribute('aria-describedby', sr.id);
+  fresh.setAttribute('aria-describedby', sr.id);
   const live = el('p', 'sr-only');
   live.setAttribute('aria-live', 'polite');
-  host._pending = { id, stats, series, span, live, marks };
-  const rows = stats.ts.map((t, i) => [formatAbsolute(t), ...series.map(s => orDash(stats.series?.[s.key]?.mean?.[i]))]);
-  fig.append(cap, host, sr, live, dataTable(['时间', ...series.map(s => s.label)], rows.length > 500 ? rows.filter((_, i) => i % Math.ceil(rows.length / 500) === 0) : rows));
+  fresh._pending = { ...spec, live };
+  fig.append(cap, fresh, sr, live);
+  figures.set(id, fig);
   return fig;
 }
 // A 段 switch is a gap in the samples, so mark it with one dashed warn line.
@@ -485,15 +927,32 @@ function drawInterrupts(u, marks) {
   }
   ctx.restore();
 }
+// When a specific broadcast is selected, fill a subtle theme-token background
+// band covering the broadcast's time range (and all its segments).
+function drawBroadcastBand(u, band) {
+  if (!band) return;
+  const span = bandRange(band.from, band.to, u.bbox, t => u.valToPos(t, 'x'));
+  if (!span) return;
+  const { ctx, bbox } = u;
+  ctx.save();
+  ctx.fillStyle = mix(cssVar('--brand') || '#00a1d6', 0.08);
+  ctx.fillRect(span.left, bbox.top, span.right - span.left, bbox.height);
+  ctx.restore();
+}
 // Every figure names its series once, in the caption row: the line colour is
 // the only cue inside the plot, and a 场 switch adds one dashed 中断 entry.
-function chartLegend(series, marks) {
+function chartLegend(series, marks, broadcastBand = null) {
   const legend = el('span', 'analytics-chart-legend');
   for (const s of series) {
     const item = el('span', 'analytics-legend-item');
     const swatch = el('span', s.band ? 'analytics-legend-line analytics-legend-band' : 'analytics-legend-line');
     swatch.style.background = cssVar(s.tone) || cssVar('--brand');
     item.append(swatch, el('span', '', s.label));
+    legend.append(item);
+  }
+  if (broadcastBand) {
+    const item = el('span', 'analytics-legend-item');
+    item.append(el('span', 'analytics-legend-band-fill'), el('span', '', '本场'));
     legend.append(item);
   }
   if (marks?.length) {
@@ -509,7 +968,7 @@ function mountPendingCharts(container) {
     if (host._pending) mountChart(host, host._pending);
   }
 }
-function uplotOptions(series, span, width, marks) {
+function uplotOptions(series, span, width, marks, broadcastBand = null) {
   const font = `11px ${cssVar('--font-sans') || 'sans-serif'}`;
   const axis = { stroke: cssVar('--text-mute'), grid: { stroke: cssVar('--line'), width: 1 }, ticks: { stroke: cssVar('--line') }, font };
   const timeFmt = (u, splits) => splits.map(s => (span <= DAY ? formatClockShort(s) : formatMonthDay(s)));
@@ -535,19 +994,56 @@ function uplotOptions(series, span, width, marks) {
   return {
     width, height: 180, legend: { show: false }, cursor: { drag: { x: true, y: false } },
     scales, axes, series: uSeries, bands,
-    hooks: { draw: [u => drawInterrupts(u, marks)] },
+    // drawClear runs before the grid and the series, so the 场次 band can only
+    // sit under the data lines; the 中断 marks belong on top of them.
+    hooks: { drawClear: [u => drawBroadcastBand(u, broadcastBand)], draw: [u => drawInterrupts(u, marks)] },
   };
 }
-function mountChart(host, spec) {
-  charts.get(host)?.chart.destroy();
-  const { stats, series, span, live, marks } = spec;
+function chartData({ stats, series }) {
   const data = [stats.ts];
   for (const s of series) {
     const col = stats.series?.[s.key] || {};
     data.push(col.mean || stats.ts.map(() => null));
     if (s.band) data.push(col.min || stats.ts.map(() => null), col.max || stats.ts.map(() => null));
   }
-  const chart = new uPlot(uplotOptions(series, span, Math.max(240, host.clientWidth || 480), marks), data, host);
+  return data;
+}
+// Arrow keys walk the samples. The handler reads the host's current spec, so an
+// in-place repaint needs no rebind and no second closure over the old payload.
+function bindChartKeys(host) {
+  let announce = 0;
+  host.onkeydown = event => {
+    const spec = host._spec;
+    const chart = charts.get(host)?.chart;
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
+    if (!step || !chart || !spec?.stats?.ts?.length) return;
+    event.preventDefault();
+    const idx = Math.max(0, Math.min(spec.stats.ts.length - 1, (chart.cursor.idx ?? -1) + step));
+    chart.setCursor({ left: chart.valToPos(spec.stats.ts[idx], 'x'), top: 10 });
+    clearTimeout(announce);
+    announce = setTimeout(() => {
+      if (spec.live) spec.live.textContent = `${formatAbsolute(spec.stats.ts[idx])}：${spec.series.map(s => `${s.label} ${orDash(spec.stats.series?.[s.key]?.mean?.[idx])}`).join('，')}`;
+    }, 250);
+  };
+}
+// In-place repaint: the mounted instance keeps its options, its ResizeObserver
+// and its keyboard handler; only the data and the spec move (R3).
+function setChartData(host, spec) {
+  const entry = charts.get(host);
+  const next = { ...spec, live: host._spec?.live || null };
+  host._spec = next;
+  if (!entry) {
+    host._pending = next;
+    return;
+  }
+  entry.spec = next;
+  entry.chart.setData(chartData(next));
+  if (next.live) next.live.textContent = '';
+}
+function mountChart(host, spec) {
+  destroyChart(host);
+  const { series, span, marks, broadcastBand } = spec;
+  const chart = new uPlot(uplotOptions(series, span, Math.max(240, host.clientWidth || 480), marks, broadcastBand), chartData(spec), host);
   for (const canvas of host.querySelectorAll('canvas')) canvas.setAttribute('aria-hidden', 'true');
   let frame = 0;
   const resize = new ResizeObserver(() => {
@@ -555,36 +1051,30 @@ function mountChart(host, spec) {
     frame = requestAnimationFrame(() => { if (host.clientWidth) chart.setSize({ width: host.clientWidth, height: 180 }); });
   });
   resize.observe(host);
-  let announce = 0;
-  host.onkeydown = event => {
-    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0;
-    if (!step || !stats.ts.length) return;
-    event.preventDefault();
-    const idx = Math.max(0, Math.min(stats.ts.length - 1, (chart.cursor.idx ?? -1) + step));
-    chart.setCursor({ left: chart.valToPos(stats.ts[idx], 'x'), top: 10 });
-    clearTimeout(announce);
-    announce = setTimeout(() => {
-      live.textContent = `${formatAbsolute(stats.ts[idx])}：${series.map(s => `${s.label} ${orDash(stats.series?.[s.key]?.mean?.[idx])}`).join('，')}`;
-    }, 250);
-  };
+  host._spec = spec;
   charts.set(host, { chart, resize, spec });
+  bindChartKeys(host);
   host._pending = null;
 }
-function destroyChartsIn(container) {
-  for (const [host, entry] of charts) {
-    if (container.contains(host)) {
-      entry.chart.destroy();
-      entry.resize.disconnect();
-      charts.delete(host);
-    }
-  }
-}
-function destroyAllCharts() {
-  for (const [host, entry] of [...charts]) {
+function destroyChart(host) {
+  const entry = charts.get(host);
+  if (entry) {
     entry.chart.destroy();
     entry.resize.disconnect();
     charts.delete(host);
   }
+  // A destroyed host must not be reused by chartFigure.
+  for (const [id, fig] of figures) if (fig.contains(host)) figures.delete(id);
+}
+function destroyChartsIn(container) {
+  for (const host of [...charts.keys()]) if (container.contains(host)) destroyChart(host);
+}
+function destroyAllCharts() {
+  for (const host of [...charts.keys()]) destroyChart(host);
+  // The signature map and the figure cache hold whole payloads: drop them so a
+  // closed view does not keep them reachable.
+  figures.clear();
+  painted.clear();
 }
 function rebuildCharts() {
   const specs = [...charts].map(([host, entry]) => [host, entry.spec]);
@@ -596,6 +1086,8 @@ function rebuildCharts() {
 
 // ---------- 5 推流质量 ----------
 function renderQualityRange(stats, r) {
+  // Same samples for the same range: keep the plot as it is (R3).
+  if (!paintChanged('quality', rangeKey(r), [stats])) return;
   $('analytics-quality-sub').textContent = resolutionLabel(stats?.resolution || expectedResolution(r.from, r.to, view.status?.retention));
   if (!stats?.ts?.length || !stats.series?.bitrate) return setEmpty('quality', '此时间范围内没有推流采样。');
   const fig = chartFigure('quality', `${formatRange(r.from, r.to)} · ${resolutionLabel(stats.resolution)}`, stats, [
@@ -647,6 +1139,8 @@ function startLive() {
 
 // ---------- 6 推流可靠性 ----------
 function renderReliability(summary) {
+  // Keyed by the range the summary was fetched for (R3/R5).
+  if (!paintChanged('reliability', view.summaryKey, [summary])) return;
   const rel = summary?.reliability;
   const k = summary?.kpis || {};
   if (!rel || !(rel.clean + rel.counted_failures + rel.planned > 0)) return setEmpty('reliability', '暂无推流会话。转播结束后显示成功率和故障原因。');
@@ -671,23 +1165,29 @@ function renderReliability(summary) {
   const rate = el('div', 'analytics-rate');
   rate.append(ring, meta);
   const children = [rate];
-  const reasons = Array.isArray(rel.reasons) ? rel.reasons.filter(x => x.count > 0) : [];
-  const cap = el('p', 'analytics-caption analytics-section', '故障原因（异常退出与告警，按次数）');
-  if (!reasons.length) children.push(cap, el('p', 'empty-state', '此时间范围内没有故障。'));
+  const reasons = Array.isArray(rel.reasons) ? rel.reasons : [];
+  const folded = reasonRows(reasons);
+  if (!folded.items.length) children.push(el('p', 'analytics-caption analytics-section', '故障原因'), el('p', 'empty-state', '此时间范围内没有故障。'));
   else {
-    const max = Math.max(...reasons.map(x => x.count));
     const list = el('ol', 'analytics-hbars');
-    for (const reason of reasons.sort((a, b) => b.count - a.count)) {
+    for (const reason of folded.items) {
       const li = el('li', 'analytics-hbar');
+      li.setAttribute('aria-label', `${reason.label} ${formatCount(reason.count)} 次，占异常退出的 ${formatPercent(reason.share)}`);
       const track = el('span', 'analytics-hbar-track');
+      track.setAttribute('aria-hidden', 'true');
       const fill = el('span', 'analytics-hbar-fill');
-      fill.dataset.tone = 'danger';
-      fill.style.width = `${(reason.count / max) * 100}%`;
+      // The bar is the share of 异常退出, so it reads on the same scale as the
+      // printed percentage instead of being normalised to the top reason.
+      fill.style.width = `${reason.share * 100}%`;
+      if (reason.tail) {
+        li.dataset.tail = '';
+        fill.style.setProperty('--swatch', 'var(--text-mute)');
+      }
       track.append(fill);
-      li.append(el('span', 'analytics-hbar-label', reasonLabel(reason.class)), track, el('span', 'analytics-hbar-count', formatCount(reason.count)));
+      li.append(el('span', 'analytics-hbar-label', reason.label), track, el('span', 'analytics-hbar-count', `${formatCount(reason.count)} 次 · ${formatPercent(reason.share)}`));
       list.append(li);
     }
-    children.push(cap, list);
+    children.push(el('p', 'analytics-caption analytics-section', `故障原因 · 共 ${formatCount(folded.total)} 次异常退出`), list);
   }
   setBody('reliability', ...children);
   markLoaded('reliability');
@@ -695,15 +1195,14 @@ function renderReliability(summary) {
 
 // ---------- 7 开播日历 ----------
 function renderCalendar(summary) {
+  // Keyed by the range the summary was fetched for (R3/R5).
+  if (!paintChanged('calendar', view.summaryKey, [summary])) return;
   const days = Array.isArray(summary?.calendar) ? summary.calendar : [];
   if (!days.length) return setEmpty('calendar', '记录满一天后显示开播日历。');
   const coverage = summary?.coverage?.from;
   const pad = (new Date(days[0].day * 1000).getDay() + 6) % 7; // rows Monday..Sunday
   const grid = el('div', 'analytics-heatmap');
   grid.style.setProperty('--weeks', String(Math.ceil((days.length + pad) / 7)));
-  grid.setAttribute('role', 'img');
-  const total = days.reduce((n, d) => n + (Number(d.live_secs) || 0), 0);
-  grid.setAttribute('aria-label', `近 13 周推流 ${formatHours(total)} 小时，${formatCount(days.filter(d => d.failures > 0).length)} 天有异常`);
   for (const label of ['一', '', '三', '', '五', '', '日']) grid.append(el('span', 'analytics-heat-day', label));
   for (let i = 0; i < pad; i++) grid.append(el('span'));
   for (const d of days) {
@@ -735,7 +1234,11 @@ function renderCalendar(summary) {
     legend.append(li);
   }
   const fig = el('figure', 'analytics-chart');
-  fig.append(wrap, legend, dataTable(['日期', '推流时长（小时）', '异常'], days.map(d => [formatMonthDay(d.day), formatHours(d.live_secs), formatCount(d.failures)])));
+  // One accessible summary for the whole figure, on the tab stop (R2).
+  fig.setAttribute('tabindex', '0');
+  fig.setAttribute('role', 'group');
+  fig.setAttribute('aria-label', calendarFigureSummary(days, pad));
+  fig.append(wrap, legend);
   setBody('calendar', fig);
   markLoaded('calendar');
 }
@@ -761,6 +1264,9 @@ function renderNodes(summary) {
     scope.value = nodeIds.includes(keep) ? keep : '';
   }
   if (!cluster) return;
+  // Keyed by the range the summary was fetched for; the visibility and the node
+  // picker above are cheap and idempotent, the table is not (R3).
+  if (!paintChanged('nodes', view.summaryKey, [summary])) return;
   const missing = new Map((summary.missing_nodes || []).map(m => [m.node_id, missingNodeText([m]).nodes[0]]));
   const total = nodes.reduce((n, x) => n + (Number(x.live_secs) || 0), 0);
   const table = el('table', 'analytics-table');
@@ -827,6 +1333,8 @@ function eventRow(ev) {
   return li;
 }
 function renderEvents(data, append = false) {
+  // A non-append repaint of the same page of events changes nothing (R3).
+  if (!append && !paintChanged('events', rangeKey(view.range), [data])) return;
   const items = Array.isArray(data?.items) ? data.items : [];
   let list = bodyOf('events')?.querySelector('.analytics-events');
   if (!append || !list) {
@@ -978,7 +1486,7 @@ async function showBroadcast(group) {
 function emptyAll(text, tone = '') {
   showNotice(text, tone);
   renderKpis(null, view.range, true);
-  for (const key of ['strip', 'hours', 'audience', 'reliability', 'calendar']) {
+  for (const key of ['strip', 'hours', 'duration-rank', 'audience', 'reliability', 'calendar']) {
     setEmpty(key, moduleEl(key).dataset.empty);
   }
   moduleEl('nodes').hidden = true;
@@ -1005,15 +1513,25 @@ async function refresh({ force = false } = {}) {
   const gen = ++generation;
   if (force) historyClient.clear();
   const r = resolvedRange();
+  // Every payload remembers the range it was fetched for (R5): a paint may only
+  // read it back while the key still matches.
+  const currentKey = rangeKey(r);
   view.range = r;
   view.sessions = [];
+  view.sessionsKey = null;
   view.summary = null;
+  view.summaryKey = null;
   view.stats = null;
+  view.statsKey = null;
   const live = () => mounted && gen === generation;
   const button = $('analytics-refresh-btn');
   button.disabled = true;
   const done = () => { if (gen === generation) button.disabled = false; };
-  for (const key of ['strip', 'hours', 'audience', 'reliability', 'calendar', 'events']) setLoading(key);
+  // Panels already on screen keep their content and only get the out-of-flow
+  // refresh badge (R4); the empty ones get the loading line.
+  const roundKeys = ['strip', 'hours', 'duration-rank', 'audience', 'reliability', 'calendar', 'nodes', 'events'];
+  if (prefs.quality === 'range') roundKeys.push('quality');
+  for (const key of roundKeys) setPending(key);
   showNotice('');
   resetRetention();
 
@@ -1057,19 +1575,6 @@ async function refresh({ force = false } = {}) {
   let scopedSessions = null;
   const responses = new Map();
   const stale = new Set();
-  const staleNote = (keys, error) => {
-    for (const key of keys) {
-      const body = bodyOf(key);
-      if (!body) continue;
-      body.querySelector('.analytics-stale')?.remove();
-      const note = el('p', 'hint analytics-stale', error
-        ? `刷新失败：${errorText(error)}。当前显示缓存数据。`
-        : '当前显示缓存数据，正在刷新…');
-      note.dataset.tone = 'warn';
-      note.setAttribute('role', 'status');
-      body.append(note);
-    }
-  };
   const meta = (name, data) => {
     responses.set(name, data);
     const missing = [...new Map([...responses.values()].flatMap(d => d?.missing_nodes || []).map(n => [n.node_id, n])).values()];
@@ -1086,13 +1591,15 @@ async function refresh({ force = false } = {}) {
     if (!live()) return;
     scopedStats = stats;
     meta('stats', stats);
+    view.stats = stats;
+    view.statsKey = currentKey;
     renderAudience(stats, r);
     if (prefs.quality === 'range') renderQualityRange(stats, r);
-    view.stats = stats;
   };
   const paintSummary = summary => {
     if (!live()) return;
     view.summary = summary;
+    view.summaryKey = currentKey;
     oldest = summary?.coverage?.from;
     paintCoverage();
     renderKpis(summary, r);
@@ -1101,38 +1608,45 @@ async function refresh({ force = false } = {}) {
     renderCalendar(summary);
     renderNodes(summary);
     meta('summary', summary);
-    if (scopedSessions) renderStrips(scopedSessions, r, oldest);
+    if (scopedSessions) {
+      renderStrips(scopedSessions, r, oldest);
+      renderDurationRank(r);
+    }
     if (scopedStats) renderAudience(scopedStats, r);
   };
   const paintSessions = data => {
     if (!live()) return;
     view.sessions = Array.isArray(data?.items) ? data.items : [];
     scopedSessions = view.sessions;
+    view.sessionsKey = currentKey;
     renderStrips(view.sessions, r, oldest);
+    renderDurationRank(r);
     meta('sessions', data);
     if (scopedStats) renderAudience(scopedStats, r);
   };
   const load = (name, params, keys, paint, signal = controller.signal) => {
     const current = () => live() && !signal.aborted;
+    const pending = tone => { for (const key of keys) setPending(key, tone); };
     return history(name, params, {
       signal,
-      onCached: data => { if (current()) { stale.add(name); paint(data); staleNote(keys); } },
+      // Cached data is on screen while the fresh copy is in flight (R4).
+      onCached: data => { if (current()) { stale.add(name); paint(data); pending(''); } },
     }).then(data => {
       if (!current()) return;
       stale.delete(name);
+      for (const key of keys) clearPending(key);
       paint(data);
-      keys.forEach(key => bodyOf(key)?.querySelector('.analytics-stale')?.remove());
     }, error => {
       if (!current() || error?.name === 'AbortError') return;
       failures++;
-      if (stale.has(name)) staleNote(keys, error);
+      if (stale.has(name)) pending('error');
       else keys.forEach(key => setError(key, error));
       if (name === 'summary' && !stale.has(name)) renderKpis(null, r, true);
     });
   };
   await Promise.allSettled([
     load('summary', { ...span, bucket, tz_offset_min: tz, calendar: 1, ...scopeParam() }, ['hours', 'reliability', 'calendar', 'nodes'], paintSummary),
-    load('sessions', { ...span, limit: 500, ...scopeParam() }, ['strip'], paintSessions),
+    load('sessions', { ...span, limit: 500, ...scopeParam() }, ['strip', 'duration-rank'], paintSessions),
     load('stats', { ...span, metrics: 'bitrate,fps,speed,online,watched', max_points: width, ...scopeParam() }, ['audience', ...(prefs.quality === 'range' ? ['quality'] : [])], paintStats),
     load('events', eventParams(r), ['events'], data => {
       eventsRetention = data;
@@ -1243,9 +1757,13 @@ function bindControls() {
     input.addEventListener('change', () => {
       prefs.quality = input.value;
       writePref('analyticsQuality', prefs.quality);
+      // The scope switch changes what the panel draws even for an identical
+      // payload (R3), and a stale range must not back an in-place repaint (R5).
+      painted.delete('quality');
       bodyOf('quality').dataset.loaded = '';
+      const stats = view.statsKey === rangeKey(view.range) ? view.stats : null;
       if (prefs.quality === 'range') {
-        if (view.stats) renderQualityRange(view.stats, view.range);
+        if (stats) renderQualityRange(stats, view.range);
         else setLoading('quality');
       }
       startLive();

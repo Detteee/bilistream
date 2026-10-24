@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
   formatOffset, formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine,
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
+  relaySecs, channelShareKey, areaShareKey, activityRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
+  bandRange, REASON_MAX, reasonLabel, reasonRows,
+  stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from '../src/js/analytics-format.js';
 
 // Local-time constructors keep these tests independent of the runner's zone.
@@ -152,4 +156,408 @@ test('sessionEnd: cut wins, then warning stop, then the end-reason code', () => 
   assert.deepEqual(sessionEnd({ end_reason: 'bili_stopped' }), { label: endReasonLabel('bili_stopped'), tone: '', detail: '' });
   // Older peers omit both fields.
   assert.deepEqual(sessionEnd(undefined), { label: DASH, tone: '', detail: '' });
+});
+
+// ---- 时长与排行: recorded-seconds shares (analytics-format.js:628-769) ----
+
+test('relaySecs clips a 场次 to the range at both ends', () => {
+  const range = { from: at(2026, 9, 1, 0, 0), to: at(2026, 9, 1, 12, 0) };
+  const span = range.to - range.from;
+  assert.equal(relaySecs({ started_at: range.from + 60, ended_at: range.from + 120 }, range), 60, 'fully inside counts its own length');
+  assert.equal(relaySecs({ started_at: range.from - 600, ended_at: range.from + 60 }, range), 60, 'start before from clips at from');
+  assert.equal(relaySecs({ started_at: range.to - 60, ended_at: range.to + 600 }, range), 60, 'end after to clips at to');
+  assert.equal(relaySecs({ started_at: range.from - 600, ended_at: range.to + 600 }, range), span, 'covering the range counts the whole range');
+  assert.equal(relaySecs({ started_at: range.to + 5, ended_at: range.to + 50 }, range), 0, 'entirely after the range is zero');
+  assert.equal(relaySecs({ started_at: range.from + 500, ended_at: range.from + 400 }, range), 0, 'an inverted 场次 never goes negative');
+  assert.equal(relaySecs({ started_at: range.from + 300 }, range), range.to - (range.from + 300), 'a missing ended_at runs to range.to');
+  assert.equal(relaySecs({ started_at: range.from + 300, ended_at: null }, range), range.to - (range.from + 300), 'a null ended_at runs to range.to');
+  assert.equal(relaySecs({ started_at: 'nope', ended_at: range.to }, range), 0, 'a non-numeric started_at contributes nothing');
+  assert.equal(relaySecs({ ended_at: range.to }, range), 0, 'an absent started_at contributes nothing');
+  assert.equal(relaySecs(null, range), 0);
+});
+
+test('share keys mirror the backend channel / area key formats', () => {
+  assert.equal(channelShareKey({ platform: 'YT', channel_id: 'UC1' }), 'YT:UC1');
+  assert.equal(channelShareKey({ platform: 'TW', channel_id: '', channel_name: 'demo_games' }), 'TW:demo_games', 'the name stands in for an absent id');
+  assert.equal(channelShareKey({ platform: 'YT', channel_name: '示例频道 001' }), 'YT:示例频道 001');
+  assert.equal(areaShareKey({ area_v2: 235 }), '235');
+  assert.equal(areaShareKey({ area_v2: 0 }), '0', 'area 0 is a real id, not unknown');
+  assert.equal(areaShareKey({ area_v2: null }), 'unknown');
+  assert.equal(areaShareKey({}), 'unknown');
+});
+
+test('activityRank is exact for one 段 and apportioned by relay seconds across several', () => {
+  const range = { from: at(2026, 9, 1, 0, 0), to: at(2026, 9, 1, 12, 0) };
+  const seg = (offset, seconds, extra = {}) => ({ started_at: range.from + offset, ended_at: range.from + offset + seconds, ...extra });
+
+  const exact = activityRank(
+    [{ bili: { danmu: 100 }, segments: [seg(10, 60, { platform: 'YT', channel_id: 'A' })] }],
+    'danmu', channelShareKey, range,
+  );
+  assert.deepEqual([...exact.entries()], [['YT:A', { value: 100, estimated: false }]], 'one 段 is exact');
+
+  // 100 弹幕 over two 分区 relayed 60 s / 40 s → 60 / 40, both apportioned.
+  const split = activityRank(
+    [{ bili: { danmu: 100 }, segments: [seg(10, 60, { area_v2: 80 }), seg(100, 40, { area_v2: 86 })] }],
+    'danmu', areaShareKey, range,
+  );
+  assert.deepEqual([...split.entries()], [['80', { value: 60, estimated: true }], ['86', { value: 40, estimated: true }]], 'the keyOf of each 段 is used');
+
+  // An exact 场 and an apportioned 场 on one key: the values add, estimated wins.
+  const mixed = activityRank([
+    { bili: { add_fans: 10 }, segments: [seg(10, 60, { platform: 'YT', channel_id: 'A' })] },
+    { bili: { add_fans: 10 }, segments: [seg(10, 60, { platform: 'YT', channel_id: 'A' }), seg(100, 40, { platform: 'YT', channel_id: 'B' })] },
+  ], 'add_fans', channelShareKey, range);
+  assert.deepEqual([...mixed.entries()], [['YT:A', { value: 16, estimated: true }], ['YT:B', { value: 4, estimated: true }]]);
+});
+
+test('activityRank drops zero, absent and out-of-range 场次', () => {
+  const range = { from: at(2026, 9, 1, 0, 0), to: at(2026, 9, 1, 12, 0) };
+  const seg = (offset, seconds, extra = {}) => ({ started_at: range.from + offset, ended_at: range.from + offset + seconds, ...extra });
+  const empty = activityRank([
+    { bili: { danmu: 0 }, segments: [seg(10, 60)] },
+    { bili: { danmu: null }, segments: [seg(10, 60)] },
+    { bili: {}, segments: [seg(10, 60)] },
+    { bili: { danmu: 5 }, segments: [] },
+    { bili: { danmu: 5 }, segments: [seg(12 * 3600 + 10, 60)] },
+  ], 'danmu', channelShareKey, range);
+  assert.equal(empty.size, 0, 'no count, no segments or no in-range seconds leaves the map empty');
+
+  // A 段 outside the range still gets its (zero) key; rankRows is what drops it.
+  const partial = activityRank([
+    { bili: { danmu: 10 }, segments: [seg(10, 60, { platform: 'YT', channel_id: 'A' }), seg(12 * 3600 + 600, 300, { platform: 'YT', channel_id: 'B' })] },
+  ], 'danmu', channelShareKey, range);
+  assert.deepEqual([...partial.entries()], [['YT:A', { value: 10, estimated: true }], ['YT:B', { value: 0, estimated: true }]]);
+  assert.deepEqual(rankRows(partial), [{ key: 'YT:A', value: 10, estimated: true }]);
+});
+
+test('rankRows sorts by value, caps the list and drops non-positive rows', () => {
+  const rank = new Map([
+    ['a', { value: 3, estimated: false }],
+    ['b', { value: 9, estimated: true }],
+    ['c', { value: 0, estimated: false }],
+    ['d', { value: -2, estimated: true }],
+    ['e', { value: 7, estimated: false }],
+    ['f', { value: 5, estimated: false }],
+    ['g', { value: 1, estimated: false }],
+  ]);
+  assert.deepEqual(rankRows(rank, 3), [
+    { key: 'b', value: 9, estimated: true },
+    { key: 'e', value: 7, estimated: false },
+    { key: 'f', value: 5, estimated: false },
+  ]);
+  assert.deepEqual(rankRows(rank).map(r => r.key), ['b', 'e', 'f', 'a', 'g'], 'the default cap is 6 项');
+  assert.deepEqual(rankRows(new Map()), []);
+});
+
+test('rankTotal sums every positive value, so a capped row still knows its share', () => {
+  const rank = new Map([
+    ['a', { value: 3, estimated: false }],
+    ['b', { value: 9, estimated: true }],
+    ['c', { value: 0, estimated: false }],
+    ['d', { value: -2, estimated: true }],
+    ['e', { value: 7.5, estimated: false }],
+  ]);
+  assert.equal(rankTotal(rank), 19.5, 'zero and negative rows never enter the denominator');
+  assert.equal(rankTotal(new Map()), 0);
+  assert.equal(rankTotal(undefined), 0, 'a missing column ranks nothing');
+  assert.equal(rankTotal(new Map([['x', { value: NaN }], ['y', {}]])), 0);
+});
+
+test('treemapRows keeps the top N and folds the rest into one 其他 N 项 tail', () => {
+  const shares = [
+    { label: '示例频道 001', platform: 'YT', seconds: 100 },
+    { label: '示例频道 002', platform: 'TW', seconds: 60 },
+    { label: '示例频道 003', seconds: 40 },
+    { label: '示例频道 004', seconds: 0 },
+  ];
+  const rows = treemapRows(shares, 2);
+  assert.deepEqual(rows, [
+    { label: '示例频道 001', platform: 'YT', seconds: 100, share: 0.5 },
+    { label: '示例频道 002', platform: 'TW', seconds: 60, share: 0.3 },
+    { label: '其他 1 项', tail: true, seconds: 40, share: 0.2 },
+  ]);
+  assert.equal(rows.reduce((n, r) => n + r.share, 0), 1, 'the shares sum to 1');
+
+  assert.deepEqual(treemapRows(shares, 9), [
+    { label: '示例频道 001', platform: 'YT', seconds: 100, share: 0.5 },
+    { label: '示例频道 002', platform: 'TW', seconds: 60, share: 0.3 },
+    { label: '示例频道 003', platform: undefined, seconds: 40, share: 0.2 },
+  ], 'no tail when every row fits');
+  assert.deepEqual(treemapRows([], 9), []);
+  assert.deepEqual(treemapRows([{ label: '零', seconds: 0 }], 9), [], 'a zero-second row is not a tile');
+  assert.deepEqual(treemapRows(null, 9), []);
+});
+
+test('treemapTiles fills the box, never overlaps, stays in bounds and keeps row order', () => {
+  const assertCoverage = (tiles, width, height) => {
+    const box = width * height;
+    const area = tiles.reduce((n, t) => n + t.w * t.h, 0);
+    assert.ok(Math.abs(area - box) < 1e-6, `tiles cover the box (${area} vs ${box})`);
+    for (const t of tiles) {
+      assert.ok(t.x >= -1e-9 && t.y >= -1e-9, `${t.label} starts inside the box`);
+      assert.ok(t.x + t.w <= width + 1e-9 && t.y + t.h <= height + 1e-9, `${t.label} ends inside the box`);
+    }
+    for (let i = 0; i < tiles.length; i++) {
+      for (let j = i + 1; j < tiles.length; j++) {
+        const a = tiles[i], b = tiles[j];
+        const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        assert.ok(Math.max(0, ox) * Math.max(0, oy) < 1e-6, `${a.label} and ${b.label} do not overlap`);
+      }
+    }
+  };
+
+  const shares = [
+    { label: '示例频道 001', platform: 'YT', seconds: 4200 },
+    { label: '示例频道 002', platform: 'TW', seconds: 3000 },
+    { label: '示例频道 003', platform: 'YT', seconds: 2400 },
+    { label: '示例频道 004', platform: 'NC', seconds: 1500 },
+    { label: '示例频道 005', platform: 'YT', seconds: 900 },
+    { label: '示例频道 006', platform: 'TW', seconds: 600 },
+    { label: '示例频道 007', platform: 'YT', seconds: 300 },
+    { label: '示例频道 008', platform: 'NC', seconds: 200 },
+    { label: '示例频道 009', platform: 'YT', seconds: 120 },
+    { label: '示例频道 010', platform: 'TW', seconds: 90 },
+    { label: '示例频道 011', platform: 'YT', seconds: 60 },
+  ];
+  const rows = treemapRows(shares, 9);
+  assert.equal(rows.length, 10, 'nine ranked tiles plus one tail tile');
+  const tiles = treemapTiles(rows, 260, 150);
+  assert.deepEqual(tiles.map(t => t.label), rows.map(r => r.label), 'order is preserved');
+  assertCoverage(tiles, 260, 150);
+  assert.ok(Math.abs(tiles.reduce((n, t) => n + t.share, 0) - 1) < 1e-9, 'tile shares still sum to 1');
+
+  // A long thin box forces squarify into several strips; coverage still holds.
+  const thin = [{ label: 'a', share: 0.5 }, { label: 'b', share: 0.3 }, { label: 'c', share: 0.1 }, { label: 'd', share: 0.06 }, { label: 'e', share: 0.04 }];
+  const thinTiles = treemapTiles(thin, 200, 2);
+  assertCoverage(thinTiles, 200, 2);
+  assert.ok(new Set(thinTiles.map(t => t.x.toFixed(6))).size > 1, 'the layout wraps into more than one strip');
+
+  assert.deepEqual(treemapTiles([], 100, 100), []);
+  assert.deepEqual(treemapTiles([{ label: '零', share: 0 }], 100, 100), []);
+  const single = treemapTiles([{ label: 'only', share: 1 }], 100, 60);
+  assert.deepEqual(single.map(t => [t.x, t.y, t.w, t.h]), [[0, 0, 100, 60]], 'a single tile is the whole box');
+});
+
+test('treemapTiles keeps tiles near-square instead of one thin full-width strip', () => {
+  const rows = [{ label: 'a', share: 0.37 }, { label: 'b', share: 0.34 }, { label: 'c', share: 0.29 }];
+  const tiles = treemapTiles(rows, 100, 50);
+  assert.equal(new Set(tiles.map(t => t.x.toFixed(6))).size, 3, 'equal rows wrap into columns, not one stacked band');
+  for (const tile of tiles) {
+    const ratio = Math.max(tile.w / tile.h, tile.h / tile.w);
+    assert.ok(ratio <= 2, `${tile.label} stays near-square (aspect ${ratio.toFixed(2)})`);
+  }
+});
+
+test('ringSlices chains dasharray and offset in pathLength units', () => {
+  const slices = ringSlices([
+    { label: 'a', seconds: 60, share: 0.6 },
+    { label: 'b', seconds: 40, share: 0.4 },
+  ]);
+  assert.deepEqual(slices.map(s => s.dash), ['60.0000 40.0000', '40.0000 60.0000']);
+  assert.deepEqual(slices.map(s => s.offset), ['0', '-60.0000'], 'each arc starts where the last one ended');
+  assert.deepEqual(slices.map(s => s.percent), [60, 40]);
+
+  // Rows that do not add up to 1 are renormalised, so the ring always closes.
+  const uneven = ringSlices([{ label: 'a', share: 3 }, { label: 'b', share: 1 }]);
+  assert.deepEqual(uneven.map(s => s.dash), ['75.0000 25.0000', '25.0000 75.0000']);
+  assert.equal(uneven[1].offset, '-75.0000');
+
+  assert.equal(ringSlices([{ label: 'only', share: 1 }])[0].dash, '100.0000 0.0000');
+  assert.deepEqual(ringSlices(null), []);
+  assert.deepEqual(ringSlices([]), []);
+  assert.deepEqual(ringSlices([{ label: 'x', share: 0 }, { label: 'y', share: NaN }, { label: 'z' }]), []);
+});
+
+test('bandRange clips the 场次 band into the plot box, else drops it', () => {
+  // The plot x axis counts Unix seconds, so the band never gets converted.
+  const day = at(2026, 9, 23);
+  const plan = { left: 20, width: 200 };
+  const scale = t => plan.left + ((t - day) / 3600) * 10; // 10 px per hour
+
+  assert.deepEqual(
+    bandRange(day + 3600, day + 7200, plan, scale),
+    { left: 30, right: 40 },
+    'the band lands where the scale puts it',
+  );
+  assert.deepEqual(
+    bandRange(day - 3600, day + 72 * 3600, plan, scale),
+    { left: 20, right: 220 },
+    'a band wider than the plot clips to the box',
+  );
+  assert.equal(bandRange(day - 7200, day - 3600, plan, scale), null, 'left of the box');
+  assert.equal(bandRange(day + 400 * 3600, day + 401 * 3600, plan, scale), null, 'right of the box');
+  assert.equal(bandRange(day + 3600, day + 3600, plan, scale), null, 'zero width');
+  assert.equal(bandRange(day + 7200, day + 3600, plan, scale), null, 'inverted span');
+  assert.equal(bandRange(NaN, day + 7200, plan, scale), null, 'missing start');
+  assert.equal(bandRange(day + 3600, undefined, plan, () => NaN), null, 'a dead scale paints nothing');
+});
+
+test('areaLabel prefers the resolved name, then 未知分区 (id), then 未知分区', () => {
+  assert.equal(areaLabel(235, '其他单机'), '其他单机', 'a resolved area_name wins');
+  assert.equal(areaLabel(235, ''), '未知分区 (235)', 'an empty resolved name is not a name');
+  assert.equal(areaLabel(235, null), '未知分区 (235)');
+  assert.equal(areaLabel('235'), '未知分区 (235)', 'a numeric string keeps the id');
+  assert.equal(areaLabel(null), '未知分区');
+  assert.equal(areaLabel(undefined), '未知分区');
+  assert.equal(areaLabel(''), '未知分区');
+  assert.equal(areaLabel('nope'), '未知分区', 'a non-numeric id has nothing to display');
+});
+
+// 10-23-analytics-compact-stable: the compact panels' text equivalents.
+
+test('stripStateLabel and stripCellName share the legend vocabulary', () => {
+  assert.equal(stripStateLabel('live'), '转播中');
+  assert.equal(stripStateLabel('warn'), '重连');
+  assert.equal(stripStateLabel('fail'), '异常中断');
+  assert.equal(stripStateLabel('idle'), '源未开播');
+  assert.equal(stripStateLabel('gap'), '未记录');
+  assert.equal(stripStateLabel('mystery'), 'mystery', 'an unknown state still names itself');
+  assert.equal(stripStateLabel(null), DASH);
+  assert.equal(stripCellName('频道一', 'live', '10-01 09:05'), '频道一 · 转播中 · 10-01 09:05');
+  assert.equal(stripCellName('', 'gap', '10-01 09:05'), '-- · 未记录 · 10-01 09:05');
+});
+
+test('stripScrollLabel names the strip region with its channel count', () => {
+  assert.equal(stripScrollLabel(12), '转播状态列表，共 12 个频道，可用方向键滚动');
+  assert.equal(stripScrollLabel(1234), '转播状态列表，共 1,234 个频道，可用方向键滚动');
+  assert.equal(stripScrollLabel(null), '转播状态列表，共 -- 个频道，可用方向键滚动');
+});
+
+test('stripChannelSummary states availability and failures per channel', () => {
+  assert.equal(stripChannelSummary('频道一', 'YouTube', 0.9875, 0), '频道一，YouTube：可用率 98.8%，无异常');
+  assert.equal(stripChannelSummary('频道二', 'Twitch', null, 3), '频道二，Twitch：可用率 --，异常 3 次');
+  assert.equal(stripChannelSummary('', 'Niconico', 1, 0), '--，Niconico：可用率 100%，无异常');
+});
+
+test('hoursFigureSummary totals the buckets and dates the peak', () => {
+  const buckets = [
+    { start: at(2026, 9, 1, 0, 0), live_secs: { YT: 3600, TW: 1800 } },
+    { start: at(2026, 9, 8, 0, 0), live_secs: { YT: 7200, NC: 3600 } },
+    { start: at(2026, 9, 9, 0, 0), live_secs: { TW: 600 } },
+  ];
+  assert.equal(hoursFigureSummary(buckets), '本范围共 4.7 小时，峰值 3 小时（10-08）');
+  // One platform per bucket still totals; a tie keeps the earlier bucket.
+  assert.equal(
+    hoursFigureSummary([{ start: at(2026, 9, 1), live_secs: { YT: 1800 } }, { start: at(2026, 9, 2), live_secs: { NC: 1800 } }]),
+    '本范围共 1 小时，峰值 0.5 小时（10-01）',
+  );
+  // No data is no figure: the empty state keeps its own (label-free) name.
+  assert.equal(hoursFigureSummary([]), '');
+  assert.equal(hoursFigureSummary(null), '');
+  assert.equal(hoursFigureSummary([{ live_secs: { YT: 'x' } }, { start: 'nope', live_secs: {} }]), '');
+});
+
+test('calendarFigureSummary counts the recorded and failed days per week', () => {
+  const days = [
+    { day: at(2026, 9, 1), live_secs: 86400, failures: 0 },
+    { day: at(2026, 9, 2), live_secs: 3600, failures: 2 },
+    { day: at(2026, 9, 3), live_secs: 0, failures: 1 },
+  ];
+  assert.equal(calendarFigureSummary(days, 2), '近 1 周 2 天有记录，2 天异常');
+  assert.equal(calendarFigureSummary(days, 11), '近 2 周 2 天有记录，2 天异常');
+  assert.equal(calendarFigureSummary([], 0), '', 'an empty calendar has no name');
+  assert.equal(calendarFigureSummary(null), '');
+});
+
+test('rangeKey pins a payload to the range it was fetched for', () => {
+  assert.equal(rangeKey({ from: 100, to: 200 }), '100:200');
+  assert.equal(rangeKey({ from: 0, to: 0 }), '0:0', 'epoch zero is a real range');
+  assert.equal(rangeKey({ from: 100 }), '');
+  assert.equal(rangeKey({ from: NaN, to: 200 }), '');
+  assert.equal(rangeKey({ from: '100', to: 200 }), '', 'wire strings are not a range we fetched');
+  assert.equal(rangeKey(null), '');
+});
+
+test('reasonLabel names every class ffmpeg stores, and never leaks an English one', () => {
+  for (const [cls, want] of Object.entries({
+    'broken pipe': '推流管道中断',
+    'conversion failed': '转码失败',
+    'connection reset': '连接被重置',
+    'connection refused': '连接被拒绝',
+    timeout: '连接超时',
+    'invalid data': '数据无效',
+    'end of file': '数据流提前结束',
+    'permission denied': '权限不足',
+    'invalid argument': '参数无效',
+    'input/output error': '输入/输出错误',
+    'no route to host': '主机不可达',
+    'no space left on device': '磁盘空间不足',
+    'protocol not found': '协议不支持',
+    unknown: '未记录原因',
+  })) {
+    assert.equal(reasonLabel(cls), want, cls);
+  }
+  // The history layer keeps the HTTP code, so any 4xx/5xx reads as a real reason.
+  assert.equal(reasonLabel('HTTP 403'), 'B站 返回 HTTP 403');
+  assert.equal(reasonLabel('HTTP 503'), 'B站 返回 HTTP 503');
+  assert.equal(reasonLabel('HTTP 42'), '其他原因', 'a two-digit code is not an HTTP failure class');
+  // Older spec keys stay readable so history written before the rename keeps copy.
+  assert.equal(reasonLabel('connection_reset'), reasonLabel('connection reset'));
+  assert.equal(reasonLabel('http_403'), 'B站 返回 HTTP 403');
+  for (const odd of [null, undefined, '', '   ', 42, {}, 'some.new.class']) {
+    assert.equal(reasonLabel(odd), '其他原因', JSON.stringify(odd));
+  }
+});
+
+test('reasonRows merges equal labels into one row and keeps the bar on the share scale', () => {
+  // The operator's screenshot: two rows, the second from an unmapped class.
+  const two = reasonRows([{ class: 'broken pipe', count: 9 }, { class: 'unknown', count: 1 }]);
+  assert.deepEqual(two.items.map(r => r.label), ['推流管道中断', '未记录原因']);
+  assert.equal(two.total, 10);
+  assert.equal(two.items[0].count, 9);
+  assert.equal(two.items[0].share, 0.9, 'the bar is the share, not a top-reason normalisation');
+  assert.equal(two.items[1].share, 0.1);
+  // The reported defect: two distinct unmapped classes must NOT become two 其他 rows.
+  const merged = reasonRows([{ class: 'alpha', count: 3 }, { class: 'beta', count: 2 }]);
+  assert.equal(merged.items.length, 1);
+  assert.equal(merged.items[0].label, '其他原因');
+  assert.equal(merged.items[0].count, 5);
+  assert.equal(merged.items[0].share, 1);
+  // An alias and its real class share copy, so they merge as well.
+  const aliased = reasonRows([{ class: 'connection reset', count: 4 }, { class: 'connection_reset', count: 1 }]);
+  assert.equal(aliased.items.length, 1);
+  assert.equal(aliased.items[0].count, 5);
+  // Equal counts sort by label, so the order cannot jitter between refreshes.
+  const tied = reasonRows([{ class: 'timeout', count: 2 }, { class: 'broken pipe', count: 2 }]);
+  assert.deepEqual(tied.items.map(r => r.label), ['连接超时', '推流管道中断']);
+  // The list is bounded: five named rows plus one aggregate tail.
+  const many = ['broken pipe', 'conversion failed', 'connection reset', 'connection refused', 'timeout', 'invalid data', 'end of file']
+    .map((cls, i) => ({ class: cls, count: 7 - i }));
+  const bounded = reasonRows(many);
+  assert.equal(bounded.items.length, REASON_MAX + 1);
+  const tail = bounded.items.at(-1);
+  assert.equal(tail.tail, true);
+  assert.equal(tail.label, '其他 2 类');
+  assert.equal(tail.count, 3);
+  assert.equal(bounded.total, 28);
+  assert.ok(Math.abs(bounded.items.reduce((sum, r) => sum + r.share, 0) - 1) < 1e-9, 'shares add up to the whole');
+  assert.equal(bounded.items[0].count, 7, 'the biggest reason leads');
+  assert.equal(reasonRows(many, 99).items.length, 7, 'an explicit limit can lift the cap');
+  // Nothing countable is no breakdown at all.
+  assert.deepEqual(reasonRows(null), { total: 0, items: [] });
+  assert.deepEqual(reasonRows([]), { total: 0, items: [] });
+  assert.deepEqual(
+    reasonRows([{ class: 'timeout', count: 0 }, { class: 'timeout', count: NaN }, {}]),
+    { total: 0, items: [] },
+  );
+});
+
+test('every diagnostic class the backend can store resolves to Chinese copy', async () => {
+  const rust = await readFile(new URL('../../src/plugins/ffmpeg.rs', import.meta.url), 'utf8');
+  const start = rust.indexOf('fn native_diagnostic_class');
+  const body = rust.slice(start, rust.indexOf('struct StderrReporter', start));
+  assert.ok(start > 0 && body.length > 0, 'native_diagnostic_class is the vocabulary source');
+  const classes = [...body.matchAll(/\(\s*"[^"]+",\s*"([^"]+)"\s*\)/g)].map(m => m[1]);
+  assert.ok(classes.length >= 13, `expected the ffmpeg class table, got ${classes.length}`);
+  for (const cls of classes) {
+    assert.notEqual(reasonLabel(cls), '其他原因', `${cls} would render as 其他原因`);
+  }
+  // The prefix arm produces `HTTP {code}`, and the history layer stores `unknown`.
+  for (const prefix of ['http error ', 'server returned ', 'http/1.1 ', 'http/2 ']) {
+    assert.ok(body.includes(`"${prefix}"`), prefix);
+  }
+  assert.notEqual(reasonLabel('HTTP 500'), '其他原因');
+  assert.notEqual(reasonLabel('unknown'), '其他原因');
 });

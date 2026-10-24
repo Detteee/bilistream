@@ -381,9 +381,26 @@ fn apply_danmaku_target(
     Ok(true)
 }
 
-/// Load areas configuration from areas.json
-fn load_areas_config() -> Option<serde_json::Value> {
-    crate::storage::read_document("areas.json").ok()
+/// The stored areas document; one read per caller.
+pub(crate) fn areas_document() -> io::Result<serde_json::Value> {
+    crate::storage::read_document("areas.json")
+}
+
+/// Every recorded 分区 id → name, in one pass over `areas.json`.
+pub fn area_names() -> std::collections::BTreeMap<u64, String> {
+    areas_document()
+        .ok()
+        .and_then(|value| {
+            value["areas"].as_array().map(|areas| {
+                areas
+                    .iter()
+                    .filter_map(|area| {
+                        Some((area["id"].as_u64()?, area["name"].as_str()?.to_string()))
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Bilibili's catch-all 其他单机. The restream loop starts here when nothing
@@ -408,7 +425,8 @@ pub fn check_area_id_with_title(live_title: &str, current_area_id: u64) -> u64 {
 }
 
 fn matched_area_id_from_title(live_title: &str) -> Option<u64> {
-    area_id_matching_keywords(live_title, &load_areas_config()?)
+    let areas = areas_document().ok()?;
+    area_id_matching_keywords(live_title, &areas)
 }
 
 fn area_id_matching_keywords(live_title: &str, areas_config: &serde_json::Value) -> Option<u64> {
@@ -473,7 +491,7 @@ fn resolve_area_alias(alias: &str) -> String {
     let alias_lower = alias_trimmed.to_lowercase();
 
     // Load areas configuration
-    let areas_config = match load_areas_config() {
+    let areas_config = match areas_document().ok() {
         Some(config) => config,
         None => {
             tracing::debug!("无法加载 areas.json 配置");
@@ -1541,12 +1559,7 @@ pub fn get_area_name(area_id: u64) -> Option<String> {
 
 /// The stored 分区 name for `area_id`, without logging a miss.
 pub fn area_name(area_id: u64) -> Option<String> {
-    let areas: serde_json::Value = crate::storage::read_document("areas.json").ok()?;
-    areas["areas"].as_array()?.iter().find_map(|area| {
-        (area["id"].as_u64() == Some(area_id))
-            .then(|| area["name"].as_str().map(str::to_string))
-            .flatten()
-    })
+    area_names().get(&area_id).cloned()
 }
 
 /// `名称 (id)` — how a 分区 is named in operator logs and danmaku copy.
@@ -1564,7 +1577,7 @@ pub fn area_name_or_unknown(area_id: u64) -> String {
 
 fn get_area_id(area_name: &str) -> Result<u64, Box<dyn std::error::Error>> {
     let area_name_trimmed = area_name.trim();
-    let areas: serde_json::Value = crate::storage::read_document("areas.json")?;
+    let areas: serde_json::Value = areas_document()?;
 
     let area_name_lower = area_name_trimmed.to_lowercase();
 

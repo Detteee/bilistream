@@ -370,7 +370,18 @@ test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () 
   // One 场, one page: the switch shows as a dashed warn line inside the plot.
   assert.match(format, /export function interruptionMarks\(group\) \{/);
   assert.match(view, /const marks = interruptionMarks\(group\);/);
-  assert.match(view, /hooks: \{ draw: \[u => drawInterrupts\(u, marks\)\] \}/);
+  // §3.4: assert the hooks are wired, not one exact statement. The 场次 band
+  // paints in drawClear — under the grid and series, so it can never tint the
+  // data lines — while the 中断 marks stay in the top draw pass.
+  const hooks = view.match(/hooks:\s*\{([^}]*)\}/);
+  assert.ok(hooks, 'uplotOptions wires a hooks object');
+  const drawHooks = hooks[1].match(/draw:\s*\[([^\]]*)\]/);
+  const clearHooks = hooks[1].match(/drawClear:\s*\[([^\]]*)\]/);
+  assert.ok(drawHooks, 'uplotOptions wires a draw hook');
+  assert.ok(clearHooks, 'uplotOptions wires a drawClear hook');
+  assert.match(drawHooks[1], /drawInterrupts\(u,\s*marks\)/, 'the 中断 marks draw hook is wired');
+  assert.match(clearHooks[1], /drawBroadcastBand\(u,\s*broadcastBand\)/, 'the 场次 band draw hook is wired');
+  assert.doesNotMatch(drawHooks[1], /drawBroadcastBand/, 'the band never shares the draw pass with the marks');
   assert.match(view, /ctx\.setLineDash\(\[4, 3\]\)/);
   assert.match(view, /cssVar\('--warn'\)/);
   // The word 中断 is a legend entry, never painted per line.
@@ -488,4 +499,312 @@ test('W19: cleanNotice names the nodes that kept their rows', () => {
   assert.equal(legacy.tone, '');
   assert.match(legacy.text, /1 台节点/);
   assert.equal(cleanNotice(null).tone, '');
+});
+
+test('the 时长与排行 fixture summary reconciles 频道/分区 shares with live_secs', () => {
+  const q = new URLSearchParams({ from: String(NOW - 7 * DAY), to: String(NOW), bucket: '6h' });
+  const [status, reply] = historyRoute('/api/history/summary', q, 'populated', data => ({ success: true, data }), NOW);
+  assert.equal(status, 200);
+  const { kpis, channel_shares: channels, area_shares: areas } = reply.data;
+  assert.ok(channels.length > 0 && areas.length > 0, 'a populated week ranks both 频道 and 分区');
+  const seconds = rows => rows.reduce((n, r) => n + r.seconds, 0);
+  assert.equal(seconds(channels), kpis.live_secs, 'Σ 频道 seconds == live_secs');
+  assert.equal(seconds(areas), kpis.live_secs, 'Σ 分区 seconds == live_secs');
+  // The wire shapes mirror src/history/query.rs relay_shares().
+  for (const row of channels) assert.ok(row.key.startsWith(`${row.platform}:`), `${row.key} is platform-prefixed`);
+  for (const row of areas) assert.ok(!('platform' in row), 'area rows carry no platform');
+  assert.deepEqual(areas.map(r => r.label), ['吃鸡行动', '英雄联盟', '守望先锋'], 'labels resolve through areas.json');
+  // serde skips empty vectors: an empty archive has no share keys at all.
+  const [, empty] = historyRoute('/api/history/summary', new URLSearchParams(), 'empty', data => ({ success: true, data }), NOW);
+  assert.ok(!('channel_shares' in empty.data) && !('area_shares' in empty.data));
+});
+
+test('every fixture session row carries area_v2 / area_name', () => {
+  const q = new URLSearchParams({ from: String(NOW - 7 * DAY), to: String(NOW), limit: '500' });
+  const [status, reply] = historyRoute('/api/history/sessions', q, 'populated', data => ({ success: true, data }), NOW);
+  assert.equal(status, 200);
+  assert.ok(reply.data.items.length > 0);
+  for (const s of reply.data.items) {
+    assert.equal(typeof s.area_v2, 'number', `${s.channel_name} has a numeric 分区 id`);
+    assert.equal(typeof s.area_name, 'string', `${s.channel_name} has a resolved 分区 name`);
+  }
+});
+
+test('③ 时长与排行: the ring is the default share view, the button flips both maps', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const format = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
+
+  // Ring by default, treemap one click away; the icon shows the target view.
+  assert.match(view, /let shareView = 'ring';/);
+  assert.match(view, /shareView === 'treemap' \? shareTreemap\(rows\) : shareRing\(rows\)/);
+  assert.match(view, /button\.setAttribute\('aria-pressed', String\(map\)\)/);
+  assert.match(view, /'切换为环形图'/, 'the pressed (treemap) state offers the ring');
+  assert.match(view, /'切换为矩形树图'/, 'the ring state offers the treemap');
+  assert.match(view, /function shareViewIcon\(target\)/);
+  assert.match(view, /if \(lastShareRange\) renderDurationRank\(lastShareRange\)/, 'the toggle repaints in place');
+
+  // Rings are drawn in pathLength units, chained end to end by the helper.
+  assert.match(format, /export function ringSlices\(rows\) \{/);
+  assert.match(view, /const slices = ringSlices\(rows\);/);
+  assert.match(view, /pathLength: 100,/);
+  assert.match(view, /'stroke-dasharray': slice\.dash/);
+  assert.match(view, /'stroke-dashoffset': slice\.offset/);
+  // The svg is decorative; every number lives in the legend instead.
+  assert.match(view, /const plot = svg\('svg', \{ viewBox: `0 0 \$\{RING_VIEW\} \$\{RING_VIEW\}`, 'aria-hidden': 'true'/);
+  assert.match(view, /el\('small', 'analytics-share-amount', `\$\{formatHours\(slice\.seconds\)\} 小时`\)/);
+  assert.match(view, /el\('span', 'analytics-share-pct', formatPercent\(slice\.share\)\)/);
+  assert.match(view, /analytics-share-track/);
+  // Hover / focus / click all drive the same highlight, and the button says so.
+  assert.match(view, /button\.addEventListener\('mouseenter'/);
+  assert.match(view, /button\.addEventListener\('focus'/);
+  assert.match(view, /button\.addEventListener\('click', \(\) => \{ state\.pinned = !state\.pinned; sync\(\); \}\)/);
+  assert.match(view, /node\.dataset\.active = ''/);
+
+  // One ramp per map still comes from the section, both views included.
+  assert.match(view, /section\.dataset\.tone = tone;/);
+  assert.doesNotMatch(view, /analytics-treemap\[data-tone/, 'the tone lives on the section now');
+  assert.match(css, /\.analytics \.analytics-share\[data-tone="teal"\] \{ --tone: var\(--teal\); \}/);
+  assert.match(css, /\.analytics-share-arc\[data-active\] \{ stroke-width: 6; \}/);
+  assert.match(css, /\.analytics-share-view\[aria-pressed="true"\] \{ color: var\(--brand\); border-color: var\(--brand\); \}/);
+  assert.match(css, /\.analytics-share-key-btn:focus-visible \{ outline: 2px solid var\(--brand\)/);
+  // Narrow widths: the legend wraps under the ring instead of clipping it.
+  // The share ring keeps its own namespace: `.analytics-ring` is the
+  // reliability donut svg and must never be restyled or reused.
+  assert.match(view, /el\('div', 'analytics-share-ring'\)/);
+  assert.match(css, /\.analytics \.analytics-share-ring \{\n  display: flex;\n  flex-wrap: wrap;/);
+  assert.match(css, /\.analytics \.analytics-share-legend \{\n  flex: 1 1 190px;/);
+});
+
+test('统计 KPI row: 弹幕 and 新增粉丝 replace 平均恢复 and 开播场次', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+
+  // The two tiles the operator asked for take the freed slots, with a
+  // previous-period delta like every other count tile.
+  assert.match(view, /\{ key: 'danmu', name: '弹幕', unit: '条', fmt: formatCount, delta: \(a, b\) => a - b, dUnit: '' \},/);
+  assert.match(view, /\{ key: 'add_fans', name: '新增粉丝', unit: '人', fmt: formatCount, delta: \(a, b\) => a - b, dUnit: '' \},/);
+  assert.doesNotMatch(view, /name: '平均恢复'/, 'the recovery average is no longer a KPI tile');
+  assert.doesNotMatch(view, /name: '开播场次'/, 'the session count is no longer a KPI tile');
+  // Both metrics survive where they still carry meaning: 平均恢复 in the
+  // 可靠性 text line, 开播场次 in the 时长与排行 sub line.
+  assert.match(view, /\['平均恢复', k\.recover_secs_avg == null \? DASH/);
+  assert.match(view, /sub\.push\(`\$\{formatCount\(kpis\.sessions\)\} 场`\)/, '开播场次 is still reported by the 时长与排行 sub line');
+
+  // One name for new followers everywhere it is read.
+  assert.match(view, /activitySection\('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'\)/);
+  assert.doesNotMatch(view, /涨粉/, 'the old 涨粉 wording is gone from the view');
+  assert.doesNotMatch(html, /涨粉/);
+});
+
+test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出清单', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const responsive = await readFile(new URL('../src/responsive.css', import.meta.url), 'utf8');
+
+  // Bounds (R4): a full podium plus two rows; the podium needs three entries.
+  assert.match(view, /const PODIUM_MAX = 3;/);
+  assert.match(view, /const RANK_MAX = 5;/);
+  assert.match(view, /const full = rows\.length >= PODIUM_MAX;/, 'a half-filled podium must not render');
+  assert.match(view, /const listed = full \? rows\.slice\(PODIUM_MAX\) : rows;/);
+  assert.match(view, /const first = full \? PODIUM_MAX \+ 1 : 1;/);
+  assert.match(view, /list\.setAttribute\('start', String\(first\)\)/);
+  assert.doesNotMatch(view, /rankColumn\(/, 'the old dot-on-track column is gone');
+  assert.doesNotMatch(view, /analytics-rank-dot/, 'the dot marker is replaced by the heatbar');
+
+  // Podium markup and tier colours (R1).
+  assert.match(view, /const podium = el\('ol', 'analytics-podium'\);/);
+  assert.match(view, /slot\.dataset\.tier = String\(i \+ 1\);/);
+  assert.match(view, /el\('b', 'analytics-podium-share', text\.pct\)/);
+  assert.match(view, /el\('small', 'analytics-podium-value', text\.amount\)/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="1"\] \{ --tier: var\(--brand\); --h: 100%; \}/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="2"\] \{ --tier: var\(--teal\); --h: 82%; \}/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="3"\] \{ --tier: var\(--warn\); --h: 66%; \}/);
+  assert.match(css, /color: var\(--surface-1\)/, 'podium text must key off the surface token for both themes');
+
+  // Heatbar: gradient fill on the share scale, hatched when apportioned (R2).
+  assert.match(view, /const bar = el\('span', 'analytics-rank-bar'\);/);
+  assert.match(view, /bar\.setAttribute\('aria-hidden', 'true'\)/);
+  assert.match(view, /fill\.style\.setProperty\('--t', String\(ctx\.max > 0 \? row\.value \/ ctx\.max : 0\)\)/);
+  assert.match(css, /\.analytics \.analytics-rank-fill \{[\s\S]*?width: calc\(var\(--t, 0\) \* 100%\)/);
+  assert.match(css, /\.analytics \.analytics-rank-fill \{[\s\S]*?linear-gradient\(/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-estimated\] \.analytics-rank-fill \{[\s\S]*?repeating-linear-gradient\(/);
+  assert.match(css, /\.analytics \.analytics-rank-bar::after \{/, 'the heatbar carries a threshold tick');
+
+  // Metric copy (R3): percentage and raw value share one source.
+  assert.match(view, /const pct = formatPercent\(share\(row\)\);/);
+  assert.match(view, /const amount = `\$\{value\} \$\{unit\}`;/);
+  assert.match(view, /const ratio = `\$\{value\} \/ \$\{formatCount\(Math\.round\(total\)\)\} \$\{unit\}`;/);
+  assert.match(view, /const aria = `第 \$\{i \+ 1\} 名 \$\{name\}，\$\{amount\}，占 \$\{pct\}\$\{row\.estimated \? '，按转播时长分摊' : ''\}`;/);
+  assert.match(view, /el\('span', 'analytics-rank-share', text\.pct\)/);
+  assert.match(view, /const total = rankTotal\(rank\);/);
+
+  // Semantics and narrow layout (R5/R6).
+  assert.match(view, /head\.append\(el\('h3', 'analytics-share-title', title\), el\('span', 'analytics-note', '占比为该列合计 · 斜纹为按转播时长分摊'\)\)/);
+  assert.match(view, /podium\.setAttribute\('role', 'list'\)/);
+  assert.match(view, /list\.setAttribute\('role', 'list'\)/);
+  assert.match(responsive, /\.analytics \.analytics-podium \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\)/);
+});
+
+// 10-23-analytics-compact-stable (R1/R2/R3-R5). The behaviour lives in the
+// pure helpers (see analytics-format.test.mjs); these check the wiring.
+
+test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cells stay spans', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../src/shared.css', import.meta.url), 'utf8');
+
+  // Only a cell with a 场次 becomes a control; Enter/Space come from the tag.
+  assert.match(view, /const c = el\('button', 'analytics-strip-cell analytics-strip-cell--hit'\);/);
+  assert.match(view, /c\.type = 'button';/);
+  assert.match(view, /c\.setAttribute\('aria-label', stripCellName\(group\.name, cell\.state, stripClock\(r, cell\.start\)\)\);/);
+  assert.match(view, /c\.addEventListener\('click', \(\) => openSessionDetail\(hit\.id\)\);/);
+  assert.match(view, /strip\.append\(hit \? stripCellButton\(g, cell, hit, r\) : stripCellSpan\(cell\)\);/);
+
+  // The scroll box is the tab stop; the row keeps one text equivalent per
+  // channel and must not be a role="img" holding focusable children.
+  assert.match(view, /scroll\.tabIndex = 0;/);
+  assert.match(view, /scroll\.setAttribute\('role', 'group'\);/);
+  assert.match(view, /scroll\.setAttribute\('aria-label', stripScrollLabel\(totalChannels\)\);/);
+  assert.match(view, /strip\.setAttribute\('role', 'group'\);/);
+  assert.match(view, /strip\.setAttribute\('aria-label', stripChannelSummary\(g\.name, platformName\(g\.platform\), uptime, failures\)\);/);
+  assert.doesNotMatch(view, /strip\.setAttribute\('role', 'img'\)/);
+
+  // Both rings are reachable: the scroll landmark and each hit cell.
+  assert.match(css, /\.analytics-strip-scroll:focus-visible \{/);
+  assert.match(css, /\.analytics-strip-cell--hit:focus-visible \{/);
+  assert.match(css, /\.analytics-strip-cell--hit \{ cursor: pointer; \}/, 'a hit cell still reads as a control');
+});
+
+test('② 图注: 推流时长 and 开播日历 are focusable figures named by a pure helper', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const format = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
+
+  assert.match(format, /export function hoursFigureSummary\(buckets\) \{/);
+  assert.match(format, /export function calendarFigureSummary\(days, pad = 0\) \{/);
+  assert.match(view, /const ariaSummary = hoursFigureSummary\(buckets\);/);
+  assert.match(view, /if \(ariaSummary\) fig\.setAttribute\('aria-label', ariaSummary\);/);
+  assert.match(view, /fig\.setAttribute\('aria-label', calendarFigureSummary\(days, pad\)\);/);
+  // One name per figure: the tab stop carries it, the plot stays decorative.
+  assert.equal((view.match(/fig\.setAttribute\('tabindex', '0'\);/g) || []).length, 2, 'both figures are tab stops');
+  assert.match(view, /fig\.setAttribute\('role', 'group'\);/);
+  assert.doesNotMatch(view, /bars\.setAttribute\('aria-label'/);
+  assert.doesNotMatch(view, /grid\.setAttribute\('role', 'img'\)/);
+});
+
+test('④ 非破坏刷新: the pending cue replaces the stale note and adds no layout box', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const shared = await readFile(new URL('../src/shared.css', import.meta.url), 'utf8');
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+
+  assert.doesNotMatch(view, /analytics-stale/, 'the in-flow stale paragraph is gone');
+  assert.doesNotMatch(shared, /\.analytics-stale/, 'its CSS is gone with it');
+  assert.doesNotMatch(css, /\.analytics-stale/);
+  assert.match(view, /function setPending\(key, tone = ''\) \{/);
+  assert.match(view, /function clearPending\(key\) \{/);
+  assert.match(view, /body\.dataset\.pendingTone = tone;/);
+  assert.match(view, /for \(const key of roundKeys\) setPending\(key\);/);
+  assert.match(view, /if \(stale\.has\(name\)\) pending\('error'\);/);
+
+  // The badge is out of flow on both tones: a panel never reflows for it.
+  assert.match(shared, /\.panel__body--pending::before \{\n  content: '正在刷新…';\n  position: absolute;/);
+  assert.match(shared, /\.panel__body--pending\[data-pending-tone="error"\]::before \{\n  content: '刷新失败，显示缓存数据';/);
+  assert.match(shared, /\.panel__body--pending\[data-pending-tone="error"\]::after \{/);
+});
+
+test('④ 非破坏刷新: an identical payload and a foreign-range payload paint nothing', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+
+  // Per-panel signature of the last paint, keyed by the range it came from.
+  assert.match(view, /const painted = new Map\(\);/);
+  assert.match(view, /function paintChanged\(name, key, payload\) \{/);
+  assert.match(view, /const signature = JSON\.stringify\(payload\) \?\? 'null';/);
+  assert.match(view, /if \(last && last\.key === key && last\.signature === signature\) return false;/);
+  for (const guard of [
+    /paintChanged\('kpis', rangeKey\(r\), \[summary, empty\]\)/,
+    /paintChanged\('strip', rangeKey\(r\), \[sessions, coverageFrom\]\)/,
+    /paintChanged\('hours', rangeKey\(r\), \[summary\]\)/,
+    /paintChanged\('duration-rank', key, \[summary, broadcasts, shareView\]\)/,
+    /paintChanged\('audience', key, \[stats, view\.sessions, view\.summaryKey === key \? view\.summary : null, keep\]\)/,
+    /paintChanged\('quality', rangeKey\(r\), \[stats\]\)/,
+    /paintChanged\('reliability', view\.summaryKey, \[summary\]\)/,
+    /paintChanged\('calendar', view\.summaryKey, \[summary\]\)/,
+    /paintChanged\('nodes', view\.summaryKey, \[summary\]\)/,
+    /paintChanged\('events', rangeKey\(view\.range\), \[data\]\)/,
+  ]) assert.match(view, guard);
+
+  // A stats payload that lands before its sessions must not blank 观众.
+  assert.match(view, /if \(view\.sessionsKey !== key\) return;/);
+  assert.match(view, /view\.sessionsKey = currentKey;/);
+  assert.match(view, /view\.summaryKey = currentKey;/);
+  assert.match(view, /view\.statsKey = currentKey;/);
+  assert.match(view, /view\.statsKey === rangeKey\(view\.range\) \? view\.stats : null/);
+  // And the strip comes back where the reader left it.
+  assert.match(view, /const scrollTop = previous\?\.scrollTop \?\? 0;/);
+  assert.match(view, /scroll\.scrollTop = scrollTop;/);
+});
+
+test('⑤ 图表复用: a stale hit repaints the mounted chart instead of rebuilding it', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+
+  // Same panel, same span, same series/marks: only the samples move.
+  assert.match(view, /function sameChartShape\(old, next\) \{/);
+  assert.match(view, /if \(host\?\._spec && sameChartShape\(host\._spec, spec\)\) \{/);
+  assert.match(view, /entry\.chart\.setData\(chartData\(next\)\);/);
+  // The handler reads the host spec, so an in-place repaint needs no rebind…
+  assert.match(view, /const spec = host\._spec;/);
+  assert.match(view, /bindChartKeys\(host\);/);
+  // A range or epoch switch is the one legitimate rebuild: another span fails
+  // the shape check, and the epoch path drops every cached signature.
+  assert.match(view, /&& old\.span === next\.span/);
+  assert.match(view, /painted\.clear\(\);/);
+  // …and destroyChartsIn stays a detail-dialog teardown, never a panel repaint.
+  const targets = [...view.matchAll(/destroyChartsIn\(([^)]*)\);/g)].map(m => m[1]);
+  assert.ok(targets.length > 0, 'the detail dialog still tears its charts down');
+  for (const target of targets) {
+    assert.match(target, /^(body|\$\('analytics-detail-body'\))$/, `${target} is a detail body, not a chart panel`);
+  }
+});
+
+test('推流可靠性: 故障原因 folds labels and prints the share on the bar scale', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const fmt = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
+
+  // Labels are folded once, before the rows are built…
+  assert.match(view, /const folded = reasonRows\(reasons\);/);
+  assert.doesNotMatch(view, /reasonLabel\(/, 'a per-row label lookup cannot merge duplicates');
+  assert.match(fmt, /export const REASON_MAX = 5;/);
+  assert.match(fmt, /export function reasonRows\(reasons, max = REASON_MAX\)/);
+  // …the caption now states the failure total and drops the 告警 claim…
+  assert.match(view, /故障原因 · 共 \$\{formatCount\(folded\.total\)\} 次异常退出/);
+  assert.doesNotMatch(view, /异常退出与告警/);
+  // …the bar width is the share, so bar and text share one scale…
+  assert.match(view, /fill\.style\.width = `\$\{reason\.share \* 100\}%`/);
+  assert.match(view, /`\$\{formatCount\(reason\.count\)\} 次 · \$\{formatPercent\(reason\.share\)\}`/);
+  // …the bar itself is decorative, the row carries an accessible name…
+  assert.match(view, /track\.setAttribute\('aria-hidden', 'true'\)/);
+  assert.match(view, /占异常退出的 \$\{formatPercent\(reason\.share\)\}/);
+  // …and the aggregate tail is marked, not silently mixed in.
+  assert.match(view, /li\.dataset\.tail = ''/);
+  assert.match(view, /fill\.style\.setProperty\('--swatch', 'var\(--text-mute\)'\)/);
+});
+
+test('近事件: notify titles use the backend labeler copy, not a raw event key', async () => {
+  const rust = await readFile(new URL('../../src/notify/labels.rs', import.meta.url), 'utf8');
+  const mock = await import('../mock/history-fixtures.mjs');
+
+  for (const [key, label] of Object.entries(mock.NOTIFY_LABEL)) {
+    if (key === 'bili.live_switch:1') {
+      assert.ok(rust.includes('strip_prefix("bili.live_switch:")'), 'the ledger ordinal is stripped');
+      assert.ok(rust.includes('B站线路切换（第 {seq} 次）'), 'the ordinal stays in the label');
+      continue;
+    }
+    assert.ok(rust.includes(`"${key}" => "${label}"`), `${key} => ${label} in src/notify/labels.rs`);
+  }
+  // The mock renders the same sentences the history layer builds.
+  assert.equal(mock.notifyTitle('bili.live_end'), 'QQ 通知已送达：B站下播');
+  assert.equal(mock.notifyTitle('bili.live_start'), 'QQ 通知已送达：B站开播');
+  assert.equal(mock.notifyTitle('bili.live_switch:1'), 'QQ 通知已送达：B站线路切换（第 1 次）');
+  // An unforeseen rule keeps the raw key inside a marked fallback.
+  assert.equal(mock.notifyTitle('made.up'), 'QQ 通知已送达：未知通知（made.up）');
+  for (const label of Object.values(mock.NOTIFY_LABEL)) assert.doesNotMatch(label, /^[a-z][a-z.]*$/, label);
 });

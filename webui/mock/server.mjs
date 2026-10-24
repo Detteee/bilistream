@@ -414,7 +414,21 @@ export function createMockServer() {
       if (path === '/api/config') return send(config);
       if (path === '/api/version') return send(ok({ version: '0.7.0', is_tauri: false }));
       if (path === '/api/update/check') return send(ok({ has_update: false, current_version: '0.7.0', latest_version: '0.7.0' }));
-      if (path === '/api/status') return send(ok({ bilibili: { ...network, room: config.bilibili.room, is_live: true, title: '示例频道 001 | 示例直播', area_id: 235, area_name: '其他单机', stream_quality: '1080p60', enable_danmaku_command: true, live_start_ts: Math.floor(Date.now() / 1000) - 2470 }, youtube: channel('youtube', true), twitch: channel('twitch', false), niconico: null, priority_channel: { ...config.priority_channel, default_area_name: "其他单机", is_live: false, platform: null, title: null } }));
+      // Account identity + diagnostics mirror the real /api/status shape so the
+      // header control and the settings section can be previewed and probed.
+      const account = {
+        account_identity: { uname: '示例UP主', face: 'icon.png', follower: 123456 },
+        account_identity_state: 'ok',
+        account_diagnostics_state: 'ok',
+        account_diagnostics: {
+          room_ban: { status: 0, recover_time: 0 },
+          live_permission: { status: 0, recover_time: 0 },
+          cover_permission: { status: 0, recover_time: 0 },
+          traffic_permission: { status: 1, recover_time: Math.floor(Date.now() / 1000) + 86400 },
+          head_img: null,
+        },
+      };
+      if (path === '/api/status') return send(ok({ bilibili: { ...network, ...account, room: config.bilibili.room, is_live: true, title: '示例频道 001 | 示例直播', area_id: 235, area_name: '其他单机', stream_quality: '1080p60', enable_danmaku_command: true, live_start_ts: Math.floor(Date.now() / 1000) - 2470 }, youtube: channel('youtube', true), twitch: channel('twitch', false), niconico: null, priority_channel: { ...config.priority_channel, default_area_name: "其他单机", is_live: false, platform: null, title: null } }));
       if (path.startsWith('/api/refresh/')) return send(ok(null));
       if (path === '/api/network-status') return send(ok(network));
       if (path === '/api/logs') return send({ success: true, logs: '12:00:00 INFO 模拟数据 · Web UI preview\n12:00:01 INFO 转播运行中' });

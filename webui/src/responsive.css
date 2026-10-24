@@ -196,8 +196,24 @@
   .analytics .analytics-more { min-height: 44px; min-width: 44px; }
   .analytics .analytics-data summary { min-height: 44px; display: flex; align-items: center; }
   .analytics .analytics-heatmap-wrap { overflow-x: auto; }
-  .analytics .analytics-hbar { grid-template-columns: minmax(0, 1fr) 2.5rem; }
+  .analytics .analytics-hbar { grid-template-columns: minmax(0, 1fr) minmax(5.5rem, auto); }
   .analytics .analytics-hbar-track { grid-column: 1 / -1; grid-row: 2; }
+  /* The podium becomes three stacked cards so names keep room to breathe. */
+  .analytics .analytics-podium {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    gap: var(--sp-1);
+  }
+  .analytics .analytics-podium-slot {
+    --h: auto;
+    flex-direction: row;
+    align-items: baseline;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+  }
+  .analytics .analytics-podium-name { flex: 1 1 auto; }
+  .analytics .analytics-podium-share { margin-inline-start: auto; font-size: var(--fs-md); }
+  .analytics .analytics-podium-value { flex: 0 0 auto; }
   .analytics .analytics-logs-btn,
   .analytics .analytics-detail-close { min-height: 44px; min-width: 44px; }
 }
@@ -215,6 +231,14 @@
    which the edge fade and scrollIntoView already handle. */
 @media (max-width: 430px) {
   .tabbar .tab { padding-inline: var(--sp-2); }
+}
+/* The account control keeps its avatar at narrow widths: the follower count
+   goes first, then the name truncates. */
+@media (max-width: 640px) {
+  .account-badge__follower { display: none; }
+}
+@media (max-width: 480px) {
+  .account-badge__name { max-width: 9ch; overflow: hidden; text-overflow: ellipsis; }
 }
 /* Edge fade only while content is clipped (data-overflow set by main.js). */
 .tabbar__inner[data-overflow="end"] { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }

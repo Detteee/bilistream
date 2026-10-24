@@ -218,6 +218,46 @@ pub struct BiliRoomLock {
     pub live_status: i64,
 }
 
+/// One permission line from `GetAccountDiagnostics`. `status == 0` means
+/// unrestricted; `status == 1` means the right is currently revoked, with
+/// `recover_time` as the Unix second it lifts (`0` = unknown). Both fields are
+/// `None` when the response omitted or malformed them, which must never be
+/// read as "unrestricted".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiliPermissionLine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recover_time: Option<i64>,
+}
+
+/// Account-level diagnostics from
+/// `xlive/web-ucenter/v1/anchorViolationsRecord/GetAccountDiagnostics`.
+/// Room ban, live permission, cover permission, and traffic/recommendation
+/// permission are tracked independently.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiliAccountDiagnostics {
+    pub room_ban: BiliPermissionLine,
+    pub live_permission: BiliPermissionLine,
+    pub cover_permission: BiliPermissionLine,
+    pub traffic_permission: BiliPermissionLine,
+    /// Avatar URL from the diagnostics response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_img: Option<String>,
+}
+
+/// Account identity (uname, face, follower) for the header badge. Every field
+/// is optional; a missing value means the upstream call failed or omitted it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BiliProfileIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follower: Option<u64>,
+}
+
 /// One extra second so startLive is not attempted in the same second the lock lifts.
 const ROOM_LOCK_GRACE_SECS: i64 = 1;
 
@@ -350,6 +390,115 @@ pub async fn get_bili_room_lock(room: i32) -> Result<BiliRoomLock, Box<dyn Error
         .await?;
     let res: Value = crate::plugins::http::response_json_limited(response).await?;
     parse_bili_room_lock(&res)
+}
+
+// -- Account facts (profile + permissions) ----------------------------------
+
+/// One credentialed Bilibili GET on the shared room client: 10 s cap, bounded
+/// body, error classes only — never the URL or cookie.
+async fn account_json(url: &str, credentials: &Credentials) -> Result<Value, String> {
+    let (client, _) = bili_room_clients().map_err(safe_fetch_error)?;
+    history_json(
+        client
+            .get(url)
+            .header("Cookie", bili_credential_cookie(credentials)),
+    )
+    .await
+}
+
+/// Upstream sends these counters as JSON numbers or as numeric strings;
+/// anything else (missing key, `null`, garbage) stays `None` so the UI can
+/// report "未获取" instead of inventing "unrestricted".
+fn as_number(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Parses `xlive/web-ucenter/v1/anchorViolationsRecord/GetAccountDiagnostics`.
+pub(crate) fn parse_bili_account_diagnostics(
+    res: &Value,
+) -> Result<BiliAccountDiagnostics, String> {
+    let code = res["code"].as_i64().unwrap_or(-1);
+    if code != 0 {
+        let message = res["message"].as_str().unwrap_or("Unknown error");
+        return Err(format!(
+            "GetAccountDiagnostics 失败（错误码 {code}）：{message}"
+        ));
+    }
+    let data = &res["data"];
+    if data.is_null() {
+        return Err("GetAccountDiagnostics 接口返回缺少 data".into());
+    }
+    let line = |sk: &str, rk: &str| BiliPermissionLine {
+        status: as_number(&data[sk]),
+        recover_time: as_number(&data[rk]),
+    };
+    Ok(BiliAccountDiagnostics {
+        room_ban: line("room_ban_status", "room_ban_recover_time"),
+        live_permission: line("live_permission_status", "live_permission_recover_time"),
+        cover_permission: line("cover_permission_status", "cover_permission_recover_time"),
+        traffic_permission: line(
+            "traffic_permission_status",
+            "traffic_permission_recover_time",
+        ),
+        head_img: data["head_img"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    })
+}
+
+pub(crate) async fn get_bili_account_diagnostics(
+    credentials: &Credentials,
+) -> Result<BiliAccountDiagnostics, String> {
+    let res = account_json(
+        "https://api.live.bilibili.com/xlive/web-ucenter/v1/anchorViolationsRecord/GetAccountDiagnostics",
+        credentials,
+    )
+    .await?;
+    parse_bili_account_diagnostics(&res)
+}
+
+/// Parses the logged-in account name and avatar from `/x/web-interface/nav`.
+/// That response has no follower count; [`get_bili_profile`] adds it.
+pub(crate) fn parse_bili_nav_identity(res: &Value) -> BiliProfileIdentity {
+    let data = &res["data"];
+    BiliProfileIdentity {
+        uname: data["uname"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        face: data["face"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        follower: None,
+    }
+}
+
+/// Profile identity for the configured account: `nav` (uname, face) and
+/// `nav/stat` (follower) each answer in one round trip and are merged here, so
+/// callers store one value. A failed call leaves its fields `None`.
+pub(crate) async fn get_bili_profile(credentials: &Credentials) -> BiliProfileIdentity {
+    let (nav, stat) = tokio::join!(
+        account_json("https://api.bilibili.com/x/web-interface/nav", credentials),
+        account_json(
+            "https://api.bilibili.com/x/web-interface/nav/stat",
+            credentials
+        ),
+    );
+    let mut profile = nav
+        .as_ref()
+        .map(parse_bili_nav_identity)
+        .unwrap_or_default();
+    profile.follower = stat.ok().and_then(|res| {
+        let follower = &res["data"]["follower"];
+        follower
+            .as_u64()
+            .or_else(|| follower.as_str().and_then(|s| s.parse().ok()))
+    });
+    profile
 }
 
 /// Retrieves the live status of a Bilibili room from `get_info`.
@@ -1820,6 +1969,111 @@ mod tests {
         assert_eq!(status.area_name, "虚拟Gamer");
         assert_eq!(status.online, 89012);
         assert!(status.live_start_ts.is_some());
+    }
+
+    #[test]
+    fn parse_bili_account_diagnostics_maps_permission_lines() {
+        let res = serde_json::json!({
+            "code": 0,
+            "data": {
+                "room_ban_status": 1,
+                "room_ban_recover_time": 1760000000,
+                "live_permission_status": 0,
+                "live_permission_recover_time": 0,
+                "cover_permission_status": 1,
+                "cover_permission_recover_time": 1760003600,
+                "traffic_permission_status": 1,
+                "traffic_permission_recover_time": 1760086400,
+                "head_img": "https://i0.hdslb.com/bfs/face/example.jpg"
+            }
+        });
+
+        let diag = parse_bili_account_diagnostics(&res).expect("parse diagnostics");
+        assert_eq!(diag.room_ban.status, Some(1));
+        assert_eq!(diag.room_ban.recover_time, Some(1760000000));
+        assert_eq!(diag.live_permission.status, Some(0));
+        assert_eq!(diag.cover_permission.recover_time, Some(1760003600));
+        assert_eq!(diag.traffic_permission.status, Some(1));
+        assert_eq!(
+            diag.head_img.as_deref(),
+            Some("https://i0.hdslb.com/bfs/face/example.jpg")
+        );
+    }
+
+    #[test]
+    fn parse_bili_account_diagnostics_keeps_unknown_fields_none() {
+        let res = serde_json::json!({
+            "code": 0,
+            "data": {
+                "room_ban_status": "1",
+                "room_ban_recover_time": null,
+                "live_permission_status": "unavailable",
+                "traffic_permission_status": 1.5,
+                "traffic_permission_recover_time": "1760086400",
+                "head_img": ""
+            }
+        });
+
+        let diag = parse_bili_account_diagnostics(&res).expect("parse diagnostics");
+        assert_eq!(
+            diag.room_ban.status,
+            Some(1),
+            "numeric strings are accepted"
+        );
+        assert_eq!(diag.room_ban.recover_time, None, "null stays unknown");
+        assert_eq!(diag.live_permission.status, None, "garbage stays unknown");
+        assert_eq!(diag.cover_permission.status, None, "missing stays unknown");
+        assert_eq!(diag.cover_permission.recover_time, None);
+        assert_eq!(
+            diag.traffic_permission.status, None,
+            "floats are not counts"
+        );
+        assert_eq!(diag.traffic_permission.recover_time, Some(1760086400));
+        assert_eq!(diag.head_img, None);
+    }
+
+    #[test]
+    fn unknown_permission_lines_serialize_as_empty_objects() {
+        let line = serde_json::to_value(BiliPermissionLine::default()).expect("serialize");
+        assert_eq!(line, serde_json::json!({}));
+        let known = serde_json::to_value(BiliPermissionLine {
+            status: Some(0),
+            recover_time: Some(0),
+        })
+        .expect("serialize");
+        assert_eq!(known, serde_json::json!({"status": 0, "recover_time": 0}));
+    }
+
+    #[test]
+    fn parse_bili_account_diagnostics_rejects_nonzero_code_and_missing_data() {
+        let expired = serde_json::json!({"code": -101, "message": "账号未登录"});
+        let error = parse_bili_account_diagnostics(&expired).expect_err("reject -101");
+        assert!(error.contains("错误码 -101"), "{error}");
+
+        let empty = serde_json::json!({"code": 0});
+        assert!(parse_bili_account_diagnostics(&empty).is_err());
+    }
+
+    #[test]
+    fn parse_bili_nav_identity_keeps_name_and_avatar_only() {
+        let res = serde_json::json!({
+            "code": 0,
+            "data": { "uname": "示例账号", "face": "https://i0.hdslb.com/bfs/face/nav.jpg", "follower": 12345 }
+        });
+
+        let identity = parse_bili_nav_identity(&res);
+        assert_eq!(identity.uname.as_deref(), Some("示例账号"));
+        assert_eq!(
+            identity.face.as_deref(),
+            Some("https://i0.hdslb.com/bfs/face/nav.jpg")
+        );
+        assert_eq!(identity.follower, None, "follower comes from nav/stat");
+
+        let anonymous = parse_bili_nav_identity(&serde_json::json!({"code": -101}));
+        assert_eq!(anonymous, BiliProfileIdentity::default());
+        let empty =
+            parse_bili_nav_identity(&serde_json::json!({"data": {"uname": "", "face": ""}}));
+        assert_eq!(empty, BiliProfileIdentity::default());
     }
 
     #[test]

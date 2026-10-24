@@ -501,13 +501,61 @@ const PLATFORM_NAME = { YT: 'YouTube', TW: 'Twitch', NC: 'Niconico' };
 export function platformKey(code) { return PLATFORM_KEY[code] || 'niconico'; }
 export function platformName(code) { return PLATFORM_NAME[code] || String(code || DASH); }
 
-// Failure-reason labels (W5 推流可靠性).
+// Failure-reason labels (W5 推流可靠性). The keys are the classes the backend
+// actually stores: `native_diagnostic_class` (src/plugins/ffmpeg.rs) writes
+// ffmpeg's native class words plus `HTTP {code}`, and a run without a recorded
+// diagnostic stores `unknown`. The older spec-style codes stay as aliases so a
+// class and its alias always resolve to the *same* copy — `reasonRows` merges
+// by label, and two different strings must never produce two identical rows.
 const REASON_LABEL = {
-  connection_reset: '连接被重置', low_speed: '推流速度过低', stats_stalled: '统计停止更新', timestamp_frozen: '时间戳冻结',
-  http_403: 'HTTP 403', bili_warning: 'B站 房间警告', bili_cut_off: 'B站 切断直播', start_failed: '开播失败',
-  failover: '节点故障转移', api_unavailable: '外部 API 不可用',
+  'broken pipe': '推流管道中断', 'conversion failed': '转码失败', 'connection reset': '连接被重置',
+  'connection refused': '连接被拒绝', timeout: '连接超时', 'invalid data': '数据无效',
+  'end of file': '数据流提前结束', 'permission denied': '权限不足', 'invalid argument': '参数无效',
+  'input/output error': '输入/输出错误', 'no route to host': '主机不可达', 'no space left on device': '磁盘空间不足',
+  'protocol not found': '协议不支持', unknown: '未记录原因',
+  // Aliases (older spec codes and stuck reasons) with identical copy.
+  connection_reset: '连接被重置', low_speed: '推流速度过低', stats_stalled: '统计停止更新',
+  timestamp_frozen: '时间戳冻结', http_403: 'B站 返回 HTTP 403', bili_warning: 'B站 房间警告',
+  bili_cut_off: 'B站 切断直播', start_failed: '开播失败', failover: '节点故障转移',
+  api_unavailable: '外部 API 不可用',
 };
-export function reasonLabel(cls) { return REASON_LABEL[cls] || '其他'; }
+/** Longest reason list before the rest folds into one `其他 N 类` row. */
+export const REASON_MAX = 5;
+export function reasonLabel(cls) {
+  if (typeof cls !== 'string' || !cls.trim()) return '其他原因';
+  const key = cls.trim();
+  if (REASON_LABEL[key]) return REASON_LABEL[key];
+  const http = /^HTTP (\d{3})$/.exec(key);
+  if (http) return `B站 返回 HTTP ${http[1]}`;
+  return REASON_LABEL[key.toLowerCase()] || '其他原因';
+}
+/**
+ * Fold the backend's failure reasons into display rows: map each class to its
+ * copy, merge rows that share a label (the duplicate-其他 defect), sort by
+ * count and bound the list with an `其他 N 类` tail. `share` is the fraction of
+ * the range's counted failures, so the row copy, the bar width and the caption
+ * total all read the same scale.
+ */
+export function reasonRows(reasons, max = REASON_MAX) {
+  const merged = new Map();
+  for (const reason of Array.isArray(reasons) ? reasons : []) {
+    const count = Number(reason?.count);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    const label = reasonLabel(reason?.class);
+    merged.set(label, (merged.get(label) || 0) + count);
+  }
+  const sorted = [...merged].map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, 'zh-Hans-CN'));
+  const total = sorted.reduce((sum, row) => sum + row.count, 0);
+  const share = count => (total > 0 ? count / total : 0);
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : REASON_MAX;
+  if (sorted.length <= limit) return { total, items: sorted.map(row => ({ ...row, share: share(row.count) })) };
+  const items = sorted.slice(0, limit).map(row => ({ ...row, share: share(row.count) }));
+  const rest = sorted.slice(limit);
+  const restCount = rest.reduce((sum, row) => sum + row.count, 0);
+  items.push({ label: `其他 ${rest.length} 类`, count: restCount, share: share(restCount), tail: true });
+  return { total, items };
+}
 
 // 结束原因 (单场详情). Codes from design.md §5.4 (SessionGuard mapping) and
 // §5.5 (crash close); wording from webui-design.md W5 推流可靠性 terms
@@ -623,4 +671,256 @@ export function isolatedPointIndices(values = []) {
     if (Number.isFinite(values[i]) && !Number.isFinite(values[i - 1]) && !Number.isFinite(values[i + 1])) indices.push(i);
   }
   return indices.length ? indices : null;
+}
+
+/**
+ * Clipped relay seconds: the one duration definition shared by the headline
+ * KPI and the 时长与排行 panel. An unknown end counts as `range.to`.
+ */
+export function relaySecs(session, range) {
+  const started = Number(session?.started_at);
+  if (!Number.isFinite(started)) return 0;
+  const ended = Number.isFinite(session?.ended_at) ? session.ended_at : range.to;
+  return Math.max(0, Math.min(range.to, ended) - Math.max(range.from, started));
+}
+
+/** Channel share key, mirrored by `channel_share_key` in `history/query.rs`. */
+export function channelShareKey(session) {
+  return `${session?.platform || ''}:${session?.channel_id || session?.channel_name || ''}`;
+}
+
+/** Area share key: the recorded area id, or `unknown` when it has none. */
+export function areaShareKey(session) {
+  return session?.area_v2 != null ? String(session.area_v2) : 'unknown';
+}
+
+/**
+ * Per-broadcast audience totals split across the groups a 场 carried. A
+ * single-segment 场 is exact; a multi-segment 场 is apportioned by its in-range
+ * relay seconds and flagged `estimated`. Keys come from `keyOf(segment)`.
+ */
+export function activityRank(broadcasts, field, keyOf, range) {
+  const rows = new Map();
+  const add = (key, value, estimated) => {
+    const row = rows.get(key) || { value: 0, estimated: false };
+    row.value += value;
+    row.estimated = row.estimated || estimated;
+    rows.set(key, row);
+  };
+  for (const broadcast of broadcasts || []) {
+    const total = Number(broadcast?.bili?.[field]);
+    if (!Number.isFinite(total) || total <= 0) continue;
+    const segments = broadcast.segments || [];
+    if (!segments.length) continue;
+    if (segments.length === 1) {
+      if (relaySecs(segments[0], range) > 0) add(keyOf(segments[0]), total, false);
+      continue;
+    }
+    const secs = segments.map(segment => relaySecs(segment, range));
+    const sum = secs.reduce((n, seconds) => n + seconds, 0);
+    if (sum <= 0) continue;
+    segments.forEach((segment, i) => add(keyOf(segment), (total * secs[i]) / sum, true));
+  }
+  return rows;
+}
+
+/** Sorted, capped rows over an [`activityRank`] Map. */
+export function rankRows(rank, max = 6) {
+  return [...rank.entries()]
+    .map(([key, row]) => ({ key, value: row.value, estimated: row.estimated }))
+    .filter(row => row.value > 0)
+    .sort((a, b) => b.value - a.value)
+    .slice(0, max);
+}
+
+/**
+ * Denominator of a rank share: the sum of every positive value in an
+ * [`activityRank`] Map, so a row's percentage stays true to the whole column
+ * even when only the top rows are rendered.
+ */
+export function rankTotal(rank) {
+  let total = 0;
+  for (const row of rank instanceof Map ? rank.values() : []) {
+    const value = Number(row?.value);
+    if (Number.isFinite(value) && value > 0) total += value;
+  }
+  return total;
+}
+
+/**
+ * Top `max` share rows plus one `其他 N 项` tail as treemap inputs with a
+ * `share` fraction summing to 1. Empty input returns an empty list.
+ */
+export function treemapRows(shares, max = 9) {
+  const rows = (shares || []).filter(share => Number(share?.seconds) > 0);
+  const total = rows.reduce((n, share) => n + Number(share.seconds), 0);
+  if (!total) return [];
+  const sorted = [...rows].sort((a, b) => Number(b.seconds) - Number(a.seconds));
+  const out = sorted.slice(0, max).map(share => ({
+    label: share.label,
+    platform: share.platform,
+    seconds: Number(share.seconds),
+    share: Number(share.seconds) / total,
+  }));
+  const rest = sorted.slice(max);
+  if (rest.length) {
+    const seconds = rest.reduce((n, share) => n + Number(share.seconds), 0);
+    out.push({ label: `其他 ${rest.length} 项`, tail: true, seconds, share: seconds / total });
+  }
+  return out;
+}
+
+/**
+ * Squarified treemap. `rows` carry `share` fractions (largest first); returns
+ * `{ ...row, x, y, w, h }` tiles covering the `width × height` box.
+ */
+export function treemapTiles(rows, width = 100, height = 100) {
+  const items = (rows || []).filter(row => row.share > 0);
+  const tiles = [];
+  if (!items.length || !(width > 0) || !(height > 0)) return tiles;
+  const total = items.reduce((n, row) => n + row.share, 0);
+  if (!(total > 0)) return tiles;
+  // Layout areas, not shares: the aspect-ratio test compares areas against a
+  // side length, so both must use the same unit.
+  const areas = items.map(row => (row.share / total) * width * height);
+  const worst = (strip, side) => {
+    const sum = strip.reduce((n, a) => n + a, 0);
+    return Math.max(
+      (side * side * Math.max(...strip)) / (sum * sum),
+      (sum * sum) / (side * side * Math.min(...strip)),
+    );
+  };
+  let x = 0, y = 0, w = width, h = height, i = 0;
+  while (i < items.length && w > 0 && h > 0) {
+    const strip = [areas[i]];
+    let j = i + 1;
+    while (j < items.length && worst([...strip, areas[j]], Math.min(w, h)) <= worst(strip, Math.min(w, h))) {
+      strip.push(areas[j]);
+      j++;
+    }
+    const area = strip.reduce((n, a) => n + a, 0);
+    if (w >= h) {
+      const tw = area / h;
+      let ty = y;
+      for (let k = i; k < j; k++) {
+        const th = areas[k] / tw;
+        tiles.push({ ...items[k], x, y: ty, w: tw, h: th });
+        ty += th;
+      }
+      x += tw;
+      w -= tw;
+    } else {
+      const th = area / w;
+      let tx = x;
+      for (let k = i; k < j; k++) {
+        const tw = areas[k] / th;
+        tiles.push({ ...items[k], x: tx, y, w: tw, h: th });
+        tx += tw;
+      }
+      y += th;
+      h -= th;
+    }
+    i = j;
+  }
+  return tiles;
+}
+
+/**
+ * Ring slice geometry for share rows (largest first). Each slice carries a
+ * `stroke-dasharray` pair and a negative `stroke-dashoffset` in the 0–100
+ * `pathLength` units of the ring, so the arcs chain end to end without any
+ * circumference maths at the call site.
+ */
+export function ringSlices(rows) {
+  const items = (rows || []).filter(row => Number(row?.share) > 0);
+  const total = items.reduce((n, row) => n + Number(row.share), 0);
+  if (!(total > 0)) return [];
+  let offset = 0;
+  return items.map(row => {
+    const percent = (Number(row.share) / total) * 100;
+    const slice = {
+      ...row,
+      percent,
+      dash: `${percent.toFixed(4)} ${(100 - percent).toFixed(4)}`,
+      offset: offset ? `-${offset.toFixed(4)}` : '0',
+    };
+    offset += percent;
+    return slice;
+  });
+}
+
+/**
+ * Pixel span of a broadcast band inside a uPlot bounding box, clamped to the
+ * plot area and null when the range is invisible. `toPos` maps a timestamp to
+ * a pixel; the analytics x scale counts Unix seconds, never milliseconds.
+ */
+export function bandRange(from, to, bbox, toPos) {
+  const left = Math.max(bbox.left, toPos(from));
+  const right = Math.min(bbox.left + bbox.width, toPos(to));
+  return Number.isFinite(left) && Number.isFinite(right) && left < right ? { left, right } : null;
+}
+
+/** Area label: the backend name wins, otherwise the canonical fallback. */
+export function areaLabel(areaV2, resolved) {
+  if (resolved) return resolved;
+  if (areaV2 != null && areaV2 !== '' && Number.isFinite(Number(areaV2))) return `未知分区 (${areaV2})`;
+  return '未知分区';
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard text equivalents for the compact panels and the cached-refresh
+// guard (10-23-analytics-compact-stable). Pure: the DOM module only formats.
+// ---------------------------------------------------------------------------
+
+/** The one vocabulary for a strip cell state: the legend and every cell name. */
+const STRIP_STATE_LABEL = Object.freeze({ live: '转播中', warn: '重连', fail: '异常中断', idle: '源未开播', gap: '未记录' });
+export function stripStateLabel(state) {
+  return STRIP_STATE_LABEL[state] || String(state || DASH);
+}
+
+/** Accessible name of one hit cell: which channel, which state, when. */
+export function stripCellName(channel, state, clock) {
+  return `${channel || DASH} · ${stripStateLabel(state)} · ${clock}`;
+}
+
+/** The scroll region's own name: the channel count is the only number it needs. */
+export function stripScrollLabel(channels) {
+  return `转播状态列表，共 ${formatCount(channels)} 个频道，可用方向键滚动`;
+}
+
+/** Per-channel text equivalent of the strip: the role="group" container's name. */
+export function stripChannelSummary(name, platform, uptime, failures) {
+  const trouble = Number(failures) > 0 ? `异常 ${formatCount(failures)} 次` : '无异常';
+  return `${name || DASH}，${platform}：可用率 ${formatPercent(uptime)}，${trouble}`;
+}
+
+/** 推流时长 figure: the range total and the peak bucket with its date. */
+export function hoursFigureSummary(buckets) {
+  const list = Array.isArray(buckets) ? buckets : [];
+  const totalOf = bucket => ['YT', 'TW', 'NC']
+    .reduce((n, code) => n + (Number(bucket?.live_secs?.[code]) || 0), 0);
+  const total = list.reduce((n, bucket) => n + totalOf(bucket), 0);
+  // No data is no figure: an empty chart keeps its empty state and no name.
+  if (!(total > 0)) return '';
+  const peak = list.reduce((best, bucket) => (totalOf(bucket) > totalOf(best) ? bucket : best), list[0]);
+  const at = isNum(peak?.start) ? `（${formatMonthDay(peak.start)}）` : '';
+  return `本范围共 ${formatHours(total)} 小时，峰值 ${formatHours(totalOf(peak))} 小时${at}`;
+}
+
+/** 开播日历 figure: the weeks shown, the days with records and with failures. */
+export function calendarFigureSummary(days, pad = 0) {
+  const list = Array.isArray(days) ? days : [];
+  if (!list.length) return '';
+  const recorded = list.filter(day => (Number(day?.live_secs) || 0) > 0).length;
+  const failed = list.filter(day => (Number(day?.failures) || 0) > 0).length;
+  return `近 ${formatCount(Math.ceil((list.length + pad) / 7))} 周 ${formatCount(recorded)} 天有记录，${formatCount(failed)} 天异常`;
+}
+
+/**
+ * Key that ties a payload to the range it was fetched for. Panels compare it
+ * before they read a payload back out of `view`, so a stats paint that lands
+ * before the sessions paint cannot repaint a panel from another range.
+ */
+export function rangeKey(range) {
+  return isNum(range?.from) && isNum(range?.to) ? `${range.from}:${range.to}` : '';
 }

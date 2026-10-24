@@ -16,10 +16,13 @@ const MISSING = [{ node_id: 'sg-3', reason: 'timeout', detail: 'no response in 3
 
 const DAY = 86400;
 const PLATFORMS = ['YT', 'TW', 'NC'];
+// area_v2 / area_name mirror what `history::query::item()` resolves per row
+// (the id from the session, the name from areas.json). The 时长与排行 分区
+// map and 分区 rankings read these, so every fixture channel carries them.
 const CHANNELS = [
-  { platform: 'YT', channel_id: 'UC1111111111111111111111', channel_name: '示例频道 001' },
-  { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' },
-  { platform: 'YT', channel_id: 'UC3333333333333333333333', channel_name: '示例频道 003' },
+  { platform: 'YT', channel_id: 'UC1111111111111111111111', channel_name: '示例频道 001', area_v2: 80, area_name: '吃鸡行动' },
+  { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002', area_v2: 86, area_name: '英雄联盟' },
+  { platform: 'YT', channel_id: 'UC3333333333333333333333', channel_name: '示例频道 003', area_v2: 87, area_name: '守望先锋' },
 ];
 
 function rng(seed) {
@@ -41,6 +44,31 @@ export function historyStatus(mode, now) {
     retention: RETENTION, recorder: 'primary',
   };
 }
+
+// Mirrors the classes `native_diagnostic_class` (src/plugins/ffmpeg.rs) can
+// store: ffmpeg's native class words, plus `unknown` when a failed run left no
+// diagnostic. The counts always add up to `counted_failures`, so the panel's
+// caption total and its percentages stay consistent with the 异常退出 row.
+function failureReasons(failures) {
+  if (!failures) return [];
+  const unknown = failures >= 2 ? Math.max(1, Math.round(failures * 0.25)) : 0;
+  return [
+    ...(unknown ? [{ class: 'unknown', count: unknown }] : []),
+    { class: 'broken pipe', count: failures - unknown },
+  ];
+}
+
+// The 近事件 title the backend renders for a notify key
+// (`notify::labels::event_label`, src/notify/labels.rs). Keep the two in step:
+// webui/tests/analytics.test.mjs asserts these pairs against the Rust source.
+export const NOTIFY_LABEL = {
+  'bili.live_start': 'B站开播',
+  'bili.live_end': 'B站下播',
+  'bili.live_switch:1': 'B站线路切换（第 1 次）',
+  'stream.live': '关注频道开播',
+  'cluster.failover': '节点故障转移',
+};
+export function notifyTitle(key) { return `QQ 通知已送达：${NOTIFY_LABEL[key] || `未知通知（${key}）`}`; }
 
 // Two sessions a day, the latest still live. Unix seconds throughout.
 function allSessions(now) {
@@ -157,6 +185,31 @@ function kpis(list, from, to) {
   };
 }
 
+// Range duration shares, mirroring `relay_shares()` in src/history/query.rs:
+// the same clipped overlap as kpis(), channel key `{platform}:{channel_id ||
+// channel_name}`, area key = area_v2 or `unknown`, label from area_name with
+// the canonical `未知分区 (id)` / `未知分区` fallback. Σ channel seconds and
+// Σ area seconds both equal kpis.live_secs for the same range.
+function relayShares(list, from, to) {
+  const channels = new Map();
+  const areas = new Map();
+  for (const s of list) {
+    const seconds = Math.max(0, Math.min(to, s.ended_at ?? to) - Math.max(from, s.started_at));
+    if (seconds <= 0) continue;
+    const ck = `${s.platform}:${s.channel_id || s.channel_name}`;
+    const channel = channels.get(ck);
+    if (channel) channel.seconds += seconds;
+    else channels.set(ck, { key: ck, label: s.channel_name || s.channel_id, platform: s.platform, seconds });
+    const ak = s.area_v2 != null ? String(s.area_v2) : 'unknown';
+    const area = areas.get(ak);
+    if (area) area.seconds += seconds;
+    else areas.set(ak, { key: ak, label: s.area_name || (s.area_v2 != null ? `未知分区 (${s.area_v2})` : '未知分区'), seconds });
+  }
+  // BTreeMap order on the backend is key order; area rows carry no platform.
+  const rows = map => [...map.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { channel_shares: rows(channels), area_shares: rows(areas) };
+}
+
 function summary(q, now, partial) {
   const { from, to } = q;
   const size = { hour: 3600, '6h': 6 * 3600, day: DAY }[q.bucket] || 3600;
@@ -181,14 +234,18 @@ function summary(q, now, partial) {
     })
     : [];
   const k = kpis(inRange, from, to);
+  const shares = relayShares(inRange, from, to);
   return {
     buckets, kpis: k, prev_kpis: kpis(prev, from - span, from), calendar,
-    reliability: { clean: inRange.length - k.failures, counted_failures: k.failures, planned: 1, reasons: k.failures ? [{ class: 'source_eof', count: k.failures }] : [] },
+    reliability: { clean: inRange.length - k.failures, counted_failures: k.failures, planned: 1, reasons: failureReasons(k.failures) },
     per_node: [
       { node_id: 'local', live_secs: Math.round(k.live_secs * 0.8), failures: k.failures, down_secs: 0, last_seen_at: now },
       { node_id: 'tokyo-1', live_secs: Math.round(k.live_secs * 0.2), failures: 0, down_secs: 600, last_seen_at: now - 3 },
     ],
     coverage: { from: now - 21 * DAY, per_node: { local: now - 21 * DAY, 'tokyo-1': now - 10 * DAY } },
+    // serde `skip_serializing_if = "Vec::is_empty"`: absent, never `[]`.
+    ...(shares.channel_shares.length ? { channel_shares: shares.channel_shares } : {}),
+    ...(shares.area_shares.length ? { area_shares: shares.area_shares } : {}),
     missing_nodes: partial ? MISSING : [],
   };
 }
@@ -227,11 +284,15 @@ function eventsResponse(q, now, partial) {
     if (s.ended_at) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.ended_at, node: s.node, kind: 'stream.ended', session_id: s.id, title: `转播结束：${s.channel_name}`, detail: `时长 ${Math.round(s.duration_secs / 60)} 分钟`, severity: 'info' });
     for (const [a, , kind] of s.gaps) {
       items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: a, node: s.node, kind: kind === 'failed' ? 'stream.failed' : 'stream.reconnecting', title: kind === 'failed' ? `转播失败：${s.channel_name}` : `重新连接：${s.channel_name}`, detail: 'ffmpeg 退出（示例）', severity: kind === 'failed' ? 'error' : 'warn' });
-      if (kind === 'failed') items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: a + 5, node: s.node, kind: 'notify.sent', title: `QQ 告警已送达：转播失败 ${s.channel_name}`, detail: '', severity: 'info' });
     }
     items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.started_at, node: s.node, kind: 'stream.started', title: `开始转播：${s.channel_name}`, detail: s.title, severity: 'info' });
+    // Ledger-side QQ sends, titled exactly as the backend renders them.
+    items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.started_at + 4, node: s.node, kind: 'notify.sent', title: notifyTitle('stream.live'), detail: '', severity: 'info' });
+    if (s.restarts > 1 || s.failures > 0) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: (s.gaps[0]?.[0] ?? s.started_at) + 6, node: s.node, kind: 'notify.sent', title: notifyTitle('bili.live_switch:1'), detail: '', severity: 'info' });
+    if (s.ended_at) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.ended_at + 4, node: s.node, kind: 'notify.sent', title: notifyTitle('bili.live_end'), detail: '', severity: 'info' });
   }
   items.push({ id: sid('tokyo-1', id++), eid: `ev-${id}`, at: now - 2 * DAY, node: 'tokyo-1', kind: 'cluster.failover', title: '故障转移 · local → tokyo-1', detail: 'local 心跳超时 20 秒（示例）', severity: 'warn' });
+  items.push({ id: sid('tokyo-1', id++), eid: `ev-${id}`, at: now - 2 * DAY + 5, node: 'tokyo-1', kind: 'notify.sent', title: notifyTitle('cluster.failover'), detail: '', severity: 'info' });
   const kinds = q.kind ? q.kind.split(',') : null;
   const list = items
     .filter(e => e.at >= q.from && e.at <= q.to && (!kinds || kinds.some(k => e.kind === k || e.kind.startsWith(`${k}.`))))

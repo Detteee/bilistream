@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::plugins::bilibili::{BiliLiveStatus, BiliRoomLock};
+use crate::plugins::bilibili::{
+    BiliAccountDiagnostics, BiliLiveStatus, BiliProfileIdentity, BiliRoomLock,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct StatusData {
@@ -85,6 +87,34 @@ pub struct BiliStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_cache_bitrate_history: Vec<f32>,
     pub enable_danmaku_command: bool,
+    /// Account identity (uname, face, follower) from the Bilibili profile.
+    /// Absent when credentials are missing or the upstream call failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identity: Option<BiliProfileIdentity>,
+    /// Account-level diagnostics from `GetAccountDiagnostics`.
+    /// Absent when credentials are missing or the upstream call failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_diagnostics: Option<BiliAccountDiagnostics>,
+    /// Outcome of the last account read per source. Always serialized so the
+    /// UI can tell "nothing to read" from "the read failed" instead of
+    /// hiding the rows.
+    #[serde(default)]
+    pub account_identity_state: BiliAccountSourceState,
+    #[serde(default)]
+    pub account_diagnostics_state: BiliAccountSourceState,
+}
+
+/// Outcome of the last account read for one source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BiliAccountSourceState {
+    /// No credentials configured, or nothing attempted yet.
+    #[default]
+    Unavailable,
+    /// The upstream call succeeded; the payload may still omit single fields.
+    Ok,
+    /// The upstream call failed (network, expired login, malformed response).
+    RequestFailed,
 }
 
 pub(crate) fn is_false(value: &bool) -> bool {
@@ -129,6 +159,14 @@ impl BiliStatus {
         self.hls_cache_active = network.hls_cache_active;
         self.stream_bitrate_history = network.stream_bitrate_history;
         self.stream_cache_bitrate_history = network.stream_cache_bitrate_history;
+    }
+
+    pub fn apply_account_identity(&mut self, identity: BiliProfileIdentity) {
+        self.account_identity = Some(identity);
+    }
+
+    pub fn apply_account_diagnostics(&mut self, diagnostics: BiliAccountDiagnostics) {
+        self.account_diagnostics = Some(diagnostics);
     }
 }
 

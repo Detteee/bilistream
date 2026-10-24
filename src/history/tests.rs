@@ -1713,6 +1713,7 @@ async fn cluster_scope_merges_peers_and_reports_missing_nodes() {
     let peer_page = query::SessionsPage {
         items: vec![query::SessionItem {
             area_v2: None,
+            area_name: None,
             id: "tokyo-1:1:1".into(),
             eid: "tokyo-1:1:1".into(),
             node: "tokyo-1".into(),
@@ -3323,6 +3324,111 @@ fn live_totals_from_a_28a20792_peer_merge_by_their_stated_source() {
     let live = &merged.kpis.lives["live:synthetic"];
     assert_eq!(live.watched, Some(650), "the newer sample wins");
     assert_eq!(live.watched_source.as_deref(), Some("sample"));
+}
+
+#[test]
+fn summary_shares_follow_the_kpi_overlap_and_ship_in_the_payload() {
+    let (mut w, _) = writer("shares");
+    let start =
+        |seq: u64, at: i64, platform: &'static str, id: &str, name: &str, area: u64| Event {
+            at: at as u64,
+            kind: EventKind::SessionStarted {
+                area_v2: Some(area),
+                room: 1,
+                seq,
+                platform,
+                channel_id: id.into(),
+                channel_name: name.into(),
+                title: None,
+                live_key: None,
+                source_id: None,
+            },
+        };
+    for (seq, start_at, end_at, platform, id, name, area) in [
+        (1u64, T0, T0 + 600, "YT", "UC1", "示例一", 235u64),
+        (2, T0 + 700, T0 + 1000, "YT", "UC1", "示例一", 235),
+        (3, T0 + 200, T0 + 500, "TW", "tw1", "示例二", 371),
+    ] {
+        w.apply(&start(seq, start_at, platform, id, name, area))
+            .unwrap();
+        w.apply(&ev(
+            start_at,
+            EventKind::FfmpegStarted { seq, run: seq * 10 },
+        ))
+        .unwrap();
+        end(&mut w, seq, end_at, EndReason::SourceEnded);
+    }
+
+    let parts = query::summary(&w.conn, &q(T0 + 100, T0 + 900), "local", T0 + 1000).unwrap();
+    assert_eq!(parts.kpis.live_secs, 1000, "500 + 200 + 300 clipped");
+    let row = |rows: &[query::ShareParts], key: &str| rows.iter().find(|r| r.key == key).cloned();
+    let channel = row(&parts.channel_shares, "YT:UC1").expect("YT:UC1 share");
+    assert_eq!(channel.seconds, 700);
+    assert_eq!(channel.label, "示例一");
+    assert_eq!(channel.platform.as_deref(), Some("YT"));
+    assert_eq!(row(&parts.channel_shares, "TW:tw1").unwrap().seconds, 300);
+    assert_eq!(
+        parts.channel_shares.iter().map(|r| r.seconds).sum::<i64>(),
+        parts.kpis.live_secs
+    );
+
+    let area = row(&parts.area_shares, "235").expect("area 235 share");
+    assert_eq!(area.seconds, 700);
+    assert_eq!(
+        area.label,
+        crate::plugins::area_name(235).unwrap_or_else(|| "未知分区 (235)".into())
+    );
+    assert!(parts.area_shares.iter().all(|r| r.platform.is_none()));
+    assert_eq!(row(&parts.area_shares, "371").unwrap().seconds, 300);
+    assert_eq!(
+        parts.area_shares.iter().map(|r| r.seconds).sum::<i64>(),
+        parts.kpis.live_secs
+    );
+
+    let out = query::render_summary(&parts, &[]);
+    let shipped = |name: &str, key: &str, seconds: i64| {
+        out[name]
+            .as_array()
+            .expect(name)
+            .iter()
+            .any(|r| r["key"] == key && r["seconds"] == seconds)
+    };
+    assert!(shipped("channel_shares", "YT:UC1", 700));
+    assert!(shipped("area_shares", "371", 300));
+}
+
+#[test]
+fn merged_summary_sums_shares_and_keeps_the_label() {
+    let share = |key: &str, label: &str, seconds: i64| query::ShareParts {
+        key: key.into(),
+        label: label.into(),
+        platform: None,
+        seconds,
+    };
+    let mut a = query::SummaryParts {
+        source: Some("a".into()),
+        ..Default::default()
+    };
+    a.channel_shares = vec![share("YT:UC1", "示例一", 60), share("TW:tw1", "", 30)];
+    let mut b = query::SummaryParts {
+        source: Some("b".into()),
+        ..Default::default()
+    };
+    b.channel_shares = vec![share("YT:UC1", "", 40), share("TW:tw1", "示例二", 10)];
+
+    let merged = query::merge_summary(vec![a, b]);
+    let row = |key: &str| {
+        merged
+            .channel_shares
+            .iter()
+            .find(|r| r.key == key)
+            .cloned()
+            .expect(key)
+    };
+    assert_eq!(row("YT:UC1").seconds, 100);
+    assert_eq!(row("YT:UC1").label, "示例一");
+    assert_eq!(row("TW:tw1").seconds, 40);
+    assert_eq!(row("TW:tw1").label, "示例二");
 }
 
 // ------------------------------------------- cutoff-reason (PRD R2/R5)

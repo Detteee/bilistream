@@ -220,6 +220,9 @@ test('node availability uses recorded coverage and leaves zero or unknown covera
     prefs: { scope: '' }, moduleEl: () => ({}), $: () => element('select'), el: element,
     Option: function (name, value) { return { name, value }; },
     setBody: (_name, body) => rendered.push(body), markLoaded() {},
+    // The signature guard is a plain "did the payload move" predicate; every
+    // paint here is meant to land, so the double always says changed.
+    paintChanged: () => true,
   });
   const rows = rendered[0].children[0].children[1].children;
   assert.deepEqual(rows.map(row => row.children[2].textContent), [format.formatPercent(0.9), format.DASH, format.DASH, format.DASH]);
@@ -265,6 +268,7 @@ function refreshHarness(getJson, statusScope = '') {
     scopeParam: () => statusScope ? { scope: statusScope } : {},
     eventParams: r => ({ from: r.from, to: r.to, ...(statusScope ? { scope: statusScope } : {}) }),
     setLoading() {}, restoreOrder() {}, resetRetention() {}, applyRetention() {},
+    paintChanged: () => true, setPending() {}, clearPending() {},
     showNotice: (text, tone) => { painted.notices.push({ text, tone }); },
     applyMissing: missing => { painted.missing = missing; },
     setError: (key, error) => { painted.errors.push({ key, message: error.message }); },

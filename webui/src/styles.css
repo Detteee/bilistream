@@ -2351,6 +2351,24 @@ details.setup-platform-card { display: block; }
 }
 
 .platform-session-settings { grid-column: 1 / -1; display: grid; gap: .75rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+/* Bilibili account diagnostics: one readable state per permission row. */
+/* The header control and the overview card jump here: keep the heading clear of
+   the sticky app and tab bars (same offset the notify settings pages use). */
+#settings-bili-account {
+  scroll-margin-top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4));
+}
+.settings-subheading { margin: 0; color: var(--text-dim); font-size: var(--fs-sm); font-weight: 600; }
+.settings-subheading:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+#settings-bili-account .info-row[data-state="restricted"] .info-value { color: var(--warn); }
+#settings-bili-account .info-row[data-state="missing"] .info-value,
+#settings-bili-account .info-row[data-state="unavailable"] .info-value,
+#settings-bili-account .info-row[data-state="request-failed"] .info-value { color: var(--text-mute); }
+#bili-diag-traffic-note { margin: 0; }
+/* The header account control is a button now: opt out of the global button
+   box and keep the pill look it always had. */
+button.account-badge { min-height: 0; padding: 0 var(--sp-2); cursor: pointer; }
+button.account-badge:hover { background: var(--surface-4); }
+button.account-badge:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .session-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem 2rem; }
 /* Password buttons follow a field grid, not a control group with its own gap. */
 .panel-security-actions { margin: var(--sp-4) 0 var(--sp-2); gap: var(--sp-3); }
@@ -3383,12 +3401,13 @@ html.light-theme .analytics {
 .analytics .analytics-hbars { display: grid; gap: var(--sp-2); list-style: none; }
 .analytics .analytics-hbar {
   display: grid;
-  grid-template-columns: minmax(0, 11rem) minmax(0, 1fr) 2.5rem;
+  grid-template-columns: minmax(0, 11rem) minmax(0, 1fr) minmax(5.5rem, auto);
   align-items: center;
   gap: var(--sp-3);
   font-size: var(--fs-sm);
 }
 .analytics .analytics-hbar-label { color: var(--text-dim); overflow-wrap: anywhere; }
+.analytics .analytics-hbar[data-tail] .analytics-hbar-label { color: var(--text-mute); }
 .analytics .analytics-hbar-track {
   height: 10px;
   border-radius: var(--r-pill);
@@ -3525,6 +3544,378 @@ html.light-theme .analytics {
 .analytics .analytics-strip-sum { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
 .analytics .analytics-legend .analytics-strip-cell { height: 10px; }
 
+/* 时长与排行: one share view per grouping (ring by default, treemap on the
+   toggle button) plus two rank columns; the marker sits at value/max on a
+   shared track. */
+.analytics .analytics-shares {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: var(--sp-4);
+}
+.analytics .analytics-share { --tone: var(--brand); min-width: 0; }
+.analytics .analytics-share[data-tone="teal"] { --tone: var(--teal); }
+.analytics .analytics-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+.analytics .analytics-share-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+}
+.analytics .analytics-share-view {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--text-mute);
+  cursor: pointer;
+}
+.analytics .analytics-share-view:hover { color: var(--text); border-color: var(--line-strong); }
+.analytics .analytics-share-view:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.analytics .analytics-share-view[aria-pressed="true"] { color: var(--brand); border-color: var(--brand); }
+.analytics .analytics-share-view svg { display: block; }
+.analytics .analytics-share-view rect { fill: currentColor; }
+.analytics .analytics-share-view circle { fill: none; stroke: currentColor; }
+
+/* Ring: arc shading repeats the rank order, the legend carries the numbers.
+   The share ring namespace is `analytics-share-*`; the reliability donut owns
+   `analytics-ring` (svg) and must stay untouched. */
+.analytics .analytics-share-ring {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-4);
+}
+.analytics .analytics-share-chart {
+  position: relative;
+  flex: 0 0 auto;
+  width: 132px;
+  height: 132px;
+}
+.analytics .analytics-share-chart svg { display: block; width: 100%; height: 100%; }
+.analytics .analytics-share-arc-track { fill: none; stroke: var(--surface-3); stroke-width: 4; }
+.analytics .analytics-share-arc {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tone) var(--mix, 40%), var(--surface-3));
+  stroke-width: 4;
+}
+.analytics .analytics-share-arc[data-active] { stroke-width: 6; }
+.analytics .analytics-share-arc--tail { stroke: var(--line-strong); }
+.analytics .analytics-share-center {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 1px;
+  color: var(--text);
+  text-align: center;
+  pointer-events: none;
+}
+.analytics .analytics-share-center b {
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+.analytics .analytics-share-center small { color: var(--text-mute); font-size: var(--fs-xs); }
+
+.analytics .analytics-share-legend {
+  flex: 1 1 190px;
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-sm);
+}
+.analytics .analytics-share-key { min-width: 0; }
+.analytics .analytics-share-key-btn {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 0;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.analytics .analytics-share-key-btn:hover,
+.analytics .analytics-share-key[data-active] .analytics-share-key-btn { background: var(--surface-2); }
+.analytics .analytics-share-key-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.analytics .analytics-share-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--tone) var(--mix, 40%), var(--surface-3));
+}
+.analytics .analytics-share-keybody { display: grid; gap: 1px; min-width: 0; }
+.analytics .analytics-share-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics .analytics-share-amount {
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.analytics .analytics-share-track {
+  display: block;
+  height: 3px;
+  margin-top: 1px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+.analytics .analytics-share-fill {
+  display: block;
+  width: var(--w, 0);
+  height: 100%;
+  background: color-mix(in srgb, var(--tone) var(--mix, 40%), var(--surface-3));
+}
+.analytics .analytics-share-pct {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* Fixed 2:1 box: a tile's share of the area is its share of the time. */
+.analytics .analytics-treemap {
+  position: relative;
+  aspect-ratio: 2 / 1;
+  overflow: hidden;
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+}
+
+.analytics .analytics-tile {
+  position: absolute;
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  min-width: 0;
+  padding: 4px 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--tone) var(--mix, 10%), var(--surface-3));
+  box-shadow: inset 0 0 0 1px var(--surface-2);
+}
+.analytics .analytics-tile--tail {
+  background: var(--surface-3);
+  box-shadow: none;
+  outline: 1px dashed var(--line-strong);
+  outline-offset: -1px;
+}
+.analytics .analytics-tile-name {
+  color: var(--text);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics .analytics-tile-value {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analytics .analytics-activity { margin-top: var(--sp-5); }
+.analytics .analytics-activity-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-1) var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+.analytics .analytics-note { color: var(--text-mute); font-size: var(--fs-xs); }
+
+/* Rank columns: index, name, one shared track, value. */
+.analytics .analytics-rank-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: var(--sp-5);
+}
+/* Tone is per column: the heatbar ramp and podium tier 1 both read it. */
+.analytics .analytics-rank-col { --tone: var(--brand); min-width: 0; }
+.analytics .analytics-rank-col[data-tone="teal"] { --tone: var(--teal); }
+.analytics .analytics-rank-title {
+  margin: 0 0 var(--sp-2);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+/* Top three: discrete tier colours, descending blocks, big share + raw value. */
+.analytics .analytics-podium {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+  gap: var(--sp-2);
+  height: 128px;
+  margin: 0 0 var(--sp-3);
+  padding: 0;
+  list-style: none;
+}
+.analytics .analytics-podium-slot {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 1px;
+  height: var(--h, 100%);
+  min-width: 0;
+  padding: var(--sp-2);
+  border-radius: var(--r-md) var(--r-md) var(--r-xs) var(--r-xs);
+  background: var(--tier, var(--brand));
+  color: var(--surface-1);
+}
+.analytics .analytics-podium-slot[data-tier="1"] { --tier: var(--brand); --h: 100%; }
+.analytics .analytics-podium-slot[data-tier="2"] { --tier: var(--teal); --h: 82%; }
+.analytics .analytics-podium-slot[data-tier="3"] { --tier: var(--warn); --h: 66%; }
+/* Apportioned podium: a hatch of the same ink, never a second signal colour. */
+.analytics .analytics-podium-slot[data-estimated] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0 5px,
+    color-mix(in srgb, var(--surface-1) 22%, transparent) 5px 10px
+  );
+}
+.analytics .analytics-podium-rank {
+  color: color-mix(in srgb, var(--surface-1) 78%, transparent);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.analytics .analytics-podium-name {
+  min-width: 0;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics .analytics-podium-share {
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+.analytics .analytics-podium-value {
+  color: color-mix(in srgb, var(--surface-1) 84%, transparent);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Fourth place and below: rank badge, name + value, gradient heatbar + share. */
+.analytics .analytics-rank-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.analytics .analytics-rank-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'idx name value'
+    'bar bar share';
+  align-items: center;
+  gap: 3px var(--sp-2);
+  font-size: var(--fs-sm);
+}
+.analytics .analytics-rank-idx {
+  grid-area: idx;
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.7em;
+  height: 1.7em;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.analytics .analytics-rank-name {
+  grid-area: name;
+  min-width: 0;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics .analytics-rank-value {
+  grid-area: value;
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.analytics .analytics-rank-bar {
+  position: relative;
+  grid-area: bar;
+  height: 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  overflow: hidden;
+}
+/* Threshold tick at half of the column maximum. */
+.analytics .analytics-rank-bar::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 50%;
+  width: 1px;
+  background: color-mix(in srgb, var(--text-mute) 45%, transparent);
+}
+.analytics .analytics-rank-fill {
+  display: block;
+  height: 100%;
+  width: calc(var(--t, 0) * 100%);
+  border-radius: inherit;
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--tone) 42%, var(--surface-3)),
+    color-mix(in srgb, var(--tone) 88%, var(--surface-3)) 70%,
+    var(--tone)
+  );
+}
+/* Apportioned value: the same tone hatched, so provenance needs no second colour. */
+.analytics .analytics-rank-item[data-estimated] .analytics-rank-fill {
+  background-image: repeating-linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--tone) 78%, var(--surface-3)) 0 4px,
+    color-mix(in srgb, var(--tone) 32%, var(--surface-3)) 4px 8px
+  );
+}
+.analytics .analytics-rank-share {
+  grid-area: share;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 /* "正在转播" value: dot + text without overlap. */
 .analytics .analytics-meta-value {
   display: inline-flex;
@@ -3659,6 +4050,7 @@ html.light-theme .analytics {
 .analytics .analytics-legend-line { width: 14px; height: 2px; border-radius: 1px; }
 .analytics .analytics-legend-band { height: 8px; opacity: 0.45; }
 .analytics .analytics-legend-mark { width: 14px; height: 0; border-top: 2px dashed var(--warn); }
+.analytics .analytics-legend-band-fill { width: 14px; height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--brand) 12%, transparent); }
 .analytics .analytics-detail-open { min-height: 44px; }
 .warning-hold-row .info-row-view {
   flex-wrap: wrap;

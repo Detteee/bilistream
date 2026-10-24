@@ -1,7 +1,61 @@
 use super::*;
 use crate::plugins::source_status::SourceStatus;
+use crate::webui::state::BiliAccountSourceState;
+use std::sync::Mutex;
+use std::time::Instant;
 
 pub(crate) static STATUS_REFRESH_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Account facts (profile, follower, permissions) change on the scale of
+/// minutes, so the status worker leans on a small TTL instead of calling
+/// Bilibili three times on every 15 s cycle.
+const ACCOUNT_OK_TTL: Duration = Duration::from_secs(10 * 60);
+const ACCOUNT_ERROR_TTL: Duration = Duration::from_secs(60);
+
+/// Last account refresh: `(dede_user_id, attempted_at, succeeded)`.
+static ACCOUNT_REFRESH: Mutex<Option<(String, Instant, bool)>> = Mutex::new(None);
+
+/// True when cached account facts should be replaced; records the attempt.
+/// A different `dede_user_id` is always due, so a credential edit lands at once.
+fn account_refresh_due(uid: &str) -> bool {
+    let mut refresh = ACCOUNT_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    account_refresh_due_at(&mut refresh, uid, Instant::now())
+}
+
+/// TTL decision for one attempt, split out so it can be tested without
+/// sleeping. `refresh` is the last attempt `(dede_user_id, attempted_at,
+/// succeeded)` and is replaced by the current one.
+fn account_refresh_due_at(
+    refresh: &mut Option<(String, Instant, bool)>,
+    uid: &str,
+    now: Instant,
+) -> bool {
+    if let Some((cached_uid, at, ok)) = refresh.as_ref() {
+        let ttl = if *ok {
+            ACCOUNT_OK_TTL
+        } else {
+            ACCOUNT_ERROR_TTL
+        };
+        if cached_uid == uid && now.duration_since(*at) < ttl {
+            return false;
+        }
+    }
+    *refresh = Some((uid.to_string(), now, false));
+    true
+}
+
+/// Marks the attempt admitted by [`account_refresh_due`] as successful.
+fn account_refresh_finished(ok: bool) {
+    let mut refresh = ACCOUNT_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    account_refresh_finished_at(&mut refresh, ok);
+}
+
+/// Records the outcome of the admitted attempt; the TTL then follows it.
+fn account_refresh_finished_at(refresh: &mut Option<(String, Instant, bool)>, ok: bool) {
+    if let Some((_, _, state)) = refresh.as_mut() {
+        *state = ok;
+    }
+}
 
 pub async fn refresh_status_cache_config() {
     if let Ok(cfg) = load_config().await {
@@ -148,6 +202,54 @@ pub(crate) async fn refresh_bilibili_status_cache_with_config(cfg: &Config) -> R
             }
         })
     });
+
+    // Account identity and diagnostics: best-effort, TTL-gated, never block
+    // the live status. A failure keeps the last good values for the next try
+    // but is reported as `request-failed`, so the UI can say so instead of
+    // showing nothing.
+    let credentials = &cfg.bililive.credentials;
+    if credentials.sessdata.trim().is_empty() {
+        crate::config::with_current_config(cfg, || {
+            update_status_cache_with(|status| {
+                status.bilibili.account_identity_state = BiliAccountSourceState::Unavailable;
+                status.bilibili.account_diagnostics_state = BiliAccountSourceState::Unavailable;
+            })
+        });
+    } else if account_refresh_due(&credentials.dede_user_id) {
+        let (profile, diagnostics) = tokio::join!(
+            get_bili_profile(credentials),
+            get_bili_account_diagnostics(credentials),
+        );
+        account_refresh_finished(diagnostics.is_ok());
+        let identity_state = if profile.uname.is_some() {
+            BiliAccountSourceState::Ok
+        } else {
+            BiliAccountSourceState::RequestFailed
+        };
+        let diagnostics_state = if diagnostics.is_ok() {
+            BiliAccountSourceState::Ok
+        } else {
+            BiliAccountSourceState::RequestFailed
+        };
+        if let Err(error) = &diagnostics {
+            tracing::debug!(
+                "[B站] 账号资料刷新失败：{}",
+                crate::logging::safe_diagnostic(error)
+            );
+        }
+        crate::config::with_current_config(cfg, || {
+            update_status_cache_with(|status| {
+                status.bilibili.account_identity_state = identity_state;
+                status.bilibili.account_diagnostics_state = diagnostics_state;
+                if profile.uname.is_some() {
+                    status.bilibili.apply_account_identity(profile);
+                }
+                if let Ok(diag) = diagnostics {
+                    status.bilibili.apply_account_diagnostics(diag);
+                }
+            })
+        });
+    }
 
     Ok(())
 }
@@ -614,4 +716,83 @@ pub(crate) async fn check_niconico_session(
         data: Some(crate::plugins::niconico_session::check(&cfg, true).await),
         message: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_refresh_is_due_when_nothing_was_attempted() {
+        let now = Instant::now();
+        let mut refresh = None;
+        assert!(account_refresh_due_at(&mut refresh, "42", now));
+        assert_eq!(
+            refresh
+                .as_ref()
+                .map(|(uid, at, ok)| (uid.as_str(), *at == now, *ok)),
+            Some(("42", true, false))
+        );
+    }
+
+    #[test]
+    fn account_refresh_respects_the_ok_and_error_ttls() {
+        let start = Instant::now();
+        let mut ok = Some(("42".to_string(), start, true));
+        assert!(!account_refresh_due_at(
+            &mut ok,
+            "42",
+            start + Duration::from_secs(9 * 60)
+        ));
+        assert!(account_refresh_due_at(
+            &mut ok,
+            "42",
+            start + Duration::from_secs(11 * 60)
+        ));
+
+        let mut failed = Some(("42".to_string(), start, false));
+        assert!(!account_refresh_due_at(
+            &mut failed,
+            "42",
+            start + Duration::from_secs(30)
+        ));
+        assert!(account_refresh_due_at(
+            &mut failed,
+            "42",
+            start + Duration::from_secs(61)
+        ));
+    }
+
+    #[test]
+    fn account_refresh_is_always_due_after_a_credential_change() {
+        let start = Instant::now();
+        let mut refresh = Some(("42".to_string(), start, true));
+        assert!(account_refresh_due_at(
+            &mut refresh,
+            "43",
+            start + Duration::from_secs(5)
+        ));
+        assert_eq!(
+            refresh.as_ref().map(|(uid, _, ok)| (uid.as_str(), *ok)),
+            Some(("43", false))
+        );
+    }
+
+    #[test]
+    fn a_successful_attempt_switches_the_ttl_to_ten_minutes() {
+        let start = Instant::now();
+        let mut refresh = None;
+        assert!(account_refresh_due_at(&mut refresh, "42", start));
+        account_refresh_finished_at(&mut refresh, true);
+        assert!(!account_refresh_due_at(
+            &mut refresh,
+            "42",
+            start + Duration::from_secs(9 * 60)
+        ));
+        assert!(account_refresh_due_at(
+            &mut refresh,
+            "42",
+            start + Duration::from_secs(11 * 60)
+        ));
+    }
 }

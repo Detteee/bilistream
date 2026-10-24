@@ -13,6 +13,7 @@ pub mod config;
 pub mod credentials;
 pub mod event;
 pub mod format;
+pub mod labels;
 pub mod ledger;
 pub mod live;
 pub mod live_events;

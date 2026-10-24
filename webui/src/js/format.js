@@ -301,6 +301,29 @@ export function formatCount(value) {
   return Math.round(value).toLocaleString('zh-CN');
 }
 
+/// Follower count for the header badge: thousands stay exact, then 万 / 亿.
+export function compactFollower(value) {
+  if (value === null || value === undefined || value === '') {
+    return '';
+  }
+  const count = Number(value);
+  if (!Number.isFinite(count) || count < 0) {
+    return '';
+  }
+  if (count < 10_000) {
+    return Math.round(count).toLocaleString('zh-CN');
+  }
+  let scaled = count / 10_000;
+  let unit = '万';
+  // Rounding must not print 10000 万: anything that would jumps to 亿.
+  if (scaled >= 9_999.5) {
+    scaled = count / 100_000_000;
+    unit = '亿';
+  }
+  const text = scaled >= 100 ? String(Math.round(scaled)) : scaled.toFixed(1).replace(/\.0$/, '');
+  return `${text} ${unit}`;
+}
+
 // Room stats from get_info. Missing fields mean this node could not fetch
 // them; callers should hide the row rather than paint "-".
 export function biliRoomStats(source) {

@@ -8,10 +8,12 @@
 // shared 60s history plot from the last heartbeat.
 
 import { setElementDisplay, setElementText } from './dom.js';
+import { diagnosticRows, diagnosticSummary } from './account-diagnostics.js';
 import {
   activeRoomLock,
   asBitrateHistory,
   biliRoomStats,
+  compactFollower,
   formatAreaText,
   formatLockEnd,
   formatFps,
@@ -486,6 +488,8 @@ export function renderBilibiliCard(bili, options = {}) {
   setElementText('bili-title', bili.title || '-');
   setElementText('bili-area', formatAreaText(bili.area_name, bili.area_id));
   paintBiliLiveStats(bili, options);
+  paintAccountBadge(bili);
+  paintBiliDiagnostics(bili);
 
   if (showNetwork) {
     renderBiliNetworkPanel(bili, options);
@@ -497,6 +501,82 @@ export function renderBilibiliCard(bili, options = {}) {
   }
 
   applyToggle('bili-danmaku-command-toggle', bili.enable_danmaku_command, readonly);
+}
+
+/// Paints the account control in the appbar header. It is a button: activating
+/// it opens the settings surface that explains the account state.
+function paintAccountBadge(bili) {
+  const badge = document.getElementById('account-badge');
+  if (!badge) return;
+  const identity = bili.account_identity;
+  if (!identity?.uname) {
+    badge.classList.add('hidden');
+    return;
+  }
+  badge.classList.remove('hidden');
+
+  const letter = (identity.uname.trim()[0] || '?').toUpperCase();
+  // nav's `face` first, then the diagnostics payload's `head_img`.
+  paintAccountAvatar(identity.face || bili.account_diagnostics?.head_img || '', letter, `${identity.uname} 头像`);
+
+  const compact = compactFollower(identity.follower);
+  setElementText('account-uname', identity.uname);
+  setElementText('account-follower', compact ? `${compact} 粉丝` : '');
+  const label = compact
+    ? `账号 ${identity.uname} · ${compact} 粉丝，打开账号诊断`
+    : `账号 ${identity.uname}，打开账号诊断`;
+  badge.setAttribute('aria-label', label);
+  badge.title = label;
+}
+
+/// Swaps between the avatar image and its letter fallback. The error listener
+/// is bound once and covers both an empty and a broken `src`; the inline
+/// `onerror` this replaces never ran under the page's `script-src 'self'`.
+function paintAccountAvatar(source, letter, alt) {
+  const avatar = document.getElementById('account-avatar');
+  const fallback = document.getElementById('account-avatar-fallback');
+  if (!avatar) return;
+  avatar.alt = alt;
+  const showFallback = () => {
+    avatar.style.display = 'none';
+    if (fallback) {
+      fallback.textContent = letter;
+      fallback.classList.remove('hidden');
+    }
+  };
+  if (!avatar.dataset.fallbackBound) {
+    avatar.dataset.fallbackBound = 'true';
+    avatar.addEventListener('error', showFallback);
+  }
+  if (!source) {
+    showFallback();
+    return;
+  }
+  avatar.style.display = '';
+  fallback?.classList.add('hidden');
+  avatar.src = source;
+}
+
+/// Paints the four account permission rows in settings. Every row stays
+/// readable in every state, so a failed or absent answer never hides the
+/// section and never reads as 正常.
+function paintBiliDiagnostics(bili) {
+  const diagRow = document.getElementById('bili-diag-row');
+  if (!diagRow) return;
+  const diagnostics = bili.account_diagnostics ?? null;
+  const source = bili.account_diagnostics_state || 'unavailable';
+  const rows = diagnosticRows(diagnostics, source);
+
+  setElementText('bili-diag-summary', diagnosticSummary(diagnostics, source));
+  for (const row of rows) {
+    const el = document.getElementById(row.row);
+    if (!el) continue;
+    el.dataset.state = row.state;
+    setElementText(row.value, row.text);
+  }
+  const note = rows.find(row => row.note)?.note || '';
+  setElementText('bili-diag-traffic-note', note);
+  document.getElementById('bili-diag-traffic-note')?.classList.toggle('hidden', !note);
 }
 
 export function renderYouTubeCard(yt, options = {}) {

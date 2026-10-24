@@ -524,6 +524,184 @@ use {
   background: var(--warn);
 }
 
+/* -- Account badge in the top bar -------------------------------------- */
+
+.account-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 32px;
+  padding-inline: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+}
+
+.account-badge__avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: 0 0 24px;
+  background: var(--surface-4);
+}
+
+.account-badge__avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  flex: 0 0 24px;
+  background: var(--brand-gradient, var(--brand));
+  color: #fff;
+  font-size: var(--fs-xs);
+  font-weight: 700;
+}
+
+.account-badge__name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.account-badge__follower {
+  font-size: var(--fs-xs);
+  color: var(--text-dim);
+}
+
+.account-badge__follower::before {
+  content: '·';
+  margin-inline: .3em;
+}
+
+/* -- Banned keyword side-by-side layout -------------------------------- */
+
+.banned-keyword-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-4);
+}
+
+@media (max-width: 799px) {
+  .banned-keyword-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* -- Pending overlay on cached analytics panels ------------------------- */
+
+.panel__body--pending {
+  position: relative;
+  opacity: .7;
+}
+
+.panel__body--pending::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    90deg,
+    transparent,
+    transparent 8px,
+    color-mix(in srgb, var(--brand) 6%, transparent) 8px,
+    color-mix(in srgb, var(--brand) 6%, transparent) 16px
+  );
+  animation: pending-stripe 1.5s var(--ease) infinite;
+}
+
+/* The tone of the in-flight refresh, as an out-of-flow badge: it names the
+   state without adding a single layout box to the panel (R4). */
+.panel__body--pending::before {
+  content: '正在刷新…';
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: 1;
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--brand) 14%, var(--surface-1));
+  color: var(--text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.panel__body--pending[data-pending-tone="error"] { opacity: .85; }
+
+.panel__body--pending[data-pending-tone="error"]::before {
+  content: '刷新失败，显示缓存数据';
+  background: color-mix(in srgb, var(--danger) 16%, var(--surface-1));
+  color: var(--danger);
+}
+
+.panel__body--pending[data-pending-tone="error"]::after {
+  background: repeating-linear-gradient(
+    90deg,
+    transparent,
+    transparent 8px,
+    color-mix(in srgb, var(--danger) 8%, transparent) 8px,
+    color-mix(in srgb, var(--danger) 8%, transparent) 16px
+  );
+}
+
+@keyframes pending-stripe {
+  from { background-position-x: 0; }
+  to   { background-position-x: 32px; }
+}
+
+/* -- Bounded scrollable strip panel (analytics) ------------------------- */
+
+.analytics-strip-summary {
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  padding: var(--sp-1) 0 var(--sp-2);
+  border-bottom: 1px solid var(--line);
+  margin-bottom: var(--sp-3);
+}
+
+.analytics-strip-scroll {
+  max-height: 420px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scroll-behavior: smooth;
+  outline: none;
+}
+
+.analytics-strip-scroll:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
+  border-radius: var(--r-sm);
+}
+
+/* Hit cells are real buttons inside that grid: keep the bar geometry and
+   give the keyboard the same ring the scroll box has (R1). */
+.analytics-strip-cell {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  font: inherit;
+  color: inherit;
+  appearance: none;
+}
+
+.analytics-strip-cell--hit { cursor: pointer; }
+
+.analytics-strip-cell--hit:hover { filter: brightness(1.15); }
+
+.analytics-strip-cell--hit:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+  z-index: 1;
+}
+
 @keyframes pulse-dot {
   0%,
   100% {

@@ -135,6 +135,19 @@ function markNavOverflow() {
   nav.dataset.overflow = max <= 0 ? '' : x <= 0 ? 'end' : x >= max ? 'start' : 'both';
 }
 
+/// The header account control opens the settings section that explains the
+/// account state; focus lands on its heading so keyboard users follow along.
+function openAccountSettings() {
+  activateView('settings');
+  document.getElementById('settings-bili-account')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  document.getElementById('bili-account-heading')?.focus({ preventScroll: true });
+}
+
+function initAccountBadge() {
+  document.getElementById('account-badge')?.addEventListener('click', openAccountSettings);
+  document.getElementById('bili-diag-link')?.addEventListener('click', openAccountSettings);
+}
+
 function initViewRouter() {
   const tabs = Array.from(document.querySelectorAll('.tab[data-view]'));
   const nav = document.querySelector('.tabbar__inner');
@@ -236,6 +249,7 @@ function boot() {
   initNotifySettings();
   initTooltips();
   initPlatformCardLinks();
+  initAccountBadge();
 
   document.addEventListener('visibilitychange', () => {
     if (isDashboardVisible()) {

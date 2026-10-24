@@ -509,6 +509,12 @@
           <button id="theme-toggle" class="btn-ghost icon-btn" type="button" title="切换主题" aria-label="切换主题">
             <svg class="btn-icon" id="theme-toggle-icon" aria-hidden="true"><use href="#i-moon" /></svg>
           </button>
+          <button id="account-badge" class="account-badge hidden" type="button" aria-label="打开账号诊断">
+            <img id="account-avatar" class="account-badge__avatar" src="" alt="" width="28" height="28">
+            <span id="account-avatar-fallback" class="account-badge__avatar-fallback hidden" aria-hidden="true"></span>
+            <span id="account-uname" class="account-badge__name"></span>
+            <span id="account-follower" class="account-badge__follower"></span>
+          </button>
         </div>
       </div>
     </header>
@@ -676,6 +682,13 @@
                       <span class="toggle-slider"></span>
                     </span>
                   </label>
+                </div>
+              </div>
+
+              <div class="info-row">
+                <span class="info-label">账号权限</span>
+                <div class="info-row-view info-row-view-end">
+                  <button type="button" id="bili-diag-link" class="btn-ghost compact-btn">查看诊断</button>
                 </div>
               </div>
 
@@ -1737,6 +1750,36 @@
                 <input type="text" autocomplete="off" spellcheck="false" id="config-nc-proxy" title="使用 HTTP 代理；Clash 可用 mixed 端口" placeholder="http://127.0.0.1:7890">
               </div>
               </section>
+
+              <section class="platform-session-settings" id="settings-bili-account" aria-labelledby="bili-account-heading">
+                <div class="control-group">
+                  <div class="credential-heading">
+                    <h3 class="settings-subheading" id="bili-account-heading" tabindex="-1">Bilibili · 账号权限</h3>
+                  </div>
+                  <small class="settings-help-text">登录信息只保存在服务端；诊断每次刷新最多读取一次，读取失败不影响其他页面。</small>
+                </div>
+                <div class="info-row" id="bili-diag-row">
+                  <span class="info-label">诊断</span>
+                  <span class="info-value info-value-right" id="bili-diag-summary">未配置登录信息</span>
+                </div>
+                <div class="info-row" id="bili-diag-traffic-row" data-state="unavailable">
+                  <span class="info-label">流量推荐</span>
+                  <span class="info-value info-value-right" id="bili-diag-traffic-end">未配置登录信息</span>
+                </div>
+                <small class="settings-help-text hidden" id="bili-diag-traffic-note"></small>
+                <div class="info-row" id="bili-diag-live-perm-row" data-state="unavailable">
+                  <span class="info-label">直播权限</span>
+                  <span class="info-value info-value-right" id="bili-diag-live-perm-end">未配置登录信息</span>
+                </div>
+                <div class="info-row" id="bili-diag-cover-perm-row" data-state="unavailable">
+                  <span class="info-label">封面权限</span>
+                  <span class="info-value info-value-right" id="bili-diag-cover-perm-end">未配置登录信息</span>
+                </div>
+                <div class="info-row" id="bili-diag-room-ban-row" data-state="unavailable">
+                  <span class="info-label">房间封禁</span>
+                  <span class="info-value info-value-right" id="bili-diag-room-ban-end">未配置登录信息</span>
+                </div>
+              </section>
             </div>
           </div>
         </section>
@@ -2043,7 +2086,8 @@
               </div>
             </div>
             <h3 class="subsection-title">禁用关键词</h3>
-            <div class="control-group banned-keyword-field">
+            <div class="banned-keyword-grid">
+            <div class="control-group">
               <label class="settings-field-label" for="streaming-banned-keywords">
                 转播禁用关键词
                 <small class="settings-help-text">包含这些关键词的直播将不会被转播（每行填写一个关键词）</small>
@@ -2057,8 +2101,9 @@
                 弹幕命令禁用关键词
                 <small class="settings-help-text">包含这些关键词的直播会禁用弹幕命令（每行填写一个关键词）</small>
               </label>
-              <textarea id="danmaku-banned-keywords" class="settings-mono-textarea" rows="8"
+              <textarea id="danmaku-banned-keywords" class="settings-mono-textarea" rows="6"
                 placeholder="watchalong&#10;talk&#10;freechat"></textarea>
+            </div>
             </div>
             <h3 class="subsection-title" id="warning-exempt-title">违规后可续播频道</h3>
             <div class="warning-exempt-section" id="warning-exempt-section">
@@ -2172,6 +2217,7 @@
       </section>
 
       <section class="view analytics" id="view-analytics" role="tabpanel" aria-labelledby="tab-analytics" tabindex="-1">
+        <!-- ① overview -->
         <section class="panel analytics-wide" data-module="overview" aria-labelledby="analytics-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-title">
@@ -2219,24 +2265,7 @@
             <small class="settings-help-text analytics-retention" id="analytics-retention"></small>
           </div>
         </section>
-        <section class="panel analytics-wide" data-module="strip" data-empty="开始记录后，每个频道会显示一条转播状态条。" aria-labelledby="analytics-strip-title">
-          <div class="panel__head">
-            <h2 class="panel__title" id="analytics-strip-title">转播状态</h2>
-            <span class="panel__sub" id="analytics-strip-sub">按频道</span>
-          </div>
-          <div class="panel__body" id="analytics-strip-body" aria-busy="true">
-            <div class="empty-state">正在加载…</div>
-          </div>
-        </section>
-        <section class="panel analytics-wide" data-module="hours" data-empty="暂无推流记录。转播开始后，这里按时间显示推流时长。" aria-labelledby="analytics-hours-title">
-          <div class="panel__head">
-            <h2 class="panel__title" id="analytics-hours-title">推流时长</h2>
-            <span class="panel__sub" id="analytics-hours-sub">按来源平台</span>
-          </div>
-          <div class="panel__body" id="analytics-hours-body" aria-busy="true">
-            <div class="empty-state">正在加载…</div>
-          </div>
-        </section>
+        <!-- ② 观众 -->
         <section class="panel" data-module="audience" data-empty="转播开始后，这里显示 B 站在线人数和看过人数；每场结束后补充弹幕、新增粉丝等汇总。" aria-labelledby="analytics-audience-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-audience-title">观众</h2>
@@ -2247,6 +2276,27 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
+        <!-- ③ 推流时长 -->
+        <section class="panel analytics-wide" data-module="hours" data-empty="暂无推流记录。转播开始后，这里按时间显示推流时长。" aria-labelledby="analytics-hours-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="analytics-hours-title">推流时长</h2>
+            <span class="panel__sub" id="analytics-hours-sub">按来源平台</span>
+          </div>
+          <div class="panel__body" id="analytics-hours-body" aria-busy="true">
+            <div class="empty-state">正在加载…</div>
+          </div>
+        </section>
+        <!-- ④ 时长与排行 -->
+        <section class="panel analytics-wide" data-module="duration-rank" data-empty="此范围内没有转播时长。" aria-labelledby="analytics-duration-rank-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="analytics-duration-rank-title">时长与排行</h2>
+            <span class="panel__sub" id="analytics-duration-rank-sub"></span>
+          </div>
+          <div class="panel__body" id="analytics-duration-rank-body" aria-busy="true">
+            <div class="empty-state">正在加载…</div>
+          </div>
+        </section>
+        <!-- ⑧ 推流质量 -->
         <section class="panel" data-module="quality" data-empty="" aria-labelledby="analytics-quality-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-quality-title">推流质量</h2>
@@ -2257,6 +2307,7 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
+        <!-- ⑨ 推流可靠性 -->
         <section class="panel" data-module="reliability" data-empty="暂无推流会话。转播结束后显示成功率和故障原因。" aria-labelledby="analytics-reliability-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-reliability-title">推流可靠性</h2>
@@ -2266,6 +2317,7 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
+        <!-- ⑩ 开播日历 -->
         <section class="panel" data-module="calendar" data-empty="记录满一天后显示开播日历。" aria-labelledby="analytics-calendar-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-calendar-title">开播日历</h2>
@@ -2275,6 +2327,7 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
+        <!-- ⑪ 节点对比 -->
         <section class="panel analytics-wide" data-module="nodes" data-empty="" aria-labelledby="analytics-nodes-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-nodes-title">节点对比</h2>
@@ -2284,6 +2337,17 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
+        <!-- ⑫ 转播状态 — moved below the fold, bounded scrollable -->
+        <section class="panel analytics-wide analytics-strip-panel" data-module="strip" data-empty="开始记录后，每个频道会显示一条转播状态条。" aria-labelledby="analytics-strip-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="analytics-strip-title">转播状态</h2>
+            <span class="panel__sub" id="analytics-strip-sub">按频道</span>
+          </div>
+          <div class="panel__body" id="analytics-strip-body" aria-busy="true">
+            <div class="empty-state">正在加载…</div>
+          </div>
+        </section>
+        <!-- ⑬ 最近事件 -->
         <section class="panel analytics-wide" data-module="events" data-empty="暂无事件记录" aria-labelledby="analytics-events-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-events-title">最近事件</h2>

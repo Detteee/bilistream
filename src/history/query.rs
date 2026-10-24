@@ -337,6 +337,9 @@ pub(crate) struct SessionItem {
     pub title: Option<String>,
     #[serde(default)]
     pub area_v2: Option<u64>,
+    /// Resolved from areas.json at read time; absent when the id is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_name: Option<String>,
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub duration_secs: i64,
@@ -756,7 +759,12 @@ fn cut_off_detail(rows: &[(i64, String)]) -> Option<String> {
         .map_or(Some(latest.clone()), |(_, d)| Some(d.clone()))
 }
 
-fn item(conn: &Connection, row: Row, now: i64) -> rusqlite::Result<SessionItem> {
+fn item(
+    conn: &Connection,
+    row: Row,
+    now: i64,
+    area_names: &BTreeMap<u64, String>,
+) -> rusqlite::Result<SessionItem> {
     let runs = runs_of(conn, row.id)?;
     let (end_cut_off, end_warning_stop, end_detail) = session_end_state(
         conn,
@@ -790,6 +798,7 @@ fn item(conn: &Connection, row: Row, now: i64) -> rusqlite::Result<SessionItem> 
         channel_name: row.channel_name,
         title: row.title,
         area_v2: row.area_v2,
+        area_name: row.area_v2.and_then(|id| area_names.get(&id).cloned()),
         started_at: row.started_at,
         ended_at: row.ended_at,
         runs: row.runs,
@@ -805,6 +814,7 @@ fn item(conn: &Connection, row: Row, now: i64) -> rusqlite::Result<SessionItem> 
 }
 
 pub(crate) fn sessions(conn: &Connection, q: &Query, now: i64) -> rusqlite::Result<SessionsPage> {
+    let area_names = crate::plugins::area_names();
     if let Some(ids) = &q.id {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {SESSION_COLS} FROM sessions
@@ -815,7 +825,7 @@ pub(crate) fn sessions(conn: &Connection, q: &Query, now: i64) -> rusqlite::Resu
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut items = Vec::new();
         for r in rows {
-            items.push(item(conn, r, now)?);
+            items.push(item(conn, r, now, &area_names)?);
         }
         return Ok(SessionsPage {
             items,
@@ -850,7 +860,7 @@ pub(crate) fn sessions(conn: &Connection, q: &Query, now: i64) -> rusqlite::Resu
     let more = rows.len() > q.limit;
     let mut items = Vec::new();
     for r in rows.into_iter().take(q.limit) {
-        items.push(item(conn, r, now)?);
+        items.push(item(conn, r, now, &area_names)?);
     }
     let next_cursor = more
         .then(|| items.last().map(|s| encode_cursor(s.started_at, &s.eid)))
@@ -1129,10 +1139,14 @@ pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPag
                 kind: "notify.sent".into(),
                 session_id: None,
                 title: if ok {
-                    format!("QQ 通知已送达：{key}")
+                    format!(
+                        "QQ 通知已送达：{}",
+                        crate::notify::labels::event_label(&key)
+                    )
                 } else {
                     format!(
-                        "QQ 通知未送达（{}）",
+                        "QQ 通知未送达：{}（错误码 {}）",
+                        crate::notify::labels::event_label(&key),
                         code.map_or("--".into(), |c| c.to_string())
                     )
                 },
@@ -1537,6 +1551,25 @@ pub(crate) struct SummaryParts {
     pub per_node: Vec<NodeParts>,
     #[serde(default)]
     pub node_segments: Vec<NodeSegment>,
+    /// Relay seconds per channel and per Bilibili area for the whole range;
+    /// the 统计 treemaps read these instead of paging sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_shares: Vec<ShareParts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_shares: Vec<ShareParts>,
+}
+
+/// One duration-share row: `key` groups sessions, `label` is display-ready.
+/// Channel keys are `{platform}:{channel_id}`; area keys are the area id or
+/// `unknown`. `analytics-format.js` builds the same keys for the rankings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ShareParts {
+    pub key: String,
+    pub label: String,
+    /// Source platform for channel rows; `None` for area rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    pub seconds: i64,
 }
 
 pub(crate) fn bucket_size(q: &Query) -> i64 {
@@ -1562,6 +1595,9 @@ pub(crate) struct SumSession {
     id: i64,
     eid: String,
     platform: String,
+    channel_id: String,
+    channel_name: String,
+    area_v2: Option<u64>,
     started: i64,
     ended: Option<i64>,
     end_reason: Option<String>,
@@ -1614,6 +1650,9 @@ pub(crate) fn load_sessions(
             )?,
             runs,
             platform: r.platform,
+            channel_id: r.channel_id,
+            channel_name: r.channel_name,
+            area_v2: r.area_v2,
             started: r.started_at,
             ended: r.ended_at,
             end_reason: r.end_reason,
@@ -1751,6 +1790,83 @@ fn kpis(
     Ok(k)
 }
 
+/// Channel/area duration totals for the whole range, using the same clipped
+/// overlap as [`kpis`]. One pass, one `areas.json` read.
+fn relay_shares(
+    list: &[SumSession],
+    from: i64,
+    to: i64,
+    now: i64,
+) -> (Vec<ShareParts>, Vec<ShareParts>) {
+    let areas = crate::plugins::area_names();
+    let mut channels: BTreeMap<String, ShareParts> = BTreeMap::new();
+    let mut area_rows: BTreeMap<String, ShareParts> = BTreeMap::new();
+    for s in list {
+        let seconds = clip(s.started, s.ended.unwrap_or(now), from, to);
+        if seconds <= 0 {
+            continue;
+        }
+        let key = channel_share_key(s);
+        match channels.get_mut(&key) {
+            Some(row) => row.seconds += seconds,
+            None => {
+                let label = if s.channel_name.is_empty() {
+                    s.channel_id.clone()
+                } else {
+                    s.channel_name.clone()
+                };
+                channels.insert(
+                    key.clone(),
+                    ShareParts {
+                        key,
+                        label,
+                        platform: Some(s.platform.clone()),
+                        seconds,
+                    },
+                );
+            }
+        }
+        let (key, label) = match s.area_v2 {
+            Some(id) => (
+                id.to_string(),
+                areas
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("未知分区 ({id})")),
+            ),
+            None => ("unknown".to_string(), "未知分区".to_string()),
+        };
+        match area_rows.get_mut(&key) {
+            Some(row) => row.seconds += seconds,
+            None => {
+                area_rows.insert(
+                    key.clone(),
+                    ShareParts {
+                        key,
+                        label,
+                        platform: None,
+                        seconds,
+                    },
+                );
+            }
+        }
+    }
+    (
+        channels.into_values().collect(),
+        area_rows.into_values().collect(),
+    )
+}
+
+/// Channel share key, mirrored by `channelShareKey` in `analytics-format.js`.
+fn channel_share_key(s: &SumSession) -> String {
+    let id = if s.channel_id.is_empty() {
+        s.channel_name.as_str()
+    } else {
+        s.channel_id.as_str()
+    };
+    format!("{}:{id}", s.platform)
+}
+
 pub(crate) fn summary(
     conn: &Connection,
     q: &Query,
@@ -1758,6 +1874,7 @@ pub(crate) fn summary(
     now: i64,
 ) -> rusqlite::Result<SummaryParts> {
     let list = load_sessions(conn, q.from, q.to, now)?;
+    let (channel_shares, area_shares) = relay_shares(&list, q.from, q.to, now);
     let size = bucket_size(q);
     let off = q.tz_offset_min * 60;
     let mut buckets = Vec::new();
@@ -1894,6 +2011,8 @@ pub(crate) fn summary(
         reasons,
         per_node,
         node_segments: node_segments(conn, q)?,
+        channel_shares,
+        area_shares,
     };
     fill_node_downtime(&mut parts);
     Ok(parts)
@@ -2020,6 +2139,8 @@ pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
     let mut sources = std::collections::HashSet::new();
     let mut segments: BTreeMap<String, NodeSegment> = BTreeMap::new();
     let mut nodes: BTreeMap<String, NodeParts> = BTreeMap::new();
+    let mut channels: BTreeMap<String, ShareParts> = BTreeMap::new();
+    let mut area_rows: BTreeMap<String, ShareParts> = BTreeMap::new();
     for p in parts {
         out.buckets_truncated |= p.buckets_truncated;
         if let Some(source) = p
@@ -2060,6 +2181,12 @@ pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
         for (k, v) in p.reasons {
             *out.reasons.entry(k).or_default() += v;
         }
+        for row in p.channel_shares {
+            merge_share(&mut channels, row);
+        }
+        for row in p.area_shares {
+            merge_share(&mut area_rows, row);
+        }
         for n in p.per_node {
             let existing = nodes.entry(n.node_id.clone()).or_default();
             existing.node_id = n.node_id;
@@ -2091,8 +2218,28 @@ pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
     out.calendar = cal.into_iter().map(|(d, (l, f))| (d, l, f)).collect();
     out.per_node = nodes.into_values().collect();
     out.node_segments = segments.into_values().collect();
+    out.channel_shares = channels.into_values().collect();
+    out.area_shares = area_rows.into_values().collect();
     fill_node_downtime(&mut out);
     out
+}
+
+/// Sums one more node's share row; the first non-empty label wins.
+fn merge_share(map: &mut BTreeMap<String, ShareParts>, row: ShareParts) {
+    match map.get_mut(&row.key) {
+        Some(existing) => {
+            existing.seconds += row.seconds;
+            if existing.label.is_empty() {
+                existing.label = row.label;
+            }
+            if existing.platform.is_none() {
+                existing.platform = row.platform;
+            }
+        }
+        None => {
+            map.insert(row.key.clone(), row);
+        }
+    }
 }
 
 fn render_kpis(k: &KpiParts) -> serde_json::Value {
@@ -2177,6 +2324,7 @@ pub(crate) fn render_summary(
         .iter()
         .map(|(class, count)| serde_json::json!({"class": class, "count": count}))
         .collect();
+    let share_row = |s: &ShareParts| serde_json::json!({"key": s.key, "label": s.label, "platform": s.platform, "seconds": s.seconds});
     serde_json::json!({
         "buckets": buckets,
         "kpis": render_kpis(&p.kpis),
@@ -2187,6 +2335,8 @@ pub(crate) fn render_summary(
         "coverage": {"from": from, "per_node": per_cov, "partial_before":partial},
         "node_segments": p.node_segments.iter().rev().take(500).collect::<Vec<_>>(),
         "node_segments_more": p.node_segments.len()>500,
+        "channel_shares": p.channel_shares.iter().map(share_row).collect::<Vec<_>>(),
+        "area_shares": p.area_shares.iter().map(share_row).collect::<Vec<_>>(),
         "missing_nodes": missing,
     })
 }
