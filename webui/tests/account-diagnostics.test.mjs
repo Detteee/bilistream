@@ -104,7 +104,10 @@ test('compactFollower: exact below 万, one decimal above, never 10000 万', () 
 test('header: the account slot is an avatar chip with its own hover panel', () => {
   assert.match(html, /<button id="account-login" class="btn-ghost compact-btn account-login hidden" type="button">登录<\/button>/);
   assert.match(html, /<div class="account-menu hidden" id="account-menu">/);
-  assert.match(html, /<button id="account-badge" class="account-badge" type="button" aria-label="打开账号诊断" aria-controls="account-panel">/);
+  assert.match(html, /<button id="account-badge" class="account-badge" type="button" aria-label="打开账号诊断">/);
+  // The panel opens on hover/focus, so the chip is not a disclosure button:
+  // announcing `aria-controls` would promise an expanded state it never reports.
+  assert.ok(!/id="account-badge"[^>]*aria-controls=/.test(html), 'the chip does not claim to control the panel');
   assert.match(html, /<img id="account-avatar" class="account-badge__avatar" src="" alt="" width="28" height="28">/);
   assert.ok(!html.includes('onerror='), 'the CSP-dead inline handler is gone');
   assert.ok(!/id="account-badge"[^>]*role="status"/.test(html), 'an interactive control is not a status region');
@@ -205,7 +208,11 @@ test('status-cards: the chip, the panel and the settings rows share one contract
 
   const image = cards.slice(cards.indexOf('function paintAvatar'), cards.indexOf('function paintBiliDiagnostics'));
   assert.match(image, /avatar\.dataset\.fallbackBound/);
-  assert.match(image, /avatar\.addEventListener\('error', showFallback\)/);
+  // A failed URL is remembered so the same broken src never re-flashes, while
+  // a payload without a URL only hides the image (the face may return).
+  assert.match(image, /avatar\.addEventListener\('error', \(\) => showFallback\(true\)\)/);
+  assert.match(image, /avatar\.dataset\.broken = 'true'/);
+  assert.match(image, /if \(!source\) \{\s*showFallback\(\);\s*return;\s*\}/);
   assert.match(image, /fallback\.classList\.remove\('hidden'\)/);
   assert.match(image, /avatar\.style\.display = 'none';/);
 

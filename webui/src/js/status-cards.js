@@ -570,7 +570,7 @@ function paintAccountPanelDiagnostics(bili) {
     const ids = ACCOUNT_PANEL_ROWS[row.key];
     const el = ids && document.getElementById(ids[0]);
     if (!el) continue;
-    el.dataset.state = row.state;
+    if (el.dataset.state !== row.state) el.dataset.state = row.state;
     setElementText(ids[1], row.text);
   }
 }
@@ -590,7 +590,11 @@ function paintAvatar(imageId, fallbackId, source, letter, alt) {
   const fallback = document.getElementById(fallbackId);
   if (!avatar) return;
   avatar.alt = alt;
-  const showFallback = () => {
+  // `failed` marks a URL that really broke, so later ticks with the same URL
+  // keep the letter mark instead of flashing a broken image. A payload with no
+  // URL at all only hides the image: the face may come back unchanged.
+  const showFallback = (failed = false) => {
+    if (failed) avatar.dataset.broken = 'true';
     avatar.style.display = 'none';
     if (fallback) {
       fallback.textContent = letter;
@@ -599,15 +603,23 @@ function paintAvatar(imageId, fallbackId, source, letter, alt) {
   };
   if (!avatar.dataset.fallbackBound) {
     avatar.dataset.fallbackBound = 'true';
-    avatar.addEventListener('error', showFallback);
+    avatar.addEventListener('error', () => showFallback(true));
   }
   if (!source) {
     showFallback();
     return;
   }
+  // A status tick re-runs this with the same URL, so an unchanged image is left
+  // alone — re-assigning `src` refetches, and re-showing a failed one flashes a
+  // broken icon. A new URL always gets a fresh try.
+  const shown = avatar.getAttribute('src');
+  if (shown === source && avatar.dataset.broken === 'true') return;
   avatar.style.display = '';
   fallback?.classList.add('hidden');
-  avatar.src = source;
+  if (shown !== source) {
+    delete avatar.dataset.broken;
+    avatar.src = source;
+  }
 }
 
 /// Paints the four account permission rows in settings. Every row stays
