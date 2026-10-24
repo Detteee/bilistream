@@ -4058,11 +4058,6 @@ html.light-theme .analytics {
 
 .analytics .analytics-mark-plate { fill: color-mix(in srgb, var(--surface-1) 12%, transparent); }
 
-.analytics .analytics-mark-number {
-  fill: var(--surface-1);
-  font-size: 9.6px;
-  font-weight: 700;
-}
 .analytics .analytics-podium-name {
   min-width: 0;
   font-size: var(--fs-sm);

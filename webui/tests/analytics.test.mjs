@@ -669,11 +669,12 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /'aria-label': '冠军 · 1'/);
   assert.match(view, /class: 'analytics-mark-shield'/);
   assert.match(view, /class: 'analytics-mark-plate'/);
-  assert.match(view, /svg\('text', \{ x: '12', y: '17\.6', 'text-anchor': 'middle', class: 'analytics-mark-number' \}\)/);
-  assert.match(view, /rank\.textContent = String\(tier\);/);
+  assert.match(view, /const numeral = svg\('g', \{\n    fill: 'none',\n    stroke: '#a66b13',/, 'the winner numeral is stroked in the crest’s own brown gold');
+  assert.match(view, /numeral\.append\(svg\('path', \{ d: 'm17 21 3-3v12m-3 0h6' \}\)\);/, 'the numeral is the supplied digit, verbatim');
+  assert.doesNotMatch(view, /analytics-mark-number/, 'the winner numeral is drawn like #2/#3, never typeset');
   assert.match(view, /d: 'm12 10-2-7 6 3 4-5 4 5 6-3-2 7Z'/, 'the crown is the supplied path, verbatim');
   assert.match(view, /fill: '#e9b648',\n      stroke: '#a66b13',\n      'stroke-width': '0\.8',\n      'stroke-linejoin': 'round',/, 'the crown keeps its supplied ink');
-  assert.match(view, /mark\.append\(\n    crest,/, 'the crown paints after the crest, so it sits on top of it');
+  assert.match(view, /mark\.append\(\n    crest,\n    numeral,/, 'the numeral rides the crest and the crown still paints last');
   assert.doesNotMatch(view, /analytics-mark-wing/, 'the old wings are gone');
   assert.doesNotMatch(view, /analytics-mark-crown/, 'the old crown is replaced by the supplied path');
   // #2/#3 (R4a): the supplied 34×38 medals, ribbon and numeral included.
@@ -710,10 +711,9 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(css, /\.analytics \.analytics-podium-mark \{\n  position: absolute;[\s\S]*?top: -23px;\n  right: -9px;\n  width: 34px;\n  height: 38px;/, 'one 34×38 mark box for all three tiers, so none is clipped');
   assert.doesNotMatch(css, /analytics-podium-slot\[data-tier="1"\] \.analytics-podium-mark/, 'no per-tier mark size: the crest shares the medal footprint');
   assert.match(css, /\.analytics \.analytics-mark-shield \{[\s\S]*?fill: var\(--tier, var\(--brand\)\);/);
-  assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?font-weight: 700;/);
+  assert.doesNotMatch(css, /analytics-mark-number/, 'the typeset-numeral rule left with the <text> it styled');
   assert.match(responsive, /\.analytics \.analytics-podium-mark \{ top: -14px; right: -7px; \}/, 'the medal is not shrunk at ≤560: only the offsets move');
   assert.match(css, /\.analytics \.analytics-rank-face \{[\s\S]*?color-mix\(in srgb, var\(--tier, var\(--tone, var\(--brand\)\)\) 30%/);
-  assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?fill: var\(--surface-1\)/, 'the numeral keeps the surface ink for both themes');
 
   // The podium is channel-only (R8/R9): area rows carry the tier on the badge —
   // and only from a real top three on (m03033).

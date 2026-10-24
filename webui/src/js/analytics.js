@@ -1070,11 +1070,20 @@ function podiumMark(tier) {
     svg('path', { d: 'M12 6.4 21.2 9.4v7.6c0 4.5-3.9 7.6-9.2 9-5.3-1.4-9.2-4.5-9.2-9V9.4Z', class: 'analytics-mark-shield' }),
     svg('path', { d: 'M12 9.4 18.4 11.4v5.2c0 3-2.6 5.2-6.4 6.2-3.8-1-6.4-3.2-6.4-6.2v-5.2Z', class: 'analytics-mark-plate' }),
   );
-  const rank = svg('text', { x: '12', y: '17.6', 'text-anchor': 'middle', class: 'analytics-mark-number' });
-  rank.textContent = String(tier);
-  crest.append(rank);
+  // The winner's numeral is stroked like the #2/#3 digits — same weight and round
+  // joins — but inked in the crest's brown gold, so it reads on the gold shield.
+  // It sits on the outer canvas (like those digits), not inside the scaled crest.
+  const numeral = svg('g', {
+    fill: 'none',
+    stroke: '#a66b13',
+    'stroke-width': '2',
+    'stroke-linecap': 'round',
+    'stroke-linejoin': 'round',
+  });
+  numeral.append(svg('path', { d: 'm17 21 3-3v12m-3 0h6' }));
   mark.append(
     crest,
+    numeral,
     svg('path', {
       d: 'm12 10-2-7 6 3 4-5 4 5 6-3-2 7Z',
       fill: '#e9b648',
