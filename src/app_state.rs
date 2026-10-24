@@ -139,7 +139,8 @@ impl AppState {
             }
             if status.bilibili.account_diagnostics.is_none() {
                 status.bilibili.account_diagnostics = previous.bilibili.account_diagnostics.clone();
-                status.bilibili.account_diagnostics_state = previous.bilibili.account_diagnostics_state;
+                status.bilibili.account_diagnostics_state =
+                    previous.bilibili.account_diagnostics_state;
             }
         }
         let changed = cache.as_ref() != Some(&status);
