@@ -127,6 +127,21 @@ impl AppState {
 
     pub fn update_status_cache(&self, status: StatusData) {
         let mut cache = recover_lock(self.inner.status.write(), "webui status cache");
+        // The monitor pass builds a fresh `BiliStatus` and knows nothing about
+        // the account probe, which is TTL-gated to a much slower cadence. Carry
+        // the last account answer over a wholesale replacement so the header
+        // chip does not blink off between account refreshes.
+        let mut status = status;
+        if let Some(previous) = cache.as_ref() {
+            if status.bilibili.account_identity.is_none() {
+                status.bilibili.account_identity = previous.bilibili.account_identity.clone();
+                status.bilibili.account_identity_state = previous.bilibili.account_identity_state;
+            }
+            if status.bilibili.account_diagnostics.is_none() {
+                status.bilibili.account_diagnostics = previous.bilibili.account_diagnostics.clone();
+                status.bilibili.account_diagnostics_state = previous.bilibili.account_diagnostics_state;
+            }
+        }
         let changed = cache.as_ref() != Some(&status);
         *cache = Some(status);
         drop(cache);
@@ -212,6 +227,80 @@ mod tests {
             "from-a"
         );
         assert!(b.get_status_cache().is_none());
+    }
+
+    #[test]
+    fn a_wholesale_status_publish_keeps_the_last_account_answer() {
+        use crate::plugins::bilibili::{BiliAccountDiagnostics, BiliProfileIdentity};
+        use crate::webui::state::BiliAccountSourceState;
+
+        let state = AppState::new();
+        state.update_status_cache_with(|status| {
+            status.bilibili.account_identity = Some(BiliProfileIdentity {
+                uname: Some("示例UP主".to_string()),
+                ..BiliProfileIdentity::default()
+            });
+            status.bilibili.account_identity_state = BiliAccountSourceState::Ok;
+            status.bilibili.account_diagnostics = Some(BiliAccountDiagnostics::default());
+            status.bilibili.account_diagnostics_state = BiliAccountSourceState::Ok;
+        });
+
+        // The monitor pass replaces the whole status and carries no account
+        // fields: the chip must not lose the identity between TTL refreshes.
+        state.update_status_cache(StatusData {
+            bilibili: BiliStatus {
+                title: "正在转播".to_string(),
+                ..BiliStatus::default()
+            },
+            ..StatusData::default()
+        });
+
+        let cached = state.get_status_cache().expect("status written");
+        assert_eq!(cached.bilibili.title, "正在转播");
+        assert_eq!(
+            cached
+                .bilibili
+                .account_identity
+                .as_ref()
+                .and_then(|identity| identity.uname.as_deref()),
+            Some("示例UP主")
+        );
+        assert_eq!(
+            cached.bilibili.account_identity_state,
+            BiliAccountSourceState::Ok
+        );
+        assert!(cached.bilibili.account_diagnostics.is_some());
+    }
+
+    #[test]
+    fn a_monitor_publish_can_still_clear_what_it_owns() {
+        use crate::webui::state::BiliAccountSourceState;
+
+        let state = AppState::new();
+        state.update_status_cache(StatusData {
+            bilibili: BiliStatus {
+                title: "first".to_string(),
+                ..BiliStatus::default()
+            },
+            ..StatusData::default()
+        });
+        state.update_status_cache(StatusData {
+            bilibili: BiliStatus {
+                title: "second".to_string(),
+                account_identity_state: BiliAccountSourceState::Unavailable,
+                ..BiliStatus::default()
+            },
+            ..StatusData::default()
+        });
+
+        let cached = state.get_status_cache().expect("status written");
+        assert_eq!(cached.bilibili.title, "second");
+        assert!(cached.bilibili.account_identity.is_none());
+        assert_eq!(
+            cached.bilibili.account_identity_state,
+            BiliAccountSourceState::Unavailable,
+            "an explicit state from the writer is not second-guessed"
+        );
     }
 
     #[test]
