@@ -9,6 +9,7 @@
 // next time the pointer enters the chip or focus returns from outside.
 
 import { getWebUiAuth, promptWebUiLogin, refreshWebUiAuth } from './api.js';
+import { showNotification } from './dom.js';
 
 /// Shows 登录 while the password gate is up and the header avatar otherwise.
 /// The CSS sibling rule `#account-login:not(.hidden) ~ .account-menu` hides the
@@ -19,7 +20,11 @@ function renderAccountAuth(auth) {
   document.getElementById('account-login')?.classList.toggle('hidden', !gated);
   // 退出账号 exists only when a panel password is actually set: without one
   // there is no session to end (the header logout icon behaves the same way).
-  document.getElementById('account-panel-logout')?.classList.toggle('hidden', !auth?.required || gated);
+  // The row hides with its button, so the panel never keeps an empty gap and
+  // the CSS needs no `:has()` on a child class.
+  const canLogout = Boolean(auth?.required) && !gated;
+  document.getElementById('account-panel-logout')?.classList.toggle('hidden', !canLogout);
+  document.getElementById('account-panel-actions')?.classList.toggle('hidden', !canLogout);
 }
 
 export function initAccountMenu({ openSettings } = {}) {
@@ -29,21 +34,21 @@ export function initAccountMenu({ openSettings } = {}) {
   const panelLogout = document.getElementById('account-panel-logout');
   const login = document.getElementById('account-login');
   const dismiss = () => menu?.classList.add('is-dismissed');
-
   // A click focuses the chip, so `:focus-within` would otherwise keep the
   // panel open over the settings view it just navigated to.
-  chip?.addEventListener('click', () => {
+  const openAndDismiss = () => {
     dismiss();
     openSettings?.();
-  });
-  panelSettings?.addEventListener('click', () => {
-    dismiss();
-    openSettings?.();
-  });
+  };
+
+  chip?.addEventListener('click', openAndDismiss);
+  panelSettings?.addEventListener('click', openAndDismiss);
   // Delegate to the header icon: one POST /api/logout handler, one reload.
   panelLogout?.addEventListener('click', () => document.getElementById('webui-logout')?.click());
   login?.addEventListener('click', () => {
-    promptWebUiLogin().then(() => refreshWebUiAuth()).catch(() => {});
+    promptWebUiLogin()
+      .then(() => refreshWebUiAuth())
+      .catch(error => showNotification(error?.message || '无法打开登录面板', 'error'));
   });
 
   // Escape cancels the hover panel; re-hovering the chip (or tabbing back in

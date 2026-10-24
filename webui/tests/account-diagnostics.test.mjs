@@ -233,14 +233,18 @@ test('account-menu: auth slot, one logout path and Escape dismissal', () => {
   assert.match(menuJs, /import \{ getWebUiAuth, promptWebUiLogin, refreshWebUiAuth \} from '\.\/api\.js';/);
   assert.match(menuJs, /export function initAccountMenu\(\{ openSettings \} = \{\}\)/);
   assert.match(menuJs, /classList\.toggle\('hidden', !gated\)/);
-  assert.match(menuJs, /classList\.toggle\('hidden', !auth\?\.required \|\| gated\)/);
+  assert.match(menuJs, /const canLogout = Boolean\(auth\?\.required\) && !gated;/);
+  assert.match(menuJs, /getElementById\('account-panel-logout'\)\?\.classList\.toggle\('hidden', !canLogout\)/);
+  assert.match(menuJs, /getElementById\('account-panel-actions'\)\?\.classList\.toggle\('hidden', !canLogout\)/);
   assert.match(menuJs, /document\.getElementById\('webui-logout'\)\?\.click\(\)/);
-  assert.match(menuJs, /promptWebUiLogin\(\)\.then\(\(\) => refreshWebUiAuth\(\)\)/);
+  assert.match(menuJs, /promptWebUiLogin\(\)\s*\.then\(\(\) => refreshWebUiAuth\(\)\)/);
   assert.match(menuJs, /addEventListener\('webui-auth-changed'/);
   assert.match(menuJs, /event\.key !== 'Escape'/);
   assert.match(menuJs, /classList\.add\('is-dismissed'\)/);
   // A click focuses the chip; the panel must dismiss before the settings jump.
-  assert.match(menuJs, /chip\?\.addEventListener\('click', \(\) => \{\s*dismiss\(\);\s*openSettings\?\.\(\);\s*\}\);/);
+  assert.match(menuJs, /const openAndDismiss = \(\) => \{\s*dismiss\(\);\s*openSettings\?\.\(\);\s*\};/);
+  assert.match(menuJs, /chip\?\.addEventListener\('click', openAndDismiss\);/);
+  assert.match(menuJs, /panelSettings\?\.addEventListener\('click', openAndDismiss\);/);
   assert.ok(!menuJs.includes('innerHTML'), 'CSP: no markup injection');
   assert.ok(!menuJs.includes('fetch('), 'the /api/logout and /api/login calls stay in api.js');
 });

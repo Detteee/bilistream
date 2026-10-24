@@ -152,10 +152,13 @@ function setInputValue(id, value) {
     input.value = value;
   }
 }
+/// Writes only when the text actually changes: status repaints touch the same
+/// ids on every poll, and an unchanged assignment still invalidates layout.
 function setElementText(id, value) {
   const element = document.getElementById(id);
-  if (element) {
-    element.textContent = value;
+  const text = `${value}`;
+  if (element && element.textContent !== text) {
+    element.textContent = text;
   }
 }
 function splitRateUnit(text) {

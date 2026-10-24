@@ -526,26 +526,23 @@ use {
 
 /* -- Account badge in the top bar -------------------------------------- */
 
+/* Avatar-only chip: the box is sized by `button.account-badge` in styles.css. */
 .account-badge {
   display: inline-flex;
   align-items: center;
-  gap: var(--sp-2);
   height: 32px;
-  padding-inline: var(--sp-2);
   border: 1px solid var(--line);
-  border-radius: var(--r-pill);
   background: var(--surface-3);
   white-space: nowrap;
-  cursor: default;
   user-select: none;
 }
 
 .account-badge__avatar {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   object-fit: cover;
-  flex: 0 0 24px;
+  flex: 0 0 28px;
   background: var(--surface-4);
 }
 
@@ -553,30 +550,14 @@ use {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
-  flex: 0 0 24px;
+  flex: 0 0 28px;
   background: var(--brand-gradient, var(--brand));
   color: #fff;
   font-size: var(--fs-xs);
   font-weight: 700;
-}
-
-.account-badge__name {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.account-badge__follower {
-  font-size: var(--fs-xs);
-  color: var(--text-dim);
-}
-
-.account-badge__follower::before {
-  content: '·';
-  margin-inline: .3em;
 }
 
 /* -- Banned keyword side-by-side layout -------------------------------- */

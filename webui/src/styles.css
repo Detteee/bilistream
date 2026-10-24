@@ -2373,15 +2373,8 @@ button.account-badge {
   min-height: 0;
   padding: 0;
   justify-content: center;
-  gap: 0;
   border-radius: 50%;
   cursor: pointer;
-}
-button.account-badge .account-badge__avatar,
-button.account-badge .account-badge__avatar-fallback {
-  width: 28px;
-  height: 28px;
-  flex-basis: 28px;
 }
 button.account-badge:hover { background: var(--surface-4); }
 button.account-badge:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
@@ -2482,8 +2475,6 @@ button.account-badge:focus-visible { outline: 2px solid var(--brand); outline-of
 .account-panel__row[data-state="unavailable"] .account-panel__value,
 .account-panel__row[data-state="request-failed"] .account-panel__value { color: var(--text-mute); }
 .account-panel__actions { display: flex; justify-content: flex-end; }
-/* No session to end: drop the row instead of keeping an empty gap. */
-.account-panel__actions:has(> .hidden) { display: none; }
 .session-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem 2rem; }
 /* Password buttons follow a field grid, not a control group with its own gap. */
 .panel-security-actions { margin: var(--sp-4) 0 var(--sp-2); gap: var(--sp-3); }
