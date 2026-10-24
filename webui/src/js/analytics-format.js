@@ -778,6 +778,12 @@ export function rankTotal(rank) {
 }
 
 /**
+ * Every image Holodex generates lives under this prefix; a stored value that
+ * starts here is a fallback and may be replaced by a real `channel_photo`.
+ */
+const HOLODEX_IMAGE_PREFIX = 'https://holodex.net/statics/channelImg/';
+
+/**
  * One-letter stand-in for a channel photo, matching the account badge: the
  * first non-blank character, uppercased, `?` when there is nothing to show.
  */
@@ -786,21 +792,83 @@ export function letterMark(name) {
 }
 
 /**
+ * Holodex's generated channel image. Same fallback 直播与预告 uses
+ * (`getHolodexChannelPhotoUrl` in `stream-list.js`); the backend builds the
+ * same URL from a YouTube channel id (`public/streams/images.rs`).
+ */
+export function holodexChannelPhoto(channelId) {
+  const id = String(channelId ?? '').trim();
+  return id ? `${HOLODEX_IMAGE_PREFIX}${encodeURIComponent(id)}/100.png` : '';
+}
+
+/**
+ * Holodex only keeps channel images for YouTube channel ids (`UC` + 22 chars),
+ * so Twitch logins and niconico ids skip the fallback instead of 404ing.
+ */
+export function isHolodexChannelId(channelId) {
+  return /^UC[\w-]{20,}$/.test(String(channelId ?? '').trim());
+}
+
+/**
  * `channel → photo` index over the multi-platform stream rows. The history
- * payload has no avatar, so the podium reads the live stream list; rows without
- * a usable `channel_photo` are skipped. `channel_id` is the exact key and the
- * name is a fallback, so a renamed channel still matches when the platform id
- * is missing from the history row.
+ * payload has no avatar, so the podium reads the live stream list; `channel_id`
+ * is the exact key and the name is a fallback, so a renamed channel still
+ * matches when the platform id is missing from the history row.
+ *
+ * The list only carries live/upcoming broadcasts, and a row may have no
+ * `channel_photo` at all, so a row with a YouTube id still contributes
+ * Holodex's generated image — otherwise a channel that happens to be offline
+ * would lose its avatar.
  */
 export function photoIndex(rows) {
   const index = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
-    const url = typeof row?.channel_photo === 'string' ? row.channel_photo.trim() : '';
+    const photo = typeof row?.channel_photo === 'string' ? row.channel_photo.trim() : '';
+    const id = String(row?.channel_id ?? '').trim();
+    const url = photo || (isHolodexChannelId(id) ? holodexChannelPhoto(id) : '');
     if (!url) continue;
-    if (row.channel_id) index.set(String(row.channel_id), url);
-    if (row.channel_name && !index.has(String(row.channel_name))) index.set(String(row.channel_name), url);
+    // A real photo beats a generated image (in any row order), otherwise the
+    // first row that covers a key wins — the list order is not meaningful.
+    const store = key => {
+      if (!key) return;
+      const current = index.get(key);
+      if (current === undefined || (photo && current.startsWith(HOLODEX_IMAGE_PREFIX))) index.set(key, url);
+    };
+    store(id);
+    store(String(row?.channel_name ?? '').trim());
   }
   return index;
+}
+
+/**
+ * `rank key → channel_id` from the history rows. The channel ranking merges
+ * platforms, so its key is the channel name; this map is what turns that name
+ * back into the id Holodex can render.
+ */
+export function channelIdIndex(sessions) {
+  const index = new Map();
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    const key = channelRankKey(session);
+    const id = String(session?.channel_id ?? '').trim();
+    if (key && id && !index.has(key)) index.set(key, id);
+  }
+  return index;
+}
+
+/**
+ * Lookup for a rank key (`platform:channel`, or the merged channel name): the
+ * index is keyed by the channel part alone. Falls back to the Holodex image for
+ * a YouTube id the live list did not cover, and returns `''` — rendered as a
+ * monogram — when neither knows the channel.
+ */
+export function channelAvatar(key, photos, ids) {
+  const direct = photoFor(photos, key);
+  if (direct) return direct;
+  if (!(ids instanceof Map)) return '';
+  const raw = String(key ?? '');
+  const bare = raw.replace(/^[^:]*:/, '');
+  const id = String(ids.get(bare) ?? ids.get(raw) ?? '').trim();
+  return isHolodexChannelId(id) ? holodexChannelPhoto(id) : '';
 }
 
 /**

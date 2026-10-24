@@ -7,6 +7,7 @@ import {
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
   relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
   bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
+  holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from '../src/js/analytics-format.js';
 
@@ -307,17 +308,14 @@ test('photoIndex keys avatars by channel id and name, skipping rows without one'
   const index = photoIndex([
     { channel_id: 'UC1', channel_name: '示例频道 001', channel_photo: '/a.png' },
     { channel_id: 'demo_games', channel_name: '示例频道 002', channel_photo: ' https://cdn.example/b.png ' },
-    { channel_id: 'UC3', channel_name: '示例频道 003' },
     { channel_name: '示例频道 004', channel_photo: '/d.png' },
     { channel_id: 'UC5', channel_name: '示例频道 001', channel_photo: '/e.png' },
-    { channel_id: 'UC6', channel_photo: '   ' },
     null,
     'nope',
   ]);
   assert.equal(index.get('UC1'), '/a.png');
   assert.equal(index.get('示例频道 001'), '/a.png', 'the name is a fallback key');
   assert.equal(index.get('demo_games'), 'https://cdn.example/b.png', 'the URL is trimmed');
-  assert.equal(index.get('示例频道 003'), undefined, 'a row without a photo adds nothing');
   assert.equal(index.get('示例频道 004'), '/d.png', 'a name-only row still matches');
   assert.equal(index.get('UC5'), '/e.png');
   assert.equal(photoIndex(null).size, 0);
@@ -331,6 +329,79 @@ test('photoIndex keys avatars by channel id and name, skipping rows without one'
   assert.equal(photoFor(new Map(), 'YT:UC1'), '');
   assert.equal(photoFor(null, 'YT:UC1'), '', 'a missing index never throws');
   assert.equal(photoFor(index, ''), '');
+});
+
+test('a photo-less row still yields Holodex\'s channel image for a YouTube id', () => {
+  const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
+  const url = `https://holodex.net/statics/channelImg/${yt}/100.png`;
+  // The live list only carries live/upcoming broadcasts, and even those rows
+  // may have no photo — the ranking still needs an avatar for the channel.
+  const bare = photoIndex([{ channel_id: yt, channel_name: '結木こかげ' }]);
+  assert.equal(bare.get(yt), url);
+  assert.equal(bare.get('結木こかげ'), url);
+
+  // A real photo from any row wins over the generated one.
+  const mixed = photoIndex([
+    { channel_id: yt, channel_name: '結木こかげ' },
+    { channel_id: yt, channel_name: '結木こかげ', channel_photo: '/x.png' },
+  ]);
+  assert.equal(mixed.get(yt), '/x.png');
+  assert.equal(mixed.get('結木こかげ'), '/x.png');
+
+  // Twitch logins and niconico ids have no Holodex channel image.
+  const others = photoIndex([
+    { channel_id: 'demo_games', channel_name: '示例频道 002' },
+    { channel_id: '12345', channel_name: 'ニコ生' },
+  ]);
+  assert.equal(others.size, 0);
+  assert.equal(others.get('demo_games'), undefined);
+  assert.equal(others.get('ニコ生'), undefined);
+
+  assert.equal(isHolodexChannelId(yt), true);
+  assert.equal(isHolodexChannelId('UC1'), false, 'too short for a channel id');
+  assert.equal(isHolodexChannelId('demo_games'), false);
+  assert.equal(isHolodexChannelId(''), false);
+  assert.equal(isHolodexChannelId(null), false);
+  assert.equal(holodexChannelPhoto(yt), url);
+  assert.equal(holodexChannelPhoto(` ${yt} `), url, 'the id is trimmed');
+  assert.equal(holodexChannelPhoto('   '), '');
+  assert.equal(holodexChannelPhoto(null), '');
+});
+
+test('channelIdIndex maps the merged channel key back to its platform id', () => {
+  const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
+  const ids = channelIdIndex([
+    { platform: 'YT', channel_id: yt, channel_name: '結木こかげ' },
+    { platform: 'TW', channel_id: 'kamito', channel_name: '結木こかげ' },
+    { channel_id: '', channel_name: '空' },
+    { channel_id: 'UC2', channel_name: '   ' },
+    null,
+  ]);
+  assert.equal(ids.get('結木こかげ'), yt, 'the first id for a name wins');
+  assert.equal(ids.size, 1, 'blank names and blank ids add nothing');
+  assert.equal(channelIdIndex(null).size, 0);
+  assert.equal(channelIdIndex(undefined).size, 0);
+});
+
+test('channelAvatar prefers the live photo, then Holodex, then a monogram', () => {
+  const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
+  const url = `https://holodex.net/statics/channelImg/${yt}/100.png`;
+  const photos = photoIndex([
+    { channel_id: 'demo_games', channel_name: '示例频道 002', channel_photo: '/b.png' },
+  ]);
+  const ids = channelIdIndex([
+    { platform: 'YT', channel_id: yt, channel_name: '結木こかげ' },
+    { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' },
+  ]);
+  assert.equal(channelAvatar('TW:demo_games', photos, ids), '/b.png', 'the platform key resolves');
+  assert.equal(channelAvatar('示例频道 002', photos, ids), '/b.png', 'so does the merged name key');
+  assert.equal(channelAvatar('結木こかげ', photos, ids), url, 'offline channels use the Holodex image');
+  assert.equal(channelAvatar('YT:結木こかげ', photos, ids), url);
+  assert.equal(channelAvatar('結木こかげ', null, ids), url, 'a missing photo index still falls back');
+  assert.equal(channelAvatar('結木こかげ', photos, null), '', 'without ids there is no fallback');
+  assert.equal(channelAvatar('demo_games', new Map(), ids), '', 'a Twitch id has no generated image');
+  assert.equal(channelAvatar('没有这个频道', photos, ids), '');
+  assert.equal(channelAvatar('', photos, ids), '');
 });
 
 test('letterMark mirrors the account badge: first character, uppercased, ? when blank', () => {

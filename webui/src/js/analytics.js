@@ -18,7 +18,7 @@ import {
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
   channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
-  letterMark, photoIndex, photoFor,
+  channelAvatar, channelIdIndex, letterMark, photoIndex,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
@@ -448,10 +448,14 @@ const TREEMAP_MAX = 9;
 const PODIUM_MAX = 3;
 const RANK_MAX = 5;
 // Channel avatars come from the live multi-platform stream list: the history
-// payload carries no photo, so the podium degrades to a monogram when the list
-// is unavailable. `photoVersion` is part of the panel signature, so photos that
-// arrive after the first paint repaint the ranks exactly once.
+// payload carries no photo, so the podium falls back to Holodex's generated
+// channel image by id, then to a monogram. The list only covers live/upcoming
+// broadcasts, so `channelIds` (rank key → channel id, from the history rows)
+// is what keeps an offline channel's avatar alive. `photoVersion` is part of
+// the panel signature, so photos that arrive after the first paint repaint the
+// ranks exactly once.
 let channelPhotos = new Map();
+let channelIds = new Map();
 let photoVersion = 0;
 let photoController = null;
 // Squarified layout box; CSS keeps the map at this 2:1 ratio, so tiles render
@@ -509,7 +513,9 @@ function renderDurationRank(r) {
   // choice is part of the signature, so flipping it always repaints (R3).
   const key = rangeKey(r);
   const summary = view.summaryKey === key ? view.summary : null;
-  const broadcasts = broadcastGroups(view.sessionsKey === key ? view.sessions || [] : []);
+  const sessions = view.sessionsKey === key ? view.sessions || [] : [];
+  const broadcasts = broadcastGroups(sessions);
+  channelIds = channelIdIndex(sessions);
   const channels = treemapRows(summary?.channel_shares, TREEMAP_MAX);
   const areas = treemapRows(summary?.area_shares, TREEMAP_MAX);
   if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView, photoVersion])) return;
@@ -796,7 +802,7 @@ function rankText(row, i, { labelOf, share, unit, total, fmt }) {
 function rankAvatar(name, key) {
   const wrap = el('span', 'analytics-rank-avatar');
   wrap.setAttribute('aria-hidden', 'true');
-  const url = photoFor(channelPhotos, key);
+  const url = channelAvatar(key, channelPhotos, channelIds);
   if (url) {
     const face = el('span', 'analytics-rank-face', letterMark(name));
     const img = el('img', 'analytics-rank-photo');
@@ -1904,9 +1910,11 @@ function bindControls() {
 }
 
 /**
- * 排行头像: the multi-platform stream list is the only photo source, so one
+ * 排行头像: the multi-platform stream list is the primary photo source, so one
  * request per mount (the server caches it) fills `channelPhotos`; a late reply
  * repaints the ranks only when a panel of that range is already painted (R11).
+ * Channels the list does not cover (offline today) still resolve through
+ * `channelIds` + Holodex's generated image, see `channelAvatar`.
  */
 function loadChannelPhotos() {
   photoController?.abort();

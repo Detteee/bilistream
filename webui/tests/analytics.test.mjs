@@ -632,7 +632,7 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /slot\.append\(head, body\);/);
   assert.doesNotMatch(view, /analytics-podium-block/, 'no filled square pad: the avatar and the mark carry the tier');
   assert.match(view, /function rankAvatar\(name, key\) \{/);
-  assert.match(view, /const url = photoFor\(channelPhotos, key\);/);
+  assert.match(view, /const url = channelAvatar\(key, channelPhotos, channelIds\);/, 'live photo, then Holodex image, then monogram');
   assert.match(view, /img\.addEventListener\('error', \(\) => \{ img\.replaceWith\(face\); \}\);/, 'a failing photo swaps itself for the letter mark');
   assert.match(view, /wrap\.dataset\.photo = '';/);
   assert.match(view, /el\('span', 'analytics-rank-face', letterMark\(name\)\)/);
@@ -730,7 +730,7 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(responsive, /\.analytics \.analytics-rank-avatar \{ width: 44px; height: 44px; \}/);
 });
 
-test('排行面板: 头像来自多平台直播列表，缺失时回退字母标且不阻塞历史绘制', async () => {
+test('排行面板: 头像来自直播列表，离线频道回退 Holodex 图，最后才是字母标', async () => {
   const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
   const format = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
 
@@ -738,8 +738,16 @@ test('排行面板: 头像来自多平台直播列表，缺失时回退字母标
   assert.match(format, /export function photoIndex\(rows\) \{/);
   assert.match(format, /export function photoFor\(index, key\) \{/);
   assert.match(format, /export function letterMark\(name\) \{/);
+  // The list only covers live/upcoming broadcasts, so a channel that is offline
+  // now still gets Holodex's generated image — the same one 直播与预告 uses.
+  assert.match(format, /export function holodexChannelPhoto\(channelId\) \{/);
+  assert.match(format, /export function isHolodexChannelId\(channelId\) \{/);
+  assert.match(format, /export function channelIdIndex\(sessions\) \{/);
+  assert.match(format, /export function channelAvatar\(key, photos, ids\) \{/);
   assert.match(view, /let channelPhotos = new Map\(\);/);
+  assert.match(view, /let channelIds = new Map\(\);/);
   assert.match(view, /let photoVersion = 0;/);
+  assert.match(view, /channelIds = channelIdIndex\(sessions\);/, 'the history rows carry the id the live list may be missing');
 
   // One cached request per mount, not one per history round (m02784 follow-up).
   assert.match(view, /function loadChannelPhotos\(\) \{/);
