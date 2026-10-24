@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
 import {
   DASH, stopLiveDataToBili, biliTotals, aggregateAudience, sessionDuration, expectedResolution, customRange,
   missingNodeText, streamHeat, spectrumColor, broadcastGroups, biliStateLabel, rangeAudience, watchedSourceLabel, orDash, STOP_LIVE_DATA_FIELDS,
-  cleanNotice, broadcastShape, interruptionMarks,
+  cleanNotice, broadcastShape, interruptionMarks, presetRange,
 } from '../src/js/analytics-format.js';
+import {
+  EVENT_PAGE, eventFilter, eventWindow, mergeFeed, pageState, withinWindow,
+} from '../src/js/analytics-events.js';
 import {
   createAnalyticsLoader, renderChunkError, CHUNK_ERROR_TITLE, CHUNK_ERROR_BODY, CHUNK_ERROR_BUTTON,
 } from '../src/js/analytics-loader.js';
@@ -153,6 +157,20 @@ test('calendar heat is a 0–24 hour spectrum, not a relative more/less step', (
   assert.equal(spectrumColor(0.5), 'rgb(213 109 119)');
   assert.equal(spectrumColor(1), 'rgb(255 191 122)');
   assert.notEqual(spectrumColor(0.25), spectrumColor(0.75));
+});
+
+test('calendar failures wear a corner dot that reads on every heat tone (R5)', async () => {
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  // The inset ring vanished into the violet→red→orange ramp. The marker is a
+  // light-blue dot pinned to the cell corner; its ring uses the card ink so the
+  // dot seats on the darkest cell and the ring seats on the brightest one.
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}/);
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\]::after \{\n  content: '';\n  position: absolute;\n  right: 1px;\n  bottom: 1px;\n  width: 4px;\n  height: 4px;\n  border-radius: 50%;\n  background: #82abee;\n  box-shadow: 0 0 0 1px var\(--surface-1\);\n\}/);
+  assert.doesNotMatch(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}[\s\S]{0,120}?inset/, 'the invisible inset ring is gone');
+  // The legend swatch is the same element + attribute, so key and map cannot drift.
+  assert.match(view, /const sw = el\('span', 'analytics-heat'\);\n    Object\.assign\(sw\.dataset, attrs\);/, 'the 有异常 key reuses the cell marker');
+  assert.match(view, /\['有异常', \{ fail: '' \}\]/);
 });
 
 test('audience sessions group ffmpeg pushes by Bilibili live or source id', () => {
@@ -379,8 +397,10 @@ test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () 
   const clearHooks = hooks[1].match(/drawClear:\s*\[([^\]]*)\]/);
   assert.ok(drawHooks, 'uplotOptions wires a draw hook');
   assert.ok(clearHooks, 'uplotOptions wires a drawClear hook');
-  assert.match(drawHooks[1], /drawInterrupts\(u,\s*marks\)/, 'the 中断 marks draw hook is wired');
-  assert.match(clearHooks[1], /drawBroadcastBand\(u,\s*broadcastBand\)/, 'the 场次 band draw hook is wired');
+  // Both hooks read the live spec off the host, so a 场次 switch repaints in
+  // place instead of remounting the chart (that remount was the jitter).
+  assert.match(drawHooks[1], /drawInterrupts\(u,\s*host\._spec\?\.marks\)/, 'the 中断 marks draw hook is wired');
+  assert.match(clearHooks[1], /drawBroadcastBand\(u,\s*host\._spec\?\.broadcastBand \?\? null\)/, 'the 场次 band draw hook is wired');
   assert.doesNotMatch(drawHooks[1], /drawBroadcastBand/, 'the band never shares the draw pass with the marks');
   assert.match(view, /ctx\.setLineDash\(\[4, 3\]\)/);
   assert.match(view, /cssVar\('--warn'\)/);
@@ -568,12 +588,15 @@ test('③ 时长与排行: the ring is the default share view, the button flips 
   assert.match(css, /\.analytics-share-arc\[data-active\] \{ stroke-width: 6; \}/);
   assert.match(css, /\.analytics-share-view\[aria-pressed="true"\] \{ color: var\(--brand\); border-color: var\(--brand\); \}/);
   assert.match(css, /\.analytics-share-key-btn:focus-visible \{ outline: 2px solid var\(--brand\)/);
-  // Narrow widths: the legend wraps under the ring instead of clipping it.
+  // Both columns share one geometry (R7): the ring strip has a fixed height and
+  // the legend rows one fixed height, so the pies' centres and every row line up
+  // even when the two lists hold a different number of rows.
   // The share ring keeps its own namespace: `.analytics-ring` is the
   // reliability donut svg and must never be restyled or reused.
   assert.match(view, /el\('div', 'analytics-share-ring'\)/);
   assert.match(css, /\.analytics \.analytics-share-ring \{\n  display: flex;\n  flex-wrap: wrap;/);
-  assert.match(css, /\.analytics \.analytics-share-legend \{\n  flex: 1 1 190px;/);
+  assert.match(css, /\.analytics \.analytics-share-ring \{[^}]*height: var\(--share-ring-size/);
+  assert.match(css, /\.analytics \.analytics-share-legend \{[^}]*grid-auto-rows: var\(--share-row-h/);
 });
 
 test('统计 KPI row: 弹幕 and 新增粉丝 replace 平均恢复 and 开播场次', async () => {
@@ -637,15 +660,34 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /wrap\.dataset\.photo = '';/);
   assert.match(view, /el\('span', 'analytics-rank-face', letterMark\(name\)\)/);
   assert.match(view, /function podiumMark\(tier\) \{/);
-  assert.match(view, /if \(tier === 1\) \{/, 'the winner wears the crown');
-  // Medallion (m02988): crest, plate, wings and the rank numeral inside the crest.
-  assert.match(view, /viewBox: '0 0 24 26'/);
+  assert.match(view, /if \(tier !== 1\) return podiumMedal\(tier\);/, 'only the winner keeps the crest: #2/#3 get the supplied medals');
+  // #1 (R4a): the shield/plate/numeral crest stays, now with the crown on top
+  // and the same ribbon the #2/#3 medals wear, on one shared 40×44 canvas.
+  assert.match(view, /function podiumMark\(tier\) \{[\s\S]*?viewBox: '0 0 40 44'/, 'the crest rides the supplied 40×44 medal canvas');
+  assert.match(view, /d: 'm11 27-3 14 7-3 4 5 3-14m-1 0 4 14 4-5 7 3-5-14',\n      fill: '#e9b648',\n      stroke: '#a66b13',\n      'stroke-width': '\.7',\n      'stroke-linejoin': 'round',/, 'the winner wears the same ribbon path in its own gold, never the silver one');
+  assert.match(view, /class: 'leaderboard-podium-icon',\n    width: '34',\n    height: '38',/, 'the crest shares the medal footprint: one silhouette for all three');
+  assert.match(view, /'aria-label': '冠军 · 1'/);
   assert.match(view, /class: 'analytics-mark-shield'/);
   assert.match(view, /class: 'analytics-mark-plate'/);
-  assert.match(view, /class: 'analytics-mark-wing'/);
-  assert.match(view, /class: 'analytics-mark-crown'/);
   assert.match(view, /svg\('text', \{ x: '12', y: '17\.6', 'text-anchor': 'middle', class: 'analytics-mark-number' \}\)/);
   assert.match(view, /rank\.textContent = String\(tier\);/);
+  assert.match(view, /d: 'm12 10-2-7 6 3 4-5 4 5 6-3-2 7Z'/, 'the crown is the supplied path, verbatim');
+  assert.match(view, /fill: '#e9b648',\n      stroke: '#a66b13',\n      'stroke-width': '0\.8',\n      'stroke-linejoin': 'round',/, 'the crown keeps its supplied ink');
+  assert.match(view, /mark\.append\(\n    crest,/, 'the crown paints after the crest, so it sits on top of it');
+  assert.doesNotMatch(view, /analytics-mark-wing/, 'the old wings are gone');
+  assert.doesNotMatch(view, /analytics-mark-crown/, 'the old crown is replaced by the supplied path');
+  // #2/#3 (R4a): the supplied 34×38 medals, ribbon and numeral included.
+  assert.match(view, /class: 'leaderboard-podium-icon'/);
+  assert.match(view, /width: '34',\n    height: '38',\n    viewBox: '0 0 40 44',/, 'the mark keeps the supplied 34×38 box, so the viewBox is never squashed');
+  assert.match(view, /role: 'img',\n    'aria-label': bronze \? '季军 · 3' : '亚军 · 2',/, 'role and the supplied aria labels are kept');
+  // The auto id the markup was authored with would collide across three boards.
+  assert.match(view, /const id = `analytics-medal-\$\{tier\}-\$\{\+\+medalSeq\}`;/, 'gradient ids are unique per instance');
+  assert.match(view, /d: 'm11 27-3 14 7-3 4 5 3-14m-1 0 4 14 4-5 7 3-5-14'/);
+  assert.match(view, /svg\('circle', \{ cx: '20', cy: '20', r: '14', fill: `url\(#\$\{id\}\)`/, 'silver is the coin');
+  assert.match(view, /d: 'm20 5 6 3 6 2 2 6 1 6-4 5-4 5-7 2-7-2-4-5-4-5 1-6 2-6 6-2Z'/, 'bronze is the shaped body');
+  assert.match(view, /svg\('circle', \{ cx: '20', cy: '20', r: '10\.5', fill: 'none', stroke: '#fff', 'stroke-opacity': '\.6' \}\)/, 'both medals keep the inner ring');
+  assert.match(view, /'M16 15\.5c4-3 8-1 8 2 0 2-2 3-4 3 2 0 4 1 4 3 0 3-4 5-8 2'/, 'the bronze numeral keeps its shape');
+  assert.match(view, /'M16 17a4 4 0 0 1 8 0c0 3-8 5-8 9h8'/, 'the silver numeral keeps its shape');
   assert.match(view, /const mark = el\('span', 'analytics-podium-mark'\);/);
   // Visual order is 2-1-3 with the winner in the middle; the DOM stays 1-2-3.
   assert.match(css, /\.analytics \.analytics-rank-col\[data-tone="ok"\] \{ --tone: var\(--ok\); \}/, '转播时长 ranked in the ok tone');
@@ -665,10 +707,11 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(css, /\.analytics \.analytics-podium-body \{[\s\S]*?align-items: center;/);
   assert.match(css, /\.analytics \.analytics-podium-value \{[\s\S]*?font-size: var\(--fs-lg\)/);
   assert.doesNotMatch(css, /analytics-podium-share \{[\s\S]{0,240}?repeating-linear-gradient\(/, 'the figure stays clean: no hatch over a number');
-  assert.match(css, /\.analytics \.analytics-podium-mark \{[\s\S]*?width: 26px;[\s\S]*?height: 28px;/);
+  assert.match(css, /\.analytics \.analytics-podium-mark \{\n  position: absolute;[\s\S]*?top: -23px;\n  right: -9px;\n  width: 34px;\n  height: 38px;/, 'one 34×38 mark box for all three tiers, so none is clipped');
+  assert.doesNotMatch(css, /analytics-podium-slot\[data-tier="1"\] \.analytics-podium-mark/, 'no per-tier mark size: the crest shares the medal footprint');
   assert.match(css, /\.analytics \.analytics-mark-shield \{[\s\S]*?fill: var\(--tier, var\(--brand\)\);/);
   assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?font-weight: 700;/);
-  assert.match(responsive, /\.analytics \.analytics-podium-mark \{ top: -11px; right: -5px; width: 22px; height: 24px; \}/);
+  assert.match(responsive, /\.analytics \.analytics-podium-mark \{ top: -14px; right: -7px; \}/, 'the medal is not shrunk at ≤560: only the offsets move');
   assert.match(css, /\.analytics \.analytics-rank-face \{[\s\S]*?color-mix\(in srgb, var\(--tier, var\(--tone, var\(--brand\)\)\) 30%/);
   assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?fill: var\(--surface-1\)/, 'the numeral keeps the surface ink for both themes');
 
@@ -706,23 +749,36 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /fill\.style\.setProperty\('--t', String\(ctx\.max > 0 \? row\.value \/ ctx\.max : 0\)\)/);
   assert.match(css, /\.analytics \.analytics-rank-fill \{[\s\S]*?width: calc\(var\(--t, 0\) \* 100%\)/);
   assert.match(css, /\.analytics \.analytics-rank-fill \{[\s\S]*?linear-gradient\(/);
-  assert.match(css, /\.analytics \.analytics-rank-item\[data-estimated\] \.analytics-rank-fill \{[\s\S]*?repeating-linear-gradient\(/);
-  assert.match(css, /\.analytics \.analytics-rank-bar::after \{/, 'the heatbar carries a threshold tick');
+  assert.doesNotMatch(css, /analytics-rank-bar::after/, 'the 50% threshold tick is deleted: a bar only encodes its own value');
+  assert.doesNotMatch(css, /data-estimated/, 'no hatched fill: an apportioned row keeps the same gradient');
+  assert.doesNotMatch(css, /repeating-linear-gradient\(\s*135deg/, 'no hatch texture remains on the rank bars');
+  // Equal bar lengths (R4b): one fixed figure column, right-aligned figures, so
+  // a longer percentage can never shorten its bar.
+  assert.match(css, /\.analytics \.analytics-rank-item \{[\s\S]*?--rank-figure: 5\.5rem;\n  grid-template-columns: auto minmax\(0, 1fr\) var\(--rank-figure\);/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-avatar\] \{[\s\S]*?grid-template-columns: auto auto minmax\(0, 1fr\) var\(--rank-figure\);/);
+  assert.match(css, /\.analytics \.analytics-rank-value \{[\s\S]*?text-align: end;[\s\S]*?font-variant-numeric: tabular-nums;[\s\S]*?white-space: nowrap;/);
+  assert.match(css, /\.analytics \.analytics-rank-share \{[\s\S]*?text-align: end;[\s\S]*?font-variant-numeric: tabular-nums;/);
+  assert.match(view, /if \(row\.estimated\) item\.dataset\.estimated = '';/, 'the attribute stays: title and aria still carry the fact');
+  assert.match(view, /if \(row\.estimated\) slot\.dataset\.estimated = '';/, 'apportioned podium shares keep the attribute too');
 
-  // Metric copy (R3): percentage and raw value share one source.
+  // Metric copy (R3/R4b): percentage and raw value share one source.
   assert.match(view, /const shareText = formatPercent\(share\(row\)\);/);
-  assert.match(view, /const pct = `\$\{row\.estimated \? '≈' : ''\}\$\{shareText\}`;/, 'apportioned shares get a ≈, not a hatch on the figure');
+  assert.match(view, /const pct = shareText;/, 'no ≈ prefix: the share is exact text, the caveat moves to title/aria');
+  assert.doesNotMatch(view, /row\.estimated \? '≈' : ''/, 'the ≈ glyph is gone from the figure');
   assert.match(view, /const show = fmt \|\| \(v => formatCount\(Math\.round\(v\)\)\);/);
   assert.match(view, /const value = show\(row\.value\);/);
   assert.match(view, /const amount = value;/, 'the visible figure drops the 量词 (m02850)');
   assert.doesNotMatch(view, /`\$\{value\} \$\{unit\}`/, 'no 人/条 suffix on a rendered number');
   assert.match(view, /const ratio = `\$\{value\} \/ \$\{show\(total\)\} \$\{unit\}`;/);
-  assert.match(view, /const aria = `第 \$\{i \+ 1\} 名 \$\{name\}，\$\{value\} \$\{unit\}，占 \$\{shareText\}\$\{row\.estimated \? '，按转播时长分摊' : ''\}`;/, 'the aria label keeps the unit and the plain share');
+  assert.match(view, /const aria = `第 \$\{i \+ 1\} 名 \$\{name\}，\$\{value\} \$\{unit\}，占 \$\{shareText\}\$\{apportioned \? `，\$\{apportioned\}` : ''\}`;/, 'the aria label keeps the unit and carries the apportioned caveat');
+  assert.match(view, /const apportioned = row\.estimated \? '按转播时长分摊' : '';/, 'one source for the caveat');
+  assert.match(view, /const tip = \[tipOf \? tipOf\(row\.key\) : '', apportioned\]\.filter\(Boolean\)\.join\(' · '\);/, 'the title carries the caveat');
   assert.match(view, /el\('span', 'analytics-rank-share', text\.pct\)/);
   assert.match(view, /const total = rankTotal\(rank\);/);
 
   // Semantics and narrow layout (R5/R6).
-  assert.match(view, /head\.append\(el\('h3', 'analytics-share-title', title\), el\('span', 'analytics-note', '占比为该列合计 · ≈ 与斜纹为按转播时长分摊'\)\)/);
+  assert.match(view, /head\.append\(el\('h3', 'analytics-share-title', title\)\);/);
+  assert.doesNotMatch(view, /analytics-note|占比为该列合计/, 'the explanatory note line is deleted');
   assert.match(view, /board\.setAttribute\('role', 'list'\)/);
   assert.match(view, /list\.setAttribute\('role', 'list'\)/);
   assert.match(responsive, /\.analytics \.analytics-podium \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\)/);
@@ -774,27 +830,88 @@ test('排行面板: 头像来自直播列表，离线频道回退 Holodex 图，
 test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cells stay spans', async () => {
   const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
   const css = await readFile(new URL('../src/shared.css', import.meta.url), 'utf8');
+  const stripModule = await readFile(new URL('../src/js/analytics-strip.js', import.meta.url), 'utf8');
+  const styles = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const responsive = await readFile(new URL('../src/responsive.css', import.meta.url), 'utf8');
 
-  // Only a cell with a 场次 becomes a control; Enter/Space come from the tag.
-  assert.match(view, /const c = el\('button', 'analytics-strip-cell analytics-strip-cell--hit'\);/);
-  assert.match(view, /c\.type = 'button';/);
-  assert.match(view, /c\.setAttribute\('aria-label', stripCellName\(group\.name, cell\.state, stripClock\(r, cell\.start\)\)\);/);
-  assert.match(view, /c\.addEventListener\('click', \(\) => openSessionDetail\(hit\.id\)\);/);
-  assert.match(view, /strip\.append\(hit \? stripCellButton\(g, cell, hit, r\) : stripCellSpan\(cell\)\);/);
+  // Only a run overlapping a 场次 becomes a control; Enter/Space come from the tag.
+  assert.match(view, /const seg = el\(hit \? 'button' : 'span', hit \? 'analytics-strip-seg analytics-strip-seg--hit' : 'analytics-strip-seg'\);/);
+  assert.match(view, /seg\.dataset\.state = run\.state;/);
+  assert.match(view, /seg\.style\.flexGrow = String\(run\.count\);/);
+  assert.match(view, /seg\.setAttribute\('aria-label', stripCellName\(group\.name, run\.state, stripClock\(r, run\.start\)\)\);/);
+  assert.match(view, /seg\.addEventListener\('click', \(\) => openSessionDetail\(hit\.id\)\);/);
+  // Merged runs: both the per-channel rows and the aggregate strip.
+  assert.equal((view.match(/stripRuns\(/g) || []).length, 2, 'both strips merge their cells');
+  assert.match(view, /for \(const run of stripRuns\(cells\)\) \{\n      const hit = runHit\(g\.list, run, r\.to\);/);
+  assert.match(view, /strip\.append\(stripSeg\(g, run, r, hit, stripStateLabel\(run\.state\)\)\);/);
+
+  // R2: the default row is one aggregate strip plus the channel count, built
+  // from the same cells so an aggregate run can open the same 场次.
+  assert.match(view, /const cells = aggregateCells\(rows, STRIP_CELLS\);/);
+  assert.match(view, /const quiet = rows\.filter\(row => !row\.cells\.some\(cell => cell\.state === 'live'\)\)\.length;/);
+  assert.match(view, /const summary = summaryText\(rows\.length, quiet\);/);
+  assert.match(view, /el\('span', 'analytics-strip-count', summary\.text\)/);
+  assert.match(view, /aggregate\.setAttribute\('aria-label', summary\.label\);/);
+  assert.match(view, /for \(const run of stripRuns\(cells\)\) \{\n    const hit = aggregateHit\(rows, run, r\.to\);/);
+  assert.match(view, /aggregate\.append\(stripSeg\(hit\?\.group, run, r, hit\?\.session, aggregateRunNote\(rows, run\)\)\);/);
+
+  // The per-channel rows live in the detail container, closed by default.
+  assert.match(view, /detail\.id = 'analytics-strip-detail';/);
+  assert.match(view, /detail\.hidden = !view\.stripOpen;/);
+  assert.match(view, /detail\.append\(scroll, legend\);/);
+  assert.match(view, /stripOpen: false/);
+  // 显示更多 only flips hidden/aria/label on the prebuilt list: no refetch.
+  assert.match(view, /function applyStripToggle\(\) \{/);
+  assert.match(view, /toggle\.hidden = !detail;/);
+  assert.match(view, /toggle\.setAttribute\('aria-expanded', String\(open\)\);/);
+  assert.match(view, /toggle\.textContent = toggleLabel\(open\);/);
+  assert.match(view, /\$\('analytics-strip-toggle'\)\.addEventListener\('click', \(\) => \{[\s\S]{0,160}?applyStripToggle\(\);/);
+  // The old copy (转播中 · 无活动) is gone: the count is the only visible text.
+  assert.doesNotMatch(view, /个频道 · \$\{formatCount\(liveCount\)\} 转播中/);
 
   // The scroll box is the tab stop; the row keeps one text equivalent per
   // channel and must not be a role="img" holding focusable children.
   assert.match(view, /scroll\.tabIndex = 0;/);
   assert.match(view, /scroll\.setAttribute\('role', 'group'\);/);
-  assert.match(view, /scroll\.setAttribute\('aria-label', stripScrollLabel\(totalChannels\)\);/);
+  assert.match(view, /scroll\.setAttribute\('aria-label', stripScrollLabel\(rows\.length\)\);/);
   assert.match(view, /strip\.setAttribute\('role', 'group'\);/);
   assert.match(view, /strip\.setAttribute\('aria-label', stripChannelSummary\(g\.name, platformName\(g\.platform\), uptime, failures\)\);/);
   assert.doesNotMatch(view, /strip\.setAttribute\('role', 'img'\)/);
 
-  // Both rings are reachable: the scroll landmark and each hit cell.
+  // Both rings are reachable: the scroll landmark and each hit run.
   assert.match(css, /\.analytics-strip-scroll:focus-visible \{/);
-  assert.match(css, /\.analytics-strip-cell--hit:focus-visible \{/);
-  assert.match(css, /\.analytics-strip-cell--hit \{ cursor: pointer; \}/, 'a hit cell still reads as a control');
+  assert.match(css, /\.analytics-strip-seg--hit:focus-visible \{/);
+  assert.match(css, /\.analytics-strip-seg--hit \{ cursor: pointer; \}/, 'a hit run still reads as a control');
+  // The global `button { min-height: 38px }` must not reach a run: a flex item's
+  // automatic minimum would lift the whole strip, so the reset pins the run to
+  // its track (R2).
+  const segReset = css.slice(css.indexOf('.analytics-strip-seg {'), css.indexOf('.analytics-strip-seg--hit'));
+  assert.match(segReset, /min-width: 0;/);
+  assert.match(segReset, /min-height: 0;/, 'a run never inherits the action-button minimum');
+
+  // R2: the collapsed panel is one row; the toggle owns the 44px tap target.
+  assert.match(styles, /\.analytics \.analytics-strip \{ display: flex; align-items: stretch; gap: 2px; height: 22px; \}/);
+  assert.match(styles, /\.analytics \.analytics-strip-seg \{ flex: 1 1 0; min-width: 2px; border-radius: 2px; background: var\(--surface-4\); \}/);
+  assert.match(styles, /\.analytics \.analytics-strip-seg\[data-state="gap"\] \{/);
+  assert.match(styles, /\.analytics \.analytics-legend \.analytics-strip-seg \{ flex: 0 0 10px; height: 10px; \}/);
+  assert.match(styles, /\.analytics \.analytics-strip--summary \{ flex: 1 1 auto; height: 18px; \}/);
+  assert.match(styles, /\.analytics \.analytics-strip-panel \.panel__body \{ padding-block: var\(--sp-3\); \}/);
+  // The old per-cell class is gone from every module this panel owns.
+  const legacyCell = ['analytics', 'strip', 'cell'].join('-');
+  assert.doesNotMatch(view + styles + stripModule, new RegExp(legacyCell));
+  assert.match(responsive, /\.analytics #analytics-strip-toggle \{ min-height: 44px; min-width: 44px; \}/);
+
+  // Legend: four states only — idle is deliberately unnamed everywhere.
+  assert.match(view, /for \(const state of \['live', 'warn', 'fail', 'gap'\]\) \{/);
+  assert.match(view, /const sw = el\('span', 'analytics-strip-seg analytics-swatch'\);/);
+  assert.doesNotMatch(view, /源未开播/);
+
+  // The pure helpers keep the visible count and the a11y label apart, and merge
+  // contiguous cells into runs the view can paint as one bar each.
+  assert.match(stripModule, /export function stripRuns\(cells\) \{/);
+  assert.match(stripModule, /export function summaryText\(total, trouble = 0\) \{/);
+  assert.match(stripModule, /const text = `\$\{formatCount\(total\)\} 个频道`;/);
+  assert.match(stripModule, /label: `转播状态汇总：\$\{text\}\$\{quiet\}`/);
 });
 
 test('② 图注: 推流时长 and 开播日历 are focusable figures named by a pure helper', async () => {
@@ -824,13 +941,25 @@ test('④ 非破坏刷新: the pending cue replaces the stale note and adds no l
   assert.match(view, /function setPending\(key, tone = ''\) \{/);
   assert.match(view, /function clearPending\(key\) \{/);
   assert.match(view, /body\.dataset\.pendingTone = tone;/);
-  assert.match(view, /for \(const key of roundKeys\) setPending\(key\);/);
+  assert.match(view, /for \(const key of roundKeys\) if \(!bodyOf\(key\)\?\.dataset\.loaded\) setPending\(key\);/);
   assert.match(view, /if \(stale\.has\(name\)\) pending\('error'\);/);
 
-  // The badge is out of flow on both tones: a panel never reflows for it.
-  assert.match(shared, /\.panel__body--pending::before \{\n  content: '正在刷新…';\n  position: absolute;/);
-  assert.match(shared, /\.panel__body--pending\[data-pending-tone="error"\]::before \{\n  content: '刷新失败，显示缓存数据';/);
+  // R1 silent loading: no badge over the content, no hatch animation, no
+  // opacity change — the cached rows stay readable and in place. The only cue
+  // is a 2px line on the top edge, and it animates transform/opacity only.
+  assert.match(shared, /\.panel__body--pending::after \{\n  content: '';/);
+  assert.match(shared, /animation: pending-line 1\.4s var\(--ease\) infinite;/);
+  assert.match(shared, /@keyframes pending-line \{/);
+  assert.doesNotMatch(shared, /pending-stripe/, 'the animated hatch is gone');
+  assert.doesNotMatch(shared, /正在刷新…/, 'no badge covers the cached content');
+  assert.doesNotMatch(shared, /\.panel__body--pending::before/, 'the silent cue is a single line, not a badge');
+  assert.doesNotMatch(shared, /\.panel__body--pending \{[^}]*opacity:/, 'a refresh never dims the panel');
+  // A failed refresh keeps the line but stops moving, and the level is said in
+  // plain words out of flow for screen readers instead of over the table.
   assert.match(shared, /\.panel__body--pending\[data-pending-tone="error"\]::after \{/);
+  assert.match(shared, /@media \(prefers-reduced-motion: reduce\) \{\n  \.panel__body--pending::after \{/);
+  assert.match(view, /\[data-pending-note\]/);
+  assert.match(view, /刷新失败，显示缓存数据/);
 });
 
 test('④ 非破坏刷新: an identical payload and a foreign-range payload paint nothing', async () => {
@@ -929,4 +1058,239 @@ test('近事件: notify titles use the backend labeler copy, not a raw event key
   // An unforeseen rule keeps the raw key inside a marked fallback.
   assert.equal(mock.notifyTitle('made.up'), 'QQ 通知已送达：未知通知（made.up）');
   for (const label of Object.values(mock.NOTIFY_LABEL)) assert.doesNotMatch(label, /^[a-z][a-z.]*$/, label);
+});
+
+// ---------- R3: 刷新节流 ----------
+
+const analyticsView = () => readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+
+// One function body out of a module, so a slice can run the real logic in a vm.
+async function sliceFunction(name) {
+  const view = await analyticsView();
+  const found = view.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`));
+  assert.ok(found, `${name} still exists in analytics.js`);
+  return found[0];
+}
+
+// The stale hint and the auto-refresh timer, running for real over a fake
+// button and select. A round is only ever observed through `rounds`.
+async function staleHarness() {
+  const view = await analyticsView();
+  const rhythm = view.slice(view.indexOf('// ---------- 刷新节奏 ----------'), view.indexOf('async function refresh('));
+  assert.ok(rhythm.includes('let historyStale = false'), 'the stale flag and its painter sit together');
+  const note = view.match(/export function noteHistory\(\)[\s\S]*?\n}\n/);
+  assert.ok(note, 'noteHistory is a module export');
+  const button = {
+    title: '',
+    dataset: {},
+    attrs: { 'aria-label': '刷新统计' },
+    getAttribute(name) { return this.attrs[name] ?? null; },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    removeAttribute(name) { delete this.attrs[name]; },
+  };
+  const select = { value: '0' };
+  const rounds = [];
+  const ticks = [];
+  const ctx = {
+    $: id => (id === 'analytics-refresh-btn' ? button : id === 'analytics-autorefresh' ? select : { open: false }),
+    refresh: options => rounds.push(options || {}),
+    hoverPause: false,
+    deps: { isDashboardVisible: () => true },
+    setInterval: (callback, ms) => ticks.push({ callback, ms }),
+    clearInterval: () => {},
+  };
+  const code = [
+    'let autoTimer = 0;',
+    rhythm,
+    await sliceFunction('startAutoRefresh'),
+    note[0].replace('export ', ''),
+    'globalThis.start = startAutoRefresh;',
+    'globalThis.note = noteHistory;',
+    'globalThis.paint = paintStale;',
+    'globalThis.setStale = value => { historyStale = value; };',
+    'globalThis.isStale = () => historyStale;',
+  ].join('\n');
+  vm.runInNewContext(code, ctx);
+  return { ctx, button, select, rounds, ticks, start: ctx.start, note: ctx.note, paint: ctx.paint, setStale: ctx.setStale, isStale: ctx.isStale };
+}
+
+test('R3: preset ranges are minute-aligned so an unchanged round repaints nothing', async () => {
+  const pick = await sliceFunction('roundedRange');
+  const ctx = { presetRange, prefs: { range: { preset: '24h' } } };
+  vm.runInNewContext(`${pick}\n${await sliceFunction('resolvedRange')}\nglobalThis.resolved = resolvedRange;`, ctx);
+  for (const preset of ['24h', '7d', '30d']) {
+    ctx.prefs.range = { preset };
+    const range = ctx.resolved();
+    assert.equal(range.preset, preset);
+    assert.equal(range.from % 60, 0, `${preset} from is minute-aligned`);
+    assert.equal(range.to % 60, 0, `${preset} to is minute-aligned`);
+    assert.ok(range.to > range.from);
+    assert.deepEqual(ctx.resolved(), range, 'two rounds inside the same minute are keyed the same');
+  }
+  ctx.prefs.range = { preset: 'bogus' };
+  assert.equal(ctx.resolved().preset, '7d', 'an unknown preset falls back to the default window');
+  ctx.prefs.range = { preset: 'custom', from: NOW, to: NOW + 600 };
+  assert.deepEqual({ ...ctx.resolved() }, { preset: 'custom', from: NOW, to: NOW + 600 }, 'a custom range keeps the reader\'s exact bounds');
+});
+
+test('R3: a history push only marks the view stale; the dot needs 自动刷新=关', async () => {
+  const harness = await staleHarness();
+  const { ctx, button, select } = harness;
+  ctx.history = () => { throw new Error('noteHistory must not fetch history'); };
+  harness.note();
+  assert.equal(harness.isStale(), true, 'the push is remembered');
+  assert.equal(harness.rounds.length, 0, 'a push never pulls a round by itself');
+  // 自动刷新=关 is the shipped default: the reader gets the hint instead.
+  assert.equal(button.dataset.stale, '', 'the refresh button grows a stale dot');
+  assert.equal(button.title, '有新数据，点此刷新');
+  assert.equal(button.getAttribute('aria-label'), '有新数据，点此刷新');
+  select.value = '60';
+  harness.paint();
+  assert.equal(button.dataset.stale, undefined, '自动刷新 on: the timer owns the round, no dot');
+  assert.equal(button.getAttribute('aria-label'), '刷新统计', 'the resting label comes back');
+  assert.equal(button.getAttribute('title'), null, 'the markup had no title, so none is invented');
+});
+
+test('R3: the auto-refresh tick runs only while the view is stale', async () => {
+  const { ctx, button, select, rounds, ticks, start, setStale } = await staleHarness();
+  select.value = '60';
+  start();
+  assert.equal(ticks.length, 1);
+  assert.equal(ticks[0].ms, 60_000);
+  ticks[0].callback();
+  assert.equal(rounds.length, 0, 'a quiet view makes the tick a no-op');
+  setStale(true);
+  ticks[0].callback();
+  assert.equal(rounds.length, 1, 'a stale view pulls one round');
+  assert.equal(rounds[0].force, true, '…and it is a forced round');
+  ctx.hoverPause = true;
+  ticks[0].callback();
+  assert.equal(rounds.length, 1, 'hovering still pauses a stale round');
+  ctx.hoverPause = false;
+  ctx.deps.isDashboardVisible = () => false;
+  ticks[0].callback();
+  assert.equal(rounds.length, 1, 'a hidden dashboard still pauses');
+  select.value = '0';
+  start();
+  assert.equal(ticks.length, 1, '自动刷新=关 creates no timer at all');
+  setStale(true);
+  assert.equal(button.dataset.stale, '', 'and the stale hint comes back with it');
+});
+
+test('R3: the loading line waits 400 ms and the round clears it', async () => {
+  const view = await analyticsView();
+  assert.match(view, /const PENDING_CUE_MS = 400;/);
+  const body = view.slice(view.indexOf('async function refresh('), view.indexOf('\nfunction selectRange('));
+  assert.doesNotMatch(body, /for \(const key of roundKeys\) setPending\(key\);/, 'nothing is painted immediately');
+  assert.match(body, /const cue = setTimeout\(\(\) => \{/, 'the cue is deferred');
+  assert.match(body, /if \(!bodyOf\(key\)\?\.dataset\.loaded\) setPending\(key\);/, 'only panels with nothing painted');
+  assert.match(body, /\}, PENDING_CUE_MS\);/, '…by exactly that delay');
+  assert.match(body, /clearTimeout\(cue\)/, 'the round end clears the timer');
+  assert.match(body, /for \(const key of roundKeys\) clearPending\(key\)/, 'and any line it raised');
+  assert.match(body, /controller\.signal\.addEventListener\('abort', \(\) => clearTimeout\(cue\)/, 'an aborted round clears it too');
+  assert.match(body, /historyStale = false;\n  paintStale\(\);/, 'a round spends the stale hint');
+  assert.match(view, /export function noteHistory\(\) \{\n  historyStale = true;\n  paintStale\(\);\n\}/);
+  assert.doesNotMatch(view.slice(view.indexOf('export function noteHistory(')), /history\(|refresh\(/, 'noteHistory never fetches');
+});
+
+// ---------- task-3: the feed belongs to the view, not to the minute ----------
+
+async function eventKeyHarness() {
+  const code = [await sliceFunction('scopeParam'), await sliceFunction('eventKey'), 'globalThis.key = eventKey;'].join('\n');
+  const view = { range: { preset: '24h', from: NOW - DAY, to: NOW }, eventFilter: 'all' };
+  const ctx = { view, prefs: { scope: '' }, eventFilter };
+  vm.runInNewContext(code, ctx);
+  return { ctx, view, key: ctx.key };
+}
+
+test('task-3: a preset range plus filter plus scope is the events feed identity', async () => {
+  const { ctx, view, key } = await eventKeyHarness();
+  const first = key();
+  assert.equal(first, 'all:all:24h', 'the key names the view, never the bounds');
+  view.range = { preset: '24h', from: NOW - DAY + 60, to: NOW + 60 };
+  assert.equal(key(), first, 'a minute later the same view keeps the feed');
+  view.range = { preset: '7d', from: NOW - 7 * DAY, to: NOW };
+  assert.equal(key(), 'all:all:7d', 'another preset is another feed');
+  view.range = { preset: '24h', from: NOW - DAY, to: NOW };
+  view.eventFilter = 'anomaly';
+  assert.equal(key(), 'anomaly:all:24h', 'another filter is another feed');
+  view.eventFilter = 'all';
+  ctx.prefs.scope = 'node:7';
+  assert.equal(key(), 'all:node:7:24h', 'another node scope is another feed');
+  ctx.prefs.scope = '';
+  view.range = { preset: 'custom', from: NOW - 7200, to: NOW };
+  assert.equal(key(), `all:all:custom:${NOW - 7200}:${NOW}`, 'a custom range keeps its bounds');
+  view.range = { preset: 'custom', from: NOW - 7100, to: NOW };
+  assert.notEqual(key(), `all:all:custom:${NOW - 7200}:${NOW}`, 'a moved custom bound is another feed');
+  view.range = { preset: 'custom', from: NOW - 7200, to: NOW };
+  assert.equal(key(), `all:all:custom:${NOW - 7200}:${NOW}`, 'coming back to the same bounds restores the key');
+});
+
+// The real eventFeed/eventKey/eventWindowRows/renderEvents over a fake DOM, so
+// the "a new-minute round must not collapse 加载更多" path runs as code, not as
+// a regex. paintEvents/eventFooter/markLoaded only paint; the state is what
+// `view.events` ends up with.
+async function feedHarness() {
+  const code = [
+    await sliceFunction('scopeParam'),
+    await sliceFunction('eventFeed'),
+    await sliceFunction('eventKey'),
+    await sliceFunction('eventWindowRows'),
+    await sliceFunction('renderEvents'),
+    'globalThis.render = renderEvents;',
+  ].join('\n');
+  const view = { range: { preset: '24h', from: NOW - DAY, to: NOW }, eventFilter: 'all', events: null };
+  const ctx = {
+    view,
+    prefs: { scope: '' },
+    eventFilter, eventWindow, withinWindow, mergeFeed, pageState, EVENT_PAGE,
+    rangeKey: range => `${range?.from}:${range?.to}`,
+    paintChanged: () => true,
+    paintEvents() {},
+    markLoaded() {},
+    eventFooter() {},
+  };
+  vm.runInNewContext(code, ctx);
+  return { ctx, view, render: ctx.render };
+}
+
+const eventRows = (from, count) => Array.from({ length: count }, (_, index) => ({
+  id: `e${index}`, at: from + index * 30, kind: 'stream.failed', severity: 'warn', title: `事件 ${index}`,
+}));
+
+test('task-3: a new-minute round keeps the opened rows and drops ones outside the window', async () => {
+  const { view, render } = await feedHarness();
+  const aged = { id: 'aged', at: NOW - DAY, kind: 'x', severity: 'info', title: 'aged' };
+  render({ items: [aged, ...eventRows(NOW - 6000, 12)], next_cursor: null, more: false });
+  assert.equal(view.events.key, 'all:all:24h');
+  assert.equal(view.events.shown, EVENT_PAGE, 'the feed starts with one page');
+  assert.equal(view.events.items.length, 13);
+
+  // 加载更多 had opened a second page before the round.
+  view.events.shown = 2 * EVENT_PAGE;
+
+  // The automatic round lands in the next minute: same view, so the same feed.
+  view.range = { preset: '24h', from: NOW - DAY + 60, to: NOW + 60 };
+  render({ items: eventRows(NOW - 6000, 12), next_cursor: null, more: false });
+  assert.equal(view.events.key, 'all:all:24h', 'the key did not move with the minute');
+  assert.equal(view.events.shown, 2 * EVENT_PAGE, 'the rows the reader opened survive the round');
+  assert.equal(view.events.items.some(row => row.id === 'aged'), false, 'a row that left the 24 h window drops');
+  assert.equal(view.events.items.length, 12);
+
+  view.range = { preset: 'custom', from: NOW - 7200, to: NOW };
+  render({ items: eventRows(NOW - 6000, 12), next_cursor: null, more: false });
+  assert.equal(view.events.shown, EVENT_PAGE, 'another view starts back at one page');
+  assert.equal(view.events.items.some(row => row.id === 'aged'), false);
+});
+
+test('task-3: renderEvents folds a same-view page in, trimming the buffer', async () => {
+  const view = await analyticsView();
+  const body = view.slice(view.indexOf('function renderEvents('), view.indexOf('\n// ---------- 本场详情 ----------'));
+  assert.match(body, /const rows = eventWindowRows\(page\.items\);/);
+  assert.match(body, /feed\.items = fresh \? rows : mergeFeed\(eventWindowRows\(feed\.items\), rows\);/, 'the merged branch re-trims the old buffer against the live window');
+  assert.match(body, /feed\.shown = Math\.min\(fresh \? EVENT_PAGE : Math\.max\(EVENT_PAGE, feed\.shown\), feed\.items\.length\);/);
+  const key = view.slice(view.indexOf('function eventKey()'), view.indexOf('function eventList()'));
+  assert.doesNotMatch(key, /rangeKey/, 'the feed key is not the sliding bounds');
+  assert.match(key, /scopeParam\(\)\.scope \|\| 'all'/, 'the scope token reuses the one scope reader');
+  assert.match(key, /:custom:\$\{view\.range\?\.from\}:\$\{view\.range\?\.to\}/, 'a custom range keeps its bounds');
 });

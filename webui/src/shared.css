@@ -574,66 +574,58 @@ use {
   }
 }
 
-/* -- Pending overlay on cached analytics panels ------------------------- */
+/* -- Pending state on cached analytics panels --------------------------- */
 
-.panel__body--pending {
-  position: relative;
-  opacity: .7;
-}
+/* Silent loading (R1): a refresh must not move anything. The cached content
+   stays fully opaque and interactive; the only signal is a 2px indeterminate
+   line pinned to the top edge of the body. It is out of flow, and it animates
+   `transform`/`opacity` only, so it cannot reflow the panel or counteract the
+   sub-pixel layout the user is reading. */
+.panel__body--pending { position: relative; }
 
 .panel__body--pending::after {
   content: '';
   position: absolute;
-  inset: 0;
+  inset-block-start: 0;
+  inset-inline: 0;
+  height: 2px;
   pointer-events: none;
-  background: repeating-linear-gradient(
-    90deg,
-    transparent,
-    transparent 8px,
-    color-mix(in srgb, var(--brand) 6%, transparent) 8px,
-    color-mix(in srgb, var(--brand) 6%, transparent) 16px
-  );
-  animation: pending-stripe 1.5s var(--ease) infinite;
-}
-
-/* The tone of the in-flight refresh, as an out-of-flow badge: it names the
-   state without adding a single layout box to the panel (R4). */
-.panel__body--pending::before {
-  content: '正在刷新…';
-  position: absolute;
-  top: var(--sp-2);
-  right: var(--sp-2);
-  z-index: 1;
-  padding: 2px var(--sp-2);
   border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--brand) 14%, var(--surface-1));
-  color: var(--text);
-  font-size: var(--fs-xs);
-  line-height: 1.5;
-  pointer-events: none;
-}
-
-.panel__body--pending[data-pending-tone="error"] { opacity: .85; }
-
-.panel__body--pending[data-pending-tone="error"]::before {
-  content: '刷新失败，显示缓存数据';
-  background: color-mix(in srgb, var(--danger) 16%, var(--surface-1));
-  color: var(--danger);
-}
-
-.panel__body--pending[data-pending-tone="error"]::after {
-  background: repeating-linear-gradient(
+  transform-origin: left center;
+  background: linear-gradient(
     90deg,
-    transparent,
-    transparent 8px,
-    color-mix(in srgb, var(--danger) 8%, transparent) 8px,
-    color-mix(in srgb, var(--danger) 8%, transparent) 16px
+    color-mix(in srgb, var(--brand) 35%, transparent),
+    var(--brand)
+  );
+  animation: pending-line 1.4s var(--ease) infinite;
+}
+
+/* A failed refresh keeps the same silent shape but in the error tone: the line
+   stays, the cached rows stay readable, and the reader is told the data is old
+   through the description rather than through a badge covering the content. */
+.panel__body--pending[data-pending-tone="error"]::after {
+  animation: none;
+  transform: none;
+  opacity: .8;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--danger) 35%, transparent),
+    var(--danger)
   );
 }
 
-@keyframes pending-stripe {
-  from { background-position-x: 0; }
-  to   { background-position-x: 32px; }
+@media (prefers-reduced-motion: reduce) {
+  .panel__body--pending::after {
+    animation: none;
+    transform: scaleX(.6);
+    opacity: .55;
+  }
+}
+
+@keyframes pending-line {
+  0%   { transform: scaleX(.04); opacity: .45; }
+  55%  { transform: scaleX(.74); opacity: .95; }
+  100% { transform: scaleX(.99); opacity: .35; }
 }
 
 /* -- Bounded scrollable strip panel (analytics) ------------------------- */
@@ -663,8 +655,13 @@ use {
 
 /* Hit cells are real buttons inside that grid: keep the bar geometry and
    give the keyboard the same ring the scroll box has (R1). */
-.analytics-strip-cell {
+.analytics-strip-seg {
   min-width: 0;
+  /* `button` carries min-height: 38px for the app's action buttons. A cell is
+     bar geometry, and a grid item's automatic minimum would lift its whole row
+     track to 38px — the 18px summary strip then grew over the first channel row
+     and past the panel's bottom edge. Cells follow their track instead. */
+  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: 2px;
@@ -673,11 +670,11 @@ use {
   appearance: none;
 }
 
-.analytics-strip-cell--hit { cursor: pointer; }
+.analytics-strip-seg--hit { cursor: pointer; }
 
-.analytics-strip-cell--hit:hover { filter: brightness(1.15); }
+.analytics-strip-seg--hit:hover { filter: brightness(1.15); }
 
-.analytics-strip-cell--hit:focus-visible {
+.analytics-strip-seg--hit:focus-visible {
   outline: 2px solid var(--brand);
   outline-offset: 1px;
   z-index: 1;

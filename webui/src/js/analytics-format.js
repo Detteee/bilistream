@@ -911,29 +911,6 @@ export function photoFor(index, key) {
 }
 
 /**
- * Top `max` share rows plus one `其他 N 项` tail as treemap inputs with a
- * `share` fraction summing to 1. Empty input returns an empty list.
- */
-export function treemapRows(shares, max = 9) {
-  const rows = (shares || []).filter(share => Number(share?.seconds) > 0);
-  const total = rows.reduce((n, share) => n + Number(share.seconds), 0);
-  if (!total) return [];
-  const sorted = [...rows].sort((a, b) => Number(b.seconds) - Number(a.seconds));
-  const out = sorted.slice(0, max).map(share => ({
-    label: share.label,
-    platform: share.platform,
-    seconds: Number(share.seconds),
-    share: Number(share.seconds) / total,
-  }));
-  const rest = sorted.slice(max);
-  if (rest.length) {
-    const seconds = rest.reduce((n, share) => n + Number(share.seconds), 0);
-    out.push({ label: `其他 ${rest.length} 项`, tail: true, seconds, share: seconds / total });
-  }
-  return out;
-}
-
-/**
  * Squarified treemap. `rows` carry `share` fractions (largest first); returns
  * `{ ...row, x, y, w, h }` tiles covering the `width × height` box.
  */
@@ -1063,15 +1040,23 @@ export function areaBucketKey(key, known) {
 // guard (10-23-analytics-compact-stable). Pure: the DOM module only formats.
 // ---------------------------------------------------------------------------
 
-/** The one vocabulary for a strip cell state: the legend and every cell name. */
-const STRIP_STATE_LABEL = Object.freeze({ live: '转播中', warn: '重连', fail: '异常中断', idle: '源未开播', gap: '未记录' });
+/**
+ * The one vocabulary for a strip run state: the legend, every segment name and
+ * every tooltip. `idle` has no word on purpose: the channel may be live without
+ * us restreaming it, so no label would be true — the state stays unnamed (and
+ * out of the legend) everywhere.
+ */
+const STRIP_STATE_LABEL = Object.freeze({ live: '转播中', warn: '重连', fail: '异常中断', idle: '', gap: '未记录' });
 export function stripStateLabel(state) {
-  return STRIP_STATE_LABEL[state] || String(state || DASH);
+  // A known state keeps its label even when that label is empty; an unknown
+  // state still names itself, so a new backend value is never silent.
+  return Object.hasOwn(STRIP_STATE_LABEL, state) ? STRIP_STATE_LABEL[state] : String(state || DASH);
 }
 
-/** Accessible name of one hit cell: which channel, which state, when. */
+/** Accessible name of one hit run: which channel, which state, when. */
 export function stripCellName(channel, state, clock) {
-  return `${channel || DASH} · ${stripStateLabel(state)} · ${clock}`;
+  // An unnamed state (idle) drops its separator instead of leaving a dangling ·.
+  return [channel || DASH, stripStateLabel(state), clock].filter(Boolean).join(' · ');
 }
 
 /** The scroll region's own name: the channel count is the only number it needs. */

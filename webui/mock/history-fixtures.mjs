@@ -19,11 +19,30 @@ const PLATFORMS = ['YT', 'TW', 'NC'];
 // area_v2 / area_name mirror what `history::query::item()` resolves per row
 // (the id from the session, the name from areas.json). The 时长与排行 分区
 // map and 分区 rankings read these, so every fixture channel carries them.
-const CHANNELS = [
+const DEMO_CHANNELS = [
   { platform: 'YT', channel_id: 'UC1111111111111111111111', channel_name: '示例频道 001', area_v2: 80, area_name: '吃鸡行动' },
   { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002', area_v2: 86, area_name: '英雄联盟' },
   { platform: 'YT', channel_id: 'UC3333333333333333333333', channel_name: '示例频道 003', area_v2: 87, area_name: '守望先锋' },
 ];
+// The 时长与排行 share columns only show their full behaviour with more rows
+// than the demo set: the 其他 bucket appears above eight classes (R7) and the
+// cross-platform merge needs one name on two platforms (R8). MOCK_CHANNELS=<n>
+// (n > 3) synthesises that fixture for the browser harness; unset keeps the
+// three demo channels, so committed screenshots never change.
+const SYNTHETIC_AREAS = [[171, '无畏契约'], [172, 'APEX英雄'], [65, '英雄联盟'], [14, '生活杂谈'], [89, '单机游戏'], [88, '手游杂谈']];
+function channelFixtures() {
+  const wanted = Math.trunc(Number(process.env.MOCK_CHANNELS));
+  if (!Number.isFinite(wanted) || wanted <= DEMO_CHANNELS.length) return DEMO_CHANNELS;
+  const list = [...DEMO_CHANNELS];
+  for (let i = list.length; i < wanted; i += 1) {
+    const [area_v2, area_name] = SYNTHETIC_AREAS[i % SYNTHETIC_AREAS.length];
+    list.push({ platform: PLATFORMS[i % PLATFORMS.length], channel_id: `mock_ch_${String(i + 1).padStart(3, '0')}`, channel_name: `示例频道 ${String(i + 1).padStart(3, '0')}`, area_v2, area_name });
+  }
+  // One name on two platforms: the share map has to merge it by name (R8).
+  list.push({ platform: 'TW', channel_id: 'demo_games_tw', channel_name: '示例频道 001', area_v2: 80, area_name: '吃鸡行动' });
+  return list;
+}
+const CHANNELS = channelFixtures();
 
 function rng(seed) {
   let s = seed >>> 0 || 1;
@@ -103,6 +122,7 @@ function allSessions(now) {
   out.reverse();
   splitSwitchedLive(out);
   restartedLive(out);
+  markEndReasons(out);
   return out;
 }
 
@@ -144,6 +164,15 @@ function restartedLive(sessions) {
     started_at: mid, duration_secs: whole.ended_at - mid, broadcast_id: `live:${whole.n}`, gaps: [],
   };
   sessions.splice(at, 1, first, second);
+}
+
+// The two newest finished relays ended for B站's own reasons, so the 24-hour
+// feed carries a cut-off (warn) and a violation stop (error) next to the clean
+// ends — the levels the panel has to tell apart.
+function markEndReasons(sessions) {
+  const ended = sessions.filter(s => s.ended_at).sort((a, b) => b.ended_at - a.ended_at);
+  if (ended[0]) { ended[0].cut_off = true; ended[0].cut_off_at = ended[0].ended_at; }
+  if (ended[1]) ended[1].warning_stop = true;
 }
 
 // sessions[].bili as the backend stores it (design §9): StopLiveData totals go
@@ -292,11 +321,52 @@ function sessionsResponse(q, now, partial) {
   return paged && { ...paged, missing_nodes };
 }
 
+// The mock mirrors the feed's own vocabulary: the end reason decides the label
+// and the level (src/history/query.rs::end_event_level), so the UI cannot look
+// right against fixtures that lie about severity.
+const END_LABELS = {
+  source_ended: '正常结束（源已下播）',
+  bili_stopped: '正常结束（B站 已下播）',
+  user_stop: '正常结束（手动停止）',
+  intentional_restart: '计划内重启',
+  cluster_handoff: '节点交接（不计入）',
+  process_restart: '异常退出（进程重启）',
+  aborted: '异常退出（中断）',
+};
+const CUT_OFF_END_LABEL = 'B站 切断直播';
+const WARNING_STOP_END_LABEL = 'B站 违规警示 · 已自动停播';
+const EVENT_GROUPS = new Set(['anomaly', 'normal', 'bili', 'conn', 'infra']);
+
+function endEvent(s) {
+  if (s.cut_off) return { label: CUT_OFF_END_LABEL, severity: 'warn' };
+  if (s.warning_stop) return { label: WARNING_STOP_END_LABEL, severity: 'error' };
+  const bad = s.end_reason === 'aborted' || s.end_reason === 'process_restart';
+  return { label: END_LABELS[s.end_reason] || '其他', severity: bad ? 'warn' : 'info' };
+}
+
+function inGroup(group, event) {
+  switch (group) {
+    case 'anomaly': return event.severity === 'warn' || event.severity === 'error';
+    case 'normal': return event.severity === 'info';
+    case 'bili':
+      return event.kind.startsWith('bili.')
+        || (event.kind === 'stream.ended' && (event.detail.endsWith(CUT_OFF_END_LABEL) || event.detail.endsWith(WARNING_STOP_END_LABEL)));
+    case 'conn': return event.kind === 'stream.failed' || event.kind === 'stream.reconnecting' || event.kind.startsWith('ffmpeg.');
+    case 'infra': return event.kind.startsWith('cluster.') || event.kind === 'notify.sent';
+    default: return true;
+  }
+}
+
 function eventsResponse(q, now, partial) {
   const items = [];
   let id = 1000;
   for (const s of allSessions(now)) {
-    if (s.ended_at) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.ended_at, node: s.node, kind: 'stream.ended', session_id: s.id, title: `转播结束：${s.channel_name}`, detail: `时长 ${Math.round(s.duration_secs / 60)} 分钟`, severity: 'info' });
+    if (s.ended_at) {
+      const end = endEvent(s);
+      items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.ended_at, node: s.node, kind: 'stream.ended', session_id: s.id, title: `转播结束：${s.channel_name}`, detail: `时长 ${Math.round(s.duration_secs / 60)} 分钟 · ${end.label}`, severity: end.severity });
+      if (s.cut_off) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: (s.cut_off_at ?? s.ended_at) - 30, node: s.node, kind: 'bili.cut_off', session_id: s.id, title: `B站 切断直播：${s.channel_name}`, detail: '直播被 B 站切断（示例）', severity: 'error' });
+      if (s.warning_stop) items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: s.ended_at - 60, node: s.node, kind: 'bili.warning.stop', session_id: s.id, title: `B站 违规警示 · 已自动停播：${s.channel_name}`, detail: '收到 B 站违规警示（示例）', severity: 'warn' });
+    }
     for (const [a, , kind] of s.gaps) {
       items.push({ id: sid(s.node, id++), eid: `ev-${id}`, at: a, node: s.node, kind: kind === 'failed' ? 'stream.failed' : 'stream.reconnecting', title: kind === 'failed' ? `转播失败：${s.channel_name}` : `重新连接：${s.channel_name}`, detail: 'ffmpeg 退出（示例）', severity: kind === 'failed' ? 'error' : 'warn' });
     }
@@ -309,9 +379,11 @@ function eventsResponse(q, now, partial) {
   items.push({ id: sid('tokyo-1', id++), eid: `ev-${id}`, at: now - 2 * DAY, node: 'tokyo-1', kind: 'cluster.failover', title: '故障转移 · local → tokyo-1', detail: 'local 心跳超时 20 秒（示例）', severity: 'warn' });
   items.push({ id: sid('tokyo-1', id++), eid: `ev-${id}`, at: now - 2 * DAY + 5, node: 'tokyo-1', kind: 'notify.sent', title: notifyTitle('cluster.failover'), detail: '', severity: 'info' });
   const kinds = q.kind ? q.kind.split(',') : null;
+  const groups = (q.group ? String(q.group).split(',') : []).map(g => g.trim()).filter(g => EVENT_GROUPS.has(g));
   const list = items
     .filter(e => e.at >= q.from && e.at <= q.to && (!kinds || kinds.some(k => e.kind === k || e.kind.startsWith(`${k}.`))))
     .filter(e => !q.severity || q.severity.split(',').includes(e.severity))
+    .filter(e => !groups.length || groups.some(g => inGroup(g, e)))
     .sort((a, b) => b.at - a.at || tail(b.id) - tail(a.id));
   const paged = page(list, q, 20);
   return paged && { ...paged, missing_nodes: partial ? MISSING : [] };

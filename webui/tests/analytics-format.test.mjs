@@ -5,7 +5,7 @@ import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
   formatOffset, formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine,
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
-  relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
+  relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel,
   bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
   UNKNOWN_AREA_BUCKET, areaBucketKey, areaLabelTip,
   holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar, youtubeChannelIds,
@@ -454,31 +454,6 @@ test('letterMark mirrors the account badge: first character, uppercased, ? when 
   assert.equal(letterMark(undefined), '?');
 });
 
-test('treemapRows keeps the top N and folds the rest into one 其他 N 项 tail', () => {
-  const shares = [
-    { label: '示例频道 001', platform: 'YT', seconds: 100 },
-    { label: '示例频道 002', platform: 'TW', seconds: 60 },
-    { label: '示例频道 003', seconds: 40 },
-    { label: '示例频道 004', seconds: 0 },
-  ];
-  const rows = treemapRows(shares, 2);
-  assert.deepEqual(rows, [
-    { label: '示例频道 001', platform: 'YT', seconds: 100, share: 0.5 },
-    { label: '示例频道 002', platform: 'TW', seconds: 60, share: 0.3 },
-    { label: '其他 1 项', tail: true, seconds: 40, share: 0.2 },
-  ]);
-  assert.equal(rows.reduce((n, r) => n + r.share, 0), 1, 'the shares sum to 1');
-
-  assert.deepEqual(treemapRows(shares, 9), [
-    { label: '示例频道 001', platform: 'YT', seconds: 100, share: 0.5 },
-    { label: '示例频道 002', platform: 'TW', seconds: 60, share: 0.3 },
-    { label: '示例频道 003', platform: undefined, seconds: 40, share: 0.2 },
-  ], 'no tail when every row fits');
-  assert.deepEqual(treemapRows([], 9), []);
-  assert.deepEqual(treemapRows([{ label: '零', seconds: 0 }], 9), [], 'a zero-second row is not a tile');
-  assert.deepEqual(treemapRows(null, 9), []);
-});
-
 test('treemapTiles fills the box, never overlaps, stays in bounds and keeps row order', () => {
   const assertCoverage = (tiles, width, height) => {
     const box = width * height;
@@ -498,21 +473,12 @@ test('treemapTiles fills the box, never overlaps, stays in bounds and keeps row 
     }
   };
 
-  const shares = [
-    { label: '示例频道 001', platform: 'YT', seconds: 4200 },
-    { label: '示例频道 002', platform: 'TW', seconds: 3000 },
-    { label: '示例频道 003', platform: 'YT', seconds: 2400 },
-    { label: '示例频道 004', platform: 'NC', seconds: 1500 },
-    { label: '示例频道 005', platform: 'YT', seconds: 900 },
-    { label: '示例频道 006', platform: 'TW', seconds: 600 },
-    { label: '示例频道 007', platform: 'YT', seconds: 300 },
-    { label: '示例频道 008', platform: 'NC', seconds: 200 },
-    { label: '示例频道 009', platform: 'YT', seconds: 120 },
-    { label: '示例频道 010', platform: 'TW', seconds: 90 },
-    { label: '示例频道 011', platform: 'YT', seconds: 60 },
-  ];
-  const rows = treemapRows(shares, 9);
-  assert.equal(rows.length, 10, 'nine ranked tiles plus one tail tile');
+  const seconds = [4200, 3000, 2400, 1500, 900, 600, 300, 200, 120];
+  const total = seconds.reduce((n, s) => n + s, 0) + 90 + 60;
+  // treemapTiles only reads `share`; bucketing (top N + 其他) lives in shareBuckets.
+  const rows = seconds.map((value, i) => ({ label: `示例频道 ${String(i + 1).padStart(3, '0')}`, share: value / total }));
+  rows.push({ label: '其他 2 项', tail: true, share: (90 + 60) / total });
+  assert.equal(rows.length, 10, 'nine ranked tiles plus one 其他 tile');
   const tiles = treemapTiles(rows, 260, 150);
   assert.deepEqual(tiles.map(t => t.label), rows.map(r => r.label), 'order is preserved');
   assertCoverage(tiles, 260, 150);
@@ -624,12 +590,14 @@ test('stripStateLabel and stripCellName share the legend vocabulary', () => {
   assert.equal(stripStateLabel('live'), '转播中');
   assert.equal(stripStateLabel('warn'), '重连');
   assert.equal(stripStateLabel('fail'), '异常中断');
-  assert.equal(stripStateLabel('idle'), '源未开播');
+  assert.equal(stripStateLabel('idle'), '', 'idle is deliberately unnamed');
   assert.equal(stripStateLabel('gap'), '未记录');
   assert.equal(stripStateLabel('mystery'), 'mystery', 'an unknown state still names itself');
   assert.equal(stripStateLabel(null), DASH);
   assert.equal(stripCellName('频道一', 'live', '10-01 09:05'), '频道一 · 转播中 · 10-01 09:05');
   assert.equal(stripCellName('', 'gap', '10-01 09:05'), '-- · 未记录 · 10-01 09:05');
+  // An unnamed state drops its separator instead of leaving a dangling `·`.
+  assert.equal(stripCellName('频道一', 'idle', '10-01 09:05'), '频道一 · 10-01 09:05');
 });
 
 test('stripScrollLabel names the strip region with its channel count', () => {

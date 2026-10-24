@@ -3281,16 +3281,30 @@ html.light-theme .analytics {
   --chart-fill: 90%;
 }
 
-/* Layout: same two-column auto-fill as #view-settings (styles.css:883). */
+/* Layout: an explicit twelve-column track set, so each panel states how much
+   room it needs instead of letting auto-fill decide and leave a hole beside the
+   one panel that failed to pair up. Rows stretch, so two panels sharing a row
+   share a height. Narrow viewports fall back to one panel per row (R1). */
 #view-analytics.is-active {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 480px), 1fr));
-  align-items: start;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  align-items: stretch;
 }
+.analytics > .panel { grid-column: span 6; display: flex; flex-direction: column; }
+.analytics > .panel > .panel__body { flex: 1 1 auto; }
 .analytics .analytics-wide { grid-column: 1 / -1; }
+.analytics .analytics-span-8 { grid-column: span 8; }
+.analytics .analytics-span-4 { grid-column: span 4; }
 .analytics > .panel,
 .analytics .panel__body,
 .analytics figure { min-width: 0; }
 .analytics figure { margin: 0; }
+
+@media (max-width: 959px) {
+  .analytics > .panel,
+  .analytics .analytics-wide,
+  .analytics .analytics-span-8,
+  .analytics .analytics-span-4 { grid-column: 1 / -1; }
+}
 
 /* Head: range control + scope + refresh wrap as one group. Wrapping is now on
    the base .panel__head (shared.css); only the actions still need it here. */
@@ -3333,6 +3347,20 @@ html.light-theme .analytics {
 .analytics .analytics-range input:focus-visible + span {
   outline: 2px solid var(--brand);
   outline-offset: 1px;
+}
+
+/* Stale hint (R3): a 6px brand dot on the refresh glyph while new history has
+   arrived and 自动刷新 is off. Out of flow, so the toolbar never shifts. */
+#analytics-refresh-btn[data-stale] { position: relative; }
+#analytics-refresh-btn[data-stale]::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  inset-inline-end: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand);
 }
 .analytics .analytics-custom {
   display: flex;
@@ -3483,7 +3511,24 @@ html.light-theme .analytics {
   background: -webkit-linear-gradient(left, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
   filter: progid: DXImageTransform.Microsoft.gradient( startColorstr="#3e196e", endColorstr="#d46c76", GradientType=1 );
 }
-.analytics .analytics-heat[data-fail] { box-shadow: inset 0 0 0 2px var(--danger); }
+/* A failed day: the old inset ring disappeared into the violet→red→orange ramp,
+   so the failure is a corner dot instead. The dot is a light blue (#82abee):
+   its hue and its lightness both part from the three ramp tones, and the ring
+   uses the card ink so the dot still seats on the brightest cell. At 4px inside
+   a 3px corner the 14px cell never grows or clips. The legend swatch is the same
+   `.analytics-heat[data-fail]`, so the key cannot drift from the map. */
+.analytics .analytics-heat[data-fail] { position: relative; }
+.analytics .analytics-heat[data-fail]::after {
+  content: '';
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #82abee;
+  box-shadow: 0 0 0 1px var(--surface-1);
+}
 .analytics .analytics-heat[data-gap] {
   background: repeating-linear-gradient(45deg, transparent 0 3px, var(--line) 3px 4px);
 }
@@ -3605,6 +3650,15 @@ html.light-theme .analytics {
 .analytics .analytics-event .status-indicator { align-self: center; }
 .analytics .analytics-event-title { color: var(--text); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .analytics .analytics-event-title small { display: block; color: var(--text-mute); font-weight: 400; }
+/* The level is the server's (R3.4); the row only paints it. */
+.analytics .analytics-event[data-level="error"] .status-indicator { background: var(--danger); }
+.analytics .analytics-event[data-level="warn"] .status-indicator { background: var(--warn); }
+.analytics .analytics-event[data-level="info"] .status-indicator { background: var(--ok); }
+.analytics .analytics-event[data-level="error"] .analytics-event-title { color: var(--danger); }
+/* A failed page keeps its rows and explains itself right below them (R3.2). */
+.analytics .analytics-events-error { margin: var(--sp-2) 0 0; color: var(--danger); font-size: var(--fs-xs); }
+.analytics .analytics-events-done { margin: var(--sp-2) 0 0; color: var(--text-mute); font-size: var(--fs-xs); }
+.analytics .analytics-more[aria-busy="true"] { opacity: 0.7; }
 .analytics .status-indicator.analytics-dot-danger {
   background: var(--danger);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
@@ -3640,31 +3694,54 @@ html.light-theme .analytics {
 .analytics .analytics-strip-name { color: var(--text); font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
 .analytics .analytics-strip-name small,
 .analytics .analytics-strip-sum small { display: block; color: var(--text-mute); font-weight: 400; }
-.analytics .analytics-strip {
-  display: grid;
-  grid-template-columns: repeat(48, minmax(0, 1fr));
-  gap: 2px;
-  height: 22px;
-}
-.analytics .analytics-strip-cell { border-radius: 2px; background: var(--surface-4); }
-.analytics .analytics-strip-cell[data-state="live"] { background: var(--ok); }
-.analytics .analytics-strip-cell[data-state="warn"] { background: var(--warn); }
-.analytics .analytics-strip-cell[data-state="fail"] { background: var(--danger); }
-.analytics .analytics-strip-cell[data-state="gap"] {
+.analytics .analytics-strip { display: flex; align-items: stretch; gap: 2px; height: 22px; }
+/* Merged runs: one flex item per maximal same-state slice, width proportional
+   to its cell count via inline flex-grow. The shared reset (shared.css) keeps a
+   hit run at bar height, so the global button minimum never lifts the track. */
+.analytics .analytics-strip-seg { flex: 1 1 0; min-width: 2px; border-radius: 2px; background: var(--surface-4); }
+.analytics .analytics-strip-seg[data-state="live"] { background: var(--ok); }
+.analytics .analytics-strip-seg[data-state="warn"] { background: var(--warn); }
+.analytics .analytics-strip-seg[data-state="fail"] { background: var(--danger); }
+.analytics .analytics-strip-seg[data-state="gap"] {
   background: repeating-linear-gradient(45deg, transparent 0 3px, var(--line-strong) 3px 4px);
 }
 .analytics .analytics-strip-sum { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
-.analytics .analytics-legend .analytics-strip-cell { height: 10px; }
+.analytics .analytics-legend .analytics-strip-seg { flex: 0 0 10px; height: 10px; }
+
+/* R2: collapsed, the panel is one summary row — the aggregate strip plus the
+   channel count. The header's padding/border stay off the strip itself, and the
+   bounded scroll box belongs to the detail list only. */
+.analytics .analytics-strip-panel .panel__body { padding-block: var(--sp-3); }
+.analytics .analytics-strip-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.analytics .analytics-strip--summary { flex: 1 1 auto; height: 18px; }
+.analytics .analytics-strip-count { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.analytics .analytics-strip-detail { display: block; }
 
 /* 时长与排行: one share view per grouping (ring by default, treemap on the
    toggle button) plus two rank columns; the marker sits at value/max on a
    shared track. */
 .analytics .analytics-shares {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-4);
 }
-.analytics .analytics-share { --tone: var(--brand); min-width: 0; }
+.analytics .analytics-share {
+  --tone: var(--brand);
+  /* Fixed ring strip and one fixed row height: the pie centre and every legend
+     row land on the same line in both columns whatever the row count (R7). */
+  --share-ring-size: 168px;
+  --share-row-h: 30px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
 .analytics .analytics-share[data-tone="teal"] { --tone: var(--teal); }
 .analytics .analytics-share-head {
   display: flex;
@@ -3706,7 +3783,10 @@ html.light-theme .analytics {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: var(--sp-4);
+  /* The strip never grows with the legend, so both pies keep one centre line. */
+  height: var(--share-ring-size, 168px);
 }
 .analytics .analytics-share-chart {
   position: relative;
@@ -3740,10 +3820,10 @@ html.light-theme .analytics {
 .analytics .analytics-share-center small { color: var(--text-mute); font-size: var(--fs-xs); }
 
 .analytics .analytics-share-legend {
-  flex: 1 1 190px;
-  min-width: 0;
   display: grid;
-  gap: 1px;
+  grid-auto-rows: var(--share-row-h, 30px);
+  align-content: start;
+  gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -3756,8 +3836,10 @@ html.light-theme .analytics {
   align-items: center;
   gap: var(--sp-2);
   width: 100%;
+  height: 100%;
   min-height: 0;
   padding: 3px 5px;
+  overflow: hidden;
   border: 0;
   border-radius: var(--r-sm);
   background: none;
@@ -3775,21 +3857,35 @@ html.light-theme .analytics {
   border-radius: 50%;
   background: color-mix(in srgb, var(--tone) var(--mix, 40%), var(--surface-3));
 }
+/* 其他 is a folded bucket, not a rank: the legend dot and bar stay neutral,
+   matching its arc and treemap tile. */
+.analytics .analytics-share-key--tail .analytics-share-dot,
+.analytics .analytics-share-key--tail .analytics-share-fill { background: var(--line-strong); }
 .analytics .analytics-share-keybody { display: grid; gap: 1px; min-width: 0; }
+/* Name and hours share one line, so every row fits the fixed 30px rhythm. */
+.analytics .analytics-share-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  min-width: 0;
+}
 .analytics .analytics-share-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .analytics .analytics-share-amount {
+  flex: none;
   color: var(--text-mute);
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .analytics .analytics-share-track {
   display: block;
   height: 3px;
-  margin-top: 1px;
   overflow: hidden;
   border-radius: 2px;
   background: var(--surface-3);
@@ -3804,6 +3900,10 @@ html.light-theme .analytics {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   text-align: right;
+  white-space: nowrap;
+}
+@media (max-width: 720px) {
+  .analytics .analytics-shares { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Fixed 2:1 box: a tile's share of the area is its share of the time. */
@@ -3858,7 +3958,6 @@ html.light-theme .analytics {
   gap: var(--sp-1) var(--sp-3);
   margin-bottom: var(--sp-3);
 }
-.analytics .analytics-note { color: var(--text-mute); font-size: var(--fs-xs); }
 
 /* Rank columns: index, name, one shared track, value. */
 /* Only one column has rows: it takes the whole width (m03037). */
@@ -3936,13 +4035,16 @@ html.light-theme .analytics {
 .analytics .analytics-podium-slot[data-tier="3"] { --tier: var(--medal-3); order: 3; }
 /* The winner stands taller; the crown carries the rest of the rank. */
 .analytics .analytics-podium-slot[data-tier="1"] .analytics-rank-avatar { width: 54px; height: 54px; }
-/* Winner crown / runner-up medals: a crest that carries the rank numeral. */
+/* Winner crown / runner-up medals. All three marks share the supplied 40×44
+   medal canvas in a 34×38 box, so #1's crest wears the same ribbon as #2/#3 and
+   no mark squashes or gets clipped at the podium's top-right corner. */
 .analytics .analytics-podium-mark {
   position: absolute;
-  top: -15px;
-  right: -7px;
-  width: 26px;
-  height: 28px;
+  display: block;
+  top: -23px;
+  right: -9px;
+  width: 34px;
+  height: 38px;
   filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35));
 }
 
@@ -3955,10 +4057,6 @@ html.light-theme .analytics {
 }
 
 .analytics .analytics-mark-plate { fill: color-mix(in srgb, var(--surface-1) 12%, transparent); }
-
-.analytics .analytics-mark-wing { fill: color-mix(in srgb, var(--tier, var(--brand)) 68%, var(--surface-1)); }
-
-.analytics .analytics-mark-crown { fill: color-mix(in srgb, var(--tier, var(--brand)) 78%, #fff); }
 
 .analytics .analytics-mark-number {
   fill: var(--surface-1);
@@ -3984,7 +4082,8 @@ html.light-theme .analytics {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Apportioned shares carry a leading ≈ instead of a hatch on the figure. */
+/* Shares are plain percentages: an apportioned row says so in its title and
+   aria text, never with a visible ≈ or a hatched bar (R4b). */
 .analytics .analytics-podium-share {
   color: var(--text-dim);
   font-size: var(--fs-xs);
@@ -4028,7 +4127,11 @@ html.light-theme .analytics {
 }
 .analytics .analytics-rank-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  /* Fixed figure column: while it was `auto`, each row sized it by its own
+     percentage (or raw number), so rows with longer text drew shorter bars and
+     the bars never lined up (R4b). One shared width keeps every bar equal. */
+  --rank-figure: 5.5rem;
+  grid-template-columns: auto minmax(0, 1fr) var(--rank-figure);
   grid-template-areas:
     'idx name value'
     'bar bar share';
@@ -4038,7 +4141,7 @@ html.light-theme .analytics {
 }
 /* Channel rows carry the same avatar; area rows (no avatar source) do not. */
 .analytics .analytics-rank-item[data-avatar] {
-  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) var(--rank-figure);
   grid-template-areas:
     'avatar idx name value'
     'avatar bar bar share';
@@ -4084,6 +4187,7 @@ html.light-theme .analytics {
   grid-area: value;
   color: var(--text);
   font-weight: 600;
+  text-align: end;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -4094,15 +4198,6 @@ html.light-theme .analytics {
   border-radius: var(--r-pill);
   background: var(--surface-3);
   overflow: hidden;
-}
-/* Threshold tick at half of the column maximum. */
-.analytics .analytics-rank-bar::after {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 50%;
-  width: 1px;
-  background: color-mix(in srgb, var(--text-mute) 45%, transparent);
 }
 .analytics .analytics-rank-fill {
   display: block;
@@ -4116,18 +4211,14 @@ html.light-theme .analytics {
     var(--tone)
   );
 }
-/* Apportioned value: the same tone hatched, so provenance needs no second colour. */
-.analytics .analytics-rank-item[data-estimated] .analytics-rank-fill {
-  background-image: repeating-linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--tone) 78%, var(--surface-3)) 0 4px,
-    color-mix(in srgb, var(--tone) 32%, var(--surface-3)) 4px 8px
-  );
-}
+/* An apportioned row keeps the same fill (R4b): the caveat lives in the row's
+   title / aria text, so the bar is never hatched. The share is a fixed,
+   right-aligned figure — `tabular-nums` keeps the decimals in one column. */
 .analytics .analytics-rank-share {
   grid-area: share;
   color: var(--text-dim);
   font-size: var(--fs-xs);
+  text-align: end;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -4266,7 +4357,7 @@ html.light-theme .analytics {
 .analytics .analytics-legend-line { width: 14px; height: 2px; border-radius: 1px; }
 .analytics .analytics-legend-band { height: 8px; opacity: 0.45; }
 .analytics .analytics-legend-mark { width: 14px; height: 0; border-top: 2px dashed var(--warn); }
-.analytics .analytics-legend-band-fill { width: 14px; height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--brand) 12%, transparent); }
+.analytics .analytics-legend-band-fill { width: 14px; height: 10px; border-radius: 2px; background: color-mix(in srgb, var(--brand) 10%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 35%, transparent); }
 .analytics .analytics-detail-open { min-height: 44px; }
 .warning-hold-row .info-row-view {
   flex-wrap: wrap;

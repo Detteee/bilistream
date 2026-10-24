@@ -16,18 +16,26 @@ import {
   ringArcs, biliStateLabel, rangeAudience, watchedSourceLabel, formatSessionDuration,
   expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
-  mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
-  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange,
+  mergeRetention, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
+  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange,
   channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
+import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, summaryText, toggleLabel } from './analytics-strip.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
+import {
+  EVENT_PAGE, EVENTS_ALL_LOADED, EVENTS_WINDOW_EMPTY, eventFilter, eventParams as eventsParams,
+  eventWindow, levelOf, mergeFeed, pageState, takeMore, withinWindow,
+} from './analytics-events.js';
+import { SHARE_MAX, mergeSharesByName, shareBuckets } from './analytics-share.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DAY = 86400;
 const AUDIENCE_HINT = '数据来自 B 站非公开接口，可能缺失。在线人数有上限，仅供参考。';
 const NOT_SUPPORTED = '当前后端版本不支持统计，请升级 bilistream。';
 const CLEAN_CONFIRM = '将清理集群内所有节点的历史（统计、场次和事件），且无法撤销。确定清理吗？';
+// A round that finishes faster than this shows no loading line at all (R1).
+const PENDING_CUE_MS = 400;
 
 let deps = null;
 let root = null;
@@ -48,7 +56,7 @@ const charts = new Map();
 const figures = new Map();
 // Each payload in `view` remembers the range it was fetched for; a paint reads
 // it back only when the key still matches (R5, see renderAudience).
-const view = { status: null, sessions: [], sessionsKey: null, summary: null, summaryKey: null, stats: null, statsKey: null, range: null, eventsCursor: null };
+const view = { status: null, sessions: [], sessionsKey: null, summary: null, summaryKey: null, stats: null, statsKey: null, range: null, eventFilter: 'all', events: null, stripOpen: false };
 // Payload signatures of the last paint, per panel: a revalidation that returns
 // exactly what is already on screen repaints nothing (R3), while a new range
 // key or a different payload always repaints.
@@ -111,6 +119,12 @@ function setEmpty(key, text, action) {
   const box = el('div', 'empty-state', text);
   if (action) box.append(action);
   setBody(key, box);
+  // The strip's 显示更多 button lives in the panel head, outside the body, so
+  // an empty/error body has to close it explicitly — there is no list to open.
+  if (key === 'strip') {
+    view.stripOpen = false;
+    applyStripToggle();
+  }
 }
 function setLoading(key) {
   const body = bodyOf(key);
@@ -118,9 +132,10 @@ function setLoading(key) {
   body.setAttribute('aria-busy', 'true');
   body.replaceChildren(el('div', 'empty-state', '正在加载…'));
 }
-// The refresh cue is a badge over cached content, or the loading line before
-// the first paint (R4): neither grows the panel, and an error tone replaces
-// the removed in-flow 刷新失败 paragraph.
+// Silent loading (R1): cached content stays legible while a refresh is in
+// flight; the cue is a 2px line drawn by CSS outside the flow, never a badge
+// over the data. A failed refresh keeps the same shape in the error tone and
+// leaves one screen-reader sentence behind, since there is no visible label.
 function setPending(key, tone = '') {
   const body = bodyOf(key);
   if (!body) return;
@@ -133,6 +148,17 @@ function setPending(key, tone = '') {
   body.setAttribute('aria-busy', 'true');
   if (tone) body.dataset.pendingTone = tone;
   else delete body.dataset.pendingTone;
+  const note = body.querySelector(':scope > [data-pending-note]');
+  if (tone === 'error') {
+    if (note) note.textContent = '刷新失败，显示缓存数据';
+    else {
+      const fresh = el('p', 'sr-only', '刷新失败，显示缓存数据');
+      fresh.dataset.pendingNote = '';
+      body.append(fresh);
+    }
+  } else if (note) {
+    note.remove();
+  }
 }
 function clearPending(key) {
   const body = bodyOf(key);
@@ -140,6 +166,8 @@ function clearPending(key) {
   body.classList.remove('panel__body--pending');
   delete body.dataset.pendingTone;
   body.setAttribute('aria-busy', 'false');
+  const note = body.querySelector(':scope > [data-pending-note]');
+  if (note) note.remove();
 }
 function errorText(error) {
   return (error && error.message) || '未知错误';
@@ -164,7 +192,12 @@ function valueWithUnit(className, value, unit) {
 function resolvedRange() {
   const r = prefs.range;
   if (r?.preset === 'custom' && Number.isFinite(r.from) && Number.isFinite(r.to)) return { ...r };
-  return presetRange(['24h', '7d', '30d'].includes(r?.preset) ? r.preset : '7d');
+  const preset = ['24h', '7d', '30d'].includes(r?.preset) ? r.preset : '7d';
+  // Minute alignment keeps rangeKey stable inside a minute, so a refresh that
+  // brings the same payload repaints nothing (paintChanged dedupes) and the
+  // events feed keeps the rows the reader opened instead of collapsing back to
+  // its first page every round.
+  return { preset, ...roundedRange(presetRange(preset)) };
 }
 function scopeParam() {
   return prefs.scope ? { scope: prefs.scope } : {};
@@ -285,25 +318,108 @@ function kpiBucketValue(key, b) {
 }
 
 // ---------- 2 转播状态 ----------
-// A hit cell is a real button (Enter/Space come for free); a cell without a
-// 场次 stays inert, so no cell fakes an affordance (R1).
-function stripCellSpan(cell) {
-  const c = el('span', 'analytics-strip-cell');
-  c.dataset.state = cell.state;
-  return c;
-}
-function stripCellButton(group, cell, hit, r) {
-  const c = el('button', 'analytics-strip-cell analytics-strip-cell--hit');
-  c.type = 'button';
-  c.dataset.state = cell.state;
-  c.setAttribute('aria-label', stripCellName(group.name, cell.state, stripClock(r, cell.start)));
-  c.addEventListener('click', () => openSessionDetail(hit.id));
-  return c;
-}
-// A 24 小时 range buckets by hours, longer ranges by day: name the cell with
-// the precision the range actually has.
+// The default row answers "are the channels on air", not "which one": one
+// aggregate strip plus the channel count (R2); the per-channel rows only exist
+// behind 显示更多. Both strips are merged into runs — one bar per maximal
+// same-state slice instead of 48 separate cells.
+//
+// A run that overlaps a 场次 is a real button (Enter/Space come for free) and
+// opens its earliest session; a run without one stays inert, so nothing fakes
+// an affordance (R1).
+// A 24 小时 range buckets by hours, longer ranges by day: name a run with the
+// precision the range actually has.
 function stripClock(r, start) {
   return r.to - r.from <= DAY ? formatClockShort(start) : `${formatMonthDay(start)} ${formatClockShort(start)}`;
+}
+function stripSegTitle(r, run, note) {
+  const range = `${stripClock(r, run.start)} – ${stripClock(r, run.end)}`;
+  return note ? `${range} · ${note}` : range;
+}
+function stripSeg(group, run, r, hit, note) {
+  const seg = el(hit ? 'button' : 'span', hit ? 'analytics-strip-seg analytics-strip-seg--hit' : 'analytics-strip-seg');
+  seg.dataset.state = run.state;
+  // Width is proportional to the run's cell count; CSS owns basis/min-width.
+  seg.style.flexGrow = String(run.count);
+  seg.title = stripSegTitle(r, run, note);
+  if (!hit) return seg;
+  seg.type = 'button';
+  seg.setAttribute('aria-label', stripCellName(group.name, run.state, stripClock(r, run.start)));
+  seg.addEventListener('click', () => openSessionDetail(hit.id));
+  return seg;
+}
+// The earliest 场次 overlapping a run is its click target; a run without one
+// stays an inert span (R1).
+function runHit(list, run, to) {
+  let hit = null;
+  for (const s of list) {
+    if (!(s.started_at < run.end && (s.ended_at ?? to) > run.start)) continue;
+    if (!hit || s.started_at < hit.started_at) hit = s;
+  }
+  return hit;
+}
+// The aggregate run opens the channel that explains its colour — one whose own
+// state matches the run somewhere in it, else whichever channel had a 场次
+// there. Same interaction model as a per-channel run (R2).
+function aggregateHit(rows, run, to) {
+  let fallback = null;
+  for (const row of rows) {
+    const hit = runHit(row.list, run, to);
+    if (!hit) continue;
+    if (row.cells.slice(run.index, run.index + run.count).some(cell => cell?.state === run.state)) return { group: row, session: hit };
+    fallback ??= { group: row, session: hit };
+  }
+  return fallback;
+}
+// The aggregate run's tooltip names the state and, while the list is short, the
+// channels behind it — the same vocabulary the per-cell title used (R2).
+function aggregateRunNote(rows, run) {
+  const names = [];
+  let live = 0;
+  let trouble = 0;
+  for (const row of rows) {
+    let matched = false;
+    let liveSeen = false;
+    let troubleSeen = false;
+    for (let i = run.index; i < run.index + run.count; i++) {
+      const state = row.cells[i]?.state;
+      if (state === run.state) matched = true;
+      if (state === 'live') liveSeen = true;
+      else if (state === 'warn' || state === 'fail') troubleSeen = true;
+    }
+    if (matched) names.push(row.name);
+    if (liveSeen) live += 1;
+    if (troubleSeen) trouble += 1;
+  }
+  return stripCellTitle(run.state, live, trouble, names);
+}
+// A hidden detail keeps no layout box, so the browser may drop its scroll
+// offset; remember it and put it back when the list is revealed again.
+let stripScrollTop = 0;
+// 显示更多 only flips `hidden` and the button's own state: the detail list is
+// built once per payload, so a collapse/expand round trip keeps its scroll
+// position and never refetches (R2).
+function applyStripToggle() {
+  const toggle = $('analytics-strip-toggle');
+  const detail = $('analytics-strip-detail');
+  const scroll = detail?.querySelector('.analytics-strip-scroll');
+  const open = Boolean(view.stripOpen) && Boolean(detail);
+  if (detail) {
+    // Capture only on a real collapse and restore only on a real expand: a
+    // repaint of the open list must not clobber the fresh scroll position.
+    const wasHidden = detail.hidden;
+    if (!open && !wasHidden && scroll) stripScrollTop = scroll.scrollTop;
+    detail.hidden = !open;
+    if (open && wasHidden && scroll && stripScrollTop) {
+      scroll.style.scrollBehavior = 'auto';
+      scroll.scrollTop = stripScrollTop;
+      scroll.style.scrollBehavior = '';
+    }
+  }
+  if (!toggle) return;
+  // No detail means no data behind the button, so it must not be offered.
+  toggle.hidden = !detail;
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.textContent = toggleLabel(open);
 }
 function renderStrips(sessions, r, coverageFrom) {
   // Same 场次 and same coverage: the strip (and its scroll position) stays (R3).
@@ -314,14 +430,19 @@ function renderStrips(sessions, r, coverageFrom) {
     if (!groups.has(key)) groups.set(key, { platform: s.platform, name: s.channel_name || s.channel_id || DASH, list: [] });
     groups.get(key).list.push(s);
   }
-  if (!groups.size) return setEmpty('strip', '此时间范围内没有转播。', thirtyDaysButton());
-  const hours = (r.to - r.from) / 48 / 3600;
-  $('analytics-strip-sub').textContent = `每格 ${hours >= 1 ? formatCount(Math.round(hours * 10) / 10) : formatCount(hours * 60)} ${hours >= 1 ? '小时' : '分钟'} · 按频道`;
+  if (!groups.size) {
+    view.stripOpen = false;
+    stripScrollTop = 0;
+    setEmpty('strip', '此时间范围内没有转播。', thirtyDaysButton());
+    applyStripToggle();
+    return;
+  }
+  const hours = (r.to - r.from) / STRIP_CELLS / 3600;
+  $('analytics-strip-sub').textContent = `每格 ${hours >= 1 ? formatCount(Math.round(hours * 10) / 10) : formatCount(hours * 60)} ${hours >= 1 ? '小时' : '分钟'}`;
   const list = el('ol', 'analytics-strips');
-  let liveCount = 0, downCount = 0, totalChannels = 0;
+  const rows = [];
   for (const g of groups.values()) {
-    totalChannels++;
-    const cells = stripCells(g.list, r.from, r.to, 48, coverageFrom);
+    const cells = stripCells(g.list, r.from, r.to, STRIP_CELLS, coverageFrom);
     const failures = g.list.reduce((n, s) => n + (Number(s.failures) || 0), 0);
     let live = 0, down = 0;
     for (const s of g.list) {
@@ -330,8 +451,8 @@ function renderStrips(sessions, r, coverageFrom) {
       for (const [ga, gb, kind] of s.gaps || []) if (kind === 'failed') down += Math.max(0, Math.min(b, gb ?? b) - Math.max(a, ga));
     }
     const uptime = live > 0 ? (live - down) / live : null;
-    if (live > 0) liveCount++; else downCount++;
-    const summaryText = failures ? `异常 ${formatCount(failures)} 次` : '无异常';
+    rows.push({ name: g.name, cells, list: g.list });
+    const failText = failures ? `异常 ${formatCount(failures)} 次` : '无异常';
     const row = el('li', 'analytics-strip-row');
     const name = el('span', 'analytics-strip-name', g.name);
     const small = el('small');
@@ -345,47 +466,66 @@ function renderStrips(sessions, r, coverageFrom) {
     // container may not hold the focusable cell buttons (R1).
     strip.setAttribute('role', 'group');
     strip.setAttribute('aria-label', stripChannelSummary(g.name, platformName(g.platform), uptime, failures));
-    for (const cell of cells) {
-      const hit = g.list.find(s => s.started_at < cell.end && (s.ended_at ?? r.to) > cell.start);
-      strip.append(hit ? stripCellButton(g, cell, hit, r) : stripCellSpan(cell));
+    for (const run of stripRuns(cells)) {
+      const hit = runHit(g.list, run, r.to);
+      strip.append(stripSeg(g, run, r, hit, stripStateLabel(run.state)));
     }
     const sum = el('span', 'analytics-strip-sum', formatPercent(uptime));
-    sum.append(el('small', '', summaryText));
+    sum.append(el('small', '', failText));
     row.append(name, strip, sum);
     list.append(row);
   }
-  // Compact summary row
-  const trouble = totalChannels - liveCount;
-  const summaryRow = el('div', 'analytics-strip-summary',
-    `${formatCount(totalChannels)} 个频道 · ${formatCount(liveCount)} 转播中${trouble > 0 ? ` · ${formatCount(trouble)} 无活动` : ''}`);
-  // Bounded scroll wrapper: a named, focusable landmark, so the whole strip is
-  // one tab stop and the cells inside follow it (R1).
+  // Fold the per-channel runs into one strip: a live channel makes a run 在播,
+  // otherwise the worst state in it wins. The aggregate run names its channels
+  // in the tooltip; 无活动 only reaches the accessible label (R2).
+  const cells = aggregateCells(rows, STRIP_CELLS);
+  const quiet = rows.filter(row => !row.cells.some(cell => cell.state === 'live')).length;
+  const summary = summaryText(rows.length, quiet);
+  const aggregate = el('span', 'analytics-strip analytics-strip--summary');
+  aggregate.setAttribute('role', 'group');
+  aggregate.setAttribute('aria-label', summary.label);
+  aggregate.title = summary.label;
+  for (const run of stripRuns(cells)) {
+    const hit = aggregateHit(rows, run, r.to);
+    aggregate.append(stripSeg(hit?.group, run, r, hit?.session, aggregateRunNote(rows, run)));
+  }
+  const summaryRow = el('div', 'analytics-strip-summary');
+  summaryRow.append(aggregate, el('span', 'analytics-strip-count', summary.text));
+  // The bounded scroll box — with its one tab stop and its own name — belongs
+  // to the detail list only; the summary row never scrolls (R2).
   const previous = bodyOf('strip')?.querySelector('.analytics-strip-scroll');
   const scrollTop = previous?.scrollTop ?? 0;
   const keepFocus = previous?.contains(document.activeElement) ?? false;
   const scroll = el('div', 'analytics-strip-scroll');
   scroll.tabIndex = 0;
   scroll.setAttribute('role', 'group');
-  scroll.setAttribute('aria-label', stripScrollLabel(totalChannels));
+  scroll.setAttribute('aria-label', stripScrollLabel(rows.length));
   scroll.append(list);
   const legend = el('ul', 'analytics-legend');
-  for (const state of ['live', 'warn', 'fail', 'idle', 'gap']) {
+  // idle has no entry on purpose: the channel may be live without us
+  // restreaming it, so there is no word for it and no explanation anywhere.
+  for (const state of ['live', 'warn', 'fail', 'gap']) {
     const li = el('li');
-    const sw = el('span', 'analytics-strip-cell analytics-swatch');
+    const sw = el('span', 'analytics-strip-seg analytics-swatch');
     sw.dataset.state = state;
     li.append(sw, document.createTextNode(stripStateLabel(state)));
     legend.append(li);
   }
+  const detail = el('div', 'analytics-strip-detail');
+  detail.id = 'analytics-strip-detail';
+  detail.hidden = !view.stripOpen;
+  detail.append(scroll, legend);
   const fig = el('figure', 'analytics-chart');
-  fig.append(summaryRow, scroll, legend);
+  fig.append(summaryRow, detail);
   setBody('strip', fig);
-  // Every paint recreates the scroll box: put the reader back where they were
+  // Every paint recreates the detail: put the reader back where they were
   // (R3). scroll-behavior: smooth would animate the restore, so pin it first.
   if (scrollTop) {
     scroll.style.scrollBehavior = 'auto';
     scroll.scrollTop = scrollTop;
     scroll.style.scrollBehavior = '';
   }
+  applyStripToggle();
   if (keepFocus) scroll.focus();
   markLoaded('strip');
 }
@@ -442,7 +582,6 @@ function renderHours(summary, r) {
 
 // ---------- ③ 时长与排行 (R1–R5) ----------
 
-const TREEMAP_MAX = 9;
 // A full podium needs three entries; below that the column stays a plain list.
 // RANK_MAX = podium + two rows (R4: bounded).
 const PODIUM_MAX = 3;
@@ -466,8 +605,10 @@ const TILE_BOX = { width: 100, height: 50 };
 const TILE_VALUE_H = 10;
 // One ramp per map, largest tile first: the shading carries the order.
 const TILE_MIX = [46, 36, 28, 21, 16, 12, 9, 6, 4];
-// The ring is a thinner canvas than a tile, so its ramp starts higher.
-const RING_MIX = [72, 60, 50, 41, 33, 26, 20, 15, 11];
+// The ring is a thinner canvas than a tile, so its ramp starts higher. One step
+// per visible row (at most SHARE_MAX); the 其他 row is drawn in the neutral tail
+// tone instead, so the ramp never has to cover it.
+const RING_MIX = [72, 60, 50, 41, 33, 26, 20, 15];
 // r = 15.9155 of a 42 viewBox makes the circumference exactly 100 units, so
 // dasharray/dashoffset are plain percentages.
 const RING_VIEW = 42;
@@ -517,8 +658,11 @@ function renderDurationRank(r) {
   const sessions = view.sessionsKey === key ? view.sessions || [] : [];
   const broadcasts = broadcastGroups(sessions);
   channelIds = channelIdIndex(sessions, channelConfigIds);
-  const channels = treemapRows(summary?.channel_shares, TREEMAP_MAX);
-  const areas = treemapRows(summary?.area_shares, TREEMAP_MAX);
+  // 频道时长 merges by name first: the server keys it by platform:channel_id, so
+  // one person on YouTube and Twitch would otherwise take two bars, while
+  // 转播时长排行 already groups by channel (R8). 分区时长 keeps the server rows.
+  const channels = shareBuckets(mergeSharesByName(summary?.channel_shares), SHARE_MAX);
+  const areas = shareBuckets(summary?.area_shares, SHARE_MAX);
   if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView, photoVersion])) return;
   if (!channels.length && !areas.length && !broadcasts.length) {
     return setEmpty('duration-rank', (panel && panel.dataset.empty) || '暂无记录。');
@@ -601,7 +745,9 @@ function shareViewIcon(target) {
 const ringMix = i => `${RING_MIX[i] ?? RING_MIX[RING_MIX.length - 1]}%`;
 
 // Ring: the arcs carry the order, the legend carries the values. Each legend
-// row pins its arc, so the two stay readable apart at narrow widths.
+// row pins its arc. The ring strip has a fixed height and every legend row a
+// fixed height (CSS), so 频道时长 and 分区时长 put the pie centre and the rows
+// on the same lines even when one list is shorter (R7).
 function shareRing(rows) {
   const slices = ringSlices(rows);
   const total = slices.reduce((n, slice) => n + Number(slice.seconds), 0);
@@ -626,16 +772,19 @@ function shareRing(rows) {
   const center = el('div', 'analytics-share-center');
   center.append(el('b', '', `${formatHours(total)} 小时`), el('small', '', '本范围转播时长'));
   chart.append(plot, center);
+  wrap.append(chart);
 
   const legend = el('ul', 'analytics-share-legend');
   slices.forEach((slice, i) => legend.append(shareKey(slice, i, arcs[i])));
-  wrap.append(chart, legend);
-  return wrap;
+  // The legend is the ring strip's sibling: it must not stretch the fixed strip.
+  const body = document.createDocumentFragment();
+  body.append(wrap, legend);
+  return body;
 }
 
-/** One legend row: dot, name, hours, share track and the share itself. */
+/** One legend row: dot, name + hours, share track and the share itself. */
 function shareKey(slice, i, arc) {
-  const item = el('li', 'analytics-share-key');
+  const item = el('li', slice.tail ? 'analytics-share-key analytics-share-key--tail' : 'analytics-share-key');
   const text = `${slice.label} ${formatHours(slice.seconds)} 小时 · ${formatPercent(slice.share)}`;
   if (!slice.tail) item.style.setProperty('--mix', ringMix(i));
 
@@ -646,11 +795,14 @@ function shareKey(slice, i, arc) {
   button.setAttribute('aria-pressed', 'false');
 
   const body = el('span', 'analytics-share-keybody');
+  // Name and hours share one line, so the row fits the fixed 30px rhythm.
+  const line = el('span', 'analytics-share-line');
   const track = el('span', 'analytics-share-track');
   const fill = el('i', 'analytics-share-fill');
   fill.style.setProperty('--w', `${slice.percent.toFixed(2)}%`);
   track.append(fill);
-  body.append(el('span', 'analytics-share-name', slice.label), el('small', 'analytics-share-amount', `${formatHours(slice.seconds)} 小时`), track);
+  line.append(el('span', 'analytics-share-name', slice.label), el('small', 'analytics-share-amount', `${formatHours(slice.seconds)} 小时`));
+  body.append(line, track);
   button.append(el('i', 'analytics-share-dot'), body, el('span', 'analytics-share-pct', formatPercent(slice.share)));
 
   const state = { hover: false, focus: false, pinned: false };
@@ -703,7 +855,9 @@ function shareTile(tile, i) {
 function activitySection(title, field, unit, broadcasts, labels, r, tone, { fmt = null, areaKnown = null } = {}) {
   const section = el('section', 'analytics-activity');
   const head = el('div', 'analytics-activity-head');
-  head.append(el('h3', 'analytics-share-title', title), el('span', 'analytics-note', '占比为该列合计 · ≈ 与斜纹为按转播时长分摊'));
+  // No key line under the title (R4b): shares are readable from the rows, and
+  // the "apportioned by relay time" caveat lives in each row's title / aria.
+  head.append(el('h3', 'analytics-share-title', title));
   const channelKeys = segment => channelRankKey(segmentFirst(segment));
   // 分区 ids the catalogue never resolved fold into one bucket, exactly like the
   // backend's `unknown-ids` share row, so the list cannot grow one bar per id.
@@ -800,13 +954,14 @@ function rankText(row, i, { labelOf, share, unit, total, fmt, tipOf = null }) {
   const shareText = formatPercent(share(row));
   // 量词 only where it reads: the visible figure is a bare number (m02850), the
   // aria label and the tooltip keep the unit so nothing loses its meaning.
-  // An apportioned entry is marked with a leading ≈, never with a hatch on the
-  // figure itself (m02932), so the number stays clean.
-  const pct = `${row.estimated ? '≈' : ''}${shareText}`;
+  // An apportioned entry keeps a bare number too (R4b): the ≈ prefix and the
+  // hatch are gone from the bar, so the fact lives in title / aria text only.
+  const pct = shareText;
   const amount = value;
   const ratio = `${value} / ${show(total)} ${unit}`;
-  const aria = `第 ${i + 1} 名 ${name}，${value} ${unit}，占 ${shareText}${row.estimated ? '，按转播时长分摊' : ''}`;
-  const tip = tipOf ? tipOf(row.key) : '';
+  const apportioned = row.estimated ? '按转播时长分摊' : '';
+  const aria = `第 ${i + 1} 名 ${name}，${value} ${unit}，占 ${shareText}${apportioned ? `，${apportioned}` : ''}`;
+  const tip = [tipOf ? tipOf(row.key) : '', apportioned].filter(Boolean).join(' · ');
   return { name, amount, pct, ratio, aria, tip };
 }
 
@@ -833,24 +988,101 @@ function rankAvatar(name, key) {
   return wrap;
 }
 
-/** Crown for the winner, a medal for second and third: one ink, no ribbons. */
-// Rank medallion: a crest carrying its numeral, crowned for the winner.
-function podiumMark(tier) {
-  const mark = svg('svg', { viewBox: '0 0 24 26', 'aria-hidden': 'true', focusable: 'false' });
-  mark.append(
-    svg('path', { d: 'M1.8 12.4 6.4 11v4l-4.6-1.4Z', class: 'analytics-mark-wing' }),
-    svg('path', { d: 'M22.2 12.4 17.6 11v4l4.6-1.4Z', class: 'analytics-mark-wing' }),
+/** Silver and bronze: the supplied 34×38 medals, ribbon and numeral included.
+ *  The gradient id is per instance — three leaderboards share one page, so the
+ *  auto id the markup was authored with (`_r_74_`) would collide. */
+let medalSeq = 0;
+function podiumMedal(tier) {
+  const bronze = tier === 3;
+  const id = `analytics-medal-${tier}-${++medalSeq}`;
+  const ink = bronze ? '#9a5f3c' : '#687e99';
+  const mark = svg('svg', {
+    class: 'leaderboard-podium-icon',
+    width: '34',
+    height: '38',
+    viewBox: '0 0 40 44',
+    role: 'img',
+    'aria-label': bronze ? '季军 · 3' : '亚军 · 2',
+  });
+  const gradient = svg('linearGradient', { id, x1: '8', y1: '9', x2: '32', y2: '35', gradientUnits: 'userSpaceOnUse' });
+  gradient.append(
+    svg('stop', { 'stop-color': bronze ? '#ffe6d3' : '#f1f5fa' }),
+    svg('stop', { offset: '1', 'stop-color': bronze ? '#d99a70' : '#b8c7d9' }),
   );
-  if (tier === 1) {
-    mark.append(svg('path', { d: 'M6.4 6.8 9.2 2.4l2.8 2.2 2.8-2.2 2.8 4.4-1.1 1.4H7.5Z', class: 'analytics-mark-crown' }));
-  }
   mark.append(
+    gradient,
+    // The ribbon hangs behind the body, so it paints first.
+    svg('path', {
+      d: 'm11 27-3 14 7-3 4 5 3-14m-1 0 4 14 4-5 7 3-5-14',
+      fill: bronze ? '#bb7d55' : '#91a6c1',
+      stroke: ink,
+      'stroke-width': '.7',
+    }),
+    bronze
+      // Bronze is a shaped alloy rather than the silver coin.
+      ? svg('path', { d: 'm20 5 6 3 6 2 2 6 1 6-4 5-4 5-7 2-7-2-4-5-4-5 1-6 2-6 6-2Z', fill: `url(#${id})`, stroke: ink, 'stroke-width': '1' })
+      : svg('circle', { cx: '20', cy: '20', r: '14', fill: `url(#${id})`, stroke: ink, 'stroke-width': '1' }),
+    svg('circle', { cx: '20', cy: '20', r: '10.5', fill: 'none', stroke: '#fff', 'stroke-opacity': '.6' }),
+    svg('path', {
+      d: bronze
+        ? 'M16 15.5c4-3 8-1 8 2 0 2-2 3-4 3 2 0 4 1 4 3 0 3-4 5-8 2'
+        : 'M16 17a4 4 0 0 1 8 0c0 3-8 5-8 9h8',
+      fill: 'none',
+      stroke: ink,
+      'stroke-width': '2',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+    }),
+  );
+  return mark;
+}
+
+/** Rank 1: the given crown above the crest that still names the numeral, so the
+ *  winner keeps the shield the page has always drawn. The crest rides the same
+ *  ribbon as the #2/#3 medals on one shared 40×44 canvas, so all three marks keep
+ *  one silhouette and one 34×38 footprint: the ribbon is drawn first and the
+ *  shield covers its top, leaving only the two tails. */
+function podiumMark(tier) {
+  if (tier !== 1) return podiumMedal(tier);
+  const mark = svg('svg', {
+    class: 'leaderboard-podium-icon',
+    width: '34',
+    height: '38',
+    viewBox: '0 0 40 44',
+    role: 'img',
+    'aria-label': '冠军 · 1',
+  });
+  // The supplied ribbon behind the crest, inked in the crown's own gold so the
+  // winner never shares the runner-up's silver (R4a) — same path, own alloy.
+  mark.append(
+    svg('path', {
+      d: 'm11 27-3 14 7-3 4 5 3-14m-1 0 4 14 4-5 7 3-5-14',
+      fill: '#e9b648',
+      stroke: '#a66b13',
+      'stroke-width': '.7',
+      'stroke-linejoin': 'round',
+    }),
+  );
+  // The crest takes the coin's slot (scaled 1.4, centred on x=20), so the crown —
+  // authored on this same canvas — rides its top edge and the ribbon hangs below.
+  const crest = svg('g', { transform: 'translate(3.2 -0.96) scale(1.4)' });
+  crest.append(
     svg('path', { d: 'M12 6.4 21.2 9.4v7.6c0 4.5-3.9 7.6-9.2 9-5.3-1.4-9.2-4.5-9.2-9V9.4Z', class: 'analytics-mark-shield' }),
     svg('path', { d: 'M12 9.4 18.4 11.4v5.2c0 3-2.6 5.2-6.4 6.2-3.8-1-6.4-3.2-6.4-6.2v-5.2Z', class: 'analytics-mark-plate' }),
   );
   const rank = svg('text', { x: '12', y: '17.6', 'text-anchor': 'middle', class: 'analytics-mark-number' });
   rank.textContent = String(tier);
-  mark.append(rank);
+  crest.append(rank);
+  mark.append(
+    crest,
+    svg('path', {
+      d: 'm12 10-2-7 6 3 4-5 4 5 6-3-2 7Z',
+      fill: '#e9b648',
+      stroke: '#a66b13',
+      'stroke-width': '0.8',
+      'stroke-linejoin': 'round',
+    }),
+  );
   return mark;
 }
 
@@ -996,12 +1228,12 @@ function mix(color, alpha) {
 }
 // Same panel, same span, same series, same marks: only the samples differ, so
 // the figure can be repainted in place (R3).
+// Only what the uPlot options bake in has to match; the band, the marks, the
+// caption and the data are all repainted in place (R3, R6).
 function sameChartShape(old, next) {
   return old.id === next.id
     && old.span === next.span
-    && old.series.length === next.series.length
-    && JSON.stringify(old.marks) === JSON.stringify(next.marks)
-    && JSON.stringify(old.broadcastBand ?? null) === JSON.stringify(next.broadcastBand ?? null);
+    && old.series.length === next.series.length;
 }
 function chartFigure(id, caption, stats, series, span, summary, marks = [], broadcastBand = null) {
   const spec = { id, stats, series, span, marks, broadcastBand };
@@ -1037,6 +1269,12 @@ function chartFigure(id, caption, stats, series, span, summary, marks = [], broa
 // A 段 switch is a gap in the samples, so mark it with one dashed warn line.
 // The word lives in the figure legend, not on every line: a label per mark
 // collides with the series as soon as the night had more than one switch.
+// uPlot paints in canvas coordinates, but `valToPos` measures from the plot
+// area's own top-left; the plot offset has to be added back or every mark
+// lands `bbox.left` too far left (the 本场 band was drawn a day early).
+function plotX(u, t) {
+  return u.valToPos(t, 'x') + u.bbox.left;
+}
 function drawInterrupts(u, marks) {
   if (!marks?.length) return;
   const { ctx, bbox } = u;
@@ -1051,7 +1289,7 @@ function drawInterrupts(u, marks) {
   ctx.lineWidth = 1.5;
   ctx.setLineDash([4, 3]);
   for (const t of marks) {
-    const x = Math.round(u.valToPos(t, 'x')) + 0.5;
+    const x = Math.round(plotX(u, t)) + 0.5;
     if (!Number.isFinite(x) || x < left || x > right) continue;
     ctx.beginPath();
     ctx.moveTo(x, top);
@@ -1064,11 +1302,11 @@ function drawInterrupts(u, marks) {
 // band covering the broadcast's time range (and all its segments).
 function drawBroadcastBand(u, band) {
   if (!band) return;
-  const span = bandRange(band.from, band.to, u.bbox, t => u.valToPos(t, 'x'));
+  const span = bandRange(band.from, band.to, u.bbox, t => plotX(u, t));
   if (!span) return;
   const { ctx, bbox } = u;
   ctx.save();
-  ctx.fillStyle = mix(cssVar('--brand') || '#00a1d6', 0.08);
+  ctx.fillStyle = mix(cssVar('--brand') || '#00a1d6', 0.1);
   ctx.fillRect(span.left, bbox.top, span.right - span.left, bbox.height);
   ctx.restore();
 }
@@ -1101,7 +1339,7 @@ function mountPendingCharts(container) {
     if (host._pending) mountChart(host, host._pending);
   }
 }
-function uplotOptions(series, span, width, marks, broadcastBand = null) {
+function uplotOptions(series, span, width, host) {
   const font = `11px ${cssVar('--font-sans') || 'sans-serif'}`;
   const axis = { stroke: cssVar('--text-mute'), grid: { stroke: cssVar('--line'), width: 1 }, ticks: { stroke: cssVar('--line') }, font };
   const timeFmt = (u, splits) => splits.map(s => (span <= DAY ? formatClockShort(s) : formatMonthDay(s)));
@@ -1127,9 +1365,14 @@ function uplotOptions(series, span, width, marks, broadcastBand = null) {
   return {
     width, height: 180, legend: { show: false }, cursor: { drag: { x: true, y: false } },
     scales, axes, series: uSeries, bands,
-    // drawClear runs before the grid and the series, so the 场次 band can only
-    // sit under the data lines; the 中断 marks belong on top of them.
-    hooks: { drawClear: [u => drawBroadcastBand(u, broadcastBand)], draw: [u => drawInterrupts(u, marks)] },
+    // Both hooks read the host's current spec, so a repaint can retarget the
+    // 场次 band without rebuilding the chart (and flashing the panel).
+    // drawClear runs before the grid and the series, so the band can only sit
+    // under the data lines; the 中断 marks belong on top of them.
+    hooks: {
+      drawClear: [u => drawBroadcastBand(u, host._spec?.broadcastBand ?? null)],
+      draw: [u => drawInterrupts(u, host._spec?.marks)],
+    },
   };
 }
 function chartData({ stats, series }) {
@@ -1175,8 +1418,10 @@ function setChartData(host, spec) {
 }
 function mountChart(host, spec) {
   destroyChart(host);
-  const { series, span, marks, broadcastBand } = spec;
-  const chart = new uPlot(uplotOptions(series, span, Math.max(240, host.clientWidth || 480), marks, broadcastBand), chartData(spec), host);
+  const { series, span } = spec;
+  // The draw hooks read host._spec, and uPlot draws inside its constructor.
+  host._spec = spec;
+  const chart = new uPlot(uplotOptions(series, span, Math.max(240, host.clientWidth || 480), host), chartData(spec), host);
   for (const canvas of host.querySelectorAll('canvas')) canvas.setAttribute('aria-hidden', 'true');
   let frame = 0;
   const resize = new ResizeObserver(() => {
@@ -1184,7 +1429,6 @@ function mountChart(host, spec) {
     frame = requestAnimationFrame(() => { if (host.clientWidth) chart.setSize({ width: host.clientWidth, height: 180 }); });
   });
   resize.observe(host);
-  host._spec = spec;
   charts.set(host, { chart, resize, spec });
   bindChartKeys(host);
   host._pending = null;
@@ -1439,22 +1683,51 @@ function renderNodes(summary) {
 }
 
 // ---------- 9 最近事件 ----------
+// The panel reads the last 24 h of the range only (R3). `view.events` is the
+// whole feed state: `items` the local buffer (already trimmed to the window),
+// `shown` how many rows are on screen, `cursor`/`done` how paging stands and
+// `key` which view (range identity + filter) the buffer belongs to — a new key
+// replaces the buffer instead of appending to the previous feed (R3.3).
 function eventParams(r, cursor) {
-  const anomalies = $('analytics-event-filter').value !== 'all';
-  return { ...roundedRange(r), limit: 20, cursor, severity: anomalies ? 'warn,error' : undefined, ...scopeParam() };
+  return { ...eventsParams(roundedRange(r), view.eventFilter, cursor), ...scopeParam() };
+}
+function eventFeed() {
+  if (!view.events) view.events = { key: null, items: [], cursor: null, done: false, shown: 0, error: '' };
+  return view.events;
+}
+// The feed belongs to a view identity, not to the exact minute: a preset range
+// that slides to the next minute keeps the same key, so the next round merges
+// into the buffer instead of collapsing it. A custom range has no identity
+// beyond its bounds, so it keeps them.
+function eventKey() {
+  const head = `${eventFilter(view.eventFilter).id}:${scopeParam().scope || 'all'}`;
+  const preset = view.range?.preset;
+  return preset && preset !== 'custom'
+    ? `${head}:${preset}`
+    : `${head}:custom:${view.range?.from}:${view.range?.to}`;
+}
+function eventList() {
+  return bodyOf('events')?.querySelector('.analytics-events');
+}
+// The server already pages inside the window; trimming again keeps a cached
+// or mocked response honest about "last 24 h" (R3.1).
+function eventWindowRows(items) {
+  const { from, to } = eventWindow(view.range);
+  return withinWindow(items, to, from);
 }
 function eventRow(ev) {
+  const level = levelOf(ev.severity);
   const li = el('li', 'analytics-event');
+  li.dataset.level = level.level;
   const time = el('time', '', formatRelative(ev.at));
   if (Number.isFinite(ev.at)) {
     time.dateTime = new Date(ev.at * 1000).toISOString();
     time.title = formatAbsolute(ev.at);
   }
-  const tone = ev.severity === 'error' ? 'analytics-dot-danger' : ev.severity === 'warn' ? 'status-scheduled' : 'status-live';
-  const dot = el('span', `status-indicator ${tone}`);
+  const dot = el('span', `status-indicator ${level.dot}`);
   dot.setAttribute('aria-hidden', 'true');
   const title = el('span', 'analytics-event-title');
-  title.append(el('span', 'sr-only', ev.severity === 'error' ? '异常：' : ev.severity === 'warn' ? '警告：' : '正常：'), document.createTextNode(ev.title || ev.kind || DASH));
+  title.append(el('span', 'sr-only', level.prefix), document.createTextNode(ev.title || ev.kind || DASH));
   if (ev.detail) title.append(el('small', '', ev.detail));
   li.append(time, dot, title);
   if (ev.node && moduleEl('nodes') && !moduleEl('nodes').hidden) li.append(el('span', 'cluster-badge', ev.node));
@@ -1465,37 +1738,131 @@ function eventRow(ev) {
   }
   return li;
 }
-function renderEvents(data, append = false) {
-  // A non-append repaint of the same page of events changes nothing (R3).
-  if (!append && !paintChanged('events', rangeKey(view.range), [data])) return;
-  const items = Array.isArray(data?.items) ? data.items : [];
-  let list = bodyOf('events')?.querySelector('.analytics-events');
-  if (!append || !list) {
-    if (!items.length) return setEmpty('events', EVENTS_EMPTY);
-    list = el('ol', 'analytics-events');
-    setBody('events', list);
+// List + footer. A load more appends below the rows on screen instead of
+// rebuilding them; the footer carries the inline error, the button (disabled +
+// aria-busy while its page is in flight) or the end-of-window line, so the
+// panel never looks truncated without saying why (R3.2).
+function eventFooter() {
+  const body = bodyOf('events');
+  if (!body) return;
+  const feed = eventFeed();
+  body.querySelector('.analytics-more')?.remove();
+  body.querySelector('.analytics-events-error')?.remove();
+  body.querySelector('.analytics-events-done')?.remove();
+  const list = eventList();
+  const paged = feed.shown < feed.items.length || (!feed.done && feed.cursor);
+  // No rows and nothing left to page: the empty text already says everything.
+  if (!list && !paged) return;
+  if (feed.error) {
+    const failed = el('p', 'analytics-events-error', `加载失败：${feed.error}`);
+    failed.setAttribute('role', 'status');
+    body.append(failed);
   }
-  list.append(...items.map(eventRow));
-  view.eventsCursor = data?.next_cursor ?? null;
-  bodyOf('events').querySelector('.analytics-more')?.remove();
-  if (view.eventsCursor) {
+  if (paged) {
     const more = el('button', 'btn-ghost compact-btn analytics-more', '加载更多');
     more.type = 'button';
-    more.addEventListener('click', async () => {
-      more.disabled = true;
-      const controller = eventsController;
-      try {
-        const data = await history('events', eventParams(view.range, view.eventsCursor), { signal: controller?.signal });
-        if (mounted && controller === eventsController) { applyRetention(data); renderEvents(data, true); }
-      } catch (error) {
-        if (!mounted || controller !== eventsController || error?.name === 'AbortError') return;
-        more.disabled = false;
-        more.textContent = `加载失败：${errorText(error)}`;
-      }
-    });
-    bodyOf('events').append(more);
+    more.setAttribute('aria-controls', 'analytics-event-list');
+    more.addEventListener('click', loadMoreEvents);
+    body.append(more);
+    return;
   }
+  body.append(el('p', 'analytics-events-done', EVENTS_ALL_LOADED));
+}
+// 加载更多: append from the local buffer first; only when it cannot fill a page
+// does the panel fetch the next cursor page, until the 24 h window is read
+// (R3.2). A failure keeps the rows already on screen and only re-enables the
+// button next to an inline note.
+async function loadMoreEvents() {
+  const feed = eventFeed();
+  const list = eventList();
+  const more = bodyOf('events')?.querySelector('.analytics-more');
+  if (!more || more.disabled) return;
+  const controller = eventsController;
+  const hadFocus = document.activeElement === more;
+  more.disabled = true;
+  more.setAttribute('aria-busy', 'true');
+  bodyOf('events').querySelector('.analytics-events-error')?.remove();
+  feed.error = '';
+  try {
+    let added = 0;
+    let fetches = 0;
+    // The local buffer is drained before any fetch, and `done` on the first
+    // page (a short 24 h window) must not hide the rows still buffered. 4
+    // fetches per click is the ceiling: a window that trims almost every row
+    // must not turn one click into an unbounded cursor walk.
+    const canGive = () => feed.shown < feed.items.length || (!feed.done && Boolean(feed.cursor));
+    while (added < EVENT_PAGE && canGive() && fetches < 4) {
+      const slice = takeMore(feed.items, feed.shown, EVENT_PAGE - added);
+      if (slice.length) {
+        if (list) list.append(...slice.map(eventRow));
+        feed.shown += slice.length;
+        added += slice.length;
+        continue;
+      }
+      // A missing cursor means "no further page", never "read page one again".
+      if (!feed.cursor) { feed.done = true; break; }
+      const page = pageState(await history('events', eventParams(view.range, feed.cursor), { signal: controller?.signal }));
+      if (!mounted || controller !== eventsController) return;
+      const rows = eventWindowRows(page.items);
+      // A cursor that did not move would append the same page forever.
+      const stuck = page.cursor !== null && page.cursor === feed.cursor;
+      // A cursor can hand back a page the buffer already holds; the union keeps
+      // the newest copy of each row instead of appending duplicates (R3.2).
+      feed.items = mergeFeed(feed.items, rows);
+      feed.cursor = page.cursor;
+      feed.done = page.done || stuck;
+      fetches += 1;
+    }
+    // The first page can be empty while a later one lands inside the window.
+    if (!list && added) paintEvents();
+    markLoaded('events');
+    eventFooter();
+    if (hadFocus) bodyOf('events')?.querySelector('.analytics-more')?.focus();
+  } catch (error) {
+    if (!mounted || controller !== eventsController || error?.name === 'AbortError') return;
+    // Keep the rows on screen; only the button and the note change.
+    feed.error = errorText(error);
+    more.disabled = false;
+    more.removeAttribute('aria-busy');
+    const failed = el('p', 'analytics-events-error', `加载失败：${feed.error}`);
+    failed.setAttribute('role', 'status');
+    // Right below the rows it kept, above the button it re-enabled (R3.2).
+    const body = bodyOf('events');
+    if (body) body.insertBefore(failed, more.isConnected ? more : null);
+  }
+}
+// Paint the rows the buffer says are shown, or the window's own empty text.
+// 加载更多 reuses this when its first page was empty (R3.2).
+function paintEvents() {
+  const feed = eventFeed();
+  if (!feed.items.length) return setEmpty('events', EVENTS_WINDOW_EMPTY);
+  const ol = el('ol', 'analytics-events');
+  ol.id = 'analytics-event-list';
+  ol.append(...feed.items.slice(0, feed.shown).map(eventRow));
+  setBody('events', ol);
+}
+function renderEvents(data) {
+  const page = pageState(data);
+  const key = eventKey();
+  const feed = eventFeed();
+  const fresh = feed.key !== key;
+  // A non-append repaint of the same page of events changes nothing (R3).
+  if (!fresh && !paintChanged('events', rangeKey(view.range), [data])) return;
+  feed.key = key;
+  feed.error = '';
+  feed.cursor = page.cursor;
+  feed.done = page.done;
+  const rows = eventWindowRows(page.items);
+  // A repaint of the same view folds the fresh page into what the reader has
+  // already opened — rows that aged out of the 24 h window drop here — so
+  // 加载更多 never collapses back to the first page (R3).
+  feed.items = fresh ? rows : mergeFeed(eventWindowRows(feed.items), rows);
+  // A refresh of the same feed keeps how many rows the reader already opened;
+  // a new range or group (fresh) starts back at one page (R3.1/R3.3).
+  feed.shown = Math.min(fresh ? EVENT_PAGE : Math.max(EVENT_PAGE, feed.shown), feed.items.length);
+  paintEvents();
   markLoaded('events');
+  eventFooter();
 }
 
 // ---------- 本场详情 ----------
@@ -1637,8 +2004,41 @@ function restoreOrder() {
   moduleEl('nodes').after(events);
 }
 
+// ---------- 刷新节奏 ----------
+// A history push only marks the view stale; #analytics-autorefresh owns the
+// cadence, so a busy writer feed cannot force a round every few seconds (R3).
+let historyStale = false;
+const STALE_HINT = '有新数据，点此刷新';
+// Captured before the hint rewrites them, so the resting label stays the
+// markup's own string instead of a second copy of it.
+let refreshLabel = null;
+
+function autoSeconds() {
+  return Number($('analytics-autorefresh')?.value) || 0;
+}
+
+function paintStale() {
+  const button = $('analytics-refresh-btn');
+  if (!button) return;
+  if (!refreshLabel) refreshLabel = { title: button.title || '', label: button.getAttribute('aria-label') || '' };
+  if (historyStale && !autoSeconds()) {
+    button.dataset.stale = '';
+    button.title = STALE_HINT;
+    button.setAttribute('aria-label', STALE_HINT);
+    return;
+  }
+  delete button.dataset.stale;
+  if (refreshLabel.title) button.title = refreshLabel.title;
+  else button.removeAttribute('title');
+  if (refreshLabel.label) button.setAttribute('aria-label', refreshLabel.label);
+}
+
 async function refresh({ force = false } = {}) {
   if (!mounted) return;
+  // A round is the freshest data there is: whatever push marked the view stale
+  // is spent the moment it starts.
+  historyStale = false;
+  paintStale();
   refreshController?.abort();
   eventsController?.abort();
   const controller = refreshController = new AbortController();
@@ -1659,12 +2059,26 @@ async function refresh({ force = false } = {}) {
   const live = () => mounted && gen === generation;
   const button = $('analytics-refresh-btn');
   button.disabled = true;
-  const done = () => { if (gen === generation) button.disabled = false; };
+  const done = () => {
+    if (gen !== generation) return;
+    button.disabled = false;
+    clearTimeout(cue);
+    // Whatever the timer raised is finished as well: an ended round leaves no
+    // loading line behind, painted or failed.
+    for (const key of roundKeys) clearPending(key);
+  };
   // Panels already on screen keep their content and only get the out-of-flow
   // refresh badge (R4); the empty ones get the loading line.
   const roundKeys = ['strip', 'hours', 'duration-rank', 'audience', 'reliability', 'calendar', 'nodes', 'events'];
   if (prefs.quality === 'range') roundKeys.push('quality');
-  for (const key of roundKeys) setPending(key);
+  // The line waits PENDING_CUE_MS and then covers only panels with nothing
+  // painted yet, so a fast round (or a repaint of an already-painted panel)
+  // leaves no trace at all (R1).
+  const cue = setTimeout(() => {
+    if (!live()) return;
+    for (const key of roundKeys) if (!bodyOf(key)?.dataset.loaded) setPending(key);
+  }, PENDING_CUE_MS);
+  controller.signal.addEventListener('abort', () => clearTimeout(cue), { once: true });
   showNotice('');
   resetRetention();
 
@@ -1760,15 +2174,28 @@ async function refresh({ force = false } = {}) {
   const load = (name, params, keys, paint, signal = controller.signal) => {
     const current = () => live() && !signal.aborted;
     const pending = tone => { for (const key of keys) setPending(key, tone); };
+    // A renderer that throws must not leave its panel on 正在加载… forever: the
+    // round's allSettled would swallow the rejection, paintChanged has already
+    // stored the payload signature, so no later round would retry the paint.
+    // Surface it on the panel and count it as a failed module instead.
+    const render = data => {
+      try {
+        paint(data);
+      } catch (error) {
+        failures++;
+        for (const key of keys) setError(key, error);
+        console.error(`统计渲染失败：${name}`, error);
+      }
+    };
     return history(name, params, {
       signal,
       // Cached data is on screen while the fresh copy is in flight (R4).
-      onCached: data => { if (current()) { stale.add(name); paint(data); pending(''); } },
+      onCached: data => { if (current()) { stale.add(name); render(data); pending(''); } },
     }).then(data => {
       if (!current()) return;
       stale.delete(name);
       for (const key of keys) clearPending(key);
-      paint(data);
+      render(data);
     }, error => {
       if (!current() || error?.name === 'AbortError') return;
       failures++;
@@ -1808,12 +2235,16 @@ function selectRange(range) {
 function startAutoRefresh() {
   clearInterval(autoTimer);
   autoTimer = 0;
-  const secs = Number($('analytics-autorefresh').value);
+  const secs = autoSeconds();
   if (secs > 0) {
     autoTimer = setInterval(() => {
+      // A push only marks the view stale (noteHistory); this timer is the one
+      // thing that turns it into a round, and only while 自动刷新 is on (R3).
+      if (!historyStale) return;
       if (!hoverPause && deps.isDashboardVisible() && !$('analytics-detail').open) refresh({ force: true });
     }, secs * 1000);
   }
+  paintStale();
 }
 
 function toDateInput(sec) {
@@ -1869,6 +2300,13 @@ function bindControls() {
     writePref('analyticsScope', prefs.scope);
     refresh();
   });
+  // R2: 显示更多 reveals a list that is already built; nothing is refetched.
+  $('analytics-strip-toggle').addEventListener('click', () => {
+    if (!$('analytics-strip-detail')) return;
+    view.stripOpen = !view.stripOpen;
+    applyStripToggle();
+  });
+  applyStripToggle();
   $('analytics-aud-session').addEventListener('change', () => { renderAudience(view.stats, view.range); syncDetailButton(); });
   // Keyboard path to 单场详情 (W2, W10): a real button next to the select.
   $('analytics-aud-detail').addEventListener('click', () => {
@@ -1876,6 +2314,10 @@ function bindControls() {
     if (broadcast) openBroadcast(broadcast, 0);
   });
   $('analytics-event-filter').addEventListener('change', async () => {
+    // R3.3: the group is a server-side filter, so the local buffer, the cursor
+    // and the shown count are dropped before the refetch — never filtered here.
+    view.eventFilter = $('analytics-event-filter').value || 'all';
+    if (view.events) view.events = null;
     eventsController?.abort();
     const controller = eventsController = new AbortController();
     try {
@@ -1994,4 +2436,15 @@ export function unmountAnalytics() {
 
 export function refreshIfVisible() {
   if (mounted && deps.isDashboardVisible()) refresh();
+}
+
+/**
+ * A history push only marks the view stale: the 自动刷新 setting owns the
+ * cadence, so a busy writer feed cannot force a round every few seconds (R3).
+ * Never fetches anything itself; a manual 刷新, a range/scope/filter change or
+ * the stale-gated auto-refresh tick is what turns it into a round.
+ */
+export function noteHistory() {
+  historyStale = true;
+  paintStale();
 }

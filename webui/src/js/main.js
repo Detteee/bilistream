@@ -205,7 +205,10 @@ function bindEventStream() {
     },
     onStreamList: maybeLoadStreamList,
     onHistory: () => {
-      if (isViewActive('analytics')) analytics.refreshIfVisible();
+      // A history push only marks the view stale: the 自动刷新 setting — not the
+      // writer's SSE cadence — decides when a round runs, so a busy history feed
+      // cannot turn into a reload every few seconds.
+      if (isViewActive('analytics')) analytics.noteHistory?.();
     },
     onCluster: () => {
       refreshClusterStatus();

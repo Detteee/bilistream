@@ -2298,13 +2298,23 @@
           </div>
         </section>
         <!-- ② 观众 -->
-        <section class="panel" data-module="audience" data-empty="转播开始后，这里显示 B 站在线人数和看过人数；每场结束后补充弹幕、新增粉丝等汇总。" aria-labelledby="analytics-audience-title">
+        <section class="panel analytics-span-8" data-module="audience" data-empty="转播开始后，这里显示 B 站在线人数和看过人数；每场结束后补充弹幕、新增粉丝等汇总。" aria-labelledby="analytics-audience-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-audience-title">观众</h2>
             <span class="panel__sub" id="analytics-audience-sub">B站 直播间 · 按场次</span>
             <div class="panel__actions"><select id="analytics-aud-session" class="analytics-scope" aria-label="选择场次"><option value="">全部场次（本范围）</option></select><button class="btn-secondary compact-btn analytics-detail-open" type="button" id="analytics-aud-detail" hidden>查看本场详情</button></div>
           </div>
           <div class="panel__body" id="analytics-audience-body" aria-busy="true">
+            <div class="empty-state">正在加载…</div>
+          </div>
+        </section>
+        <!-- ②b 开播日历 · 与观众同行 -->
+        <section class="panel analytics-span-4" data-module="calendar" data-empty="记录满一天后显示开播日历。" aria-labelledby="analytics-calendar-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="analytics-calendar-title">开播日历</h2>
+            <span class="panel__sub" id="analytics-calendar-sub">近 13 周 · 每日推流时长</span>
+          </div>
+          <div class="panel__body" id="analytics-calendar-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
@@ -2349,16 +2359,6 @@
             <div class="empty-state">正在加载…</div>
           </div>
         </section>
-        <!-- ⑩ 开播日历 -->
-        <section class="panel" data-module="calendar" data-empty="记录满一天后显示开播日历。" aria-labelledby="analytics-calendar-title">
-          <div class="panel__head">
-            <h2 class="panel__title" id="analytics-calendar-title">开播日历</h2>
-            <span class="panel__sub" id="analytics-calendar-sub">近 13 周 · 每日推流时长</span>
-          </div>
-          <div class="panel__body" id="analytics-calendar-body" aria-busy="true">
-            <div class="empty-state">正在加载…</div>
-          </div>
-        </section>
         <!-- ⑪ 节点对比 -->
         <section class="panel analytics-wide" data-module="nodes" data-empty="" aria-labelledby="analytics-nodes-title">
           <div class="panel__head">
@@ -2374,6 +2374,10 @@
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-strip-title">转播状态</h2>
             <span class="panel__sub" id="analytics-strip-sub">按频道</span>
+            <div class="panel__actions">
+              <button class="btn-ghost compact-btn" type="button" id="analytics-strip-toggle"
+                aria-expanded="false" aria-controls="analytics-strip-detail">显示更多</button>
+            </div>
           </div>
           <div class="panel__body" id="analytics-strip-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
@@ -2384,7 +2388,7 @@
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-events-title">最近事件</h2>
             <span class="panel__sub" id="analytics-events-sub"></span>
-            <div class="panel__actions"><select id="analytics-event-filter" class="analytics-scope" aria-label="事件筛选"><option value="anomaly" selected>仅异常</option><option value="all">全部事件</option></select></div>
+            <div class="panel__actions"><select id="analytics-event-filter" class="analytics-scope" aria-label="事件筛选"><option value="all" selected>全部</option><option value="anomaly">转播异常</option><option value="bili">B站 停播</option><option value="conn">连接中断</option><option value="infra">集群与服务</option><option value="normal">正常</option></select></div>
           </div>
           <div class="panel__body" id="analytics-events-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>

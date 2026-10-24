@@ -468,6 +468,58 @@ async function main() {
     // chart pair with a yellow 中断 mark at the switch, no per-段 paging.
     await evaluate("document.getElementById('tab-analytics').click()");
     await waitFor("document.querySelectorAll('#analytics-aud-session option').length > 3");
+    // R6: the 本场 band must sit under the selected 场次. uPlot paints in canvas
+    // space while valToPos measures from the plot area, so this also guards the
+    // bbox.left offset that used to drag the band almost a day to the left.
+    const bandChecks = JSON.parse(await evaluate(`(async () => {
+      const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const select = document.getElementById('analytics-aud-session');
+      const host = document.getElementById('analytics-audience-chart');
+      const read = () => {
+        const canvas = [...host.querySelectorAll('canvas')].sort((a, b) => b.height - a.height)[0];
+        const dpr = canvas.width / canvas.clientWidth;
+        const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        const half = canvas.height * 0.5;
+        let first = null;
+        let last = null;
+        for (let x = 0; x < canvas.width; x++) {
+          let n = 0;
+          for (let y = 0; y < canvas.height; y++) {
+            const alpha = data[(y * canvas.width + x) * 4 + 3];
+            if (alpha > 4 && alpha < 70) n++;
+          }
+          if (n > half) { if (first === null) first = x / dpr; last = x / dpr; }
+        }
+        const over = host.querySelector('.u-over');
+        const spec = host._spec;
+        const ts = spec?.stats?.ts || [];
+        const clamp = value => Math.min(over.offsetLeft + over.offsetWidth, Math.max(over.offsetLeft, value));
+        const at = value => over.offsetLeft + (value - ts[0]) / (ts[ts.length - 1] - ts[0]) * over.offsetWidth;
+        const band = spec?.broadcastBand && ts.length > 1 ? { from: spec.broadcastBand.from, to: spec.broadcastBand.to } : null;
+        return JSON.stringify({
+          drawn: first === null ? null : { left: first, right: last },
+          expected: band ? { left: clamp(at(band.from)), right: clamp(at(band.to)) } : null,
+          plot: { left: over.offsetLeft, width: over.offsetWidth },
+        });
+      };
+      const out = [];
+      for (const index of [1, 2]) {
+        select.selectedIndex = index;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        await pause(700);
+        out.push(read());
+      }
+      select.selectedIndex = 0;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await pause(700);
+      return JSON.stringify(out);
+    })()`));
+    for (const check of bandChecks) {
+      assert.ok(check.expected, 'a selected 场次 draws the 本场 band');
+      assert.ok(check.drawn, `the band reaches the canvas: ${JSON.stringify(check)}`);
+      assert.ok(Math.abs(check.drawn.left - check.expected.left) <= 2, `band starts at the 场次 start: ${JSON.stringify(check)}`);
+      assert.ok(Math.abs(check.drawn.right - check.expected.right) <= 2, `band ends at the 场次 end: ${JSON.stringify(check)}`);
+    }
     const broadcastChecks = JSON.parse(await evaluate(`(async () => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const until = async (check, name) => { for (let n = 0; n < 240; n++) { if (check()) return; await pause(50); } throw new Error('analytics did not settle at ' + (typeof name === 'function' ? name() : name)); };

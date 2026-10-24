@@ -207,6 +207,12 @@ export function createMockServer() {
         res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
         res.write(': mock connected\n\n'); events.add(res); req.on('close', () => events.delete(res)); return;
       }
+      // Test hook: let a driver fire the writer's throttled history push so the
+      // 统计 view's push handling can be exercised without a real writer.
+      if (path === '/__test/history') {
+        for (const event of events) event.write('event: history\ndata: changed\n\n');
+        return send({ pushed: events.size });
+      }
       if (req.method === 'PUT' && path === '/api/notify') {
         let text = ''; for await (const chunk of req) text += chunk;
         const patch = JSON.parse(text || '{}');

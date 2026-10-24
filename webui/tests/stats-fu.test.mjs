@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { clampNoticeText, historyQuery, mergeRetention, partialNodesText, EVENTS_EMPTY } from '../src/js/analytics-format.js';
+import { EVENT_LEVELS, EVENTS_WINDOW_EMPTY } from '../src/js/analytics-events.js';
 import { historyRoute, CLAMP_DAYS, PARTIAL_NODES } from '../mock/history-fixtures.mjs';
 
 const ok = data => ({ success: true, data });
@@ -46,12 +47,14 @@ test('W15 then W16 in the markup, neutral, after the missing/error notice', asyn
   assert.ok(!/innerHTML/.test(js));
 });
 
-test('empty 最近事件 reads 暂无事件记录, never 运行正常', async () => {
+test('empty 最近事件 reads 最近 24 小时没有事件, never 运行正常', async () => {
   assert.equal(EVENTS_EMPTY, '暂无事件记录');
+  assert.equal(EVENTS_WINDOW_EMPTY, '最近 24 小时没有事件');
   const all = (await src('js/analytics.js')) + (await src('index.html'));
   assert.ok(!all.includes('运行正常'));
   assert.ok(!all.includes('此时间范围内没有事件'));
-  assert.match(all, /setEmpty\('events', EVENTS_EMPTY\)/);
+  // R3.5: the 24 h panel says why it is empty, not the generic panel text.
+  assert.match(all, /setEmpty\('events', EVENTS_WINDOW_EMPTY\)/);
   assert.match(all, /data-module="events" data-empty="暂无事件记录"/);
   assert.equal(call('events', range, 'empty').items.length, 0);
 });
@@ -86,9 +89,10 @@ test('mock string ids: list → detail, compared with String()', () => {
 test('severities are exactly info / warn / error (mock and view)', async () => {
   const all = call('events', { from: NOW - 30 * 86400, to: NOW, limit: 500 }, 'populated').items;
   assert.deepEqual([...new Set(all.map(e => e.severity))].sort(), ['error', 'info', 'warn']);
+  // R3.4: the view paints three levels; the mapping table is the source of truth.
   const js = await src('js/analytics.js');
-  const used = new Set([...js.matchAll(/severity === '(\w+)'/g)].map(m => m[1]));
-  assert.ok(used.size && [...used].every(s => ['info', 'warn', 'error'].includes(s)));
+  const used = new Set([...Object.keys(EVENT_LEVELS), ...[...js.matchAll(/severity === '(\w+)'/g)].map(m => m[1])]);
+  assert.deepEqual([...used].sort(), ['error', 'info', 'warn']);
 });
 
 test('mock modes clamped / partial-nodes / clamped-partial', () => {

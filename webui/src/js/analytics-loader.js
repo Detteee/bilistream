@@ -82,6 +82,9 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
     mount,
     unmount: () => mounted?.unmountAnalytics(),
     refreshIfVisible: () => mounted?.refreshIfVisible(),
+    // A history push marks the view stale instead of refetching it: the
+    // 自动刷新 setting owns the cadence (see noteHistory in analytics.js).
+    noteHistory: () => mounted?.noteHistory?.(),
     get failed() { return failed; },
   };
 }

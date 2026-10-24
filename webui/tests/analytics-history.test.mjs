@@ -260,6 +260,10 @@ function refreshHarness(getJson, statusScope = '') {
     mounted: true, generation: 0, refreshController: null, eventsController: null,
     historyClient: createHistoryClient(getJson), prefs: { scope: statusScope, quality: 'range' },
     view: { sessions: [], stats: null }, retentionSeen: [], eventsRetention: null,
+    // R3: a push only marks the view stale and the deferred cue needs a timer;
+    // both stay inert here so a round is observed through its routes alone.
+    historyStale: false, paintStale() {}, PENDING_CUE_MS: 400,
+    setTimeout: () => 0, clearTimeout() {},
     NotSupported: class NotSupported extends Error {}, NOT_SUPPORTED: 'unsupported',
     $: element, bodyOf: element,
     el: () => ({ dataset: {}, setAttribute() {} }),
@@ -276,6 +280,10 @@ function refreshHarness(getJson, statusScope = '') {
     renderKpis: summary => { painted.summaries.push(summary); },
     renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {},
     renderStrips: sessions => { painted.sessions.push(sessions); },
+    // paintSessions paints both panels; a missing stub here is a hole the round
+    // no longer swallows, so it must exist even though this suite watches the
+    // strip alone.
+    renderDurationRank() {},
     renderAudience: stats => { painted.stats.push(stats); },
     renderQualityRange() {},
     renderEvents: data => { painted.events.push(data); },

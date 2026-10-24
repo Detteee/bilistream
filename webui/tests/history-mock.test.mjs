@@ -34,6 +34,26 @@ test('history fixtures page events by keyset cursor, newest first', () => {
   assert.ok(all.every((e, i) => i === 0 || all[i - 1].at >= e.at));
 });
 
+test('history fixtures group events the way the server does', () => {
+  const range = { from: NOW - 30 * 86400, to: NOW, limit: 200 };
+  const all = call('events', range)[1].data.items;
+  const grouped = id => call('events', { ...range, group: id })[1].data.items;
+  assert.ok(all.length > 20, 'fixtures cover several days of events');
+  assert.deepEqual(grouped('nope'), all, 'an unknown group narrows nothing');
+  assert.deepEqual(grouped('normal'), all.filter(e => e.severity === 'info'));
+  assert.deepEqual(grouped('anomaly'), all.filter(e => e.severity === 'warn' || e.severity === 'error'));
+  assert.deepEqual(grouped('conn'), all.filter(e => ['stream.failed', 'stream.reconnecting'].includes(e.kind) || e.kind.startsWith('ffmpeg.')));
+  assert.deepEqual(grouped('infra'), all.filter(e => e.kind.startsWith('cluster.') || e.kind === 'notify.sent'));
+  const bili = grouped('bili');
+  assert.ok(bili.some(e => e.kind === 'bili.cut_off'), 'cut-off sessions appear in the B站 group');
+  assert.ok(bili.every(e => e.kind.startsWith('bili.') || (e.kind === 'stream.ended' && /B站 (切断直播|违规警示)/.test(e.detail))));
+  // The two B站 end reasons carry levels the panel must tell apart.
+  const ended = all.filter(e => e.kind === 'stream.ended');
+  assert.ok(ended.some(e => e.severity === 'warn' && e.detail.endsWith('· B站 切断直播')));
+  assert.ok(ended.some(e => e.severity === 'error' && e.detail.endsWith('· B站 违规警示 · 已自动停播')));
+  assert.ok(ended.some(e => e.severity === 'info' && e.detail.endsWith('（示例）') === false));
+});
+
 test('history fixture modes cover empty, partial, missing and error', () => {
   assert.equal(call('status', {}, 'empty')[1].data.oldest_at, null);
   assert.deepEqual(call('sessions', {}, 'empty')[1].data.items, []);

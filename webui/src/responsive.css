@@ -193,7 +193,8 @@
   .analytics .analytics-range span { min-height: 44px; width: 100%; justify-content: center; padding: 0 var(--sp-2); }
   .analytics .analytics-scope { flex: 1 1 8rem; min-height: 44px; }
   .analytics .icon-btn,
-  .analytics .analytics-more { min-height: 44px; min-width: 44px; }
+  .analytics .analytics-more,
+  .analytics #analytics-strip-toggle { min-height: 44px; min-width: 44px; }
   .analytics .analytics-data summary { min-height: 44px; display: flex; align-items: center; }
   .analytics .analytics-heatmap-wrap { overflow-x: auto; }
   .analytics .analytics-hbar { grid-template-columns: minmax(0, 1fr) minmax(5.5rem, auto); }
@@ -213,7 +214,10 @@
   }
   .analytics .analytics-podium-head { flex: 0 0 auto; }
   .analytics .analytics-rank-avatar { width: 44px; height: 44px; }
-  .analytics .analytics-podium-mark { top: -11px; right: -5px; width: 22px; height: 24px; }
+  /* The row layout moves the mark up beside the 44px avatar; the medal keeps
+     its supplied 34×38 size (and 40×44 viewBox), so nothing squashes — only the
+     offsets move. */
+  .analytics .analytics-podium-mark { top: -14px; right: -7px; }
   .analytics .analytics-podium-body { align-items: flex-start; }
   .analytics .analytics-podium-name { max-width: 100%; }
   .analytics .analytics-logs-btn,
