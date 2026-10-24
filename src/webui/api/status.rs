@@ -274,6 +274,18 @@ pub(crate) async fn refresh_youtube_status_cache_with_config(cfg: &Config) -> Re
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: source.title,
                 topic: source.topic,
+                // Only a live broadcast has a cover: the platform CDN path is
+                // built from the video id, never fetched here.
+                thumbnail: if source.is_live {
+                    crate::plugins::stream_thumbnail_url(
+                        "YT",
+                        &cfg.youtube.channel_id,
+                        source.video_id.as_deref(),
+                        None,
+                    )
+                } else {
+                    None
+                },
                 channel_name: cfg.youtube.channel_name.clone(),
                 channel_id: cfg.youtube.channel_id.clone(),
                 quality: cfg.youtube.quality.clone(),
@@ -307,6 +319,12 @@ pub(crate) async fn refresh_twitch_status_cache_with_config(cfg: &Config) -> Res
                 warning_held: crate::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title,
                 game,
+                // Twitch's preview CDN needs only the channel login.
+                thumbnail: if is_live {
+                    crate::plugins::stream_thumbnail_url("TW", &cfg.twitch.channel_id, None, None)
+                } else {
+                    None
+                },
                 channel_name: cfg.twitch.channel_name.clone(),
                 channel_id: cfg.twitch.channel_id.clone(),
                 quality: cfg.twitch.quality.clone(),
@@ -348,6 +366,8 @@ pub(crate) async fn refresh_niconico_status_cache_with_config(cfg: &Config) -> R
             channel_name,
             channel_id,
             live_id,
+            // Niconico covers need a per-program API call; out of scope for now.
+            thumbnail: None,
             scheduled_start: scheduled_start.map(|start| start.to_rfc3339()),
             quality: cfg.niconico.quality.clone(),
             area_id: cfg.niconico.area_v2,

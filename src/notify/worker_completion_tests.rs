@@ -773,12 +773,14 @@ async fn owner_process_failover_reuses_the_delivered_fault_and_linked_watch_ledg
             channel_id: "UCfixture".into(),
             channel_name: String::new(),
             title: Some("same episode".into()),
+            thumbnail: None,
         },
         crate::notify::live::LiveObservation {
             platform: "twitch".into(),
             channel_id: "fixture-login".into(),
             channel_name: String::new(),
             title: Some("same episode".into()),
+            thumbnail: None,
         },
     ];
     for t in [90, 100, 101] {

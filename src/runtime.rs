@@ -1618,6 +1618,7 @@ fn publish_webui_status(
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "YT"),
                 title: sources.youtube.title.clone(),
                 topic: sources.youtube.topic.clone(),
+                thumbnail: None,
                 channel_name: cfg.youtube.channel_name.clone(),
                 channel_id: cfg.youtube.channel_id.clone(),
                 quality: cfg.youtube.quality.clone(),
@@ -1638,6 +1639,7 @@ fn publish_webui_status(
                 warning_held: bilistream::plugins::danmaku::source_warning_held(cfg, "TW"),
                 title: sources.twitch.title.clone(),
                 game: sources.twitch.topic.clone(),
+                thumbnail: None,
                 channel_name: cfg.twitch.channel_name.clone(),
                 channel_id: cfg.twitch.channel_id.clone(),
                 quality: cfg.twitch.quality.clone(),
@@ -1660,6 +1662,7 @@ fn publish_webui_status(
                 channel_name: sources.nico_channel_name.clone(),
                 channel_id: sources.nico_channel_id.clone(),
                 live_id: sources.niconico.video_id.clone(),
+                thumbnail: None,
                 scheduled_start: sources
                     .niconico
                     .start_time

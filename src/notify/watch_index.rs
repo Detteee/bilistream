@@ -177,6 +177,7 @@ fn observation(item: crate::plugins::stream_item::StreamItem) -> Option<LiveObse
         channel_id,
         channel_name: item.channel.name.trim().to_string(),
         title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
+        thumbnail: None,
     })
 }
 
@@ -201,6 +202,7 @@ mod tests {
             channel_id: channel_id.into(),
             channel_name: "被关注的频道".into(),
             title: Some("【歌枠】".into()),
+            thumbnail: None,
         }
     }
 

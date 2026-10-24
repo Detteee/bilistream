@@ -1049,6 +1049,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         channel_id: "UCwatched".into(),
         channel_name: String::new(),
         title: Some("【歌枠】".into()),
+        thumbnail: None,
     }];
     worker.channel_live(now, &seen);
     let mut linked = seen.clone();
@@ -1057,6 +1058,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         channel_id: "WATCHED-LOGIN".into(),
         channel_name: String::new(),
         title: Some("同场直播".into()),
+        thumbnail: None,
     });
     worker.channel_live(now + 5, &linked);
     assert_eq!(worker.tracker.queued(), 1);
@@ -1120,6 +1122,7 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
             channel_id: "UCwatched".into(),
             channel_name: "主频道".into(),
             title: Some("【歌枠】".into()),
+            thumbnail: None,
         }],
     );
     worker.channel_live(now, &[]);
@@ -1193,6 +1196,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         channel_id: "manual-login".into(),
         channel_name: String::new(),
         title: None,
+        thumbnail: None,
     }];
     worker.tracker.on_event(
         AlertEvent::new(EventKind::StreamLive, Phase::Fire, "manual", now)
@@ -1214,6 +1218,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         channel_id: "UCconfigured".into(),
         channel_name: String::new(),
         title: None,
+        thumbnail: None,
     }];
     worker.channel_live(now, &seen);
     assert_eq!(worker.tracker.queued(), 1);

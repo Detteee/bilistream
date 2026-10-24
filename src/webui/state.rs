@@ -198,6 +198,9 @@ pub struct YtStatus {
     pub warning_held: bool,
     pub title: Option<String>,
     pub topic: Option<String>,
+    /// Public CDN cover of the live stream, empty when not live or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     pub channel_name: String,
     pub channel_id: String,
     pub quality: String,
@@ -217,6 +220,9 @@ pub struct TwStatus {
     pub warning_held: bool,
     pub title: Option<String>,
     pub game: Option<String>,
+    /// Public CDN cover of the live stream, empty when not live or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     pub channel_name: String,
     pub channel_id: String,
     pub quality: String,
@@ -239,6 +245,9 @@ pub struct NicoStatus {
     pub channel_id: String,
     #[serde(default)]
     pub live_id: Option<String>,
+    /// Public cover of the live program, empty when not live or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     /// RFC 3339 start time from 放送予定 when the channel is not live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_start: Option<String>,
@@ -326,6 +335,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 area_id: cfg.youtube.area_v2,
                 area_name: yt_area_name,
                 topic: Some("-".to_string()),
+                thumbnail: None,
                 quality: cfg.youtube.quality.clone(),
                 crop_enabled: cfg.youtube.crop.is_some(),
                 ffmpeg_cache_enabled: cfg.youtube.ffmpeg_cache.enabled,
@@ -368,6 +378,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 area_id: cfg.twitch.area_v2,
                 area_name: tw_area_name,
                 game: Some("-".to_string()),
+                thumbnail: None,
                 quality: cfg.twitch.quality.clone(),
                 crop_enabled: cfg.twitch.crop.is_some(),
                 ffmpeg_cache_enabled: cfg.twitch.ffmpeg_cache.enabled,
@@ -442,6 +453,7 @@ pub(crate) fn apply_status_cache_config(cached_status: &mut StatusData, cfg: &Co
                 channel_name: nico_channel_name,
                 channel_id: nico_channel_id,
                 live_id: None,
+                thumbnail: None,
                 scheduled_start: None,
                 area_id: cfg.niconico.area_v2,
                 area_name: nico_area_name,
@@ -508,6 +520,7 @@ mod tests {
                 warning_held: true,
                 title: None,
                 game: None,
+                thumbnail: None,
                 channel_name: "示例频道 A".into(),
                 channel_id: "held_login".into(),
                 quality: "best".into(),

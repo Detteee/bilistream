@@ -97,6 +97,9 @@ pub struct LiveInfo {
     /// Display name from the watch list.
     pub name: String,
     pub title: Option<String>,
+    /// Public CDN cover of the live stream, rendered as a markdown image.
+    /// Empty when the platform gave no cover (or the source is not live).
+    pub thumbnail: Option<String>,
     /// The episode's channel and per-account marks, written only after delivery.
     pub episode_keys: Vec<String>,
 }

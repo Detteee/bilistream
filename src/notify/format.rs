@@ -500,7 +500,11 @@ fn decorate(mut lines: Vec<String>, markdown: bool) -> String {
             *first = format!("**{first}**");
         }
         for line in lines.iter_mut().skip(1) {
-            *line = format!("- {line}");
+            // An image line stands on its own paragraph: a list-item prefix
+            // would land it inside the bullet text.
+            if !line.starts_with("![") {
+                *line = format!("- {line}");
+            }
         }
     }
     lines.join("\n")
@@ -609,6 +613,19 @@ pub fn render(batch: &[OutItem], ctx: &RenderContext) -> String {
     parts.fit()
 }
 
+/// Cover images are the only URLs allowed into a message: the QQ side fetches
+/// them itself, so anything that is not a plain public https link (or would
+/// break the markdown image syntax) is dropped instead of sent.
+fn is_public_image_url(url: &str) -> bool {
+    const IMAGE_URL_MAX: usize = 200;
+    let url = url.trim();
+    url.len() <= IMAGE_URL_MAX
+        && url.starts_with("https://")
+        && !url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || "()[]<>\"'".contains(ch))
+}
+
 fn single(
     item: &OutItem,
     ctx: &RenderContext,
@@ -641,6 +658,16 @@ fn single(
                     .map(|p| platform_name(p))
                     .collect::<Vec<_>>()
                     .join("、");
+                // The cover leads the body; plain text never shows the URL.
+                if ctx.markdown {
+                    if let Some(url) = live
+                        .thumbnail
+                        .as_deref()
+                        .filter(|url| is_public_image_url(url))
+                    {
+                        parts.body.push(format!("![封面 #320px #180px]({url})"));
+                    }
+                }
                 if let Some(stream_title) = live.title.as_deref().filter(|t| !t.trim().is_empty()) {
                     parts.body.push(format!(
                         "{platform} · {}",

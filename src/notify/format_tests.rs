@@ -254,6 +254,57 @@ fn go_live_and_test_messages() {
 }
 
 #[test]
+fn live_cover_rides_the_markdown_body_only() {
+    let cover = "https://i.ytimg.com/vi/fixture0001/sddefault.jpg";
+    let mut live = item(EventKind::StreamLive, "youtube", "UCabc");
+    live.extra.live = Some(LiveInfo {
+        platforms: vec!["youtube".into()],
+        name: "主频道".into(),
+        title: Some("【歌枠】Singing".into()),
+        thumbnail: Some(cover.into()),
+        ..Default::default()
+    });
+
+    let mut md = ctx();
+    md.markdown = true;
+    let text = render(&[live.clone()], &md);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        format!("![封面 #320px #180px]({cover})"),
+        "{text}"
+    );
+    assert_eq!(lines[2], "- YouTube · 【歌枠】Singing", "{text}");
+
+    // Plain text keeps its promise: no image syntax, no URL.
+    let plain = render(&[live.clone()], &ctx());
+    assert!(!plain.contains("!["), "{plain}");
+    assert!(!plain.contains("ytimg"), "{plain}");
+
+    let mut no_cover = live.clone();
+    no_cover.extra.live.as_mut().expect("live").thumbnail = None;
+    let mut md_no_cover = ctx();
+    md_no_cover.markdown = true;
+    let text = render(&[no_cover], &md_no_cover);
+    assert!(!text.contains("!["), "{text}");
+
+    // Not a plain public https link (or would break the image syntax): dropped.
+    for bad in [
+        "http://i.ytimg.com/vi/x/sddefault.jpg",
+        "https://i.ytimg.com/vi/(x)/sddefault.jpg",
+        "https://i.ytimg.com/vi/x/a b.jpg",
+        &format!("https://i.ytimg.com/vi/{}.jpg", "x".repeat(220)),
+    ] {
+        let mut odd = live.clone();
+        odd.extra.live.as_mut().expect("live").thumbnail = Some(bad.to_string());
+        let mut md_odd = ctx();
+        md_odd.markdown = true;
+        let text = render(&[odd], &md_odd);
+        assert!(!text.contains("!["), "{bad} => {text}");
+    }
+}
+
+#[test]
 fn cta_lines_follow_the_wakeup_cycle_and_only_when_they_fit() {
     let mut ledger = NotifyLedger::default();
     ledger.record_admin_message(NOW - 3600);

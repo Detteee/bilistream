@@ -34,6 +34,9 @@ pub struct LiveObservation {
     /// only carried the platform id.
     pub channel_name: String,
     pub title: Option<String>,
+    /// Public cover of this broadcast, straight from the platform status.
+    /// Empty when the platform exposes none (Niconico today).
+    pub thumbnail: Option<String>,
 }
 
 impl LiveObservation {
@@ -75,6 +78,7 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             yt.channel_id.clone(),
             yt.channel_name.clone(),
             yt.title.clone(),
+            yt.thumbnail.clone(),
         ));
     }
     if let Some(tw) = status.twitch.as_ref().filter(|s| s.is_live) {
@@ -83,6 +87,7 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             tw.channel_id.clone(),
             tw.channel_name.clone(),
             tw.title.clone(),
+            tw.thumbnail.clone(),
         ));
     }
     if let Some(nico) = status.niconico.as_ref().filter(|s| s.is_live) {
@@ -91,15 +96,17 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             nico.channel_id.clone(),
             nico.channel_name.clone(),
             nico.title.clone(),
+            nico.thumbnail.clone(),
         ));
     }
     out.into_iter()
-        .filter(|(_, id, _, _)| !id.trim().is_empty())
-        .map(|(platform, id, name, title)| LiveObservation {
+        .filter(|(_, id, _, _, _)| !id.trim().is_empty())
+        .map(|(platform, id, name, title, thumbnail)| LiveObservation {
             platform: platform.to_string(),
             channel_id: id.trim().to_string(),
             channel_name: name.trim().to_string(),
             title,
+            thumbnail: thumbnail.filter(|url| !url.trim().is_empty()),
         })
         .collect()
 }
@@ -158,6 +165,9 @@ impl ResolvedWatchChannel {
             title: observed
                 .iter()
                 .find_map(|obs| obs.title.clone().filter(|title| !title.trim().is_empty())),
+            thumbnail: observed
+                .iter()
+                .find_map(|obs| obs.thumbnail.clone().filter(|url| !url.trim().is_empty())),
             // Carry the channel mark and every per-account mark, so a renamed
             // configured subscription to the same account keeps its episode.
             episode_keys: self.episode_keys(),
@@ -339,12 +349,14 @@ mod tests {
                 channel_id: "somelogin".into(),
                 channel_name: String::new(),
                 title: Some(title.into()),
+                thumbnail: None,
             },
             LiveObservation {
                 platform: "youtube".into(),
                 channel_id: "UCnotwatched".into(),
                 channel_name: String::new(),
                 title: None,
+                thumbnail: None,
             },
         ]
     }
@@ -356,6 +368,7 @@ mod tests {
             channel_id: "UC-WX1CXssCtCtc2TNIRnJzg".into(),
             channel_name: "紡木こかげ".into(),
             title: None,
+            thumbnail: None,
         };
         assert_eq!(named.readable_name().as_deref(), Some("紡木こかげ"));
         let raw = LiveObservation {
@@ -363,6 +376,7 @@ mod tests {
             channel_id: "UC-WX1CXssCtCtc2TNIRnJzg".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         };
         assert_eq!(raw.readable_name(), None);
         let twitch = LiveObservation {
@@ -370,6 +384,7 @@ mod tests {
             channel_id: "akarindao".into(),
             channel_name: "夢野あかり".into(),
             title: None,
+            thumbnail: None,
         };
         assert_eq!(twitch.readable_name().as_deref(), Some("夢野あかり"));
     }
@@ -494,6 +509,7 @@ mod tests {
             channel_id: "UCwatched".into(),
             channel_name: String::new(),
             title: Some("yt title".into()),
+            thumbnail: None,
         };
         let twitch = live("tw title")[0].clone();
         let both = vec![youtube.clone(), twitch.clone(), youtube.clone()];
@@ -567,6 +583,7 @@ mod tests {
             channel_id: "UCwatched".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         }];
         assert!(
             lw.channel_live(
@@ -731,6 +748,7 @@ mod tests {
             channel_id: "UCwatched".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         }];
         for queued_key in [first[0].dedup_key(), "stream.live:twitch:somelogin".into()] {
             assert!(lw
@@ -777,6 +795,7 @@ mod tests {
             channel_id: "UCwatched".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         }];
         let mut lw = LiveWatch::default();
         assert!(lw
@@ -911,6 +930,7 @@ mod tests {
             channel_id: "own-login".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         }];
         assert!(LiveWatch::default()
             .channel_live(
@@ -929,6 +949,7 @@ mod tests {
             channel_id: "UCnext".into(),
             channel_name: String::new(),
             title: None,
+            thumbnail: None,
         }];
         let events = LiveWatch::default().channel_live(
             1_000,
@@ -955,6 +976,7 @@ mod tests {
                 warning_held: false,
                 title: Some("hi".into()),
                 game: None,
+                thumbnail: None,
                 channel_name: "x".into(),
                 channel_id: "SomeLogin".into(),
                 quality: "best".into(),
