@@ -149,9 +149,9 @@ test('calendar heat is a 0–24 hour spectrum, not a relative more/less step', (
   assert.equal(streamHeat(12 * 3600), 0.5);
   assert.equal(streamHeat(24 * 3600), 1);
   assert.equal(streamHeat(30 * 3600), 1);
-  assert.equal(spectrumColor(0), 'rgb(164 233 249)');
-  assert.equal(spectrumColor(0.5), 'rgb(197 174 242)');
-  assert.equal(spectrumColor(1), 'rgb(133 120 234)');
+  assert.equal(spectrumColor(0), 'rgb(61 25 108)');
+  assert.equal(spectrumColor(0.5), 'rgb(213 109 119)');
+  assert.equal(spectrumColor(1), 'rgb(255 191 122)');
   assert.notEqual(spectrumColor(0.25), spectrumColor(0.75));
 });
 

@@ -3369,7 +3369,8 @@ html.light-theme .analytics {
   width: 9rem;
   height: 10px;
   border-radius: 3px;
-  background: linear-gradient(to right, #a4e9f9 0%, #c5aef2 50%, #8578ea 100%);
+  background: hsla(266, 63%, 26%, 1);
+  background: linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
 }
 .analytics .analytics-heat[data-fail] { box-shadow: inset 0 0 0 2px var(--danger); }
 .analytics .analytics-heat[data-gap] {
