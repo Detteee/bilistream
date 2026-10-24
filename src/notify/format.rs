@@ -821,10 +821,10 @@ pub fn wakeup_cta(ledger: &NotifyLedger, now: u64) -> String {
             let next = next
                 .map(|at| format!("（下次 {} 起可用）", month_day(at)))
                 .unwrap_or_default();
-            format!("召回消息还剩 {left} 次{next}。回复任意消息即可恢复正常推送。")
+            format!("这是唤醒推送，30 天内还剩 {left} 次{next}。回复任意消息即可恢复正常推送。")
         }
-        Some(_) => "这是本周期最后一次召回消息。回复任意消息即可恢复正常推送。".to_string(),
-        None => "这是一次召回消息。回复任意消息即可恢复正常推送。".to_string(),
+        Some(_) => "这是最后一次唤醒推送。回复任意消息即可恢复正常推送。".to_string(),
+        None => "这是唤醒推送（QQ 互动召回）。回复任意消息即可恢复正常推送。".to_string(),
     }
 }
 

@@ -142,18 +142,23 @@ pub struct StatusChannel {
 
 fn status(view: &View<'_>) -> String {
     let worst = view.open.iter().map(|entry| entry.severity).max();
-    let headline = match worst {
-        Some(Severity::Critical) => "🔴 有故障",
-        Some(Severity::Warning) => "🟠 有警告",
-        _ => "✅ 目前正常",
+    // The verdict rides the title line: a chat shows the first line, and the
+    // bot may not be the only one talking in it.
+    let (icon, verdict) = match worst {
+        Some(Severity::Critical) => ("🔴", "有故障"),
+        Some(Severity::Warning) => ("🟠", "有警告"),
+        _ => ("✅", "目前正常"),
     };
-    let mut lines = vec![headline.to_string()];
+    let mut lines = vec![
+        format!("{icon} bilistream 状态 · {verdict}"),
+        format!("时间 {}（UTC+8）", utc8_time(view.now)),
+    ];
     lines.extend(cluster_summary(view));
     if let Some(line) = live_summary(view) {
         lines.push(line);
     }
     if !view.open.is_empty() {
-        lines.push(format!("还有 {} 件没恢复：", view.open.len()));
+        lines.push(format!("未恢复 {} 件：", view.open.len()));
         for entry in view.open.iter().take(MAX_ENTRIES) {
             lines.push(format!(
                 "{} {} {}，已经 {}",
@@ -162,6 +167,9 @@ fn status(view: &View<'_>) -> String {
                 entry.kind.title(),
                 duration_text(view.now.saturating_sub(entry.since))
             ));
+        }
+        if view.open.len() > MAX_ENTRIES {
+            lines.push(format!("还有 {} 件未列出", view.open.len() - MAX_ENTRIES));
         }
     }
     lines.push(notify_summary(view));
@@ -291,8 +299,8 @@ fn notify_summary(view: &View<'_>) -> String {
         "通知网关离线"
     };
     let quota = match view.ledger.wakeups_left(view.now) {
-        Some(left) => format!("主动召回还剩 {left} 次"),
-        None => "主动召回次数还不确定".to_string(),
+        Some(left) => format!("唤醒推送 30 天内还剩 {left} 次"),
+        None => "唤醒推送 额度未知（等待管理员消息）".to_string(),
     };
     let mut line = format!("{gateway}，{quota}");
     let pending = view.ledger.undelivered_pending();
@@ -306,12 +314,12 @@ fn events(view: &View<'_>) -> String {
     let ctx = view.ctx;
     let mut lines = vec![
         "📋 bilistream 事件".to_string(),
-        format!("时间 {} (UTC+8)", utc8_time(view.now)),
+        format!("时间 {}（UTC+8）", utc8_time(view.now)),
     ];
     if view.open.is_empty() {
         lines.push("当前没有未恢复的事件".to_string());
     } else {
-        lines.push(format!("未恢复 {}：", view.open.len()));
+        lines.push(format!("未恢复 {} 件：", view.open.len()));
         for entry in view.open.iter().take(MAX_ENTRIES) {
             lines.push(format!(
                 "· {} {} {} · {} 起",
@@ -321,10 +329,15 @@ fn events(view: &View<'_>) -> String {
                 short_time(entry.since, view.now)
             ));
         }
+        if view.open.len() > MAX_ENTRIES {
+            lines.push(format!("还有 {} 件未列出", view.open.len() - MAX_ENTRIES));
+        }
     }
     let recent = recent_entries(view);
-    if !recent.is_empty() {
-        lines.push("最近 24 小时已发送：".to_string());
+    if recent.is_empty() {
+        lines.push("最近 24 小时没有发送通知".to_string());
+    } else {
+        lines.push(format!("最近 24 小时发送 {} 条：", recent.len()));
         for entry in recent.iter().take(MAX_ENTRIES) {
             let mut line = format!(
                 "· {} {} · {} 发送",
@@ -336,6 +349,9 @@ fn events(view: &View<'_>) -> String {
                 line.push_str(&format!("，{} 恢复", short_time(at, view.now)));
             }
             lines.push(line);
+        }
+        if recent.len() > MAX_ENTRIES {
+            lines.push(format!("还有 {} 条未列出", recent.len() - MAX_ENTRIES));
         }
     }
     let pending = view.ledger.undelivered_pending();
@@ -413,23 +429,37 @@ fn recent_entries(view: &View<'_>) -> Vec<RecentEntry> {
     entries
 }
 
+/// A window length a person reads at a glance: whole hours win over the
+/// `duration_text` tail of "0 分钟".
+fn window_text(secs: u64) -> String {
+    if secs.is_multiple_of(3600) {
+        format!("{} 小时", secs / 3600)
+    } else if secs.is_multiple_of(60) {
+        format!("{} 分钟", secs / 60)
+    } else {
+        duration_text(secs)
+    }
+}
+
 fn quota(view: &View<'_>) -> String {
     let mut lines = vec![
         "📊 bilistream 通知额度".to_string(),
-        format!("时间 {} (UTC+8)", utc8_time(view.now)),
+        format!("时间 {}（UTC+8）", utc8_time(view.now)),
     ];
     match view.passive.filter(|target| target.usable(view.now)) {
         Some(target) => lines.push(format!(
-            "被动回复 剩余 {} 次（至 {}）",
+            "被动回复 剩余 {} 次（窗口 {}，至 {}）",
             PASSIVE_MAX_REPLIES.saturating_sub(target.replies_used),
+            window_text(PASSIVE_WINDOW_SECS),
             short_time(target.received_at + PASSIVE_WINDOW_SECS, view.now)
         )),
         None => lines.push("被动回复 无可用窗口（发任意消息即可打开）".to_string()),
     }
+    let used = view.ledger.active_today(view.now);
     lines.push(format!(
-        "主动消息 今日 {}/{}",
-        view.ledger.active_today(view.now),
-        ACTIVE_PER_DAY
+        "主动消息 今日 {used}/{} 条（剩余 {}，本机自设上限）",
+        ACTIVE_PER_DAY,
+        ACTIVE_PER_DAY.saturating_sub(used)
     ));
     let wakeups = match view.ledger.wakeups_left(view.now) {
         Some(left) => {
@@ -439,24 +469,33 @@ fn quota(view: &View<'_>) -> String {
                 .and_then(|(_, next)| next)
                 .map(|at| format!("，下一周期 {} 起", month_day(at)))
                 .unwrap_or_default();
-            format!("召回额度 本周期剩余 {left} 次{next}")
+            format!("唤醒推送 30 天内还剩 {left} 次（每周期 1 条{next}）")
         }
-        None => "召回额度 未知（尚未收到管理员消息）".to_string(),
+        None => "唤醒推送 额度未知（尚未收到管理员消息）".to_string(),
     };
     lines.push(wakeups);
-    lines.push(format!("未送达 {}", view.ledger.undelivered_pending()));
-    lines.push("发送任意消息会刷新被动回复窗口和召回周期".to_string());
+    lines.push("唤醒推送即 QQ 互动召回消息：被动窗口关闭时，重要通知只能靠它送达。".to_string());
+    lines.push(format!(
+        "未送达通知 {} 条",
+        view.ledger.undelivered_pending()
+    ));
+    lines.push("发送任意消息会刷新被动回复窗口和唤醒推送周期".to_string());
     cut(lines)
 }
 
 fn help() -> String {
     [
-        "🔵 bilistream 指令（只读）",
-        "status：集群节点、直播和通知通道",
-        "event：未恢复和最近 24 小时的事件",
-        "quota：被动回复、主动消息和召回剩余次数",
-        "help：显示本说明",
-        "发送任意消息都会刷新回复窗口，积压的通知会借此送达。",
+        "🔵 bilistream 指令（只读）".to_string(),
+        "status：集群节点、正在直播与通知通道".to_string(),
+        "event：未恢复的事件与最近 24 小时已发送".to_string(),
+        "quota：被动回复、主动消息与唤醒推送额度".to_string(),
+        "help：显示本说明".to_string(),
+        "指令不区分大小写，可写作 status 或 /status。".to_string(),
+        format!(
+            "只回复已绑定的管理员，不会改动任何设置；回答之间有间隔限制，最多每小时 {MAX_PER_HOUR} 条。"
+        ),
+        "管理员发来的任意消息都会刷新回复窗口，积压的通知会借此送达。".to_string(),
+        "唤醒推送是 QQ 互动召回消息，30 天内最多 4 条，留给重要通知。".to_string(),
     ]
     .join("\n")
 }
@@ -579,10 +618,18 @@ mod tests {
         };
         let v = view(&ctx, &digest, &ledger, Some(&passive));
         let status = reply(Cmd::Status, &v);
-        assert!(status.starts_with("🟠 有警告"), "{status}");
+        assert!(
+            status.starts_with("🟠 bilistream 状态 · 有警告"),
+            "{status}"
+        );
+        assert!(
+            status.contains("时间 2026-10-11 15:04（UTC+8）"),
+            "{status}"
+        );
         assert!(status.contains("osaka-2 正在转播"));
         assert!(status.contains("sg-3 备用，网络不稳定"));
         assert!(status.contains("正在直播：主频道（YouTube）"));
+        assert!(status.contains("未恢复 1 件："), "{status}");
         assert!(status.contains("🟠 sg-3 节点降级，已经 41 分钟"));
         assert!(!status.contains("UC-"));
         assert!(!status.contains("回复 help"));
@@ -591,12 +638,30 @@ mod tests {
             events.contains("· 节点故障 tokyo-1 · 14:54 发送，15:02 恢复"),
             "{events}"
         );
+        assert!(events.contains("未恢复 1 件："), "{events}");
+        assert!(events.contains("最近 24 小时发送 1 条："), "{events}");
         let quota = reply(Cmd::Quota, &v);
-        assert!(quota.contains("被动回复 剩余 3 次"), "{quota}");
-        assert!(quota.contains("主动消息 今日 0/200"));
-        assert!(reply(Cmd::Help, &v).contains("quota"));
-        assert!(reply(Cmd::Help, &v).contains("event："));
-        assert!(!reply(Cmd::Help, &v).contains("alert"));
+        assert!(
+            quota.contains("被动回复 剩余 3 次（窗口 1 小时，至 "),
+            "{quota}"
+        );
+        assert!(
+            quota.contains("主动消息 今日 0/200 条（剩余 200，本机自设上限）"),
+            "{quota}"
+        );
+        assert!(quota.contains("未送达通知 0 条"), "{quota}");
+        assert!(
+            quota.contains("唤醒推送即 QQ 互动召回消息：被动窗口关闭时，重要通知只能靠它送达。"),
+            "{quota}"
+        );
+        let help = reply(Cmd::Help, &v);
+        assert!(help.contains("quota"));
+        assert!(help.contains("event："));
+        assert!(help.contains("指令不区分大小写，可写作 status 或 /status。"));
+        assert!(help.contains("只回复已绑定的管理员，不会改动任何设置"));
+        assert!(help.contains("最多每小时 20 条"));
+        assert!(help.contains("唤醒推送是 QQ 互动召回消息，30 天内最多 4 条，留给重要通知。"));
+        assert!(!help.contains("alert"));
         for cmd in [Cmd::Status, Cmd::Event, Cmd::Quota, Cmd::Help] {
             let text = reply(cmd, &v);
             assert!(text.chars().count() <= MAX_CHARS);
@@ -604,6 +669,92 @@ mod tests {
             assert_eq!(text.matches("发送节点：").count(), 1);
         }
         assert_eq!(ledger, before);
+    }
+
+    #[test]
+    fn wakeup_lines_name_the_cycle_and_the_next_window() {
+        let now = 1_791_702_240;
+        let ctx = RenderContext {
+            reporter: "jp".into(),
+            ..Default::default()
+        };
+        let digest = ClusterDigest {
+            enabled: true,
+            owner: Some("jp".into()),
+            nodes: vec![NodeSlot {
+                id: "jp".into(),
+                healthy: true,
+                fresh: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // The admin messaged an hour ago: the 30-day recall cycle is known.
+        let mut ledger = NotifyLedger::default();
+        ledger.record_admin_message(now - 3600);
+        let v = view(&ctx, &digest, &ledger, None);
+        let status = reply(Cmd::Status, &v);
+        assert!(status.contains("唤醒推送 30 天内还剩 4 次"), "{status}");
+        let quota = reply(Cmd::Quota, &v);
+        assert!(
+            quota.contains("唤醒推送 30 天内还剩 4 次（每周期 1 条，下一周期 "),
+            "{quota}"
+        );
+        assert!(quota.contains(" 起）"), "{quota}");
+        // The obscure shorthand is gone; the official term only ever appears
+        // inside the explainer line.
+        assert!(!quota.contains("召回额度"), "{quota}");
+        assert!(!quota.contains("召回周期"), "{quota}");
+    }
+
+    #[test]
+    fn long_lists_say_how_much_was_left_out() {
+        let now = 1_791_702_240;
+        let ctx = RenderContext {
+            reporter: "jp".into(),
+            ..Default::default()
+        };
+        let digest = ClusterDigest {
+            enabled: true,
+            owner: Some("jp".into()),
+            nodes: vec![NodeSlot {
+                id: "jp".into(),
+                healthy: true,
+                fresh: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut ledger = NotifyLedger::default();
+        for index in 0..(MAX_ENTRIES + 2) {
+            ledger.record_notified(&format!("cluster.node_down:n{index}"), now - 600);
+        }
+        let mut v = view(&ctx, &digest, &ledger, None);
+        for index in 0..(MAX_ENTRIES + 1) {
+            v.open.push(OpenEntry {
+                kind: EventKind::NodeDegraded,
+                node: format!("n{index}"),
+                since: now - 600,
+                severity: Severity::Warning,
+            });
+        }
+        let status = reply(Cmd::Status, &v);
+        assert!(status.contains("未恢复 7 件："), "{status}");
+        assert!(status.contains("还有 2 件未列出"), "{status}");
+        let events = reply(Cmd::Event, &v);
+        assert!(events.contains("未恢复 7 件："), "{events}");
+        assert!(events.contains("还有 2 件未列出"), "{events}");
+        assert!(events.contains("最近 24 小时发送 7 条："), "{events}");
+        assert!(events.contains("还有 2 条未列出"), "{events}");
+
+        // An empty ledger says so instead of staying silent.
+        let empty_ledger = NotifyLedger::default();
+        let empty = view(&ctx, &digest, &empty_ledger, None);
+        let events = reply(Cmd::Event, &empty);
+        assert!(events.contains("最近 24 小时没有发送通知"), "{events}");
+        let quota = reply(Cmd::Quota, &empty);
+        assert!(quota.contains("未送达通知 0 条"), "{quota}");
+        assert!(quota.contains("被动回复 无可用窗口"), "{quota}");
     }
 
     #[test]
@@ -712,7 +863,10 @@ mod tests {
             },
         ];
         let status = reply(Cmd::Status, &status_view);
-        assert!(status.starts_with("✅ 目前正常"), "{status}");
+        assert!(
+            status.starts_with("✅ bilistream 状态 · 目前正常"),
+            "{status}"
+        );
         assert!(status.contains("CA 正在转播，US 和 JP 待命"), "{status}");
         assert!(
             status.contains(
@@ -774,7 +928,7 @@ mod tests {
         assert!(reply(Cmd::Status, &v).contains("正在调整集群成员，转播先暂停，这不是故障"));
         let quota = reply(Cmd::Quota, &v);
         assert!(
-            quota.contains("召回额度 未知（尚未收到管理员消息）"),
+            quota.contains("唤醒推送 额度未知（尚未收到管理员消息）"),
             "{quota}"
         );
     }
