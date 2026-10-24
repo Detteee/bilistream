@@ -593,6 +593,8 @@ test('统计 KPI row: 弹幕 and 新增粉丝 replace 平均恢复 and 开播场
 
   // One name for new followers everywhere it is read.
   assert.match(view, /activitySection\('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'\)/);
+  // 转播时长 joins them as the headline leaderboard, in hours and all exact (m02939).
+  assert.match(view, /activitySection\('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', formatHours\)/);
   assert.doesNotMatch(view, /涨粉/, 'the old 涨粉 wording is gone from the view');
   assert.doesNotMatch(html, /涨粉/);
 });
@@ -602,25 +604,101 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   const responsive = await readFile(new URL('../src/responsive.css', import.meta.url), 'utf8');
 
-  // Bounds (R4): a full podium plus two rows; the podium needs three entries.
+  // Bounds (R4): a full podium plus two rows; the podium needs three entries
+  // and an avatar source, so area columns and short columns stay plain lists.
   assert.match(view, /const PODIUM_MAX = 3;/);
   assert.match(view, /const RANK_MAX = 5;/);
-  assert.match(view, /const full = rows\.length >= PODIUM_MAX;/, 'a half-filled podium must not render');
-  assert.match(view, /const listed = full \? rows\.slice\(PODIUM_MAX\) : rows;/);
-  assert.match(view, /const first = full \? PODIUM_MAX \+ 1 : 1;/);
+  assert.match(view, /const tiered = rows\.length >= PODIUM_MAX;/, 'a half-filled podium must not render');
+  assert.match(view, /const listed = podium \? rows\.slice\(PODIUM_MAX\) : rows;/);
+  assert.match(view, /const first = podium \? PODIUM_MAX \+ 1 : 1;/);
   assert.match(view, /list\.setAttribute\('start', String\(first\)\)/);
+  assert.match(view, /const rankOf = keyOf => \(typeof field === 'function' \? field\(broadcasts, keyOf, r\) : activityRank\(broadcasts, field, keyOf, r\)\);/);
+  assert.match(view, /rankBoard\('按频道', channelRank, key => labels\.get\(key\) \|\| key, unit, tone, \{ photos: true, fmt \}\)/);
+  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, max: Math\.min\(RANK_MAX, channelRows\.length\) \}\)/);
+  // 排行 ignores platforms: one channel is one competitor, shown without YT/TW (m02676).
+  assert.match(view, /const channelKeys = segment => channelRankKey\(segmentFirst\(segment\)\);/);
+  assert.match(view, /put\(channelRankKey\(s\), s\.channel_name \|\| s\.channel_id\);/);
+  assert.match(view, /put\(row\.label, row\.label\);/);
   assert.doesNotMatch(view, /rankColumn\(/, 'the old dot-on-track column is gone');
   assert.doesNotMatch(view, /analytics-rank-dot/, 'the dot marker is replaced by the heatbar');
 
-  // Podium markup and tier colours (R1).
-  assert.match(view, /const podium = el\('ol', 'analytics-podium'\);/);
+  // Podium markup, avatar, crown/medal and tier colours (R1/R7).
+  assert.match(view, /const board = el\('ol', 'analytics-podium'\);/);
   assert.match(view, /slot\.dataset\.tier = String\(i \+ 1\);/);
-  assert.match(view, /el\('b', 'analytics-podium-share', text\.pct\)/);
-  assert.match(view, /el\('small', 'analytics-podium-value', text\.amount\)/);
-  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="1"\] \{ --tier: var\(--brand\); --h: 100%; \}/);
-  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="2"\] \{ --tier: var\(--teal\); --h: 82%; \}/);
-  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="3"\] \{ --tier: var\(--warn\); --h: 66%; \}/);
-  assert.match(css, /color: var\(--surface-1\)/, 'podium text must key off the surface token for both themes');
+  // Compact stack (m02849): avatar+mark, name, number, share — no pedestal.
+  assert.match(view, /const body = el\('span', 'analytics-podium-body'\);/);
+  assert.match(view, /el\('b', 'analytics-podium-value', text\.amount\)/);
+  assert.match(view, /el\('small', 'analytics-podium-share', text\.pct\)/);
+  assert.match(view, /slot\.append\(head, body\);/);
+  assert.doesNotMatch(view, /analytics-podium-block/, 'no filled square pad: the avatar and the mark carry the tier');
+  assert.match(view, /function rankAvatar\(name, key\) \{/);
+  assert.match(view, /const url = photoFor\(channelPhotos, key\);/);
+  assert.match(view, /img\.addEventListener\('error', \(\) => \{ img\.replaceWith\(face\); \}\);/, 'a failing photo swaps itself for the letter mark');
+  assert.match(view, /wrap\.dataset\.photo = '';/);
+  assert.match(view, /el\('span', 'analytics-rank-face', letterMark\(name\)\)/);
+  assert.match(view, /function podiumMark\(tier\) \{/);
+  assert.match(view, /if \(tier === 1\) \{/, 'the winner wears the crown');
+  // Medallion (m02988): crest, plate, wings and the rank numeral inside the crest.
+  assert.match(view, /viewBox: '0 0 24 26'/);
+  assert.match(view, /class: 'analytics-mark-shield'/);
+  assert.match(view, /class: 'analytics-mark-plate'/);
+  assert.match(view, /class: 'analytics-mark-wing'/);
+  assert.match(view, /class: 'analytics-mark-crown'/);
+  assert.match(view, /svg\('text', \{ x: '12', y: '17\.6', 'text-anchor': 'middle', class: 'analytics-mark-number' \}\)/);
+  assert.match(view, /rank\.textContent = String\(tier\);/);
+  assert.match(view, /const mark = el\('span', 'analytics-podium-mark'\);/);
+  // Visual order is 2-1-3 with the winner in the middle; the DOM stays 1-2-3.
+  assert.match(css, /\.analytics \.analytics-rank-col\[data-tone="ok"\] \{ --tone: var\(--ok\); \}/, '转播时长 ranked in the ok tone');
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="1"\] \{ --tier: var\(--medal-1\); order: 2; \}/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="2"\] \{ --tier: var\(--medal-2\); order: 1; \}/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="3"\] \{ --tier: var\(--medal-3\); order: 3; \}/);
+  // Rank metals are tokens, so both themes get their own alloy.
+  assert.match(css, /\.analytics \{\n  --medal-1: #f2c14e;\n  --medal-2: #cbd5e6;\n  --medal-3: #e0a273;\n\}/);
+  assert.match(css, /html\.light-theme \.analytics \{\n  --medal-1: #a9760c;\n  --medal-2: #6d7a8d;\n  --medal-3: #9a5a2b;\n\}/);
+  assert.match(css, /\.analytics \.analytics-podium-slot\[data-tier="1"\] \.analytics-rank-avatar \{ width: 54px; height: 54px; \}/, 'the winner stands taller');
+  assert.match(responsive, /\.analytics \.analytics-podium-slot \{\n    \/\* Stacked rows read top-down[\s\S]*?order: 0;/);
+  assert.doesNotMatch(view, /analytics-podium-rank/, 'the ordinal line is gone: the mark carries the rank');
+  // Both ranking columns span the same vertical box (m02784).
+  assert.match(css, /\.analytics \.analytics-rank-grid \{[\s\S]*?align-items: stretch;/);
+  assert.match(css, /\.analytics \.analytics-rank-col \{ --tone: var\(--brand\); display: flex; flex-direction: column;/);
+  assert.match(css, /\.analytics \.analytics-rank-list \{[\s\S]*?flex: 1 1 auto;[\s\S]*?align-content: space-between;/);
+  assert.match(css, /\.analytics \.analytics-podium-body \{[\s\S]*?align-items: center;/);
+  assert.match(css, /\.analytics \.analytics-podium-value \{[\s\S]*?font-size: var\(--fs-lg\)/);
+  assert.doesNotMatch(css, /analytics-podium-share \{[\s\S]{0,240}?repeating-linear-gradient\(/, 'the figure stays clean: no hatch over a number');
+  assert.match(css, /\.analytics \.analytics-podium-mark \{[\s\S]*?width: 26px;[\s\S]*?height: 28px;/);
+  assert.match(css, /\.analytics \.analytics-mark-shield \{[\s\S]*?fill: var\(--tier, var\(--brand\)\);/);
+  assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?font-weight: 700;/);
+  assert.match(responsive, /\.analytics \.analytics-podium-mark \{ top: -11px; right: -5px; width: 22px; height: 24px; \}/);
+  assert.match(css, /\.analytics \.analytics-rank-face \{[\s\S]*?color-mix\(in srgb, var\(--tier, var\(--tone, var\(--brand\)\)\) 30%/);
+  assert.match(css, /\.analytics \.analytics-mark-number \{[\s\S]*?fill: var\(--surface-1\)/, 'the numeral keeps the surface ink for both themes');
+
+  // The podium is channel-only (R8/R9): area rows carry the tier on the badge —
+  // and only from a real top three on (m03033).
+  assert.match(view, /const tiered = rows\.length >= PODIUM_MAX;/);
+  assert.match(view, /const podium = photos === true && tiered;/);
+  assert.match(view, /const ctx = \{ labelOf, share, unit, total, podium, photos, fmt, tiered \};/);
+  assert.match(view, /if \(!ctx\.podium && ctx\.tiered && i < PODIUM_MAX\) item\.dataset\.tier = String\(i \+ 1\);/);
+  // A column with no rows is dropped and the survivor spans the width (m03037).
+  assert.match(view, /const channelRows = rankRows\(channelRank, RANK_MAX\);/);
+  assert.match(view, /const areaRows = rankRows\(areaRank, RANK_MAX\);/);
+  assert.match(view, /if \(!channelRows\.length && !areaRows\.length\) \{/);
+  assert.match(view, /grid\.dataset\.single = '';/);
+  assert.match(view, /rankBoard\('按频道', channelRank, key => labels\.get\(key\) \|\| key, unit, tone, \{ photos: true, fmt, single: true \}\)/);
+  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, single: true \}\)/);
+  assert.match(view, /max: Math\.min\(RANK_MAX, channelRows\.length\)/, 'the 分区 list is capped by the channel layout');
+  assert.match(view, /function rankBoard\(title, rank, labelOf, unit, tone, \{ photos = false, fmt = null, max = RANK_MAX, single = false \} = \{\}\) \{/);
+  assert.match(view, /const rows = rankRows\(rank, max\);/);
+  assert.match(view, /if \(single\) column\.dataset\.single = '';/);
+  assert.match(css, /\.analytics \.analytics-rank-grid\[data-single\] \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(css, /\.analytics \.analytics-rank-col\[data-single\] \.analytics-podium \{[\s\S]*?width: 100%;[\s\S]*?max-width: 460px;[\s\S]*?margin-inline: auto;/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-tier="1"\] \.analytics-rank-idx \{ background: var\(--medal-1\); \}/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-tier="2"\] \.analytics-rank-idx \{ background: var\(--medal-2\); \}/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-tier="3"\] \.analytics-rank-idx \{ background: var\(--medal-3\); \}/);
+
+  // List rows repeat the avatar; area rows (no avatar source) never do (R7/R8).
+  assert.match(view, /if \(ctx\.photos\) \{\n    item\.dataset\.avatar = '';/);
+  assert.match(css, /\.analytics \.analytics-rank-item\[data-avatar\] \{[\s\S]*?'avatar idx name value'/);
+  assert.match(css, /\.analytics \.analytics-rank-item \.analytics-rank-avatar \{[\s\S]*?width: 22px;/);
 
   // Heatbar: gradient fill on the share scale, hatched when apportioned (R2).
   assert.match(view, /const bar = el\('span', 'analytics-rank-bar'\);/);
@@ -632,18 +710,48 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(css, /\.analytics \.analytics-rank-bar::after \{/, 'the heatbar carries a threshold tick');
 
   // Metric copy (R3): percentage and raw value share one source.
-  assert.match(view, /const pct = formatPercent\(share\(row\)\);/);
-  assert.match(view, /const amount = `\$\{value\} \$\{unit\}`;/);
-  assert.match(view, /const ratio = `\$\{value\} \/ \$\{formatCount\(Math\.round\(total\)\)\} \$\{unit\}`;/);
-  assert.match(view, /const aria = `第 \$\{i \+ 1\} 名 \$\{name\}，\$\{amount\}，占 \$\{pct\}\$\{row\.estimated \? '，按转播时长分摊' : ''\}`;/);
+  assert.match(view, /const shareText = formatPercent\(share\(row\)\);/);
+  assert.match(view, /const pct = `\$\{row\.estimated \? '≈' : ''\}\$\{shareText\}`;/, 'apportioned shares get a ≈, not a hatch on the figure');
+  assert.match(view, /const show = fmt \|\| \(v => formatCount\(Math\.round\(v\)\)\);/);
+  assert.match(view, /const value = show\(row\.value\);/);
+  assert.match(view, /const amount = value;/, 'the visible figure drops the 量词 (m02850)');
+  assert.doesNotMatch(view, /`\$\{value\} \$\{unit\}`/, 'no 人/条 suffix on a rendered number');
+  assert.match(view, /const ratio = `\$\{value\} \/ \$\{show\(total\)\} \$\{unit\}`;/);
+  assert.match(view, /const aria = `第 \$\{i \+ 1\} 名 \$\{name\}，\$\{value\} \$\{unit\}，占 \$\{shareText\}\$\{row\.estimated \? '，按转播时长分摊' : ''\}`;/, 'the aria label keeps the unit and the plain share');
   assert.match(view, /el\('span', 'analytics-rank-share', text\.pct\)/);
   assert.match(view, /const total = rankTotal\(rank\);/);
 
   // Semantics and narrow layout (R5/R6).
-  assert.match(view, /head\.append\(el\('h3', 'analytics-share-title', title\), el\('span', 'analytics-note', '占比为该列合计 · 斜纹为按转播时长分摊'\)\)/);
-  assert.match(view, /podium\.setAttribute\('role', 'list'\)/);
+  assert.match(view, /head\.append\(el\('h3', 'analytics-share-title', title\), el\('span', 'analytics-note', '占比为该列合计 · ≈ 与斜纹为按转播时长分摊'\)\)/);
+  assert.match(view, /board\.setAttribute\('role', 'list'\)/);
   assert.match(view, /list\.setAttribute\('role', 'list'\)/);
   assert.match(responsive, /\.analytics \.analytics-podium \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\)/);
+  assert.match(responsive, /\.analytics \.analytics-podium-slot \{\n    \/\*[^\n]*\*\/\n    order: 0;\n    flex-direction: row;/, 'narrow keeps the avatar beside the block');
+  assert.match(responsive, /\.analytics \.analytics-rank-avatar \{ width: 44px; height: 44px; \}/);
+});
+
+test('排行面板: 头像来自多平台直播列表，缺失时回退字母标且不阻塞历史绘制', async () => {
+  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
+  const format = await readFile(new URL('../src/js/analytics-format.js', import.meta.url), 'utf8');
+
+  // The index and its lookup are pure (see analytics-format.test.mjs).
+  assert.match(format, /export function photoIndex\(rows\) \{/);
+  assert.match(format, /export function photoFor\(index, key\) \{/);
+  assert.match(format, /export function letterMark\(name\) \{/);
+  assert.match(view, /let channelPhotos = new Map\(\);/);
+  assert.match(view, /let photoVersion = 0;/);
+
+  // One cached request per mount, not one per history round (m02784 follow-up).
+  assert.match(view, /function loadChannelPhotos\(\) \{/);
+  assert.match(view, /deps\.getJson\('\/api\/holodex\/streams', \{ signal: photoController\.signal \}\)/);
+  assert.match(view, /channelPhotos = photoIndex\(reply\?\.data\);/);
+  assert.match(view, /photoVersion\+\+;/);
+  assert.match(view, /\}, \(\) => \{\}\);/, 'photos are decoration: a failed fetch is swallowed');
+  assert.match(view, /loadChannelPhotos\(\);\n  refresh\(\);/, 'mount loads them once, then paints');
+  assert.match(view, /photoController\?\.abort\(\);/);
+  // …and it may only repaint over a payload of this range (R11).
+  assert.match(view, /if \(range && \(view\.summaryKey === rangeKey\(range\) \|\| view\.sessionsKey === rangeKey\(range\)\)\) renderDurationRank\(range\);/);
+  assert.match(view, /paintChanged\('duration-rank', key, \[summary, broadcasts, shareView, photoVersion\]\)/);
 });
 
 // 10-23-analytics-compact-stable (R1/R2/R3-R5). The behaviour lives in the
@@ -723,7 +831,7 @@ test('④ 非破坏刷新: an identical payload and a foreign-range payload pain
     /paintChanged\('kpis', rangeKey\(r\), \[summary, empty\]\)/,
     /paintChanged\('strip', rangeKey\(r\), \[sessions, coverageFrom\]\)/,
     /paintChanged\('hours', rangeKey\(r\), \[summary\]\)/,
-    /paintChanged\('duration-rank', key, \[summary, broadcasts, shareView\]\)/,
+    /paintChanged\('duration-rank', key, \[summary, broadcasts, shareView, photoVersion\]\)/,
     /paintChanged\('audience', key, \[stats, view\.sessions, view\.summaryKey === key \? view\.summary : null, keep\]\)/,
     /paintChanged\('quality', rangeKey\(r\), \[stats\]\)/,
     /paintChanged\('reliability', view\.summaryKey, \[summary\]\)/,

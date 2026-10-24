@@ -691,6 +691,14 @@ export function channelShareKey(session) {
   return `${session?.platform || ''}:${session?.channel_id || session?.channel_name || ''}`;
 }
 
+/**
+ * Rank key: a channel is one competitor even when it streams to two platforms,
+ * so 排行 ignores the platform and groups by the channel name (id as fallback).
+ */
+export function channelRankKey(session) {
+  return String(session?.channel_name || session?.channel_id || '').trim();
+}
+
 /** Area share key: the recorded area id, or `unknown` when it has none. */
 export function areaShareKey(session) {
   return session?.area_v2 != null ? String(session.area_v2) : 'unknown';
@@ -726,6 +734,26 @@ export function activityRank(broadcasts, field, keyOf, range) {
   return rows;
 }
 
+/**
+ * Rank of pure relay time: every segment's own clip is already deduplicated by
+ * the broadcast grouping, so nothing is apportioned and no value is an estimate
+ * — the column mirrors the KPI's relay duration exactly.
+ */
+export function durationRank(broadcasts, keyOf, range) {
+  const rows = new Map();
+  for (const broadcast of broadcasts || []) {
+    for (const segment of broadcast?.segments || []) {
+      const secs = relaySecs(segment, range);
+      if (!(secs > 0)) continue;
+      const key = keyOf(segment);
+      const row = rows.get(key) || { value: 0, estimated: false };
+      row.value += secs;
+      rows.set(key, row);
+    }
+  }
+  return rows;
+}
+
 /** Sorted, capped rows over an [`activityRank`] Map. */
 export function rankRows(rank, max = 6) {
   return [...rank.entries()]
@@ -747,6 +775,41 @@ export function rankTotal(rank) {
     if (Number.isFinite(value) && value > 0) total += value;
   }
   return total;
+}
+
+/**
+ * One-letter stand-in for a channel photo, matching the account badge: the
+ * first non-blank character, uppercased, `?` when there is nothing to show.
+ */
+export function letterMark(name) {
+  return (String(name ?? '').trim()[0] || '?').toUpperCase();
+}
+
+/**
+ * `channel → photo` index over the multi-platform stream rows. The history
+ * payload has no avatar, so the podium reads the live stream list; rows without
+ * a usable `channel_photo` are skipped. `channel_id` is the exact key and the
+ * name is a fallback, so a renamed channel still matches when the platform id
+ * is missing from the history row.
+ */
+export function photoIndex(rows) {
+  const index = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const url = typeof row?.channel_photo === 'string' ? row.channel_photo.trim() : '';
+    if (!url) continue;
+    if (row.channel_id) index.set(String(row.channel_id), url);
+    if (row.channel_name && !index.has(String(row.channel_name))) index.set(String(row.channel_name), url);
+  }
+  return index;
+}
+
+/**
+ * Lookup for a rank key (`platform:channel`): the index is keyed by the channel
+ * part alone. Missing photos return `''`, which callers render as a monogram.
+ */
+export function photoFor(index, key) {
+  if (!(index instanceof Map)) return '';
+  return index.get(String(key ?? '').replace(/^[^:]*:/, '')) || '';
 }
 
 /**

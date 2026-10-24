@@ -455,6 +455,7 @@ export function createMockServer() {
       if (path === '/api/holodex/streams' && streamActions) return send({ success: true, source: 'favorites', data: streamActions.rows });
       if (path === '/api/holodex/streams') return send({ success: true, source: 'channels', data: [
         { id: 'demoLive', title: '示例直播', channel_name: '示例频道 001', channel_id: 'UC1111111111111111111111', status: 'live', start_actual: new Date(Date.now()-2470000).toISOString(), suggested_area_id: 235, suggested_area_name: '其他单机', thumbnail: '/mock-thumbnail.svg', channel_photo: '/icon-blue.png', live_viewers: 1280 },
+        { id: 'demoLive2', title: '示例直播', link: 'https://twitch.tv/demo_games', channel_name: '示例频道 002', channel_id: 'demo_games', status: 'live', start_actual: new Date(Date.now()-1870000).toISOString(), suggested_area_id: 235, suggested_area_name: '其他单机', thumbnail: '/mock-thumbnail.svg', channel_photo: '/icon.png', live_viewers: 640 },
         { id: 'demoNext', title: '示例直播预告', channel_name: '示例频道 003', channel_id: 'UC3333333333333333333333', status: 'upcoming', start_scheduled: new Date(Date.now()+3600000).toISOString(), suggested_area_id: 235, suggested_area_name: '其他单机', thumbnail: '/mock-thumbnail.svg', channel_photo: '/icon-blue.png' },
       ] });
       if (path === '/mock-thumbnail.svg') {

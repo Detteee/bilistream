@@ -5,8 +5,8 @@ import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
   formatOffset, formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine,
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
-  relaySecs, channelShareKey, areaShareKey, activityRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
-  bandRange, REASON_MAX, reasonLabel, reasonRows,
+  relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
+  bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from '../src/js/analytics-format.js';
 
@@ -186,6 +186,21 @@ test('share keys mirror the backend channel / area key formats', () => {
   assert.equal(areaShareKey({}), 'unknown');
 });
 
+test('channelRankKey merges platforms: one channel is one competitor', () => {
+  assert.equal(channelRankKey({ platform: 'YT', channel_id: 'UC1', channel_name: '示例频道 001' }), '示例频道 001');
+  assert.equal(channelRankKey({ platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' }), '示例频道 002');
+  assert.equal(
+    channelRankKey({ platform: 'YT', channel_id: 'UC1', channel_name: '示例频道 001' }),
+    channelRankKey({ platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 001' }),
+    'the same channel on two platforms shares one rank',
+  );
+  assert.equal(channelRankKey({ platform: 'YT', channel_id: 'UC9' }), 'UC9', 'the id stands in for an absent name');
+  assert.equal(channelRankKey({ channel_name: '  示例频道 001  ' }), '示例频道 001', 'the name is trimmed');
+  assert.equal(channelRankKey({}), '');
+  assert.equal(channelRankKey(null), '');
+  assert.equal(channelRankKey(undefined), '');
+});
+
 test('activityRank is exact for one 段 and apportioned by relay seconds across several', () => {
   const range = { from: at(2026, 9, 1, 0, 0), to: at(2026, 9, 1, 12, 0) };
   const seg = (offset, seconds, extra = {}) => ({ started_at: range.from + offset, ended_at: range.from + offset + seconds, ...extra });
@@ -209,6 +224,30 @@ test('activityRank is exact for one 段 and apportioned by relay seconds across 
     { bili: { add_fans: 10 }, segments: [seg(10, 60, { platform: 'YT', channel_id: 'A' }), seg(100, 40, { platform: 'YT', channel_id: 'B' })] },
   ], 'add_fans', channelShareKey, range);
   assert.deepEqual([...mixed.entries()], [['YT:A', { value: 16, estimated: true }], ['YT:B', { value: 4, estimated: true }]]);
+});
+
+test('durationRank sums each segment clip, so nothing is apportioned', () => {
+  const range = { from: 0, to: 100_000 };
+  const broadcasts = [
+    { segments: [
+      { started_at: 1_000, ended_at: 4_600, members: [] },
+      { started_at: 10_000, ended_at: 28_000, members: [] },
+    ] },
+    { segments: [{ started_at: 0, ended_at: 3_600, members: [] }] },
+  ];
+  const byChannel = durationRank(broadcasts, segment => `c${segment.started_at}`, range);
+  assert.equal(byChannel.get('c1000').value, 3_600);
+  assert.equal(byChannel.get('c10000').value, 18_000);
+  assert.equal(byChannel.get('c0').value, 3_600);
+  assert.ok([...byChannel.values()].every(row => row.estimated === false), 'relay time is measured, never estimated');
+  const merged = durationRank(broadcasts, () => 'same', range);
+  assert.equal(merged.get('same').value, 25_200, 'every 段 of both 场次 lands on the one key');
+  assert.equal(merged.get('same').estimated, false);
+  // Clipped by the range, and an open segment counts up to the range end.
+  const clipped = durationRank([{ segments: [{ started_at: 0, ended_at: null, members: [] }] }], () => 'k', { from: 99_000, to: 100_000 });
+  assert.equal(clipped.get('k').value, 1_000);
+  assert.equal(durationRank([], () => 'k', range).size, 0);
+  assert.equal(durationRank(null, () => 'k', range).size, 0);
 });
 
 test('activityRank drops zero, absent and out-of-range 场次', () => {
@@ -262,6 +301,46 @@ test('rankTotal sums every positive value, so a capped row still knows its share
   assert.equal(rankTotal(new Map()), 0);
   assert.equal(rankTotal(undefined), 0, 'a missing column ranks nothing');
   assert.equal(rankTotal(new Map([['x', { value: NaN }], ['y', {}]])), 0);
+});
+
+test('photoIndex keys avatars by channel id and name, skipping rows without one', () => {
+  const index = photoIndex([
+    { channel_id: 'UC1', channel_name: '示例频道 001', channel_photo: '/a.png' },
+    { channel_id: 'demo_games', channel_name: '示例频道 002', channel_photo: ' https://cdn.example/b.png ' },
+    { channel_id: 'UC3', channel_name: '示例频道 003' },
+    { channel_name: '示例频道 004', channel_photo: '/d.png' },
+    { channel_id: 'UC5', channel_name: '示例频道 001', channel_photo: '/e.png' },
+    { channel_id: 'UC6', channel_photo: '   ' },
+    null,
+    'nope',
+  ]);
+  assert.equal(index.get('UC1'), '/a.png');
+  assert.equal(index.get('示例频道 001'), '/a.png', 'the name is a fallback key');
+  assert.equal(index.get('demo_games'), 'https://cdn.example/b.png', 'the URL is trimmed');
+  assert.equal(index.get('示例频道 003'), undefined, 'a row without a photo adds nothing');
+  assert.equal(index.get('示例频道 004'), '/d.png', 'a name-only row still matches');
+  assert.equal(index.get('UC5'), '/e.png');
+  assert.equal(photoIndex(null).size, 0);
+  assert.equal(photoIndex(undefined).size, 0);
+
+  // Rank keys are `platform:channel`; the index is keyed by the channel part.
+  assert.equal(photoFor(index, 'YT:UC1'), '/a.png');
+  assert.equal(photoFor(index, 'TW:demo_games'), 'https://cdn.example/b.png');
+  assert.equal(photoFor(index, '演示频道'), '', 'an unknown channel has no photo');
+  assert.equal(photoFor(index, 'YT:演示频道'), '');
+  assert.equal(photoFor(new Map(), 'YT:UC1'), '');
+  assert.equal(photoFor(null, 'YT:UC1'), '', 'a missing index never throws');
+  assert.equal(photoFor(index, ''), '');
+});
+
+test('letterMark mirrors the account badge: first character, uppercased, ? when blank', () => {
+  assert.equal(letterMark('示例频道 003'), '示');
+  assert.equal(letterMark('demo_games'), 'D');
+  assert.equal(letterMark('  spaced  '), 'S');
+  assert.equal(letterMark(''), '?');
+  assert.equal(letterMark('   '), '?');
+  assert.equal(letterMark(null), '?');
+  assert.equal(letterMark(undefined), '?');
 });
 
 test('treemapRows keeps the top N and folds the rest into one 其他 N 项 tail', () => {

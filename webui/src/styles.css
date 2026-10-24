@@ -3371,8 +3371,10 @@ html.light-theme .analytics {
   border-radius: 3px;
   background: hsla(266, 63%, 26%, 1);
   background: linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
-  background: -moz-linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
-  background: -webkit-linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
+  /* Legacy prefixed syntax measures angles from +x clockwise, so 90deg would run
+     top→bottom; `left` is the old spelling of the horizontal 90deg ramp. */
+  background: -moz-linear-gradient(left, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
+  background: -webkit-linear-gradient(left, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
   filter: progid: DXImageTransform.Microsoft.gradient( startColorstr="#3e196e", endColorstr="#d46c76", GradientType=1 );
 }
 .analytics .analytics-heat[data-fail] { box-shadow: inset 0 0 0 2px var(--danger); }
@@ -3753,14 +3755,27 @@ html.light-theme .analytics {
 .analytics .analytics-note { color: var(--text-mute); font-size: var(--fs-xs); }
 
 /* Rank columns: index, name, one shared track, value. */
+/* Only one column has rows: it takes the whole width (m03037). */
+.analytics .analytics-rank-grid[data-single] { grid-template-columns: minmax(0, 1fr); }
+
+.analytics .analytics-rank-col[data-single] .analytics-podium {
+  width: 100%;
+  max-width: 460px;
+  margin-inline: auto;
+}
+
 .analytics .analytics-rank-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: var(--sp-5);
+  align-items: stretch;
 }
-/* Tone is per column: the heatbar ramp and podium tier 1 both read it. */
-.analytics .analytics-rank-col { --tone: var(--brand); min-width: 0; }
+/* Tone is per column: the heatbar ramp and podium tier 1 both read it. The
+   column stretches, and its list spreads over the leftover height, so 按频道
+   (podium + rows) and 按分区 (rows only) span the same vertical box. */
+.analytics .analytics-rank-col { --tone: var(--brand); display: flex; flex-direction: column; min-width: 0; }
 .analytics .analytics-rank-col[data-tone="teal"] { --tone: var(--teal); }
+.analytics .analytics-rank-col[data-tone="ok"] { --tone: var(--ok); }
 .analytics .analytics-rank-title {
   margin: 0 0 var(--sp-2);
   color: var(--text-dim);
@@ -3768,13 +3783,14 @@ html.light-theme .analytics {
   font-weight: 600;
 }
 
-/* Top three: discrete tier colours, descending blocks, big share + raw value. */
+/* Top three: a compact avatar card per tier, big share + raw value, crown on the
+   winner and medals on the runners-up. The winner sits in the middle (order 2),
+   so the visual order is 2-1-3 while the DOM keeps 1-2-3 for the list semantics. */
 .analytics .analytics-podium {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  align-items: end;
-  gap: var(--sp-2);
-  height: 128px;
+  align-items: start;
+  gap: var(--sp-3);
   margin: 0 0 var(--sp-3);
   padding: 0;
   list-style: none;
@@ -3782,57 +3798,123 @@ html.light-theme .analytics {
 .analytics .analytics-podium-slot {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  gap: 1px;
-  height: var(--h, 100%);
+  align-items: center;
+  gap: var(--sp-1);
   min-width: 0;
-  padding: var(--sp-2);
-  border-radius: var(--r-md) var(--r-md) var(--r-xs) var(--r-xs);
-  background: var(--tier, var(--brand));
-  color: var(--surface-1);
+  text-align: center;
 }
-.analytics .analytics-podium-slot[data-tier="1"] { --tier: var(--brand); --h: 100%; }
-.analytics .analytics-podium-slot[data-tier="2"] { --tier: var(--teal); --h: 82%; }
-.analytics .analytics-podium-slot[data-tier="3"] { --tier: var(--warn); --h: 66%; }
-/* Apportioned podium: a hatch of the same ink, never a second signal colour. */
-.analytics .analytics-podium-slot[data-estimated] {
-  background-image: repeating-linear-gradient(
-    135deg,
-    transparent 0 5px,
-    color-mix(in srgb, var(--surface-1) 22%, transparent) 5px 10px
-  );
+.analytics .analytics-podium-head { position: relative; display: grid; place-items: center; }
+.analytics .analytics-podium-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  max-width: 100%;
 }
-.analytics .analytics-podium-rank {
-  color: color-mix(in srgb, var(--surface-1) 78%, transparent);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
+/* Rank metals: one discrete colour per tier — gold, silver, bronze. */
+.analytics {
+  --medal-1: #f2c14e;
+  --medal-2: #cbd5e6;
+  --medal-3: #e0a273;
+}
+
+html.light-theme .analytics {
+  --medal-1: #a9760c;
+  --medal-2: #6d7a8d;
+  --medal-3: #9a5a2b;
+}
+
+.analytics .analytics-podium-slot[data-tier="1"] { --tier: var(--medal-1); order: 2; }
+.analytics .analytics-podium-slot[data-tier="2"] { --tier: var(--medal-2); order: 1; }
+.analytics .analytics-podium-slot[data-tier="3"] { --tier: var(--medal-3); order: 3; }
+/* The winner stands taller; the crown carries the rest of the rank. */
+.analytics .analytics-podium-slot[data-tier="1"] .analytics-rank-avatar { width: 54px; height: 54px; }
+/* Winner crown / runner-up medals: a crest that carries the rank numeral. */
+.analytics .analytics-podium-mark {
+  position: absolute;
+  top: -15px;
+  right: -7px;
+  width: 26px;
+  height: 28px;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35));
+}
+
+.analytics .analytics-podium-mark svg { display: block; width: 100%; height: 100%; }
+
+.analytics .analytics-mark-shield {
+  fill: var(--tier, var(--brand));
+  stroke: color-mix(in srgb, var(--surface-1) 45%, transparent);
+  stroke-width: 0.8;
+}
+
+.analytics .analytics-mark-plate { fill: color-mix(in srgb, var(--surface-1) 12%, transparent); }
+
+.analytics .analytics-mark-wing { fill: color-mix(in srgb, var(--tier, var(--brand)) 68%, var(--surface-1)); }
+
+.analytics .analytics-mark-crown { fill: color-mix(in srgb, var(--tier, var(--brand)) 78%, #fff); }
+
+.analytics .analytics-mark-number {
+  fill: var(--surface-1);
+  font-size: 9.6px;
+  font-weight: 700;
 }
 .analytics .analytics-podium-name {
   min-width: 0;
   font-size: var(--fs-sm);
   font-weight: 600;
+  line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.analytics .analytics-podium-share {
+.analytics .analytics-podium-value {
+  max-width: 100%;
   font-size: var(--fs-lg);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.15;
-}
-.analytics .analytics-podium-value {
-  color: color-mix(in srgb, var(--surface-1) 84%, transparent);
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Apportioned shares carry a leading ≈ instead of a hatch on the figure. */
+.analytics .analytics-podium-share {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+/* Channel avatar: 52px on the podium, 22px in the list rows. The letter mark is
+   the fallback, so a missing or failing photo never leaves a broken circle. */
+.analytics .analytics-rank-avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface-3);
+  box-shadow: 0 0 0 2px var(--tier, var(--tone, var(--brand)));
+}
+.analytics .analytics-rank-photo { display: block; width: 100%; height: 100%; object-fit: cover; }
+.analytics .analytics-rank-face {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  background: color-mix(in srgb, var(--tier, var(--tone, var(--brand))) 30%, var(--surface-3));
+  color: var(--text);
+  font-size: var(--fs-lg);
+  font-weight: 700;
 }
 
 /* Fourth place and below: rank badge, name + value, gradient heatbar + share. */
 .analytics .analytics-rank-list {
   display: grid;
+  flex: 1 1 auto;
+  align-content: space-between;
   gap: var(--sp-2);
   margin: 0;
   padding: 0;
@@ -3848,6 +3930,30 @@ html.light-theme .analytics {
   gap: 3px var(--sp-2);
   font-size: var(--fs-sm);
 }
+/* Channel rows carry the same avatar; area rows (no avatar source) do not. */
+.analytics .analytics-rank-item[data-avatar] {
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'avatar idx name value'
+    'avatar bar bar share';
+}
+.analytics .analytics-rank-item .analytics-rank-avatar {
+  grid-area: avatar;
+  width: 22px;
+  height: 22px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--tone) 65%, transparent);
+}
+.analytics .analytics-rank-item .analytics-rank-face { font-size: var(--fs-xs); }
+/* No podium (area columns): the top three wear the same discrete tier colour. */
+.analytics .analytics-rank-item[data-tier="1"] .analytics-rank-idx,
+.analytics .analytics-rank-item[data-tier="2"] .analytics-rank-idx,
+.analytics .analytics-rank-item[data-tier="3"] .analytics-rank-idx {
+  color: var(--surface-1);
+  font-weight: 700;
+}
+.analytics .analytics-rank-item[data-tier="1"] .analytics-rank-idx { background: var(--medal-1); }
+.analytics .analytics-rank-item[data-tier="2"] .analytics-rank-idx { background: var(--medal-2); }
+.analytics .analytics-rank-item[data-tier="3"] .analytics-rank-idx { background: var(--medal-3); }
 .analytics .analytics-rank-idx {
   grid-area: idx;
   display: inline-grid;

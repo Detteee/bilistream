@@ -198,22 +198,24 @@
   .analytics .analytics-heatmap-wrap { overflow-x: auto; }
   .analytics .analytics-hbar { grid-template-columns: minmax(0, 1fr) minmax(5.5rem, auto); }
   .analytics .analytics-hbar-track { grid-column: 1 / -1; grid-row: 2; }
-  /* The podium becomes three stacked cards so names keep room to breathe. */
+  /* The podium becomes three stacked cards: avatar beside the tier block, so
+     names keep room to breathe and the crown never clips. */
   .analytics .analytics-podium {
     grid-template-columns: minmax(0, 1fr);
-    height: auto;
-    gap: var(--sp-1);
+    gap: var(--sp-2);
   }
   .analytics .analytics-podium-slot {
-    --h: auto;
+    /* Stacked rows read top-down, so the winner goes back to the top. */
+    order: 0;
     flex-direction: row;
-    align-items: baseline;
-    gap: var(--sp-2);
-    padding: var(--sp-2) var(--sp-3);
+    align-items: center;
+    gap: var(--sp-3);
   }
-  .analytics .analytics-podium-name { flex: 1 1 auto; }
-  .analytics .analytics-podium-share { margin-inline-start: auto; font-size: var(--fs-md); }
-  .analytics .analytics-podium-value { flex: 0 0 auto; }
+  .analytics .analytics-podium-head { flex: 0 0 auto; }
+  .analytics .analytics-rank-avatar { width: 44px; height: 44px; }
+  .analytics .analytics-podium-mark { top: -11px; right: -5px; width: 22px; height: 24px; }
+  .analytics .analytics-podium-body { align-items: flex-start; }
+  .analytics .analytics-podium-name { max-width: 100%; }
   .analytics .analytics-logs-btn,
   .analytics .analytics-detail-close { min-height: 44px; min-width: 44px; }
 }

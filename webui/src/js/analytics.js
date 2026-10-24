@@ -17,7 +17,8 @@ import {
   expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
-  channelShareKey, areaShareKey, activityRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
+  channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
+  letterMark, photoIndex, photoFor,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
@@ -446,6 +447,13 @@ const TREEMAP_MAX = 9;
 // RANK_MAX = podium + two rows (R4: bounded).
 const PODIUM_MAX = 3;
 const RANK_MAX = 5;
+// Channel avatars come from the live multi-platform stream list: the history
+// payload carries no photo, so the podium degrades to a monogram when the list
+// is unavailable. `photoVersion` is part of the panel signature, so photos that
+// arrive after the first paint repaint the ranks exactly once.
+let channelPhotos = new Map();
+let photoVersion = 0;
+let photoController = null;
 // Squarified layout box; CSS keeps the map at this 2:1 ratio, so tiles render
 // at the shape they were laid out for.
 const TILE_BOX = { width: 100, height: 50 };
@@ -475,12 +483,17 @@ function shareLabels(summary, broadcasts) {
   const put = (key, label, platform) => {
     if (key && label && !labels.has(key)) labels.set(key, platform ? `${label} · ${platformName(platform)}` : label);
   };
-  for (const row of [...(summary?.channel_shares || []), ...(summary?.area_shares || [])]) put(row.key, row.label, row.platform);
+  for (const row of [...(summary?.channel_shares || []), ...(summary?.area_shares || [])]) {
+    put(row.key, row.label, row.platform);
+    // 排行 groups by channel, not by platform, so the plain name must resolve too.
+    put(row.label, row.label);
+  }
   for (const broadcast of broadcasts) {
     for (const segment of broadcast.segments) {
       const s = segmentFirst(segment);
       if (!s) continue;
       put(channelShareKey(s), s.channel_name || s.channel_id, s.platform);
+      put(channelRankKey(s), s.channel_name || s.channel_id);
       put(areaShareKey(s), s.area_name);
     }
   }
@@ -499,7 +512,7 @@ function renderDurationRank(r) {
   const broadcasts = broadcastGroups(view.sessionsKey === key ? view.sessions || [] : []);
   const channels = treemapRows(summary?.channel_shares, TREEMAP_MAX);
   const areas = treemapRows(summary?.area_shares, TREEMAP_MAX);
-  if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView])) return;
+  if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView, photoVersion])) return;
   if (!channels.length && !areas.length && !broadcasts.length) {
     return setEmpty('duration-rank', (panel && panel.dataset.empty) || '暂无记录。');
   }
@@ -519,6 +532,8 @@ function renderDurationRank(r) {
   }
   if (broadcasts.length) {
     children.push(
+      // 转播时长 first: it is the headline metric and every value is exact.
+      activitySection('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', formatHours),
       activitySection('弹幕排行', 'danmu', '条', broadcasts, labels, r, 'brand'),
       activitySection('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'),
     );
@@ -671,32 +686,60 @@ function shareTile(tile, i) {
   return node;
 }
 
-// ---- Ranks: one leaderboard per column — a podium for the top three, then
-// gradient heatbars; a hatched bar means the value was apportioned ----
-function activitySection(title, field, unit, broadcasts, labels, r, tone) {
+// ---- Ranks: one leaderboard per column — an avatar podium for the top three
+// (channel columns only), then gradient heatbars; a hatched bar means the value
+// was apportioned. Area columns have no avatar source, so they stay a ranked
+// list with the same tier colours on the top badges (R8/R9) ----
+function activitySection(title, field, unit, broadcasts, labels, r, tone, fmt = null) {
   const section = el('section', 'analytics-activity');
   const head = el('div', 'analytics-activity-head');
-  head.append(el('h3', 'analytics-share-title', title), el('span', 'analytics-note', '占比为该列合计 · 斜纹为按转播时长分摊'));
-  const channelKeys = segment => channelShareKey(segmentFirst(segment));
+  head.append(el('h3', 'analytics-share-title', title), el('span', 'analytics-note', '占比为该列合计 · ≈ 与斜纹为按转播时长分摊'));
+  const channelKeys = segment => channelRankKey(segmentFirst(segment));
   const areaKeys = segment => areaShareKey(segmentFirst(segment));
-  const channelRank = activityRank(broadcasts, field, channelKeys, r);
-  const areaRank = activityRank(broadcasts, field, areaKeys, r);
+  // `field` is a session metric name for 弹幕/新增粉丝, or a whole rank builder
+  // (转播时长 sums each segment's own clip, so nothing is apportioned).
+  const rankOf = keyOf => (typeof field === 'function' ? field(broadcasts, keyOf, r) : activityRank(broadcasts, field, keyOf, r));
   const grid = el('div', 'analytics-rank-grid');
-  grid.append(
-    rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone),
-    rankBoard('按分区', areaRank, key => labels.get(key) || areaLabel(key), unit, tone),
-  );
+  const channelRank = rankOf(channelKeys);
+  const areaRank = rankOf(areaKeys);
+  const areaLabelOf = key => labels.get(key) || areaLabel(key);
+  // A column that has no rows is not rendered at all: the surviving column takes
+  // the full width instead of standing next to an empty half (m03037).
+  const channelRows = rankRows(channelRank, RANK_MAX);
+  const areaRows = rankRows(areaRank, RANK_MAX);
+  if (!channelRows.length && !areaRows.length) {
+    const empty = el('div', 'analytics-rank-col');
+    empty.append(el('p', 'empty-state', '暂无数据'));
+    grid.dataset.single = '';
+    grid.append(empty);
+  } else if (!areaRows.length) {
+    grid.dataset.single = '';
+    grid.append(rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone, { photos: true, fmt, single: true }));
+  } else if (!channelRows.length) {
+    grid.dataset.single = '';
+    grid.append(rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, single: true }));
+  } else {
+    grid.append(
+      rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone, { photos: true, fmt }),
+      // The 分区 list is capped by the channel column's own layout so the two
+      // columns keep the same height (m03033).
+      rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, max: Math.min(RANK_MAX, channelRows.length) }),
+    );
+  }
   section.append(head, grid);
   return section;
 }
 
-/** One column: podium for the top three, gradient-heatbar rows for the rest.
- *  The podium only renders when it can be filled (three entries); with one or
- *  two entries the column stays a plain list, so no half-empty podium shows. */
-function rankBoard(title, rank, labelOf, unit, tone) {
-  const rows = rankRows(rank, RANK_MAX);
+/** One column: a podium for the top three plus gradient-heatbar rows. The
+ *  podium needs both avatar-capable keys (channel columns) and three entries;
+ *  otherwise the whole column stays a plain list, so no half-empty podium and
+ *  no monogram-only pedestal ever shows. `single` marks the only column of a
+ *  section, which centres its podium across the freed width. */
+function rankBoard(title, rank, labelOf, unit, tone, { photos = false, fmt = null, max = RANK_MAX, single = false } = {}) {
+  const rows = rankRows(rank, max);
   const column = el('div', 'analytics-rank-col');
   column.dataset.tone = tone;
+  if (single) column.dataset.single = '';
   column.append(el('h4', 'analytics-rank-title', title));
   if (!rows.length) {
     column.append(el('p', 'empty-state', '暂无数据'));
@@ -705,17 +748,20 @@ function rankBoard(title, rank, labelOf, unit, tone) {
   // Shares stay true to the whole column even though only RANK_MAX rows render.
   const total = rankTotal(rank);
   const share = row => (total > 0 ? row.value / total : 0);
-  const ctx = { labelOf, share, unit, total };
-  const full = rows.length >= PODIUM_MAX;
-  const listed = full ? rows.slice(PODIUM_MAX) : rows;
-  if (full) {
-    const podium = el('ol', 'analytics-podium');
-    podium.setAttribute('role', 'list');
-    rows.slice(0, PODIUM_MAX).forEach((row, i) => podium.append(podiumSlot(row, i, ctx)));
-    column.append(podium);
+  // Medals need a real top three: below three entries the column stays a plain
+  // list, for 分区 rows as well (m03033).
+  const tiered = rows.length >= PODIUM_MAX;
+  const podium = photos === true && tiered;
+  const ctx = { labelOf, share, unit, total, podium, photos, fmt, tiered };
+  const listed = podium ? rows.slice(PODIUM_MAX) : rows;
+  if (podium) {
+    const board = el('ol', 'analytics-podium');
+    board.setAttribute('role', 'list');
+    rows.slice(0, PODIUM_MAX).forEach((row, i) => board.append(podiumSlot(row, i, ctx)));
+    column.append(board);
   }
   if (listed.length) {
-    const first = full ? PODIUM_MAX + 1 : 1;
+    const first = podium ? PODIUM_MAX + 1 : 1;
     const list = el('ol', 'analytics-rank-list');
     list.setAttribute('role', 'list');
     list.setAttribute('start', String(first));
@@ -727,14 +773,65 @@ function rankBoard(title, rank, labelOf, unit, tone) {
 }
 
 /** Visible value, share and accessible text for one ranked row. */
-function rankText(row, i, { labelOf, share, unit, total }) {
+function rankText(row, i, { labelOf, share, unit, total, fmt }) {
   const name = labelOf(row.key);
-  const value = formatCount(Math.round(row.value));
-  const pct = formatPercent(share(row));
-  const amount = `${value} ${unit}`;
-  const ratio = `${value} / ${formatCount(Math.round(total))} ${unit}`;
-  const aria = `第 ${i + 1} 名 ${name}，${amount}，占 ${pct}${row.estimated ? '，按转播时长分摊' : ''}`;
+  // 转播时长 reads in hours; 弹幕 / 新增粉丝 read as plain counts.
+  const show = fmt || (v => formatCount(Math.round(v)));
+  const value = show(row.value);
+  const shareText = formatPercent(share(row));
+  // 量词 only where it reads: the visible figure is a bare number (m02850), the
+  // aria label and the tooltip keep the unit so nothing loses its meaning.
+  // An apportioned entry is marked with a leading ≈, never with a hatch on the
+  // figure itself (m02932), so the number stays clean.
+  const pct = `${row.estimated ? '≈' : ''}${shareText}`;
+  const amount = value;
+  const ratio = `${value} / ${show(total)} ${unit}`;
+  const aria = `第 ${i + 1} 名 ${name}，${value} ${unit}，占 ${shareText}${row.estimated ? '，按转播时长分摊' : ''}`;
   return { name, amount, pct, ratio, aria };
+}
+
+/** Avatar circle for one ranked channel: photo when the stream list knows the
+ *  channel, the letter mark otherwise, and never a broken image (a load error
+ *  swaps itself for the letter). Decorative: the row carries the label. */
+function rankAvatar(name, key) {
+  const wrap = el('span', 'analytics-rank-avatar');
+  wrap.setAttribute('aria-hidden', 'true');
+  const url = photoFor(channelPhotos, key);
+  if (url) {
+    const face = el('span', 'analytics-rank-face', letterMark(name));
+    const img = el('img', 'analytics-rank-photo');
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = url;
+    img.addEventListener('error', () => { img.replaceWith(face); });
+    wrap.dataset.photo = '';
+    wrap.append(img);
+  } else {
+    wrap.append(el('span', 'analytics-rank-face', letterMark(name)));
+  }
+  return wrap;
+}
+
+/** Crown for the winner, a medal for second and third: one ink, no ribbons. */
+// Rank medallion: a crest carrying its numeral, crowned for the winner.
+function podiumMark(tier) {
+  const mark = svg('svg', { viewBox: '0 0 24 26', 'aria-hidden': 'true', focusable: 'false' });
+  mark.append(
+    svg('path', { d: 'M1.8 12.4 6.4 11v4l-4.6-1.4Z', class: 'analytics-mark-wing' }),
+    svg('path', { d: 'M22.2 12.4 17.6 11v4l4.6-1.4Z', class: 'analytics-mark-wing' }),
+  );
+  if (tier === 1) {
+    mark.append(svg('path', { d: 'M6.4 6.8 9.2 2.4l2.8 2.2 2.8-2.2 2.8 4.4-1.1 1.4H7.5Z', class: 'analytics-mark-crown' }));
+  }
+  mark.append(
+    svg('path', { d: 'M12 6.4 21.2 9.4v7.6c0 4.5-3.9 7.6-9.2 9-5.3-1.4-9.2-4.5-9.2-9V9.4Z', class: 'analytics-mark-shield' }),
+    svg('path', { d: 'M12 9.4 18.4 11.4v5.2c0 3-2.6 5.2-6.4 6.2-3.8-1-6.4-3.2-6.4-6.2v-5.2Z', class: 'analytics-mark-plate' }),
+  );
+  const rank = svg('text', { x: '12', y: '17.6', 'text-anchor': 'middle', class: 'analytics-mark-number' });
+  rank.textContent = String(tier);
+  mark.append(rank);
+  return mark;
 }
 
 function podiumSlot(row, i, ctx) {
@@ -744,12 +841,20 @@ function podiumSlot(row, i, ctx) {
   if (row.estimated) slot.dataset.estimated = '';
   slot.setAttribute('aria-label', text.aria);
   slot.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
-  slot.append(
-    el('span', 'analytics-podium-rank', `${i + 1}`),
+  const head = el('span', 'analytics-podium-head');
+  head.append(rankAvatar(text.name, row.key));
+  const mark = el('span', 'analytics-podium-mark');
+  mark.append(podiumMark(i + 1));
+  head.append(mark);
+  // Compact stack: crown/medal for the rank, number as the headline, share
+  // under it — no filled pedestal, so the block only appears in the top three.
+  const body = el('span', 'analytics-podium-body');
+  body.append(
     el('span', 'analytics-podium-name', text.name),
-    el('b', 'analytics-podium-share', text.pct),
-    el('small', 'analytics-podium-value', text.amount),
+    el('b', 'analytics-podium-value', text.amount),
+    el('small', 'analytics-podium-share', text.pct),
   );
+  slot.append(head, body);
   return slot;
 }
 
@@ -757,6 +862,8 @@ function rankItem(row, i, ctx) {
   const text = rankText(row, i, ctx);
   const item = el('li', 'analytics-rank-item');
   if (row.estimated) item.dataset.estimated = '';
+  // Without a podium the first three rows carry the tier colour instead (R8).
+  if (!ctx.podium && ctx.tiered && i < PODIUM_MAX) item.dataset.tier = String(i + 1);
   item.setAttribute('aria-label', text.aria);
   item.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
   const bar = el('span', 'analytics-rank-bar');
@@ -764,13 +871,19 @@ function rankItem(row, i, ctx) {
   const fill = el('i', 'analytics-rank-fill');
   fill.style.setProperty('--t', String(ctx.max > 0 ? row.value / ctx.max : 0));
   bar.append(fill);
-  item.append(
+  const parts = [];
+  if (ctx.photos) {
+    item.dataset.avatar = '';
+    parts.push(rankAvatar(text.name, row.key));
+  }
+  parts.push(
     el('span', 'analytics-rank-idx', `${i + 1}`),
     el('span', 'analytics-rank-name', text.name),
     el('span', 'analytics-rank-value', text.amount),
     bar,
     el('span', 'analytics-rank-share', text.pct),
   );
+  item.append(...parts);
   return item;
 }
 
@@ -1790,6 +1903,23 @@ function bindControls() {
   });
 }
 
+/**
+ * 排行头像: the multi-platform stream list is the only photo source, so one
+ * request per mount (the server caches it) fills `channelPhotos`; a late reply
+ * repaints the ranks only when a panel of that range is already painted (R11).
+ */
+function loadChannelPhotos() {
+  photoController?.abort();
+  photoController = new AbortController();
+  deps.getJson('/api/holodex/streams', { signal: photoController.signal }).then(reply => {
+    if (!mounted) return;
+    channelPhotos = photoIndex(reply?.data);
+    photoVersion++;
+    const range = lastShareRange;
+    if (range && (view.summaryKey === rangeKey(range) || view.sessionsKey === rangeKey(range))) renderDurationRank(range);
+  }, () => {});
+}
+
 export function mountAnalytics(container, injected) {
   if (!root) {
     deps = injected;
@@ -1803,6 +1933,7 @@ export function mountAnalytics(container, injected) {
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
   startLive();
   startAutoRefresh();
+  loadChannelPhotos();
   refresh();
 }
 
@@ -1813,6 +1944,8 @@ export function unmountAnalytics() {
   refreshController?.abort();
   eventsController?.abort();
   detailController?.abort();
+  photoController?.abort();
+  photoController = null;
   clearInterval(liveTimer);
   clearInterval(autoTimer);
   liveTimer = autoTimer = 0;
