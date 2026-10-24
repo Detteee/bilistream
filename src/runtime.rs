@@ -2141,6 +2141,25 @@ fn interpret_refetch_step(step: RefetchStep, stream_log: &FfmpegStreamIdentity) 
     outcome
 }
 
+/// A Niconico program that answered offline is over, and the channel listing
+/// keeps reporting it 放送中 for minutes afterwards. Tell the ended-program
+/// registry so that program reads offline wherever a status is taken; without
+/// this the stale `OnAir` outranks a live YouTube (see [`select_stream`]) and
+/// the ended program is relayed again as a new Bilibili broadcast.
+///
+/// Only a reading that positively said offline may call this: a request that
+/// failed, or an end inferred from the error window, proves nothing.
+fn remember_ended_program(platform: StreamPlatform, stream_id: Option<&str>) {
+    if platform != StreamPlatform::Niconico {
+        return;
+    }
+    let Some(live_id) = stream_id.filter(|id| !id.is_empty()) else {
+        return;
+    };
+    tracing::info!("Niconico 节目 {} 已结束，15 分钟内不再转播该 lv", live_id);
+    bilistream::plugins::niconico_ended::note_ended(live_id);
+}
+
 /// Clear every platform's crop setting once a stream ends, so the next stream
 /// starts uncropped, and persist the change if anything was cleared.
 ///
@@ -2182,13 +2201,17 @@ async fn read_end_live_states(
     exit_reason: FfmpegLoopExitReason,
     source_client: &Option<SourceClient<'_>>,
 ) -> EndLiveStates {
-    let current_is_live = match exit_reason {
-        FfmpegLoopExitReason::SourceEnded => false,
-        _ => !matches!(refetch_source(source_client).await, RefetchReading::Offline),
+    let (current_is_live, source_answered_offline) = match exit_reason {
+        FfmpegLoopExitReason::SourceEnded => (false, false),
+        _ => match refetch_source(source_client).await {
+            RefetchReading::Offline => (false, true),
+            _ => (true, false),
+        },
     };
     let bili = fetch_bili_live_status_logged(cfg.bililive.room).await;
     EndLiveStates {
         current_is_live,
+        source_answered_offline,
         bili_is_live: bili.as_ref().map(|status| status.is_live).unwrap_or(true),
         bili_live_start_ts: bili.ok().and_then(|status| status.live_start_ts),
     }
@@ -2198,6 +2221,9 @@ async fn read_end_live_states(
 /// Bilibili's `live_start_ts` instead of paying for a second status call.
 struct EndLiveStates {
     current_is_live: bool,
+    /// The source positively said it is not live, rather than being unreadable
+    /// or taken as ended from the loop's own refetch miss.
+    source_answered_offline: bool,
     bili_is_live: bool,
     bili_live_start_ts: Option<i64>,
 }
@@ -2456,12 +2482,22 @@ async fn run_push_loop(
         // source live: no new m3u8. Same signal as the page's 切换.
         let node_active = !cfg.cluster.enabled || cluster::local_monitoring_allowed(cfg);
         state.stream_end.on_push_ended(push_moving.moving);
+        let reading = refetch_source(source_client).await;
+        // A positive offline reading is the program ending even when a stop or
+        // restart arrives while the answer is in flight: the cancellation decides
+        // how this loop exits, not whether the end is remembered.
+        let offline = matches!(&reading, RefetchReading::Offline);
         let step = state.stream_end.on_refetch(
-            refetch_source(source_client).await,
+            reading,
             current_end_signals(session_generation, node_active),
             std::time::Instant::now(),
         );
         let outcome = interpret_refetch_step(step, stream_log);
+        // Only a source that answered offline is an end; having no client at
+        // all is not an answer.
+        if offline && source_client.is_some() {
+            remember_ended_program(selected_stream.platform, current_video_id);
+        }
         end_announce = outcome.end_announce;
         let RefetchOutcome {
             current_is_live,
@@ -3083,9 +3119,18 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
             // statement counts; a failed request reads as still live.
             let EndLiveStates {
                 current_is_live,
+                source_answered_offline,
                 bili_is_live,
                 bili_live_start_ts,
             } = read_end_live_states(&cfg, ffmpeg_loop_exit_reason, &source_client).await;
+            // The loop may have ended without the refetch inside it reaching a
+            // positive offline answer (it errored, or ffmpeg died first) and the
+            // read above is where the end is finally seen. Record it here too:
+            // this is the same first-hand evidence, and the next pass would
+            // otherwise re-select the program off a listing that still lags.
+            if source_answered_offline {
+                remember_ended_program(selected_stream.platform, current_video_id.as_deref());
+            }
 
             let action = end_action(
                 ffmpeg_loop_exit_reason,

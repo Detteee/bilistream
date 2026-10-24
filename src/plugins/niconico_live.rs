@@ -163,6 +163,11 @@ fn with_state<T>(f: impl FnOnce(&mut PollState) -> T) -> T {
     f(&mut guard)
 }
 
+/// The status a listing stands for right now, an ended program refused.
+fn status_now(listing: &ChannelLiveListing) -> SourceStatus {
+    super::niconico_ended::refuse_ended(status_from_listing(listing))
+}
+
 fn wake_monitor(channel_id: &str) {
     let mut guard = MONITOR_WAKES.lock().unwrap_or_else(|e| e.into_inner());
     guard
@@ -383,13 +388,15 @@ pub async fn monitor_status(
 ) -> Result<SourceStatus, Box<dyn std::error::Error>> {
     let id = niconico_channel_id_of(&cfg.channel_id);
     if id.is_empty() {
+        // Without a channel the plugin answers from its pinned program, already
+        // refusing the ones this process watched end.
         return super::niconico::get_niconico_status(cfg).await;
     }
     let now = Instant::now();
     let now_local = Local::now();
     if !force {
         if let Some(listing) = with_state(|state| listing_if_fresh(state, &id, now, now_local)) {
-            return Ok(status_from_listing(&listing));
+            return Ok(status_now(&listing));
         }
     }
     with_state(|state| {
@@ -410,7 +417,7 @@ pub async fn monitor_status(
             if changed {
                 crate::webui::stream_list::wake();
             }
-            Ok(status_from_listing(&listing))
+            Ok(status_now(&listing))
         }
         Err(e) => {
             let stale = with_state(|state| {
@@ -418,7 +425,7 @@ pub async fn monitor_status(
                 state.answers.listings.get(&id).cloned()
             });
             match stale {
-                Some(listing) => Ok(status_from_listing(&listing)),
+                Some(listing) => Ok(status_now(&listing)),
                 None => Err(e),
             }
         }
@@ -499,6 +506,20 @@ async fn poll_pass(cfg: &Config) {
     }
 }
 
+/// The answers a list may show: an ended program is not a live card, however
+/// long its listing still says 放送中.
+fn withhold_ended(answers: &Answers) -> Answers {
+    let mut answers = answers.clone();
+    for listing in answers.listings.values_mut() {
+        if let ChannelLiveListing::OnAir(program) = listing {
+            if super::niconico_ended::is_ended(&program.live_id) {
+                *listing = ChannelLiveListing::Idle;
+            }
+        }
+    }
+    answers
+}
+
 /// The list's items corrected by the listings, or as they are when no listing
 /// has answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
@@ -507,7 +528,7 @@ pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
         let fresh = state
             .answered_at
             .is_some_and(|at| now.saturating_duration_since(at) < FRESH_FOR);
-        fresh.then(|| state.answers.clone())
+        fresh.then(|| withhold_ended(&state.answers))
     });
     match answers {
         Some(answers) => apply(items, &answers),
@@ -1207,5 +1228,45 @@ mod tests {
         assert!(adopted);
         assert_eq!(state.last_attempt.get("vspo"), Some(&t0));
         assert_eq!(state.last_attempt.get("ch2"), Some(&later));
+    }
+
+    /// The listings lag the end by minutes: a program this process watched end
+    /// is not live even while its listing still says 放送中, and the channel's
+    /// next program is.
+    #[test]
+    fn an_ended_program_is_not_live_while_the_page_still_says_on_air() {
+        crate::plugins::niconico_ended::note_ended("lv7001");
+
+        let ended = ChannelLiveListing::OnAir(program("lv7001", "ended", true));
+        assert!(!status_now(&ended).is_live, "an ended program is not live");
+
+        let next = ChannelLiveListing::OnAir(program("lv7002", "next", true));
+        assert!(
+            status_now(&next).is_live,
+            "a different program on the same channel is live"
+        );
+    }
+
+    /// The lists must not show an ended program as a live card.
+    #[test]
+    fn an_ended_program_is_dropped_from_the_lists() {
+        crate::plugins::niconico_ended::note_ended("lv7003");
+        let answers = answers(ChannelLiveListing::OnAir(program("lv7003", "ended", true)));
+        let live = vec![item(
+            "lv7003",
+            "live",
+            Some("https://live.nicovideo.jp/watch/lv7003"),
+        )];
+        assert_eq!(
+            apply(live.clone(), &answers).len(),
+            1,
+            "a live listing stands in the lists"
+        );
+
+        let shown = withhold_ended(&answers);
+        assert!(
+            apply(live, &shown).is_empty(),
+            "an ended program is not a live card"
+        );
     }
 }

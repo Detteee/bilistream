@@ -473,8 +473,23 @@ struct EmbeddedWatchData {
     program: Option<EmbeddedProgram>,
 }
 
+/// What the program page says about one broadcast.
+///
+/// The channel listing keeps an ended program in 放送中 for minutes; the program
+/// page carries the broadcast's own status and does not lag. Only an explicit
+/// ended/released status may end a restream — a page that does not say in terms
+/// this build knows must leave the listing's answer alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramLive {
+    OnAir,
+    Ended,
+    Unknown,
+}
+
 #[derive(Debug, Deserialize)]
 struct EmbeddedProgram {
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     thumbnail: Option<EmbeddedThumbnail>,
 }
@@ -528,11 +543,24 @@ pub(crate) fn parse_niconico_cover_thumbnail_url(html: &str) -> Option<String> {
     thumbnail_from_embedded_data(html).or_else(|| thumbnail_from_og_image(html))
 }
 
-fn thumbnail_from_embedded_data(html: &str) -> Option<String> {
+fn embedded_watch_data(html: &str) -> Option<EmbeddedWatchData> {
     let props = regex_first(&EMBEDDED_DATA_PROPS, html)
         .or_else(|| regex_first(&EMBEDDED_DATA_PROPS_ALT, html))?;
-    let data: EmbeddedWatchData = serde_json::from_str(&html_unescape(&props)).ok()?;
-    let huge = data.program?.thumbnail?.huge?;
+    serde_json::from_str(&html_unescape(&props)).ok()
+}
+
+/// `program.status` from the watch page's embedded data.
+fn program_live_from_embedded_data(html: &str) -> ProgramLive {
+    let status = embedded_watch_data(html).and_then(|data| data.program?.status);
+    match status.as_deref() {
+        Some("ON_AIR") => ProgramLive::OnAir,
+        Some("ENDED" | "RELEASED") => ProgramLive::Ended,
+        _ => ProgramLive::Unknown,
+    }
+}
+
+fn thumbnail_from_embedded_data(html: &str) -> Option<String> {
+    let huge = embedded_watch_data(html)?.program?.thumbnail?.huge?;
     [huge.s640x360, huge.s1280x720, huge.s1920x1080]
         .into_iter()
         .find_map(|url| url.as_deref().and_then(bili_ready_listing_url))
@@ -544,6 +572,16 @@ fn thumbnail_from_og_image(html: &str) -> Option<String> {
         .and_then(|url| bili_ready_listing_url(&url))
 }
 
+async fn fetch_watch_page(live_id: &str, proxy: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let request = niconico_page_request(&watch_url(live_id), proxy)?;
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(format!("Niconico watch page HTTP {}", response.status()).into());
+    }
+    let bytes = super::http::response_bytes_limited(response, 8 * 1024 * 1024).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub async fn niconico_cover_thumbnail_url(
     live_id: &str,
     proxy: Option<&str>,
@@ -552,14 +590,33 @@ pub async fn niconico_cover_thumbnail_url(
     if live_id.is_empty() {
         return Ok(None);
     }
-    let request = niconico_page_request(&watch_url(&live_id), proxy)?;
-    let response = request.send().await?;
-    if !response.status().is_success() {
-        return Err(format!("Niconico watch page HTTP {}", response.status()).into());
-    }
-    let bytes = super::http::response_bytes_limited(response, 8 * 1024 * 1024).await?;
-    let html = String::from_utf8_lossy(&bytes);
+    let html = fetch_watch_page(&live_id, proxy).await?;
     Ok(parse_niconico_cover_thumbnail_url(&html))
+}
+
+/// Whether the program page says this broadcast is over, when the channel
+/// listing still calls it 放送中.
+///
+/// Only the strict path asks: it runs once ffmpeg has died, which is the one
+/// moment a lagging listing can restart a finished broadcast. A refused or
+/// unreadable page keeps the listing's answer — the channel page is the
+/// primary signal and nothing here may end a live restream on a guess.
+async fn program_page_has_ended(live_id: &str, cfg: &NiconicoConfig) -> bool {
+    let live_id = normalize_live_id(live_id);
+    if live_id.is_empty() {
+        return false;
+    }
+    match fetch_watch_page(&live_id, cfg.proxy.as_deref()).await {
+        Ok(html) if program_live_from_embedded_data(&html) == ProgramLive::Ended => {
+            tracing::info!("Niconico 节目 {} 在节目页已结束，频道页仍报在播", live_id);
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            tracing::debug!("Niconico 节目页查询失败，沿用频道页结论：{}", e);
+            false
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,38 +647,49 @@ async fn get_niconico_status_mode(
     cfg: &NiconicoConfig,
     strict: bool,
 ) -> Result<SourceStatus, Box<dyn Error>> {
+    let status = read_status(cfg, strict).await?;
+    Ok(super::niconico_ended::refuse_ended(status))
+}
+
+/// The status each source branch reports, before an ended program is refused:
+/// both the channel listing and the streamlink fallback lag a program's end.
+async fn read_status(cfg: &NiconicoConfig, strict: bool) -> Result<SourceStatus, Box<dyn Error>> {
     let channel_id = niconico_channel_id(cfg);
     if !channel_id.is_empty() {
-        return match fetch_channel_listing(&channel_id, cfg.proxy.as_deref(), strict).await {
-            Ok(ChannelLiveListing::OnAir(program)) => Ok(SourceStatus {
-                is_live: true,
-                topic: None,
-                title: program.title,
-                m3u8_url: Some(watch_url(&program.live_id)),
-                start_time: None,
-                video_id: Some(program.live_id),
-            }),
-            Ok(ChannelLiveListing::Scheduled(program)) => Ok(SourceStatus {
-                is_live: false,
-                topic: None,
-                title: program.title,
-                m3u8_url: Some(watch_url(&program.live_id)),
-                start_time: program.start_at,
-                video_id: Some(program.live_id),
-            }),
-            Ok(ChannelLiveListing::Idle) => Ok(SourceStatus {
-                is_live: false,
-                topic: None,
-                title: None,
-                m3u8_url: None,
-                start_time: None,
-                video_id: None,
-            }),
+        // The error is dropped before the program-page await below: a
+        // `Box<dyn Error>` held across an await is not `Send`.
+        let listing = match fetch_channel_listing(&channel_id, cfg.proxy.as_deref(), strict).await {
+            Ok(listing) => listing,
             Err(e) => {
                 tracing::warn!("Niconico 频道直播页查询失败：{}", e);
-                Err(e)
+                return Err(e);
             }
         };
+        let program = match listing {
+            ChannelLiveListing::OnAir(program) => program,
+            ChannelLiveListing::Scheduled(program) => {
+                return Ok(SourceStatus {
+                    is_live: false,
+                    topic: None,
+                    title: program.title,
+                    m3u8_url: Some(watch_url(&program.live_id)),
+                    start_time: program.start_at,
+                    video_id: Some(program.live_id),
+                });
+            }
+            ChannelLiveListing::Idle => return Ok(SourceStatus::OFFLINE),
+        };
+        if strict && program_page_has_ended(&program.live_id, cfg).await {
+            return Ok(SourceStatus::OFFLINE);
+        }
+        return Ok(SourceStatus {
+            is_live: true,
+            topic: None,
+            title: program.title,
+            m3u8_url: Some(watch_url(&program.live_id)),
+            start_time: None,
+            video_id: Some(program.live_id),
+        });
     }
 
     let live_id = normalize_live_id(&cfg.live_id);
@@ -1025,6 +1093,51 @@ mod tests {
         assert_eq!(
             parse_niconico_cover_thumbnail_url(&html).as_deref(),
             Some("https://listing-thumbnail.live.nicovideo.jp?image=prod-lv1/t.jpg&w=640&h=360")
+        );
+    }
+
+    fn escaped_program(status: &str) -> String {
+        format!(
+            r#"<script id="embedded-data" data-props="{{&quot;program&quot;:{{&quot;status&quot;:&quot;{status}&quot;,&quot;title&quot;:&quot;t&quot;}}}}"></script>"#
+        )
+    }
+
+    /// The channel listing lags the end; the program page carries the
+    /// broadcast's own status and is what the strict refetch asks.
+    #[test]
+    fn the_program_page_tells_an_ended_broadcast_from_a_live_one() {
+        assert_eq!(
+            program_live_from_embedded_data(&escaped_program("ON_AIR")),
+            ProgramLive::OnAir
+        );
+        for ended in ["ENDED", "RELEASED"] {
+            assert_eq!(
+                program_live_from_embedded_data(&escaped_program(ended)),
+                ProgramLive::Ended,
+                "{ended} is over"
+            );
+        }
+    }
+
+    /// A page that will not say, or says something this build does not know,
+    /// must never end a live restream.
+    #[test]
+    fn an_unreadable_program_page_never_ends_a_broadcast() {
+        assert_eq!(program_live_from_embedded_data(""), ProgramLive::Unknown);
+        assert_eq!(
+            program_live_from_embedded_data("<html><body>Service Unavailable</body></html>"),
+            ProgramLive::Unknown
+        );
+        assert_eq!(
+            program_live_from_embedded_data(&escaped_program("UPCOMING")),
+            ProgramLive::Unknown
+        );
+        assert_eq!(
+            program_live_from_embedded_data(
+                r#"<script id="embedded-data" data-props="{&quot;program&quot;:{&quot;title&quot;:&quot;x&quot;}}"></script>"#
+            ),
+            ProgramLive::Unknown,
+            "no status at all is not an end"
         );
     }
 
