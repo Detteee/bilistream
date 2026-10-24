@@ -3684,9 +3684,13 @@ html.light-theme .analytics {
 
 /* Per-channel relay status strip (Uptime Kuma HeartbeatBar). */
 .analytics .analytics-strips { display: grid; gap: var(--sp-3); list-style: none; }
+/* The aggregate row and the channel rows are one three-column grid, so a cell
+   means the same interval in both and the edges match; the variable is the only
+   place that grid is written down, so the two can never drift apart (m01724). */
+.analytics .analytics-strip-panel { --strip-columns: minmax(0, 12rem) minmax(0, 1fr) 6.5rem; }
 .analytics .analytics-strip-row {
   display: grid;
-  grid-template-columns: minmax(0, 12rem) minmax(0, 1fr) 6.5rem;
+  grid-template-columns: var(--strip-columns);
   align-items: center;
   gap: var(--sp-3);
   font-size: var(--fs-sm);
@@ -3713,15 +3717,17 @@ html.light-theme .analytics {
    bounded scroll box belongs to the detail list only. */
 .analytics .analytics-strip-panel .panel__body { padding-block: var(--sp-3); }
 .analytics .analytics-strip-summary {
-  display: flex;
+  /* The channel row's grid, from the one variable that defines it. */
+  display: grid;
+  grid-template-columns: var(--strip-columns);
   align-items: center;
   gap: var(--sp-3);
   margin: 0;
   padding: 0;
   border: 0;
 }
-.analytics .analytics-strip--summary { flex: 1 1 auto; height: 18px; }
-.analytics .analytics-strip-count { flex: none; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.analytics .analytics-strip--summary { min-width: 0; height: 18px; }
+.analytics .analytics-strip-count { min-width: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .analytics .analytics-strip-detail { display: block; }
 
 /* 时长与排行: one share view per grouping (ring by default, treemap on the

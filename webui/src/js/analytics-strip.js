@@ -10,12 +10,12 @@ import { formatCount, stripStateLabel } from './analytics-format.js';
 // grid, so a cell index means the same interval in both strips.
 export const STRIP_CELLS = 48;
 
-// Aggregate precedence: a cell is 在播 as soon as any channel is live in it
-// (R2), otherwise the worst thing that happened there is its colour; with no
-// traffic the cell stays idle, and with no coverage at all it is 未记录. The
-// per-channel strip ranks fail above live because a cell is one channel's
-// worst moment; this one is the panel's overall mood.
-const RANK = Object.freeze({ gap: 1, idle: 2, warn: 3, fail: 4, live: 5 });
+// Aggregate precedence: like a per-channel cell, the WORST thing that happened
+// in the cell is its colour — a reconnect or an interruption must stay visible
+// even while other channels are live, or the one-line strip hides exactly the
+// blocks the reader is comparing it against (m01724). live only colours a cell
+// the traffic otherwise leaves quiet; idle and 未记录 keep their own meanings.
+const RANK = Object.freeze({ gap: 1, idle: 2, live: 3, warn: 4, fail: 5 });
 
 // `rows` is [{ name, cells }] with cells from stripCells(). Each aggregate cell
 // keeps the per-channel cell's start/end, so a summary run can open the same

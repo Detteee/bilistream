@@ -420,6 +420,18 @@ function applyStripToggle() {
   toggle.hidden = !detail;
   toggle.setAttribute('aria-expanded', String(open));
   toggle.textContent = toggleLabel(open);
+  syncStripGutter();
+}
+// The detail list scrolls, so its box is narrower than the summary row by the
+// scrollbar — read that width back instead of guessing a gutter, or the
+// aggregate cells drift from the ones underneath at the right edge (m01724).
+// A collapsed detail has no box at all, which correctly reads as zero.
+function syncStripGutter() {
+  const body = bodyOf('strip');
+  const scroll = body?.querySelector('.analytics-strip-scroll');
+  const summaryRow = body?.querySelector('.analytics-strip-summary');
+  if (!scroll || !summaryRow) return;
+  summaryRow.style.paddingInlineEnd = `${Math.max(0, scroll.offsetWidth - scroll.clientWidth)}px`;
 }
 function renderStrips(sessions, r, coverageFrom) {
   // Same 场次 and same coverage: the strip (and its scroll position) stays (R3).
@@ -489,8 +501,12 @@ function renderStrips(sessions, r, coverageFrom) {
     const hit = aggregateHit(rows, run, r.to);
     aggregate.append(stripSeg(hit?.group, run, r, hit?.session, aggregateRunNote(rows, run)));
   }
+  // The summary row wears the channel row's own grid — count where a channel
+  // name goes, the 6.5rem column left empty — so every aggregate cell sits
+  // above the same interval in the channel strips below: a shorter strip could
+  // not be compared with them (m01724).
   const summaryRow = el('div', 'analytics-strip-summary');
-  summaryRow.append(aggregate, el('span', 'analytics-strip-count', summary.text));
+  summaryRow.append(el('span', 'analytics-strip-count', summary.text), aggregate);
   // The bounded scroll box — with its one tab stop and its own name — belongs
   // to the detail list only; the summary row never scrolls (R2).
   const previous = bodyOf('strip')?.querySelector('.analytics-strip-scroll');
@@ -518,6 +534,7 @@ function renderStrips(sessions, r, coverageFrom) {
   const fig = el('figure', 'analytics-chart');
   fig.append(summaryRow, detail);
   setBody('strip', fig);
+  syncStripGutter();
   // Every paint recreates the detail: put the reader back where they were
   // (R3). scroll-behavior: smooth would animate the restore, so pin it first.
   if (scrollTop) {

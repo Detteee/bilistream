@@ -180,7 +180,7 @@
 }
 /* R2 ≤700: strip rows put name+summary on one line, strip below. */
 @media (max-width: 700px) {
-  .analytics .analytics-strip-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .analytics .analytics-strip-panel { --strip-columns: minmax(0, 1fr) auto; }
   .analytics .analytics-strip { grid-column: 1 / -1; grid-row: 2; }
   .analytics .analytics-event { grid-template-columns: auto minmax(0, 1fr) auto; }
   .analytics .analytics-event time { grid-column: 1 / -1; }

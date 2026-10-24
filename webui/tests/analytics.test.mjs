@@ -850,7 +850,19 @@ test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cell
   assert.match(view, /const cells = aggregateCells\(rows, STRIP_CELLS\);/);
   assert.match(view, /const quiet = rows\.filter\(row => !row\.cells\.some\(cell => cell\.state === 'live'\)\)\.length;/);
   assert.match(view, /const summary = summaryText\(rows\.length, quiet\);/);
-  assert.match(view, /el\('span', 'analytics-strip-count', summary\.text\)/);
+  // The count sits in the name column and the strip in the same grid slot as the
+  // channel strips, so the aggregate blocks line up with the rows below (m01724).
+  assert.match(view, /summaryRow\.append\(el\('span', 'analytics-strip-count', summary\.text\), aggregate\);/);
+  assert.match(styles, /\.analytics \.analytics-strip-panel \{ --strip-columns: minmax\(0, 12rem\) minmax\(0, 1fr\) 6\.5rem; \}/, '两条共用一套列宽');
+  assert.match(styles, /\.analytics \.analytics-strip-row \{[\s\S]*?grid-template-columns: var\(--strip-columns\);/, '频道条用这套列宽');
+  assert.match(styles, /\.analytics \.analytics-strip-summary \{[\s\S]*?grid-template-columns: var\(--strip-columns\);/, '汇总条用同一套列宽');
+  assert.match(styles, /\.analytics \.analytics-strip--summary \{ min-width: 0; height: 18px; \}/, '汇总条只留自己的高度');
+  assert.match(responsive, /\.analytics \.analytics-strip-panel \{ --strip-columns: minmax\(0, 1fr\) auto; \}/, '窄屏两列时两条也一起换');
+  // The detail list scrolls, so its box is narrower than the summary row by the
+  // scrollbar; the row reads that width back instead of guessing a gutter.
+  assert.match(view, /function syncStripGutter\(\) \{/);
+  assert.match(view, /summaryRow\.style\.paddingInlineEnd = `\$\{Math\.max\(0, scroll\.offsetWidth - scroll\.clientWidth\)\}px`;/);
+  assert.match(view, /setBody\('strip', fig\);\n  syncStripGutter\(\);/, '一次绘制之后就要对齐格宽');
   assert.match(view, /aggregate\.setAttribute\('aria-label', summary\.label\);/);
   assert.match(view, /for \(const run of stripRuns\(cells\)\) \{\n    const hit = aggregateHit\(rows, run, r\.to\);/);
   assert.match(view, /aggregate\.append\(stripSeg\(hit\?\.group, run, r, hit\?\.session, aggregateRunNote\(rows, run\)\)\);/);
@@ -894,7 +906,7 @@ test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cell
   assert.match(styles, /\.analytics \.analytics-strip-seg \{ flex: 1 1 0; min-width: 2px; border-radius: 2px; background: var\(--surface-4\); \}/);
   assert.match(styles, /\.analytics \.analytics-strip-seg\[data-state="gap"\] \{/);
   assert.match(styles, /\.analytics \.analytics-legend \.analytics-strip-seg \{ flex: 0 0 10px; height: 10px; \}/);
-  assert.match(styles, /\.analytics \.analytics-strip--summary \{ flex: 1 1 auto; height: 18px; \}/);
+  assert.match(styles, /\.analytics \.analytics-strip--summary \{ min-width: 0; height: 18px; \}/);
   assert.match(styles, /\.analytics \.analytics-strip-panel \.panel__body \{ padding-block: var\(--sp-3\); \}/);
   // The old per-cell class is gone from every module this panel owns.
   const legacyCell = ['analytics', 'strip', 'cell'].join('-');

@@ -8,7 +8,7 @@ const row = (name, states) => ({
   cells: states.map((state, i) => ({ state, start: i * 100, end: (i + 1) * 100 })),
 });
 
-test('aggregateCells: 任一频道在播即为在播，否则取最严重的异常', () => {
+test('aggregateCells: 一格取全频道最严重的状态，异常不被在播掩盖', () => {
   const rows = [
     row('甲', ['live', 'fail', 'idle', 'gap']),
     row('乙', ['idle', 'warn', 'idle', 'gap']),
@@ -16,12 +16,23 @@ test('aggregateCells: 任一频道在播即为在播，否则取最严重的异�
   ];
   const out = aggregateCells(rows, 4);
   assert.equal(out.length, 4);
-  assert.deepEqual(out.map(c => c.state), ['live', 'live', 'idle', 'gap']);
+  assert.deepEqual(out.map(c => c.state), ['fail', 'fail', 'idle', 'gap']);
   assert.deepEqual(out.map(c => c.live), [1, 1, 0, 0]);
   assert.deepEqual(out.map(c => c.trouble), [1, 2, 0, 0]);
   // the aggregate keeps the per-channel cell's range, so a hit can be resolved
   assert.equal(out[1].start, 100);
   assert.equal(out[1].end, 200);
+});
+
+// The one-line strip is read against the channel strips below it: if 在播 won a
+// shared cell, every reconnect that happens while other channels are live would
+// disappear from the summary (m01724).
+test('aggregateCells: 同格的在播不会吞掉重连/中断', () => {
+  const state = rows => aggregateCells(rows, 1)[0].state;
+  assert.equal(state([row('甲', ['live']), row('乙', ['warn'])]), 'warn', '一次重连要在汇总行上看得见');
+  assert.equal(state([row('甲', ['live']), row('乙', ['fail'])]), 'fail', '一次中断优先于在播');
+  assert.equal(state([row('甲', ['live']), row('乙', ['idle'])]), 'live', '安静的格才由在播上色');
+  assert.equal(state([row('甲', ['warn']), row('乙', ['fail'])]), 'fail', '两害相权取其重');
 });
 
 test('aggregateCells: 异常状态优先于空闲，计数与格数一致', () => {
