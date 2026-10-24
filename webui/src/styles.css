@@ -3371,6 +3371,9 @@ html.light-theme .analytics {
   border-radius: 3px;
   background: hsla(266, 63%, 26%, 1);
   background: linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
+  background: -moz-linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
+  background: -webkit-linear-gradient(90deg, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
+  filter: progid: DXImageTransform.Microsoft.gradient( startColorstr="#3e196e", endColorstr="#d46c76", GradientType=1 );
 }
 .analytics .analytics-heat[data-fail] { box-shadow: inset 0 0 0 2px var(--danger); }
 .analytics .analytics-heat[data-gap] {
