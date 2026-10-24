@@ -1023,11 +1023,39 @@ export function bandRange(from, to, bbox, toPos) {
   return Number.isFinite(left) && Number.isFinite(right) && left < right ? { left, right } : null;
 }
 
-/** Area label: the backend name wins, otherwise the canonical fallback. */
+/** Share key of the merged bucket for 分区 ids the catalogue never resolved,
+ *  mirrored by the backend's `unknown-ids` area row. */
+export const UNKNOWN_AREA_BUCKET = 'unknown-ids';
+
+/** Area label: the backend name wins, otherwise the canonical fallback.
+ *  A session with no recorded 分区 reads `未记录分区`, never `未知分区`: the two
+ *  mean different things (nothing recorded vs. an id the catalogue misses). */
 export function areaLabel(areaV2, resolved) {
   if (resolved) return resolved;
+  if (areaV2 === UNKNOWN_AREA_BUCKET) return '未知分区';
   if (areaV2 != null && areaV2 !== '' && Number.isFinite(Number(areaV2))) return `未知分区 (${areaV2})`;
-  return '未知分区';
+  return '未记录分区';
+}
+
+/** Why an area key would not resolve. Call it only for keys the summary has no
+ *  label for: a resolved id needs no explanation, so the caller gates on that. */
+export function areaLabelTip(key) {
+  if (key === UNKNOWN_AREA_BUCKET) return '多个分区不在分区目录中，已合并为一行';
+  if (key === 'unknown' || key == null || key === '') return '这次转播没有记录分区';
+  return Number.isFinite(Number(key)) ? '该分区不在分区目录中，可在设置里补充' : '';
+}
+
+/** Fold one session's 分区 key into its column bucket.
+ *
+ *  The range summary is the authority on which ids resolved, so an id it does
+ *  not list shares the single `未知分区（N 个）` row instead of printing one bar
+ *  per unresolvable id. Without a summary every id keeps its own row. */
+export function areaBucketKey(key, known) {
+  const raw = key == null ? '' : String(key);
+  if (!raw || raw === 'unknown') return 'unknown';
+  if (raw === UNKNOWN_AREA_BUCKET) return UNKNOWN_AREA_BUCKET;
+  if (!(known instanceof Set) || !known.size) return raw;
+  return known.has(raw) ? raw : UNKNOWN_AREA_BUCKET;
 }
 
 // ---------------------------------------------------------------------------

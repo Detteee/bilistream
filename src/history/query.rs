@@ -814,7 +814,9 @@ fn item(
 }
 
 pub(crate) fn sessions(conn: &Connection, q: &Query, now: i64) -> rusqlite::Result<SessionsPage> {
-    let area_names = crate::plugins::area_names();
+    // Same dictionary as the share rows, so a session's 分区 name and the
+    // ranking's label can never disagree.
+    let area_names = crate::plugins::areas::display_area_names();
     if let Some(ids) = &q.id {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {SESSION_COLS} FROM sessions
@@ -1798,9 +1800,10 @@ fn relay_shares(
     to: i64,
     now: i64,
 ) -> (Vec<ShareParts>, Vec<ShareParts>) {
-    let areas = crate::plugins::area_names();
+    let areas = crate::plugins::areas::display_area_names();
     let mut channels: BTreeMap<String, ShareParts> = BTreeMap::new();
     let mut area_rows: BTreeMap<String, ShareParts> = BTreeMap::new();
+    let mut unknown_areas: BTreeSet<String> = BTreeSet::new();
     for s in list {
         let seconds = clip(s.started, s.ended.unwrap_or(now), from, to);
         if seconds <= 0 {
@@ -1826,16 +1829,12 @@ fn relay_shares(
                 );
             }
         }
-        let (key, label) = match s.area_v2 {
-            Some(id) => (
-                id.to_string(),
-                areas
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| format!("未知分区 ({id})")),
-            ),
-            None => ("unknown".to_string(), "未知分区".to_string()),
-        };
+        let (key, label) = area_share_identity(s.area_v2, &areas);
+        if key == "unknown-ids" {
+            if let Some(id) = s.area_v2 {
+                unknown_areas.insert(id.to_string());
+            }
+        }
         match area_rows.get_mut(&key) {
             Some(row) => row.seconds += seconds,
             None => {
@@ -1851,10 +1850,36 @@ fn relay_shares(
             }
         }
     }
+    if let Some(row) = area_rows.get_mut("unknown-ids") {
+        row.label = unknown_area_label(unknown_areas.len());
+    }
     (
         channels.into_values().collect(),
         area_rows.into_values().collect(),
     )
+}
+
+/// Label of the merged bucket of 分区 ids missing from `areas.json`.
+fn unknown_area_label(count: usize) -> String {
+    format!("未知分区（{count} 个）")
+}
+
+/// Share key and label for one 分区.
+///
+/// The catalogue is `areas.json` plus Bilibili's official list, so an id it
+/// does not cover comes from outside the catalogue: every such id folds into
+/// one `unknown-ids` row whose label is added once the id count is known. With
+/// no catalogue at all (a fresh install, tests) the id still prints itself,
+/// which is more useful than a single opaque row.
+fn area_share_identity(area_v2: Option<u64>, areas: &BTreeMap<u64, String>) -> (String, String) {
+    match area_v2 {
+        Some(id) => match areas.get(&id) {
+            Some(name) => (id.to_string(), name.clone()),
+            None if areas.is_empty() => (id.to_string(), format!("未知分区 ({id})")),
+            None => ("unknown-ids".to_string(), String::new()),
+        },
+        None => ("unknown".to_string(), "未记录分区".to_string()),
+    }
 }
 
 /// Channel share key, mirrored by `channelShareKey` in `analytics-format.js`.

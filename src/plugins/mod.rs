@@ -1,3 +1,4 @@
+pub mod areas;
 pub mod banned_keywords;
 pub mod bilibili;
 pub mod danmaku;

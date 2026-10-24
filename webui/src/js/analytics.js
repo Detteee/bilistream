@@ -17,7 +17,7 @@ import {
   expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
-  channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
+  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange,
   channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
@@ -531,6 +531,9 @@ function renderDurationRank(r) {
   $('analytics-duration-rank-sub').textContent = sub.length ? `本范围 ${sub.join(' · ')}` : '暂无时长记录';
 
   const labels = shareLabels(summary, broadcasts);
+  // The summary lists exactly the 分区 the catalogue resolved, so it decides
+  // which ids keep their own row and which share the merged bucket.
+  const areaKnown = new Set((summary?.area_shares || []).map(row => String(row.key)));
   const children = [];
   if (channels.length || areas.length) {
     const shares = el('div', 'analytics-shares');
@@ -540,9 +543,9 @@ function renderDurationRank(r) {
   if (broadcasts.length) {
     children.push(
       // 转播时长 first: it is the headline metric and every value is exact.
-      activitySection('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', formatHours),
-      activitySection('弹幕排行', 'danmu', '条', broadcasts, labels, r, 'brand'),
-      activitySection('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'),
+      activitySection('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', { fmt: formatHours, areaKnown }),
+      activitySection('弹幕排行', 'danmu', '条', broadcasts, labels, r, 'brand', { areaKnown }),
+      activitySection('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal', { areaKnown }),
     );
   }
   setBody('duration-rank', ...children);
@@ -697,12 +700,14 @@ function shareTile(tile, i) {
 // (channel columns only), then gradient heatbars; a hatched bar means the value
 // was apportioned. Area columns have no avatar source, so they stay a ranked
 // list with the same tier colours on the top badges (R8/R9) ----
-function activitySection(title, field, unit, broadcasts, labels, r, tone, fmt = null) {
+function activitySection(title, field, unit, broadcasts, labels, r, tone, { fmt = null, areaKnown = null } = {}) {
   const section = el('section', 'analytics-activity');
   const head = el('div', 'analytics-activity-head');
   head.append(el('h3', 'analytics-share-title', title), el('span', 'analytics-note', '占比为该列合计 · ≈ 与斜纹为按转播时长分摊'));
   const channelKeys = segment => channelRankKey(segmentFirst(segment));
-  const areaKeys = segment => areaShareKey(segmentFirst(segment));
+  // 分区 ids the catalogue never resolved fold into one bucket, exactly like the
+  // backend's `unknown-ids` share row, so the list cannot grow one bar per id.
+  const areaKeys = segment => areaBucketKey(areaShareKey(segmentFirst(segment)), areaKnown);
   // `field` is a session metric name for 弹幕/新增粉丝, or a whole rank builder
   // (转播时长 sums each segment's own clip, so nothing is apportioned).
   const rankOf = keyOf => (typeof field === 'function' ? field(broadcasts, keyOf, r) : activityRank(broadcasts, field, keyOf, r));
@@ -710,6 +715,13 @@ function activitySection(title, field, unit, broadcasts, labels, r, tone, fmt = 
   const channelRank = rankOf(channelKeys);
   const areaRank = rankOf(areaKeys);
   const areaLabelOf = key => labels.get(key) || areaLabel(key);
+  // Only a fallback label needs explaining: a real 分区 name does not. The
+  // summary's own fallback rows (未知分区（N 个）, 未记录分区) qualify too.
+  const areaTipOf = key => {
+    const label = labels.get(key);
+    if (label && !/^未知分区|^未记录分区/.test(label)) return '';
+    return areaLabelTip(key);
+  };
   // A column that has no rows is not rendered at all: the surviving column takes
   // the full width instead of standing next to an empty half (m03037).
   const channelRows = rankRows(channelRank, RANK_MAX);
@@ -724,13 +736,13 @@ function activitySection(title, field, unit, broadcasts, labels, r, tone, fmt = 
     grid.append(rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone, { photos: true, fmt, single: true }));
   } else if (!channelRows.length) {
     grid.dataset.single = '';
-    grid.append(rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, single: true }));
+    grid.append(rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, single: true, tipOf: areaTipOf }));
   } else {
     grid.append(
       rankBoard('按频道', channelRank, key => labels.get(key) || key, unit, tone, { photos: true, fmt }),
       // The 分区 list is capped by the channel column's own layout so the two
       // columns keep the same height (m03033).
-      rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, max: Math.min(RANK_MAX, channelRows.length) }),
+      rankBoard('按分区', areaRank, areaLabelOf, unit, tone, { photos: false, fmt, max: Math.min(RANK_MAX, channelRows.length), tipOf: areaTipOf }),
     );
   }
   section.append(head, grid);
@@ -742,7 +754,7 @@ function activitySection(title, field, unit, broadcasts, labels, r, tone, fmt = 
  *  otherwise the whole column stays a plain list, so no half-empty podium and
  *  no monogram-only pedestal ever shows. `single` marks the only column of a
  *  section, which centres its podium across the freed width. */
-function rankBoard(title, rank, labelOf, unit, tone, { photos = false, fmt = null, max = RANK_MAX, single = false } = {}) {
+function rankBoard(title, rank, labelOf, unit, tone, { photos = false, fmt = null, max = RANK_MAX, single = false, tipOf = null } = {}) {
   const rows = rankRows(rank, max);
   const column = el('div', 'analytics-rank-col');
   column.dataset.tone = tone;
@@ -759,7 +771,7 @@ function rankBoard(title, rank, labelOf, unit, tone, { photos = false, fmt = nul
   // list, for 分区 rows as well (m03033).
   const tiered = rows.length >= PODIUM_MAX;
   const podium = photos === true && tiered;
-  const ctx = { labelOf, share, unit, total, podium, photos, fmt, tiered };
+  const ctx = { labelOf, share, unit, total, podium, photos, fmt, tiered, tipOf };
   const listed = podium ? rows.slice(PODIUM_MAX) : rows;
   if (podium) {
     const board = el('ol', 'analytics-podium');
@@ -780,7 +792,7 @@ function rankBoard(title, rank, labelOf, unit, tone, { photos = false, fmt = nul
 }
 
 /** Visible value, share and accessible text for one ranked row. */
-function rankText(row, i, { labelOf, share, unit, total, fmt }) {
+function rankText(row, i, { labelOf, share, unit, total, fmt, tipOf = null }) {
   const name = labelOf(row.key);
   // 转播时长 reads in hours; 弹幕 / 新增粉丝 read as plain counts.
   const show = fmt || (v => formatCount(Math.round(v)));
@@ -794,7 +806,8 @@ function rankText(row, i, { labelOf, share, unit, total, fmt }) {
   const amount = value;
   const ratio = `${value} / ${show(total)} ${unit}`;
   const aria = `第 ${i + 1} 名 ${name}，${value} ${unit}，占 ${shareText}${row.estimated ? '，按转播时长分摊' : ''}`;
-  return { name, amount, pct, ratio, aria };
+  const tip = tipOf ? tipOf(row.key) : '';
+  return { name, amount, pct, ratio, aria, tip };
 }
 
 /** Avatar circle for one ranked channel: photo when the stream list knows the
@@ -847,7 +860,7 @@ function podiumSlot(row, i, ctx) {
   slot.dataset.tier = String(i + 1);
   if (row.estimated) slot.dataset.estimated = '';
   slot.setAttribute('aria-label', text.aria);
-  slot.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
+  slot.title = `${text.tip ? `${text.tip} · ` : ''}${text.name} · ${text.ratio} · 占 ${text.pct}`;
   const head = el('span', 'analytics-podium-head');
   head.append(rankAvatar(text.name, row.key));
   const mark = el('span', 'analytics-podium-mark');
@@ -872,7 +885,7 @@ function rankItem(row, i, ctx) {
   // Without a podium the first three rows carry the tier colour instead (R8).
   if (!ctx.podium && ctx.tiered && i < PODIUM_MAX) item.dataset.tier = String(i + 1);
   item.setAttribute('aria-label', text.aria);
-  item.title = `${text.name} · ${text.ratio} · 占 ${text.pct}`;
+  item.title = `${text.tip ? `${text.tip} · ` : ''}${text.name} · ${text.ratio} · 占 ${text.pct}`;
   const bar = el('span', 'analytics-rank-bar');
   bar.setAttribute('aria-hidden', 'true');
   const fill = el('i', 'analytics-rank-fill');

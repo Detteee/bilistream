@@ -7,6 +7,7 @@ import {
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
   relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
   bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
+  UNKNOWN_AREA_BUCKET, areaBucketKey, areaLabelTip,
   holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from '../src/js/analytics-format.js';
@@ -583,15 +584,38 @@ test('bandRange clips the 场次 band into the plot box, else drops it', () => {
   assert.equal(bandRange(day + 3600, undefined, plan, () => NaN), null, 'a dead scale paints nothing');
 });
 
-test('areaLabel prefers the resolved name, then 未知分区 (id), then 未知分区', () => {
+test('areaLabel prefers the resolved name, then 未知分区 (id), then 未记录分区', () => {
   assert.equal(areaLabel(235, '其他单机'), '其他单机', 'a resolved area_name wins');
   assert.equal(areaLabel(235, ''), '未知分区 (235)', 'an empty resolved name is not a name');
   assert.equal(areaLabel(235, null), '未知分区 (235)');
   assert.equal(areaLabel('235'), '未知分区 (235)', 'a numeric string keeps the id');
-  assert.equal(areaLabel(null), '未知分区');
-  assert.equal(areaLabel(undefined), '未知分区');
-  assert.equal(areaLabel(''), '未知分区');
-  assert.equal(areaLabel('nope'), '未知分区', 'a non-numeric id has nothing to display');
+  assert.equal(areaLabel(null), '未记录分区', 'no id at all is a data gap, not an unknown area');
+  assert.equal(areaLabel(undefined), '未记录分区');
+  assert.equal(areaLabel(''), '未记录分区');
+  assert.equal(areaLabel('nope'), '未记录分区', 'a non-numeric id has nothing to display');
+  assert.equal(areaLabel(UNKNOWN_AREA_BUCKET), '未知分区', 'the merged bucket key reads as a group');
+});
+
+test('areaBucketKey folds every id the summary could not resolve into one row', () => {
+  const known = new Set(['235', '646', 'unknown']);
+  assert.equal(areaBucketKey('235', known), '235', 'a resolved id keeps its own row');
+  assert.equal(areaBucketKey(646, known), '646', 'a numeric id folds onto the same key');
+  assert.equal(areaBucketKey('999', known), UNKNOWN_AREA_BUCKET, 'an unresolvable id joins the bucket');
+  assert.equal(areaBucketKey('unknown', known), 'unknown', 'no recorded id stays its own row');
+  assert.equal(areaBucketKey(null, known), 'unknown');
+  assert.equal(areaBucketKey('', known), 'unknown');
+  assert.equal(areaBucketKey('999', new Set()), '999', 'without a summary nothing is folded');
+  assert.equal(areaBucketKey('999', null), '999');
+  assert.equal(areaBucketKey(UNKNOWN_AREA_BUCKET, known), UNKNOWN_AREA_BUCKET);
+});
+
+test('areaLabelTip explains an area key the summary could not label', () => {
+  assert.equal(areaLabelTip(UNKNOWN_AREA_BUCKET), '多个分区不在分区目录中，已合并为一行');
+  assert.equal(areaLabelTip('unknown'), '这次转播没有记录分区');
+  assert.equal(areaLabelTip(null), '这次转播没有记录分区');
+  assert.equal(areaLabelTip('999'), '该分区不在分区目录中，可在设置里补充');
+  assert.equal(areaLabelTip(235), '该分区不在分区目录中，可在设置里补充', 'a numeric id folds like its string form');
+  assert.equal(areaLabelTip('nope'), '', 'a non-numeric key is not an id');
 });
 
 // 10-23-analytics-compact-stable: the compact panels' text equivalents.

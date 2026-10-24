@@ -758,6 +758,15 @@ async fn handle_admitted(
         Ok(cfg) => cfg,
         Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "读取配置失败"),
     };
+    // 分区 labels for ids outside the curated `areas.json` come from Bilibili's
+    // official catalogue (see `plugins::areas`). The fetch is TTL-gated, so this
+    // only waits on the first request after a restart; a slow upstream must not
+    // hold the panel, hence the budget.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(2500),
+        crate::plugins::areas::refresh_official_area_names(),
+    )
+    .await;
     let peers = LivePeers { cfg: &cfg };
     match answer(
         &cfg,

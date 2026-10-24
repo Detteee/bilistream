@@ -56,6 +56,9 @@ pub(crate) async fn serve_prepared(
     let _cluster_worker = crate::cluster::start_cluster_worker();
     let _membership_worker = crate::cluster::membership::start_recovery_worker();
     let _public_supervisor = crate::webui::public::start_public_status_supervisor();
+    // Warm the official 分区 catalogue once at boot, so the first 统计 request
+    // finds the names already cached (see `plugins::areas`).
+    tokio::spawn(crate::plugins::areas::refresh_official_area_names());
     let app = build_app(state, auth);
 
     println!("\nWeb UI 服务已启动");

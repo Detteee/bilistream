@@ -592,9 +592,9 @@ test('统计 KPI row: 弹幕 and 新增粉丝 replace 平均恢复 and 开播场
   assert.match(view, /sub\.push\(`\$\{formatCount\(kpis\.sessions\)\} 场`\)/, '开播场次 is still reported by the 时长与排行 sub line');
 
   // One name for new followers everywhere it is read.
-  assert.match(view, /activitySection\('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal'\)/);
+  assert.match(view, /activitySection\('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal', \{ areaKnown \}\)/);
   // 转播时长 joins them as the headline leaderboard, in hours and all exact (m02939).
-  assert.match(view, /activitySection\('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', formatHours\)/);
+  assert.match(view, /activitySection\('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', \{ fmt: formatHours, areaKnown \}\)/);
   assert.doesNotMatch(view, /涨粉/, 'the old 涨粉 wording is gone from the view');
   assert.doesNotMatch(html, /涨粉/);
 });
@@ -614,7 +614,7 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /list\.setAttribute\('start', String\(first\)\)/);
   assert.match(view, /const rankOf = keyOf => \(typeof field === 'function' \? field\(broadcasts, keyOf, r\) : activityRank\(broadcasts, field, keyOf, r\)\);/);
   assert.match(view, /rankBoard\('按频道', channelRank, key => labels\.get\(key\) \|\| key, unit, tone, \{ photos: true, fmt \}\)/);
-  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, max: Math\.min\(RANK_MAX, channelRows\.length\) \}\)/);
+  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, max: Math\.min\(RANK_MAX, channelRows\.length\), tipOf: areaTipOf \}\)/);
   // 排行 ignores platforms: one channel is one competitor, shown without YT/TW (m02676).
   assert.match(view, /const channelKeys = segment => channelRankKey\(segmentFirst\(segment\)\);/);
   assert.match(view, /put\(channelRankKey\(s\), s\.channel_name \|\| s\.channel_id\);/);
@@ -676,7 +676,7 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   // and only from a real top three on (m03033).
   assert.match(view, /const tiered = rows\.length >= PODIUM_MAX;/);
   assert.match(view, /const podium = photos === true && tiered;/);
-  assert.match(view, /const ctx = \{ labelOf, share, unit, total, podium, photos, fmt, tiered \};/);
+  assert.match(view, /const ctx = \{ labelOf, share, unit, total, podium, photos, fmt, tiered, tipOf \};/);
   assert.match(view, /if \(!ctx\.podium && ctx\.tiered && i < PODIUM_MAX\) item\.dataset\.tier = String\(i \+ 1\);/);
   // A column with no rows is dropped and the survivor spans the width (m03037).
   assert.match(view, /const channelRows = rankRows\(channelRank, RANK_MAX\);/);
@@ -684,9 +684,9 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /if \(!channelRows\.length && !areaRows\.length\) \{/);
   assert.match(view, /grid\.dataset\.single = '';/);
   assert.match(view, /rankBoard\('按频道', channelRank, key => labels\.get\(key\) \|\| key, unit, tone, \{ photos: true, fmt, single: true \}\)/);
-  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, single: true \}\)/);
+  assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, single: true, tipOf: areaTipOf \}\)/);
   assert.match(view, /max: Math\.min\(RANK_MAX, channelRows\.length\)/, 'the 分区 list is capped by the channel layout');
-  assert.match(view, /function rankBoard\(title, rank, labelOf, unit, tone, \{ photos = false, fmt = null, max = RANK_MAX, single = false \} = \{\}\) \{/);
+  assert.match(view, /function rankBoard\(title, rank, labelOf, unit, tone, \{ photos = false, fmt = null, max = RANK_MAX, single = false, tipOf = null \} = \{\}\) \{/);
   assert.match(view, /const rows = rankRows\(rank, max\);/);
   assert.match(view, /if \(single\) column\.dataset\.single = '';/);
   assert.match(css, /\.analytics \.analytics-rank-grid\[data-single\] \{ grid-template-columns: minmax\(0, 1fr\); \}/);

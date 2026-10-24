@@ -187,12 +187,14 @@ function kpis(list, from, to) {
 
 // Range duration shares, mirroring `relay_shares()` in src/history/query.rs:
 // the same clipped overlap as kpis(), channel key `{platform}:{channel_id ||
-// channel_name}`, area key = area_v2 or `unknown`, label from area_name with
-// the canonical `未知分区 (id)` / `未知分区` fallback. Σ channel seconds and
+// channel_name}`, area key = area_v2 or `unknown`. A session with no 分区 is
+// `未记录分区`; every id the curated catalogue never learned folds into the one
+// `未知分区（N 个）` row, exactly like the backend. Σ channel seconds and
 // Σ area seconds both equal kpis.live_secs for the same range.
 function relayShares(list, from, to) {
   const channels = new Map();
   const areas = new Map();
+  const unknownIds = new Set();
   for (const s of list) {
     const seconds = Math.max(0, Math.min(to, s.ended_at ?? to) - Math.max(from, s.started_at));
     if (seconds <= 0) continue;
@@ -200,11 +202,24 @@ function relayShares(list, from, to) {
     const channel = channels.get(ck);
     if (channel) channel.seconds += seconds;
     else channels.set(ck, { key: ck, label: s.channel_name || s.channel_id, platform: s.platform, seconds });
-    const ak = s.area_v2 != null ? String(s.area_v2) : 'unknown';
+    let ak;
+    let label;
+    if (s.area_v2 == null) {
+      ak = 'unknown';
+      label = '未记录分区';
+    } else if (s.area_name) {
+      ak = String(s.area_v2);
+      label = s.area_name;
+    } else {
+      unknownIds.add(String(s.area_v2));
+      ak = 'unknown-ids';
+      label = '';
+    }
     const area = areas.get(ak);
     if (area) area.seconds += seconds;
-    else areas.set(ak, { key: ak, label: s.area_name || (s.area_v2 != null ? `未知分区 (${s.area_v2})` : '未知分区'), seconds });
+    else areas.set(ak, { key: ak, label, seconds });
   }
+  if (areas.has('unknown-ids')) areas.get('unknown-ids').label = `未知分区（${unknownIds.size} 个）`;
   // BTreeMap order on the backend is key order; area rows carry no platform.
   const rows = map => [...map.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   return { channel_shares: rows(channels), area_shares: rows(areas) };
