@@ -1433,7 +1433,7 @@ impl Worker {
             text,
             minimal: format::minimal(batch, &ctx),
             markdown,
-            // Only critical alerts may spend a 召回 (info/warning never).
+            // Only critical alerts may spend a 唤醒推送 (info/warning never).
             critical: batch.iter().any(|item| {
                 item.severity() == super::event::Severity::Critical && item.item == ItemKind::Alert
             }),

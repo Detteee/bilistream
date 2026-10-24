@@ -302,7 +302,7 @@ impl Sink for QqSink {
                 .await
             {
                 Attempt::Done(outcome, reached) => {
-                    // Spend the recall only when QQ saw the request; a
+                    // Spend the wakeup push only when QQ saw the request; a
                     // network error before that keeps it for the retry.
                     if reached {
                         ctx.ledger.record_wakeup(now);
@@ -316,7 +316,7 @@ impl Sink for QqSink {
                 }
             }
         } else if message.critical {
-            reasons.push("召回额度已用完".to_string());
+            reasons.push("唤醒推送额度已用完".to_string());
         }
 
         if let Some(reason) = rate_limited {

@@ -292,17 +292,14 @@ fn platform_label(platform: &str) -> &'static str {
     }
 }
 
+/// One short line for `status`. The wakeup budget stays in `quota` only, so
+/// the status reply does not repeat it on every poll.
 fn notify_summary(view: &View<'_>) -> String {
-    let gateway = if view.gateway_online {
-        "通知网关在线"
+    let mut line = if view.gateway_online {
+        "通知网关在线".to_string()
     } else {
-        "通知网关离线"
+        "通知网关离线".to_string()
     };
-    let quota = match view.ledger.wakeups_left(view.now) {
-        Some(left) => format!("唤醒推送 30 天内还剩 {left} 次"),
-        None => "唤醒推送 额度未知（等待管理员消息）".to_string(),
-    };
-    let mut line = format!("{gateway}，{quota}");
     let pending = view.ledger.undelivered_pending();
     if pending > 0 {
         line.push_str(&format!("，还有 {pending} 条没送达"));
@@ -631,6 +628,9 @@ mod tests {
         assert!(status.contains("正在直播：主频道（YouTube）"));
         assert!(status.contains("未恢复 1 件："), "{status}");
         assert!(status.contains("🟠 sg-3 节点降级，已经 41 分钟"));
+        assert!(status.contains("通知网关在线"), "{status}");
+        // The wakeup budget stays in quota; status must not repeat it.
+        assert!(!status.contains("唤醒推送"), "{status}");
         assert!(!status.contains("UC-"));
         assert!(!status.contains("回复 help"));
         let events = reply(Cmd::Event, &v);
@@ -694,7 +694,10 @@ mod tests {
         ledger.record_admin_message(now - 3600);
         let v = view(&ctx, &digest, &ledger, None);
         let status = reply(Cmd::Status, &v);
-        assert!(status.contains("唤醒推送 30 天内还剩 4 次"), "{status}");
+        // Only `quota` reports the budget; `status` stays a one-line gateway
+        // summary and must not leak the wakeup numbers.
+        assert!(status.contains("通知网关在线"), "{status}");
+        assert!(!status.contains("唤醒推送"), "{status}");
         let quota = reply(Cmd::Quota, &v);
         assert!(
             quota.contains("唤醒推送 30 天内还剩 4 次（每周期 1 条，下一周期 "),

@@ -16,7 +16,7 @@ pub enum EventKind {
     QuorumLost,
     #[serde(rename = "cluster.self_check_failing")]
     SelfCheckFailing,
-    /// A channel on the 开播通知关注列表 went live (info, never 召回).
+    /// A channel on the 开播通知关注列表 went live (info, never 唤醒推送).
     #[serde(rename = "stream.live")]
     StreamLive,
     #[serde(rename = "notify.test")]
