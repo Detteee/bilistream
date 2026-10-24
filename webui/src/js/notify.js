@@ -351,7 +351,7 @@ function renderWatch() {
   if (empty) empty.hidden = rows.length > 0;
   const count = $('notify-watch-count');
   setBadge(count, `已关注 ${rows.length} / ${WATCH_MAX}`, watchDraft.length >= WATCH_MAX ? 'sync-warning' : '');
-  $('notify-watch-help').textContent = '按频道关注，自动涵盖已关联的平台。同一场直播只通知一次，不占用召回额度。保存后同步到所有节点。';
+  $('notify-watch-help').textContent = '按频道关注，自动涵盖已关联的平台。同一场直播只通知一次，不占用唤醒推送额度。保存后同步到所有节点。';
   $('notify-watch-search-clear').hidden = !query;
   const results = $('notify-watch-results');
   if (results) {
@@ -406,7 +406,7 @@ function renderStatus() {
   else rows.push(row('QQ 网关', '未连接', { dot: 'status-offline' }));
 
   const out = senderOutcome(s);
-  const modeText = { passive: '被动回复', active: '主动消息', wakeup: '召回消息' };
+  const modeText = { passive: '被动回复', active: '主动消息', wakeup: '唤醒推送' };
   rows.push(row('送达方式', out?.ok ? (modeText[out.mode] || '—') : '—'));
   // §17.8: 主动推送 after 送达方式; no row when the backend has no active_push.
   const push = activePushValueInto(document, s, { available: Boolean(status) && Date.now() - statusAt < STATUS_STALE_MS });
@@ -622,7 +622,7 @@ function render() {
   if (st.key === 'incomplete') alert = { lead: '本节点无法发送通知。', text: '填写缺少的项目并保存。', tone: 'warn' };
   else if (st.key === 'gateway-failed') {
     alert = { lead: `QQ 网关已停止（${status?.gateway?.reason || '机器人不可用'}），不会自动重连。`, text: '请在 QQ 开放平台检查机器人状态，修改凭据并保存后重试。', tone: 'danger', action: true };
-  } else if (st.key === 'gateway-down') alert = { lead: 'QQ 网关未连接，正在重连。', text: '断开期间只能用主动消息或召回额度发送，可能送达失败。', tone: 'warn' };
+  } else if (st.key === 'gateway-down') alert = { lead: 'QQ 网关未连接，正在重连。', text: '断开期间只能用主动消息或唤醒推送发送，可能送达失败。', tone: 'warn' };
   else if (st.key === 'node-unready') {
     const lacks = st.lacks || [];
     const fix = lacks.includes('管理员 openid（需重新绑定）') ? rebindHint(status, settings)

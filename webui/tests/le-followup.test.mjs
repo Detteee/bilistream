@@ -39,13 +39,13 @@ test('§17.8 主动推送 row: ok / no_permission / rate_limited / null / absent
 
 test('§17.8 budget line: 备用： prefix, warn and passive hint only while push is not ok', () => {
   const ok = wakeupBudgetView(B, { push: { last_result: 'ok' } });
-  assert.equal(ok.main, '备用：唤醒额度 2/4 · 保留 2 用于故障通知');
+  assert.equal(ok.main, '备用：唤醒推送 2/4 · 保留 2 用于故障通知');
   assert.equal(ok.tone, 'ok', 'neutral at N ≤ reserve while push works');
   assert.equal(ok.passive, false, 'no passive hint while push works');
   for (const r of ['no_permission', 'rate_limited']) {
     const v = wakeupBudgetView(B, { push: { last_result: r } });
     assert.equal(v.tone, 'warn');
-    assert.equal(v.main, '备用：唤醒额度 2/4 · 保留 2 用于故障通知，开播/下播只用被动回复');
+    assert.equal(v.main, '备用：唤醒推送 2/4 · 保留 2 用于故障通知，开播/下播只用被动回复');
     assert.equal(v.passive, true);
     assert.ok(pushLimited({ last_result: r }));
   }
@@ -56,9 +56,9 @@ test('§17.8 budget line: 备用： prefix, warn and passive hint only while pus
   assert.equal(wakeupBudgetView({ ...B, passive_window_open: false }, { push: { last_result: 'rate_limited' } }).passive, false);
   // Without active_push the §17 rules are unchanged.
   const legacy = wakeupBudgetView(B);
-  assert.equal(legacy.main, '唤醒额度 2/4 · 保留 2 用于故障通知，开播/下播只用被动回复');
+  assert.equal(legacy.main, '唤醒推送 2/4 · 保留 2 用于故障通知，开播/下播只用被动回复');
   assert.equal(legacy.passive, true);
-  assert.deepEqual(budgetSegments(ok)[0], { text: '备用：唤醒额度 2/4' });
+  assert.deepEqual(budgetSegments(ok)[0], { text: '备用：唤醒推送 2/4' });
   assert.equal(
     ok.segments.map(seg => seg.sep ?? seg.text).join(''),
     ok.main,
@@ -69,14 +69,14 @@ test('§17.8 budget line: 备用： prefix, warn and passive hint only while pus
     [{ text: '手写的旧视图' }],
     'a view without phrases still renders as one segment',
   );
-  assert.equal(wakeupBudgetView(B, { push: { last_result: 'ok' }, available: false }).main, '备用：唤醒额度 —');
+  assert.equal(wakeupBudgetView(B, { push: { last_result: 'ok' }, available: false }).main, '备用：唤醒推送 —');
 });
 
 test('§17.8 switch hint follows active_push presence', () => {
   const e = els();
   renderLiveEventsInto(doc, e, { status: { quota: B, active_push: { last_result: 'ok' } }, statusAt: 0, now: 0 });
   assert.equal(e.help.textContent, LIVE_EVENTS_HINT_PUSH);
-  assert.equal(LIVE_EVENTS_HINT_PUSH, '优先主动推送；被限制时改用回复窗口或唤醒额度，故障通知优先');
+  assert.equal(LIVE_EVENTS_HINT_PUSH, '优先主动推送；被限制时改用回复窗口或唤醒推送，故障通知优先');
   renderLiveEventsInto(doc, e, { status: { quota: B }, statusAt: 0, now: 0 });
   assert.equal(e.help.textContent, LIVE_EVENTS_HINT);
 });

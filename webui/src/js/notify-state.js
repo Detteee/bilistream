@@ -23,7 +23,7 @@ export function errorCopy(code, reason = '') {
   if (n === 40034105) return ['主动消息不可用', 'QQ 已限制主动推送。管理员给机器人发一条消息后，可在回复窗口内送达。'];
   if (n === 40054013) return ['主动消息已关闭', '管理员在 QQ 中关闭了「允许主动发送」，请重新打开。'];
   if (n === 40054004) return ['未添加机器人', '管理员尚未添加该机器人，请先在 QQ 中添加。'];
-  if (n === 40034122 || n === 40034123) return ['召回额度已用完', '本周期的召回消息已用完。管理员发来消息或进入下个周期后恢复。'];
+  if (n === 40034122 || n === 40034123) return ['唤醒推送额度已用完', '本周期的唤醒推送已用完。管理员发来消息或进入下个周期后恢复。'];
   if (n === 429 || n === 40034100) return ['触发频率限制', '已暂停发送至少 60 秒。'];
   if ([40034006, 40054007, 40054018, 304003, 22006].includes(n)) return ['内容未通过审核', '消息内容被 QQ 拒绝，已改用精简文本。'];
   if (!code) return [reason || '无法连接 QQ', '网络异常，正在重试。'];
@@ -675,7 +675,7 @@ export function wakeupBudgetView(budget, { available = true, push = undefined } 
   const hasPush = push !== undefined;
   const prefix = hasPush ? '备用：' : '';
   if (!known) {
-    const text = `${prefix}唤醒额度 —`;
+    const text = `${prefix}唤醒推送 —`;
     return { main: text, segments: [{ text }], tone: 'muted', next: null, passive: false };
   }
   const pushOk = hasPush && push?.last_result === 'ok';
@@ -683,7 +683,7 @@ export function wakeupBudgetView(budget, { available = true, push = undefined } 
   const at = budget.wakeup_next_close_at;
   const windowOpen = budget.passive_window_open === true;
   const segments = [
-    { text: `${prefix}唤醒额度 ${remaining}/4` },
+    { text: `${prefix}唤醒推送 ${remaining}/4` },
     { sep: ' · ' },
     { text: `保留 ${reserve} 用于故障通知` },
   ];
@@ -773,8 +773,8 @@ export function reuseRows(rows, cache, { labelOf = rowLabel, sigOf = nodeSignatu
   return { elements, cache: next };
 }
 
-export const LIVE_EVENTS_HINT = '占用 QQ 发送额度，故障通知优先';
-export const LIVE_EVENTS_HINT_PUSH = '优先主动推送；被限制时改用回复窗口或唤醒额度，故障通知优先';
+export const LIVE_EVENTS_HINT = '占用 QQ 发送额度，故障通知优先；唤醒推送即 QQ 互动召回，30 天内最多 4 条';
+export const LIVE_EVENTS_HINT_PUSH = '优先主动推送；被限制时改用回复窗口或唤醒推送，故障通知优先';
 
 // §17.4 上次发送 text for a skipped notice. The pending note is separate.
 export function skippedRow(outcome, localNode = '') {
