@@ -742,16 +742,22 @@ test('排行面板: 头像来自直播列表，离线频道回退 Holodex 图，
   // now still gets Holodex's generated image — the same one 直播与预告 uses.
   assert.match(format, /export function holodexChannelPhoto\(channelId\) \{/);
   assert.match(format, /export function isHolodexChannelId\(channelId\) \{/);
-  assert.match(format, /export function channelIdIndex\(sessions\) \{/);
+  assert.match(format, /export function channelIdIndex\(sessions, configIds = null\) \{/);
   assert.match(format, /export function channelAvatar\(key, photos, ids\) \{/);
+  // The configured list knows every channel's YouTube id, so a channel that is
+  // offline — or ran on Twitch/Niconico — still gets its Holodex avatar.
+  assert.match(format, /export function youtubeChannelIds\(channels\) \{/);
   assert.match(view, /let channelPhotos = new Map\(\);/);
+  assert.match(view, /let channelConfigIds = new Map\(\);/);
   assert.match(view, /let channelIds = new Map\(\);/);
   assert.match(view, /let photoVersion = 0;/);
-  assert.match(view, /channelIds = channelIdIndex\(sessions\);/, 'the history rows carry the id the live list may be missing');
+  assert.match(view, /channelConfigIds = youtubeChannelIds\(reply\?\.channels\);/);
+  assert.match(view, /deps\.getJson\('\/api\/channels', \{ signal \}\)/, 'the configured ids load alongside the photos');
+  assert.match(view, /channelIds = channelIdIndex\(sessions, channelConfigIds\);/, 'the history rows and the config share one index');
 
   // One cached request per mount, not one per history round (m02784 follow-up).
   assert.match(view, /function loadChannelPhotos\(\) \{/);
-  assert.match(view, /deps\.getJson\('\/api\/holodex\/streams', \{ signal: photoController\.signal \}\)/);
+  assert.match(view, /deps\.getJson\('\/api\/holodex\/streams', \{ signal \}\)/);
   assert.match(view, /channelPhotos = photoIndex\(reply\?\.data\);/);
   assert.match(view, /photoVersion\+\+;/);
   assert.match(view, /\}, \(\) => \{\}\);/, 'photos are decoration: a failed fetch is swallowed');

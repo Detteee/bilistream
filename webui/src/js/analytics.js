@@ -18,7 +18,7 @@ import {
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, EVENTS_EMPTY, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
   channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel, bandRange,
-  channelAvatar, channelIdIndex, letterMark, photoIndex,
+  channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
@@ -450,11 +450,12 @@ const RANK_MAX = 5;
 // Channel avatars come from the live multi-platform stream list: the history
 // payload carries no photo, so the podium falls back to Holodex's generated
 // channel image by id, then to a monogram. The list only covers live/upcoming
-// broadcasts, so `channelIds` (rank key → channel id, from the history rows)
-// is what keeps an offline channel's avatar alive. `photoVersion` is part of
-// the panel signature, so photos that arrive after the first paint repaint the
-// ranks exactly once.
+// broadcasts, and a 场次 may run under a Twitch/Niconico id, so `channelIds`
+// merges the configured YouTube ids (`channelConfigIds`, from `/api/channels`)
+// with the history rows. `photoVersion` is part of the panel signature, so
+// sources that arrive after the first paint repaint the ranks exactly once.
 let channelPhotos = new Map();
+let channelConfigIds = new Map();
 let channelIds = new Map();
 let photoVersion = 0;
 let photoController = null;
@@ -515,7 +516,7 @@ function renderDurationRank(r) {
   const summary = view.summaryKey === key ? view.summary : null;
   const sessions = view.sessionsKey === key ? view.sessions || [] : [];
   const broadcasts = broadcastGroups(sessions);
-  channelIds = channelIdIndex(sessions);
+  channelIds = channelIdIndex(sessions, channelConfigIds);
   const channels = treemapRows(summary?.channel_shares, TREEMAP_MAX);
   const areas = treemapRows(summary?.area_shares, TREEMAP_MAX);
   if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView, photoVersion])) return;
@@ -1910,21 +1911,32 @@ function bindControls() {
 }
 
 /**
- * 排行头像: the multi-platform stream list is the primary photo source, so one
- * request per mount (the server caches it) fills `channelPhotos`; a late reply
- * repaints the ranks only when a panel of that range is already painted (R11).
- * Channels the list does not cover (offline today) still resolve through
- * `channelIds` + Holodex's generated image, see `channelAvatar`.
+ * 排行头像: two sources, one request per mount each (the server caches both).
+ * `/api/holodex/streams` carries the real photos, and `/api/channels` carries
+ * every configured channel's YouTube id — so a channel that is offline today
+ * (or broadcasting on Twitch/Niconico) still resolves through the id. A late
+ * reply repaints the ranks only when a panel of that range is already painted
+ * (R11).
  */
+function repaintChannelRanks() {
+  photoVersion++;
+  const range = lastShareRange;
+  if (range && (view.summaryKey === rangeKey(range) || view.sessionsKey === rangeKey(range))) renderDurationRank(range);
+}
+
 function loadChannelPhotos() {
   photoController?.abort();
   photoController = new AbortController();
-  deps.getJson('/api/holodex/streams', { signal: photoController.signal }).then(reply => {
+  const { signal } = photoController;
+  deps.getJson('/api/holodex/streams', { signal }).then(reply => {
     if (!mounted) return;
     channelPhotos = photoIndex(reply?.data);
-    photoVersion++;
-    const range = lastShareRange;
-    if (range && (view.summaryKey === rangeKey(range) || view.sessionsKey === rangeKey(range))) renderDurationRank(range);
+    repaintChannelRanks();
+  }, () => {});
+  deps.getJson('/api/channels', { signal }).then(reply => {
+    if (!mounted) return;
+    channelConfigIds = youtubeChannelIds(reply?.channels);
+    repaintChannelRanks();
   }, () => {});
 }
 

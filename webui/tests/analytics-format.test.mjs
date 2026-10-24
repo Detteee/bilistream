@@ -7,7 +7,7 @@ import {
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
   relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapRows, treemapTiles, ringSlices, areaLabel,
   bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
-  holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar,
+  holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from '../src/js/analytics-format.js';
 
@@ -368,6 +368,26 @@ test('a photo-less row still yields Holodex\'s channel image for a YouTube id', 
   assert.equal(holodexChannelPhoto(null), '');
 });
 
+test('youtubeChannelIds reads the configured channel list, aliases included', () => {
+  const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
+  const index = youtubeChannelIds([
+    { name: '結木こかげ', platforms: { youtube: yt, twitch: 'kamito' } },
+    { name: '示例频道 002', platforms: { twitch: 'demo_games' } },
+    { name: '示例频道 003', platforms: { youtube: 'UC1' } },
+    { name: '别名频道', niconico_name: 'ニコ別名', aliases: ['別名', '  '], platforms: { yt: 'UCX4WL24YEOUYd7qDsFSLDOw' } },
+    null,
+    'nope',
+  ]);
+  assert.equal(index.get('結木こかげ'), yt, 'the YouTube id is the one Holodex can render');
+  assert.equal(index.get('示例频道 002'), undefined, 'without a YouTube id there is nothing to render');
+  assert.equal(index.get('示例频道 003'), undefined, 'a too-short id is not a channel id');
+  assert.equal(index.get('别名频道'), yt, 'the yt key is accepted too');
+  assert.equal(index.get('ニコ別名'), yt, 'the niconico name is an alternate key');
+  assert.equal(index.get('別名'), yt, 'so are the aliases');
+  assert.equal(youtubeChannelIds(null).size, 0);
+  assert.equal(youtubeChannelIds(undefined).size, 0);
+});
+
 test('channelIdIndex maps the merged channel key back to its platform id', () => {
   const yt = 'UCX4WL24YEOUYd7qDsFSLDOw';
   const ids = channelIdIndex([
@@ -381,6 +401,25 @@ test('channelIdIndex maps the merged channel key back to its platform id', () =>
   assert.equal(ids.size, 1, 'blank names and blank ids add nothing');
   assert.equal(channelIdIndex(null).size, 0);
   assert.equal(channelIdIndex(undefined).size, 0);
+
+  // The configured channel list fills the YouTube ids a 场次 may not carry:
+  // a Twitch broadcast still knows its channel's UC id, and a channel that
+  // never ran in this range is covered as well.
+  const config = youtubeChannelIds([
+    { name: '結木こかげ', platforms: { youtube: yt } },
+    { name: '示例频道 002', platforms: { youtube: 'UCX4WL24YEOUYd7qDsFSLDOw', twitch: 'demo_games' } },
+    { name: '从未开播', platforms: { youtube: 'UCaaaaaaaaaaaaaaaaaaaaaa' } },
+  ]);
+  const merged = channelIdIndex([
+    { platform: 'TW', channel_id: 'kamito', channel_name: '結木こかげ' },
+    { platform: 'TW', channel_id: 'demo_games', channel_name: '示例频道 002' },
+    { platform: 'YT', channel_id: 'UCbbbbbbbbbbbbbbbbbbbbbb', channel_name: '另有频道' },
+  ], config);
+  assert.equal(merged.get('結木こかげ'), yt, 'the configuration covers a Twitch-only 场次');
+  assert.equal(merged.get('示例频道 002'), 'UCX4WL24YEOUYd7qDsFSLDOw', 'a YouTube id beats the Twitch login');
+  assert.equal(merged.get('从未开播'), 'UCaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(merged.get('另有频道'), 'UCbbbbbbbbbbbbbbbbbbbbbb', 'a history row still fills its own key');
+  assert.equal(channelIdIndex([], config).size, 3);
 });
 
 test('channelAvatar prefers the live photo, then Holodex, then a monogram', () => {

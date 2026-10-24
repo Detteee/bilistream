@@ -841,16 +841,46 @@ export function photoIndex(rows) {
 }
 
 /**
- * `rank key → channel_id` from the history rows. The channel ranking merges
- * platforms, so its key is the channel name; this map is what turns that name
- * back into the id Holodex can render.
+ * `rank key → channel_id` for the channel ranking (keyed by channel name, since
+ * the ranking merges platforms). Two sources feed it: the configured channel
+ * list knows every channel's YouTube id even when it broadcasts on Twitch or
+ * Niconico, and the history rows carry whatever id that 场次 ran under. A
+ * YouTube id always wins, because only it can be rendered by Holodex.
  */
-export function channelIdIndex(sessions) {
+export function channelIdIndex(sessions, configIds = null) {
   const index = new Map();
+  if (configIds instanceof Map) {
+    for (const [key, id] of configIds) {
+      if (key && isHolodexChannelId(id)) index.set(String(key), String(id).trim());
+    }
+  }
   for (const session of Array.isArray(sessions) ? sessions : []) {
     const key = channelRankKey(session);
     const id = String(session?.channel_id ?? '').trim();
-    if (key && id && !index.has(key)) index.set(key, id);
+    if (!key || !id) continue;
+    if (!index.has(key) || isHolodexChannelId(id)) index.set(key, id);
+  }
+  return index;
+}
+
+/** Alternate names a configured channel may be ranked under. */
+function channelNames(channel) {
+  const names = [channel?.name, channel?.niconico_name, ...(Array.isArray(channel?.aliases) ? channel.aliases : [])];
+  return names.map(name => String(name ?? '').trim()).filter(Boolean);
+}
+
+/**
+ * `channel name → YouTube id` from the configured channel list (`/api/channels`).
+ * Every configured channel keeps a `platforms.youtube` id, even when it streams
+ * on Twitch or Niconico, so this is what lets an offline or foreign-platform
+ * channel still show the Holodex-rendered avatar.
+ */
+export function youtubeChannelIds(channels) {
+  const index = new Map();
+  for (const channel of Array.isArray(channels) ? channels : []) {
+    const id = String(channel?.platforms?.youtube ?? channel?.platforms?.yt ?? '').trim();
+    if (!isHolodexChannelId(id)) continue;
+    for (const name of channelNames(channel)) if (!index.has(name)) index.set(name, id);
   }
   return index;
 }
