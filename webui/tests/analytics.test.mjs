@@ -159,15 +159,15 @@ test('calendar heat is a 0–24 hour spectrum, not a relative more/less step', (
   assert.notEqual(spectrumColor(0.25), spectrumColor(0.75));
 });
 
-test('calendar failures wear a corner dot that reads on every heat tone (R5)', async () => {
+test('calendar failures wear a blue box that reads on every heat tone (R5)', async () => {
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
-  // The inset ring vanished into the violet→red→orange ramp. The marker is a
-  // light-blue dot pinned to the cell corner; its ring uses the card ink so the
-  // dot seats on the darkest cell and the ring seats on the brightest one.
-  assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}/);
-  assert.match(css, /\.analytics \.analytics-heat\[data-fail\]::after \{\n  content: '';\n  position: absolute;\n  right: 1px;\n  bottom: 1px;\n  width: 4px;\n  height: 4px;\n  border-radius: 50%;\n  background: #82abee;\n  box-shadow: 0 0 0 1px var\(--surface-1\);\n\}/);
-  assert.doesNotMatch(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}[\s\S]{0,120}?inset/, 'the invisible inset ring is gone');
+  // The inset ring vanished into the violet→red→orange ramp. The marker is now a
+  // light-blue box drawn in the 3px gap: it seats on the darkest cell and on the
+  // brightest one, and the cell keeps its own heat colour underneath.
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ box-shadow: 0 0 0 2px #82abee; \}/);
+  assert.doesNotMatch(css, /analytics-heat\[data-fail\][^\n]*\{[^}]*inset/, 'the invisible inset ring is gone');
+  assert.doesNotMatch(css, /analytics-heat\[data-fail\]::after/, 'the corner dot is gone');
   // The legend swatch is the same element + attribute, so key and map cannot drift.
   assert.match(view, /const sw = el\('span', 'analytics-heat'\);\n    Object\.assign\(sw\.dataset, attrs\);/, 'the 有异常 key reuses the cell marker');
   assert.match(view, /\['有异常', \{ fail: '' \}\]/);

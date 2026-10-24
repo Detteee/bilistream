@@ -3512,23 +3512,12 @@ html.light-theme .analytics {
   filter: progid: DXImageTransform.Microsoft.gradient( startColorstr="#3e196e", endColorstr="#d46c76", GradientType=1 );
 }
 /* A failed day: the old inset ring disappeared into the violet→red→orange ramp,
-   so the failure is a corner dot instead. The dot is a light blue (#82abee):
-   its hue and its lightness both part from the three ramp tones, and the ring
-   uses the card ink so the dot still seats on the brightest cell. At 4px inside
-   a 3px corner the 14px cell never grows or clips. The legend swatch is the same
+   so the failure is drawn as a light-blue box (#82abee) around the cell. Its hue
+   and its lightness both part from the three ramp tones, and because the box sits
+   out in the 3px gap the cell keeps its own heat colour readable under it — an
+   inset ring would repaint 2px of a 14px cell. The legend swatch is the same
    `.analytics-heat[data-fail]`, so the key cannot drift from the map. */
-.analytics .analytics-heat[data-fail] { position: relative; }
-.analytics .analytics-heat[data-fail]::after {
-  content: '';
-  position: absolute;
-  right: 1px;
-  bottom: 1px;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: #82abee;
-  box-shadow: 0 0 0 1px var(--surface-1);
-}
+.analytics .analytics-heat[data-fail] { box-shadow: 0 0 0 2px #82abee; }
 .analytics .analytics-heat[data-gap] {
   background: repeating-linear-gradient(45deg, transparent 0 3px, var(--line) 3px 4px);
 }
