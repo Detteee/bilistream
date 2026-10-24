@@ -503,38 +503,91 @@ export function renderBilibiliCard(bili, options = {}) {
   applyToggle('bili-danmaku-command-toggle', bili.enable_danmaku_command, readonly);
 }
 
-/// Paints the account control in the appbar header. It is a button: activating
-/// it opens the settings surface that explains the account state.
+/// The panel's copy of the four permission rows. The pure description comes
+/// from account-diagnostics.js so the copy matches settings; only the ids are
+/// local, which keeps the two surfaces from painting over each other.
+const ACCOUNT_PANEL_ROWS = {
+  traffic: ['account-menu-traffic-row', 'account-menu-traffic-end'],
+  'live-perm': ['account-menu-live-perm-row', 'account-menu-live-perm-end'],
+  'cover-perm': ['account-menu-cover-perm-row', 'account-menu-cover-perm-end'],
+  'room-ban': ['account-menu-room-ban-row', 'account-menu-room-ban-end'],
+};
+
+/// Last identity the backend reported. A transient refresh may omit
+/// `account_identity` while Bilibili re-authenticates; the header keeps the
+/// last good chip instead of flashing away. The backend carries a last-good
+/// identity itself — this only covers an omitted field in the payload.
+let lastAccountIdentity = null;
+
+/// Paints the account control in the appbar header and the hover panel that
+/// repeats the diagnosis. The chip is a button: activating it opens the
+/// settings surface that explains the account state.
 function paintAccountBadge(bili) {
   const badge = document.getElementById('account-badge');
   if (!badge) return;
   const identity = bili.account_identity;
-  if (!identity?.uname) {
+  if (identity?.uname) {
+    lastAccountIdentity = { ...lastAccountIdentity, ...identity };
+  }
+  const menu = document.getElementById('account-menu');
+  if (!lastAccountIdentity?.uname) {
     badge.classList.add('hidden');
+    menu?.classList.add('hidden');
     return;
   }
   badge.classList.remove('hidden');
+  menu?.classList.remove('hidden');
 
-  const letter = (identity.uname.trim()[0] || '?').toUpperCase();
+  const current = lastAccountIdentity;
+  const letter = (current.uname.trim()[0] || '?').toUpperCase();
   // nav's `face` first, then the diagnostics payload's `head_img`.
-  paintAccountAvatar(identity.face || bili.account_diagnostics?.head_img || '', letter, `${identity.uname} 头像`);
+  paintAccountAvatar(current.face || bili.account_diagnostics?.head_img || '', letter, `${current.uname} 头像`);
 
-  const compact = compactFollower(identity.follower);
-  setElementText('account-uname', identity.uname);
-  setElementText('account-follower', compact ? `${compact} 粉丝` : '');
+  const compact = compactFollower(current.follower);
+  setElementText('account-panel-uname', current.uname);
+  setElementText('account-panel-follower', compact ? `${compact} 粉丝` : '');
   const label = compact
-    ? `账号 ${identity.uname} · ${compact} 粉丝，打开账号诊断`
-    : `账号 ${identity.uname}，打开账号诊断`;
+    ? `账号 ${current.uname} · ${compact} 粉丝，打开账号诊断`
+    : `账号 ${current.uname}，打开账号诊断`;
+  // No `title`: the native tooltip would cover the hover panel this chip opens.
   badge.setAttribute('aria-label', label);
-  badge.title = label;
+
+  paintAccountPanelDiagnostics(bili);
 }
 
-/// Swaps between the avatar image and its letter fallback. The error listener
-/// is bound once and covers both an empty and a broken `src`; the inline
-/// `onerror` this replaces never ran under the page's `script-src 'self'`.
+/// The panel's four account permission rows, always readable in every state.
+function paintAccountPanelDiagnostics(bili) {
+  const diagnostics = bili.account_diagnostics ?? null;
+  const source = bili.account_diagnostics_state || 'unavailable';
+  // A summary that just repeats the restricted row labels (`… 受限`) adds
+  // noise; the mixed `受限 · 部分字段未获取` suffix still carries information.
+  const summary = diagnosticSummary(diagnostics, source);
+  const redundant = summary.endsWith('受限');
+  const summaryEl = document.getElementById('account-menu-summary');
+  setElementText('account-menu-summary', redundant ? '' : summary);
+  summaryEl?.classList.toggle('hidden', redundant);
+  for (const row of diagnosticRows(diagnostics, source)) {
+    const ids = ACCOUNT_PANEL_ROWS[row.key];
+    const el = ids && document.getElementById(ids[0]);
+    if (!el) continue;
+    el.dataset.state = row.state;
+    setElementText(ids[1], row.text);
+  }
+}
+
+/// Paints both avatar slots: the header chip and the larger one in the panel.
 function paintAccountAvatar(source, letter, alt) {
-  const avatar = document.getElementById('account-avatar');
-  const fallback = document.getElementById('account-avatar-fallback');
+  paintAvatar('account-avatar', 'account-avatar-fallback', source, letter, alt);
+  paintAvatar('account-panel-avatar', 'account-panel-avatar-fallback', source, letter, alt);
+}
+
+/// Swaps between an avatar image and its letter fallback. The error listener
+/// is bound once per image and covers both an empty and a broken `src`; the
+/// inline `onerror` this replaces never ran under the page's `script-src
+/// 'self'`.
+function paintAvatar(imageId, fallbackId, source, letter, alt) {
+  const avatar = document.getElementById(imageId);
+  const fallback = document.getElementById(fallbackId);
   if (!avatar) return;
   avatar.alt = alt;
   const showFallback = () => {

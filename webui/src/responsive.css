@@ -234,13 +234,11 @@
 @media (max-width: 430px) {
   .tabbar .tab { padding-inline: var(--sp-2); }
 }
-/* The account control keeps its avatar at narrow widths: the follower count
-   goes first, then the name truncates. */
-@media (max-width: 640px) {
-  .account-badge__follower { display: none; }
-}
+/* The avatar-only account chip keeps its size; its hover panel is anchored to
+   the avatar's centre line, so on the narrowest phones leave room for the
+   scrollbar and never let it clip off-screen. */
 @media (max-width: 480px) {
-  .account-badge__name { max-width: 9ch; overflow: hidden; text-overflow: ellipsis; }
+  .account-panel { max-width: calc(100vw - 48px); }
 }
 /* Edge fade only while content is clipped (data-overflow set by main.js). */
 .tabbar__inner[data-overflow="end"] { mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent); }

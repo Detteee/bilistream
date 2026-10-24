@@ -2364,11 +2364,126 @@ details.setup-platform-card { display: block; }
 #settings-bili-account .info-row[data-state="unavailable"] .info-value,
 #settings-bili-account .info-row[data-state="request-failed"] .info-value { color: var(--text-mute); }
 #bili-diag-traffic-note { margin: 0; }
-/* The header account control is a button now: opt out of the global button
-   box and keep the pill look it always had. */
-button.account-badge { min-height: 0; padding: 0 var(--sp-2); cursor: pointer; }
+/* The header account chip is avatar-only: the name and follower count moved
+   into the hover panel that hangs off it. */
+button.account-badge {
+  position: relative;
+  z-index: 2;
+  width: 32px;
+  min-height: 0;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+button.account-badge .account-badge__avatar,
+button.account-badge .account-badge__avatar-fallback {
+  width: 28px;
+  height: 28px;
+  flex-basis: 28px;
+}
 button.account-badge:hover { background: var(--surface-4); }
 button.account-badge:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+/* The wrapper is the hover/focus target; the chip stays the last control in
+   the bar and paints above the panel's top edge. The panel's right edge lands
+   on the avatar's centre line, so it hangs below-left of the chip. */
+.account-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.account-panel {
+  position: absolute;
+  top: calc(100% - 12px);
+  right: 50%;
+  z-index: 1;
+  display: grid;
+  gap: var(--sp-2);
+  width: 296px;
+  max-width: min(320px, calc(100vw - 32px));
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-3);
+  box-shadow: var(--sh-3);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  text-align: start;
+}
+.account-menu:hover .account-panel,
+.account-menu:focus-within .account-panel {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+/* Escape cancels a showing the pointer is still hovering; the next pointer
+   entry or focus return clears the flag in account-menu.js. */
+.account-menu.is-dismissed .account-panel {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+/* While the password gate is up the 登录 button takes the chip's slot. */
+#account-login:not(.hidden) ~ .account-menu { display: none; }
+
+.account-panel__head { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.account-panel__avatar,
+.account-panel__avatar-fallback {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 50%;
+}
+.account-panel__avatar { object-fit: cover; background: var(--surface-4); }
+.account-panel__avatar-fallback {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-gradient, var(--brand));
+  color: #fff;
+  font-size: var(--fs-sm);
+  font-weight: 700;
+}
+.account-panel__who { display: grid; gap: 2px; min-width: 0; }
+.account-panel__name {
+  color: var(--text);
+  font-size: var(--fs-base);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.account-panel__follower { color: var(--text-dim); font-size: var(--fs-xs); }
+.account-panel__diag {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+.account-panel__diag-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.account-panel__section { color: var(--text-mute); font-size: var(--fs-xs); font-weight: 600; }
+.account-panel__settings,
+.account-panel__logout { min-height: 28px; padding: 2px var(--sp-2); }
+.account-panel__summary { margin: 0; color: var(--text-mute); font-size: var(--fs-xs); }
+.account-panel__rows { display: grid; gap: var(--sp-1); }
+.account-panel__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.account-panel__label { color: var(--text-dim); white-space: nowrap; }
+.account-panel__value { color: var(--text); text-align: end; }
+.account-panel__row[data-state="restricted"] .account-panel__value { color: var(--warn); }
+.account-panel__row[data-state="missing"] .account-panel__value,
+.account-panel__row[data-state="unavailable"] .account-panel__value,
+.account-panel__row[data-state="request-failed"] .account-panel__value { color: var(--text-mute); }
+.account-panel__actions { display: flex; justify-content: flex-end; }
+/* No session to end: drop the row instead of keeping an empty gap. */
+.account-panel__actions:has(> .hidden) { display: none; }
 .session-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem 2rem; }
 /* Password buttons follow a field grid, not a control group with its own gap. */
 .panel-security-actions { margin: var(--sp-4) 0 var(--sp-2); gap: var(--sp-3); }

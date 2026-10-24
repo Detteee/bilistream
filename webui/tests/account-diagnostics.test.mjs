@@ -13,6 +13,7 @@ import { validatePublicModules } from '../build.mjs';
 const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
 const cards = await readFile(new URL('../src/js/status-cards.js', import.meta.url), 'utf8');
 const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');
+const menuJs = await readFile(new URL('../src/js/account-menu.js', import.meta.url), 'utf8');
 const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
 const responsive = await readFile(new URL('../src/responsive.css', import.meta.url), 'utf8');
 
@@ -70,6 +71,10 @@ test('diagnosticSummary: readable in every state, never blank', () => {
   assert.equal(diagnosticSummary(one, 'ok'), '流量推荐 受限');
   const two = { ...one, cover_permission: null };
   assert.equal(diagnosticSummary(two, 'ok'), '流量推荐 受限 · 部分字段未获取');
+  // The panel hides a summary that merely repeats the restricted row labels,
+  // but keeps the mixed case where 部分字段未获取 adds information.
+  assert.ok(diagnosticSummary(one, 'ok').endsWith('受限'));
+  assert.ok(!diagnosticSummary(two, 'ok').endsWith('受限'));
   assert.equal(diagnosticSummary({}, 'ok'), '本次未获取到诊断');
   assert.equal(diagnosticSummary(null, 'request-failed'), '请求失败');
   assert.equal(diagnosticSummary(null, 'unavailable'), '未配置登录信息');
@@ -96,18 +101,42 @@ test('compactFollower: exact below 万, one decimal above, never 10000 万', () 
   }
 });
 
-test('header: the account control is a button with a name and no inline onerror', () => {
-  assert.match(html, /<button id="account-badge" class="account-badge hidden" type="button" aria-label="打开账号诊断">/);
-  assert.ok(!html.includes('onerror='), 'the CSP-dead inline handler is gone');
+test('header: the account slot is an avatar chip with its own hover panel', () => {
+  assert.match(html, /<button id="account-login" class="btn-ghost compact-btn account-login hidden" type="button">登录<\/button>/);
+  assert.match(html, /<div class="account-menu hidden" id="account-menu">/);
+  assert.match(html, /<button id="account-badge" class="account-badge" type="button" aria-label="打开账号诊断" aria-controls="account-panel">/);
   assert.match(html, /<img id="account-avatar" class="account-badge__avatar" src="" alt="" width="28" height="28">/);
+  assert.ok(!html.includes('onerror='), 'the CSP-dead inline handler is gone');
   assert.ok(!/id="account-badge"[^>]*role="status"/.test(html), 'an interactive control is not a status region');
   assert.ok(html.indexOf('id="account-badge"') > html.indexOf('id="theme-toggle"'), 'the account control is the far-right one');
-  assert.match(html, /<button type="button" id="bili-diag-link" class="btn-ghost compact-btn">查看诊断<\/button>/);
-  assert.match(css, /button\.account-badge \{ min-height: 0; padding: 0 var\(--sp-2\); cursor: pointer; \}/);
+  assert.ok(html.indexOf('id="account-menu"') > html.indexOf('id="theme-toggle"'), 'the panel wrapper stays the last action');
+  assert.ok(!html.includes('id="bili-diag-link"'), 'the old 查看诊断 row is gone');
+  assert.ok(!html.includes('id="account-uname"'), 'the chip no longer carries the inline name');
+
+  const menu = html.slice(html.indexOf('id="account-menu"'), html.indexOf('</header>'));
+  for (const id of [
+    'account-panel', 'account-panel-avatar', 'account-panel-avatar-fallback',
+    'account-panel-uname', 'account-panel-follower', 'account-menu-summary',
+    'account-menu-traffic-row', 'account-menu-traffic-end',
+    'account-menu-live-perm-row', 'account-menu-live-perm-end',
+    'account-menu-cover-perm-row', 'account-menu-cover-perm-end',
+    'account-menu-room-ban-row', 'account-menu-room-ban-end',
+    'account-panel-settings', 'account-panel-logout',
+  ]) {
+    assert.ok(menu.includes(`id="${id}"`), id);
+  }
+  assert.equal((menu.match(/data-state="unavailable"/g) || []).length, 4, 'every panel row starts in a named state');
+  assert.ok(!html.includes('查看诊断'), 'the overview card no longer links to the diagnostics');
+
+  assert.match(css, /button\.account-badge \{\s*position: relative;\s*z-index: 2;\s*width: 32px;/);
+  assert.match(css, /\.account-panel \{\s*position: absolute;\s*top: calc\(100% - 12px\);\s*right: 50%;/);
+  assert.match(css, /max-width: min\(320px, calc\(100vw - 32px\)\)/);
+  assert.match(css, /\.account-menu:hover \.account-panel,\s*\.account-menu:focus-within \.account-panel/);
+  assert.match(css, /\.account-menu\.is-dismissed \.account-panel/);
+  assert.match(css, /#account-login:not\(\.hidden\) ~ \.account-menu \{ display: none; \}/);
   assert.match(css, /button\.account-badge:focus-visible/);
   assert.match(css, /#settings-bili-account \{\s*scroll-margin-top: calc\(var\(--appbar-h\) \+ var\(--tabbar-h\)/);
-  assert.match(responsive, /@media \(max-width: 640px\) \{\s*\.account-badge__follower \{ display: none; \}/);
-  assert.match(responsive, /@media \(max-width: 480px\) \{\s*\.account-badge__name \{ max-width: 9ch/);
+  assert.match(responsive, /@media \(max-width: 480px\) \{\s*\.account-panel \{ max-width: calc\(100vw - 48px\); \}/);
 });
 
 test('settings: the four diagnostics rows live in 平台设置, not in the overview card', () => {
@@ -136,25 +165,49 @@ test('settings: the four diagnostics rows live in 平台设置, not in the overv
 test('styles: one readable tone per diagnostics state', () => {
   assert.match(css, /#settings-bili-account \.info-row\[data-state="restricted"\] \.info-value \{ color: var\(--warn\); \}/);
   assert.match(css, /data-state="request-failed"\] \.info-value \{ color: var\(--text-mute\); \}/);
+  assert.match(css, /\.account-panel__row\[data-state="restricted"\] \.account-panel__value \{ color: var\(--warn\); \}/);
+  assert.match(css, /\.account-panel__row\[data-state="request-failed"\] \.account-panel__value \{ color: var\(--text-mute\); \}/);
   assert.match(css, /\.settings-subheading:focus-visible/);
   assert.match(css, /#bili-diag-traffic-note \{ margin: 0; \}/);
 });
 
-test('status-cards: the badge and the rows follow the diagnostics contract', () => {
+test('status-cards: the chip, the panel and the settings rows share one contract', () => {
   assert.match(cards, /import \{ diagnosticRows, diagnosticSummary \} from '\.\/account-diagnostics\.js';/);
   assert.match(cards, /compactFollower/);
+  assert.match(cards, /let lastAccountIdentity = null;/);
 
-  const badge = cards.slice(cards.indexOf('function paintAccountBadge'), cards.indexOf('function paintAccountAvatar'));
+  const badge = cards.slice(cards.indexOf('function paintAccountBadge'), cards.indexOf('function paintAccountPanelDiagnostics'));
+  assert.match(badge, /lastAccountIdentity = \{ \.\.\.lastAccountIdentity, \.\.\.identity \};/);
+  assert.match(badge, /if \(!lastAccountIdentity\?\.uname\)/);
+  assert.match(badge, /badge\.classList\.add\('hidden'\)/);
+  assert.match(badge, /menu\?\.classList\.remove\('hidden'\)/);
   assert.match(badge, /badge\.setAttribute\('aria-label', label\)/);
-  assert.match(badge, /compactFollower\(identity\.follower\)/);
-  assert.match(badge, /identity\.face \|\| bili\.account_diagnostics\?\.head_img \|\| ''/);
+  assert.ok(!badge.includes('badge.title'), 'the native tooltip would cover the hover panel');
+  assert.match(badge, /compactFollower\(current\.follower\)/);
+  assert.match(badge, /current\.face \|\| bili\.account_diagnostics\?\.head_img \|\| ''/);
   assert.ok(!badge.includes('onerror='), 'no inline handler in the painter');
 
-  const avatar = cards.slice(cards.indexOf('function paintAccountAvatar'), cards.indexOf('function paintBiliDiagnostics'));
-  assert.match(avatar, /avatar\.dataset\.fallbackBound/);
-  assert.match(avatar, /avatar\.addEventListener\('error', showFallback\)/);
-  assert.match(avatar, /fallback\.classList\.remove\('hidden'\)/);
-  assert.match(avatar, /avatar\.style\.display = 'none';/);
+  const panel = cards.slice(cards.indexOf('function paintAccountPanelDiagnostics'), cards.indexOf('function paintAccountAvatar'));
+  assert.match(panel, /ACCOUNT_PANEL_ROWS\[row\.key\]/);
+  assert.match(panel, /el\.dataset\.state = row\.state;/);
+  assert.match(panel, /setElementText\(ids\[1\], row\.text\)/);
+  assert.match(panel, /const summary = diagnosticSummary\(diagnostics, source\);/);
+  assert.match(panel, /const redundant = summary\.endsWith\('受限'\);/);
+  assert.match(panel, /setElementText\('account-menu-summary', redundant \? '' : summary\);/);
+  assert.match(panel, /summaryEl\?\.classList\.toggle\('hidden', redundant\);/);
+  for (const id of ['account-menu-traffic-row', 'account-menu-live-perm-row', 'account-menu-cover-perm-row', 'account-menu-room-ban-row']) {
+    assert.ok(cards.includes(id), id);
+  }
+
+  const avatar = cards.slice(cards.indexOf('function paintAccountAvatar'), cards.indexOf('function paintAvatar'));
+  assert.match(avatar, /paintAvatar\('account-avatar', 'account-avatar-fallback'/);
+  assert.match(avatar, /paintAvatar\('account-panel-avatar', 'account-panel-avatar-fallback'/);
+
+  const image = cards.slice(cards.indexOf('function paintAvatar'), cards.indexOf('function paintBiliDiagnostics'));
+  assert.match(image, /avatar\.dataset\.fallbackBound/);
+  assert.match(image, /avatar\.addEventListener\('error', showFallback\)/);
+  assert.match(image, /fallback\.classList\.remove\('hidden'\)/);
+  assert.match(image, /avatar\.style\.display = 'none';/);
 
   const diag = cards.slice(cards.indexOf('function paintBiliDiagnostics'), cards.indexOf('export function renderYouTubeCard'));
   assert.match(diag, /const source = bili\.account_diagnostics_state \|\| 'unavailable';/);
@@ -169,7 +222,25 @@ test('main.js: activating the badge opens and focuses the account section', () =
   assert.match(open, /activateView\('settings'\)/);
   assert.match(open, /getElementById\('settings-bili-account'\)\?\.scrollIntoView/);
   assert.match(open, /getElementById\('bili-account-heading'\)\?\.focus\(\{ preventScroll: true \}\)/);
-  assert.match(main, /function initAccountBadge\(\) \{\s*document\.getElementById\('account-badge'\)\?\.addEventListener\('click', openAccountSettings\);/);
+  assert.match(main, /import \{ initAccountMenu \} from '\.\/account-menu\.js';/);
+  assert.match(main, /function initAccountBadge\(\) \{\s*initAccountMenu\(\{ openSettings: openAccountSettings \}\);\s*\}/);
+  assert.ok(!main.includes('bili-diag-link'), 'the deleted 查看诊断 button has no listener left behind');
   assert.match(main, /initAccountBadge\(\);/);
   validatePublicModules(['public-src/js/main.js', 'src/js/status-cards.js', 'src/js/account-diagnostics.js']);
+});
+
+test('account-menu: auth slot, one logout path and Escape dismissal', () => {
+  assert.match(menuJs, /import \{ getWebUiAuth, promptWebUiLogin, refreshWebUiAuth \} from '\.\/api\.js';/);
+  assert.match(menuJs, /export function initAccountMenu\(\{ openSettings \} = \{\}\)/);
+  assert.match(menuJs, /classList\.toggle\('hidden', !gated\)/);
+  assert.match(menuJs, /classList\.toggle\('hidden', !auth\?\.required \|\| gated\)/);
+  assert.match(menuJs, /document\.getElementById\('webui-logout'\)\?\.click\(\)/);
+  assert.match(menuJs, /promptWebUiLogin\(\)\.then\(\(\) => refreshWebUiAuth\(\)\)/);
+  assert.match(menuJs, /addEventListener\('webui-auth-changed'/);
+  assert.match(menuJs, /event\.key !== 'Escape'/);
+  assert.match(menuJs, /classList\.add\('is-dismissed'\)/);
+  // A click focuses the chip; the panel must dismiss before the settings jump.
+  assert.match(menuJs, /chip\?\.addEventListener\('click', \(\) => \{\s*dismiss\(\);\s*openSettings\?\.\(\);\s*\}\);/);
+  assert.ok(!menuJs.includes('innerHTML'), 'CSP: no markup injection');
+  assert.ok(!menuJs.includes('fetch('), 'the /api/logout and /api/login calls stay in api.js');
 });

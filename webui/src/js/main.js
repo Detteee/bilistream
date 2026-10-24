@@ -5,6 +5,7 @@ import { initTooltips } from './tooltip.js';
 import { initPlatformCardLinks } from './platform-links.js';
 import { state, isViewActive, invalidateManagedData } from './state.js';
 import { ensureWebUiAccess, getJson, postJson } from './api.js';
+import { initAccountMenu } from './account-menu.js';
 import { formatNetworkRate, formatSpeedRatio, formatFps } from './format.js';
 import { createAnalyticsLoader } from './analytics-loader.js';
 import { configureEventStream, initEventStream } from './events.js';
@@ -144,8 +145,7 @@ function openAccountSettings() {
 }
 
 function initAccountBadge() {
-  document.getElementById('account-badge')?.addEventListener('click', openAccountSettings);
-  document.getElementById('bili-diag-link')?.addEventListener('click', openAccountSettings);
+  initAccountMenu({ openSettings: openAccountSettings });
 }
 
 function initViewRouter() {
