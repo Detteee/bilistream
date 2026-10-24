@@ -54,6 +54,11 @@ pub(crate) struct Query {
     pub kinds: Vec<String>,
     #[serde(default)]
     pub severities: Vec<String>,
+    /// Event groups (`group=a,b`), already reduced to the tokens this build
+    /// knows. Not serialized when empty, so a peer on the previous build still
+    /// decodes an ordinary feed request (`Query` denies unknown fields).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(default)]
     pub subject: Option<String>,
     #[serde(default)]
@@ -108,6 +113,21 @@ fn list(params: &HashMap<String, String>, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The event feed's groups (`group=a,b`), see `group_matches`. Unknown tokens
+/// are dropped: a typo narrows nothing instead of emptying the feed or failing
+/// the request.
+const EVENT_GROUPS: [&str; 5] = ["anomaly", "normal", "bili", "conn", "infra"];
+
+fn group_list(params: &HashMap<String, String>) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for group in list(params, "group") {
+        if EVENT_GROUPS.contains(&group.as_str()) && !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 pub(crate) fn encode_cursor(at: i64, eid: &str) -> String {
@@ -193,6 +213,7 @@ pub(crate) fn parse(
         cursor,
         kinds: list(params, "kind"),
         severities: list(params, "severity"),
+        groups: group_list(params),
         subject: text("subject"),
         metrics,
         session: id_list(&ids("session")),
@@ -274,7 +295,7 @@ pub(crate) fn validate_peer(q: &Query, now: i64) -> Result<(), BadRequest> {
     if q.metrics.iter().any(|m| metric_id(m).is_none()) || q.metrics.len() > 32 {
         return bad("metrics");
     }
-    if q.kinds.len() > 32 || q.severities.len() > 8 {
+    if q.kinds.len() > 32 || q.severities.len() > 8 || q.groups.len() > 32 {
         return bad("filters");
     }
     let long = |v: &Option<String>| v.as_ref().is_some_and(|v| v.is_empty() || v.len() > 200);
@@ -953,14 +974,65 @@ pub(crate) fn end_reason_label(code: &str) -> &'static str {
     }
 }
 
+/// Level of a derived `stream.ended` row (PRD R3.4). A B站 cut means a third
+/// party ended the stream: that is a warning. A violation auto-stop is an
+/// error. The abnormal exits keep the warning they always had; a planned or
+/// normal end stays info.
+pub(crate) fn end_event_level(code: &str, cut_off: bool, warning_stop: bool) -> &'static str {
+    if cut_off {
+        "warn"
+    } else if warning_stop {
+        "error"
+    } else if matches!(code, "aborted" | "process_restart") {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+/// Exact kind or a dotted prefix: `stream` matches `stream.failed`, and
+/// `stream.fail` matches nothing.
+fn kind_is(prefix: &str, kind: &str) -> bool {
+    kind == prefix
+        || kind
+            .strip_prefix(prefix)
+            .is_some_and(|r| r.starts_with('.'))
+}
+
 fn kind_matches(kinds: &[String], kind: &str) -> bool {
-    kinds.is_empty()
-        || kinds.iter().any(|k| {
-            kind == k
-                || kind
-                    .strip_prefix(k.as_str())
-                    .is_some_and(|r| r.starts_with('.'))
-        })
+    kinds.is_empty() || kinds.iter().any(|k| kind_is(k, kind))
+}
+
+/// The feed's `group` filter, an OR over the named groups and an AND with
+/// `kind`/`severity`. `anomaly`/`normal` read the row's level; `bili`, `conn`
+/// and `infra` classify by kind. `bili` also claims the two B站 end reasons,
+/// whose only trace on a derived `stream.ended` row is its detail label.
+/// Unknown tokens narrow nothing, mirroring `group_list` when they arrive in a
+/// peer's body.
+fn group_matches(groups: &[String], e: &EventItem) -> bool {
+    let mut known = false;
+    for group in groups {
+        let hit = match group.as_str() {
+            "anomaly" => matches!(e.severity.as_str(), "warn" | "error"),
+            "normal" => e.severity == "info",
+            "bili" => {
+                kind_is("bili", &e.kind)
+                    || (e.kind == "stream.ended"
+                        && (e.detail.ends_with(CUT_OFF_END_LABEL)
+                            || e.detail.ends_with(WARNING_STOP_END_LABEL)))
+            }
+            "conn" => ["stream.failed", "stream.reconnecting", "ffmpeg"]
+                .iter()
+                .any(|k| kind_is(k, &e.kind)),
+            "infra" => kind_is("cluster", &e.kind) || e.kind == "notify.sent",
+            _ => continue,
+        };
+        known = true;
+        if hit {
+            return true;
+        }
+    }
+    !known
 }
 
 pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPage> {
@@ -1071,7 +1143,6 @@ pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPag
             }
             if let Some(end) = ended.filter(|end| in_window(*end)) {
                 let code = reason.clone().unwrap_or_default();
-                let bad = matches!(code.as_str(), "aborted" | "process_restart");
                 let (cut_off, warning_stop, _) =
                     session_end_state(conn, id, &node, started, Some(end), Some(&code))?;
                 let label = if cut_off {
@@ -1087,7 +1158,7 @@ pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPag
                     "stream.ended",
                     format!("转播结束：{name}"),
                     format!("时长 {} 分钟 · {}", (end - started).max(0) / 60, label),
-                    if bad { "warn" } else { "info" },
+                    end_event_level(&code, cut_off, warning_stop),
                 ));
             }
             let runs = runs_of(conn, id)?;
@@ -1179,6 +1250,7 @@ pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPag
             && e.at <= q.to
             && kind_matches(&q.kinds, &e.kind)
             && (q.severities.is_empty() || q.severities.contains(&e.severity))
+            && group_matches(&q.groups, e)
             && q.cursor
                 .as_ref()
                 .is_none_or(|(at, eid)| (e.at, &e.eid) < (*at, eid))

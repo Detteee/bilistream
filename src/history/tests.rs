@@ -1648,6 +1648,258 @@ fn events_filter_by_comma_severity_and_kind_prefix() {
         .all(|e| e.kind.starts_with("stream.")));
 }
 
+// -------------------------------------------------------- event groups
+
+/// The events feed through `parse`, so `group`, `severity` and `kind` combine
+/// exactly as one HTTP request combines them.
+fn feed(w: &Writer, extra: &[(&str, &str)]) -> Vec<query::EventItem> {
+    let mut p: HashMap<String, String> = HashMap::new();
+    p.insert("from".into(), (T0 - 10).to_string());
+    p.insert("to".into(), (T0 + 5_000).to_string());
+    p.insert("limit".into(), "100".into());
+    for (k, v) in extra {
+        p.insert((*k).into(), (*v).into());
+    }
+    let now = T0 + 5_000;
+    let qq = query::parse(&p, now, 90, 20).unwrap();
+    query::events(&w.conn, &qq).unwrap().items
+}
+
+/// `kind/severity@seconds-after-T0` of a feed page, sorted: a group filter is
+/// asserted on the exact rows it admits, not on their order.
+fn feed_rows(w: &Writer, extra: &[(&str, &str)]) -> Vec<String> {
+    let mut rows: Vec<String> = feed(w, extra)
+        .iter()
+        .map(|e| format!("{}/{}@{}", e.kind, e.severity, e.at - T0))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn rows_at(pairs: &[(&str, i64)]) -> Vec<String> {
+    let mut rows: Vec<String> = pairs
+        .iter()
+        .map(|(label, at)| format!("{label}@{at}"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// One source row per group: a failed and a reconnected ffmpeg run plus an
+/// `ffmpeg.stuck` row (`conn`), a cut-off end and a violation auto-stop
+/// (`bili`), a cluster row and a QQ attempt (`infra`), and plain info rows
+/// (`normal`). Every row sits at a distinct second after `T0`.
+fn group_fixture(name: &str) -> Writer {
+    let (mut w, _) = writer(name);
+    session(&mut w, 1, T0, None);
+    w.apply(&ev(
+        T0 + 100,
+        EventKind::FfmpegExited {
+            seq: 1,
+            run: 10,
+            code: Some(1),
+            success: false,
+            counted_failure: true,
+            diagnostic: None,
+        },
+    ))
+    .unwrap();
+    w.apply(&ev(T0 + 110, EventKind::FfmpegStarted { seq: 1, run: 11 }))
+        .unwrap();
+    w.apply(&ev(
+        T0 + 200,
+        EventKind::FfmpegExited {
+            seq: 1,
+            run: 11,
+            code: Some(0),
+            success: true,
+            counted_failure: false,
+            diagnostic: None,
+        },
+    ))
+    .unwrap();
+    w.apply(&ev(T0 + 210, EventKind::FfmpegStarted { seq: 1, run: 12 }))
+        .unwrap();
+    end(&mut w, 1, T0 + 600, EndReason::Aborted);
+    session(&mut w, 2, T0 + 1_000, None);
+    cut(&mut w, T0 + 1_100, Some(2), V2_TEXT, 7);
+    end(&mut w, 2, T0 + 1_105, EndReason::BiliStopped);
+    session(&mut w, 3, T0 + 2_000, None);
+    warning(&mut w, T0 + 2_100, "图片内容不适宜，请立即调整", 4);
+    end(&mut w, 3, T0 + 2_105, EndReason::BiliStopped);
+    session(&mut w, 4, T0 + 3_000, None);
+    end(&mut w, 4, T0 + 3_005, EndReason::SourceEnded);
+    w.apply(&ev(
+        T0 + 3_100,
+        EventKind::NotifySent {
+            key: "node.down".into(),
+            dedup: "test-key".into(),
+            phase: "fire",
+            mode: Some("active"),
+            ok: false,
+            code: Some(40034105),
+            trace_id: None,
+            test: false,
+            suppressed: 0,
+            undelivered: 1,
+        },
+    ))
+    .unwrap();
+    // Rows only the recorder's producers would write; the feed reads them like
+    // any other stored event.
+    for (eid, at, kind, severity) in [
+        ("cl-1", T0 + 3_200, "cluster.node_state", "info"),
+        ("ff-1", T0 + 3_300, "ffmpeg.stuck", "warn"),
+    ] {
+        w.conn
+            .execute(
+                "INSERT INTO events(eid,at,node,kind,severity,title,detail)
+                 VALUES (?1,?2,'local',?3,?4,'t','d')",
+                rusqlite::params![eid, at, kind, severity],
+            )
+            .unwrap();
+    }
+    w
+}
+
+#[test]
+fn every_group_admits_its_own_rows() {
+    let w = group_fixture("groups");
+    assert_eq!(
+        feed_rows(&w, &[("group", "bili")]),
+        rows_at(&[
+            ("bili.cut_off/error", 1_100),
+            ("bili.warning.stop/warn", 2_100),
+            ("stream.ended/error", 2_105),
+            ("stream.ended/warn", 1_105),
+        ]),
+        "native bili rows plus the two B站 end reasons"
+    );
+    assert_eq!(
+        feed_rows(&w, &[("group", "conn")]),
+        rows_at(&[
+            ("stream.failed/error", 100),
+            ("stream.reconnecting/warn", 200),
+            ("ffmpeg.stuck/warn", 3_300),
+        ])
+    );
+    assert_eq!(
+        feed_rows(&w, &[("group", "infra")]),
+        rows_at(&[
+            ("notify.sent/warn", 3_100),
+            ("cluster.node_state/info", 3_200),
+        ])
+    );
+    assert_eq!(
+        feed_rows(&w, &[("group", "normal")]),
+        rows_at(&[
+            ("stream.started/info", 0),
+            ("stream.started/info", 1_000),
+            ("stream.started/info", 2_000),
+            ("stream.started/info", 3_000),
+            ("stream.ended/info", 3_005),
+            ("cluster.node_state/info", 3_200),
+        ])
+    );
+    assert_eq!(
+        feed_rows(&w, &[("group", "anomaly")]),
+        rows_at(&[
+            ("stream.failed/error", 100),
+            ("stream.reconnecting/warn", 200),
+            ("stream.ended/warn", 600),
+            ("bili.cut_off/error", 1_100),
+            ("stream.ended/warn", 1_105),
+            ("bili.warning.stop/warn", 2_100),
+            ("stream.ended/error", 2_105),
+            ("notify.sent/warn", 3_100),
+            ("ffmpeg.stuck/warn", 3_300),
+        ])
+    );
+}
+
+#[test]
+fn a_group_only_narrows_the_severity_and_kind_filters() {
+    let w = group_fixture("groups-combined");
+    let ids = |extra: &[(&str, &str)]| -> Vec<String> {
+        feed(&w, extra).iter().map(|e| e.eid.clone()).collect()
+    };
+    // `anomaly` is exactly `severity=warn,error`.
+    assert_eq!(
+        ids(&[("group", "anomaly")]),
+        ids(&[("severity", "warn,error")])
+    );
+    assert_eq!(ids(&[("group", "anomaly")]).len(), 9);
+    // AND with `kind`: only stream rows survive both.
+    assert_eq!(
+        feed_rows(&w, &[("group", "anomaly"), ("kind", "stream")]),
+        rows_at(&[
+            ("stream.failed/error", 100),
+            ("stream.reconnecting/warn", 200),
+            ("stream.ended/warn", 600),
+            ("stream.ended/warn", 1_105),
+            ("stream.ended/error", 2_105),
+        ])
+    );
+    // Unknown tokens are ignored: never an error, never an empty feed.
+    assert_eq!(feed_rows(&w, &[("group", "nope")]).len(), 15);
+    assert_eq!(
+        feed_rows(&w, &[("group", "nope,conn")]),
+        feed_rows(&w, &[("group", "conn")])
+    );
+    let parsed = query::parse(&params(&[("group", "nope")]), T0, 90, 20).unwrap();
+    assert!(parsed.groups.is_empty(), "{:?}", parsed.groups);
+    // A peer hands over `Query` verbatim, so unknown tokens can still reach
+    // `events`; they must narrow nothing there too.
+    let mut peer = q(T0 - 10, T0 + 5_000);
+    peer.groups = vec!["nope".into()];
+    assert_eq!(query::events(&w.conn, &peer).unwrap().items.len(), 15);
+}
+
+#[test]
+fn paging_counts_only_the_grouped_rows() {
+    let (w, _) = writer("groups-paging");
+    // Five rows for the filter hide behind a normal one on every page.
+    for i in 0..5 {
+        for (eid, at, kind, severity) in [
+            (format!("ok{i}"), T0 + 15 + i * 10, "cluster.quorum", "info"),
+            (
+                format!("bili{i}"),
+                T0 + 20 + i * 10,
+                "bili.room_locked",
+                "error",
+            ),
+        ] {
+            w.conn
+                .execute(
+                    "INSERT INTO events(eid,at,node,kind,severity,title,detail)
+                     VALUES (?1,?2,'local',?3,?4,'t','d')",
+                    rusqlite::params![eid, at, kind, severity],
+                )
+                .unwrap();
+        }
+    }
+    let mut qq = q(T0 - 10, T0 + 100);
+    qq.limit = 2;
+    qq.groups = vec!["bili".into()];
+    let mut pages = Vec::new();
+    loop {
+        let page = query::events(&w.conn, &qq).unwrap();
+        pages.extend(page.items.iter().map(|e| e.eid.clone()));
+        match page.next_cursor {
+            Some(cursor) => {
+                assert!(page.more, "a cursor means more rows");
+                let (at, eid) = cursor.split_once('~').unwrap();
+                qq.cursor = Some((at.parse().unwrap(), eid.to_string()));
+            }
+            None => {
+                assert!(!page.more, "no cursor means the end");
+                break;
+            }
+        }
+    }
+    assert_eq!(pages, ["bili4", "bili3", "bili2", "bili1", "bili0"]);
+}
+
 // ------------------------------------------------------- cluster scope
 
 struct MockPeers(HashMap<String, Result<Value, &'static str>>);
@@ -3733,27 +3985,82 @@ fn the_ended_event_of_a_cut_off_session_uses_the_cut_off_label() {
     session(&mut w, 2, T0 + 1000, None);
     end(&mut w, 2, T0 + 1100, EndReason::BiliStopped);
     let page = query::events(&w.conn, &q(T0 - 10, T0 + 2000)).unwrap();
-    let ended: Vec<&str> = page
+    let ended: Vec<(&str, &str)> = page
         .items
         .iter()
         .filter(|e| e.kind == "stream.ended")
-        .map(|e| e.detail.as_str())
+        .map(|e| (e.detail.as_str(), e.severity.as_str()))
         .collect();
     assert_eq!(ended.len(), 2, "{ended:?}");
     assert!(
-        ended.iter().any(|d| d.ends_with("· B站 切断直播")),
+        ended
+            .iter()
+            .any(|(d, s)| d.ends_with("· B站 切断直播") && *s == "warn"),
         "{ended:?}"
     );
     assert!(
         ended
             .iter()
-            .any(|d| d.ends_with("· 正常结束（B站 已下播）")),
+            .any(|(d, s)| d.ends_with("· 正常结束（B站 已下播）") && *s == "info"),
         "{ended:?}"
     );
     assert_eq!(
         query::end_reason_label("bili_stopped"),
         "正常结束（B站 已下播）"
     );
+}
+
+#[test]
+fn the_end_event_level_follows_the_end_reason() {
+    for (code, cut_off, warning_stop, level) in [
+        ("bili_stopped", true, false, "warn"),
+        ("bili_stopped", false, true, "error"),
+        ("aborted", false, false, "warn"),
+        ("process_restart", false, false, "warn"),
+        ("source_ended", false, false, "info"),
+        ("user_stop", false, false, "info"),
+        ("intentional_restart", false, false, "info"),
+        ("cluster_handoff", false, false, "info"),
+        ("", false, false, "info"),
+    ] {
+        assert_eq!(
+            query::end_event_level(code, cut_off, warning_stop),
+            level,
+            "{code} cut_off={cut_off} warning_stop={warning_stop}"
+        );
+    }
+}
+
+#[test]
+fn the_feed_levels_a_cut_off_and_a_violation_stop_by_what_happened() {
+    let (mut w, _) = writer("end-levels");
+    session(&mut w, 1, T0, None);
+    cut(&mut w, T0 + 100, Some(1), V2_TEXT, 7);
+    end(&mut w, 1, T0 + 105, EndReason::BiliStopped);
+    session(&mut w, 2, T0 + 1_000, None);
+    warning(&mut w, T0 + 1_100, "图片内容不适宜，请立即调整", 4);
+    end(&mut w, 2, T0 + 1_105, EndReason::BiliStopped);
+    session(&mut w, 3, T0 + 2_000, None);
+    end(&mut w, 3, T0 + 2_005, EndReason::Aborted);
+    session(&mut w, 4, T0 + 3_000, None);
+    end(&mut w, 4, T0 + 3_005, EndReason::ProcessRestart);
+    session(&mut w, 5, T0 + 4_000, None);
+    end(&mut w, 5, T0 + 4_005, EndReason::SourceEnded);
+    let page = query::events(&w.conn, &q(T0 - 10, T0 + 5_000)).unwrap();
+    let level = |label: &str| {
+        page.items
+            .iter()
+            .find(|e| e.kind == "stream.ended" && e.detail.ends_with(label))
+            .map(|e| e.severity.as_str())
+    };
+    assert_eq!(level(query::CUT_OFF_END_LABEL), Some("warn"));
+    assert_eq!(level(query::WARNING_STOP_END_LABEL), Some("error"));
+    assert_eq!(level(query::end_reason_label("aborted")), Some("warn"));
+    assert_eq!(
+        level(query::end_reason_label("process_restart")),
+        Some("warn")
+    );
+    assert_eq!(level(query::end_reason_label("source_ended")), Some("info"));
 }
 
 #[tokio::test]
@@ -3880,6 +4187,7 @@ fn ruling4_a_warning_dialog_never_sets_the_cut_off_fields() {
         "{}",
         ended.detail
     );
+    assert_eq!(ended.severity, "error", "an auto-stop is not a normal end");
 }
 
 #[test]
@@ -4166,6 +4474,7 @@ fn ruling3_old_title_rows_still_work_because_kinds_decide() {
         .find(|e| e.kind == "stream.ended")
         .unwrap();
     assert!(ended.detail.ends_with("· B站 切断直播"), "{}", ended.detail);
+    assert_eq!(ended.severity, "warn");
     // A row titled like a cut but of kind bili.warning never marks a cut.
     let (mut w, _) = writer("r3-title-spoof");
     session(&mut w, 1, T0, None);
