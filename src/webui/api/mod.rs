@@ -334,6 +334,8 @@ mod tests {
             height: None,
             x: None,
             y: None,
+            channel_id: None,
+            episode_id: None,
         };
         assert!(crop_config_from_update(&disabled).unwrap().is_none());
 
@@ -344,6 +346,8 @@ mod tests {
             height: None,
             x: Some(0),
             y: Some(0),
+            channel_id: None,
+            episode_id: None,
         };
         assert_eq!(
             crop_config_from_update(&missing).unwrap_err(),
@@ -357,6 +361,8 @@ mod tests {
             height: Some(1080),
             x: Some(0),
             y: Some(0),
+            channel_id: None,
+            episode_id: None,
         };
         assert_eq!(
             crop_config_from_update(&zero_width).unwrap_err(),
@@ -370,6 +376,8 @@ mod tests {
             height: Some(720),
             x: Some(10),
             y: Some(20),
+            channel_id: Some(" UCtest ".into()),
+            episode_id: Some(" 316566340211 ".into()),
         };
         let crop = crop_config_from_update(&valid)
             .unwrap()
@@ -378,6 +386,8 @@ mod tests {
         assert_eq!(crop.height, 720);
         assert_eq!(crop.x, 10);
         assert_eq!(crop.y, 20);
+        assert_eq!(crop.channel_id.as_deref(), Some("UCtest"));
+        assert_eq!(crop.episode_id.as_deref(), Some("316566340211"));
     }
 
     /// Monitor flags off and the channel names this module's cache tests

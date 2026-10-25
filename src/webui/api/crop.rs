@@ -309,6 +309,10 @@ pub struct UpdateCropRequest {
     pub height: Option<u32>,
     pub x: Option<u32>,
     pub y: Option<u32>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub episode_id: Option<String>,
 }
 
 pub async fn update_crop(
@@ -383,7 +387,16 @@ pub(crate) fn crop_config_from_update(
         height,
         x,
         y,
+        channel_id: optional_id(payload.channel_id.as_deref()),
+        episode_id: optional_id(payload.episode_id.as_deref()),
     }))
+}
+
+fn optional_id(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 // Get current crop configuration

@@ -244,16 +244,10 @@ fn restart_exit_should_skip_end_danmaku(reason: FfmpegLoopExitReason) -> bool {
     )
 }
 
-/// The crop setting carries over only into a restarted stream; a stop, an
-/// ended source or a new broadcast clears it.
-fn exit_keeps_crop(reason: FfmpegLoopExitReason) -> bool {
-    matches!(
-        reason,
-        FfmpegLoopExitReason::IntentionalRestart {
-            target_m3u8_available: true
-        } | FfmpegLoopExitReason::ClusterHandoff
-            | FfmpegLoopExitReason::EndCheckCancelled { restart: true }
-    )
+async fn persist_crop_config(cfg: &mut bilistream::config::Config) {
+    if let Err(e) = save_config(cfg).await {
+        tracing::error!("保存配置失败：{}", e);
+    }
 }
 
 /// The stop/restart signals and cluster gate read at the moment the source
@@ -1933,9 +1927,14 @@ struct PlatformPushOptions {
     cache: bilistream::config::FfmpegCache,
 }
 
-fn platform_push_options(cfg: &bilistream::config::Config, platform: &str) -> PlatformPushOptions {
+fn platform_push_options(
+    cfg: &bilistream::config::Config,
+    platform: &str,
+    channel_id: &str,
+    episode_id: Option<&str>,
+) -> PlatformPushOptions {
     let crop = |c: &Option<bilistream::config::CropConfig>| {
-        c.as_ref().map(|c| (c.width, c.height, c.x, c.y))
+        bilistream::crop::ffmpeg_rect_for(c, channel_id, episode_id)
     };
     // The fallbacks match the original three matches exactly: an unknown platform
     // gets no proxy and no crop, and reads the Twitch cache settings.
@@ -2158,35 +2157,6 @@ fn remember_ended_program(platform: StreamPlatform, stream_id: Option<&str>) {
     };
     tracing::info!("Niconico 节目 {} 已结束，15 分钟内不再转播该 lv", live_id);
     bilistream::plugins::niconico_ended::note_ended(live_id);
-}
-
-/// Clear every platform's crop setting once a stream ends, so the next stream
-/// starts uncropped, and persist the change if anything was cleared.
-///
-/// The caller decides *whether* to do this: a manual restart keeps the crop so it
-/// still applies to the restarted stream.
-async fn clear_crop_settings(cfg: &mut bilistream::config::Config) {
-    let mut config_changed = false;
-    if cfg.youtube.crop.is_some() {
-        tracing::info!("清除YouTube裁剪设置");
-        cfg.youtube.crop = None;
-        config_changed = true;
-    }
-    if cfg.twitch.crop.is_some() {
-        tracing::info!("清除Twitch裁剪设置");
-        cfg.twitch.crop = None;
-        config_changed = true;
-    }
-    if cfg.niconico.crop.is_some() {
-        tracing::info!("清除Niconico裁剪设置");
-        cfg.niconico.crop = None;
-        config_changed = true;
-    }
-    if config_changed {
-        if let Err(e) = save_config(cfg).await {
-            tracing::error!("保存配置失败：{}", e);
-        }
-    }
 }
 
 /// Read the two live states the end decision needs: the source's and the room's.
@@ -2427,7 +2397,8 @@ async fn run_push_loop(
             break FfmpegLoopExitReason::ClusterHandoff;
         }
 
-        let PlatformPushOptions { proxy, crop, cache } = platform_push_options(cfg, platform);
+        let PlatformPushOptions { proxy, crop, cache } =
+            platform_push_options(cfg, platform, channel_id, current_video_id);
 
         // Stop/restart requests from before this session must not
         // cancel its end-of-stream recheck.
@@ -3042,6 +3013,15 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
                 format!("{platform}:{channel_id}"),
                 current_video_id.as_deref(),
             );
+            if let Some(slot) = bilistream::crop::slot(&mut cfg, platform) {
+                if bilistream::crop::prepare_for_push(
+                    slot,
+                    &channel_id,
+                    current_video_id.as_deref(),
+                ) {
+                    persist_crop_config(&mut cfg).await;
+                }
+            }
             // 统计: one relay session per stream selection, opened by the
             // first real push; dropping it unfinished records `aborted`.
             let mut history_session: Option<crate::history::SessionGuard> = None;
@@ -3104,10 +3084,20 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
                 clear_manual_stop();
             }
 
-            // Don't clear on a manual restart - let the crop apply to the
-            // restarted stream.
-            if !exit_keeps_crop(ffmpeg_loop_exit_reason) {
-                clear_crop_settings(&mut cfg).await;
+            if matches!(
+                ffmpeg_loop_exit_reason,
+                FfmpegLoopExitReason::SourceEnded | FfmpegLoopExitReason::NewBroadcast
+            ) {
+                if let Some(slot) = bilistream::crop::slot(&mut cfg, platform) {
+                    if bilistream::crop::on_source_over(
+                        slot,
+                        &channel_id,
+                        current_video_id.as_deref(),
+                    ) {
+                        tracing::info!("源直播结束，清除裁剪设置");
+                        persist_crop_config(&mut cfg).await;
+                    }
+                }
             }
 
             // Stop priority monitoring when ffmpeg loop ends
@@ -5270,13 +5260,12 @@ mod tests {
     }
 
     #[test]
-    fn new_broadcast_exit_skips_end_danmaku_and_clears_crop() {
+    fn new_broadcast_exit_skips_end_danmaku() {
         use FfmpegLoopExitReason as R;
         assert_eq!(
             end_action(R::NewBroadcast, false, false, true, true),
             EndAction::SkipNewBroadcast
         );
-        assert!(!exit_keeps_crop(R::NewBroadcast));
     }
 
     /// F1 (a)/(c): flags and bumps from before the session (e.g. a standby
@@ -5299,23 +5288,10 @@ mod tests {
         );
     }
 
-    /// F2: only a restart keeps the crop; a stop during the recheck clears it.
+    /// F2: a stop or restart during the recheck both skip the end danmaku.
     #[test]
-    fn end_check_cancel_keeps_crop_only_for_restart() {
+    fn end_check_cancel_skips_end_danmaku() {
         use FfmpegLoopExitReason as R;
-        assert!(!exit_keeps_crop(R::EndCheckCancelled { restart: false }));
-        assert!(exit_keeps_crop(R::EndCheckCancelled { restart: true }));
-        // Unchanged from before the patch.
-        assert!(exit_keeps_crop(R::IntentionalRestart {
-            target_m3u8_available: true
-        }));
-        assert!(exit_keeps_crop(R::ClusterHandoff));
-        assert!(!exit_keeps_crop(R::IntentionalRestart {
-            target_m3u8_available: false
-        }));
-        assert!(!exit_keeps_crop(R::SourceEnded));
-        assert!(!exit_keeps_crop(R::BiliStopped));
-        // Both still skip the end danmaku.
         for restart in [false, true] {
             assert!(restart_exit_should_skip_end_danmaku(R::EndCheckCancelled {
                 restart

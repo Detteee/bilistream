@@ -113,12 +113,31 @@ function cropStatusElementId(platform) {
 function setCropStatusLabel(platform, label) {
   setElementText(cropStatusElementId(platform), label);
 }
-function createCropUpdatePayload(platform, enabled, rect = {}) {
-  return {
+function cropTargetChannelId(platform, pending, config = window.configData) {
+  if (pending) {
+    if (platform === 'twitch') {
+      return pending.twitchChannelId || '';
+    }
+    return pending.channelId || '';
+  }
+  if (platform === 'youtube') {
+    return config?.youtube?.channel_id || '';
+  }
+  if (platform === 'niconico') {
+    return config?.niconico?.channel_id || '';
+  }
+  return config?.twitch?.channel_id || '';
+}
+function createCropUpdatePayload(platform, enabled, rect = {}, channelId = '') {
+  const payload = {
     platform,
     enabled,
     ...rect
   };
+  if (enabled && channelId) {
+    payload.channel_id = channelId;
+  }
+  return payload;
 }
 function postCropUpdate(payload) {
   return postJsonApi('/api/crop/update', payload);
@@ -667,7 +686,12 @@ async function saveCropSelection(restart) {
 
   cropSaving = true;
   try {
-    const result = await postCropUpdate(createCropUpdatePayload(platform, true, { x, y, width, height }));
+    const result = await postCropUpdate(createCropUpdatePayload(
+      platform,
+      true,
+      { x, y, width, height },
+      cropTargetChannelId(platform, session.pendingSwitch)
+    ));
     if (!isCropSessionCurrent(session)) return;
 
     if (result.success) {
@@ -750,6 +774,7 @@ export {
   showCropCanvasContainer,
   hideCropCanvasContainer,
   setCropStatusLabel,
+  cropTargetChannelId,
   createCropUpdatePayload,
   postCropUpdate,
   openCropConfig,

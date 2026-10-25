@@ -259,6 +259,13 @@ pub async fn switch_stream(
         if let Some(area_id) = payload.area_id {
             cfg.niconico.area_v2 = area_id;
         }
+        crate::crop::on_target_change(
+            &mut cfg.niconico.crop,
+            &previous_cfg.niconico.channel_id,
+            Some(previous_cfg.niconico.live_id.as_str()),
+            &cfg.niconico.channel_id,
+            Some(cfg.niconico.live_id.as_str()),
+        );
 
         if let Err(refusal) = save_stream_switch_config(&mut cfg).await {
             return Ok(refusal);
@@ -350,6 +357,16 @@ pub async fn switch_stream(
         if let Some(area_id) = payload.area_id {
             cfg.twitch.area_v2 = area_id;
         }
+        let previous_stream =
+            crate::plugins::twitch_live::live_stream_id(&previous_cfg.twitch.channel_id);
+        let next_stream = crate::plugins::twitch_live::live_stream_id(&cfg.twitch.channel_id);
+        crate::crop::on_target_change(
+            &mut cfg.twitch.crop,
+            &previous_cfg.twitch.channel_id,
+            previous_stream.as_deref(),
+            &cfg.twitch.channel_id,
+            next_stream.as_deref(),
+        );
 
         if let Err(refusal) = save_stream_switch_config(&mut cfg).await {
             return Ok(refusal);
@@ -424,6 +441,13 @@ pub async fn switch_stream(
     if let Some(area_id) = payload.area_id {
         cfg.youtube.area_v2 = area_id;
     }
+    crate::crop::on_target_change(
+        &mut cfg.youtube.crop,
+        &previous_cfg.youtube.channel_id,
+        None,
+        &cfg.youtube.channel_id,
+        None,
+    );
 
     // Save config as JSON
     if let Err(refusal) = save_stream_switch_config(&mut cfg).await {

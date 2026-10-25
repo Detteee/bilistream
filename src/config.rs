@@ -798,12 +798,19 @@ fn default_niconico_ffmpeg_cache() -> FfmpegCache {
 }
 
 /// Struct representing crop configuration for video filtering
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 pub struct CropConfig {
     pub width: u32,
     pub height: u32,
     pub x: u32,
     pub y: u32,
+    /// Channel this rectangle belongs to. A 裁剪切换 writes the new target
+    /// here before the switch so a later target change does not drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// Video id / live id this rectangle belongs to. Bound on the first push.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_id: Option<String>,
 }
 
 fn default_quality() -> String {

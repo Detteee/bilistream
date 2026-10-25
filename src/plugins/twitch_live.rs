@@ -378,6 +378,36 @@ pub(crate) fn roster_answered() -> Option<Instant> {
     })
 }
 
+/// GQL `user.stream.id` for this login while the overlay answer is still fresh.
+/// Empty or stale answers are absence, not a new live.
+pub(crate) fn live_stream_id(login: &str) -> Option<String> {
+    #[cfg(test)]
+    return watch_test::with_lock(|| live_stream_id_unlocked(login));
+    #[cfg(not(test))]
+    live_stream_id_unlocked(login)
+}
+
+fn live_stream_id_unlocked(login: &str) -> Option<String> {
+    let login = normalize(login);
+    if login.is_empty() {
+        return None;
+    }
+    with_state(|state| {
+        let fresh = state.answered_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
+        if !fresh {
+            return None;
+        }
+        state
+            .answers
+            .live
+            .get(&login)
+            .and_then(Option::as_ref)
+            .map(|stream| stream.stream_id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+}
+
 /// The list's items corrected by the answers (`apply`), or as they are when GQL
 /// has not answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
@@ -920,6 +950,15 @@ mod tests {
         );
         let roster = vec![toko()];
         assert_eq!(asked_logins(&roster, None), vec!["urs_toko".to_string()]);
+    }
+
+    #[test]
+    fn live_stream_id_is_the_gql_stream_id_while_the_answer_is_fresh() {
+        let _guard = WatchTestGuard::acquire();
+        assert_eq!(live_stream_id("urs_toko"), None);
+        publish_live(Instant::now(), "URS_toko", "UCtoko", "宿題", None);
+        assert_eq!(live_stream_id("urs_toko").as_deref(), Some("watch-test"));
+        assert_eq!(live_stream_id(""), None);
     }
 
     #[test]
