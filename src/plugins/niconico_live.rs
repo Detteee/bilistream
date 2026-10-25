@@ -4,8 +4,10 @@
 //! asks about every roster channel, and the lists overlay those answers
 //! (`overlay`). While the Niconico monitor is on, it asks about the target
 //! too, whose turn to live ends the monitor's wait (`take_monitor_wake`), as
-//! YouTube's and Twitch's go-live do. There is no batch API, so each channel
-//! is one `ch.nicovideo.jp/{id}/live` GET.
+//! YouTube's and Twitch's go-live do. The QQ watch list calls [`keep_roster`]
+//! so that same roster poll keeps running when nobody has the list open.
+//! There is no batch API, so each channel is one `ch.nicovideo.jp/{id}/live`
+//! GET.
 //!
 //! vspo posts a start time and does not go live unannounced, so an idle or
 //! far-scheduled channel is asked once a day. From ten minutes before that
@@ -152,6 +154,9 @@ impl PollState {
 }
 
 static STATE: LazyLock<Mutex<PollState>> = LazyLock::new(|| Mutex::new(PollState::default()));
+/// When set, `poll_pass` scans the channels.json roster even with no list lease
+/// — the same set and cadence as the status page.
+static KEEP_ROSTER: AtomicBool = AtomicBool::new(false);
 /// `notify_one` keeps one permit while the worker is busy.
 static WAKE: Notify = Notify::const_new();
 
@@ -200,6 +205,36 @@ fn target_channel(enable_monitor: bool, channel_id: &str) -> Option<String> {
 /// next tick.
 pub(crate) fn wake() {
     WAKE.notify_one();
+}
+
+/// Keep scanning the channels.json roster even when no stream list is leased.
+/// Same channels and cadence as the status page. The watch list turns this on
+/// while it needs unrelayed Niconico go-lives.
+pub fn keep_roster(active: bool) {
+    #[cfg(test)]
+    return watch_test::with_lock(|| set_keep_roster(active));
+    #[cfg(not(test))]
+    set_keep_roster(active);
+}
+
+fn set_keep_roster(active: bool) {
+    if KEEP_ROSTER.swap(active, Ordering::SeqCst) != active {
+        wake();
+    }
+}
+
+fn roster_wanted() -> bool {
+    KEEP_ROSTER.load(Ordering::SeqCst) || crate::webui::stream_list::any_leased()
+}
+
+fn asked_ids(roster: &[RosterChannel], target: Option<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    roster
+        .iter()
+        .map(|entry| entry.channel_id.clone())
+        .chain(target)
+        .filter(|id| seen.insert(id.clone()))
+        .collect()
 }
 
 /// The roster's Niconico channels that also name a YouTube channel.
@@ -432,23 +467,18 @@ pub async fn monitor_status(
     }
 }
 
-/// Asks the listing pages when due: about the roster while a list is leased,
-/// and about the target while its monitor is on. A leased pass records the
-/// roster even when no channel is due.
+/// Asks the listing pages when due: about the roster while a list is leased
+/// or the watch list is keeping that roster, and about the target while its
+/// monitor is on. A leased pass records the roster even when no channel is
+/// due. Cadence is unchanged.
 async fn poll_pass(cfg: &Config) {
     let target = target_channel(cfg.niconico.enable_monitor, &cfg.niconico.channel_id);
-    let roster = if crate::webui::stream_list::any_leased() {
+    let roster = if roster_wanted() {
         roster_channels().await
     } else {
         Vec::new()
     };
-    let mut seen = HashSet::new();
-    let ids: Vec<String> = roster
-        .iter()
-        .map(|entry| entry.channel_id.clone())
-        .chain(target.clone())
-        .filter(|id| seen.insert(id.clone()))
-        .collect();
+    let ids = asked_ids(&roster, target.clone());
     if ids.is_empty() {
         return;
     }
@@ -523,6 +553,13 @@ fn withhold_ended(answers: &Answers) -> Answers {
 /// The list's items corrected by the listings, or as they are when no listing
 /// has answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
+    #[cfg(test)]
+    return watch_test::with_lock(|| overlay_unlocked(items));
+    #[cfg(not(test))]
+    overlay_unlocked(items)
+}
+
+fn overlay_unlocked(items: Vec<StreamItem>) -> Vec<StreamItem> {
     let now = Instant::now();
     let answers = with_state(|state| {
         let fresh = state
@@ -649,6 +686,100 @@ fn new_item(
         placeholder_type: Some("external-stream".to_string()),
         yt_confirmed: false,
     }
+}
+
+#[cfg(test)]
+mod watch_test {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::MutexGuard;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HOLDING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+        HOLDING.with(|holding| {
+            if holding.get() {
+                return f();
+            }
+            let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            holding.set(true);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    HOLDING.with(|holding| holding.set(false));
+                }
+            }
+            let _reset = Reset;
+            f()
+        })
+    }
+
+    pub(crate) struct Guard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Guard {
+        pub(crate) fn acquire() -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            HOLDING.with(|holding| holding.set(true));
+            reset();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            reset();
+            HOLDING.with(|holding| holding.set(false));
+        }
+    }
+
+    fn reset() {
+        super::KEEP_ROSTER.store(false, Ordering::SeqCst);
+        super::with_state(|state| *state = PollState::default());
+    }
+}
+
+#[cfg(test)]
+pub(crate) use watch_test::Guard as WatchTestGuard;
+
+#[cfg(test)]
+pub(crate) fn roster_kept() -> bool {
+    KEEP_ROSTER.load(Ordering::SeqCst)
+}
+
+/// Test seam: fill the overlay cache with one OnAir roster channel.
+#[cfg(test)]
+pub(crate) fn publish_live(
+    answered_at: Instant,
+    channel_id: &str,
+    youtube_id: &str,
+    live_id: &str,
+    title: &str,
+) {
+    watch_test::with_lock(|| {
+        let channel_id = niconico_channel_id_of(channel_id);
+        with_state(|state| {
+            state.answered_at = Some(answered_at);
+            state.answers.roster = vec![RosterChannel {
+                channel_id: channel_id.clone(),
+                youtube_id: youtube_id.to_string(),
+                name: String::new(),
+            }];
+            state.answers.listings.insert(
+                channel_id,
+                ChannelLiveListing::OnAir(ChannelProgram {
+                    live_id: live_id.to_string(),
+                    title: Some(title.to_string()),
+                    start_at: None,
+                    thumbnail: Some("https://listing-thumbnail.example/t.jpg".to_string()),
+                }),
+            );
+        });
+    });
 }
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -1266,6 +1397,66 @@ mod tests {
         let shown = withhold_ended(&answers);
         assert!(
             apply(live, &shown).is_empty(),
+            "an ended program is not a live card"
+        );
+    }
+
+    #[test]
+    fn keep_roster_uses_the_status_page_roster_and_an_idle_pass_stays_empty() {
+        let _guard = WatchTestGuard::acquire();
+        keep_roster(true);
+        assert!(roster_kept());
+        assert!(roster_wanted());
+        keep_roster(false);
+        assert!(!roster_kept());
+        assert!(
+            asked_ids(&[], None).is_empty(),
+            "no lease, no keep_roster, no monitor still skips the pass"
+        );
+        assert_eq!(asked_ids(&[vspo()], None), vec!["vspo".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn keep_roster_wakes_only_when_the_flag_changes() {
+        let _guard = WatchTestGuard::acquire();
+        let _ = tokio::time::timeout(Duration::ZERO, WAKE.notified()).await;
+
+        keep_roster(true);
+        tokio::time::timeout(Duration::from_millis(50), WAKE.notified())
+            .await
+            .expect("turning the roster on wakes");
+
+        keep_roster(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), WAKE.notified())
+                .await
+                .is_err(),
+            "the same flag must not wake"
+        );
+    }
+
+    #[test]
+    fn overlay_of_an_empty_list_adds_the_on_air_roster_card() {
+        let _guard = WatchTestGuard::acquire();
+        publish_live(Instant::now(), "vspo", "UCvspo", "lv-watch-9001", "激ロー");
+        let items = overlay(Vec::new());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "live");
+        assert_eq!(items[0].channel.id, "UCvspo");
+        assert_eq!(items[0].title, "激ロー");
+        assert_eq!(
+            live_id_from_link(items[0].link.as_deref().unwrap_or("")).as_deref(),
+            Some("lv-watch-9001")
+        );
+    }
+
+    #[test]
+    fn overlay_drops_an_ended_on_air_card() {
+        let _guard = WatchTestGuard::acquire();
+        crate::plugins::niconico_ended::note_ended("lv-watch-9003");
+        publish_live(Instant::now(), "vspo", "UCvspo", "lv-watch-9003", "ended");
+        assert!(
+            overlay(Vec::new()).is_empty(),
             "an ended program is not a live card"
         );
     }

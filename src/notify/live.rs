@@ -4,10 +4,11 @@
 //! live when an index row for one of its linked accounts says so. The rows
 //! come from two places, both fed into [`LiveWatch::channel_live`]: the
 //! YouTube/Twitch/Niconico status card of this node or of any fresh cluster
-//! node (only the relayed channel), and the watched roster read from the
-//! Holodex/YouTube index by [`super::watch_index`]. The index read is what
-//! makes a channel that is merely watched, never restreamed, report going
-//! live. The notice is not tied to whether the relay actually started.
+//! node (only the relayed channel), and the watched roster read by
+//! [`super::watch_index`] (YouTube poll plus Twitch/Niconico overlay cards).
+//! That facade is what makes a channel that is merely watched, never
+//! restreamed, report going live. The notice is not tied to whether the
+//! relay actually started.
 //!
 //! One notice per channel episode, cluster-wide. All linked platforms share
 //! `stream.live:<kind>:<name>`, kept in step with a per-account mark for

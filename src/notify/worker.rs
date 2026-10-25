@@ -1466,8 +1466,9 @@ impl Worker {
     /// Watch-list go-live (the single call site; see `live.rs`).
     ///
     /// `seen` carries the status-card observations: the channel this node
-    /// relays. Watched channels that are not relayed come from the index poll
-    /// in `watch_index.rs`, appended here so both sources feed one detector.
+    /// relays. Watched channels that are not relayed come from
+    /// `watch_index.rs` (YouTube poll plus Twitch/Niconico overlay cards),
+    /// appended here so both sources feed one detector.
     fn channel_live(&mut self, now: u64, seen: &[live::LiveObservation]) {
         let catalog = match super::config::WatchCatalog::load(&self.store) {
             Ok(catalog) => catalog,

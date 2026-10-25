@@ -4,8 +4,10 @@
 //! leased, the worker asks about every roster login, and the lists correct
 //! Holodex's Twitch items with the answers (`overlay`). While the Twitch monitor
 //! is on, it asks about the target too, whose turn to live ends the monitor's
-//! wait (`take_monitor_wake`), as YouTube's go-live does. GQL needs no key and
-//! has no quota, so every node asks for itself.
+//! wait (`take_monitor_wake`), as YouTube's go-live does. The QQ watch list
+//! calls [`keep_roster`] so that same roster poll keeps running when nobody
+//! has the list open. GQL needs no key and has no quota, so every node asks
+//! for itself.
 
 use super::twitch::channel_id_from_url;
 use std::collections::{HashMap, HashSet};
@@ -109,6 +111,9 @@ impl PollState {
 }
 
 static STATE: LazyLock<Mutex<PollState>> = LazyLock::new(|| Mutex::new(PollState::default()));
+/// When set, `poll_pass` scans the channels.json roster even with no list lease
+/// — the same set and cadence as the status page.
+static KEEP_ROSTER: AtomicBool = AtomicBool::new(false);
 /// `notify_one` keeps one permit while the worker is busy.
 static WAKE: Notify = Notify::const_new();
 
@@ -156,6 +161,36 @@ fn target_login(enable_monitor: bool, channel_id: &str) -> Option<String> {
 /// this so the roster is covered without waiting for the next tick.
 pub(crate) fn wake() {
     WAKE.notify_one();
+}
+
+/// Keep scanning the channels.json roster even when no stream list is leased.
+/// Same logins and cadence as the status page. The watch list turns this on
+/// while it needs unrelayed Twitch go-lives.
+pub fn keep_roster(active: bool) {
+    #[cfg(test)]
+    return watch_test::with_lock(|| set_keep_roster(active));
+    #[cfg(not(test))]
+    set_keep_roster(active);
+}
+
+fn set_keep_roster(active: bool) {
+    if KEEP_ROSTER.swap(active, Ordering::SeqCst) != active {
+        wake();
+    }
+}
+
+fn roster_wanted() -> bool {
+    KEEP_ROSTER.load(Ordering::SeqCst) || crate::webui::stream_list::any_leased()
+}
+
+fn asked_logins(roster: &[RosterLogin], target: Option<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    roster
+        .iter()
+        .map(|entry| entry.login.clone())
+        .chain(target)
+        .filter(|login| seen.insert(login.clone()))
+        .collect()
 }
 
 /// The roster's Twitch logins that also name a YouTube channel.
@@ -272,22 +307,16 @@ fn poll_due(attempt: Option<Instant>, new_login: bool, now: Instant) -> bool {
     since >= POLL_EVERY || (new_login && since >= NEW_LOGIN_GAP)
 }
 
-/// Asks GQL when due: about the roster while a list is leased, and about the
-/// target while its monitor is on.
+/// Asks GQL when due: about the roster while a list is leased or the watch
+/// list is keeping that roster, and about the target while its monitor is on.
 async fn poll_pass(cfg: &Config) {
     let target = target_login(cfg.twitch.enable_monitor, &cfg.twitch.channel_id);
-    let roster = if crate::webui::stream_list::any_leased() {
+    let roster = if roster_wanted() {
         roster_logins().await
     } else {
         Vec::new()
     };
-    let mut seen = HashSet::new();
-    let logins: Vec<String> = roster
-        .iter()
-        .map(|entry| entry.login.clone())
-        .chain(target.clone())
-        .filter(|login| seen.insert(login.clone()))
-        .collect();
+    let logins = asked_logins(&roster, target.clone());
     if logins.is_empty() {
         return;
     }
@@ -339,6 +368,13 @@ async fn poll_pass(cfg: &Config) {
 /// The list's items corrected by the answers (`apply`), or as they are when GQL
 /// has not answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
+    #[cfg(test)]
+    return watch_test::with_lock(|| overlay_unlocked(items));
+    #[cfg(not(test))]
+    overlay_unlocked(items)
+}
+
+fn overlay_unlocked(items: Vec<StreamItem>) -> Vec<StreamItem> {
     let now = Instant::now();
     let answers = with_state(|state| {
         let fresh = state
@@ -423,6 +459,103 @@ fn new_item(entry: &RosterLogin, stream: &TwitchLive, items: &[StreamItem]) -> S
         placeholder_type: Some("external-stream".to_string()),
         yt_confirmed: false,
     }
+}
+
+#[cfg(test)]
+mod watch_test {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::MutexGuard;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static HOLDING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+        HOLDING.with(|holding| {
+            if holding.get() {
+                return f();
+            }
+            let _lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            holding.set(true);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    HOLDING.with(|holding| holding.set(false));
+                }
+            }
+            let _reset = Reset;
+            f()
+        })
+    }
+
+    pub(crate) struct Guard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Guard {
+        pub(crate) fn acquire() -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            HOLDING.with(|holding| holding.set(true));
+            reset();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            reset();
+            HOLDING.with(|holding| holding.set(false));
+        }
+    }
+
+    fn reset() {
+        super::KEEP_ROSTER.store(false, Ordering::SeqCst);
+        super::with_state(|state| *state = PollState::default());
+    }
+}
+
+#[cfg(test)]
+pub(crate) use watch_test::Guard as WatchTestGuard;
+
+#[cfg(test)]
+pub(crate) fn roster_kept() -> bool {
+    KEEP_ROSTER.load(Ordering::SeqCst)
+}
+
+/// Test seam: fill the overlay cache with one live login.
+#[cfg(test)]
+pub(crate) fn publish_live(
+    answered_at: Instant,
+    login: &str,
+    youtube_id: &str,
+    title: &str,
+    thumbnail: Option<&str>,
+) {
+    watch_test::with_lock(|| {
+        let login = normalize(login);
+        with_state(|state| {
+            state.answered_at = Some(answered_at);
+            state.answers.roster = vec![RosterLogin {
+                login: login.clone(),
+                youtube_id: youtube_id.to_string(),
+                name: String::new(),
+            }];
+            state.answers.live.insert(
+                login,
+                Some(TwitchLive {
+                    stream_id: "watch-test".into(),
+                    title: title.to_string(),
+                    game: None,
+                    viewers: None,
+                    started_at: None,
+                    preview: thumbnail.map(str::to_string),
+                    avatar: None,
+                }),
+            );
+        });
+    });
 }
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -733,6 +866,59 @@ mod tests {
                 Some("https://example.com/twitch.tv/urs_toko")
             )),
             None
+        );
+    }
+
+    #[test]
+    fn keep_roster_uses_the_status_page_roster_and_an_idle_pass_stays_empty() {
+        let _guard = WatchTestGuard::acquire();
+        keep_roster(true);
+        assert!(roster_kept());
+        assert!(roster_wanted());
+        keep_roster(false);
+        assert!(!roster_kept());
+        assert!(
+            asked_logins(&[], None).is_empty(),
+            "no lease, no keep_roster, no monitor still skips the pass"
+        );
+        let roster = vec![toko()];
+        assert_eq!(asked_logins(&roster, None), vec!["urs_toko".to_string()]);
+    }
+
+    #[test]
+    fn overlay_of_an_empty_list_adds_the_live_roster_card() {
+        let _guard = WatchTestGuard::acquire();
+        publish_live(
+            Instant::now(),
+            "URS_toko",
+            "UCtoko",
+            "宿題",
+            Some("https://static-cdn.jtvnw.net/previews-ttv/live_user_urs_toko-640x360.jpg"),
+        );
+        let items = overlay(Vec::new());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, "live");
+        assert_eq!(items[0].channel.id, "UCtoko");
+        assert_eq!(row_login(&items[0]).as_deref(), Some("urs_toko"));
+        assert_eq!(items[0].title, "宿題");
+    }
+
+    #[tokio::test]
+    async fn keep_roster_wakes_only_when_the_flag_changes() {
+        let _guard = WatchTestGuard::acquire();
+        let _ = tokio::time::timeout(Duration::ZERO, WAKE.notified()).await;
+
+        keep_roster(true);
+        tokio::time::timeout(Duration::from_millis(50), WAKE.notified())
+            .await
+            .expect("turning the roster on wakes");
+
+        keep_roster(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), WAKE.notified())
+                .await
+                .is_err(),
+            "the same flag must not wake"
         );
     }
 }

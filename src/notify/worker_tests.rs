@@ -1138,6 +1138,117 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
     worker.deliver(now + 26, &single_node()).await;
     assert_eq!(mock.messages().len(), 1);
 }
+
+#[tokio::test]
+async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
+    crate::install_crypto_provider();
+    let _tw = crate::plugins::twitch_live::WatchTestGuard::acquire();
+    let _nc = crate::plugins::niconico_live::WatchTestGuard::acquire();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[{
+                "name":"主频道","aliases":[],
+                "platforms":{"youtube":"UCwatchCache","twitch":"cache_login_toko"}
+            }]}),
+        )
+        .unwrap();
+    let (mut cfg, rev) = store::load_config(&store).unwrap();
+    cfg.watch.enabled = true;
+    cfg.watch
+        .channels
+        .push(crate::notify::config::WatchChannel::Configured {
+            name: "主频道".into(),
+        });
+    store::save_config(&store, &cfg, rev).unwrap();
+    let mut worker = ready_worker(&store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    crate::plugins::twitch_live::publish_live(
+        std::time::Instant::now(),
+        "cache_login_toko",
+        "UCwatchCache",
+        "宿題",
+        Some("https://preview.example/t.jpg"),
+    );
+    // Nothing is relayed, no stream list is leased: only the Twitch overlay
+    // knows that the watched login is live.
+    worker.channel_live(now, &[]);
+    assert_eq!(worker.tracker.queued(), 1);
+    worker.deliver(now + 11, &single_node()).await;
+    let messages = mock.messages();
+    assert_eq!(messages.len(), 1);
+    let content = messages[0].1["content"].as_str().unwrap();
+    assert!(content.starts_with("🟢 主频道 开播了\n"), "{content}");
+    assert!(content.contains("Twitch"), "{content}");
+
+    worker.watch_index.publish_rows(
+        now,
+        vec![crate::notify::live::LiveObservation {
+            platform: "youtube".into(),
+            channel_id: "UCwatchCache".into(),
+            channel_name: "主频道".into(),
+            title: Some("【歌枠】".into()),
+            thumbnail: None,
+        }],
+    );
+    worker.channel_live(now + 5, &[]);
+    worker.deliver(now + 16, &single_node()).await;
+    assert_eq!(
+        mock.messages().len(),
+        1,
+        "the same episode's YouTube row is not a second 开播"
+    );
+}
+
+#[tokio::test]
+async fn watched_channel_without_relay_reports_live_from_the_niconico_cache() {
+    crate::install_crypto_provider();
+    let _tw = crate::plugins::twitch_live::WatchTestGuard::acquire();
+    let _nc = crate::plugins::niconico_live::WatchTestGuard::acquire();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[{
+                "name":"主频道","aliases":[],
+                "platforms":{"youtube":"UCwatchNico","niconico":"watchvspo"}
+            }]}),
+        )
+        .unwrap();
+    let (mut cfg, rev) = store::load_config(&store).unwrap();
+    cfg.watch.enabled = true;
+    cfg.watch
+        .channels
+        .push(crate::notify::config::WatchChannel::Configured {
+            name: "主频道".into(),
+        });
+    store::save_config(&store, &cfg, rev).unwrap();
+    let mut worker = ready_worker(&store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    crate::plugins::niconico_live::publish_live(
+        std::time::Instant::now(),
+        "watchvspo",
+        "UCwatchNico",
+        "lv-watch-9201",
+        "激ロー",
+    );
+    worker.channel_live(now, &[]);
+    assert_eq!(worker.tracker.queued(), 1);
+    worker.deliver(now + 11, &single_node()).await;
+    let messages = mock.messages();
+    assert_eq!(messages.len(), 1);
+    let content = messages[0].1["content"].as_str().unwrap();
+    assert!(content.starts_with("🟢 主频道 开播了\n"), "{content}");
+    assert!(content.contains("Niconico"), "{content}");
+}
+
 #[tokio::test]
 async fn a_pre_migration_watch_record_fails_to_load_and_is_left_untouched() {
     crate::install_crypto_provider();
