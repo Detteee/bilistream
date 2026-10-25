@@ -24,10 +24,21 @@ fn get_yt_dlp_command() -> String {
 
 const YT_DLP_TIMEOUT: Duration = Duration::from_secs(45);
 
-fn add_youtube_extractor_args(command: &mut Command) {
+pub(crate) fn add_youtube_extractor_args(command: &mut Command) {
     command
         .arg("--extractor-args")
         .arg("youtube:formats=duplicate;player-client=default,web_embedded");
+}
+
+/// Pass the configured Deno binary to yt-dlp's JS challenge runtime.
+/// An unset or empty path leaves yt-dlp on its default runtime lookup.
+pub(crate) fn apply_deno_js_runtime(command: &mut Command, deno_path: &Option<String>) {
+    if let Some(deno) = deno_path {
+        if !deno.is_empty() {
+            command.arg("--js-runtimes");
+            command.arg(format!("deno:{}", deno));
+        }
+    }
 }
 
 fn scheduled_title_suffix_regex() -> Option<&'static Regex> {
@@ -988,13 +999,7 @@ async fn get_status_with_yt_dlp(
     let mut command = Command::new(get_yt_dlp_command());
     configure_no_window(&mut command);
 
-    // Add deno runtime if path is configured
-    if let Some(deno) = deno_path {
-        if !deno.is_empty() {
-            command.arg("--js-runtimes");
-            command.arg(format!("deno:{}", deno));
-        }
-    }
+    apply_deno_js_runtime(&mut command, deno_path);
 
     if let Some(proxy) = proxy.clone() {
         command.arg("--proxy");
@@ -1169,6 +1174,42 @@ pub async fn get_youtube_live_title(channel_id: &str) -> Result<Option<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_extractor_args_include_the_web_embedded_player_client() {
+        let mut command = Command::new("yt-dlp");
+        add_youtube_extractor_args(&mut command);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--extractor-args",
+                "youtube:formats=duplicate;player-client=default,web_embedded"
+            ]
+        );
+    }
+
+    #[test]
+    fn deno_runtime_is_passed_only_when_a_path_is_configured() {
+        let mut command = Command::new("yt-dlp");
+        apply_deno_js_runtime(&mut command, &Some("/opt/deno".into()));
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--js-runtimes", "deno:/opt/deno"]);
+
+        let mut command = Command::new("yt-dlp");
+        apply_deno_js_runtime(&mut command, &None);
+        assert!(command.get_args().next().is_none());
+
+        let mut command = Command::new("yt-dlp");
+        apply_deno_js_runtime(&mut command, &Some(String::new()));
+        assert!(command.get_args().next().is_none());
+    }
 
     #[test]
     fn live_confirmation_keeps_the_actual_id_instead_of_a_stale_index_id() {

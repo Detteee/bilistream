@@ -6,6 +6,27 @@ pub struct CaptureFrameRequest {
     pub platform: String, // "youtube" or "twitch"
 }
 
+/// yt-dlp command that resolves a YouTube live URL for the crop still.
+/// Cookies stay out of this command: `youtube_cookies::run` attaches the
+/// managed jar or the configured browser after this returns.
+fn youtube_crop_ytdlp_command(
+    executable: &str,
+    quality: &str,
+    channel_url: &str,
+    proxy: Option<&str>,
+    deno_path: &Option<String>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    crate::plugins::subprocess::configure_no_window(&mut cmd);
+    crate::plugins::youtube::apply_deno_js_runtime(&mut cmd, deno_path);
+    if let Some(proxy_url) = proxy {
+        cmd.arg("--proxy").arg(proxy_url);
+    }
+    crate::plugins::youtube::add_youtube_extractor_args(&mut cmd);
+    cmd.arg("-f").arg(quality).arg("-g").arg(channel_url);
+    cmd
+}
+
 pub async fn capture_frame(
     axum::extract::Path(platform): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -35,37 +56,13 @@ pub async fn capture_frame(
 
             // Use yt-dlp to get m3u8 URL with specific quality
             let channel_url = format!("https://www.youtube.com/channel/{}/live", channel_id);
-
-            // Get yt-dlp command (handles Windows .exe)
-            let yt_dlp_cmd = if cfg!(target_os = "windows") {
-                if let Ok(exe_path) = std::env::current_exe() {
-                    if let Some(exe_dir) = exe_path.parent() {
-                        let local_yt_dlp = exe_dir.join("yt-dlp.exe");
-                        if local_yt_dlp.exists() {
-                            local_yt_dlp.to_string_lossy().to_string()
-                        } else {
-                            "yt-dlp".to_string()
-                        }
-                    } else {
-                        "yt-dlp".to_string()
-                    }
-                } else {
-                    "yt-dlp".to_string()
-                }
-            } else {
-                "yt-dlp".to_string()
-            };
-
-            let mut cmd = std::process::Command::new(yt_dlp_cmd);
-            crate::plugins::subprocess::configure_no_window(&mut cmd);
-            cmd.arg("-f")
-                .arg(&cfg.youtube.quality)
-                .arg("-g")
-                .arg(&channel_url);
-
-            if let Some(ref proxy_url) = cfg.youtube.proxy {
-                cmd.arg("--proxy").arg(proxy_url);
-            }
+            let cmd = youtube_crop_ytdlp_command(
+                &crate::plugins::subprocess::executable_command("yt-dlp.exe", "yt-dlp"),
+                &cfg.youtube.quality,
+                &channel_url,
+                cfg.youtube.proxy.as_deref(),
+                &cfg.youtube.deno_path,
+            );
 
             match crate::plugins::youtube_cookies::run(
                 cmd,
@@ -488,4 +485,73 @@ pub async fn get_ffmpeg_cache(
         data: Some(cache),
         message: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::youtube_crop_ytdlp_command;
+
+    fn args(command: &std::process::Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn crop_ytdlp_passes_the_configured_deno_runtime() {
+        let command = youtube_crop_ytdlp_command(
+            "yt-dlp",
+            "best",
+            "https://www.youtube.com/channel/UCtest/live",
+            Some("http://127.0.0.1:9"),
+            &Some("/usr/bin/deno".into()),
+        );
+        let args = args(&command);
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--js-runtimes", "deno:/usr/bin/deno"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--proxy", "http://127.0.0.1:9"]));
+        assert!(args.windows(2).any(|pair| {
+            pair == [
+                "--extractor-args",
+                "youtube:formats=duplicate;player-client=default,web_embedded",
+            ]
+        }));
+        assert!(args.ends_with(&[
+            "-f".into(),
+            "best".into(),
+            "-g".into(),
+            "https://www.youtube.com/channel/UCtest/live".into(),
+        ]));
+        assert!(!args.iter().any(|arg| arg.starts_with("--cookies")));
+    }
+
+    #[test]
+    fn crop_ytdlp_omits_deno_and_proxy_when_unset() {
+        let command = youtube_crop_ytdlp_command(
+            "yt-dlp",
+            "720p",
+            "https://www.youtube.com/channel/UCtest/live",
+            None,
+            &None,
+        );
+        let args = args(&command);
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "--js-runtimes" || arg == "--proxy"));
+        assert_eq!(
+            args,
+            [
+                "--extractor-args",
+                "youtube:formats=duplicate;player-client=default,web_embedded",
+                "-f",
+                "720p",
+                "-g",
+                "https://www.youtube.com/channel/UCtest/live"
+            ]
+        );
+    }
 }

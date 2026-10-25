@@ -244,6 +244,7 @@ export function createMockServer() {
             return send({ success: true, message: '/mock-thumbnail.svg' });
           }
           if (path === '/api/crop/update') return send({ success: true, message: '示例裁剪已保存' });
+          if (path === '/api/restart') return send({ success: true, message: '已停止当前流并重新加载配置' });
           if (path === '/api/manage/channels') {
             streamActions.channels.push(structuredClone(patch));
             return send({ success: true, message: '示例频道已添加' });

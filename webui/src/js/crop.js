@@ -641,6 +641,17 @@ async function applyCrop() {
   return saveCropSelection(false);
 }
 
+/// After a crop save, switch a pending 裁剪切换 first, then restart when
+/// asked. Restart is not skipped just because a switch is pending: switch
+/// only writes the target, and ffmpeg keeps the current stream until
+/// `/api/restart`.
+function cropSaveFollowUps(hasPendingSwitch, restart) {
+  const followUps = [];
+  if (hasPendingSwitch) followUps.push('switch');
+  if (restart) followUps.push('restart');
+  return followUps;
+}
+
 async function saveCropSelection(restart) {
   const session = cropSession;
   if (!session || cropSaving) return;
@@ -664,15 +675,17 @@ async function saveCropSelection(restart) {
       setCropStatusLabel(platform, '开启');
 
       const pending = session.pendingSwitch;
+      const followUps = cropSaveFollowUps(!!pending, restart);
       closeCropModal();
-      if (pending) {
+      if (followUps.includes('switch')) {
         showNotification('裁剪已保存，正在切换频道…', 'info');
         await switchPendingStream(pending);
-      } else if (restart) {
-        const result = await postJsonApi('/api/restart');
-        if (!result.success) throw new Error(result.message || '重启失败');
+      }
+      if (followUps.includes('restart')) {
+        const restartResult = await postJsonApi('/api/restart');
+        if (!restartResult.success) throw new Error(restartResult.message || '重启失败');
         showNotification('裁剪已应用并重启流', 'success');
-      } else {
+      } else if (!pending) {
         showNotification('裁剪配置已保存，请重启流使其生效', 'success');
       }
     } else {
@@ -752,6 +765,7 @@ export {
   loadCapturedCropFrame,
   updateCropBox,
   applyCrop,
+  cropSaveFollowUps,
   applyCropAndRestart,
   disableCrop,
   selectAspectRatio,

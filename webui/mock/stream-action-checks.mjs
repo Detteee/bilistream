@@ -73,6 +73,15 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
       assert.deepEqual((await nextWrite('/api/holodex/switch', before)).patch, expectedSwitch(103, 'twitch', 'http://twitch.tv/example_channel_103?crop=1'), `${vocabulary}: crop completion retains topic/link/IDs`);
       await waitFor("!document.getElementById('cropModal').classList.contains('active')");
 
+      before = (await writes()).length;
+      await click(103, '.crop-switch-button');
+      await waitFor("document.getElementById('cropModal').classList.contains('active') && !document.getElementById('cropCanvasContainer').classList.contains('hidden') && document.getElementById('cropCanvas').width === 640");
+      await evaluate("document.getElementById('cropX').value='16'; document.getElementById('cropY').value='8'; document.getElementById('cropWidth').value='320'; document.getElementById('cropHeight').value='180'; document.getElementById('crop-apply-restart-btn').click()");
+      assert.deepEqual((await nextWrite('/api/crop/update', before)).patch, { platform: 'twitch', enabled: true, x: 16, y: 8, width: 320, height: 180 }, `${vocabulary}: apply-and-restart crop rectangle`);
+      assert.deepEqual((await nextWrite('/api/holodex/switch', before)).patch, expectedSwitch(103, 'twitch', 'http://twitch.tv/example_channel_103?crop=1'), `${vocabulary}: apply-and-restart still switches`);
+      assert.equal((await nextWrite('/api/restart', before)).path, '/api/restart', `${vocabulary}: apply-and-restart restarts after switch`);
+      await waitFor("!document.getElementById('cropModal').classList.contains('active')");
+
       assert.equal(await evaluate(`${card(104)}.querySelector('.crop-switch-button') === null`), true, `${vocabulary}: Niconico has no crop`);
       await switchAndCheck(104, expectedSwitch(104, 'niconico', 'https://live.nicovideo.jp/watch/lv100000104'), `${vocabulary}: Niconico switch`);
 
@@ -92,8 +101,9 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
       assert.deepEqual((await writes()).slice(initialWriteCount).map(row => row.path), [
         ...Array(5).fill('/api/holodex/switch'),
         '/api/crop/capture/twitch', '/api/crop/update', '/api/holodex/switch',
+        '/api/crop/capture/twitch', '/api/crop/update', '/api/holodex/switch', '/api/restart',
         '/api/holodex/switch', '/api/manage/channels',
-      ], `${vocabulary}: each click writes once; crop saves before switching`);
+      ], `${vocabulary}: each click writes once; crop saves before switching; apply-and-restart still restarts`);
     }
     console.log('Stream action checks passed: current/legacy YT/TW/NC switch bodies, area selection, crop completion, favorites add/suppression, duplicate-ID cards and viewer-only retention.');
   } finally {
