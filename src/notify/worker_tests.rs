@@ -1078,13 +1078,84 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         worker.deliver(now + t + 11, &single_node()).await;
     }
     assert_eq!(mock.messages().len(), 1);
+    // Both accounts are answered "not live" from `now + 690`: the episode
+    // ends only after the full grace, and the next live is a new notice.
+    worker.watch_index.publish_rows(now + 690, Vec::new());
+    crate::plugins::twitch_live::publish_offline(
+        std::time::Instant::now(),
+        &[("watched-login", "UCwatched")],
+    );
     worker.channel_live(now + 690, &[]);
-    worker.channel_live(now + 700, &linked);
-    worker.deliver(now + 711, &single_node()).await;
+    assert_eq!(worker.tracker.queued(), 0, "the grace is not over");
+    worker.channel_live(now + 690 + 600, &[]);
+    worker.channel_live(now + 691 + 600, &linked);
+    worker.deliver(now + 702 + 600, &single_node()).await;
     assert_eq!(
         mock.messages().len(),
         2,
         "a new episode is not blocked by the alert cooldown"
+    );
+}
+
+#[tokio::test]
+async fn a_new_sender_does_not_reannounce_a_stream_the_old_sender_delivered() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[{
+                "name":"主频道","aliases":[],"platforms":{"youtube":"UCwatched","twitch":"watched-login"}
+            }]}),
+        )
+        .unwrap();
+    let (mut cfg, rev) = store::load_config(&store).unwrap();
+    cfg.watch.enabled = true;
+    cfg.watch
+        .channels
+        .push(crate::notify::config::WatchChannel::Configured {
+            name: "主频道".into(),
+        });
+    store::save_config(&store, &cfg, rev).unwrap();
+    let mut worker = ready_worker(&store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    // The old sender delivered this episode five hours ago; its marks arrive
+    // with the shared ledger.
+    for key in [
+        "stream.live:configured:主频道",
+        "stream.live:youtube:UCwatched",
+        "stream.live:twitch:watched-login",
+    ] {
+        worker.ledger.record_notified(key, now - 5 * 3_600);
+    }
+    // The new sender has asked nobody yet: this silence is not an end.
+    for t in [0, 1, 2, 120, 600, 3_600] {
+        worker.channel_live(now + t, &[]);
+    }
+    assert_eq!(worker.tracker.queued(), 0);
+    // Its first answer shows the same stream still running: still one notice.
+    let mut linked = vec![crate::notify::live::LiveObservation {
+        platform: "youtube".into(),
+        channel_id: "UCwatched".into(),
+        channel_name: String::new(),
+        title: Some("【 League of Legends 】ITNEXTスクリム！".into()),
+        thumbnail: None,
+    }];
+    linked.push(crate::notify::live::LiveObservation {
+        platform: "twitch".into(),
+        channel_id: "WATCHED-LOGIN".into(),
+        channel_name: String::new(),
+        title: None,
+        thumbnail: None,
+    });
+    worker.channel_live(now + 3_645, &linked);
+    worker.deliver(now + 3_656, &single_node()).await;
+    assert!(
+        mock.messages().is_empty(),
+        "a node switch must not repeat the go-live notice"
     );
 }
 

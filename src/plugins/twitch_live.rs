@@ -365,6 +365,19 @@ async fn poll_pass(cfg: &Config) {
     }
 }
 
+/// When the status-page roster last answered, if that answer is still fresh and
+/// really scanned a roster. `None` means nobody answered — no evidence either
+/// way, so a caller must not read it as "offline".
+pub(crate) fn roster_answered() -> Option<Instant> {
+    with_state(|state| {
+        let fresh = state.answered_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
+        match state.answered_at {
+            Some(at) if fresh && !state.answers.roster.is_empty() => Some(at),
+            _ => None,
+        }
+    })
+}
+
 /// The list's items corrected by the answers (`apply`), or as they are when GQL
 /// has not answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
@@ -554,6 +567,30 @@ pub(crate) fn publish_live(
                     avatar: None,
                 }),
             );
+        });
+    });
+}
+
+/// Test seam: the roster answered, and every login on it is offline.
+#[cfg(test)]
+pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
+    watch_test::with_lock(|| {
+        with_state(|state| {
+            state.answered_at = Some(answered_at);
+            state.answers = Answers {
+                live: roster
+                    .iter()
+                    .map(|(login, _)| (normalize(login), None))
+                    .collect(),
+                roster: roster
+                    .iter()
+                    .map(|(login, youtube_id)| RosterLogin {
+                        login: normalize(login),
+                        youtube_id: youtube_id.to_string(),
+                        name: String::new(),
+                    })
+                    .collect(),
+            };
         });
     });
 }

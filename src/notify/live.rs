@@ -13,7 +13,9 @@
 //! One notice per channel episode, cluster-wide. All linked platforms share
 //! `stream.live:<kind>:<name>`, kept in step with a per-account mark for
 //! each linked account; an open mark on any of them covers the episode.
-//! Only an all-platform offline gap of `END_HOLD_SECS` ends an episode.
+//! Only an answer from every source that a channel is offline, held for
+//! `END_HOLD_SECS`, ends an episode. Silence is not an answer: a node that has
+//! just taken over sending has asked nobody yet and cannot end anything.
 //!
 //! All detection lives in [`LiveWatch::channel_live`], the single call site
 //! the analytics plan will later swap for an `events::emit(ChannelLive)`.
@@ -24,7 +26,7 @@ use super::ledger::NotifyLedger;
 use crate::webui::state::StatusData;
 use std::collections::{HashMap, HashSet};
 
-/// A gap shorter than this keeps the same stream session.
+/// How long every source must answer "not live" before the session ends.
 pub const END_HOLD_SECS: u64 = 600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,36 +231,40 @@ pub fn resolve_watch(watch: &WatchConfig, catalog: &WatchCatalog) -> Vec<Resolve
 
 #[derive(Default)]
 pub struct LiveWatch {
-    /// Channel/account mark → last observation of its linked episode. Account
-    /// aliases retain the offline grace when a subscription is renamed.
-    last_seen: HashMap<String, u64>,
+    /// Channel key → first tick every one of its accounts was *answered* "not
+    /// live". Only an answer is evidence of an end: a node that has just taken
+    /// over sending has asked nobody yet, and its silence is not an end.
+    absent_since: HashMap<String, u64>,
 }
 
 impl LiveWatch {
-    /// Feed the current observations. Returns the go-live events to queue
-    /// (only when `can_send`) and ends sessions in the ledger (only the
-    /// sender writes the ledger).
+    /// Feed the current observations. `silent` maps an account ident to the
+    /// wall clock of the answer that said "not live"; an account missing from
+    /// it is unknown, never offline. Returns the go-live events to queue (only
+    /// when `can_send`) and ends sessions in the ledger (only the sender
+    /// writes the ledger).
     #[allow(clippy::too_many_arguments)]
     pub fn channel_live(
         &mut self,
         now: u64,
-        started_at: u64,
         enabled: bool,
         watched: &[ResolvedWatchChannel],
         seen: &[LiveObservation],
+        silent: &HashMap<String, u64>,
         ledger: &mut NotifyLedger,
         can_send: bool,
         already_queued: impl Fn(&str) -> bool,
     ) -> Vec<AlertEvent> {
         let mut events = Vec::new();
         for channel in watched {
+            let channel_key = channel.key();
             let keys = channel.episode_keys();
             // Keep the episode's channel and per-account marks in step before
             // considering a new event: an open mark on any of them covers the
             // whole episode, and copying it across never sends a notice.
             if can_send {
                 if let Some(at) = channel.resolved_by_accounts(ledger) {
-                    ledger.record_resolved(&channel.key(), at);
+                    ledger.record_resolved(&channel_key, at);
                 }
                 let notified_at = keys
                     .iter()
@@ -276,9 +282,7 @@ impl LiveWatch {
                 }
             }
             if let Some(info) = channel.live_info(seen) {
-                for key in &keys {
-                    self.last_seen.insert(key.clone(), now);
-                }
+                self.absent_since.remove(&channel_key);
                 if !enabled
                     || !can_send
                     || channel.announced(ledger)
@@ -294,23 +298,42 @@ impl LiveWatch {
                             live: Some(info),
                         }),
                 );
-            } else if can_send && now.saturating_sub(started_at) >= END_HOLD_SECS {
-                let last = keys
+            } else if can_send {
+                let Some(notified_at) = keys
                     .iter()
-                    .filter_map(|key| self.last_seen.get(key).copied())
+                    .filter(|key| session_open(ledger, key))
+                    .filter_map(|key| ledger.mark(key).map(|mark| mark.notified_at))
                     .max()
-                    .unwrap_or(started_at);
-                if now.saturating_sub(last) >= END_HOLD_SECS {
-                    for key in &keys {
-                        if session_open(ledger, key) {
-                            ledger.record_resolved(key, now);
-                        }
+                else {
+                    self.absent_since.remove(&channel_key);
+                    continue;
+                };
+                // An answer older than the announcement predates the stream it
+                // would be closing, so it says nothing about it.
+                let answered_not_live = channel.accounts.iter().all(|(platform, id)| {
+                    silent
+                        .get(&watch_account_ident(platform, id))
+                        .is_some_and(|at| *at >= notified_at)
+                });
+                if !answered_not_live {
+                    self.absent_since.remove(&channel_key);
+                    continue;
+                }
+                let since = *self.absent_since.entry(channel_key.clone()).or_insert(now);
+                if now.saturating_sub(since) < END_HOLD_SECS {
+                    continue;
+                }
+                for key in &keys {
+                    if session_open(ledger, key) {
+                        ledger.record_resolved(key, now);
                     }
                 }
+                self.absent_since.remove(&channel_key);
             }
         }
-        self.last_seen
-            .retain(|_, at| now.saturating_sub(*at) < END_HOLD_SECS * 6);
+        // A renamed or removed channel must not leave its clock behind.
+        self.absent_since
+            .retain(|_, at| now.saturating_sub(*at) <= END_HOLD_SECS * 6);
         events
     }
 }
@@ -341,6 +364,31 @@ mod tests {
             },
             &catalog,
         )
+    }
+
+    /// The common test shape: watch on, sender, nothing queued.
+    fn feed(
+        lw: &mut LiveWatch,
+        now: u64,
+        watched: &[ResolvedWatchChannel],
+        seen: &[LiveObservation],
+        silent: &HashMap<String, u64>,
+        ledger: &mut NotifyLedger,
+    ) -> Vec<AlertEvent> {
+        lw.channel_live(now, true, watched, seen, silent, ledger, true, |_| false)
+    }
+
+    fn no_answer() -> HashMap<String, u64> {
+        HashMap::new()
+    }
+
+    /// Every account of `channels` answered "not live" at `at`.
+    fn quiet(channels: &[ResolvedWatchChannel], at: u64) -> HashMap<String, u64> {
+        channels
+            .iter()
+            .flat_map(|channel| channel.accounts.iter())
+            .map(|(platform, id)| (watch_account_ident(platform, id), at))
+            .collect()
     }
 
     fn live(title: &str) -> Vec<LiveObservation> {
@@ -395,7 +443,7 @@ mod tests {
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
         let w = watch();
-        let events = lw.channel_live(1_000, 0, true, &w, &live("t"), &mut ledger, true, |_| false);
+        let events = feed(&mut lw, 1_000, &w, &live("t"), &no_answer(), &mut ledger);
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.dedup_key(), "stream.live:configured:主频道");
@@ -405,36 +453,149 @@ mod tests {
         ledger.record_notified(&event.dedup_key(), 1_010);
         // Still live, and a short gap: nothing new.
         assert!(lw
-            .channel_live(1_100, 0, true, &w, &live("t"), &mut ledger, true, |_| false)
+            .channel_live(
+                1_100,
+                true,
+                &w,
+                &live("t"),
+                &no_answer(),
+                &mut ledger,
+                true,
+                |_| false
+            )
             .is_empty());
         assert!(lw
-            .channel_live(1_400, 0, true, &w, &[], &mut ledger, true, |_| false)
+            .channel_live(
+                1_400,
+                true,
+                &w,
+                &[],
+                &quiet(&w, 1_400),
+                &mut ledger,
+                true,
+                |_| false
+            )
             .is_empty());
         assert!(lw
-            .channel_live(1_500, 0, true, &w, &live("t"), &mut ledger, true, |_| false)
+            .channel_live(
+                1_500,
+                true,
+                &w,
+                &live("t"),
+                &no_answer(),
+                &mut ledger,
+                true,
+                |_| false
+            )
             .is_empty());
-        // Offline for the hold: the session ends; the next live notifies.
-        lw.channel_live(
-            1_500 + END_HOLD_SECS,
-            0,
-            true,
+        // Every source answered "not live" for the hold: the session ends and
+        // the next live notifies.
+        feed(&mut lw, 2_100, &w, &[], &quiet(&w, 2_100), &mut ledger);
+        assert!(session_open(&ledger, &w[0].key()), "the grace is not over");
+        feed(
+            &mut lw,
+            2_100 + END_HOLD_SECS,
             &w,
             &[],
+            &quiet(&w, 2_100),
             &mut ledger,
-            true,
-            |_| false,
         );
-        let again = lw.channel_live(
-            1_600 + END_HOLD_SECS,
-            0,
-            true,
+        assert!(!session_open(&ledger, &w[0].key()));
+        let again = feed(
+            &mut lw,
+            2_200 + END_HOLD_SECS,
             &w,
             &live("t2"),
+            &no_answer(),
+            &mut ledger,
+        );
+        assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn silence_from_a_source_that_never_answered_does_not_end_an_episode() {
+        // A sender that has just taken over has asked nobody yet. Its silence
+        // is not proof that the stream ended, so the shared mark must stay
+        // open and the ongoing stream must not be announced again.
+        let w = watch();
+        let mut ledger = NotifyLedger::default();
+        let first = LiveWatch::default().channel_live(
+            1_000,
+            true,
+            &w,
+            &live("t"),
+            &no_answer(),
             &mut ledger,
             true,
             |_| false,
         );
-        assert_eq!(again.len(), 1);
+        assert_eq!(first.len(), 1);
+        for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
+            ledger.record_notified(key, 1_000);
+        }
+        let mut taken_over = LiveWatch::default();
+        for now in [5_000, 20_000, 100_000] {
+            assert!(taken_over
+                .channel_live(now, true, &w, &[], &no_answer(), &mut ledger, true, |_| {
+                    false
+                })
+                .is_empty());
+            assert!(session_open(&ledger, &w[0].key()));
+        }
+        assert!(taken_over
+            .channel_live(
+                100_045,
+                true,
+                &w,
+                &live("t"),
+                &no_answer(),
+                &mut ledger,
+                true,
+                |_| false
+            )
+            .is_empty());
+    }
+
+    #[test]
+    fn an_answer_older_than_the_announcement_says_nothing() {
+        let w = watch();
+        let mut ledger = NotifyLedger::default();
+        let first = LiveWatch::default().channel_live(
+            1_000,
+            true,
+            &w,
+            &live("t"),
+            &no_answer(),
+            &mut ledger,
+            true,
+            |_| false,
+        );
+        for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
+            ledger.record_notified(key, 2_000);
+        }
+        let mut lw = LiveWatch::default();
+        // The answer predates the stream it would be closing.
+        feed(&mut lw, 2_100, &w, &[], &quiet(&w, 1_900), &mut ledger);
+        feed(
+            &mut lw,
+            2_200 + END_HOLD_SECS,
+            &w,
+            &[],
+            &quiet(&w, 1_900),
+            &mut ledger,
+        );
+        assert!(session_open(&ledger, &w[0].key()));
+        // A later answer, one that could have seen the stream, does close it.
+        feed(&mut lw, 3_000, &w, &[], &quiet(&w, 3_000), &mut ledger);
+        feed(
+            &mut lw,
+            3_000 + END_HOLD_SECS,
+            &w,
+            &[],
+            &quiet(&w, 3_000 + END_HOLD_SECS),
+            &mut ledger,
+        );
+        assert!(!session_open(&ledger, &w[0].key()));
     }
 
     #[test]
@@ -444,10 +605,10 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                0,
                 true,
                 &watch(),
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 false,
                 |_| { false }
@@ -456,10 +617,10 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                0,
                 false,
                 &watch(),
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| false
@@ -469,10 +630,10 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                0,
                 true,
                 &watch(),
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| true
@@ -489,10 +650,10 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                0,
                 true,
                 &watch(),
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| false
@@ -514,9 +675,7 @@ mod tests {
         };
         let twitch = live("tw title")[0].clone();
         let both = vec![youtube.clone(), twitch.clone(), youtube.clone()];
-        let first = lw.channel_live(1_000, 0, true, &watched, &both, &mut ledger, true, |_| {
-            false
-        });
+        let first = feed(&mut lw, 1_000, &watched, &both, &no_answer(), &mut ledger);
         assert_eq!(first.len(), 1);
         assert_eq!(
             first[0].extra.live.as_ref().unwrap().platforms,
@@ -530,32 +689,48 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_700,
-                0,
                 true,
                 &watched,
                 &[twitch],
+                &quiet(&watched, 1_700),
                 &mut ledger,
                 true,
                 |_| false
             )
             .is_empty());
-        lw.channel_live(2_299, 0, true, &watched, &[], &mut ledger, true, |_| false);
-        assert!(session_open(&ledger, &watched[0].key()));
-        lw.channel_live(2_300, 0, true, &watched, &[], &mut ledger, true, |_| false);
+        // Both accounts are now answered "not live" for the whole grace.
+        feed(
+            &mut lw,
+            2_200,
+            &watched,
+            &[],
+            &quiet(&watched, 2_200),
+            &mut ledger,
+        );
+        assert!(
+            session_open(&ledger, &watched[0].key()),
+            "the grace is not over"
+        );
+        feed(
+            &mut lw,
+            2_200 + END_HOLD_SECS,
+            &watched,
+            &[],
+            &quiet(&watched, 2_200),
+            &mut ledger,
+        );
         assert!(watched[0]
             .episode_keys()
             .iter()
             .all(|key| !session_open(&ledger, key)));
         assert_eq!(
-            lw.channel_live(
-                2_400,
-                0,
-                true,
+            feed(
+                &mut lw,
+                2_900,
                 &watched,
                 &[youtube],
-                &mut ledger,
-                true,
-                |_| false
+                &no_answer(),
+                &mut ledger
             )
             .len(),
             1
@@ -568,16 +743,14 @@ mod tests {
         let renamed = named_watch("new name");
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
-        let first = lw.channel_live(1_000, 0, true, &old, &live("t"), &mut ledger, true, |_| {
-            false
-        });
+        let first = feed(&mut lw, 1_000, &old, &live("t"), &no_answer(), &mut ledger);
         assert_eq!(first.len(), 1);
         for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
             ledger.record_notified(key, 1_000);
         }
         // A long-running worker must retain the recent observation
         // when a configured rename happens during a one-second gap.
-        lw.channel_live(1_001, 0, true, &renamed, &[], &mut ledger, true, |_| false);
+        feed(&mut lw, 1_001, &renamed, &[], &no_answer(), &mut ledger);
         assert!(session_open(&ledger, &renamed[0].key()));
         let youtube = vec![LiveObservation {
             platform: "youtube".into(),
@@ -587,22 +760,42 @@ mod tests {
             thumbnail: None,
         }];
         assert!(
-            lw.channel_live(
+            feed(
+                &mut lw,
                 1_002,
-                0,
-                true,
                 &renamed,
                 &youtube,
-                &mut ledger,
-                true,
-                |_| false,
+                &no_answer(),
+                &mut ledger
             )
             .is_empty(),
             "a linked source returned inside the grace"
         );
-        lw.channel_live(1_601, 0, true, &renamed, &[], &mut ledger, true, |_| false);
+        feed(
+            &mut lw,
+            1_100,
+            &renamed,
+            &[],
+            &quiet(&renamed, 1_100),
+            &mut ledger,
+        );
+        feed(
+            &mut lw,
+            1_100 + END_HOLD_SECS - 1,
+            &renamed,
+            &[],
+            &quiet(&renamed, 1_100),
+            &mut ledger,
+        );
         assert!(session_open(&ledger, &renamed[0].key()), "599 seconds");
-        lw.channel_live(1_602, 0, true, &renamed, &[], &mut ledger, true, |_| false);
+        feed(
+            &mut lw,
+            1_100 + END_HOLD_SECS,
+            &renamed,
+            &[],
+            &quiet(&renamed, 1_100),
+            &mut ledger,
+        );
         assert!(
             renamed[0]
                 .episode_keys()
@@ -611,15 +804,13 @@ mod tests {
             "600 seconds"
         );
         assert_eq!(
-            lw.channel_live(
-                1_603,
-                0,
-                true,
+            feed(
+                &mut lw,
+                1_100 + END_HOLD_SECS + 1,
                 &renamed,
                 &youtube,
-                &mut ledger,
-                true,
-                |_| false,
+                &no_answer(),
+                &mut ledger
             )
             .len(),
             1,
@@ -632,27 +823,47 @@ mod tests {
         let watched = watch();
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
-        let first = lw.channel_live(
+        let first = feed(
+            &mut lw,
             1_000,
-            0,
-            true,
             &watched,
             &live("t"),
+            &no_answer(),
             &mut ledger,
-            true,
-            |_| false,
         );
         for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
             ledger.record_notified(key, 1_000);
         }
-        lw.channel_live(1_600, 0, true, &watched, &[], &mut ledger, true, |_| false);
+        feed(
+            &mut lw,
+            1_600,
+            &watched,
+            &[],
+            &quiet(&watched, 1_600),
+            &mut ledger,
+        );
+        feed(
+            &mut lw,
+            1_600 + END_HOLD_SECS,
+            &watched,
+            &[],
+            &quiet(&watched, 1_600),
+            &mut ledger,
+        );
         assert!(watched[0]
             .episode_keys()
             .iter()
             .all(|key| !session_open(&ledger, key)));
         let closed = ledger.clone();
         for now in [1_601, 2_000, 5_000] {
-            lw.channel_live(now, 0, true, &watched, &[], &mut ledger, true, |_| false);
+            feed(
+                &mut lw,
+                now,
+                &watched,
+                &[],
+                &quiet(&watched, now),
+                &mut ledger,
+            );
             assert_eq!(
                 ledger, closed,
                 "closed marks must not make the worker dirty again"
@@ -666,45 +877,56 @@ mod tests {
         let renamed = named_watch("new name");
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
-        let first = lw.channel_live(
+        let first = feed(
+            &mut lw,
             1_000,
-            0,
-            true,
             &original,
             &live("t"),
+            &no_answer(),
             &mut ledger,
-            true,
-            |_| false,
         );
         for key in &first[0].extra.live.as_ref().unwrap().episode_keys {
             ledger.record_notified(key, 1_000);
         }
-        lw.channel_live(1_001, 0, true, &renamed, &[], &mut ledger, true, |_| false);
+        feed(&mut lw, 1_001, &renamed, &[], &no_answer(), &mut ledger);
         assert!(lw
             .channel_live(
                 1_002,
-                0,
                 true,
                 &renamed,
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| false
             )
             .is_empty());
-        lw.channel_live(1_602, 0, true, &renamed, &[], &mut ledger, true, |_| false);
+        feed(
+            &mut lw,
+            1_602,
+            &renamed,
+            &[],
+            &quiet(&renamed, 1_602),
+            &mut ledger,
+        );
+        feed(
+            &mut lw,
+            1_602 + END_HOLD_SECS,
+            &renamed,
+            &[],
+            &quiet(&renamed, 1_602),
+            &mut ledger,
+        );
         // Only the renamed channel was checked during closure. Its account
         // marks prove that the obsolete original name's episode ended too.
         assert!(!original[0].announced(&ledger));
-        let next = lw.channel_live(
-            1_700,
-            0,
-            true,
+        let next = feed(
+            &mut lw,
+            2_300,
             &original,
             &live("new stream"),
+            &no_answer(),
             &mut ledger,
-            true,
-            |_| false,
         );
         assert_eq!(
             next.len(),
@@ -712,15 +934,15 @@ mod tests {
             "an old name must not resurrect a closed episode"
         );
         for key in &next[0].extra.live.as_ref().unwrap().episode_keys {
-            ledger.record_notified(key, 1_700);
+            ledger.record_notified(key, 2_300);
         }
         assert!(lw
             .channel_live(
-                1_701,
-                0,
+                2_301,
                 true,
                 &renamed,
                 &live("new stream"),
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| false
@@ -733,15 +955,13 @@ mod tests {
         let watched = watch();
         let mut lw = LiveWatch::default();
         let mut ledger = NotifyLedger::default();
-        let first = lw.channel_live(
+        let first = feed(
+            &mut lw,
             1_000,
-            0,
-            true,
             &watched,
             &live("t"),
+            &no_answer(),
             &mut ledger,
-            true,
-            |_| false,
         );
         assert_eq!(first.len(), 1);
         let youtube = vec![LiveObservation {
@@ -755,10 +975,10 @@ mod tests {
             assert!(lw
                 .channel_live(
                     1_005,
-                    0,
                     true,
                     &watched,
                     &youtube,
+                    &no_answer(),
                     &mut ledger,
                     true,
                     |key| key == queued_key
@@ -773,10 +993,10 @@ mod tests {
             restarted
                 .channel_live(
                     1_100,
-                    1_100,
                     true,
                     &watched,
                     &youtube,
+                    &no_answer(),
                     &mut ledger,
                     true,
                     |_| false
@@ -802,10 +1022,10 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                1_000,
                 true,
                 &watched,
                 &youtube,
+                &no_answer(),
                 &mut ledger,
                 true,
                 |_| false
@@ -819,45 +1039,44 @@ mod tests {
         assert!(restarted
             .channel_live(
                 1_200,
-                1_200,
                 true,
                 &watched,
                 &live("t"),
+                &no_answer(),
                 &mut restarted_ledger,
                 true,
                 |_| false
             )
             .is_empty());
-        restarted.channel_live(
+        feed(
+            &mut restarted,
             1_799,
-            1_200,
-            true,
             &watched,
             &[],
+            &quiet(&watched, 1_799),
             &mut restarted_ledger,
-            true,
-            |_| false,
         );
-        assert!(session_open(&restarted_ledger, &watched[0].key()));
-        restarted.channel_live(
-            1_800,
-            1_200,
-            true,
+        assert!(
+            session_open(&restarted_ledger, &watched[0].key()),
+            "the grace is not over"
+        );
+        feed(
+            &mut restarted,
+            1_799 + END_HOLD_SECS,
             &watched,
             &[],
+            &quiet(&watched, 1_799),
             &mut restarted_ledger,
-            true,
-            |_| false,
         );
         assert!(!session_open(&restarted_ledger, &watched[0].key()));
         assert_eq!(
             restarted
                 .channel_live(
-                    1_801,
-                    1_200,
+                    1_799 + END_HOLD_SECS + 1,
                     true,
                     &watched,
                     &youtube,
+                    &no_answer(),
                     &mut restarted_ledger,
                     true,
                     |_| false
@@ -876,16 +1095,25 @@ mod tests {
         assert!(lw
             .channel_live(
                 1_000,
-                0,
                 true,
                 &watch(),
                 &live("t"),
+                &no_answer(),
                 &mut ledger,
                 false,
                 |_| false
             )
             .is_empty());
-        lw.channel_live(2_000, 0, true, &watch(), &[], &mut ledger, false, |_| false);
+        lw.channel_live(
+            2_000,
+            true,
+            &watch(),
+            &[],
+            &no_answer(),
+            &mut ledger,
+            false,
+            |_| false,
+        );
         assert_eq!(ledger, before);
     }
 
@@ -936,10 +1164,10 @@ mod tests {
         assert!(LiveWatch::default()
             .channel_live(
                 999,
-                0,
                 true,
                 &resolved,
                 &unavailable,
+                &no_answer(),
                 &mut NotifyLedger::default(),
                 true,
                 |_| false
@@ -954,10 +1182,10 @@ mod tests {
         }];
         let events = LiveWatch::default().channel_live(
             1_000,
-            0,
             true,
             &resolved,
             &seen,
+            &no_answer(),
             &mut NotifyLedger::default(),
             true,
             |_| false,

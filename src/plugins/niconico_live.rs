@@ -550,6 +550,19 @@ fn withhold_ended(answers: &Answers) -> Answers {
     answers
 }
 
+/// When the status-page roster last answered, if that answer is still fresh and
+/// really scanned a roster. `None` means nobody answered — no evidence either
+/// way, so a caller must not read it as "offline".
+pub(crate) fn roster_answered() -> Option<Instant> {
+    with_state(|state| {
+        let fresh = state.answered_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
+        match state.answered_at {
+            Some(at) if fresh && !state.answers.roster.is_empty() => Some(at),
+            _ => None,
+        }
+    })
+}
+
 /// The list's items corrected by the listings, or as they are when no listing
 /// has answered within `FRESH_FOR`.
 pub(crate) fn overlay(items: Vec<StreamItem>) -> Vec<StreamItem> {
@@ -778,6 +791,27 @@ pub(crate) fn publish_live(
                     thumbnail: Some("https://listing-thumbnail.example/t.jpg".to_string()),
                 }),
             );
+        });
+    });
+}
+
+/// Test seam: the roster answered, and every channel on it is idle.
+#[cfg(test)]
+pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
+    watch_test::with_lock(|| {
+        with_state(|state| {
+            state.answered_at = Some(answered_at);
+            state.answers = Answers {
+                listings: HashMap::new(),
+                roster: roster
+                    .iter()
+                    .map(|(channel_id, youtube_id)| RosterChannel {
+                        channel_id: niconico_channel_id_of(channel_id),
+                        youtube_id: youtube_id.to_string(),
+                        name: String::new(),
+                    })
+                    .collect(),
+            };
         });
     });
 }

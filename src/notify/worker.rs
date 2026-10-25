@@ -1514,12 +1514,19 @@ impl Worker {
         });
         let before = self.ledger.incidents.clone();
         let tracker = &self.tracker;
+        // Only the sender ends episodes, so a standby need not read the
+        // sources at all.
+        let silent = if can_send {
+            self.watch_index.silent(now, &seen)
+        } else {
+            HashMap::new()
+        };
         let events = self.live_watch.channel_live(
             now,
-            self.started_at,
             self.cfg.watch.enabled,
             &self.watch_channels,
             &seen,
+            &silent,
             &mut self.ledger,
             can_send,
             |key| tracker.has_queued(key),

@@ -14,10 +14,12 @@
 //! a dead source cannot hold an episode open forever. Twitch and Niconico
 //! freshness is the overlay's.
 
+use super::config::watch_account_ident;
 use super::live::{LiveObservation, ResolvedWatchChannel};
 use crate::cluster::now_secs;
 use crate::plugins::niconico::live_id_from_link;
 use crate::plugins::twitch::channel_id_from_url;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -164,6 +166,49 @@ impl WatchIndex {
         rows.extend(twitch_overlay_rows(&wanted.twitch));
         rows.extend(niconico_overlay_rows(&wanted.niconico));
         rows
+    }
+
+    /// Accounts the sources *answered* "not live" for, with the wall clock of
+    /// that answer. `live` is what [`Self::observations`] (plus the status
+    /// card) says is live now; an account that is neither live nor listed here
+    /// is unknown — no answer yet, a stale answer or a failed poll — and
+    /// unknown is never offline, so it cannot end an episode.
+    pub fn silent(&self, now: u64, live: &[LiveObservation]) -> HashMap<String, u64> {
+        let wanted = self.shared.wanted();
+        let mut silent = HashMap::new();
+        // Compare through the ident so a status card's `SomeLogin` matches the
+        // roster's `somelogin`, exactly as the ledger does.
+        let live: HashSet<String> = live.iter().map(LiveObservation::ident).collect();
+        let answered =
+            |platform: &str, id: &str| !live.contains(&watch_account_ident(platform, id));
+        let youtube_at = lock_or_recover(&self.shared.snapshot, "notify watch snapshot")
+            .as_ref()
+            .filter(|(at, _)| now.saturating_sub(*at) <= STALE_AFTER)
+            .map(|(at, _)| *at);
+        if let Some(at) = youtube_at {
+            for id in &wanted.youtube {
+                if answered("youtube", id) {
+                    silent.insert(watch_account_ident("youtube", id), at);
+                }
+            }
+        }
+        if let Some(at) = crate::plugins::twitch_live::roster_answered() {
+            let at = now.saturating_sub(at.elapsed().as_secs());
+            for login in &wanted.twitch {
+                if answered("twitch", login) {
+                    silent.insert(watch_account_ident("twitch", login), at);
+                }
+            }
+        }
+        if let Some(at) = crate::plugins::niconico_live::roster_answered() {
+            let at = now.saturating_sub(at.elapsed().as_secs());
+            for (_, niconico) in &wanted.niconico {
+                if answered("niconico", niconico) {
+                    silent.insert(watch_account_ident("niconico", niconico), at);
+                }
+            }
+        }
+        silent
     }
 
     /// Test seam: publish rows the poller would have produced.
@@ -369,6 +414,62 @@ mod tests {
         assert!(!crate::plugins::twitch_live::roster_kept());
         assert!(!crate::plugins::niconico_live::roster_kept());
         assert!(live.observations(100).is_empty());
+    }
+
+    #[test]
+    fn silent_names_only_accounts_a_source_answered_not_live_for() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow(
+            true,
+            &watched(&[("youtube", "UCa"), ("youtube", "UCb"), ("twitch", "LOGIN")]),
+        );
+        // The poll answered: `UCa` is live, `UCb` is not. Twitch has not
+        // answered at all, so it is unknown rather than offline.
+        live.publish_rows(1_000, vec![row("UCa")]);
+        let silent = live.silent(1_010, &live.observations(1_010));
+        assert_eq!(silent.get("youtube:UCb"), Some(&1_000));
+        assert!(!silent.contains_key("youtube:UCa"));
+        assert!(
+            !silent.contains_key("twitch:login"),
+            "silence is not an answer"
+        );
+    }
+
+    #[test]
+    fn silent_ignores_a_snapshot_older_than_its_window() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow(true, &watched(&[("youtube", "UCb")]));
+        // An empty answer says `UCb` is not live...
+        live.publish_rows(1_000, Vec::new());
+        assert!(live
+            .silent(1_000 + STALE_AFTER, &[])
+            .contains_key("youtube:UCb"));
+        // ...until the poll itself is older than its window: then it proves
+        // nothing either way.
+        assert!(live.silent(1_000 + STALE_AFTER + 1, &[]).is_empty());
+    }
+
+    #[test]
+    fn silent_reads_a_fresh_twitch_or_niconico_roster_answer() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow(
+            true,
+            &watched(&[
+                ("youtube", "UCa"),
+                ("twitch", "LOGIN"),
+                ("niconico", "vspo"),
+            ]),
+        );
+        live.publish_rows(1_000, vec![row("UCa")]);
+        crate::plugins::twitch_live::publish_offline(Instant::now(), &[("login", "UCa")]);
+        crate::plugins::niconico_live::publish_offline(Instant::now(), &[("vspo", "UCa")]);
+        let silent = live.silent(1_010, &live.observations(1_010));
+        assert!(!silent.contains_key("youtube:UCa"));
+        assert!(silent.contains_key("twitch:login"));
+        assert!(silent.contains_key("niconico:vspo"));
     }
 
     #[test]
