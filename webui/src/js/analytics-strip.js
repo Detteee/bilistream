@@ -43,6 +43,75 @@ export function aggregateCells(rows, cellCount = STRIP_CELLS) {
   });
 }
 
+// Wall-clock seconds covered by a set of [start, end] ranges. Adjacent or
+// overlapping ranges count once: a channel streaming to YouTube and Twitch at
+// the same time is one channel, not two.
+function unionSecs(ranges) {
+  const list = ranges.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
+  let total = 0;
+  let start = null;
+  let end = null;
+  for (const [a, b] of list) {
+    if (start === null) { start = a; end = b; continue; }
+    if (a <= end) { if (b > end) end = b; continue; }
+    total += end - start;
+    start = a;
+    end = b;
+  }
+  return start === null ? 0 : total + end - start;
+}
+
+/**
+ * Uptime for one channel row over `[from, to]`. The strip groups a channel by
+ * name, so its sessions may come from two platforms; summing their durations
+ * would count a simultaneous YouTube + Twitch stream twice and halve the
+ * percentage. The denominator is the union of live time; the numerator is the
+ * union of healthy time, so a platform's failed gap is subtracted only where no
+ * other platform was still live. Returns null when the channel was never live in
+ * the range.
+ */
+export function stripUptime(sessions, from, to) {
+  const lo = Number(from);
+  const hi = Number(to);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return null;
+  const live = [];
+  const healthy = [];
+  for (const session of Array.isArray(sessions) ? sessions : []) {
+    if (session?.started_at == null) continue;
+    const started = Number(session.started_at);
+    if (!Number.isFinite(started)) continue;
+    const rawEnd = session?.ended_at == null ? hi : Number(session.ended_at);
+    if (!Number.isFinite(rawEnd)) continue;
+    const a = Math.max(lo, started);
+    const b = Math.min(hi, rawEnd);
+    if (!(b > a)) continue;
+    live.push([a, b]);
+    // Only this session's own gaps cut its healthy time: another platform's
+    // failure must not punch a hole in a feed that kept running.
+    let pieces = [[a, b]];
+    for (const gap of Array.isArray(session.gaps) ? session.gaps : []) {
+      if (!Array.isArray(gap) || gap[2] !== 'failed' || gap[0] == null) continue;
+      const gapStart = Number(gap[0]);
+      const gapEnd = gap[1] == null ? b : Number(gap[1]);
+      if (!Number.isFinite(gapStart) || !Number.isFinite(gapEnd)) continue;
+      const ga = Math.max(a, gapStart);
+      const gb = Math.min(b, gapEnd);
+      if (!(gb > ga)) continue;
+      const next = [];
+      for (const [x, y] of pieces) {
+        if (gb <= x || ga >= y) { next.push([x, y]); continue; }
+        if (ga > x) next.push([x, ga]);
+        if (gb < y) next.push([gb, y]);
+      }
+      pieces = next;
+    }
+    healthy.push(...pieces);
+  }
+  const total = unionSecs(live);
+  if (!(total > 0)) return null;
+  return Math.min(1, unionSecs(healthy) / total);
+}
+
 // Merge a strip into maximal runs of one state: one bar per contiguous slice
 // instead of 48 separate cells (R2). A cell whose state is missing or unknown
 // counts as `gap`; the slice keeps the original cells so a caller can still

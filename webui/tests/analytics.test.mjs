@@ -159,15 +159,15 @@ test('calendar heat is a 0–24 hour spectrum, not a relative more/less step', (
   assert.notEqual(spectrumColor(0.25), spectrumColor(0.75));
 });
 
-test('calendar failures wear a blue box that reads on every heat tone (R5)', async () => {
+test('calendar failures wear a blue frame flush with the cell (R5)', async () => {
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
-  // The inset ring vanished into the violet→red→orange ramp. The marker is now a
-  // light-blue box drawn in the 3px gap: it seats on the darkest cell and on the
-  // brightest one, and the cell keeps its own heat colour underneath.
-  assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ box-shadow: 0 0 0 2px #82abee; \}/);
-  assert.doesNotMatch(css, /analytics-heat\[data-fail\][^\n]*\{[^}]*inset/, 'the invisible inset ring is gone');
-  assert.doesNotMatch(css, /analytics-heat\[data-fail\]::after/, 'the corner dot is gone');
+  // The old outer box-shadow spread began outside the rounded border box, so its
+  // corners left dark notches against the 14px heat square. The frame now sits
+  // inside the cell and inherits its radius; the 3px grid gap is untouched.
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}/);
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\]::after \{\n  content: '';\n  position: absolute;\n  inset: 0;\n  box-sizing: border-box;\n  border: 2px solid #82abee;\n  border-radius: inherit;\n  pointer-events: none;\n\}/);
+  assert.doesNotMatch(css, /analytics-heat\[data-fail\][^\n]*\{[^}]*box-shadow/, 'no outward shadow in the grid gap');
   // The legend swatch is the same element + attribute, so key and map cannot drift.
   assert.match(view, /const sw = el\('span', 'analytics-heat'\);\n    Object\.assign\(sw\.dataset, attrs\);/, 'the 有异常 key reuses the cell marker');
   assert.match(view, /\['有异常', \{ fail: '' \}\]/);
@@ -689,7 +689,7 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /class: 'analytics-mark-shield'/);
   assert.match(view, /class: 'analytics-mark-plate'/);
   assert.match(view, /const numeral = svg\('g', \{\n    fill: 'none',\n    stroke: '#a66b13',/, 'the winner numeral is stroked in the crest’s own brown gold');
-  assert.match(view, /numeral\.append\(svg\('path', \{ d: 'm17 21 3-3v12m-3 0h6' \}\)\);/, 'the numeral is the supplied digit, verbatim');
+  assert.match(view, /numeral\.append\(svg\('path', \{ d: 'm17 18\.5 3-3v12m-3 0h6' \}\)\);/, 'the numeral ink is centred on the crest, not dropped to a baseline');
   assert.doesNotMatch(view, /analytics-mark-number/, 'the winner numeral is drawn like #2/#3, never typeset');
   assert.match(view, /d: 'm12 10-2-7 6 3 4-5 4 5 6-3-2 7Z'/, 'the crown is the supplied path, verbatim');
   assert.match(view, /fill: '#e9b648',\n      stroke: '#a66b13',\n      'stroke-width': '0\.8',\n      'stroke-linejoin': 'round',/, 'the crown keeps its supplied ink');
@@ -872,7 +872,12 @@ test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cell
   // The count sits in the name column and the strip in the same grid slot as the
   // channel strips, so the aggregate blocks line up with the rows below (m01724).
   assert.match(view, /summaryRow\.append\(el\('span', 'analytics-strip-count', summary\.text\), aggregate\);/);
-  assert.match(styles, /\.analytics \.analytics-strip-panel \{ --strip-columns: minmax\(0, 12rem\) minmax\(0, 1fr\) 6\.5rem; \}/, '两条共用一套列宽');
+  assert.match(styles, /\.analytics \.analytics-strip-panel \{\n  --strip-columns: minmax\(0, 12rem\) minmax\(0, 1fr\) 6\.5rem;\n  --strip-gap: var\(--sp-3\);\n\}/, '两条共用一套列宽和一个间距');
+  // The summary strip, the channel rows and the legend all read that one gap;
+  // no seam may fall back to the figure's tighter default.
+  assert.match(styles, /\.analytics \.analytics-strip-panel \.analytics-chart \{ gap: var\(--strip-gap\); \}/, '汇总条与分条同距');
+  assert.match(styles, /\.analytics \.analytics-strips \{ display: grid; gap: var\(--strip-gap\); list-style: none; \}/, '分条之间同距');
+  assert.match(styles, /\.analytics \.analytics-strip-detail \{ display: grid; gap: var\(--strip-gap\); \}/, '图例与分条同距');
   assert.match(styles, /\.analytics \.analytics-strip-row \{[\s\S]*?grid-template-columns: var\(--strip-columns\);/, '频道条用这套列宽');
   assert.match(styles, /\.analytics \.analytics-strip-summary \{[\s\S]*?grid-template-columns: var\(--strip-columns\);/, '汇总条用同一套列宽');
   assert.match(styles, /\.analytics \.analytics-strip--summary \{ min-width: 0; height: 18px; \}/, '汇总条只留自己的高度');
@@ -905,8 +910,16 @@ test('① 转播状态: hit cells are buttons in a labelled tab stop, inert cell
   assert.match(view, /scroll\.tabIndex = 0;/);
   assert.match(view, /scroll\.setAttribute\('role', 'group'\);/);
   assert.match(view, /scroll\.setAttribute\('aria-label', stripScrollLabel\(rows\.length\)\);/);
+  // One channel name is one row even when it streams to YouTube and Twitch:
+  // the strip shares 排行's name-first key, not `platform:channel_id`.
+  assert.match(view, /const key = channelRankKey\(s\) \|\| DASH;/, '同名频道跨平台共用一条');
+  assert.match(view, /if \(!group\.platforms\.includes\(s\.platform\)\) group\.platforms\.push\(s\.platform\);/);
+  assert.match(view, /g\.platforms\.sort\(\(a, b\) => platformOrder\(a\) - platformOrder\(b\)\);/, '平台顺序稳定，刷新不翻转');
+  assert.match(view, /const uptime = stripUptime\(g\.list, r\.from, r\.to\);/, '双平台同时直播的时长取并集');
+  assert.match(view, /g\.platforms\.forEach\(\(platform, i\) => \{/);
   assert.match(view, /strip\.setAttribute\('role', 'group'\);/);
-  assert.match(view, /strip\.setAttribute\('aria-label', stripChannelSummary\(g\.name, platformName\(g\.platform\), uptime, failures\)\);/);
+  assert.match(view, /strip\.setAttribute\('aria-label', stripChannelSummary\(g\.name, g\.platforms\.map\(platformName\)\.join\('、'\), uptime, failures\)\);/, '读屏把两个平台都念出来');
+  assert.doesNotMatch(view, /const key = `\$\{s\.platform\}:\$\{s\.channel_id\}`;/, '旧的分平台键已删除');
   assert.doesNotMatch(view, /strip\.setAttribute\('role', 'img'\)/);
 
   // Both rings are reachable: the scroll landmark and each hit run.

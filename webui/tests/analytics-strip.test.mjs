@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, summaryText, toggleLabel } from '../src/js/analytics-strip.js';
+import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, stripUptime, summaryText, toggleLabel } from '../src/js/analytics-strip.js';
 
 // One channel row as stripCells() shapes it: state plus the cell's time range.
 const row = (name, states) => ({
@@ -127,6 +127,40 @@ test('stripRuns: 未知或缺失状态按 gap 合并，坏输入不抛', () => {
   assert.equal(runs[1].end, 20);
   assert.equal(runs[1].cells.length, 3);
   assert.equal(runs.reduce((n, run) => n + run.count, 0), 4);
+});
+
+test('stripUptime: 跨平台同时直播只算一次，故障只在两端都不可用时扣减', () => {
+  const sessions = [
+    { started_at: 0, ended_at: 100, gaps: [[20, 40, 'failed']] },
+    { started_at: 50, ended_at: 150, gaps: [[100, 130, 'failed']] },
+  ];
+  // live union 0–150 = 150; healthy 20–40 and 100–130 are lone outages, so
+  // 100/150 remains available.
+  assert.ok(Math.abs(stripUptime(sessions, 0, 200) - 2 / 3) < 1e-12);
+  // Overlapping failures from two sessions only count where neither platform
+  // was healthy: 20–40 and 60–80 fail alone, 40–60 fails on both → 80% healthy.
+  const overlap = [
+    { started_at: 0, ended_at: 100, gaps: [[20, 60, 'failed']] },
+    { started_at: 0, ended_at: 100, gaps: [[40, 80, 'failed']] },
+  ];
+  assert.equal(stripUptime(overlap, 0, 100), 0.8);
+  // A failure on one platform is not downtime while the other is still live.
+  const covered = [
+    { started_at: 0, ended_at: 100, gaps: [[20, 40, 'failed']] },
+    { started_at: 0, ended_at: 100 },
+  ];
+  assert.equal(stripUptime(covered, 0, 100), 1);
+});
+
+test('stripUptime: 只扣 failed，未知结束按范围结束，空数据没有可用率', () => {
+  assert.equal(stripUptime([{ started_at: 0, ended_at: 100, gaps: [[20, 50, 'warn']] }], 0, 100), 1);
+  assert.equal(stripUptime([{ started_at: 50 }], 0, 100), 1, '未结束的场次按范围结束裁剪');
+  assert.equal(stripUptime([{ started_at: -50, ended_at: 150 }], 0, 100), 1);
+  assert.equal(stripUptime([], 0, 100), null);
+  assert.equal(stripUptime([{ started_at: 0, ended_at: 10 }], 20, 20), null);
+  assert.equal(stripUptime([{ started_at: 'bad' }], 0, 100), null);
+  assert.equal(stripUptime([{ started_at: null, ended_at: 100 }], 0, 100), null, '缺失开始时间不算 0');
+  assert.equal(stripUptime([{ started_at: 0, ended_at: 100, gaps: [[null, 50, 'failed']] }], 0, 100), 1, '坏故障起点不扣时长');
 });
 
 test('summaryText: 可见文字只留频道数，无活动只进无障碍标签', () => {

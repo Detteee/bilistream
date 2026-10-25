@@ -21,7 +21,7 @@ import {
   channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
-import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, summaryText, toggleLabel } from './analytics-strip.js';
+import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, stripUptime, summaryText, toggleLabel } from './analytics-strip.js';
 import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
 import {
   EVENT_PAGE, EVENTS_ALL_LOADED, EVENTS_WINDOW_EMPTY, eventFilter, eventParams as eventsParams,
@@ -31,6 +31,11 @@ import { SHARE_MAX, mergeSharesByName, shareBuckets } from './analytics-share.js
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DAY = 86400;
+const PLATFORM_ORDER = ['YT', 'TW', 'NC'];
+const platformOrder = code => {
+  const at = PLATFORM_ORDER.indexOf(code);
+  return at < 0 ? PLATFORM_ORDER.length : at;
+};
 const AUDIENCE_HINT = '数据来自 B 站非公开接口，可能缺失。在线人数有上限，仅供参考。';
 const NOT_SUPPORTED = '当前后端版本不支持统计，请升级 bilistream。';
 const CLEAN_CONFIRM = '将清理集群内所有节点的历史（统计、场次和事件），且无法撤销。确定清理吗？';
@@ -438,9 +443,13 @@ function renderStrips(sessions, r, coverageFrom) {
   if (!paintChanged('strip', rangeKey(r), [sessions, coverageFrom])) return;
   const groups = new Map();
   for (const s of sessions) {
-    const key = `${s.platform}:${s.channel_id}`;
-    if (!groups.has(key)) groups.set(key, { platform: s.platform, name: s.channel_name || s.channel_id || DASH, list: [] });
-    groups.get(key).list.push(s);
+    // One channel is one row even when it streams to two platforms (R8), so the
+    // key is the same name-first key the 排行 uses, never `platform:channel_id`.
+    const key = channelRankKey(s) || DASH;
+    if (!groups.has(key)) groups.set(key, { name: key, platforms: [], list: [] });
+    const group = groups.get(key);
+    if (!group.platforms.includes(s.platform)) group.platforms.push(s.platform);
+    group.list.push(s);
   }
   if (!groups.size) {
     view.stripOpen = false;
@@ -454,30 +463,30 @@ function renderStrips(sessions, r, coverageFrom) {
   const list = el('ol', 'analytics-strips');
   const rows = [];
   for (const g of groups.values()) {
+    // Stable platform order: the payload may hand the same two platforms back
+    // in any order, but the line should not flip between refreshes.
+    g.platforms.sort((a, b) => platformOrder(a) - platformOrder(b));
     const cells = stripCells(g.list, r.from, r.to, STRIP_CELLS, coverageFrom);
     const failures = g.list.reduce((n, s) => n + (Number(s.failures) || 0), 0);
-    let live = 0, down = 0;
-    for (const s of g.list) {
-      const a = Math.max(r.from, s.started_at), b = Math.min(r.to, s.ended_at ?? r.to);
-      if (b > a) live += b - a;
-      for (const [ga, gb, kind] of s.gaps || []) if (kind === 'failed') down += Math.max(0, Math.min(b, gb ?? b) - Math.max(a, ga));
-    }
-    const uptime = live > 0 ? (live - down) / live : null;
+    const uptime = stripUptime(g.list, r.from, r.to);
     rows.push({ name: g.name, cells, list: g.list });
     const failText = failures ? `异常 ${formatCount(failures)} 次` : '无异常';
     const row = el('li', 'analytics-strip-row');
     const name = el('span', 'analytics-strip-name', g.name);
     const small = el('small');
-    const dot = el('span', 'analytics-platform-dot');
-    dot.dataset.platform = platformKey(g.platform);
-    dot.setAttribute('aria-hidden', 'true');
-    small.append(dot, document.createTextNode(platformName(g.platform)));
+    g.platforms.forEach((platform, i) => {
+      if (i) small.append(document.createTextNode(' '));
+      const dot = el('span', 'analytics-platform-dot');
+      dot.dataset.platform = platformKey(platform);
+      dot.setAttribute('aria-hidden', 'true');
+      small.append(dot, document.createTextNode(platformName(platform)));
+    });
     name.append(small);
     const strip = el('span', 'analytics-strip');
     // One text equivalent per channel, on a role="group": a role="img"
     // container may not hold the focusable cell buttons (R1).
     strip.setAttribute('role', 'group');
-    strip.setAttribute('aria-label', stripChannelSummary(g.name, platformName(g.platform), uptime, failures));
+    strip.setAttribute('aria-label', stripChannelSummary(g.name, g.platforms.map(platformName).join('、'), uptime, failures));
     for (const run of stripRuns(cells)) {
       const hit = runHit(g.list, run, r.to);
       strip.append(stripSeg(g, run, r, hit, stripStateLabel(run.state)));
@@ -1090,6 +1099,10 @@ function podiumMark(tier) {
   // The winner's numeral is stroked like the #2/#3 digits — same weight and round
   // joins — but inked in the crest's brown gold, so it reads on the gold shield.
   // It sits on the outer canvas (like those digits), not inside the scaled crest.
+  // The digit's ink runs y 14.5→28.5 (12 + the 2-wide round caps), so its centre
+  // lands on 21.5 — the plate's own visual centre (12.2→31, area centroid 21.2,
+  // box centre 21.6). Authored 2.5 lower it hung below the plate, leaving a gap
+  // under the crown; the numeral is centred, not dropped to a baseline.
   const numeral = svg('g', {
     fill: 'none',
     stroke: '#a66b13',
@@ -1097,7 +1110,7 @@ function podiumMark(tier) {
     'stroke-linecap': 'round',
     'stroke-linejoin': 'round',
   });
-  numeral.append(svg('path', { d: 'm17 21 3-3v12m-3 0h6' }));
+  numeral.append(svg('path', { d: 'm17 18.5 3-3v12m-3 0h6' }));
   mark.append(
     crest,
     numeral,

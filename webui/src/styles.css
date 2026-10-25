@@ -3607,13 +3607,24 @@ html.light-theme .analytics {
   background: -webkit-linear-gradient(left, hsla(266, 63%, 26%, 1) 0%, hsla(354, 55%, 63%, 1) 50%, hsla(31, 100%, 74%, 1) 100%);
   filter: progid: DXImageTransform.Microsoft.gradient( startColorstr="#3e196e", endColorstr="#d46c76", GradientType=1 );
 }
-/* A failed day: the old inset ring disappeared into the violet→red→orange ramp,
-   so the failure is drawn as a light-blue box (#82abee) around the cell. Its hue
-   and its lightness both part from the three ramp tones, and because the box sits
-   out in the 3px gap the cell keeps its own heat colour readable under it — an
-   inset ring would repaint 2px of a 14px cell. The legend swatch is the same
+/* A failed day: a light-blue (#82abee) frame. Its hue and lightness both part
+   from the violet→red→orange ramp, so it reads on the darkest and the brightest
+   heat tone. The frame is drawn just inside the cell and inherits its radius:
+   a box-shadow spread starts outside the rounded border box, which left visible
+   notches between the frame and the 14px heat square. Drawing the frame inside
+   the cell keeps it welded to the heat square and the 3px grid gap untouched;
+   the heat colour stays readable in the middle. The legend swatch is the same
    `.analytics-heat[data-fail]`, so the key cannot drift from the map. */
-.analytics .analytics-heat[data-fail] { box-shadow: 0 0 0 2px #82abee; }
+.analytics .analytics-heat[data-fail] { position: relative; }
+.analytics .analytics-heat[data-fail]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 2px solid #82abee;
+  border-radius: inherit;
+  pointer-events: none;
+}
 .analytics .analytics-heat[data-gap] {
   background: repeating-linear-gradient(45deg, transparent 0 3px, var(--line) 3px 4px);
 }
@@ -3768,11 +3779,19 @@ html.light-theme .analytics {
 .analytics .analytics-kpi-spark { height: 22px; margin-top: var(--sp-1); }
 
 /* Per-channel relay status strip (Uptime Kuma HeartbeatBar). */
-.analytics .analytics-strips { display: grid; gap: var(--sp-3); list-style: none; }
+/* One rhythm for the panel's three stacked blocks — the summary strip, the
+   channel rows and the legend. The rows already space themselves with it; the
+   other two seams read the same variable instead of falling back to the
+   figure's tighter default gap. */
+.analytics .analytics-strip-panel {
+  --strip-columns: minmax(0, 12rem) minmax(0, 1fr) 6.5rem;
+  --strip-gap: var(--sp-3);
+}
 /* The aggregate row and the channel rows are one three-column grid, so a cell
    means the same interval in both and the edges match; the variable is the only
    place that grid is written down, so the two can never drift apart (m01724). */
-.analytics .analytics-strip-panel { --strip-columns: minmax(0, 12rem) minmax(0, 1fr) 6.5rem; }
+.analytics .analytics-strip-panel .analytics-chart { gap: var(--strip-gap); }
+.analytics .analytics-strips { display: grid; gap: var(--strip-gap); list-style: none; }
 .analytics .analytics-strip-row {
   display: grid;
   grid-template-columns: var(--strip-columns);
@@ -3813,7 +3832,7 @@ html.light-theme .analytics {
 }
 .analytics .analytics-strip--summary { min-width: 0; height: 18px; }
 .analytics .analytics-strip-count { min-width: 0; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.analytics .analytics-strip-detail { display: block; }
+.analytics .analytics-strip-detail { display: grid; gap: var(--strip-gap); }
 
 /* 时长与排行: one share view per grouping (ring by default, treemap on the
    toggle button) plus two rank columns; the marker sits at value/max on a
