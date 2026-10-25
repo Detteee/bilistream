@@ -213,6 +213,23 @@ test('a broadcast that switched channel names every channel it carried', () => {
   assert.deepEqual(nameless.channels, ['UC9'], 'a nameless session falls back to its channel id');
 });
 
+test('a 场次 stays open until every member has ended_at', () => {
+  const open = broadcastGroups([
+    { id: 'a', broadcast_id: 'live:x', started_at: 10, ended_at: 20, channel_name: '甲', channel_id: 'UC1' },
+    { id: 'b', broadcast_id: 'live:x', started_at: 20, ended_at: null, channel_name: '甲', channel_id: 'UC1' },
+  ])[0];
+  assert.equal(open.started_at, 10);
+  assert.equal(open.ended_at, null, 'an open member keeps the 场次 open; max(20, 0) must not close it');
+  assert.equal(open.segments[0].ended_at, null);
+
+  const closed = broadcastGroups([
+    { id: 'a', broadcast_id: 'live:y', started_at: 10, ended_at: 20, channel_name: '甲', channel_id: 'UC1' },
+    { id: 'b', broadcast_id: 'live:y', started_at: 20, ended_at: 50, channel_name: '甲', channel_id: 'UC1' },
+  ])[0];
+  assert.equal(closed.ended_at, 50);
+  assert.equal(closed.segments[0].ended_at, 50);
+});
+
 test('mock sessions carry no revenue and never leak sentinels', () => {
   const ok = data => ({ success: true, data });
   const [, body] = historyRoute('/api/history/sessions', new URLSearchParams({ from: NOW - 30 * DAY, to: NOW, limit: 500 }), 'populated', ok, NOW);
@@ -402,6 +419,8 @@ test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () 
   assert.match(drawHooks[1], /drawInterrupts\(u,\s*host\._spec\?\.marks\)/, 'the 中断 marks draw hook is wired');
   assert.match(clearHooks[1], /drawBroadcastBand\(u,\s*host\._spec\?\.broadcastBand \?\? null\)/, 'the 场次 band draw hook is wired');
   assert.doesNotMatch(drawHooks[1], /drawBroadcastBand/, 'the band never shares the draw pass with the marks');
+  assert.match(view, /\bbandRange, plotX,/, 'plotX is the shared canvas mapper, not a local CSS+bbox mix');
+  assert.doesNotMatch(view, /function plotX\(/, 'analytics.js must not reimplement plotX');
   assert.match(view, /ctx\.setLineDash\(\[4, 3\]\)/);
   assert.match(view, /cssVar\('--warn'\)/);
   // The word 中断 is a legend entry, never painted per line.

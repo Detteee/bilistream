@@ -433,7 +433,7 @@ export function broadcastGroups(sessions) {
     out.push({
       id,
       started_at: members[0].started_at,
-      ended_at: Math.max(...members.map(s => (isNum(s.ended_at) ? s.ended_at : 0))) || null,
+      ended_at: spanEnd(members),
       channels,
       segments: spans.map(segmentView),
       bili: broadcastAudience(members),
@@ -443,12 +443,19 @@ export function broadcastGroups(sessions) {
   return out;
 }
 
+// A 场次 stays open until every member has a numeric ended_at. Filling a
+// missing end with 0 and taking max closed the group at the first finished
+// 段, so the 本场 band covered minutes of a hours-long live.
+function spanEnd(members) {
+  const ended = members.map(s => s.ended_at).filter(isNum);
+  return ended.length === members.length && ended.length ? Math.max(...ended) : null;
+}
+
 // One 段: the sessions that relayed this channel back to back. Durations and
 // runs add up, because an interruption restarts ffmpeg inside the same 段.
 function segmentView(span, index) {
   const { members } = span;
   const named = members.find(s => s.channel_name) || members[0];
-  const ended = members.map(s => s.ended_at).filter(isNum);
   const last = members[members.length - 1];
   const total = key => members.reduce((n, s) => n + (Number(s[key]) || 0), 0);
   return {
@@ -459,7 +466,7 @@ function segmentView(span, index) {
     members,
     eids: members.map(s => String(s.id)).join(','),
     started_at: members[0].started_at,
-    ended_at: ended.length === members.length ? Math.max(...ended) : null,
+    ended_at: spanEnd(members),
     nodes: [...new Set(members.map(s => s.node).filter(Boolean))],
     runs: total('runs'),
     restarts: total('restarts'),
@@ -991,13 +998,24 @@ export function ringSlices(rows) {
 
 /**
  * Pixel span of a broadcast band inside a uPlot bounding box, clamped to the
- * plot area and null when the range is invisible. `toPos` maps a timestamp to
- * a pixel; the analytics x scale counts Unix seconds, never milliseconds.
+ * plot area and null when the range is invisible. `toPos` and `bbox` must share
+ * a space — canvas pixels via `plotX`, never CSS valToPos mixed with canvas
+ * bbox. The analytics x scale counts Unix seconds, never milliseconds.
  */
 export function bandRange(from, to, bbox, toPos) {
   const left = Math.max(bbox.left, toPos(from));
   const right = Math.min(bbox.left + bbox.width, toPos(to));
   return Number.isFinite(left) && Number.isFinite(right) && left < right ? { left, right } : null;
+}
+
+/**
+ * Canvas X for a unix-second timestamp. Default `valToPos` is CSS pixels from
+ * the plot origin; `u.bbox` is device pixels. Adding them is only correct at
+ * dpr=1 — on HiDPI the 本场 band (and 中断 marks) slide left by cssX*(dpr-1).
+ * `valToPos(t, 'x', true)` already includes bbox.left in canvas space.
+ */
+export function plotX(u, t) {
+  return u.valToPos(t, 'x', true);
 }
 
 /** Share key of the merged bucket for 分区 ids the catalogue never resolved,

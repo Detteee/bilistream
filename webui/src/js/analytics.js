@@ -17,7 +17,7 @@ import {
   expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
-  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange,
+  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange, plotX,
   channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
@@ -1295,12 +1295,6 @@ function chartFigure(id, caption, stats, series, span, summary, marks = [], broa
 // A 段 switch is a gap in the samples, so mark it with one dashed warn line.
 // The word lives in the figure legend, not on every line: a label per mark
 // collides with the series as soon as the night had more than one switch.
-// uPlot paints in canvas coordinates, but `valToPos` measures from the plot
-// area's own top-left; the plot offset has to be added back or every mark
-// lands `bbox.left` too far left (the 本场 band was drawn a day early).
-function plotX(u, t) {
-  return u.valToPos(t, 'x') + u.bbox.left;
-}
 function drawInterrupts(u, marks) {
   if (!marks?.length) return;
   const { ctx, bbox } = u;

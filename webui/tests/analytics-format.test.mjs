@@ -6,7 +6,7 @@ import {
   formatOffset, formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine,
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
   relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel,
-  bandRange, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
+  bandRange, plotX, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
   UNKNOWN_AREA_BUCKET, areaBucketKey, areaLabelTip,
   holodexChannelPhoto, isHolodexChannelId, channelIdIndex, channelAvatar, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
@@ -548,6 +548,37 @@ test('bandRange clips the 场次 band into the plot box, else drops it', () => {
   assert.equal(bandRange(day + 7200, day + 3600, plan, scale), null, 'inverted span');
   assert.equal(bandRange(NaN, day + 7200, plan, scale), null, 'missing start');
   assert.equal(bandRange(day + 3600, undefined, plan, () => NaN), null, 'a dead scale paints nothing');
+
+  // Canvas bbox at dpr=2: toPos must already be canvas pixels, matching plotX.
+  const dpr = 2;
+  const canvas = { left: plan.left * dpr, width: plan.width * dpr };
+  const canvasScale = t => canvas.left + ((t - day) / 3600) * 10 * dpr;
+  assert.deepEqual(
+    bandRange(day + 3600, day + 7200, canvas, canvasScale),
+    { left: 60, right: 80 },
+    'a 2x canvas band keeps the same hours at twice the pixels',
+  );
+});
+
+test('plotX asks uPlot for canvas pixels so HiDPI does not slide the 本场 band', () => {
+  const min = 0;
+  const max = 7 * 86400;
+  const plotLeftCss = 40;
+  const plotWidthCss = 700;
+  const fake = dpr => ({
+    bbox: { left: plotLeftCss * dpr, width: plotWidthCss * dpr },
+    valToPos(val, scale, can = false) {
+      const pct = (val - min) / (max - min);
+      return can ? pct * plotWidthCss * dpr + plotLeftCss * dpr : pct * plotWidthCss;
+    },
+  });
+  const noon = 2 * 86400 + 12.5 * 3600;
+  const dpr1 = fake(1);
+  const dpr2 = fake(2);
+  const mixed = u => u.valToPos(noon, 'x') + u.bbox.left;
+  assert.equal(plotX(dpr1, noon), mixed(dpr1), 'dpr 1 is the one case the old mix lucked into');
+  assert.equal(plotX(dpr2, noon), dpr2.valToPos(noon, 'x', true));
+  assert.notEqual(plotX(dpr2, noon), mixed(dpr2), 'CSS valToPos + canvas bbox.left is short by cssX*(dpr-1)');
 });
 
 test('areaLabel prefers the resolved name, then 未知分区 (id), then 未记录分区', () => {

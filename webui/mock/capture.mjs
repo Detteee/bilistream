@@ -468,9 +468,9 @@ async function main() {
     // chart pair with a yellow 中断 mark at the switch, no per-段 paging.
     await evaluate("document.getElementById('tab-analytics').click()");
     await waitFor("document.querySelectorAll('#analytics-aud-session option').length > 3");
-    // R6: the 本场 band must sit under the selected 场次. uPlot paints in canvas
-    // space while valToPos measures from the plot area, so this also guards the
-    // bbox.left offset that used to drag the band almost a day to the left.
+    // R6: the 本场 band must sit under the selected 场次. plotX asks uPlot for
+    // canvas pixels (`valToPos(t, 'x', true)`), so CSS valToPos + bbox.left
+    // cannot drag the band left on HiDPI the way the dpr=1-only mix used to.
     const bandChecks = JSON.parse(await evaluate(`(async () => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const select = document.getElementById('analytics-aud-session');
