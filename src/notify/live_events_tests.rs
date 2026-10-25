@@ -1134,29 +1134,98 @@ async fn an_unclear_active_retry_on_a_held_notice_stays_held_without_a_wakeup() 
 
 // ------------------------------------------- cutoff-reason (PRD R3)
 
-fn reason(text: &str, rank: u8) -> Option<crate::events::EndDetail> {
+fn reason(text: &str, rank: u8, cut: bool) -> Option<crate::events::EndDetail> {
     Some(crate::events::EndDetail {
         text: text.into(),
         rank,
+        cut,
     })
 }
 
-const V2_REASON: &str =
-    "您本场直播存在挂机、录播等消极直播行为，因此直播被切断，请您及时整改（切断本场直播）";
+const V2_REASON: &str = "您本场直播存在挂机、录播等消极直播行为，因此直播被切断，请您及时整改";
+const HAMMER_REASON: &str =
+    "您近期直播存在挂机、录播等消极直播行为，因此直播被切断，并取消未来7天直播推荐资格，请您及时整改";
+const WARNING_REASON: &str = "您本场直播存在挂机、录播等消极直播行为，请及时整改";
 
 #[test]
-fn the_end_notice_carries_bilibilis_reason_after_the_fixed_label() {
+fn the_end_notice_names_a_cut_without_the_parenthetical_result() {
     let mut ledger = started();
     assert!(ledger.live.end_with(
         NOW + 60,
         BroadcastEndCause::WarningCut,
-        reason(V2_REASON, 7)
+        reason(HAMMER_REASON, 7, true)
+    ));
+    let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert_eq!(
+        text.lines()
+            .find(|line| line.starts_with("结束原因："))
+            .unwrap(),
+        format!("结束原因：B站切断 · {HAMMER_REASON}")
+    );
+    assert!(!text.contains("B站警告/切断"), "{text}");
+    assert!(
+        !text.contains("（切断本场直播并取消7天直播推荐资格）"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_end_notice_names_a_warning_without_wrapping_the_result() {
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason(WARNING_REASON, 7, false)
+    ));
+    let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert_eq!(
+        text.lines()
+            .find(|line| line.starts_with("结束原因："))
+            .unwrap(),
+        format!("结束原因：B站警告 · {WARNING_REASON}")
+    );
+    assert!(!text.contains("（警告）"), "{text}");
+    assert!(!text.contains("B站警告/切断"), "{text}");
+}
+
+#[test]
+fn a_cut_flag_not_the_reason_text_picks_the_label() {
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason(HAMMER_REASON, 7, false)
     ));
     let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
     assert!(
-        text.contains(&format!("\n结束原因：B站警告/切断 · {V2_REASON}\n")),
+        text.contains(&format!("结束原因：B站警告 · {HAMMER_REASON}")),
         "{text}"
     );
+    assert!(!text.contains("结束原因：B站切断"), "{text}");
+}
+
+#[test]
+fn only_a_penalty_result_still_follows_the_cut_flag() {
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason("切断本场直播并取消7天直播推荐资格", 1, true)
+    ));
+    let cut = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert!(
+        cut.contains("结束原因：B站切断 · 切断本场直播并取消7天直播推荐资格\n"),
+        "{cut}"
+    );
+
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason("警告", 1, false)
+    ));
+    let warning = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert!(warning.contains("结束原因：B站警告 · 警告\n"), "{warning}");
 }
 
 #[test]
@@ -1165,21 +1234,61 @@ fn a_later_v2_reason_upgrades_the_notice_and_a_plain_msg_never_downgrades_it() {
     assert!(ledger.live.end_with(
         NOW + 60,
         BroadcastEndCause::WarningCut,
-        reason("违反直播言论规范，请立即调整", 4)
+        reason("违反直播言论规范，请立即调整", 4, true)
     ));
     assert!(!ledger.live.end_with(
         NOW + 61,
         BroadcastEndCause::WarningCut,
-        reason(V2_REASON, 7)
+        reason(V2_REASON, 7, true)
     ));
     assert!(!ledger.live.end_with(
         NOW + 62,
         BroadcastEndCause::WarningCut,
-        reason("违反直播言论规范，请立即调整", 4)
+        reason("违反直播言论规范，请立即调整", 4, true)
     ));
     let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
     assert!(text.contains(V2_REASON), "{text}");
     assert!(!text.contains("违反直播言论规范"), "{text}");
+}
+
+#[test]
+fn a_cut_upgrades_an_equally_detailed_warning_frame() {
+    // The ecology 警告 dialog and CUT_OFF_V2 both rank 7; the frame that
+    // records the cut decides the label, not the arrival order.
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason(WARNING_REASON, 7, false)
+    ));
+    assert!(!ledger.live.end_with(
+        NOW + 61,
+        BroadcastEndCause::WarningCut,
+        reason(HAMMER_REASON, 7, true)
+    ));
+    let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert!(
+        text.contains(&format!("结束原因：B站切断 · {HAMMER_REASON}")),
+        "{text}"
+    );
+
+    // And a warning never downgrades a stored cut.
+    let mut ledger = started();
+    assert!(ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason(HAMMER_REASON, 7, true)
+    ));
+    assert!(!ledger.live.end_with(
+        NOW + 61,
+        BroadcastEndCause::WarningCut,
+        reason(WARNING_REASON, 7, false)
+    ));
+    let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
+    assert!(
+        text.contains(&format!("结束原因：B站切断 · {HAMMER_REASON}")),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1188,7 +1297,7 @@ fn a_reason_never_attaches_to_another_cause_and_never_reaches_the_wire() {
     assert!(ledger.live.end_with(
         NOW + 60,
         BroadcastEndCause::BiliStopped,
-        reason(V2_REASON, 7)
+        reason(V2_REASON, 7, true)
     ));
     assert!(ledger.live.broadcast.end_detail.is_none());
     let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
@@ -1198,7 +1307,7 @@ fn a_reason_never_attaches_to_another_cause_and_never_reaches_the_wire() {
     ledger.live.end_with(
         NOW + 60,
         BroadcastEndCause::WarningCut,
-        reason(V2_REASON, 7),
+        reason(V2_REASON, 7, true),
     );
     let wire = serde_json::to_string(&ledger).unwrap();
     assert!(
@@ -1212,16 +1321,18 @@ fn a_reason_never_attaches_to_another_cause_and_never_reaches_the_wire() {
     // Joining a peer's copy of the same session keeps the local reason.
     let mut mine = ledger.clone();
     mine.live.join(&peer.live);
-    assert_eq!(mine.live.broadcast.end_detail, reason(V2_REASON, 7));
+    assert_eq!(mine.live.broadcast.end_detail, reason(V2_REASON, 7, true));
 }
 
 #[test]
 fn the_end_notice_sanitizes_and_caps_the_reason() {
     let mut ledger = started();
     let long = format!("违规 https://evil.example/x {}", "很长".repeat(200));
-    ledger
-        .live
-        .end_with(NOW + 60, BroadcastEndCause::WarningCut, reason(&long, 4));
+    ledger.live.end_with(
+        NOW + 60,
+        BroadcastEndCause::WarningCut,
+        reason(&long, 4, true),
+    );
     let text = render(LiveEventKey::end(), &ledger.live.broadcast, false, "a");
     let line = text
         .lines()
@@ -1232,7 +1343,9 @@ fn the_end_notice_sanitizes_and_caps_the_reason() {
         !line.contains("://") && !line.contains("evil.example"),
         "{line}"
     );
-    assert!(line.chars().count() <= "结束原因：B站警告/切断 · ".chars().count() + 160);
+    let prefix = "结束原因：B站切断 · ";
+    assert!(line.starts_with(prefix), "{line}");
+    assert!(line.chars().count() <= prefix.chars().count() + 160);
 }
 
 #[test]
@@ -1241,14 +1354,14 @@ fn the_bus_carries_the_reason_from_the_danmaku_client_to_the_ledger() {
         at: NOW,
         kind: crate::events::EventKind::BroadcastEnded {
             cause: BroadcastEndCause::WarningCut,
-            detail: reason(V2_REASON, 7),
+            detail: reason(V2_REASON, 7, true),
         },
     };
     assert_eq!(
         crate::notify::bus::map(&event),
         Some(LiveSignal::Ended(
             BroadcastEndCause::WarningCut,
-            reason(V2_REASON, 7)
+            reason(V2_REASON, 7, true)
         ))
     );
 }

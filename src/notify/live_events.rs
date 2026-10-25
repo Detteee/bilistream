@@ -50,6 +50,11 @@ const TITLE_CHARS: usize = 200;
 const NAME_CHARS: usize = 40;
 /// Bilibili's 警告/切断 reason after 结束原因; the same cap as the history detail.
 const REASON_CHARS: usize = 160;
+/// QQ `结束原因` labels for a `WarningCut` that has a local `EndDetail`.
+/// The synced cause stays `warning_cut`; no-detail fallback is
+/// [`BroadcastEndCause::label`].
+const END_LABEL_CUT: &str = "B站切断";
+const END_LABEL_WARNING: &str = "B站警告";
 const SHANGHAI_SECS: i32 = 8 * 3600;
 /// Switched sources kept for the 下播 chain; older ones only survive as the
 /// session's first source.
@@ -478,7 +483,8 @@ impl LiveLedger {
 
     /// [`Self::end`] carrying Bilibili's reason. A later, more detailed
     /// reason for the same `WarningCut` (CUT_OFF then CUT_OFF_V2) replaces a
-    /// less detailed one; an equal or less detailed one never does. Only the
+    /// less detailed one; an equally detailed one replaces it only when it
+    /// turns a 警告 into a 切断; a less detailed one never does. Only the
     /// first end changes the synced ledger.
     pub fn end_with(
         &mut self,
@@ -494,8 +500,14 @@ impl LiveLedger {
         if self.broadcast.ended_at.is_some() {
             if self.broadcast.end_cause == Some(BroadcastEndCause::WarningCut) {
                 if let Some(detail) = detail {
-                    let current = self.broadcast.end_detail.as_ref().map_or(0, |d| d.rank);
-                    if detail.rank > current {
+                    let current = self
+                        .broadcast
+                        .end_detail
+                        .as_ref()
+                        .map_or((0, false), |d| (d.rank, d.cut));
+                    // Rank first, 切断 second: a warning frame must not label a
+                    // cut a warning just because it arrived first.
+                    if (detail.rank, detail.cut) > current {
                         self.broadcast.end_detail = Some(detail);
                     }
                 }
@@ -688,11 +700,15 @@ pub fn render(key: LiveEventKey, broadcast: &Broadcast, catch_up: bool, sender: 
             lines.push(session_line(broadcast, &length));
             if let Some(cause) = broadcast.end_cause {
                 let source = clean(&newest_source_channel(broadcast), NAME_CHARS);
-                let label = cause.notice_label(&source);
-                let detail = broadcast
+                let warning_detail = broadcast
                     .end_detail
                     .as_ref()
-                    .filter(|_| cause == BroadcastEndCause::WarningCut)
+                    .filter(|_| cause == BroadcastEndCause::WarningCut);
+                let label = match cause {
+                    BroadcastEndCause::WarningCut => warning_cut_label(warning_detail).to_string(),
+                    _ => cause.notice_label(&source),
+                };
+                let detail = warning_detail
                     .map(|d| clean(&d.text, REASON_CHARS))
                     .filter(|text| !text.is_empty());
                 lines.push(match detail {
@@ -715,6 +731,16 @@ pub fn render(key: LiveEventKey, broadcast: &Broadcast, catch_up: bool, sender: 
         ));
     }
     super::format::with_sender(&lines.join("\n"), sender)
+}
+
+/// Local `EndDetail.cut` picks 切断 vs 警告. No detail keeps `label()`'s
+/// combined `B站警告/切断`. Never inferred from the reason text.
+fn warning_cut_label(detail: Option<&crate::events::EndDetail>) -> &'static str {
+    match detail {
+        Some(detail) if detail.cut => END_LABEL_CUT,
+        Some(_) => END_LABEL_WARNING,
+        None => BroadcastEndCause::WarningCut.label(),
+    }
 }
 
 fn push_platform_title(lines: &mut Vec<String>, platform: &str, title: &str) {

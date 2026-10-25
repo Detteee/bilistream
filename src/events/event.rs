@@ -106,12 +106,16 @@ impl BroadcastEndCause {
 /// Never serialized: the synced ledger keeps only the cause code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EndDetail {
-    /// 「{违规原因}（{处罚结果}）」 or the reason alone; cleaned and capped.
+    /// Cleaned 违规原因; the 处罚结果 only when there is no reason. Never
+    /// the `{原因}（{结果}）` form — that stays on history/log `Reason::text()`.
     pub text: String,
     /// 0 = no reason, 2–3 = dialog title, 4–5 = plain `msg`, 6–7 = the
     /// labelled 违规原因 row; +1 when a 处罚结果 row is present. A higher
     /// rank may replace a lower one for the same cut, never the reverse.
     pub rank: u8,
+    /// Captured from `records_as_cut_off` at the danmaku frame. Local only;
+    /// the synced cause stays `warning_cut`. Default (false) is a warning.
+    pub cut: bool,
 }
 
 /// StopLiveData totals after the allowlist. No revenue field exists.

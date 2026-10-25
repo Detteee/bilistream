@@ -405,12 +405,24 @@ pub(crate) struct Reason {
 
 impl Reason {
     /// 「{违规原因}（{处罚结果}）」, else the reason alone; capped.
+    /// History events and warn logs keep this combined form.
     pub(crate) fn text(&self) -> String {
         let full = match &self.result {
             Some(result) => format!("{}（{}）", self.reason, result),
             None => self.reason.clone(),
         };
         safe_text(&full, REASON_COLUMNS)
+    }
+
+    /// QQ 结束原因 detail: the cleaned 违规原因, else the 处罚结果. Never
+    /// wraps the result in parentheses.
+    pub(crate) fn notice_text(&self) -> String {
+        let text = if self.reason.is_empty() {
+            self.result.as_deref().unwrap_or("")
+        } else {
+            self.reason.as_str()
+        };
+        safe_text(text, REASON_COLUMNS)
     }
 
     /// See [`crate::events::EndDetail::rank`].
@@ -423,10 +435,11 @@ impl Reason {
         source * 2 + u8::from(self.result.is_some())
     }
 
-    pub(crate) fn end_detail(&self) -> crate::events::EndDetail {
+    pub(crate) fn end_detail(&self, cut: bool) -> crate::events::EndDetail {
         crate::events::EndDetail {
-            text: self.text(),
+            text: self.notice_text(),
             rank: self.rank(),
+            cut,
         }
     }
 }
@@ -733,7 +746,8 @@ pub(crate) fn violation_reason(message: &DanmakuMessage) -> Option<Reason> {
 
 /// The newest Bilibili reason per room, for the 下播 notice's 结束原因 line.
 /// Every frame of one 警告/切断 arrives within [`VIOLATION_WINDOW`]; within
-/// it a more detailed reason replaces a less detailed one, never the reverse.
+/// it a more detailed reason replaces a less detailed one, never the reverse,
+/// and an equally detailed one wins only when it turns a 警告 into a 切断.
 const VIOLATION_WINDOW: Duration =
     Duration::from_secs(crate::history::VIOLATION_WINDOW_SECS as u64);
 
@@ -751,7 +765,10 @@ fn note_violation(room: u64, detail: crate::events::EndDetail, now: Instant) {
         .unwrap_or_else(|e| e.into_inner());
     match recent.get_mut(&room) {
         Some((first, kept)) if now.saturating_duration_since(*first) <= VIOLATION_WINDOW => {
-            if detail.rank > kept.rank {
+            // Rank first, 切断 second: an ecology 警告 dialog and a CUT_OFF_V2
+            // share the top rank, and the notice must not call a cut a warning
+            // only because the warning frame arrived a second earlier.
+            if (detail.rank, detail.cut) > (kept.rank, kept.cut) {
                 *kept = detail;
             }
         }
@@ -1258,7 +1275,11 @@ impl BilibiliDanmakuClient {
                     .observe(self.room_id, seq, message, observed_at, sample_secs)
             } else {
                 if let Some(reason) = violation_reason(message) {
-                    note_violation(self.room_id, reason.end_detail(), observed_at);
+                    note_violation(
+                        self.room_id,
+                        reason.end_detail(records_as_cut_off(message)),
+                        observed_at,
+                    );
                 }
                 room_history_event(message, self.room_id, seq)
             };
@@ -2153,8 +2174,10 @@ mod tests {
  "dialog_tip_list":[{"show_platform":[3,4],"message_list":[{"type":2,"content":"【处罚中心】","link_url":"https://link.bilibili.com/p/center/index#/my-room/violation-records"}]}],
  "dialog_button_list":[{"show_platform":[1,2],"button_text":"了解详情","button_action":2,"button_link_url":"https://live.bilibili.com/p/html/live-anchor-galaxy/violation_records/mobile.html"}]}}"#;
 
+    const V2_NOTICE: &str = "您本场直播存在挂机、录播等消极直播行为，因此直播被切断，请您及时整改";
     const V2_EXPECTED: &str =
         "您本场直播存在挂机、录播等消极直播行为，因此直播被切断，请您及时整改（切断本场直播）";
+    const DIALOG_NOTICE: &str = "您本场直播存在挂机、录播等消极直播行为，请及时整改";
     const DIALOG_EXPECTED: &str = "您本场直播存在挂机、录播等消极直播行为，请及时整改（警告）";
 
     fn parse(json: &str) -> DanmakuMessage {
@@ -2190,11 +2213,38 @@ mod tests {
             assert_eq!(history(&message), (cut, text.to_string(), rank), "{json}");
             let reason = violation_reason(&message).unwrap();
             assert_eq!(reason.text(), text);
-            assert_eq!(reason.end_detail().rank, rank);
+            let detail = reason.end_detail(records_as_cut_off(&message));
+            assert_eq!(detail.rank, rank);
+            assert_eq!(detail.cut, cut);
+            assert_eq!(detail.text, reason.notice_text());
         }
         let v2 = violation_reason(&parse(FIX_CUT_OFF_V2)).unwrap();
         assert_eq!(v2.result.as_deref(), Some("切断本场直播"));
         assert_eq!(v2.source, ReasonSource::Labelled);
+        assert_eq!(v2.notice_text(), V2_NOTICE);
+        assert!(!v2.notice_text().contains("（切断本场直播）"));
+        assert!(v2.text().ends_with("（切断本场直播）"));
+        let dialog = violation_reason(&parse(FIX_DIALOG)).unwrap();
+        assert_eq!(dialog.notice_text(), DIALOG_NOTICE);
+        assert!(!dialog.notice_text().contains("（警告）"));
+        assert!(dialog.text().ends_with("（警告）"));
+    }
+
+    #[test]
+    fn notice_text_falls_back_to_the_penalty_result() {
+        let only_result = Reason {
+            result: Some("切断本场直播并取消7天直播推荐资格".into()),
+            reason: String::new(),
+            source: ReasonSource::Labelled,
+        };
+        assert_eq!(
+            only_result.notice_text(),
+            "切断本场直播并取消7天直播推荐资格"
+        );
+        let detail = only_result.end_detail(true);
+        assert!(detail.cut);
+        assert_eq!(detail.text, only_result.notice_text());
+        assert_eq!(only_result.text(), "（切断本场直播并取消7天直播推荐资格）");
     }
 
     #[test]
@@ -2428,10 +2478,14 @@ mod tests {
     fn the_notice_reason_keeps_the_most_detailed_frame_per_room() {
         let room = 9_100_001;
         let now = Instant::now();
-        let plain = violation_reason(&parse(FIX_CUT_OFF)).unwrap().end_detail();
-        let v2 = violation_reason(&parse(FIX_CUT_OFF_V2))
+        let cut_off = parse(FIX_CUT_OFF);
+        let v2_msg = parse(FIX_CUT_OFF_V2);
+        let plain = violation_reason(&cut_off)
             .unwrap()
-            .end_detail();
+            .end_detail(records_as_cut_off(&cut_off));
+        let v2 = violation_reason(&v2_msg)
+            .unwrap()
+            .end_detail(records_as_cut_off(&v2_msg));
         // CUT_OFF then V2: upgraded.
         note_violation(room, plain.clone(), now);
         note_violation(room, v2.clone(), now + Duration::from_millis(5));
@@ -2450,6 +2504,30 @@ mod tests {
         note_violation(other, v2.clone(), now);
         note_violation(other, plain.clone(), now);
         assert_eq!(recent_violation(other, now), Some(v2.clone()));
+        // Rank first, 切断 second: the ecology 警告 dialog shares rank 7 with
+        // CUT_OFF_V2, so arrival order alone must not label a cut a warning.
+        let dialog_msg = parse(FIX_DIALOG);
+        let warning = violation_reason(&dialog_msg)
+            .unwrap()
+            .end_detail(records_as_cut_off(&dialog_msg));
+        assert_eq!((warning.rank, warning.cut), (7, false));
+        assert_eq!((v2.rank, v2.cut), (7, true));
+        let warned_then_cut = room + 4;
+        note_violation(warned_then_cut, warning.clone(), now);
+        note_violation(warned_then_cut, v2.clone(), now + Duration::from_secs(2));
+        assert_eq!(
+            recent_violation(warned_then_cut, now + Duration::from_secs(3)),
+            Some(v2.clone()),
+            "the cut replaces the warning it shares a rank with"
+        );
+        let cut_then_warned = room + 5;
+        note_violation(cut_then_warned, v2.clone(), now);
+        note_violation(cut_then_warned, warning, now + Duration::from_secs(2));
+        assert_eq!(
+            recent_violation(cut_then_warned, now + Duration::from_secs(3)),
+            Some(v2.clone()),
+            "a later warning never downgrades a cut"
+        );
         // V2 alone; nothing for an untouched room; stale after the window.
         let alone = room + 2;
         note_violation(alone, v2.clone(), now);
