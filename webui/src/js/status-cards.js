@@ -489,7 +489,6 @@ export function renderBilibiliCard(bili, options = {}) {
   setElementText('bili-area', formatAreaText(bili.area_name, bili.area_id));
   paintBiliLiveStats(bili, options);
   paintAccountBadge(bili);
-  paintBiliDiagnostics(bili);
 
   if (showNetwork) {
     renderBiliNetworkPanel(bili, options);
@@ -503,16 +502,6 @@ export function renderBilibiliCard(bili, options = {}) {
   applyToggle('bili-danmaku-command-toggle', bili.enable_danmaku_command, readonly);
 }
 
-/// The panel's copy of the four permission rows. The pure description comes
-/// from account-diagnostics.js so the copy matches settings; only the ids are
-/// local, which keeps the two surfaces from painting over each other.
-const ACCOUNT_PANEL_ROWS = {
-  traffic: ['account-menu-traffic-row', 'account-menu-traffic-end'],
-  'live-perm': ['account-menu-live-perm-row', 'account-menu-live-perm-end'],
-  'cover-perm': ['account-menu-cover-perm-row', 'account-menu-cover-perm-end'],
-  'room-ban': ['account-menu-room-ban-row', 'account-menu-room-ban-end'],
-};
-
 /// Last identity the backend reported. A transient refresh may omit
 /// `account_identity` while Bilibili re-authenticates; the header keeps the
 /// last good chip instead of flashing away. The backend carries a last-good
@@ -520,8 +509,8 @@ const ACCOUNT_PANEL_ROWS = {
 let lastAccountIdentity = null;
 
 /// Paints the account control in the appbar header and the hover panel that
-/// repeats the diagnosis. The chip is a button: activating it opens the
-/// settings surface that explains the account state.
+/// carries the diagnosis. The chip is a button so keyboard focus can open the
+/// panel; the panel itself is CSS `:hover` / `:focus-within`.
 function paintAccountBadge(bili) {
   const badge = document.getElementById('account-badge');
   if (!badge) return;
@@ -547,8 +536,8 @@ function paintAccountBadge(bili) {
   setElementText('account-panel-uname', current.uname);
   setElementText('account-panel-follower', compact ? `${compact} 粉丝` : '');
   const label = compact
-    ? `账号 ${current.uname} · ${compact} 粉丝，打开账号诊断`
-    : `账号 ${current.uname}，打开账号诊断`;
+    ? `账号 ${current.uname} · ${compact} 粉丝`
+    : `账号 ${current.uname}`;
   // No `title`: the native tooltip would cover the hover panel this chip opens.
   badge.setAttribute('aria-label', label);
 
@@ -566,12 +555,18 @@ function paintAccountPanelDiagnostics(bili) {
   const summaryEl = document.getElementById('account-menu-summary');
   setElementText('account-menu-summary', redundant ? '' : summary);
   summaryEl?.classList.toggle('hidden', redundant);
+  summaryEl?.classList.toggle('is-ok', summary === '全部正常');
   for (const row of diagnosticRows(diagnostics, source)) {
-    const ids = ACCOUNT_PANEL_ROWS[row.key];
-    const el = ids && document.getElementById(ids[0]);
+    const el = document.getElementById(row.row);
     if (!el) continue;
     if (el.dataset.state !== row.state) el.dataset.state = row.state;
-    setElementText(ids[1], row.text);
+    setElementText(row.value, row.state === 'restricted' ? '受限' : row.text);
+    setElementText(row.untilId, row.until ? `至 ${row.until}` : '');
+    document.getElementById(row.untilId)?.classList.toggle('hidden', !row.until);
+    if (row.noteId) {
+      setElementText(row.noteId, row.note);
+      document.getElementById(row.noteId)?.classList.toggle('hidden', !row.note);
+    }
   }
 }
 
@@ -620,28 +615,6 @@ function paintAvatar(imageId, fallbackId, source, letter, alt) {
     delete avatar.dataset.broken;
     avatar.src = source;
   }
-}
-
-/// Paints the four account permission rows in settings. Every row stays
-/// readable in every state, so a failed or absent answer never hides the
-/// section and never reads as 正常.
-function paintBiliDiagnostics(bili) {
-  const diagRow = document.getElementById('bili-diag-row');
-  if (!diagRow) return;
-  const diagnostics = bili.account_diagnostics ?? null;
-  const source = bili.account_diagnostics_state || 'unavailable';
-  const rows = diagnosticRows(diagnostics, source);
-
-  setElementText('bili-diag-summary', diagnosticSummary(diagnostics, source));
-  for (const row of rows) {
-    const el = document.getElementById(row.row);
-    if (!el) continue;
-    el.dataset.state = row.state;
-    setElementText(row.value, row.text);
-  }
-  const note = rows.find(row => row.note)?.note || '';
-  setElementText('bili-diag-traffic-note', note);
-  document.getElementById('bili-diag-traffic-note')?.classList.toggle('hidden', !note);
 }
 
 export function renderYouTubeCard(yt, options = {}) {

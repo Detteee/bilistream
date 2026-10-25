@@ -421,7 +421,7 @@ export function createMockServer() {
       if (path === '/api/version') return send(ok({ version: '0.7.0', is_tauri: false }));
       if (path === '/api/update/check') return send(ok({ has_update: false, current_version: '0.7.0', latest_version: '0.7.0' }));
       // Account identity + diagnostics mirror the real /api/status shape so the
-      // header control and the settings section can be previewed and probed.
+      // header hover panel can be previewed and probed.
       const account = {
         account_identity: { uname: '示例UP主', face: 'icon.png', follower: 123456 },
         account_identity_state: 'ok',

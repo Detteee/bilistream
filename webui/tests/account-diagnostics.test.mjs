@@ -51,7 +51,10 @@ test('diagnosticRows: four stable rows with explicit states', () => {
 
   const noTime = diagnosticRows({ traffic_permission: line(1) }, 'ok');
   assert.equal(noTime[0].text, '受限', 'no recovery time still reads as restricted');
+  assert.equal(noTime[0].until, '', 'no recovery time leaves the until line empty');
   assert.equal(noTime[0].note, TRAFFIC_NOTE);
+  assert.equal(rows[0].until.length > 0, true, 'a recover_time becomes an until stamp');
+  assert.equal(rows[1].until, '');
 });
 
 test('diagnosticRows: a refresh that never reached Bilibili never reads as 正常', () => {
@@ -104,7 +107,7 @@ test('compactFollower: exact below 万, one decimal above, never 10000 万', () 
 test('header: the account slot is an avatar chip with its own hover panel', () => {
   assert.match(html, /<button id="account-login" class="btn-ghost compact-btn account-login hidden" type="button">登录<\/button>/);
   assert.match(html, /<div class="account-menu hidden" id="account-menu">/);
-  assert.match(html, /<button id="account-badge" class="account-badge" type="button" aria-label="打开账号诊断">/);
+  assert.match(html, /<button id="account-badge" class="account-badge" type="button" aria-label="账号信息">/);
   // The panel opens on hover/focus, so the chip is not a disclosure button:
   // announcing `aria-controls` would promise an expanded state it never reports.
   assert.ok(!/id="account-badge"[^>]*aria-controls=/.test(html), 'the chip does not claim to control the panel');
@@ -115,69 +118,62 @@ test('header: the account slot is an avatar chip with its own hover panel', () =
   assert.ok(html.indexOf('id="account-menu"') > html.indexOf('id="theme-toggle"'), 'the panel wrapper stays the last action');
   assert.ok(!html.includes('id="bili-diag-link"'), 'the old 查看诊断 row is gone');
   assert.ok(!html.includes('id="account-uname"'), 'the chip no longer carries the inline name');
+  assert.ok(!html.includes('id="account-panel-settings"'), '账号设置 left with the settings duplicate');
+  assert.ok(!html.includes('打开账号诊断'), 'the chip no longer promises a settings jump');
 
   const menu = html.slice(html.indexOf('id="account-menu"'), html.indexOf('</header>'));
   for (const id of [
     'account-panel', 'account-panel-avatar', 'account-panel-avatar-fallback',
     'account-panel-uname', 'account-panel-follower', 'account-menu-summary',
-    'account-menu-traffic-row', 'account-menu-traffic-end',
-    'account-menu-live-perm-row', 'account-menu-live-perm-end',
-    'account-menu-cover-perm-row', 'account-menu-cover-perm-end',
-    'account-menu-room-ban-row', 'account-menu-room-ban-end',
-    'account-panel-settings', 'account-panel-logout',
+    'account-menu-traffic-row', 'account-menu-traffic-end', 'account-menu-traffic-until', 'account-menu-traffic-note',
+    'account-menu-live-perm-row', 'account-menu-live-perm-end', 'account-menu-live-perm-until',
+    'account-menu-cover-perm-row', 'account-menu-cover-perm-end', 'account-menu-cover-perm-until',
+    'account-menu-room-ban-row', 'account-menu-room-ban-end', 'account-menu-room-ban-until',
+    'account-panel-logout',
   ]) {
     assert.ok(menu.includes(`id="${id}"`), id);
   }
+  assert.match(menu, /class="btn-danger compact-btn btn-block icon-text-btn account-panel__logout hidden"/);
+  assert.match(menu, />退出账号<\/span>/);
   assert.equal((menu.match(/data-state="unavailable"/g) || []).length, 4, 'every panel row starts in a named state');
   assert.ok(!html.includes('查看诊断'), 'the overview card no longer links to the diagnostics');
 
   assert.match(css, /button\.account-badge \{\s*position: relative;\s*z-index: 2;\s*width: 32px;/);
+  assert.match(css, /transform: scale\(1\.1\);/);
   assert.match(css, /\.account-panel \{\s*position: absolute;\s*top: calc\(100% - 12px\);\s*right: 50%;/);
   assert.match(css, /max-width: min\(320px, calc\(100vw - 32px\)\)/);
+  assert.match(css, /transform: translateY\(-8px\) scale\(0\.95\);/);
+  assert.match(css, /transform-origin: top right;/);
   assert.match(css, /\.account-menu:hover \.account-panel,\s*\.account-menu:focus-within \.account-panel/);
   assert.match(css, /\.account-menu\.is-dismissed \.account-panel/);
   assert.match(css, /#account-login:not\(\.hidden\) ~ \.account-menu \{ display: none; \}/);
   assert.match(css, /button\.account-badge:focus-visible/);
-  assert.match(css, /#settings-bili-account \{\s*scroll-margin-top: calc\(var\(--appbar-h\) \+ var\(--tabbar-h\)/);
   assert.match(responsive, /@media \(max-width: 480px\) \{\s*\.account-panel \{ max-width: calc\(100vw - 48px\); \}/);
 });
 
-test('settings: the four diagnostics rows live in 平台设置, not in the overview card', () => {
-  const start = html.indexOf('id="settings-bili-account"');
-  const section = html.slice(start, html.indexOf('</section>', start));
-  assert.match(section, /aria-labelledby="bili-account-heading"/);
-  assert.match(section, /<h3 class="settings-subheading" id="bili-account-heading" tabindex="-1">Bilibili · 账号权限<\/h3>/);
-  for (const id of [
-    'bili-diag-row', 'bili-diag-summary',
-    'bili-diag-traffic-row', 'bili-diag-traffic-end', 'bili-diag-traffic-note',
-    'bili-diag-live-perm-row', 'bili-diag-live-perm-end',
-    'bili-diag-cover-perm-row', 'bili-diag-cover-perm-end',
-    'bili-diag-room-ban-row', 'bili-diag-room-ban-end',
-  ]) {
-    assert.ok(section.includes(`id="${id}"`), id);
-  }
-  assert.equal((section.match(/data-state="unavailable"/g) || []).length, 4, 'every row starts in a named state');
-  assert.ok(!/class="info-row hidden" id="bili-diag/.test(section), 'no diagnostics row starts hidden');
-  assert.ok(html.indexOf('平台设置') < start, 'the account section sits in 平台设置');
-  assert.ok(start < html.indexOf('API 密钥'), 'and before the API key panel');
+test('settings: account diagnostics live only on the hover panel', () => {
+  assert.equal(html.includes('id="settings-bili-account"'), false, 'the 平台设置 duplicate is gone');
+  assert.equal(html.includes('Bilibili · 账号权限'), false);
+  assert.equal(html.includes('登录信息只保存在服务端'), false);
+  assert.equal(html.includes('id="bili-diag-row"'), false);
+  assert.equal(html.includes('id="bili-diag-traffic-note"'), false);
   const overview = html.slice(0, html.indexOf('id="view-settings"'));
-  assert.equal(overview.includes('bili-diag-row'), false, 'the overview card keeps only the room lock row');
   assert.ok(overview.includes('id="bili-lock-row"'), 'the existing lock visual is untouched');
+  assert.ok(overview.includes('id="account-menu"'), 'the hover panel sits in the header');
 });
 
 test('styles: one readable tone per diagnostics state', () => {
-  assert.match(css, /#settings-bili-account \.info-row\[data-state="restricted"\] \.info-value \{ color: var\(--warn\); \}/);
-  assert.match(css, /data-state="request-failed"\] \.info-value \{ color: var\(--text-mute\); \}/);
-  assert.match(css, /\.account-panel__row\[data-state="restricted"\] \.account-panel__value \{ color: var\(--warn\); \}/);
-  assert.match(css, /\.account-panel__row\[data-state="request-failed"\] \.account-panel__value \{ color: var\(--text-mute\); \}/);
-  assert.match(css, /\.settings-subheading:focus-visible/);
-  assert.match(css, /#bili-diag-traffic-note \{ margin: 0; \}/);
+  assert.match(css, /\.account-panel__row\[data-state="restricted"\] \.account-panel__value \{[\s\S]*?color: var\(--warn\);/);
+  assert.match(css, /\.account-panel__row\[data-state="request-failed"\] \.account-panel__value \{[\s\S]*?color: var\(--text-mute\);/);
+  assert.match(css, /\.account-panel__logout \{ justify-content: center; \}/);
 });
 
-test('status-cards: the chip, the panel and the settings rows share one contract', () => {
+test('status-cards: the chip and the hover panel share one contract', () => {
   assert.match(cards, /import \{ diagnosticRows, diagnosticSummary \} from '\.\/account-diagnostics\.js';/);
   assert.match(cards, /compactFollower/);
   assert.match(cards, /let lastAccountIdentity = null;/);
+  assert.ok(!cards.includes('paintBiliDiagnostics'), 'settings painter is gone');
+  assert.ok(!cards.includes('打开账号诊断'), 'aria-label no longer promises a settings jump');
 
   const badge = cards.slice(cards.indexOf('function paintAccountBadge'), cards.indexOf('function paintAccountPanelDiagnostics'));
   assert.match(badge, /lastAccountIdentity = \{ \.\.\.lastAccountIdentity, \.\.\.identity \};/);
@@ -191,22 +187,24 @@ test('status-cards: the chip, the panel and the settings rows share one contract
   assert.ok(!badge.includes('onerror='), 'no inline handler in the painter');
 
   const panel = cards.slice(cards.indexOf('function paintAccountPanelDiagnostics'), cards.indexOf('function paintAccountAvatar'));
-  assert.match(panel, /ACCOUNT_PANEL_ROWS\[row\.key\]/);
+  assert.match(panel, /document\.getElementById\(row\.row\)/);
   assert.match(panel, /el\.dataset\.state = row\.state;/);
-  assert.match(panel, /setElementText\(ids\[1\], row\.text\)/);
+  assert.match(panel, /setElementText\(row\.value, row\.state === 'restricted' \? '受限' : row\.text\)/);
+  assert.match(panel, /setElementText\(row\.untilId, row\.until \? `至 \$\{row\.until\}` : ''\)/);
   assert.match(panel, /const summary = diagnosticSummary\(diagnostics, source\);/);
   assert.match(panel, /const redundant = summary\.endsWith\('受限'\);/);
   assert.match(panel, /setElementText\('account-menu-summary', redundant \? '' : summary\);/);
   assert.match(panel, /summaryEl\?\.classList\.toggle\('hidden', redundant\);/);
+  assert.match(panel, /summaryEl\?\.classList\.toggle\('is-ok', summary === '全部正常'\);/);
   for (const id of ['account-menu-traffic-row', 'account-menu-live-perm-row', 'account-menu-cover-perm-row', 'account-menu-room-ban-row']) {
-    assert.ok(cards.includes(id), id);
+    assert.ok(cards.includes(id) || html.includes(id), id);
   }
 
   const avatar = cards.slice(cards.indexOf('function paintAccountAvatar'), cards.indexOf('function paintAvatar'));
   assert.match(avatar, /paintAvatar\('account-avatar', 'account-avatar-fallback'/);
   assert.match(avatar, /paintAvatar\('account-panel-avatar', 'account-panel-avatar-fallback'/);
 
-  const image = cards.slice(cards.indexOf('function paintAvatar'), cards.indexOf('function paintBiliDiagnostics'));
+  const image = cards.slice(cards.indexOf('function paintAvatar'), cards.indexOf('export function renderYouTubeCard'));
   assert.match(image, /avatar\.dataset\.fallbackBound/);
   // A failed URL is remembered so the same broken src never re-flashes, while
   // a payload without a URL only hides the image (the face may return).
@@ -215,22 +213,13 @@ test('status-cards: the chip, the panel and the settings rows share one contract
   assert.match(image, /if \(!source\) \{\s*showFallback\(\);\s*return;\s*\}/);
   assert.match(image, /fallback\.classList\.remove\('hidden'\)/);
   assert.match(image, /avatar\.style\.display = 'none';/);
-
-  const diag = cards.slice(cards.indexOf('function paintBiliDiagnostics'), cards.indexOf('export function renderYouTubeCard'));
-  assert.match(diag, /const source = bili\.account_diagnostics_state \|\| 'unavailable';/);
-  assert.match(diag, /el\.dataset\.state = row\.state;/);
-  assert.match(diag, /setElementText\(row\.value, row\.text\)/);
-  assert.match(diag, /classList\.toggle\('hidden', !note\)/);
-  assert.equal(/diagRow\.classList\.add\('hidden'\)/.test(diag), false, 'the section never hides itself');
 });
 
-test('main.js: activating the badge opens and focuses the account section', () => {
-  const open = main.slice(main.indexOf('function openAccountSettings'), main.indexOf('function initAccountBadge'));
-  assert.match(open, /activateView\('settings'\)/);
-  assert.match(open, /getElementById\('settings-bili-account'\)\?\.scrollIntoView/);
-  assert.match(open, /getElementById\('bili-account-heading'\)\?\.focus\(\{ preventScroll: true \}\)/);
+test('main.js: the badge no longer jumps into settings', () => {
+  assert.ok(!main.includes('openAccountSettings'), 'the settings jump is gone');
+  assert.ok(!main.includes('settings-bili-account'), 'no leftover settings heading scroll');
   assert.match(main, /import \{ initAccountMenu \} from '\.\/account-menu\.js';/);
-  assert.match(main, /function initAccountBadge\(\) \{\s*initAccountMenu\(\{ openSettings: openAccountSettings \}\);\s*\}/);
+  assert.match(main, /function initAccountBadge\(\) \{\s*initAccountMenu\(\);\s*\}/);
   assert.ok(!main.includes('bili-diag-link'), 'the deleted 查看诊断 button has no listener left behind');
   assert.match(main, /initAccountBadge\(\);/);
   validatePublicModules(['public-src/js/main.js', 'src/js/status-cards.js', 'src/js/account-diagnostics.js']);
@@ -238,7 +227,7 @@ test('main.js: activating the badge opens and focuses the account section', () =
 
 test('account-menu: auth slot, one logout path and Escape dismissal', () => {
   assert.match(menuJs, /import \{ getWebUiAuth, promptWebUiLogin, refreshWebUiAuth \} from '\.\/api\.js';/);
-  assert.match(menuJs, /export function initAccountMenu\(\{ openSettings \} = \{\}\)/);
+  assert.match(menuJs, /export function initAccountMenu\(\)/);
   assert.match(menuJs, /classList\.toggle\('hidden', !gated\)/);
   assert.match(menuJs, /const canLogout = Boolean\(auth\?\.required\) && !gated;/);
   assert.match(menuJs, /getElementById\('account-panel-logout'\)\?\.classList\.toggle\('hidden', !canLogout\)/);
@@ -248,10 +237,8 @@ test('account-menu: auth slot, one logout path and Escape dismissal', () => {
   assert.match(menuJs, /addEventListener\('webui-auth-changed'/);
   assert.match(menuJs, /event\.key !== 'Escape'/);
   assert.match(menuJs, /classList\.add\('is-dismissed'\)/);
-  // A click focuses the chip; the panel must dismiss before the settings jump.
-  assert.match(menuJs, /const openAndDismiss = \(\) => \{\s*dismiss\(\);\s*openSettings\?\.\(\);\s*\};/);
-  assert.match(menuJs, /chip\?\.addEventListener\('click', openAndDismiss\);/);
-  assert.match(menuJs, /panelSettings\?\.addEventListener\('click', openAndDismiss\);/);
+  assert.ok(!menuJs.includes('openSettings'), 'the chip no longer navigates to settings');
+  assert.ok(!menuJs.includes('account-panel-settings'), '账号设置 has no listener left behind');
   assert.ok(!menuJs.includes('innerHTML'), 'CSP: no markup injection');
   assert.ok(!menuJs.includes('fetch('), 'the /api/logout and /api/login calls stay in api.js');
 });

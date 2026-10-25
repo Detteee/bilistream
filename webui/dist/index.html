@@ -511,13 +511,13 @@
           </button>
           <button id="account-login" class="btn-ghost compact-btn account-login hidden" type="button">登录</button>
           <div class="account-menu hidden" id="account-menu">
-            <button id="account-badge" class="account-badge" type="button" aria-label="打开账号诊断">
+            <button id="account-badge" class="account-badge" type="button" aria-label="账号信息">
               <img id="account-avatar" class="account-badge__avatar" src="" alt="" width="28" height="28">
               <span id="account-avatar-fallback" class="account-badge__avatar-fallback hidden" aria-hidden="true"></span>
             </button>
             <div class="account-panel" id="account-panel" role="group" aria-label="账号信息">
               <div class="account-panel__head">
-                <img id="account-panel-avatar" class="account-panel__avatar" src="" alt="" width="36" height="36">
+                <img id="account-panel-avatar" class="account-panel__avatar" src="" alt="" width="44" height="44">
                 <span id="account-panel-avatar-fallback" class="account-panel__avatar-fallback hidden" aria-hidden="true"></span>
                 <span class="account-panel__who">
                   <span class="account-panel__name" id="account-panel-uname"></span>
@@ -527,30 +527,37 @@
               <div class="account-panel__diag">
                 <div class="account-panel__diag-head">
                   <span class="account-panel__section">账号权限</span>
-                  <button type="button" id="account-panel-settings" class="btn-ghost compact-btn account-panel__settings">账号设置</button>
+                  <span class="account-panel__summary" id="account-menu-summary">未配置登录信息</span>
                 </div>
-                <p class="account-panel__summary" id="account-menu-summary">未配置登录信息</p>
                 <div class="account-panel__rows">
                   <div class="account-panel__row" id="account-menu-traffic-row" data-state="unavailable">
                     <span class="account-panel__label">流量推荐</span>
                     <span class="account-panel__value" id="account-menu-traffic-end">未配置登录信息</span>
+                    <span class="account-panel__until hidden" id="account-menu-traffic-until"></span>
+                    <p class="account-panel__note hidden" id="account-menu-traffic-note"></p>
                   </div>
                   <div class="account-panel__row" id="account-menu-live-perm-row" data-state="unavailable">
                     <span class="account-panel__label">直播权限</span>
                     <span class="account-panel__value" id="account-menu-live-perm-end">未配置登录信息</span>
+                    <span class="account-panel__until hidden" id="account-menu-live-perm-until"></span>
                   </div>
                   <div class="account-panel__row" id="account-menu-cover-perm-row" data-state="unavailable">
                     <span class="account-panel__label">封面权限</span>
                     <span class="account-panel__value" id="account-menu-cover-perm-end">未配置登录信息</span>
+                    <span class="account-panel__until hidden" id="account-menu-cover-perm-until"></span>
                   </div>
                   <div class="account-panel__row" id="account-menu-room-ban-row" data-state="unavailable">
                     <span class="account-panel__label">房间封禁</span>
                     <span class="account-panel__value" id="account-menu-room-ban-end">未配置登录信息</span>
+                    <span class="account-panel__until hidden" id="account-menu-room-ban-until"></span>
                   </div>
                 </div>
               </div>
               <div class="account-panel__actions hidden" id="account-panel-actions">
-                <button type="button" id="account-panel-logout" class="btn-ghost compact-btn account-panel__logout hidden">退出账号</button>
+                <button type="button" id="account-panel-logout" class="btn-danger compact-btn btn-block icon-text-btn account-panel__logout hidden">
+                  <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H4v16h5M13 8l4 4-4 4M8 12h12" /></svg>
+                  <span>退出账号</span>
+                </button>
               </div>
             </div>
           </div>
@@ -1781,36 +1788,6 @@
                 <div class="credential-heading"><label for="config-nc-proxy">Niconico 代理地址（可选）</label><div class="credential-state"><span id="config-clear-nc-proxy-status" class="sr-only" role="status">正在读取…</span><button type="button" id="config-clear-nc-proxy" class="btn-ghost compact-btn credential-clear" aria-label="清除已保存的Niconico 代理" disabled>清除</button></div></div>
                 <input type="text" autocomplete="off" spellcheck="false" id="config-nc-proxy" title="使用 HTTP 代理；Clash 可用 mixed 端口" placeholder="http://127.0.0.1:7890">
               </div>
-              </section>
-
-              <section class="platform-session-settings" id="settings-bili-account" aria-labelledby="bili-account-heading">
-                <div class="control-group">
-                  <div class="credential-heading">
-                    <h3 class="settings-subheading" id="bili-account-heading" tabindex="-1">Bilibili · 账号权限</h3>
-                  </div>
-                  <small class="settings-help-text">登录信息只保存在服务端；诊断每次刷新最多读取一次，读取失败不影响其他页面。</small>
-                </div>
-                <div class="info-row" id="bili-diag-row">
-                  <span class="info-label">诊断</span>
-                  <span class="info-value info-value-right" id="bili-diag-summary">未配置登录信息</span>
-                </div>
-                <div class="info-row" id="bili-diag-traffic-row" data-state="unavailable">
-                  <span class="info-label">流量推荐</span>
-                  <span class="info-value info-value-right" id="bili-diag-traffic-end">未配置登录信息</span>
-                </div>
-                <small class="settings-help-text hidden" id="bili-diag-traffic-note"></small>
-                <div class="info-row" id="bili-diag-live-perm-row" data-state="unavailable">
-                  <span class="info-label">直播权限</span>
-                  <span class="info-value info-value-right" id="bili-diag-live-perm-end">未配置登录信息</span>
-                </div>
-                <div class="info-row" id="bili-diag-cover-perm-row" data-state="unavailable">
-                  <span class="info-label">封面权限</span>
-                  <span class="info-value info-value-right" id="bili-diag-cover-perm-end">未配置登录信息</span>
-                </div>
-                <div class="info-row" id="bili-diag-room-ban-row" data-state="unavailable">
-                  <span class="info-label">房间封禁</span>
-                  <span class="info-value info-value-right" id="bili-diag-room-ban-end">未配置登录信息</span>
-                </div>
               </section>
             </div>
           </div>

@@ -1,7 +1,7 @@
 // account-menu.js — behaviour for the appbar account slot. The avatar-only
 // chip and its hover panel are painted by status-cards.js (which owns the
 // status payload); this module owns what only the admin bundle can reach: the
-// password-gate login/logout slot, the settings jump, and Escape dismissal.
+// password-gate login/logout slot and Escape dismissal.
 //
 // The panel itself opens through `:hover` / `:focus-within` in styles.css, so
 // there is no click-outside state machine here. Escape only has to cancel a
@@ -27,22 +27,13 @@ function renderAccountAuth(auth) {
   document.getElementById('account-panel-actions')?.classList.toggle('hidden', !canLogout);
 }
 
-export function initAccountMenu({ openSettings } = {}) {
+export function initAccountMenu() {
   const menu = document.getElementById('account-menu');
   const chip = document.getElementById('account-badge');
-  const panelSettings = document.getElementById('account-panel-settings');
   const panelLogout = document.getElementById('account-panel-logout');
   const login = document.getElementById('account-login');
   const dismiss = () => menu?.classList.add('is-dismissed');
-  // A click focuses the chip, so `:focus-within` would otherwise keep the
-  // panel open over the settings view it just navigated to.
-  const openAndDismiss = () => {
-    dismiss();
-    openSettings?.();
-  };
 
-  chip?.addEventListener('click', openAndDismiss);
-  panelSettings?.addEventListener('click', openAndDismiss);
   // Delegate to the header icon: one POST /api/logout handler, one reload.
   panelLogout?.addEventListener('click', () => document.getElementById('webui-logout')?.click());
   login?.addEventListener('click', () => {

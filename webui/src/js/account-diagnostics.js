@@ -3,7 +3,7 @@
 // The backend normalizes every upstream permission line to `status` /
 // `recover_time`, or omits the line entirely when the answer did not carry it,
 // and reports whether the last refresh reached Bilibili at all
-// (`account_diagnostics_state`). Turning that into the four settings rows is
+// (`account_diagnostics_state`). Turning that into the four hover-panel rows is
 // pure data work with no DOM and no credentials, so it lives here and stays
 // shareable with the public page (see sharedPublicModules in build.mjs).
 
@@ -13,10 +13,10 @@ import { formatLockEnd } from './format.js';
 export const TRAFFIC_NOTE = '流量推荐受限：失去 24 小时 / 7 天推荐资格，直播间未被锁定。';
 
 const ROWS = [
-  { key: 'traffic', label: '流量推荐', row: 'bili-diag-traffic-row', value: 'bili-diag-traffic-end', field: 'traffic_permission' },
-  { key: 'live-perm', label: '直播权限', row: 'bili-diag-live-perm-row', value: 'bili-diag-live-perm-end', field: 'live_permission' },
-  { key: 'cover-perm', label: '封面权限', row: 'bili-diag-cover-perm-row', value: 'bili-diag-cover-perm-end', field: 'cover_permission' },
-  { key: 'room-ban', label: '房间封禁', row: 'bili-diag-room-ban-row', value: 'bili-diag-room-ban-end', field: 'room_ban' },
+  { key: 'traffic', label: '流量推荐', row: 'account-menu-traffic-row', value: 'account-menu-traffic-end', untilId: 'account-menu-traffic-until', noteId: 'account-menu-traffic-note', field: 'traffic_permission' },
+  { key: 'live-perm', label: '直播权限', row: 'account-menu-live-perm-row', value: 'account-menu-live-perm-end', untilId: 'account-menu-live-perm-until', field: 'live_permission' },
+  { key: 'cover-perm', label: '封面权限', row: 'account-menu-cover-perm-row', value: 'account-menu-cover-perm-end', untilId: 'account-menu-cover-perm-until', field: 'cover_permission' },
+  { key: 'room-ban', label: '房间封禁', row: 'account-menu-room-ban-row', value: 'account-menu-room-ban-end', untilId: 'account-menu-room-ban-until', field: 'room_ban' },
 ];
 
 /// One permission line: `normal`, `restricted`, or `missing` when the upstream
@@ -60,12 +60,10 @@ export function diagnosticRows(diagnostics, source = 'unavailable') {
     const line = diagnostics?.[row.field] ?? null;
     const state = rowState(line, source);
     return {
-      key: row.key,
-      label: row.label,
-      row: row.row,
-      value: row.value,
+      ...row,
       state,
       text: rowText(line, state),
+      until: state === 'restricted' ? (formatLockEnd(line?.recover_time) || '') : '',
       note: row.key === 'traffic' && state === 'restricted' ? TRAFFIC_NOTE : '',
     };
   });
