@@ -2526,7 +2526,7 @@
 
               <section class="notify-section notify-watch" id="notify-watch" aria-labelledby="notify-watch-title">
                 <h3 class="subsection-title" id="notify-watch-title">
-                  <span>开播通知关注列表</span>
+                  <span>私聊开播通知关注列表</span>
                   <span class="cluster-badge" id="notify-watch-count" role="status">已关注 0 / 50</span>
                 </h3>
                 <label class="notify-toggle-row toggle-label">
@@ -2568,6 +2568,80 @@
                   <small class="settings-help-text notify-watch-draft-help">选择或移除后，点「保存通知设置」生效。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-watch-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section notify-watch" id="notify-group-watch" aria-labelledby="notify-group-watch-title">
+                <h3 class="subsection-title" id="notify-group-watch-title">
+                  <span>群开播通知关注列表</span>
+                  <span class="cluster-badge" id="notify-group-watch-count" role="status">已关注 0 / 50</span>
+                </h3>
+                <label class="notify-toggle-row toggle-label">
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="notify-group-watch-enabled" aria-describedby="notify-group-watch-help" disabled>
+                    <span class="toggle-slider"></span>
+                  </span>
+                  <span>关注的频道开播时发送到勾选的 QQ 群</span>
+                </label>
+                <small class="settings-help-text" id="notify-group-watch-help">与私聊关注互相独立。同一场直播只向每个勾选群发送一次；群消息不含链接。保存后同步到所有节点。</small>
+                <div class="notify-watch-body" id="notify-group-watch-body">
+                  <ul class="notify-watch-list" id="notify-group-watch-list" aria-labelledby="notify-group-watch-title"></ul>
+                  <p class="settings-help-text notify-watch-empty" id="notify-group-watch-empty">还没有关注的频道，点「选择频道」开始添加。</p>
+                  <details class="channel-picker notify-watch-picker" id="notify-group-watch-picker">
+                    <summary class="btn-secondary" id="notify-group-watch-picker-toggle" aria-controls="notify-group-watch-picker-content">
+                      <span>选择频道</span>
+                      <span class="channel-picker__chevron" aria-hidden="true">
+                        <svg class="channel-picker__chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                          <polyline points="6 9 12 15 18 9"></polyline>
+                        </svg>
+                      </span>
+                      <span class="channel-picker__ripples" aria-hidden="true"></span>
+                    </summary>
+                    <div class="channel-picker__content notify-watch-picker-content" id="notify-group-watch-picker-content">
+                      <div class="control-group">
+                        <label for="notify-group-watch-search">搜索频道名称</label>
+                        <div class="notify-watch-search-row">
+                          <input type="search" id="notify-group-watch-search" placeholder="输入名称筛选（可选）" autocomplete="off"
+                            aria-controls="notify-group-watch-results" aria-describedby="notify-group-watch-results-count" disabled>
+                          <button type="button" class="btn-ghost" id="notify-group-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
+                        </div>
+                      </div>
+                      <small class="settings-help-text" id="notify-group-watch-results-count" role="status"></small>
+                      <ul class="notify-watch-results" id="notify-group-watch-results" aria-label="频道列表"></ul>
+                      <p class="settings-help-text notify-watch-no-results" id="notify-group-watch-no-results" hidden></p>
+                    </div>
+                  </details>
+                  <small class="settings-help-text notify-watch-draft-help">选择或移除后，点「保存通知设置」生效。</small>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-group-watch-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section" id="notify-groups" aria-labelledby="notify-groups-title">
+                <h3 class="subsection-title" id="notify-groups-title">
+                  <span>QQ 群</span>
+                  <span class="cluster-badge" id="notify-groups-count" role="status">已发现 0 个群</span>
+                </h3>
+                <ul class="notify-groups-list" id="notify-groups-list" aria-labelledby="notify-groups-title"></ul>
+                <p class="settings-help-text notify-watch-empty" id="notify-groups-empty">暂未发现群。把机器人拉进群，或让群成员 @ 机器人 一次，然后刷新。</p>
+                <small class="settings-help-text" id="notify-groups-help">勾选后接收群开播通知。群名来自机器人有权限时读取的 QQ 群资料，读不到时可点「改名」自行填写。上线前已经在的群，需要有人 @ 机器人一次，或在群内重新开启「接收机器人通知」。</small>
+                <small class="settings-help-text is-invalid" id="notify-groups-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">
+                <h3 class="subsection-title" id="notify-card-font-title">
+                  <span>查询图字体</span>
+                  <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
+                </h3>
+                <p class="settings-help-text">勾选的字体都会下载到服务器；生成「查询」图片时随机使用其中一个。没有勾选时使用服务器自带的中文字体。</p>
+                <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
+                <div class="notify-font-custom" id="notify-card-font-custom" hidden>
+                  <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
+                </div>
+                <div class="notify-font-actions">
+                  <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
+                  <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-card-font-error" role="alert" hidden></small>
               </section>
 
               <section class="notify-section" aria-labelledby="notify-noise-title">

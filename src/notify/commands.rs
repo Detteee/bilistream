@@ -47,6 +47,19 @@ pub fn parse(content: &str) -> Option<Cmd> {
     }
 }
 
+/// The private chat form of the group 「查询」: the same two spellings and
+/// spacing tolerance, no other text.
+pub fn parse_query(content: &str) -> bool {
+    let text: String = content
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    text.strip_prefix('/')
+        .or_else(|| text.strip_prefix('%'))
+        .unwrap_or(&text)
+        == "查询"
+}
+
 /// Sliding-window limiter for answers.
 #[derive(Default)]
 pub struct Limiter {
@@ -486,6 +499,7 @@ fn help() -> String {
         "status：集群节点、正在直播与通知通道".to_string(),
         "event：未恢复的事件与最近 24 小时已发送".to_string(),
         "quota：被动回复、主动消息与唤醒推送额度".to_string(),
+        "查询：正在直播与预告（私聊发 查询，或群里 @机器人 发 查询）".to_string(),
         "help：显示本说明".to_string(),
         "指令不区分大小写，可写作 status 或 /status。".to_string(),
         format!(
@@ -528,6 +542,18 @@ mod tests {
             gateway_online: true,
             membership_paused: false,
         }
+    }
+
+    #[test]
+    fn query_accepts_the_group_spellings_and_nothing_else() {
+        assert!(parse_query("查询"));
+        assert!(parse_query(" /查询 "));
+        assert!(parse_query("%查询"));
+        assert!(parse_query("查 询"));
+        assert!(!parse_query("查询吗"));
+        assert!(!parse_query("查询 1"));
+        assert!(!parse_query(""));
+        assert!(!parse_query("/"));
     }
 
     #[test]

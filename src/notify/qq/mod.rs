@@ -1,6 +1,7 @@
 //! QQ C2C sink: token cache, delivery-mode ladder, gateway (design §5–§7).
 
 pub mod api;
+pub mod card;
 pub mod errors;
 pub mod gateway;
 pub mod token;

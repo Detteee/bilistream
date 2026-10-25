@@ -52,6 +52,8 @@ pub struct NotifyConfig {
     pub live_events_enabled: bool,
     /// 开播通知关注列表.
     pub watch: WatchConfig,
+    /// 群开播通知关注列表（集群共用）。与 `watch` 独立，不受它约束。
+    pub group_watch: WatchConfig,
     pub qq: QqNotifyConfig,
 }
 
@@ -73,6 +75,7 @@ impl Default for NotifyConfig {
             commands_enabled: true,
             live_events_enabled: true,
             watch: WatchConfig::default(),
+            group_watch: WatchConfig::default(),
             qq: QqNotifyConfig::default(),
         }
     }
@@ -168,6 +171,7 @@ pub fn validate(cfg: &NotifyConfig) -> Result<(), String> {
         }
     }
     validate_watch_fields(&cfg.watch).map_err(|error| error.message)?;
+    validate_watch_fields(&cfg.group_watch).map_err(|error| error.message)?;
     if let Some(proxy) = cfg.qq.proxy.as_deref().filter(|p| !p.trim().is_empty()) {
         if !["http://", "https://", "socks5://", "socks5h://"]
             .iter()

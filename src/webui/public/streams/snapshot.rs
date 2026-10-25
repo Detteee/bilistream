@@ -132,6 +132,30 @@ async fn rebuild_public_streams() -> bool {
     true
 }
 
+/// What a group 「查询」 shows: the same viewer projection the public page
+/// serves, without the image remapping (the caller draws its own card).
+pub(crate) struct QueryStreams {
+    pub streams: Vec<PublicStream>,
+    pub owner_is_restreaming: bool,
+}
+
+pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
+    let cfg = crate::config::load_config().await.map_err(|_| ())?;
+    let channels = crate::config::load_channels().map_err(|_| ())?.channels;
+    let list =
+        crate::webui::stream_list::current(crate::webui::stream_list::ListKind::Channels, false)
+            .await
+            .map_err(|_| ())?;
+    let cluster = crate::cluster::get_cluster_status_for_config(&cfg).await;
+    let danmaku_enabled = super::super::snapshot::public_danmaku_enabled(&cluster);
+    let banned = crate::plugins::banned_keywords::danmaku_banned_keywords();
+    let streams = build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
+    Ok(QueryStreams {
+        streams,
+        owner_is_restreaming: cluster.owner_is_restreaming(),
+    })
+}
+
 /// Whether a server event can change the public list: the channels list
 /// changed, the cluster (the danmaku gate) changed, or events were missed.
 fn rebuild_on(

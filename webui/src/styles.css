@@ -973,6 +973,10 @@
    first section in a body keeps a clean edge; when 通知类型 is hidden the
    section that follows it takes that place. */
 #view-notify .notify-section > .subsection-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
   margin-top: var(--sp-5);
   padding-top: var(--sp-4);
   border-top: 1px solid var(--line);
@@ -3163,11 +3167,13 @@ html:not(.app-ready) #main-page {
   min-height: 44px;
 }
 .notify-settings .notify-watch-list,
-.notify-settings .notify-watch-results {
+.notify-settings .notify-watch-results,
+.notify-settings .notify-font-list {
   list-style: none;
   margin: var(--sp-2) 0 0;
   padding: 0;
   display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
   gap: var(--sp-2);
   min-width: 0;
 }
@@ -3178,7 +3184,6 @@ html:not(.app-ready) #main-page {
   scroll-margin-top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4));
 }
 .notify-settings .notify-watch-list {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   margin-top: var(--sp-3);
 }
 .notify-settings .notify-watch-item,
@@ -3238,6 +3243,80 @@ html:not(.app-ready) #main-page {
   color: var(--brand);
   flex: 0 0 auto;
 }
+.notify-settings .notify-groups-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-group-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-group-row .notify-watch-option {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+.notify-settings .notify-font-row {
+  min-width: 0;
+}
+.notify-settings .notify-font-row .notify-watch-option {
+  width: 100%;
+  height: 100%;
+  align-items: flex-start;
+}
+.notify-settings .notify-font-row .notify-watch-text {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  column-gap: var(--sp-2);
+  row-gap: 0;
+}
+.notify-settings .notify-font-row .notify-watch-name {
+  overflow-wrap: break-word;
+}
+.notify-settings .notify-font-row .notify-watch-meta {
+  flex: 0 1 auto;
+  white-space: nowrap;
+}
+.notify-settings .notify-font-custom {
+  margin-top: var(--sp-2);
+  min-width: 0;
+}
+.notify-settings .notify-font-custom input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+}
+.notify-settings .notify-font-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  margin-top: var(--sp-3);
+  flex-wrap: wrap;
+}
+.notify-settings .notify-font-actions .btn-primary {
+  flex: 0 0 auto;
+}
+.notify-settings .notify-font-status {
+  flex: 1 1 16rem;
+  min-width: 0;
+  margin: 0;
+}
+.notify-settings .notify-group-rename {
+  flex: none;
+  min-height: 44px;
+}
+.notify-settings .notify-group-name-input {
+  min-width: 0;
+  max-width: 14rem;
+  padding: var(--sp-1) var(--sp-2);
+}
 .notify-settings .notify-watch-name,
 .notify-settings .notify-watch-meta {
   overflow-wrap: anywhere;
@@ -3292,16 +3371,20 @@ html:not(.app-ready) #main-page {
   border-radius: var(--r-sm);
   font-size: var(--fs-sm);
 }
-@media (max-width: 900px) {
-  .notify-settings .notify-watch-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
 @media (max-width: 560px) {
   .channel-picker__content { padding: var(--sp-2); }
   .warning-exempt-result label,
   .notify-settings .notify-watch-item,
   .notify-settings .notify-watch-option { padding: var(--sp-2); }
+  .notify-settings .notify-font-row .notify-watch-text {
+    flex-direction: column;
+  }
+  .notify-settings .notify-font-row .notify-watch-meta {
+    white-space: normal;
+  }
+  .notify-settings .notify-font-actions .btn-primary {
+    width: 100%;
+  }
 }
 
 /* Trace ID: click to copy (F9) and the banner's 重新填写 (F10). */

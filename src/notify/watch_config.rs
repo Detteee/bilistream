@@ -195,15 +195,27 @@ pub struct WatchError {
 
 impl WatchError {
     fn new(code: &'static str, message: &str) -> Self {
+        Self::with_field(code, message, "watch.channels")
+    }
+
+    fn with_field(code: &'static str, message: &str, field: &'static str) -> Self {
         Self {
             code,
             message: message.to_string(),
-            field: "watch.channels",
+            field,
         }
     }
 
     pub fn invalid() -> Self {
         Self::new("invalid_field", "关注频道名称或平台 ID 无效")
+    }
+
+    pub fn invalid_group() -> Self {
+        Self::with_field(
+            "invalid_field",
+            "群关注频道名称无效",
+            "group_watch.channels",
+        )
     }
 
     fn duplicate() -> Self {
@@ -277,6 +289,45 @@ pub fn validate_watch(
             return Err(WatchError::new(
                 "watch_unknown_channel",
                 "频道管理中找不到这个频道，请刷新后重新选择。",
+            ));
+        };
+        for ident in platforms.identities() {
+            if !accounts.insert(ident) {
+                return Err(WatchError::duplicate());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Group follow list: configured channels only. A manual account entry cannot
+/// be resolved on a group card, so it is refused with its own code instead of
+/// being silently carried.
+pub fn validate_group_watch(
+    watch: &WatchConfig,
+    catalog: &WatchCatalog,
+    current: &WatchConfig,
+) -> Result<(), WatchError> {
+    validate_watch_fields(watch).map_err(|error| {
+        WatchError::with_field(error.code, &error.message, "group_watch.channels")
+    })?;
+    let mut accounts = HashSet::new();
+    for entry in &watch.channels {
+        let WatchChannel::Configured { name } = entry else {
+            return Err(WatchError::with_field(
+                "group_watch_unknown_channel",
+                "群关注只能选择频道管理中已配置的频道。",
+                "group_watch.channels",
+            ));
+        };
+        let Some(platforms) = catalog.channels.get(name) else {
+            if current.channels.contains(entry) {
+                continue;
+            }
+            return Err(WatchError::with_field(
+                "group_watch_unknown_channel",
+                "频道管理中找不到这个频道，请刷新后重新选择。",
+                "group_watch.channels",
             ));
         };
         for ident in platforms.identities() {

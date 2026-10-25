@@ -43,6 +43,8 @@ pub(crate) fn settings_records(
         OPENID_RECORD,
         super::credentials::CREDENTIALS_RECORD,
         super::watch_sync::WATCH_RECORD,
+        super::watch_sync::GROUP_WATCH_RECORD,
+        super::groups::GROUPS_RECORD,
     ];
     store.read_many(&names)
 }
@@ -53,6 +55,8 @@ pub struct SettingsSnapshot {
     pub openid: OpenidState,
     pub credentials: super::credentials::CredentialsMeta,
     pub watch: super::watch_sync::WatchMeta,
+    pub group_watch: super::watch_sync::WatchMeta,
+    pub groups: super::groups::Roster,
 }
 
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
@@ -64,7 +68,15 @@ pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
         credentials: super::credentials::parse_meta(
             records.remove(super::credentials::CREDENTIALS_RECORD),
         )?,
-        watch: super::watch_sync::parse_meta(records.remove(super::watch_sync::WATCH_RECORD))?,
+        watch: super::watch_sync::parse_meta(
+            super::watch_sync::List::Private,
+            records.remove(super::watch_sync::WATCH_RECORD),
+        )?,
+        group_watch: super::watch_sync::parse_meta(
+            super::watch_sync::List::Group,
+            records.remove(super::watch_sync::GROUP_WATCH_RECORD),
+        )?,
+        groups: super::groups::parse_roster(records.remove(super::groups::GROUPS_RECORD))?,
     })
 }
 
@@ -349,6 +361,12 @@ pub struct OpenidCopy {
     /// (`watch_revision` 0 and an empty disabled list).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<super::watch_sync::WatchCopy>,
+    /// The shared group follow list, with its own capability gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_watch: Option<super::watch_sync::WatchCopy>,
+    /// The discovered-group roster. `enabled` ticks stay local to each node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<super::groups::GroupCopy>,
 }
 
 impl Drop for OpenidCopy {
@@ -369,6 +387,14 @@ impl std::fmt::Debug for OpenidCopy {
                 "watch_revision",
                 &self.watch.as_ref().map(|watch| watch.revision),
             )
+            .field(
+                "group_watch_revision",
+                &self.group_watch.as_ref().map(|watch| watch.revision),
+            )
+            .field(
+                "groups_revision",
+                &self.groups.as_ref().map(|roster| roster.revision),
+            )
             .finish()
     }
 }
@@ -388,7 +414,18 @@ pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
     let node = super::local_node_id();
     if !node.is_empty() {
         // A non-empty revision-0 list becomes revision 1 before it can travel.
-        super::watch_sync::seed_if_needed(store, &node, crate::storage::now())?;
+        super::watch_sync::seed_if_needed(
+            super::watch_sync::List::Private,
+            store,
+            &node,
+            crate::storage::now(),
+        )?;
+        super::watch_sync::seed_if_needed(
+            super::watch_sync::List::Group,
+            store,
+            &node,
+            crate::storage::now(),
+        )?;
     }
     export_copy_with(store, || Ok(()))
 }
@@ -419,7 +456,9 @@ pub(crate) fn export_copy_with(
         revision: state.revision,
         writer: state.writer.clone(),
         credentials: super::credentials::export_snapshot(&snapshot)?,
-        watch: super::watch_sync::export_snapshot(&snapshot)?,
+        watch: super::watch_sync::export_snapshot(super::watch_sync::List::Private, &snapshot)?,
+        group_watch: super::watch_sync::export_snapshot(super::watch_sync::List::Group, &snapshot)?,
+        groups: super::groups::export_snapshot(&snapshot)?,
     })
 }
 
@@ -512,10 +551,30 @@ where
         };
         let credentials = set.applied;
         let watch = match copy.watch.as_ref() {
-            Some(watch) => super::watch_sync::accept_tx(tx, watch, holder.as_deref(), now)?,
+            Some(watch) => super::watch_sync::accept_tx(
+                super::watch_sync::List::Private,
+                tx,
+                watch,
+                holder.as_deref(),
+                now,
+            )?,
             None => Default::default(),
         };
-        let restamped = set.restamped || watch.restamped;
+        let group_watch = match copy.group_watch.as_ref() {
+            Some(watch) => super::watch_sync::accept_tx(
+                super::watch_sync::List::Group,
+                tx,
+                watch,
+                holder.as_deref(),
+                now,
+            )?,
+            None => Default::default(),
+        };
+        let groups_applied = match copy.groups.as_ref() {
+            Some(roster) => super::groups::accept_tx(tx, roster)?,
+            None => false,
+        };
+        let restamped = set.restamped || watch.restamped || group_watch.restamped;
         // revision 0 = "never written": nothing to adopt.
         let outcome =
             if copy.revision == 0 || copy.key() <= (current.revision, current.writer.as_str()) {
@@ -525,7 +584,7 @@ where
                 // explicit bind; a peer copy never fills it in.
                 super::credentials::associate_binding_tx(tx, &current_appid)?;
                 CopyOutcome {
-                    applied: credentials || watch.applied,
+                    applied: credentials || watch.applied || group_watch.applied || groups_applied,
                     revision: current.revision,
                     restamped,
                 }
@@ -749,6 +808,7 @@ where
         openid,
         None,
         None,
+        None,
         between,
         |_| Ok(()),
     )
@@ -759,8 +819,14 @@ where
 /// committing node and the clock.
 pub type CredentialsStep = (super::credentials::CredentialSave, String, u64);
 
-/// Follow-list part of the same settings transaction.
-pub type WatchStep = (super::watch_sync::WatchSave, String, u64);
+/// Follow-list part of the same settings transaction: which list, the
+/// validated entries, the committing node and the clock.
+pub type WatchStep = (
+    super::watch_sync::List,
+    super::watch_sync::WatchSave,
+    String,
+    u64,
+);
 
 /// Addendum F rev 2 item 15: config, AppSecret, the synced AppID/AppSecret
 /// set (with the openid clearing an AppID change causes) and the openid
@@ -776,6 +842,7 @@ pub(crate) fn save_all_with<F, G>(
     openid: Option<OpenidWrite>,
     credentials: Option<CredentialsStep>,
     watch: Option<WatchStep>,
+    group_watch: Option<WatchStep>,
     between: F,
     after: G,
 ) -> io::Result<(SavedRevisions, Option<super::credentials::SaveOutcome>)>
@@ -795,10 +862,10 @@ where
         SecretChange::Set(value) => Some(secret_value(Some(&value))?),
         SecretChange::Clear => Some(secret_value(None)?),
     };
-    if let Some((_, node, now)) = watch.as_ref() {
+    for (list, _, node, now) in watch.iter().chain(group_watch.iter()) {
         // Commit an upgrade seed before this transaction so a stale
         // `base_watch_revision` cannot replace a list that was never synced.
-        super::watch_sync::seed_if_needed(store, node, *now)?;
+        super::watch_sync::seed_if_needed(*list, store, node, *now)?;
     }
     store.transaction(move |tx| {
         let mut saved = SavedRevisions::default();
@@ -815,10 +882,10 @@ where
             )?),
             None => None,
         };
-        if let Some((save, node, now)) = watch.as_ref() {
-            // After the AppID write: this re-reads config and patches `watch` only.
-            super::watch_sync::apply_save_tx(tx, save, node, *now)?;
-        };
+        for (list, save, node, now) in watch.iter().chain(group_watch.iter()) {
+            // After the AppID write: this re-reads config and patches its list only.
+            super::watch_sync::apply_save_tx(*list, tx, save, node, *now)?;
+        }
         if let Some(value) = secret {
             saved.secret = Some(cas(tx, "secret", SECRETS_RECORD, expected_secret, value)?);
         }

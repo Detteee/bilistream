@@ -79,6 +79,7 @@ fn secret(store: &Store) -> Option<String> {
 
 fn save_req(base: Option<u64>, appid: Option<&str>, secret: Option<&str>) -> CredentialSave {
     CredentialSave {
+        group_watch: None,
         base_generation: base,
         appid: appid.map(str::to_string),
         appsecret: secret.map(str::to_string),
@@ -400,7 +401,8 @@ fn a_legacy_pull_gets_the_original_openid_shape_without_synced_credentials() {
     }
     let a = holder("a");
     let members = vec!["a".into(), "b".into()];
-    let copy = crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false, false).unwrap();
+    let copy =
+        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false, false, false).unwrap();
     let bytes = serde_json::to_vec(&copy).unwrap();
     let legacy: LegacyCopy =
         serde_json::from_slice(&bytes).expect("old deny_unknown_fields decoder");
@@ -412,7 +414,8 @@ fn a_legacy_pull_gets_the_original_openid_shape_without_synced_credentials() {
     assert_eq!(legacy.writer, "a");
     assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
     assert!(!String::from_utf8_lossy(&bytes).contains("credentials"));
-    let modern = crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true, true).unwrap();
+    let modern =
+        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true, true, true).unwrap();
     assert_eq!(modern.credentials.as_ref().unwrap().appsecret, SECRET);
 }
 
@@ -716,7 +719,7 @@ async fn a_pre_migration_watch_body_is_refused_instead_of_migrated() {
     // The credential half still extracts, but the pre-migration watch body is
     // refused instead of being folded into the account-identity model.
     assert!(credential_part(&b.1, &update).unwrap().is_some());
-    let error = watch_part(&b.1, &update).unwrap_err();
+    let error = watch_part(&b.1, &update, crate::notify::watch_sync::List::Private).unwrap_err();
     assert!(matches!(
         error,
         crate::webui::api::notify::UpdateError::Watch(_)
@@ -1182,7 +1185,10 @@ fn a_forwarded_refusal_passes_the_holders_code_through() {
         (
             409,
             "watch_conflict",
-            SaveError::WatchConflict { current: 9 },
+            SaveError::WatchConflict {
+                list: crate::notify::watch_sync::List::Private,
+                current: 9,
+            },
         ),
         (409, "credentials_holder_moved", SaveError::HolderMoved),
         // An unknown code keeps the status, never the code text.
@@ -1293,7 +1299,10 @@ async fn forwarding_errors_name_only_the_node_kind_and_outcome() {
             false,
         ),
         (
-            SaveError::WatchConflict { current: 4 },
+            SaveError::WatchConflict {
+                list: crate::notify::watch_sync::List::Private,
+                current: 4,
+            },
             409,
             "watch_conflict",
             "not_sent",
@@ -1361,7 +1370,7 @@ async fn forwarding_errors_name_only_the_node_kind_and_outcome() {
             SaveError::Conflict { current } => {
                 assert_eq!(body["data"]["current_generation"], current)
             }
-            SaveError::WatchConflict { current } => {
+            SaveError::WatchConflict { current, .. } => {
                 assert_eq!(body["data"]["current_revision"], current)
             }
             _ => assert!(body["data"].get("holder_status").is_none()),
@@ -1372,7 +1381,13 @@ async fn forwarding_errors_name_only_the_node_kind_and_outcome() {
     for (error, outcome) in [
         (SaveError::Invalid, Some("not_sent")),
         (SaveError::Conflict { current: 1 }, Some("not_sent")),
-        (SaveError::WatchConflict { current: 1 }, Some("not_sent")),
+        (
+            SaveError::WatchConflict {
+                list: crate::notify::watch_sync::List::Private,
+                current: 1,
+            },
+            Some("not_sent"),
+        ),
         (SaveError::HolderMoved, Some("not_sent")),
         (SaveError::WatchBaseRequired, Some("not_sent")),
         (SaveError::Store, None),
@@ -2454,7 +2469,13 @@ async fn a_partial_forward_whose_local_watch_save_fails_answers_outcome_unknown(
         }],
     };
     assert!(matches!(
-        save_watch_after_forward(b.1.clone(), first.clone(), "b".into()).await,
+        save_watch_after_forward(
+            b.1.clone(),
+            crate::notify::watch_sync::List::Private,
+            first.clone(),
+            "b".into()
+        )
+        .await,
         Ok(true)
     ));
     // The credential part lands on the holder.
@@ -2476,7 +2497,14 @@ async fn a_partial_forward_whose_local_watch_save_fails_answers_outcome_unknown(
     assert!(outcome.changed);
     assert_eq!(appid(&a.1), APPID2);
     // The local follow-list half fails: stale base 0, current 1.
-    let Err(error) = save_watch_after_forward(b.1.clone(), first, "b".into()).await else {
+    let Err(error) = save_watch_after_forward(
+        b.1.clone(),
+        crate::notify::watch_sync::List::Private,
+        first,
+        "b".into(),
+    )
+    .await
+    else {
         panic!("a stale base must fail");
     };
     let (status, body) = response_json(error.into_response()).await;
@@ -2544,7 +2572,13 @@ async fn a_view_failure_after_a_local_commit_answers_outcome_unknown() {
     // The local transaction's own refusals: pre-commit codes say not_sent,
     // a store failure keeps no outcome.
     for (error, outcome) in [
-        (SaveError::WatchConflict { current: 2 }, Some("not_sent")),
+        (
+            SaveError::WatchConflict {
+                list: crate::notify::watch_sync::List::Private,
+                current: 2,
+            },
+            Some("not_sent"),
+        ),
         (SaveError::Conflict { current: 2 }, Some("not_sent")),
         (SaveError::Store, None),
     ] {

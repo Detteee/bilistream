@@ -83,6 +83,12 @@ pub trait PeerLink: Send + Sync {
     fn watch_sync(&self, _node: &str) -> bool {
         true
     }
+    /// Group roster + group follow list sync: the peer advertises
+    /// `group_watch_sync`. Defaults off so older peers are never sent fields
+    /// their `OpenidCopy` decoder rejects.
+    fn group_watch_sync(&self, _node: &str) -> bool {
+        false
+    }
     /// Addendum F rule 2: forward a credential save to the gateway holder.
     async fn forward(
         &self,
@@ -183,6 +189,10 @@ pub async fn push_all(
             if plain.watch.is_some() && !link.watch_sync(&node) {
                 plain.watch = None;
             }
+            if !link.group_watch_sync(&node) {
+                plain.group_watch = None;
+                plain.groups = None;
+            }
             match link.push(revision, &node, &plain).await {
                 Ok(_) => acked.push(node),
                 // Includes `MembershipChanged`: the next attempt re-reads.
@@ -274,6 +284,7 @@ pub fn serve_pull(
     members: &[String],
     credentials_sync: bool,
     watch_sync: bool,
+    group_watch_sync: bool,
 ) -> Result<OpenidCopy, ServeRefusal> {
     check_member(from, members)?;
     let mut copy = store::export_copy(store).map_err(|_| ServeRefusal::Store)?;
@@ -285,6 +296,10 @@ pub fn serve_pull(
     if !watch_sync {
         copy.watch = None;
     }
+    if !group_watch_sync {
+        copy.group_watch = None;
+        copy.groups = None;
+    }
     Ok(copy)
 }
 
@@ -293,6 +308,14 @@ pub fn peer_supports_credentials(node: &str) -> bool {
         .nodes
         .get(node)
         .and_then(|status| status.notify_credentials_sync)
+        .unwrap_or(false)
+}
+
+pub fn peer_supports_group_watch(node: &str) -> bool {
+    crate::cluster::cluster_state_read()
+        .nodes
+        .get(node)
+        .and_then(|status| status.notify_group_watch_sync)
         .unwrap_or(false)
 }
 
@@ -309,6 +332,11 @@ pub fn peer_supports_watch(node: &str) -> bool {
 /// before either side has seen the other's heartbeat. Older peers send
 /// neither, so the field stays off their copy.
 pub fn pull_sends_watch(advertised: bool, request_flag: Option<&str>) -> bool {
+    advertised || request_flag == Some("1")
+}
+
+/// Same for the group fields: a pre-group build never sends this header.
+pub fn pull_sends_group_watch(advertised: bool, request_flag: Option<&str>) -> bool {
     advertised || request_flag == Some("1")
 }
 
@@ -608,6 +636,11 @@ pub(crate) fn forward_reply(
             current: field("current_generation"),
         },
         ("watch_conflict", _) => SaveError::WatchConflict {
+            list: crate::notify::watch_sync::List::Private,
+            current: field("current_revision"),
+        },
+        ("group_watch_conflict", _) => SaveError::WatchConflict {
+            list: crate::notify::watch_sync::List::Group,
             current: field("current_revision"),
         },
         ("credentials_holder_moved", _) => SaveError::HolderMoved,
@@ -684,6 +717,10 @@ impl PeerLink for SignedLink {
 
     fn watch_sync(&self, node: &str) -> bool {
         peer_supports_watch(node)
+    }
+
+    fn group_watch_sync(&self, node: &str) -> bool {
+        peer_supports_group_watch(node)
     }
 
     async fn forward(
@@ -891,7 +928,13 @@ pub fn spawn_push(store: Arc<Store>, local: String) {
             let store = Arc::clone(&store);
             let local = local.clone();
             tokio::task::spawn_blocking(move || {
-                super::watch_sync::seed_if_needed(&store, &local, crate::storage::now())
+                for list in [
+                    super::watch_sync::List::Private,
+                    super::watch_sync::List::Group,
+                ] {
+                    super::watch_sync::seed_if_needed(list, &store, &local, crate::storage::now())?;
+                }
+                Ok::<(), std::io::Error>(())
             })
         };
         if let Err(error) = seeded.await {

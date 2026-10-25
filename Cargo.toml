@@ -86,6 +86,9 @@ getrandom = "0.3"
 ring = "0.17.14"
 zeroize = "1.8"
 rusqlite = { version = "0.40.1", features = ["bundled", "backup", "fallible_uint", "hooks"] }
+# QQ 状态卡：进程内 PNG 渲染（无 Chromium、无子进程；字体从系统发现）
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 ksni = "0.3"

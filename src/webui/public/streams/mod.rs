@@ -8,6 +8,8 @@ mod images;
 mod payload;
 mod snapshot;
 
+pub(crate) use payload::PublicStream;
+pub(crate) use snapshot::query_streams;
 pub use snapshot::remap_after_areas_change;
 pub(super) use snapshot::{current_public_streams, start_streams_watch};
 

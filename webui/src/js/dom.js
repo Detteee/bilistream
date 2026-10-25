@@ -236,11 +236,11 @@ function showNotification(message, type = 'success') {
 }
 function setButtonLoading(button, icon, loading) {
   if (button) {
-    button.disabled = loading;
-    button.classList.toggle('is-loading', loading);
+    button.disabled = Boolean(loading);
+    button.classList.toggle('is-loading', Boolean(loading));
   }
-  if (icon) {
-    icon.classList.toggle('is-spinning', loading);
+  if (icon && icon.classList) {
+    icon.classList.toggle('is-spinning', Boolean(loading));
   }
 }
 

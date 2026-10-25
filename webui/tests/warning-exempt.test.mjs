@@ -127,10 +127,11 @@ test('channel folds use the public-fold chevron and hide the native marker', asy
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   assert.match(html, /class="channel-picker warning-exempt-picker"/);
   assert.match(html, /class="channel-picker notify-watch-picker"/);
+  assert.match(html, /class="channel-picker notify-watch-picker" id="notify-group-watch-picker"/);
   assert.match(html, /id="warning-exempt-picker-toggle"[\s\S]*?polyline points="6 9 12 15 18 9"/);
   assert.match(html, /id="notify-watch-picker-toggle"[\s\S]*?polyline points="6 9 12 15 18 9"/);
-  assert.equal([...html.matchAll(/class="channel-picker__chevron"/g)].length, 2);
-  assert.equal([...html.matchAll(/class="channel-picker__ripples"/g)].length, 2);
+  assert.equal([...html.matchAll(/class="channel-picker__chevron"/g)].length, 3);
+  assert.equal([...html.matchAll(/class="channel-picker__ripples"/g)].length, 3);
   assert.doesNotMatch(html, /warning-exempt-chevron|notify-watch-chevron|⌄|warning-exempt-rules/);
   assert.doesNotMatch(
     html.slice(html.indexOf('warning-exempt-picker'), html.indexOf('warning-exempt-picker-content') + 40),

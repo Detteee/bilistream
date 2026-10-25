@@ -11,7 +11,7 @@ use super::peer_auth::{
 // Only `unsigned_test_send` marks the watch-sync pull, so the import exists in
 // test builds alone.
 #[cfg(test)]
-use super::peer_auth::NOTIFY_WATCH_SYNC_HEADER;
+use super::peer_auth::{NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER};
 use super::types::PeerApiResponse;
 use crate::config::Config;
 use serde::{de::DeserializeOwned, Serialize};
@@ -439,7 +439,9 @@ async fn unsigned_test_send(
             .body(body)
     };
     if route.method == "GET" && route.path == routes::NOTIFY_OPENID_PULL.path {
-        request = request.header(NOTIFY_WATCH_SYNC_HEADER, "1");
+        request = request
+            .header(NOTIFY_WATCH_SYNC_HEADER, "1")
+            .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1");
     }
     let response = request.timeout(timeout).send().await.map_err(|e| {
         io::Error::new(

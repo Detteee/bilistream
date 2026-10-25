@@ -120,6 +120,8 @@ export function configToForm(config = {}) {
     watch_enabled: Boolean(config.watch?.enabled),
     // JSON so sameForm can compare it like the other fields.
     watch_channels: JSON.stringify(normalizeWatch(config.watch?.channels || [])),
+    group_watch_enabled: Boolean(config.group_watch?.enabled),
+    group_watch_channels: JSON.stringify(normalizeWatch(config.group_watch?.channels || [])),
     live_events_enabled: config.live_events_enabled !== false,
   };
 }
@@ -145,6 +147,7 @@ export function formToPatch(form, baseline) {
     commands_enabled: f.commands_enabled !== false,
     live_events_enabled: f.live_events_enabled !== false,
     watch: { enabled: Boolean(f.watch_enabled), channels: JSON.parse(f.watch_channels || '[]') },
+    group_watch: { enabled: Boolean(f.group_watch_enabled), channels: JSON.parse(f.group_watch_channels || '[]') },
   });
   const next = full(form);
   const base = baseline ? full(baseline) : {};
@@ -156,9 +159,9 @@ export function formToPatch(form, baseline) {
         if (base.qq?.[k] !== v) qq[k] = v;
       }
       if (Object.keys(qq).length) patch.qq = qq;
-    } else if (key === 'watch') {
+    } else if (key === 'watch' || key === 'group_watch') {
       // Arrays are replaced whole by the merge patch.
-      if (JSON.stringify(base.watch) !== JSON.stringify(value)) patch.watch = value;
+      if (JSON.stringify(base[key]) !== JSON.stringify(value)) patch[key] = value;
     } else if (base[key] !== value) {
       patch[key] = value;
     }
@@ -401,12 +404,18 @@ function codedRefusal(error, status, { route = 'openid', cluster = null, credent
       return { kind: 'already_bound', banner: { lead: '已绑定，请先解除绑定再重新绑定。', text: '', tone: 'warn', action: { label: '去解除绑定', target: 'notify-clear-openid' } } };
     case 'credentials_missing':
       return { kind: 'credentials_missing', banner: { lead: '请先填写并保存 AppID 与 AppSecret。', text: '', tone: 'warn', action: { label: '去填写', target: 'credentials' } } };
+    case 'group_roster_conflict':
+      return { kind: 'revision', banner: { lead: '群列表已在其他节点更新，已刷新，请重新勾选。', text: '', tone: 'warn' } };
+    case 'group_roster_invalid':
+      return { kind: 'invalid_save', banner: { lead: '群列表未通过校验，未保存任何更改。', text: '请刷新后重试。', tone: 'danger' } };
     // §16.y / F rev 2: stale page or concurrent save. Same copy and 刷新 button
     // for the 409 and for 400 base_generation_required. Never auto-retried.
     case 'credentials_conflict':
     case 'base_generation_required':
     case 'credentials_holder_moved':
     case 'watch_conflict':
+    case 'group_watch_conflict':
+    case 'group_watch_base_required':
     case 'base_watch_revision_required':
       return { kind: 'credentials_conflict', banner: { lead: `${CONFLICT_TEXT}。`, text: '', tone: 'warn', action: { label: '刷新', target: 'refresh' } } };
     // Forward-fix codes (Scout 77fb9aed, copy spec rev 4). Mapped by code
@@ -904,6 +913,9 @@ export function baseGeneration(settings) {
 export function watchRevision(settings) {
   return settings?.watch_revision;
 }
+export function groupWatchRevision(settings) {
+  return settings?.group_watch_revision;
+}
 // The AppID is write-only and never read back: the flag says whether it is set.
 export function appIdSet(settings) {
   return settings?.config?.qq?.appid_set === true;
@@ -986,6 +998,9 @@ export function saveBody(settings, patch, { secret = '', openid = '' } = {}) {
   if (patch && Object.prototype.hasOwnProperty.call(patch, 'watch')) {
     body.base_watch_revision = watchRevision(settings);
   }
+  if (patch && Object.prototype.hasOwnProperty.call(patch, 'group_watch')) {
+    body.base_group_watch_revision = groupWatchRevision(settings);
+  }
   if (secret) {
     body.app_secret = secret;
     body.expected_secret_revision = settings.secret_revision;
@@ -1035,6 +1050,14 @@ export function clearSecretBody(settings) {
 }
 
 export const LOCAL_SETTINGS_PENDING_TEXT = '机器人凭据已保存，本节点设置暂未保存，请重试。';
+export const CARD_FONT_REQUIRED = '服务器没有中文字体，请勾选至少一个字体并下载';
+
+export function cardFontApplyError(active, available) {
+  if (Array.isArray(active) && active.length === 0 && available === false) {
+    return CARD_FONT_REQUIRED;
+  }
+  return '';
+}
 // The holder has committed the credentials, but local preferences may still
 // need saving. Keep only those preference edits against the returned baseline;
 // a retry must not resubmit the committed AppID or AppSecret.

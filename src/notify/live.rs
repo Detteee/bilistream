@@ -118,6 +118,19 @@ pub fn ledger_key(ident: &str) -> String {
     format!("{}:{}", EventKind::StreamLive.key(), ident)
 }
 
+/// A group's own episode key: `group.stream.live:<kind>:<name>:<local_id>`.
+/// What one group fan-out tick produced. `resolved` means a quiet group's
+/// episode mark was closed, so the ledger needs a save even when nothing is
+/// sent.
+pub struct GroupEvents {
+    pub events: Vec<(u32, String, LiveInfo)>,
+    pub resolved: bool,
+}
+
+pub fn group_live_key(channel: &ResolvedWatchChannel, local_id: u32) -> String {
+    format!("group.{}:{local_id}", channel.key())
+}
+
 /// The ledger says this session was already announced and has not ended.
 pub(crate) fn session_open(ledger: &NotifyLedger, key: &str) -> bool {
     ledger
@@ -335,6 +348,59 @@ impl LiveWatch {
         self.absent_since
             .retain(|_, at| now.saturating_sub(*at) <= END_HOLD_SECS * 6);
         events
+    }
+
+    /// Group fan-out: one episode key per (channel, group), so an announced
+    /// group never suppresses the admin's private list or another group.
+    /// Groups only get the opening notice; the mark closes silently. The
+    /// caller records the mark on an event after it charges the active
+    /// quota, so an exhausted quota never swallows an episode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_live(
+        &mut self,
+        now: u64,
+        enabled: bool,
+        groups: &[(u32, &str)],
+        watched: &[ResolvedWatchChannel],
+        seen: &[LiveObservation],
+        ledger: &mut NotifyLedger,
+        can_send: bool,
+    ) -> GroupEvents {
+        let mut events = Vec::new();
+        let mut resolved = false;
+        for (local_id, _) in groups {
+            for channel in watched {
+                let absence = format!("g{local_id}:{}", channel.key());
+                let key = group_live_key(channel, *local_id);
+                if let Some(info) = channel.live_info(seen) {
+                    self.absent_since.remove(&absence);
+                    if !enabled
+                        || !can_send
+                        || ledger
+                            .mark(&key)
+                            .is_some_and(|_| session_open(ledger, &key))
+                    {
+                        continue;
+                    }
+                    events.push((*local_id, key, info));
+                    continue;
+                }
+                if !can_send || !session_open(ledger, &key) {
+                    self.absent_since.remove(&absence);
+                    continue;
+                }
+                let since = *self.absent_since.entry(absence.clone()).or_insert(now);
+                if now.saturating_sub(since) < END_HOLD_SECS {
+                    continue;
+                }
+                ledger.record_resolved(&key, now);
+                resolved = true;
+                self.absent_since.remove(&absence);
+            }
+        }
+        self.absent_since
+            .retain(|_, at| now.saturating_sub(*at) <= END_HOLD_SECS * 6);
+        GroupEvents { events, resolved }
     }
 }
 
@@ -1221,5 +1287,50 @@ mod tests {
         let obs = observations(&status);
         assert_eq!(obs.len(), 1);
         assert_eq!(obs[0].ident(), "twitch:somelogin");
+    }
+
+    #[test]
+    fn group_fanout_keeps_its_own_marks_and_obeys_its_own_switch() {
+        let mut lw = LiveWatch::default();
+        let mut ledger = NotifyLedger::default();
+        let w = watch();
+        let private = feed(&mut lw, 1_000, &w, &live("t"), &no_answer(), &mut ledger);
+        assert_eq!(private.len(), 1);
+        ledger.record_notified(&private[0].dedup_key(), 1_000);
+
+        let groups = [(11u32, "openid-11"), (22u32, "openid-22")];
+        let tick = lw.group_live(1_000, true, &groups, &w, &live("t"), &mut ledger, true);
+        let events = tick.events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, 11);
+        assert_eq!(events[1].0, 22);
+        assert_eq!(events[0].1, "group.stream.live:configured:主频道:11");
+        assert_eq!(events[0].2.name, "主频道");
+        assert_eq!(events[1].2.platforms, vec!["twitch".to_string()]);
+        // The caller opens the marks after the quota check; the private mark
+        // is a different key, so neither list suppresses the other.
+        assert!(ledger
+            .mark("group.stream.live:configured:主频道:11")
+            .is_none());
+        for (_, key, _) in &events {
+            ledger.record_notified(key, 1_000);
+        }
+        assert!(ledger
+            .mark("group.stream.live:configured:主频道:22")
+            .is_some());
+        assert!(ledger.mark("stream.live:configured:主频道").is_some());
+        assert!(lw
+            .group_live(1_001, true, &groups, &w, &live("t"), &mut ledger, true)
+            .events
+            .is_empty());
+
+        let fresh = [(33u32, "openid-33")];
+        assert!(lw
+            .group_live(1_002, false, &fresh, &w, &live("t"), &mut ledger, true)
+            .events
+            .is_empty());
+        assert!(ledger
+            .mark("group.stream.live:configured:主频道:33")
+            .is_none());
     }
 }

@@ -38,6 +38,13 @@ pub struct C2cMessage<'a> {
     pub msg_seq: u32,
 }
 
+/// A group text notice (active) or a passive group reply to `msg_id`.
+pub struct GroupMessage<'a> {
+    pub content: &'a str,
+    pub msg_id: Option<&'a str>,
+    pub msg_seq: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiResult {
     pub ok: bool,
@@ -101,31 +108,234 @@ pub async fn send_c2c(
     // Creating/polling the HTTP request is the attempt boundary. A cancelled
     // future still records an unknown result; token/quota preflights never
     // create this guard and cannot inflate message-attempt totals.
-    let mut attempt = AttemptRecord::new(context, message.mode.as_str(), at);
+    post_api(
+        http,
+        url,
+        token,
+        &c2c_body(message),
+        &[message.openid],
+        Some((context, message.mode.as_str(), at)),
+    )
+    .await
+    .result
+}
+
+/// Group text: active when `msg_id` is absent, passive when it replies to one.
+pub fn group_text_body(message: &GroupMessage<'_>) -> serde_json::Value {
+    let mut body = serde_json::json!({"msg_type": 0, "content": message.content});
+    passive_group_fields(&mut body, message);
+    body
+}
+
+fn group_image_body(file_info: &str, msg_id: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({"msg_type": 7, "media": {"file_info": file_info}});
+    if let Some(msg_id) = msg_id {
+        body["msg_id"] = msg_id.into();
+        body["msg_seq"] = 1.into();
+    }
+    body
+}
+
+fn passive_group_fields(body: &mut serde_json::Value, message: &GroupMessage<'_>) {
+    if let Some(msg_id) = message.msg_id {
+        body["msg_id"] = msg_id.into();
+        body["msg_seq"] = message.msg_seq.max(1).into();
+    }
+}
+
+pub async fn send_group_text(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    message: &GroupMessage<'_>,
+) -> ApiResult {
+    let url = format!(
+        "{}/v2/groups/{}/messages",
+        api_base.trim_end_matches('/'),
+        safe_segment(group_openid)
+    );
+    post_api(
+        http,
+        url,
+        token,
+        &group_text_body(message),
+        &[group_openid],
+        None,
+    )
+    .await
+    .result
+}
+
+pub async fn send_group_image(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    file_info: &str,
+    msg_id: &str,
+) -> ApiResult {
+    let url = format!(
+        "{}/v2/groups/{}/messages",
+        api_base.trim_end_matches('/'),
+        safe_segment(group_openid)
+    );
+    post_api(
+        http,
+        url,
+        token,
+        &group_image_body(file_info, Some(msg_id)),
+        &[group_openid],
+        None,
+    )
+    .await
+    .result
+}
+
+/// What `GET /v2/groups/{id}/info` reported. Only the name is used here;
+/// the endpoint is whitelist-only, so a 11253 simply leaves it absent.
+pub struct GroupInfo {
+    pub name: Option<String>,
+    pub result: ApiResult,
+}
+
+/// `GET /v2/groups/{id}/info`: the whitelisted source of the real group name.
+pub async fn group_info(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+) -> GroupInfo {
+    let url = format!(
+        "{}/v2/groups/{}/info",
+        api_base.trim_end_matches('/'),
+        safe_segment(group_openid)
+    );
+    let response = http
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .header("Authorization", format!("QQBot {}", token.expose()))
+        .send()
+        .await;
+    let (status, body) = match response {
+        Ok(response) => (response.status().as_u16(), read_document(response).await),
+        Err(_) => (0, serde_json::Value::Null),
+    };
+    group_info_from(status, &body)
+}
+
+fn group_info_from(status: u16, body: &serde_json::Value) -> GroupInfo {
+    let code = body
+        .get("err_code")
+        .or_else(|| body.get("code"))
+        .and_then(|value| value.as_i64())
+        .filter(|code| *code != 0);
+    let ok = matches!(status, 200..=202) && code.is_none();
+    let name = ok
+        .then(|| body.get("group_name"))
+        .flatten()
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .filter(|name| !name.trim().is_empty());
+    GroupInfo {
+        name,
+        result: ApiResult {
+            ok,
+            http_status: status,
+            code,
+            trace_id: None,
+        },
+    }
+}
+
+/// Uploaded group media: the `file_info` handle plus the upload's result.
+pub struct GroupFile {
+    pub file_info: Option<String>,
+    pub result: ApiResult,
+}
+
+/// `POST /v2/groups/{id}/files` with the PNG as base64 `file_data`.
+pub async fn upload_group_image(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    png: &[u8],
+) -> GroupFile {
+    let url = format!(
+        "{}/v2/groups/{}/files",
+        api_base.trim_end_matches('/'),
+        safe_segment(group_openid)
+    );
+    let body = serde_json::json!({
+        "file_type": 1,
+        "srv_send_msg": false,
+        "file_data": base64(png),
+    });
+    let reply = post_api(http, url, token, &body, &[group_openid], None).await;
+    let file_info = reply
+        .body
+        .get("file_info")
+        .or_else(|| {
+            reply
+                .body
+                .get("data")
+                .and_then(|data| data.get("file_info"))
+        })
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    GroupFile {
+        file_info,
+        result: reply.result,
+    }
+}
+
+struct ApiReply {
+    result: ApiResult,
+    body: serde_json::Value,
+}
+
+async fn post_api(
+    http: &reqwest::Client,
+    url: String,
+    token: &AccessToken,
+    body: &serde_json::Value,
+    sensitive: &[&str],
+    attempt: Option<(&AttemptContext, &'static str, u64)>,
+) -> ApiReply {
+    let mut record = attempt.map(|(context, mode, at)| AttemptRecord::new(context, mode, at));
     let response = http
         .post(url)
         .timeout(REQUEST_TIMEOUT)
         .header("Authorization", format!("QQBot {}", token.expose()))
-        .json(&c2c_body(message))
+        .json(body)
         .send()
         .await;
     let response = match response {
         Ok(response) => response,
         Err(_) => {
-            return ApiResult {
+            let result = ApiResult {
                 ok: false,
                 http_status: 0,
                 code: None,
                 trace_id: None,
+            };
+            if let Some(record) = record.as_mut() {
+                record.complete(&result);
             }
+            return ApiReply {
+                result,
+                body: serde_json::Value::Null,
+            };
         }
     };
     let status = response.status().as_u16();
     let clean_trace = |raw: &str| {
         let mut clean = raw.to_string();
-        for sensitive in [token.expose(), message.openid] {
-            if !sensitive.is_empty() {
-                clean = clean.replace(sensitive, "<set>");
+        for secret in std::iter::once(token.expose()).chain(sensitive.iter().copied()) {
+            if !secret.is_empty() {
+                clean = clean.replace(secret, "<set>");
             }
         }
         crate::logging::safe_text(&clean, 80)
@@ -155,8 +365,38 @@ pub async fn send_c2c(
         code,
         trace_id,
     };
-    attempt.complete(&result);
-    result
+    if let Some(record) = record.as_mut() {
+        record.complete(&result);
+    }
+    ApiReply { result, body }
+}
+
+/// RFC 4648 base64. The upload API takes `file_data` as a string and the
+/// dependency would only be used here, so the alphabet lives next to it.
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let word = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(word >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(word >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(word >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[word as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 struct AttemptRecord<'a> {
@@ -241,4 +481,61 @@ pub(crate) async fn read_document<T: serde::de::DeserializeOwned + Default>(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_pads_like_rfc4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn group_text_reply_carries_msg_id() {
+        let active = group_text_body(&GroupMessage {
+            content: "hi",
+            msg_id: None,
+            msg_seq: 1,
+        });
+        assert_eq!(active["msg_type"], 0);
+        assert!(active.get("msg_id").is_none());
+        assert!(active.get("msg_seq").is_none());
+
+        let passive = group_text_body(&GroupMessage {
+            content: "hi",
+            msg_id: Some("m1"),
+            msg_seq: 0,
+        });
+        assert_eq!(passive["msg_id"], "m1");
+        assert_eq!(passive["msg_seq"], 1);
+    }
+
+    #[test]
+    fn group_info_reads_the_name_and_surfaces_the_whitelist_error() {
+        let info = group_info_from(
+            200,
+            &serde_json::json!({"group_openid": "id", "group_name": "读书分享会"}),
+        );
+        assert_eq!(info.name.as_deref(), Some("读书分享会"));
+        assert!(info.result.ok);
+
+        let denied = group_info_from(403, &serde_json::json!({"code": 11253}));
+        assert_eq!(denied.name, None);
+        assert_eq!(denied.result.code, Some(11253));
+        assert!(!denied.result.ok);
+    }
+
+    #[test]
+    fn group_image_is_msg_type_7_with_file_info() {
+        let body = group_image_body("info", Some("m1"));
+        assert_eq!(body["msg_type"], 7);
+        assert_eq!(body["media"]["file_info"], "info");
+        assert_eq!(body["msg_id"], "m1");
+    }
 }

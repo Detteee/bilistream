@@ -1,12 +1,12 @@
 // notify.js — QQ 通知 panel in 系统设置. Own endpoint (/api/notify), own save
 // button; never part of the /api/config patch.
 
-import { getJson, putJson, postJson, deleteJson } from './api.js';
+import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
-  WATCH_PLATFORMS, WATCH_MAX, filterCandidates,
+  WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel,
   toggleWatchCandidate, watchCatalog, watchForSave, watchKey, watchRowLive, watchRows, watchSelection,
 } from './notify-watch.js';
 import {
@@ -16,6 +16,7 @@ import {
   clearSecretFlow, createSeq, liveRefusal, revealRefusal, secretLostRefusal, mergeDraft, refusalSurvivesEdit, unbindFlow, notifyRefusal, openidGate, sameForm, selectState, senderBlockView, senderOutcome, staleLocalFailure, validateForm, nodeSignature, reuseRows,
   baseGeneration, appIdSet, appIdLine, saveBody, bodyCarriesCredentials, clearSecretBody, clearSecretConfirm, credentialPending, pendingCredentialBadge, rebindHint, appIdEmpty,
   APPSECRET_HELP_SYNC, APPID_HELP_SYNC, APPID_EMPTY, pendingSettingsForm, LOCAL_SETTINGS_PENDING_TEXT,
+  cardFontApplyError,
 } from './notify-state.js';
 
 const FIELDS = {
@@ -49,11 +50,18 @@ let lastBindState = 'idle';
 let bindTimer = null;
 let watchDraft = [];    // 关注列表 being edited
 let watchSig = '';      // inputs of the last renderWatch(); skip identical re-renders
+let groupWatchDraft = [];   // 群开播关注列表 being edited (independent draft)
+let groupWatchSig = '';
+let groupsSig = '';
+let cardFontSig = '';
+let cardFontUrl = '';
 let statusSig = '';     // same for renderStatus()
 let statusRowCache = new Map();  // key -> { el, sig }: rows that survived a redraw
 let liveEventsError = '';  // inline invalid_field copy for the 开播/下播 switch
 const watchChips = new Map();    // watchKey → <li>, reused so focus survives
 const watchOptions = new Map();  // watchKey → <li> in the picker
+const groupWatchChips = new Map();
+const groupWatchOptions = new Map();
 // Unbind progress (§16.9): node ids that still had the openid when the user
 // confirmed, and when each one reported it cleared.
 let pendingUnbind = new Set();
@@ -63,12 +71,30 @@ const clearedAt = new Map();
 
 const $ = id => document.getElementById(id);
 
+// The private and group lists share every interaction; only the element prefix,
+// the draft and the state caches differ. Kept as two descriptors so neither
+// draft can overwrite the other.
+const PRIVATE_WATCH = {
+  prefix: 'notify-watch', chips: watchChips, options: watchOptions,
+  getDraft: () => watchDraft, setDraft: value => { watchDraft = value; },
+  getSig: () => watchSig, setSig: value => { watchSig = value; },
+  live: true,
+};
+const GROUP_WATCH = {
+  prefix: 'notify-group-watch', chips: groupWatchChips, options: groupWatchOptions,
+  getDraft: () => groupWatchDraft, setDraft: value => { groupWatchDraft = value; },
+  getSig: () => groupWatchSig, setSig: value => { groupWatchSig = value; },
+  live: false,
+};
+
 function readForm() {
   const form = { enabled: Boolean($('notify-enabled')?.checked) };
   for (const [key, id] of Object.entries(FIELDS)) form[key] = $(id)?.value ?? '';
   form.commands_enabled = $('notify-commands') ? $('notify-commands').checked : true;
   form.watch_enabled = Boolean($('notify-watch-enabled')?.checked);
   form.watch_channels = JSON.stringify(watchDraft);
+  form.group_watch_enabled = Boolean($('notify-group-watch-enabled')?.checked);
+  form.group_watch_channels = JSON.stringify(groupWatchDraft);
   return withLiveEvents(form, $('notify-live-events')?.checked);
 }
 
@@ -80,6 +106,9 @@ function fillForm(form) {
   if ($('notify-watch-enabled')) $('notify-watch-enabled').checked = form.watch_enabled;
   watchDraft = JSON.parse(form.watch_channels || '[]');
   watchSig = '';
+  if ($('notify-group-watch-enabled')) $('notify-group-watch-enabled').checked = form.group_watch_enabled;
+  groupWatchDraft = JSON.parse(form.group_watch_channels || '[]');
+  groupWatchSig = '';
   const advanced = $('notify-advanced');
   if (advanced && (form.token_url || form.api_base)) advanced.open = true;
 }
@@ -196,9 +225,9 @@ function row(label, value, { dot = '', title = '', badge = '', valueClass = '', 
   return wrap;
 }
 
-function watchChip(channel) {
+function watchChip(view, channel) {
   const key = channel.key;
-  let item = watchChips.get(key);
+  let item = view.chips.get(key);
   if (!item) {
     item = document.createElement('li');
     item.className = 'notify-watch-item';
@@ -217,12 +246,12 @@ function watchChip(channel) {
     remove.type = 'button';
     remove.className = 'btn-ghost compact-btn notify-watch-remove';
     remove.textContent = '移除';
-    remove.addEventListener('click', () => removeFromWatch(key));
+    remove.addEventListener('click', () => removeFromWatch(view, key));
     const text = document.createElement('span');
     text.className = 'notify-watch-text';
     text.append(label, meta);
     item.append(text, remove);
-    watchChips.set(key, item);
+    view.chips.set(key, item);
   }
   item.querySelector('.notify-watch-label').textContent = channel.name;
   const platformText = channel.platforms.map(p => WATCH_PLATFORMS[p]).join('、');
@@ -231,7 +260,7 @@ function watchChip(channel) {
     : channel.unavailable ? '旧关注项未关联频道管理，请先添加对应频道或移除。' : platformText;
   item.dataset.unavailable = String(channel.unavailable);
   const badge = item.querySelector('.notify-watch-live');
-  const live = watchRowLive(channel, status);
+  const live = view.live && watchRowLive(channel, status);
   badge.hidden = !live && !channel.unavailable;
   badge.classList.toggle('sync-warning', channel.unavailable);
   badge.classList.toggle('active', !channel.unavailable);
@@ -241,9 +270,9 @@ function watchChip(channel) {
   return item;
 }
 
-function watchOption(channel) {
+function watchOption(view, channel) {
   const key = watchKey(channel);
-  let li = watchOptions.get(key);
+  let li = view.options.get(key);
   if (!li) {
     li = document.createElement('li');
     li.dataset.key = key;
@@ -264,24 +293,24 @@ function watchOption(channel) {
     input.addEventListener('change', () => {
       const candidate = watchCatalog(settings).find(c => watchKey(c) === key);
       if (!candidate) return;
-      const result = toggleWatchCandidate(watchDraft, candidate, input.checked);
-      setWatchError(result.error);
+      const result = toggleWatchCandidate(view.getDraft(), candidate, input.checked);
+      setWatchError(view, result.error);
       if (!result.error) {
-        watchDraft = result.list;
+        view.setDraft(result.list);
         clearRefusalOnEdit();
       }
-      watchSig = ''; // also restore a refused checkbox without replacing it
+      view.setSig(''); // also restore a refused checkbox without replacing it
       render();
     });
     li.append(label);
-    watchOptions.set(key, li);
+    view.options.set(key, li);
   }
-  const selected = watchSelection(channel, watchDraft);
+  const selected = watchSelection(channel, view.getDraft());
   const label = li.firstChild;
   const input = label.querySelector('input');
   input.checked = selected.checked && !selected.partial;
   input.indeterminate = selected.partial;
-  input.disabled = busy || !settings || (watchDraft.length >= WATCH_MAX && !selected.checked);
+  input.disabled = busy || !settings || (view.getDraft().length >= WATCH_MAX && !selected.checked);
   label.classList.toggle('is-selected', selected.checked);
   label.classList.toggle('is-disabled', input.disabled);
   label.querySelector('.notify-watch-name').textContent = channel.name;
@@ -292,23 +321,23 @@ function watchOption(channel) {
 
 // After 移除, keep keyboard users in the list: next chip's 移除, else the
 // previous one, else the search box.
-function removeFromWatch(key) {
-  const rows = watchRows(watchDraft, watchCatalog(settings));
+function removeFromWatch(view, key) {
+  const rows = watchRows(view.getDraft(), watchCatalog(settings));
   const index = rows.findIndex(channel => channel.key === key);
   const keys = new Set(rows[index]?.members.map(watchKey) || []);
-  watchDraft = watchDraft.filter(c => !keys.has(watchKey(c)));
-  watchChips.delete(key);
-  setWatchError('');
+  view.setDraft(view.getDraft().filter(c => !keys.has(watchKey(c))));
+  view.chips.delete(key);
+  setWatchError(view, '');
   clearRefusalOnEdit();
   render();
-  const remaining = watchRows(watchDraft, watchCatalog(settings));
+  const remaining = watchRows(view.getDraft(), watchCatalog(settings));
   const next = remaining[index] || remaining[index - 1];
-  const target = next ? watchChips.get(next.key)?.querySelector('.notify-watch-remove') : $('notify-watch-picker-toggle');
+  const target = next ? view.chips.get(next.key)?.querySelector('.notify-watch-remove') : $(`${view.prefix}-picker-toggle`);
   target?.focus();
 }
 
-function setWatchError(error) {
-  const errEl = $('notify-watch-error');
+function setWatchError(view, error) {
+  const errEl = $(`${view.prefix}-error`);
   if (errEl) {
     errEl.textContent = error;
     errEl.hidden = !error;
@@ -318,56 +347,335 @@ function setWatchError(error) {
 // The list, the picker and their hints only describe what happens while the
 // switch is on. Off, they collapse into the switch instead of sitting there as
 // a wall of disabled controls.
-function syncWatchBody() {
-  const body = $('notify-watch-body');
+function syncWatchBody(view) {
+  const body = $(`${view.prefix}-body`);
   if (!body) return;
-  body.hidden = !$('notify-watch-enabled')?.checked;
+  body.hidden = !$(`${view.prefix}-enabled`)?.checked;
 }
 
-function renderWatch() {
-  const listEl = $('notify-watch-list');
+function renderWatch(view) {
+  const listEl = $(`${view.prefix}-list`);
   if (!listEl) return;
-  syncWatchBody();
+  syncWatchBody(view);
   const disabled = busy || !settings;
-  for (const id of ['notify-watch-search', 'notify-watch-search-clear']) {
-    const el = $(id);
+  for (const name of ['search', 'search-clear']) {
+    const el = $(`${view.prefix}-${name}`);
     if (el) el.disabled = disabled;
   }
-  $('notify-watch-picker-toggle')?.setAttribute('aria-disabled', String(disabled));
+  $(`${view.prefix}-picker-toggle`)?.setAttribute('aria-disabled', String(disabled));
   // Only rebuild when something the list shows changed (F1): typing in other
   // fields and status polls must not move focus.
-  const query = $('notify-watch-search')?.value || '';
+  const query = $(`${view.prefix}-search`)?.value || '';
   const catalog = watchCatalog(settings);
-  const sig = JSON.stringify([watchDraft, catalog, query, status?.watch, disabled]);
-  if (sig === watchSig) return;
-  watchSig = sig;
-  const rows = watchRows(watchDraft, catalog);
-  reconcileChildren(listEl, rows.map(watchChip));
+  const draft = view.getDraft();
+  const sig = JSON.stringify([draft, catalog, query, view.live ? status?.watch : null, disabled]);
+  if (sig === view.getSig()) return;
+  view.setSig(sig);
+  const rows = watchRows(draft, catalog);
+  reconcileChildren(listEl, rows.map(channel => watchChip(view, channel)));
   const rowKeys = new Set(rows.map(c => c.key));
-  for (const key of watchChips.keys()) if (!rowKeys.has(key)) watchChips.delete(key);
+  for (const key of view.chips.keys()) if (!rowKeys.has(key)) view.chips.delete(key);
   const catalogKeys = new Set(catalog.map(watchKey));
-  for (const key of watchOptions.keys()) if (!catalogKeys.has(key)) watchOptions.delete(key);
-  const empty = $('notify-watch-empty');
+  for (const key of view.options.keys()) if (!catalogKeys.has(key)) view.options.delete(key);
+  const empty = $(`${view.prefix}-empty`);
   if (empty) empty.hidden = rows.length > 0;
-  const count = $('notify-watch-count');
-  setBadge(count, `已关注 ${rows.length} / ${WATCH_MAX}`, watchDraft.length >= WATCH_MAX ? 'sync-warning' : '');
-  $('notify-watch-help').textContent = '按频道关注，自动涵盖已关联的平台。同一场直播只通知一次，不占用唤醒推送额度。保存后同步到所有节点。';
-  $('notify-watch-search-clear').hidden = !query;
-  const results = $('notify-watch-results');
+  setBadge($(`${view.prefix}-count`), `已关注 ${rows.length} / ${WATCH_MAX}`, draft.length >= WATCH_MAX ? 'sync-warning' : '');
+  const clear = $(`${view.prefix}-search-clear`);
+  if (clear) clear.hidden = !query;
+  const results = $(`${view.prefix}-results`);
   if (results) {
     const matches = filterCandidates(catalog, query);
-    reconcileChildren(results, matches.map(watchOption));
-    const selected = catalog.filter(c => watchSelection(c, watchDraft).checked).length;
+    reconcileChildren(results, matches.map(channel => watchOption(view, channel)));
+    const selected = catalog.filter(c => watchSelection(c, draft).checked).length;
     const countText = query.trim() ? `找到 ${matches.length} 个频道` : `共 ${catalog.length} 个频道 · 已选 ${selected} 个`;
-    const resultsCount = $('notify-watch-results-count');
-    if (resultsCount.textContent !== countText) resultsCount.textContent = countText;
-    const none = $('notify-watch-no-results');
+    const resultsCount = $(`${view.prefix}-results-count`);
+    if (resultsCount && resultsCount.textContent !== countText) resultsCount.textContent = countText;
+    const none = $(`${view.prefix}-no-results`);
     if (none) {
       none.hidden = matches.length > 0;
       none.textContent = !settings ? '正在读取频道列表…' : !catalog.length
         ? '还没有可关注的频道，请先在频道管理中添加频道。'
         : '没有匹配的频道，可清空搜索，或先在频道管理中添加频道。';
     }
+  }
+}
+
+function renderWatchAll() {
+  renderWatch(PRIVATE_WATCH);
+  renderWatch(GROUP_WATCH);
+}
+
+function renderGroups() {
+  const list = $('notify-groups-list');
+  if (!list) return;
+  const groups = Array.isArray(settings?.groups) ? settings.groups : [];
+  const sig = JSON.stringify([groups, busy, settings?.group_roster_revision]);
+  if (sig === groupsSig) return;
+  groupsSig = sig;
+  reconcileChildren(list, groups.map(group => {
+    const li = document.createElement('li');
+    li.className = 'notify-group-row';
+    const label = document.createElement('label');
+    label.className = 'notify-watch-option';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = Boolean(group.enabled);
+    input.disabled = busy || !settings || !group.present;
+    input.addEventListener('change', () => saveGroups(group.local_id, input.checked));
+    const text = document.createElement('span');
+    text.className = 'notify-watch-text';
+    const name = document.createElement('span');
+    name.className = 'notify-watch-name';
+    name.textContent = groupLabel(group);
+    if (group.name) name.title = `群 ${group.local_id}`;
+    const meta = document.createElement('span');
+    meta.className = 'notify-watch-meta';
+    const bits = [];
+    if (!group.present) bits.push('已移出群');
+    else if (!group.active) bits.push('群内已关闭主动通知，开播可能发不出去');
+    if (group.last_seen_at) bits.push(`最近活跃 ${formatUtc8(group.last_seen_at)}`);
+    meta.textContent = bits.join(' · ');
+    text.append(name, meta);
+    const state = document.createElement('span');
+    state.className = 'notify-watch-selected';
+    state.textContent = group.present ? (group.enabled ? '已勾选' : '') : '已退出';
+    label.append(input, text, state);
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'btn-ghost compact-btn notify-group-rename';
+    rename.textContent = '改名';
+    rename.disabled = busy || !settings;
+    rename.setAttribute('aria-label', `修改 ${groupLabel(group)} 的显示名`);
+    rename.addEventListener('click', () => startGroupRename(li, group));
+    li.append(label, rename);
+    return li;
+  }));
+  const empty = $('notify-groups-empty');
+  if (empty) empty.hidden = groups.length > 0;
+  setBadge($('notify-groups-count'), settings ? `已发现 ${groups.length} 个群` : '读取中', '');
+}
+
+function cardFontSize(bytes) {
+  if (!bytes) return '0 MB';
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function renderCardFont() {
+  const list = $('notify-card-font-list');
+  if (!list) return;
+  const card = settings?.card_font;
+  const fonts = Array.isArray(card?.fonts) ? card.fonts : [];
+  const apply = $('notify-card-font-apply');
+  if (apply) apply.disabled = busy || !settings;
+  const sig = JSON.stringify([fonts, busy]);
+  if (sig !== cardFontSig) {
+    cardFontSig = sig;
+    reconcileChildren(list, fonts.map(font => {
+      const li = document.createElement('li');
+      li.className = 'notify-font-row';
+      const label = document.createElement('label');
+      label.className = 'notify-watch-option';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = Boolean(font.active);
+      input.disabled = busy || !settings;
+      input.dataset.font = font.id;
+      input.addEventListener('change', () => {
+        syncCardFontCustom();
+        updateCardFontCopy(card);
+      });
+      const text = document.createElement('span');
+      text.className = 'notify-watch-text';
+      const name = document.createElement('span');
+      name.className = 'notify-watch-name';
+      name.textContent = font.label;
+      const meta = document.createElement('span');
+      meta.className = 'notify-watch-meta';
+      const bits = [];
+      if (font.installed) bits.push(`已安装 ${cardFontSize(font.installed_bytes ?? font.size)}`);
+      else if (font.size) bits.push(`约 ${cardFontSize(font.size)}`);
+      if (font.id === 'custom' && font.installed) bits.push('填写新直链可替换');
+      meta.textContent = bits.join(' · ');
+      text.append(name, meta);
+      label.append(input, text);
+      li.append(label);
+      return li;
+    }));
+  }
+  const url = $('notify-card-font-url');
+  if (url && cardFontUrl && url.value !== cardFontUrl) url.value = cardFontUrl;
+  syncCardFontCustom();
+  updateCardFontCopy(card);
+}
+
+function syncCardFontCustom() {
+  const list = $('notify-card-font-list');
+  const custom = list?.querySelector('input[data-font="custom"]');
+  const box = $('notify-card-font-custom');
+  if (box) box.hidden = !custom?.checked;
+}
+
+function checkedCardFonts() {
+  const list = $('notify-card-font-list');
+  if (!list) return [];
+  return [...list.querySelectorAll('input[data-font]')]
+    .filter(input => input.checked)
+    .map(input => input.dataset.font);
+}
+
+function updateCardFontCopy(card) {
+  const checked = checkedCardFonts();
+  const active = checked.length;
+  const saved = card?.active ?? [];
+  const pending = JSON.stringify([...checked].sort()) !== JSON.stringify([...saved].sort());
+  setBadge($('notify-card-font-badge'), card
+    ? (active ? `${active} 个已启用` : (card.available ? '使用系统字体' : '未找到中文字体'))
+    : '读取中', active || !card ? '' : (card.available ? '' : 'warn'));
+  const status = $('notify-card-font-status');
+  if (!status) return;
+  const installed = card?.installed_bytes ? `已安装 ${cardFontSize(card.installed_bytes)}。` : '';
+  status.textContent = active
+    ? `查询图会从这 ${active} 个字体里随机选择。${pending ? '点「下载并应用」后生效。' : ''}${installed}`
+    : (card?.available
+      ? '未勾选字体时使用服务器自带的中文字体。'
+      : '服务器没有中文字体，请勾选至少一个字体并点「下载并应用」。');
+}
+
+async function applyCardFonts() {
+  const list = $('notify-card-font-list');
+  if (!list) return;
+  const active = checkedCardFonts();
+  const url = $('notify-card-font-url')?.value.trim() ?? '';
+  const error = $('notify-card-font-error');
+  if (error) {
+    error.hidden = true;
+    error.textContent = '';
+  }
+  const missing = cardFontApplyError(active, settings?.card_font?.available);
+  if (missing) {
+    if (error) {
+      error.textContent = missing;
+      error.hidden = false;
+    }
+    return;
+  }
+  const button = $('notify-card-font-apply');
+  if (button) {
+    button.textContent = '正在下载…';
+    button.setAttribute('aria-busy', 'true');
+  }
+  setButtonLoading(button, null, true);
+  try {
+    const result = await jsonRequest('PUT', '/api/notify/fonts', {
+      active,
+      custom_url: url || null,
+    }, { timeoutMs: 300000 });
+    if (settings && result?.data?.card_font) {
+      settings.card_font = result.data.card_font;
+      cardFontSig = '';
+      renderCardFont();
+    }
+    showNotification('查询图字体已更新', 'success');
+  } catch (err) {
+    if (error) {
+      error.textContent = err?.message || '字体安装失败';
+      error.hidden = false;
+    }
+  } finally {
+    if (button) {
+      button.textContent = '下载并应用';
+      button.removeAttribute('aria-busy');
+    }
+    setButtonLoading(button, null, false);
+  }
+}
+
+// Inline rename: the name span becomes an input; Enter/blur saves, Escape
+// restores. The checkbox is in the sibling label, so the button cannot toggle it.
+function startGroupRename(li, group) {
+  const name = li.querySelector('.notify-watch-name');
+  if (!name || li.querySelector('.notify-group-name-input')) return;
+  const input = document.createElement('input');
+  input.className = 'notify-group-name-input';
+  input.type = 'text';
+  input.maxLength = 40;
+  input.value = group.name || '';
+  input.placeholder = `群 ${group.local_id}`;
+  input.setAttribute('aria-label', '群显示名，留空恢复默认');
+  name.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const value = input.value.trim();
+    if (save && value !== (group.name || '')) await saveGroupName(group.local_id, value);
+    groupsSig = '';
+    render();
+  };
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener('blur', () => finish(true));
+}
+
+async function saveGroupName(localId, name) {
+  if (!settings) return;
+  const errEl = $('notify-groups-error');
+  if (errEl) errEl.hidden = true;
+  try {
+    const result = await putJson('/api/notify/groups', { revision: settings.group_roster_revision, name: { local_id: localId, name } });
+    if (Array.isArray(result.data?.groups)) settings.groups = result.data.groups;
+    if (Number.isSafeInteger(result.data?.revision)) settings.group_roster_revision = result.data.revision;
+    showNotification(name ? '群名已保存' : '群名已恢复默认', 'success');
+  } catch (error) {
+    const data = error?.body?.data || {};
+    if (data.code === 'group_roster_conflict') {
+      showNotification('群列表已在其他节点更新，已刷新', 'warning');
+      await loadNotifySettings();
+      return;
+    }
+    if (errEl) {
+      errEl.textContent = data.code === 'group_roster_invalid' ? '群名不合法，请重试。' : '群名保存失败，请稍后重试。';
+      errEl.hidden = false;
+    }
+  } finally {
+    groupsSig = '';
+    render();
+  }
+}
+
+async function saveGroups(localId, checked) {
+  if (!settings) return;
+  const errEl = $('notify-groups-error');
+  if (errEl) errEl.hidden = true;
+  const enabled = (settings.groups || []).map(g => ({ local_id: g.local_id, enabled: g.local_id === localId ? checked : Boolean(g.enabled) }));
+  try {
+    const result = await putJson('/api/notify/groups', { revision: settings.group_roster_revision, enabled });
+    if (Array.isArray(result.data?.groups)) settings.groups = result.data.groups;
+    if (Number.isSafeInteger(result.data?.revision)) settings.group_roster_revision = result.data.revision;
+    showNotification('群关注设置已保存', 'success');
+  } catch (error) {
+    const data = error?.body?.data || {};
+    if (data.code === 'group_roster_conflict') {
+      showNotification('群列表已在其他节点更新，已刷新', 'warning');
+      await loadNotifySettings();
+      return;
+    }
+    if (errEl) {
+      errEl.textContent = data.code === 'group_roster_invalid' ? '群列表不合法，请刷新后重试。' : '群关注设置保存失败，请稍后重试。';
+      errEl.hidden = false;
+    }
+  } finally {
+    groupsSig = '';
+    render();
   }
 }
 
@@ -714,7 +1022,7 @@ function render() {
   meta.hidden = !metaText;
 
   const disabled = !settings || busy;
-  for (const id of ['notify-enabled', 'notify-app-secret', 'notify-admin-openid', 'notify-clear-openid', 'notify-commands', 'notify-live-events', 'notify-watch-enabled', 'notify-bind-any', ...Object.values(FIELDS)]) {
+  for (const id of ['notify-enabled', 'notify-app-secret', 'notify-admin-openid', 'notify-clear-openid', 'notify-commands', 'notify-live-events', 'notify-watch-enabled', 'notify-group-watch-enabled', 'notify-bind-any', ...Object.values(FIELDS)]) {
     const el = $(id);
     if (el) el.disabled = disabled;
   }
@@ -736,7 +1044,9 @@ function render() {
   renderStatus();
   renderLiveEvents();
   renderBind();
-  renderWatch();
+  renderWatchAll();
+  renderGroups();
+  renderCardFont();
 }
 
 function renderAlert(alert) {
@@ -840,10 +1150,11 @@ function applySettings(data, { force }) {
   if (force || !previous) fillForm(baseline);
   else {
     // Keep the draft but take server-side changes (e.g. a bound openid).
-    const keys = [...Object.keys(FIELDS), 'watch_channels'];
+    const keys = [...Object.keys(FIELDS), 'watch_channels', 'group_watch_channels'];
     const draft = mergeDraft(previous, baseline, readForm(), keys);
     for (const key of Object.keys(FIELDS)) if ($(FIELDS[key]).value !== draft[key]) $(FIELDS[key]).value = draft[key];
     if (draft.watch_channels !== JSON.stringify(watchDraft)) watchDraft = JSON.parse(draft.watch_channels);
+    if (draft.group_watch_channels !== JSON.stringify(groupWatchDraft)) groupWatchDraft = JSON.parse(draft.group_watch_channels);
   }
 }
 
@@ -893,11 +1204,20 @@ async function save() {
   if (patch.watch) {
     const encoded = watchForSave(watchDraft, settings);
     if (encoded.error) {
-      setWatchError(encoded.error);
+      setWatchError(PRIVATE_WATCH, encoded.error);
       $('notify-watch-picker-toggle')?.focus();
       return;
     }
     patch.watch.channels = encoded.list;
+  }
+  if (patch.group_watch) {
+    const encoded = watchForSave(groupWatchDraft, settings, 'group_watch');
+    if (encoded.error) {
+      setWatchError(GROUP_WATCH, encoded.error);
+      $('notify-group-watch-picker-toggle')?.focus();
+      return;
+    }
+    patch.group_watch.channels = encoded.list;
   }
   const body = saveBody(settings, patch, { secret, openid });
   busy = true;
@@ -910,7 +1230,8 @@ async function save() {
     const result = await putJson('/api/notify', body);
     clearRefusal();
     liveEventsError = '';
-    setWatchError('');
+    setWatchError(PRIVATE_WATCH, '');
+    setWatchError(GROUP_WATCH, '');
     $('notify-app-secret').value = '';
     const pendingDraft = pendingSettingsForm(result.data, baseline, form);
     applySettings(result.data, { force: true });
@@ -1124,6 +1445,32 @@ export function liveTickActive() {
 }
 function liveTickFn() { if (liveTickActive()) { renderStatus(); renderLiveEvents(); } }
 
+// Both pickers behave identically; `view` selects the ids and the draft.
+function wireWatchPicker(view) {
+  const id = name => $(`${view.prefix}-${name}`);
+  id('search')?.addEventListener('input', () => renderWatch(view));
+  id('search-clear')?.addEventListener('click', () => {
+    id('search').value = '';
+    renderWatch(view);
+    id('search').focus();
+  });
+  id('picker-toggle')?.addEventListener('click', event => {
+    if (busy || !settings) event.preventDefault();
+  });
+  id('picker')?.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !id('picker').open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    id('picker').open = false;
+    id('picker-toggle').focus();
+  });
+  id('search')?.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowDown') return;
+    const first = id('results').querySelector('input:not(:disabled)');
+    if (first) { event.preventDefault(); first.focus(); }
+  });
+}
+
 export function initNotifySettings() {
   const panel = $('notify-settings');
   if (!panel) return;
@@ -1154,27 +1501,12 @@ export function initNotifySettings() {
   $('notify-clear-app-secret')?.addEventListener('click', clearSecret);
   $('notify-bind-btn')?.addEventListener('click', startBind);
   $('notify-bind-cancel')?.addEventListener('click', cancelBind);
-  $('notify-watch-search')?.addEventListener('input', () => renderWatch());
-  $('notify-watch-search-clear')?.addEventListener('click', () => {
-    $('notify-watch-search').value = '';
-    renderWatch();
-    $('notify-watch-search').focus();
+  $('notify-card-font-apply')?.addEventListener('click', applyCardFonts);
+  $('notify-card-font-url')?.addEventListener('input', event => {
+    cardFontUrl = event.target.value;
   });
-  $('notify-watch-picker-toggle')?.addEventListener('click', event => {
-    if (busy || !settings) event.preventDefault();
-  });
-  $('notify-watch-picker')?.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !$('notify-watch-picker').open) return;
-    event.preventDefault();
-    event.stopPropagation();
-    $('notify-watch-picker').open = false;
-    $('notify-watch-picker-toggle').focus();
-  });
-  $('notify-watch-search')?.addEventListener('keydown', event => {
-    if (event.key !== 'ArrowDown') return;
-    const first = $('notify-watch-results').querySelector('input:not(:disabled)');
-    if (first) { event.preventDefault(); first.focus(); }
-  });
+  wireWatchPicker(PRIVATE_WATCH);
+  wireWatchPicker(GROUP_WATCH);
   $('notify-refresh-btn')?.addEventListener('click', async () => {
     const icon = $('notify-refresh-icon');
     icon?.classList.add('is-spinning');

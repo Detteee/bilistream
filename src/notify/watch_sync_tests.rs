@@ -24,7 +24,7 @@ fn names(channels: &[WatchChannel]) -> Vec<String> {
 
 fn saved(store: &Store) -> (bool, Vec<String>, u64) {
     let watch = store::load_config(store).unwrap().0.watch;
-    let revision = load_meta(store).unwrap().revision;
+    let revision = load_meta(List::Private, store).unwrap().revision;
     (watch.enabled, names(&watch.channels), revision)
 }
 
@@ -91,7 +91,7 @@ fn an_unparseable_watch_record_never_exports_a_clear() {
     snapshot.insert(store::CONFIG_RECORD.to_string(), document(record));
 
     assert!(
-        export_snapshot(&snapshot).is_err(),
+        export_snapshot(List::Private, &snapshot).is_err(),
         "a record that cannot be parsed must not export a cleared follow list"
     );
 }
@@ -112,10 +112,10 @@ fn an_absent_watch_member_still_uses_the_default() {
 async fn an_existing_list_beats_empty_disabled_peers_without_another_save() {
     let (jp, ca, ny, blank) = (temp(), temp(), temp(), temp());
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
-    assert!(seed_if_needed(&jp.1, "jp", 100).unwrap());
-    assert!(!seed_if_needed(&ca.1, "ca", 200).unwrap());
-    assert!(!seed_if_needed(&ny.1, "ny", 300).unwrap());
-    assert!(!seed_if_needed(&blank.1, "blank", 400).unwrap());
+    assert!(seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap());
+    assert!(!seed_if_needed(List::Private, &ca.1, "ca", 200).unwrap());
+    assert!(!seed_if_needed(List::Private, &ny.1, "ny", 300).unwrap());
+    assert!(!seed_if_needed(List::Private, &blank.1, "blank", 400).unwrap());
     let cluster = MemCluster::new(&[
         ("jp", jp.1.clone()),
         ("ca", ca.1.clone()),
@@ -142,8 +142,8 @@ async fn an_explicit_clear_replicates_and_a_holder_seed_beats_another_seed() {
     let (jp, ca) = (temp(), temp());
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
     put_watch(&ca.1, true, &["other"]);
-    assert!(seed_if_needed(&jp.1, "jp", 100).unwrap());
-    assert!(seed_if_needed(&ca.1, "ca", 500).unwrap());
+    assert!(seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap());
+    assert!(seed_if_needed(List::Private, &ca.1, "ca", 500).unwrap());
     let incoming = store::export_copy(&ca.1).unwrap();
     let outcome = accept_copy_as(&jp.1, &incoming, Some("jp"), 600).unwrap();
     assert!(outcome.restamped);
@@ -153,6 +153,7 @@ async fn an_explicit_clear_replicates_and_a_holder_seed_beats_another_seed() {
         "the gateway holder keeps its seed"
     );
     let cleared = apply_save(
+        List::Private,
         &jp.1,
         &WatchSave {
             base_revision: Some(2),
@@ -176,9 +177,10 @@ async fn an_explicit_clear_replicates_and_a_holder_seed_beats_another_seed() {
 fn a_stale_or_missing_base_changes_nothing() {
     let jp = temp();
     put_watch(&jp.1, true, &["Kamito"]);
-    seed_if_needed(&jp.1, "jp", 100).unwrap();
+    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
     let before = saved(&jp.1);
     let stale = apply_save(
+        List::Private,
         &jp.1,
         &WatchSave {
             base_revision: Some(0),
@@ -188,9 +190,16 @@ fn a_stale_or_missing_base_changes_nothing() {
         "jp",
         200,
     );
-    assert_eq!(stale, Err(SaveError::WatchConflict { current: 1 }));
+    assert_eq!(
+        stale,
+        Err(SaveError::WatchConflict {
+            list: List::Private,
+            current: 1
+        })
+    );
     assert_eq!(stale.unwrap_err().code(), "watch_conflict");
     let missing = apply_save(
+        List::Private,
         &jp.1,
         &WatchSave {
             base_revision: None,
@@ -210,7 +219,7 @@ async fn a_peer_without_watch_sync_keeps_its_own_list() {
     configure(&jp.1);
     credentials::seed_if_needed(&jp.1, "jp", 100, true).unwrap();
     put_watch(&jp.1, true, &["Kamito", "橘ひなの"]);
-    seed_if_needed(&jp.1, "jp", 100).unwrap();
+    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
     put_watch(&ca.1, true, &["local-only"]);
     let cluster = MemCluster::new(&[("jp", jp.1.clone()), ("ca", ca.1.clone())]);
     cluster.no_watch.lock().unwrap().insert("ca".into());
@@ -232,6 +241,7 @@ async fn a_peer_without_watch_sync_keeps_its_own_list() {
         "ca",
         &["jp".into(), "ca".into()],
         true,
+        false,
         false,
     )
     .unwrap();
@@ -266,7 +276,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
     configure(&store.1);
     credentials::seed_if_needed(&store.1, "ca", 10, false).unwrap();
     put_watch(&store.1, true, &["Kamito"]);
-    seed_if_needed(&store.1, "ca", 10).unwrap();
+    seed_if_needed(List::Private, &store.1, "ca", 10).unwrap();
     let watch_bytes = store::load_config(&store.1).unwrap().0.watch.clone();
     store
         .1
@@ -274,7 +284,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
             let copy = credential_copy(APPID2);
             move |tx| {
                 credentials::accept_tx(tx, &copy, None, false, 80)?;
-                let watch = watch_tx(tx)?;
+                let watch = watch_tx(List::Private, tx)?;
                 assert_eq!(watch, watch_bytes);
                 Ok(())
             }
@@ -286,7 +296,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
     configure(&other.1);
     credentials::seed_if_needed(&other.1, "ca", 10, false).unwrap();
     put_watch(&other.1, true, &["Kamito"]);
-    seed_if_needed(&other.1, "ca", 10).unwrap();
+    seed_if_needed(List::Private, &other.1, "ca", 10).unwrap();
     let generation = credentials::load_meta(&other.1).unwrap().generation;
     other
         .1
@@ -294,7 +304,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
             let watch = watch_copy(2, "橘ひなの", "jp");
             let credentials = credential_copy(APPID2);
             move |tx| {
-                accept_tx(tx, &watch, None, 80)?;
+                accept_tx(List::Private, tx, &watch, None, 80)?;
                 credentials::accept_tx(tx, &credentials, None, false, 80)?;
                 Ok(())
             }
@@ -307,7 +317,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
         credentials::load_meta(&other.1).unwrap().generation,
         generation + 1
     );
-    assert_eq!(load_meta(&other.1).unwrap().revision, 2);
+    assert_eq!(load_meta(List::Private, &other.1).unwrap().revision, 2);
 
     let watch_only = temp();
     configure(&watch_only.1);
@@ -316,7 +326,7 @@ fn credential_and_watch_writes_do_not_clobber_each_other() {
         .1
         .transaction({
             let watch = watch_copy(1, "Kamito", "jp");
-            move |tx| accept_tx(tx, &watch, None, 80).map(|_| ())
+            move |tx| accept_tx(List::Private, tx, &watch, None, 80).map(|_| ())
         })
         .unwrap();
     assert_eq!(
@@ -335,8 +345,11 @@ fn an_unseeded_list_rejects_a_stale_base_and_an_empty_one_still_saves() {
         channels: Vec::new(),
     };
     assert_eq!(
-        apply_save(&jp.1, &replace, "jp", 200),
-        Err(SaveError::WatchConflict { current: 1 })
+        apply_save(List::Private, &jp.1, &replace, "jp", 200),
+        Err(SaveError::WatchConflict {
+            list: List::Private,
+            current: 1
+        })
     );
     assert_eq!(
         saved(&jp.1),
@@ -354,14 +367,18 @@ fn an_unseeded_list_rejects_a_stale_base_and_an_empty_one_still_saves() {
         0,
         None,
         None,
-        Some((replace.clone(), "jp".into(), 200)),
+        Some((List::Private, replace.clone(), "jp".into(), 200)),
+        None,
         |_| Ok(()),
         |_| Ok(()),
     )
     .unwrap_err();
     assert_eq!(
         credentials::save_failed(&error),
-        Some(SaveError::WatchConflict { current: 1 })
+        Some(SaveError::WatchConflict {
+            list: List::Private,
+            current: 1
+        })
     );
     assert_eq!(
         saved(&panel.1).1,
@@ -375,6 +392,7 @@ fn an_unseeded_list_rejects_a_stale_base_and_an_empty_one_still_saves() {
     assert_eq!(
         credentials::serve_forward(&holder.1, "ca", &members, &body, true, "jp", 300),
         Err(ForwardRefusal::Save(SaveError::WatchConflict {
+            list: List::Private,
             current: 1
         }))
     );
@@ -386,6 +404,7 @@ fn an_unseeded_list_rejects_a_stale_base_and_an_empty_one_still_saves() {
 
     let fresh = temp();
     let saved_first = apply_save(
+        List::Private,
         &fresh.1,
         &WatchSave {
             base_revision: Some(0),
@@ -467,10 +486,10 @@ fn a_notify_watch_with_manual_entries_written_by_28a20792_still_loads() {
         WATCH_28A2,
         "manual entries round-trip unchanged"
     );
-    let meta = load_meta(&store.1).unwrap();
+    let meta = load_meta(List::Private, &store.1).unwrap();
     assert_eq!((meta.revision, meta.updated_by.as_str()), (3, "jp"));
     // Still exported to peers unchanged, at the stored revision.
-    let copy = export_snapshot(&store::settings_records(&store.1).unwrap())
+    let copy = export_snapshot(List::Private, &store::settings_records(&store.1).unwrap())
         .unwrap()
         .expect("the list is exported");
     assert_eq!(copy.revision, 3);
@@ -487,10 +506,10 @@ fn a_notify_watch_with_manual_entries_written_by_28a20792_still_loads() {
     assert_eq!(incoming.channels, expected);
     let outcome = store
         .1
-        .transaction(move |tx| accept_tx(tx, &incoming, None, 1760000200))
+        .transaction(move |tx| accept_tx(List::Private, tx, &incoming, None, 1760000200))
         .unwrap();
     assert!(outcome.applied);
-    assert_eq!(load_meta(&store.1).unwrap().revision, 4);
+    assert_eq!(load_meta(List::Private, &store.1).unwrap().revision, 4);
     assert_eq!(
         store::load_config(&store.1).unwrap().0.watch.channels,
         expected
@@ -530,13 +549,15 @@ async fn a_panel_watch_edit_forwarded_from_a_non_holder_commits_on_the_holder() 
         "config": {"watch": {"enabled": true, "channels": channels}},
         "expected_revision": store::load_config(&ny.1).unwrap().1,
         "base_generation": credentials::load_meta(&ny.1).unwrap().generation,
-        "base_watch_revision": load_meta(&ny.1).unwrap().revision,
+        "base_watch_revision": load_meta(List::Private, &ny.1).unwrap().revision,
     }))
     .unwrap();
     assert!(credential_part(&ny.1, &update).unwrap().is_none());
-    let watch = watch_part(&ny.1, &update).unwrap().expect("watch part");
+    let watch = watch_part(&ny.1, &update, List::Private)
+        .unwrap()
+        .expect("watch part");
     let mut rest = update;
-    strip_watch(&mut rest);
+    strip_watch(&mut rest, "watch");
     assert!(forwarded::prepare(&ny.1, &rest, "ny", "jp")
         .unwrap()
         .is_none());
@@ -616,6 +637,8 @@ fn the_largest_forwarded_watch_save_and_its_answer_fit_the_route_caps() {
             openid_cleared: true,
             watch_revision: Some(u64::MAX),
             watch_changed: true,
+            group_watch_revision: Some(u64::MAX),
+            group_watch_changed: true,
         },
         "message": SaveError::HolderBadReply.message(),
     }))
@@ -648,4 +671,104 @@ fn an_unreadable_watch_record_logs_no_field_content() {
         .unwrap_err()
         .to_string();
     assert!(serde_text.contains(MARKER));
+}
+
+fn put_group_watch(store: &Store, enabled: bool, list: &[&str]) {
+    let (mut cfg, revision) = store::load_config(store).unwrap();
+    cfg.group_watch = WatchConfig {
+        enabled,
+        channels: list
+            .iter()
+            .map(|name| WatchChannel::Configured {
+                name: (*name).into(),
+            })
+            .collect(),
+    };
+    store::save_config(store, &cfg, revision).unwrap();
+}
+
+fn saved_group(store: &Store) -> (bool, Vec<String>, u64) {
+    let watch = store::load_config(store).unwrap().0.group_watch;
+    let revision = load_meta(List::Group, store).unwrap().revision;
+    (watch.enabled, names(&watch.channels), revision)
+}
+
+#[test]
+fn group_watch_is_a_separate_record_and_revision() {
+    let jp = temp();
+    put_watch(&jp.1, false, &[]);
+    put_group_watch(&jp.1, false, &[]);
+    seed_if_needed(List::Private, &jp.1, "jp", 100).unwrap();
+    seed_if_needed(List::Group, &jp.1, "jp", 100).unwrap();
+    assert_eq!(load_meta(List::Private, &jp.1).unwrap().revision, 0);
+    assert_eq!(load_meta(List::Group, &jp.1).unwrap().revision, 0);
+
+    let saved = apply_save(
+        List::Group,
+        &jp.1,
+        &WatchSave {
+            base_revision: Some(0),
+            enabled: true,
+            channels: vec![WatchChannel::Configured {
+                name: "Kamito".into(),
+            }],
+        },
+        "jp",
+        200,
+    )
+    .unwrap();
+    assert!(saved.changed);
+    assert_eq!(saved.revision, 1);
+    // The private list and its revision stayed put.
+    assert_eq!(
+        store::load_config(&jp.1).unwrap().0.watch,
+        WatchConfig::default()
+    );
+    assert_eq!(load_meta(List::Private, &jp.1).unwrap().revision, 0);
+    assert_eq!(saved_group(&jp.1), (true, vec!["Kamito".into()], 1));
+
+    let stale = apply_save(
+        List::Group,
+        &jp.1,
+        &WatchSave {
+            base_revision: Some(0),
+            enabled: false,
+            channels: Vec::new(),
+        },
+        "jp",
+        300,
+    );
+    assert_eq!(
+        stale,
+        Err(SaveError::WatchConflict {
+            list: List::Group,
+            current: 1
+        })
+    );
+    assert_eq!(stale.unwrap_err().code(), "group_watch_conflict");
+    assert_eq!(saved_group(&jp.1), (true, vec!["Kamito".into()], 1));
+}
+
+#[test]
+fn group_list_only_accepts_configured_names() {
+    let jp = temp();
+    put_group_watch(&jp.1, false, &[]);
+    seed_if_needed(List::Group, &jp.1, "jp", 100).unwrap();
+    let error = apply_save(
+        List::Group,
+        &jp.1,
+        &WatchSave {
+            base_revision: Some(0),
+            enabled: true,
+            channels: vec![WatchChannel::Manual {
+                name: "旧关注项".into(),
+                platforms: Default::default(),
+            }],
+        },
+        "jp",
+        100,
+    )
+    .unwrap_err();
+    assert_eq!(error, SaveError::Invalid);
+    assert_eq!(saved_group(&jp.1).1, Vec::<String>::new());
 }

@@ -56,6 +56,30 @@ pub enum GatewayEvent {
         accepted: bool,
         at: u64,
     },
+    /// GROUP_ADD_ROBOT / GROUP_MSG_RECEIVE: the bot is in the group and may
+    /// post there (discovery only, never a send trigger by itself).
+    GroupJoined {
+        openid: String,
+        at: u64,
+    },
+    /// GROUP_DEL_ROBOT: the bot was removed or the group stopped accepting.
+    GroupLeft {
+        openid: String,
+        at: u64,
+    },
+    /// GROUP_MSG_REJECT: the group switched active messages off.
+    GroupRejected {
+        openid: String,
+        at: u64,
+    },
+    /// GROUP_AT_MESSAGE_CREATE: someone @-ed the bot in a group.
+    GroupAt {
+        openid: String,
+        msg_id: String,
+        /// Raw text; matched against 查询 only, never logged above debug.
+        content: String,
+        at: u64,
+    },
 }
 
 impl std::fmt::Debug for GatewayEvent {
@@ -105,6 +129,33 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("accepted", accepted)
                 .field("at", at)
                 .finish(),
+            Self::GroupJoined { openid: _, at } => f
+                .debug_struct("GroupJoined")
+                .field("group", &REDACTED)
+                .field("at", at)
+                .finish(),
+            Self::GroupLeft { openid: _, at } => f
+                .debug_struct("GroupLeft")
+                .field("group", &REDACTED)
+                .field("at", at)
+                .finish(),
+            Self::GroupRejected { openid: _, at } => f
+                .debug_struct("GroupRejected")
+                .field("group", &REDACTED)
+                .field("at", at)
+                .finish(),
+            Self::GroupAt {
+                openid: _,
+                msg_id,
+                content: _,
+                at,
+            } => f
+                .debug_struct("GroupAt")
+                .field("group", &REDACTED)
+                .field("msg_id", msg_id)
+                .field("content", &REDACTED)
+                .field("at", at)
+                .finish(),
         }
     }
 }
@@ -151,6 +202,32 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
         "C2C_MSG_REJECT" => Some(GatewayEvent::ActiveMessages {
             openid: text(data, "openid"),
             accepted: false,
+            at: now,
+        }),
+        // Group events share the C2C intent. `group_openid` is the only id
+        // the OpenAPI accepts for group calls; it can be learned here only.
+        "GROUP_ADD_ROBOT" | "GROUP_MSG_RECEIVE" => Some(GatewayEvent::GroupJoined {
+            openid: text(data, "group_openid")?,
+            at: now,
+        }),
+        "GROUP_DEL_ROBOT" => Some(GatewayEvent::GroupLeft {
+            openid: text(data, "group_openid")?,
+            at: now,
+        }),
+        "GROUP_MSG_REJECT" => Some(GatewayEvent::GroupRejected {
+            openid: text(data, "group_openid")?,
+            at: now,
+        }),
+        "GROUP_AT_MESSAGE_CREATE" => Some(GatewayEvent::GroupAt {
+            openid: text(data, "group_openid")?,
+            msg_id: text(data, "id")?,
+            content: data
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect(),
             at: now,
         }),
         _ => None,

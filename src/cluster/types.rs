@@ -103,6 +103,10 @@ pub struct ClusterNodeSnapshot {
     /// an older node: it must not be sent the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_watch_sync: Option<bool>,
+    /// This build replicates the group roster and group follow list on the
+    /// openid route. Older nodes never receive those fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_group_watch_sync: Option<bool>,
     /// The B站 live book (`history::live_book`, analytics design §17): which
     /// `live_key` the shared room is in. Peer heartbeat only; stripped from
     /// `/api/cluster/status`. Older nodes neither send nor read it.

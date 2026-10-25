@@ -119,17 +119,19 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         qq.insert("appid_set".into(), json!(appid_set));
         qq.insert("app_id_hint".into(), json!(app_id_hint(&appid)));
     }
-    if let Some(entries) = config
-        .pointer_mut("/watch/channels")
-        .and_then(Value::as_array_mut)
-    {
-        for entry in entries {
-            if entry["kind"] == "configured" {
-                let unresolved = entry["name"]
-                    .as_str()
-                    .is_none_or(|name| !catalog.channels.contains_key(name));
-                if unresolved {
-                    entry["unresolved"] = json!(true);
+    for list in ["watch", "group_watch"] {
+        if let Some(entries) = config
+            .pointer_mut(&format!("/{list}/channels"))
+            .and_then(Value::as_array_mut)
+        {
+            for entry in entries {
+                if entry["kind"] == "configured" {
+                    let unresolved = entry["name"]
+                        .as_str()
+                        .is_none_or(|name| !catalog.channels.contains_key(name));
+                    if unresolved {
+                        entry["unresolved"] = json!(true);
+                    }
                 }
             }
         }
@@ -149,6 +151,10 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         view.extend(extra);
     }
     view["watch_revision"] = json!(settings.watch.revision);
+    view["group_watch_revision"] = json!(settings.group_watch.revision);
+    view["groups"] = json!(settings.groups.view());
+    view["group_roster_revision"] = json!(settings.groups.revision);
+    view["card_font"] = json!(notify::card_font::status(store));
     if view["openid_rebind"] == json!(true) {
         view["openid_set"] = json!(false);
     }
@@ -282,6 +288,9 @@ pub struct UpdateNotify {
     /// The `watch_revision` from GET. Required when `config.watch` is present.
     /// A stale value is 409 `watch_conflict`.
     pub base_watch_revision: Option<u64>,
+    /// The `group_watch_revision` from GET. Required when `config.group_watch`
+    /// is present. A stale value is 409 `group_watch_conflict`.
+    pub base_group_watch_revision: Option<u64>,
 }
 
 impl UpdateNotify {
@@ -410,20 +419,27 @@ pub(crate) fn updated_config(
         }
     }
     let watch_saved = patch.get("watch").is_some();
+    let group_saved = patch.get("group_watch").is_some();
     merge(&mut value, &patch);
-    let mut parsed: NotifyConfig = serde_json::from_value(value).map_err(|_| {
-        if watch_saved {
-            UpdateError::Watch(notify::config::WatchError::invalid())
-        } else {
-            UpdateError::Status(StatusCode::BAD_REQUEST, "通知设置格式无效".into())
-        }
-    })?;
+    let mut parsed: NotifyConfig =
+        serde_json::from_value(value).map_err(|_| match (watch_saved, group_saved) {
+            (_, true) => UpdateError::Watch(notify::config::WatchError::invalid_group()),
+            (true, false) => UpdateError::Watch(notify::config::WatchError::invalid()),
+            _ => UpdateError::Status(StatusCode::BAD_REQUEST, "通知设置格式无效".into()),
+        })?;
     parsed.qq.app_id = parsed.qq.app_id.trim().to_string();
     for channel in &mut parsed.watch.channels {
         channel.normalize();
     }
+    for channel in &mut parsed.group_watch.channels {
+        channel.normalize();
+    }
     notify::config::validate_watch(&parsed.watch, &catalog, &current.watch)
         .map_err(UpdateError::Watch)?;
+    if group_saved {
+        notify::config::validate_group_watch(&parsed.group_watch, &catalog, &current.group_watch)
+            .map_err(UpdateError::Watch)?;
+    }
     validate(&parsed).map_err(|message| UpdateError::Status(StatusCode::BAD_REQUEST, message))?;
     Ok(parsed)
 }
@@ -485,11 +501,21 @@ pub fn apply_update_with<G>(
 where
     G: FnOnce(&mut crate::storage::Transaction<'_>) -> std::io::Result<()> + Send + 'static,
 {
-    apply_with_watch(store, update, node_id, writer, credentials, None, after)
+    apply_with_watch(
+        store,
+        update,
+        node_id,
+        writer,
+        credentials,
+        None,
+        None,
+        after,
+    )
 }
 
 /// Same transaction as `apply_update_with`, plus a follow-list revision bump
 /// that patches only `watch` after the AppID write.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_with_watch<G>(
     store: &crate::storage::Store,
     update: &UpdateNotify,
@@ -497,6 +523,7 @@ pub(crate) fn apply_with_watch<G>(
     writer: &dyn Fn() -> Result<(), Refusal>,
     credentials: Option<store::CredentialsStep>,
     watch: Option<store::WatchStep>,
+    group_watch: Option<store::WatchStep>,
     after: G,
 ) -> Result<Value, UpdateError>
 where
@@ -577,6 +604,7 @@ where
         openid_write,
         credentials,
         watch,
+        group_watch,
         |_| Ok(()),
         after,
     )
@@ -653,7 +681,7 @@ fn refusal_data(error: notify::credentials::SaveError) -> Value {
     if let SaveError::Conflict { current } = error {
         data["current_generation"] = json!(current);
     }
-    if let SaveError::WatchConflict { current } = error {
+    if let SaveError::WatchConflict { current, .. } = error {
         data["current_revision"] = json!(current);
     }
     if let SaveError::HolderRefused { status } = error {
@@ -717,6 +745,7 @@ pub fn credential_part(
             .map(str::to_string),
         clear_appsecret: update.clear_app_secret,
         watch: None,
+        group_watch: None,
     };
     Ok(save.is_change().then_some(save))
 }
@@ -755,38 +784,48 @@ pub(crate) fn strip_credentials(update: &mut UpdateNotify) -> bool {
             .is_some_and(|openid| !openid.trim().is_empty())
 }
 
-/// The follow list in this PUT, already migrated and validated against this
-/// node's catalog. `None` when the body does not include `watch`.
+/// One follow list in this PUT, already migrated and validated against this
+/// node's catalog. `None` when the body does not include that list.
 pub(crate) fn watch_part(
     store: &crate::storage::Store,
     update: &UpdateNotify,
+    list: notify::watch_sync::List,
 ) -> Result<Option<notify::watch_sync::WatchSave>, UpdateError> {
+    use notify::watch_sync::List;
+    let member = list.member();
     let Some(patch) = update
         .config
         .as_ref()
-        .filter(|patch| patch.get("watch").is_some())
+        .filter(|patch| patch.get(member).is_some())
     else {
         return Ok(None);
     };
     let (current, _) = store::load_config(store).map_err(store_error)?;
     let desired = updated_config(store, &current, patch)?;
+    let watch = match list {
+        List::Private => desired.watch,
+        List::Group => desired.group_watch,
+    };
     Ok(Some(notify::watch_sync::WatchSave {
-        base_revision: update.base_watch_revision,
-        enabled: desired.watch.enabled,
-        channels: desired.watch.channels,
+        base_revision: match list {
+            List::Private => update.base_watch_revision,
+            List::Group => update.base_group_watch_revision,
+        },
+        enabled: watch.enabled,
+        channels: watch.channels,
     }))
 }
 
-/// Drop `watch` so a local preference write cannot replace the list the
-/// holder just committed. Returns whether a watch object was removed.
-pub(crate) fn strip_watch(update: &mut UpdateNotify) -> bool {
+/// Drop one follow list so a local preference write cannot replace a list the
+/// holder just committed. Returns whether the member was removed.
+pub(crate) fn strip_watch(update: &mut UpdateNotify, member: &str) -> bool {
     let Some(config) = update.config.as_mut() else {
         return false;
     };
     let Some(object) = config.as_object_mut() else {
         return false;
     };
-    let removed = object.remove("watch").is_some();
+    let removed = object.remove(member).is_some();
     if object.is_empty() {
         update.config = None;
     }
@@ -811,11 +850,12 @@ async fn current_holder(local: &str) -> notify::credentials::Holder {
 /// committed even though this step failed.
 pub(crate) async fn save_watch_after_forward(
     store: Arc<crate::storage::Store>,
+    list: notify::watch_sync::List,
     watch: notify::watch_sync::WatchSave,
     node: String,
 ) -> Result<bool, UpdateError> {
     let saved = tokio::task::spawn_blocking(move || {
-        notify::watch_sync::apply_save(&store, &watch, &node, crate::storage::now())
+        notify::watch_sync::apply_save(list, &store, &watch, &node, crate::storage::now())
     })
     .await
     .unwrap_or(Err(notify::credentials::SaveError::Store));
@@ -825,6 +865,15 @@ pub(crate) async fn save_watch_after_forward(
             UpdateError::Credentials(error),
         ))),
     }
+}
+
+/// 400 for a group list save without `base_group_watch_revision`.
+fn group_watch_base_required() -> Response {
+    reply(
+        StatusCode::BAD_REQUEST,
+        Some(json!({"code":"group_watch_base_required","outcome":"not_sent"})),
+        "缺少 base_group_watch_revision",
+    )
 }
 
 pub(crate) async fn update_notify(
@@ -863,7 +912,14 @@ pub(crate) async fn update_notify(
             return reply(io_status(&error), None, error.to_string());
         }
     };
-    let watch = match watch_part(&store, &update) {
+    let watch = match watch_part(&store, &update, notify::watch_sync::List::Private) {
+        Ok(part) => part,
+        Err(error) => {
+            update.wipe();
+            return error.into_response();
+        }
+    };
+    let group_watch = match watch_part(&store, &update, notify::watch_sync::List::Group) {
         Ok(part) => part,
         Err(error) => {
             update.wipe();
@@ -877,23 +933,45 @@ pub(crate) async fn update_notify(
         update.wipe();
         return credentials_refused(notify::credentials::SaveError::WatchBaseRequired);
     }
+    if group_watch
+        .as_ref()
+        .is_some_and(|save| save.base_revision.is_none())
+    {
+        update.wipe();
+        return group_watch_base_required();
+    }
+    // The holder, or the local step, writes a list. Leaving it in the
+    // preference patch would not bump the revision and could replace a list
+    // just pulled back.
     if watch.is_some() {
-        // The holder, or the local watch step, writes the list. Leaving it in
-        // the preference patch would not bump the revision and could replace
-        // a list just pulled back.
-        strip_watch(&mut update);
+        strip_watch(&mut update, "watch");
+    }
+    if group_watch.is_some() {
+        strip_watch(&mut update, "group_watch");
     }
     let mut credentials_pushed = false;
     let mut local_credentials: Option<store::CredentialsStep> = None;
     let mut local_watch: Option<store::WatchStep> = None;
+    let mut local_group_watch: Option<store::WatchStep> = None;
     let holder = current_holder(&node_id).await;
     let link = notify::openid_sync::SignedLink::new(Arc::clone(&store), node_id.clone());
     let forward_watch = match &holder {
         notify::credentials::Holder::Peer(peer) if link.watch_sync(peer) => watch.clone(),
         _ => None,
     };
+    let forward_group = match &holder {
+        notify::credentials::Holder::Peer(peer) if link.group_watch_sync(peer) => {
+            group_watch.clone()
+        }
+        _ => None,
+    };
     let watch_locally = if forward_watch.is_some() { None } else { watch };
-    if credentials.is_some() || forward_watch.is_some() {
+    let group_locally = if forward_group.is_some() {
+        None
+    } else {
+        group_watch
+    };
+    if credentials.is_some() || forward_watch.is_some() || forward_group.is_some() {
         if let Some(save) = credentials.as_ref() {
             if let Err(error) = notify::credentials::validate_save(save) {
                 update.wipe();
@@ -913,7 +991,20 @@ pub(crate) async fn update_notify(
                     credentials_pushed = true;
                 }
                 if let Some(watch) = watch_locally {
-                    local_watch = Some((watch, node_id.clone(), crate::storage::now()));
+                    local_watch = Some((
+                        notify::watch_sync::List::Private,
+                        watch,
+                        node_id.clone(),
+                        crate::storage::now(),
+                    ));
+                }
+                if let Some(watch) = group_locally {
+                    local_group_watch = Some((
+                        notify::watch_sync::List::Group,
+                        watch,
+                        node_id.clone(),
+                        crate::storage::now(),
+                    ));
                 }
             }
             notify::credentials::Holder::Peer(peer) => {
@@ -921,6 +1012,7 @@ pub(crate) async fn update_notify(
                 // commits. Only credential-only revision bumps may rebase.
                 let mut save = credentials.unwrap_or_default();
                 save.watch = forward_watch;
+                save.group_watch = forward_group;
                 let check_store = Arc::clone(&store);
                 let check_node = node_id.clone();
                 let check_peer = peer.clone();
@@ -982,22 +1074,52 @@ pub(crate) async fn update_notify(
                 }
                 // Holder has no watch_sync: commit here and push to members
                 // that do. The credential commit on the holder already stands.
-                if let Some(watch) = watch_locally {
-                    match save_watch_after_forward(Arc::clone(&store), watch, node_id).await {
-                        Ok(true) => notify::openid_sync::spawn_push(push_store, push_node),
-                        Ok(false) => {}
+                let mut pushed = false;
+                for (list, watch) in [
+                    (notify::watch_sync::List::Private, watch_locally),
+                    (notify::watch_sync::List::Group, group_locally),
+                ] {
+                    let Some(watch) = watch else { continue };
+                    match save_watch_after_forward(Arc::clone(&store), list, watch, node_id.clone())
+                        .await
+                    {
+                        Ok(changed) => pushed |= changed,
                         Err(error) => return error.into_response(),
                     }
+                }
+                if pushed {
+                    notify::openid_sync::spawn_push(push_store, push_node);
                 }
                 return completed.into_response(cleared);
             }
         }
-    } else if let Some(watch) = watch_locally {
-        local_watch = Some((watch, node_id.clone(), crate::storage::now()));
+    } else {
+        if let Some(watch) = watch_locally {
+            local_watch = Some((
+                notify::watch_sync::List::Private,
+                watch,
+                node_id.clone(),
+                crate::storage::now(),
+            ));
+        }
+        if let Some(watch) = group_locally {
+            local_group_watch = Some((
+                notify::watch_sync::List::Group,
+                watch,
+                node_id.clone(),
+                crate::storage::now(),
+            ));
+        }
     }
+    let meta_before = |list| notify::watch_sync::load_meta(list, &store).ok();
     let watch_before = local_watch
-        .as_ref()
-        .and(notify::watch_sync::load_meta(&store).ok());
+        .is_some()
+        .then(|| meta_before(notify::watch_sync::List::Private))
+        .flatten();
+    let group_before = local_group_watch
+        .is_some()
+        .then(|| meta_before(notify::watch_sync::List::Group))
+        .flatten();
     let result = tokio::task::spawn_blocking(move || {
         let result = apply_with_watch(
             &store,
@@ -1006,6 +1128,7 @@ pub(crate) async fn update_notify(
             &|| notify::check_writer("修改管理员 openid"),
             local_credentials,
             local_watch,
+            local_group_watch,
             |_| Ok(()),
         );
         update.wipe();
@@ -1022,11 +1145,15 @@ pub(crate) async fn update_notify(
     match result {
         Ok(view) => {
             let _ = notify::send_command(Command::Reload);
-            let watch_changed = watch_before.is_some_and(|before| {
-                notify::watch_sync::load_meta(&push_store)
-                    .is_ok_and(|meta| meta.revision != before.revision)
-            });
-            if openid_changed || credentials_pushed || watch_changed {
+            let list_changed = |list, before: Option<notify::watch_sync::WatchMeta>| {
+                before.is_some_and(|before| {
+                    notify::watch_sync::load_meta(list, &push_store)
+                        .is_ok_and(|meta| meta.revision != before.revision)
+                })
+            };
+            let watch_changed = list_changed(notify::watch_sync::List::Private, watch_before);
+            let group_changed = list_changed(notify::watch_sync::List::Group, group_before);
+            if openid_changed || credentials_pushed || watch_changed || group_changed {
                 // 1b / F: the new set goes to every current member.
                 notify::openid_sync::spawn_push(push_store, push_node);
             }
@@ -1218,15 +1345,34 @@ pub(crate) async fn peer_openid_pull(
         notify::openid_sync::peer_supports_watch(&from),
         watch_flag,
     );
+    let group_flag = headers
+        .get(crate::cluster::peer_auth::NOTIFY_GROUP_WATCH_SYNC_HEADER)
+        .and_then(|value| value.to_str().ok());
+    let group_watch_sync = notify::openid_sync::pull_sends_group_watch(
+        notify::openid_sync::peer_supports_group_watch(&from),
+        group_flag,
+    );
     let local = local_node_id().await;
     let result = tokio::task::spawn_blocking(move || {
         // A list saved before this build has revision 0. Seed it before the
         // copy is built so a joining node receives it without another save.
         if !local.is_empty() {
-            notify::watch_sync::seed_if_needed(&store, &local, crate::storage::now())
-                .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
+            for list in [
+                notify::watch_sync::List::Private,
+                notify::watch_sync::List::Group,
+            ] {
+                notify::watch_sync::seed_if_needed(list, &store, &local, crate::storage::now())
+                    .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
+            }
         }
-        notify::openid_sync::serve_pull(&store, &from, &members, credentials_sync, watch_sync)
+        notify::openid_sync::serve_pull(
+            &store,
+            &from,
+            &members,
+            credentials_sync,
+            watch_sync,
+            group_watch_sync,
+        )
     })
     .await
     .unwrap_or(Err(notify::openid_sync::ServeRefusal::Store));
@@ -1499,6 +1645,161 @@ pub(crate) async fn notify_cancel_bind(
     match notify::send_command(Command::CancelBind) {
         Ok(()) => reply(StatusCode::OK, None, "已取消绑定"),
         Err(message) => reply(StatusCode::SERVICE_UNAVAILABLE, None, message),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct GroupsUpdate {
+    /// The roster revision the panel loaded.
+    pub revision: u64,
+    #[serde(default)]
+    pub enabled: Vec<GroupToggle>,
+    /// Optional panel rename; empty or missing leaves it alone, an empty
+    /// string clears it back to `群 {local_id}`.
+    pub name: Option<GroupNameUpdate>,
+}
+
+#[derive(Deserialize)]
+pub struct GroupToggle {
+    pub local_id: u32,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct GroupNameUpdate {
+    pub local_id: u32,
+    pub name: String,
+}
+
+/// `PUT /api/notify/groups`: the per-group ticks, nothing else. Discovered
+/// groups always start unticked, so this only ever flips `enabled`.
+pub(crate) async fn update_notify_groups(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<GroupsUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let node_id = local_node_id().await;
+    let before = notify::groups::load(&store)
+        .ok()
+        .map(|roster| roster.revision);
+    let toggles: Vec<(u32, bool)> = body
+        .enabled
+        .iter()
+        .map(|toggle| (toggle.local_id, toggle.enabled))
+        .collect();
+    let revision = body.revision;
+    let rename = body.name.map(|name| {
+        (
+            name.local_id,
+            Some(name.name).filter(|name| !name.is_empty()),
+        )
+    });
+    let save_store = Arc::clone(&store);
+    let save_node = node_id.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        notify::groups::save_changes(
+            &save_store,
+            revision,
+            &toggles,
+            rename,
+            &save_node,
+            crate::storage::now(),
+        )
+    })
+    .await;
+    match saved {
+        Ok(Ok(roster)) => {
+            if before != Some(roster.revision) {
+                let _ = notify::send_command(Command::Reload);
+                notify::openid_sync::spawn_push(Arc::clone(&store), node_id.clone());
+            }
+            reply(
+                StatusCode::OK,
+                Some(json!({"revision": roster.revision, "groups": roster.view()})),
+                "群关注设置已保存",
+            )
+        }
+        Ok(Err(notify::groups::SaveError::Conflict { current })) => reply(
+            StatusCode::CONFLICT,
+            Some(json!({"code": "group_roster_conflict", "current_revision": current})),
+            "群列表已被其他节点修改，请刷新后重试",
+        ),
+        Ok(Err(notify::groups::SaveError::Invalid)) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code": "group_roster_invalid"})),
+            "群列表不合法",
+        ),
+        _ => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(json!({"code": "group_roster_store"})),
+            "群列表保存失败",
+        ),
+    }
+}
+
+/// `PUT /api/notify/fonts`: download the checked fonts (if needed) and use
+/// them for the 「查询」 card. Long request: a few fonts are a few tens of MB.
+pub(crate) async fn update_card_fonts(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<notify::card_font::FontsUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let http = match reqwest::Client::builder()
+        .user_agent(concat!("bilistream/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+    {
+        Ok(http) => http,
+        Err(error) => {
+            return reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(json!({"code": "card_font_http"})),
+                format!("无法创建下载客户端：{error}"),
+            )
+        }
+    };
+    let active = body.active;
+    let custom_url = body.custom_url;
+    // Browser/tunnel disconnect must not abort the write: a retry then finds
+    // the file already on disk, same idea as config persistence.
+    match tokio::spawn(async move {
+        notify::card_font::apply(&http, &store, &active, custom_url.as_deref()).await
+    })
+    .await
+    {
+        Ok(Ok(status)) => reply(
+            StatusCode::OK,
+            Some(json!({"card_font": status})),
+            "查询图字体已更新",
+        ),
+        Ok(Err(error)) => reply(
+            error.status,
+            Some(json!({"code": error.code})),
+            error.message,
+        ),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(json!({"code": "card_font_store"})),
+            "字体安装中断",
+        ),
     }
 }
 
@@ -2112,5 +2413,27 @@ mod tests {
         // Non-503 replies are unchanged.
         let (_, json) = body(reply(StatusCode::OK, None, "")).await;
         assert!(json["data"].is_null());
+    }
+
+    #[test]
+    fn the_settings_view_lists_the_font_catalog() {
+        let (_root, store) = temp_store();
+        let view = settings_view_for_tests(&store).unwrap();
+        let fonts = view["card_font"]["fonts"].as_array().unwrap();
+        assert_eq!(fonts.len(), 6);
+        assert!(fonts.iter().any(|font| font["id"] == "marker_gothic"));
+        assert!(fonts.iter().any(|font| font["id"] == "custom"));
+        assert_eq!(view["card_font"]["active"], json!([]));
+    }
+
+    #[test]
+    fn the_settings_view_never_returns_a_group_openid() {
+        let (_root, store) = temp_store();
+        let openid = "SAMPLE0GROUP0OPENID0VALUE0";
+        notify::groups::discovered(&store, openid, 100, "node-a").unwrap();
+        let view = settings_view_for_tests(&store).unwrap();
+        assert_eq!(view["groups"].as_array().unwrap().len(), 1);
+        assert!(!view.to_string().contains(openid));
+        assert_eq!(view["groups"][0]["name"], Value::Null);
     }
 }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  bindView, configToForm, errorCopy, formToPatch, formatCountdown, formatUtc8, selectState, validateForm,
+  bindView, cardFontApplyError, configToForm, errorCopy, formToPatch, formatCountdown, formatUtc8, saveBody, selectState, validateForm,
 } from '../src/js/notify-state.js';
 
 const full = {
@@ -110,6 +110,25 @@ test('watch list: identity, validation, add/remove and patch', () => {
   assert.deepEqual(patch.watch, { enabled: true, channels: [{ kind: 'configured', name: '副频道' }] });
   assert.equal(patch.commands_enabled, undefined);
   assert.deepEqual(formToPatch({ ...base, commands_enabled: false }, base), { commands_enabled: false });
+});
+
+test('group watch keeps its own draft, base revision and conflict code', () => {
+  const base = configToForm({ watch: { enabled: false, channels: [] }, group_watch: { enabled: false, channels: [] } });
+  const next = {
+    ...base,
+    group_watch_enabled: true,
+    group_watch_channels: JSON.stringify([{ kind: 'configured', name: '副频道' }]),
+  };
+  const patch = formToPatch(next, base);
+  assert.deepEqual(patch.group_watch, { enabled: true, channels: [{ kind: 'configured', name: '副频道' }] });
+  assert.equal(patch.watch, undefined, 'the private draft is untouched');
+  const body = saveBody({ revision: 7, watch_revision: 3, group_watch_revision: 11 }, patch);
+  assert.equal(body.base_watch_revision, undefined);
+  assert.equal(body.base_group_watch_revision, 11);
+  assert.equal(notifyRefusal({ body: { data: { code: 'group_watch_conflict' } } }).kind, 'credentials_conflict');
+  const unknown = notifyRefusal({ body: { data: { code: 'group_watch_unknown_channel' } } }, null, { route: 'config' });
+  assert.equal(unknown.kind, 'watch');
+  assert.equal(unknown.banner.action.target, 'refresh');
 });
 test('eligible senders share the same connection states and neutral wording', () => {
   const settings = { appsecret_set: true, openid_set: true, config: { enabled: true, qq: { appid_set: true, app_id_hint: '1' } } };
@@ -390,6 +409,34 @@ test('R1: writer refusals are only dropped against status fetched after the refu
   assert.equal(liveRefusal(err({ code: 'not_owner', owner: 'osaka-2' }), 'openid', local, false).kind, 'not_owner', 'stale local status keeps the banner');
   assert.equal(liveRefusal(err({ code: 'no_writer' }), 'openid', local, false).kind, 'no_writer');
   assert.equal(liveRefusal(err({ code: 'not_owner', owner: 'osaka-2' }), 'openid', local, true), null, 'fresh local status drops it');
+});
+
+test('font apply uses setButtonLoading(button, icon, loading) like other notify mutations', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/js/notify.js', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('async function applyCardFonts'), src.indexOf('function startGroupRename'));
+  assert.match(body, /setButtonLoading\(button, null, true\)/,
+    'loading state is (button, icon, on), not a swapped boolean that has no classList');
+  assert.match(body, /setButtonLoading\(button, null, false\)/,
+    'the finally path restores the same argument order');
+});
+
+test('watch and font lists fill columns from the panel width, not the viewport', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(css, /notify-watch-list,\s*\n\.notify-settings \.notify-watch-results,\s*\n\.notify-settings \.notify-font-list \{[\s\S]*?grid-template-columns: repeat\(auto-fill, minmax\(min\(18rem, 100%\), 1fr\)\)/,
+    'chips and fonts share one auto-fill grid so a wide panel does not stretch one row');
+  assert.doesNotMatch(css, /@media \(max-width: 900px\) \{[\s\S]*?\.notify-watch-list/,
+    '900px viewport no longer collapses the watch list to one stretched column');
+  assert.match(html, /class="settings-help-text notify-font-status"/,
+    'apply-row status is a flex item, not the default block help text');
+});
+
+test('empty font apply is refused when the server has no CJK font', () => {
+  assert.equal(cardFontApplyError([], false), '服务器没有中文字体，请勾选至少一个字体并下载');
+  assert.equal(cardFontApplyError([], true), '');
+  assert.equal(cardFontApplyError(['marker_gothic'], false), '');
 });
 
 test('R2: a successful 自动获取 POST clears an earlier refusal', async () => {

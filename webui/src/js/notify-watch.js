@@ -6,6 +6,14 @@ export const WATCH_MAX = 50;
 const platforms = Object.keys(WATCH_PLATFORMS);
 const text = value => String(value ?? '').trim();
 
+/// What the group list shows. The panel rename wins; otherwise the real name
+/// from the whitelisted info endpoint; otherwise the stable local label.
+export function groupLabel(group) {
+  const name = typeof group?.name === 'string' ? group.name.trim() : '';
+  if (name) return name;
+  return group?.local_id ? `群 ${group.local_id}` : '群';
+}
+
 export function watchKey(channel) {
   if (channel?.kind === 'configured' || channel?.kind === 'manual') return `${channel.kind}:${text(channel.name)}`;
   const id = text(channel?.channel_id);
@@ -77,10 +85,10 @@ export function toggleWatchCandidate(list, candidate, selected) {
 // Defensive boundary for a page whose data changed while a draft was open:
 // a retained historical entry may stay or be removed, but a new save cannot
 // create or edit one.
-export function watchForSave(list, settings) {
+export function watchForSave(list, settings, member = 'watch') {
   const catalog = watchCatalog(settings);
   const entries = normalizeWatch(list);
-  const saved = new Set(normalizeWatch(settings?.config?.watch?.channels).map(c => JSON.stringify(c)));
+  const saved = new Set(normalizeWatch(settings?.config?.[member]?.channels).map(c => JSON.stringify(c)));
   const retained = entry => saved.has(JSON.stringify(entry));
   {
     for (const entry of entries) {
@@ -142,12 +150,15 @@ export function watchRefusal(error) {
     watch_duplicate: '该频道或直播账号已在关注列表中。',
     watch_too_many: '关注列表最多 50 项，请先移除不需要的频道。',
     watch_unknown_channel: '频道管理中找不到这个频道，请刷新后重新选择。',
-  }[code] || (code === 'invalid_field' && String(field || '').startsWith('watch') ? '关注列表只能选择已配置的频道，旧关注项仅可保留或移除。' : '');
+    group_watch_unknown_channel: '频道管理中找不到这个频道，请刷新后重新选择。',
+    group_watch_duplicate: '该频道已在群关注列表中。',
+    group_watch_too_many: '群关注列表最多 50 项，请先移除不需要的频道。',
+  }[code] || (code === 'invalid_field' && /^(group_)?watch/.test(String(field || '')) ? '关注列表只能选择已配置的频道，旧关注项仅可保留或移除。' : '');
   if (!copy) return null;
   // Designer B1: only watch_too_many names a recovery target (the first 移除);
   // the other watch refusals leave focus on the banner.
-  return { kind: 'watch', ...(code === 'watch_too_many' ? { focus: 'watch-remove' } : {}), banner: {
+  return { kind: 'watch', ...(['watch_too_many', 'group_watch_too_many'].includes(code) ? { focus: 'watch-remove' } : {}), banner: {
     lead: copy, text: '', tone: 'warn',
-    ...(code === 'watch_unknown_channel' ? { action: { label: '刷新', target: 'refresh' } } : {}),
+    ...(['watch_unknown_channel', 'group_watch_unknown_channel'].includes(code) ? { action: { label: '刷新', target: 'refresh' } } : {}),
   } };
 }

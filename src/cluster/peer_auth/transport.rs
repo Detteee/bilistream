@@ -17,6 +17,10 @@ pub const PAIRING_ROUTE: &str = "/api/cluster/v1/pairing/reserve";
 /// `watch_sync`, but a restart pull often leaves before that round trip.
 /// Older peers do not send this header, so they are not given the field.
 pub const NOTIFY_WATCH_SYNC_HEADER: &str = "x-bilistream-watch-sync";
+/// Same idea for the group roster and group follow list. A separate header so
+/// a pre-group build (which sends the watch header) is never handed fields it
+/// refuses.
+pub const NOTIFY_GROUP_WATCH_SYNC_HEADER: &str = "x-bilistream-group-watch-sync";
 pub const NOTIFY_OPENID_PATH: &str = "/api/cluster/v1/notify/openid";
 /// Addendum F: a member forwards a credential / follow-list save to the
 /// gateway holder. Its own POST path: signed routes are GET or POST only
@@ -243,7 +247,9 @@ impl PeerClient {
                 .header(header::AUTHORIZATION, signed.authorization.clone())
                 .header(header::CONTENT_TYPE, "application/json");
             if route.method == "GET" && route.path == NOTIFY_OPENID_PATH {
-                request = request.header(NOTIFY_WATCH_SYNC_HEADER, "1");
+                request = request
+                    .header(NOTIFY_WATCH_SYNC_HEADER, "1")
+                    .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1");
             }
             let response = request
                 .body(body.clone())

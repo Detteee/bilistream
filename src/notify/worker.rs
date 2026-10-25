@@ -11,6 +11,7 @@ use super::commands;
 use super::config::NotifyConfig;
 use super::event::{AlertEvent, EventKind, ItemExtra, Phase};
 use super::format::{self, RenderContext};
+use super::group_send;
 use super::ledger::{mask_reason, NotifyLedger};
 use super::live::{self, LiveWatch};
 use super::observer::{self, ClusterDigest};
@@ -56,6 +57,53 @@ const FAILOVER_LATCH_SECS: u64 = 3600;
 const MAX_HELD: usize = 10;
 const SUPERVISOR_BACKOFF_MIN: Duration = Duration::from_secs(5);
 const SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+/// A group's 「查询」 budget: at most one reply every 3 s and 20 an hour.
+const GROUP_QUERY_MIN_SECS: u64 = 3;
+const GROUP_QUERY_PER_HOUR: u32 = 20;
+/// The whitelisted group-info call is attempted at most this often per group.
+const GROUP_NAME_RETRY_SECS: u64 = 3600;
+
+#[derive(Clone, Copy)]
+enum GroupChange {
+    Discovered,
+    Left,
+    Rejected,
+}
+
+/// `查询` / `/查询` / `%查询`, whitespace ignored.
+fn is_group_query(content: &str) -> bool {
+    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+    let text = compact
+        .strip_prefix('/')
+        .or_else(|| compact.strip_prefix('%'))
+        .unwrap_or(&compact);
+    text == "查询"
+}
+
+#[derive(Debug, Default)]
+struct GroupQuery {
+    window_start: u64,
+    count: u32,
+    last_at: u64,
+}
+
+impl GroupQuery {
+    fn allow(&mut self, now: u64) -> bool {
+        if now.saturating_sub(self.window_start) >= 3600 {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if now.saturating_sub(self.last_at) < GROUP_QUERY_MIN_SECS
+            || self.count >= GROUP_QUERY_PER_HOUR
+        {
+            return false;
+        }
+        self.count += 1;
+        self.last_at = now;
+        true
+    }
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -273,6 +321,14 @@ pub struct Worker {
     watch_index: watch_index::WatchIndex,
     live_now: Vec<live::LiveObservation>,
     watch_channels: Vec<live::ResolvedWatchChannel>,
+    /// Group fan-out detection (its own absence clock, keyed per group).
+    group_live: LiveWatch,
+    roster: super::groups::Roster,
+    /// Per-group query rate limits: 3 s apart and 20 per hour.
+    group_queries: HashMap<String, GroupQuery>,
+    /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without
+    /// a name is not probed on every gateway event.
+    name_attempts: HashMap<u32, u64>,
     limiter: commands::Limiter,
     was_membership_blocked: bool,
     /// 1b: `(membership revision, writer is local)` at the last openid pull.
@@ -484,6 +540,7 @@ impl Worker {
         let now = now_secs();
         persisted.ledger.clamp_future(now);
         persisted.ledger.local = node_id.clone();
+        super::card_font::adopt(&store);
         let mut worker = Self {
             store,
             http: reqwest::Client::new(),
@@ -535,6 +592,10 @@ impl Worker {
             watch_index: watch_index::WatchIndex::default(),
             live_now: Vec::new(),
             watch_channels: Vec::new(),
+            group_live: LiveWatch::default(),
+            roster: super::groups::Roster::default(),
+            group_queries: HashMap::new(),
+            name_attempts: HashMap::new(),
             limiter: commands::Limiter::default(),
             was_membership_blocked: false,
             pull_key: None,
@@ -619,10 +680,15 @@ impl Worker {
         ) {
             tracing::warn!("QQ 通知凭据同步初始化失败 ({:?})", error.kind());
         }
-        if let Err(error) =
-            super::watch_sync::seed_if_needed(&self.store, &self.node_id, now_secs())
-        {
-            tracing::warn!("QQ 通知关注列表同步初始化失败 ({:?})", error.kind());
+        for list in [
+            super::watch_sync::List::Private,
+            super::watch_sync::List::Group,
+        ] {
+            if let Err(error) =
+                super::watch_sync::seed_if_needed(list, &self.store, &self.node_id, now_secs())
+            {
+                tracing::warn!("QQ 通知关注列表同步初始化失败 ({:?})", error.kind());
+            }
         }
         match store::load_settings(&self.store) {
             Ok(snapshot) => self.apply_settings_snapshot(snapshot),
@@ -641,6 +707,7 @@ impl Worker {
         }
         let (cfg, revision) = snapshot.config;
         let (secret, secret_revision) = snapshot.secret;
+        self.roster = snapshot.groups;
         let mut openid = snapshot.openid;
         // Any save of the settings or the secret clears `bad_credentials`
         // (contract: "clears on the next successful READY or on a save").
@@ -718,6 +785,64 @@ impl Worker {
                 self.dirty = true;
             }
             self.settings_fp = fingerprint;
+        }
+        self.fetch_group_names(now_secs());
+    }
+
+    /// Ask the whitelisted info endpoint for a missing display name. One
+    /// request per group per `GROUP_NAME_RETRY_SECS`, off the tick.
+    fn fetch_group_names(&mut self, now: u64) {
+        let missing: Vec<(u32, String)> = self
+            .roster
+            .groups
+            .iter()
+            .filter(|entry| entry.name.is_none() && !entry.openid.is_empty())
+            .filter(|entry| {
+                now.saturating_sub(
+                    self.name_attempts
+                        .get(&entry.local_id)
+                        .copied()
+                        .unwrap_or(0),
+                ) >= GROUP_NAME_RETRY_SECS
+            })
+            .map(|entry| (entry.local_id, entry.openid.clone()))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let node = self.node_id.clone();
+        for (local_id, openid) in missing {
+            self.name_attempts.insert(local_id, now);
+            let sender = sender.clone();
+            let store = Arc::clone(&store);
+            let node = node.clone();
+            tokio::spawn(async move {
+                let Some(token) = group_send::token(&sender).await else {
+                    return;
+                };
+                let info =
+                    super::qq::api::group_info(&sender.http, &sender.api_base, &token, &openid)
+                        .await;
+                let Some(name) = info.name else {
+                    tracing::debug!(
+                        "QQ 群名未取到 (http {}, code {:?})",
+                        info.result.http_status,
+                        info.result.code
+                    );
+                    return;
+                };
+                match super::groups::set_auto_name(&store, local_id, &name, &node, now_secs()) {
+                    Ok(true) => {
+                        let _ = super::send_command(Command::Reload);
+                    }
+                    Ok(false) => {}
+                    Err(error) => tracing::debug!("QQ 群名保存失败 ({:?})", error.kind()),
+                }
+            });
         }
     }
 
@@ -1537,6 +1662,163 @@ impl Worker {
         if self.ledger.incidents != before {
             self.dirty = true;
         }
+        if can_send {
+            self.announce_groups(now, &seen);
+        }
+    }
+
+    /// Fan the opening notices out to every checked group. Marks and quota
+    /// are recorded here, before the task runs, so a failed send is not
+    /// retried in a loop; the send itself never blocks this tick.
+    fn announce_groups(&mut self, now: u64, seen: &[live::LiveObservation]) {
+        let groups: Vec<(u32, String)> = self
+            .roster
+            .targets()
+            .into_iter()
+            .map(|(local_id, openid)| (local_id, openid.to_string()))
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        let Ok(catalog) = super::config::WatchCatalog::load(&self.store) else {
+            return;
+        };
+        let channels = live::resolve_watch(&self.cfg.group_watch, &catalog);
+        if channels.is_empty() {
+            return;
+        }
+        if self.secret.is_none() {
+            return;
+        }
+        let refs: Vec<(u32, &str)> = groups
+            .iter()
+            .map(|(local_id, openid)| (*local_id, openid.as_str()))
+            .collect();
+        let tick = self.group_live.group_live(
+            now,
+            self.cfg.group_watch.enabled,
+            &refs,
+            &channels,
+            seen,
+            &mut self.ledger,
+            true,
+        );
+        if tick.resolved {
+            self.dirty = true;
+        }
+        let mut pending: Vec<(String, group_send::LiveNotice)> = Vec::new();
+        for (local_id, key, info) in tick.events {
+            if !self.ledger.active_budget_left(now) || self.ledger.modes.active_unavailable(now) {
+                tracing::debug!("QQ 群开播通知额度不足，其余群本轮不再发送");
+                break;
+            }
+            let Some(openid) = groups
+                .iter()
+                .find(|(id, _)| *id == local_id)
+                .map(|(_, openid)| openid.clone())
+            else {
+                continue;
+            };
+            self.ledger.record_notified(&key, now);
+            self.ledger.record_active(now);
+            self.dirty = true;
+            pending.push((
+                openid,
+                group_send::LiveNotice {
+                    name: info.name,
+                    platforms: info.platforms,
+                    title: info.title,
+                },
+            ));
+        }
+        if pending.is_empty() {
+            return;
+        }
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let mut notices: Vec<(group_send::LiveNotice, Vec<String>)> = Vec::new();
+            for (openid, notice) in pending {
+                match notices
+                    .iter_mut()
+                    .find(|(queued, _)| queued.name == notice.name)
+                {
+                    Some((_, targets)) => targets.push(openid),
+                    None => notices.push((notice, vec![openid])),
+                }
+            }
+            for (notice, targets) in notices {
+                group_send::send_live(&sender, &targets, notice).await;
+            }
+        });
+    }
+
+    fn group_sender(&self) -> Option<group_send::Sender> {
+        Some(group_send::Sender {
+            http: self.http.clone(),
+            tokens: Arc::clone(&self.tokens),
+            app_id: self.cfg.qq.app_id.clone(),
+            secret: self.secret.clone()?,
+            api_base: self.cfg.qq.api_base.clone(),
+            token_url: self.cfg.qq.token_url.clone(),
+        })
+    }
+
+    /// A checked, still-present group for this openid.
+    fn roster_target(&self, openid: &str) -> Option<(u32, String)> {
+        self.roster
+            .targets()
+            .into_iter()
+            .find(|(_, target)| *target == openid)
+            .map(|(local_id, target)| (local_id, target.to_string()))
+    }
+
+    /// Record what the gateway just told us about a group. Roster writes are
+    /// small and this path is rare; failures only log.
+    fn note_group(&mut self, openid: &str, now: u64, change: GroupChange) {
+        let result = match change {
+            GroupChange::Discovered => {
+                super::groups::discovered(&self.store, openid, now, &self.node_id)
+            }
+            GroupChange::Left => super::groups::left(&self.store, openid, now, &self.node_id),
+            GroupChange::Rejected => {
+                super::groups::rejected(&self.store, openid, now, &self.node_id)
+            }
+        };
+        match result.and_then(|_| super::groups::load(&self.store)) {
+            Ok(roster) => self.roster = roster,
+            Err(error) => tracing::debug!("QQ 群名册更新失败 ({:?})", error.kind()),
+        }
+        if matches!(change, GroupChange::Discovered) {
+            self.fetch_group_names(now);
+        }
+    }
+
+    /// 「查询」 from a checked group: one passive reply, rate limited per group.
+    fn answer_group_query(&mut self, openid: &str, msg_id: &str, content: &str, now: u64) {
+        if !self.cfg.enabled || !self.gateway_owner || !is_group_query(content) {
+            return;
+        }
+        let Some((_local_id, target)) = self.roster_target(openid) else {
+            return;
+        };
+        if !self
+            .group_queries
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now)
+        {
+            tracing::debug!("QQ 群查询过于频繁，已忽略");
+            return;
+        }
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let msg_id = msg_id.to_string();
+        tokio::spawn(async move {
+            group_send::answer_query(&sender, &target, &msg_id).await;
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1847,6 +2129,8 @@ impl Worker {
                         // Only a read-only command gets an answer.
                         if let Some(cmd) = commands::parse(&content) {
                             self.answer_command(cmd, now).await;
+                        } else if commands::parse_query(&content) {
+                            self.answer_private_query(now).await;
                         }
                         // A new passive window: pending 开播/下播 go out now.
                         self.deliver_live(now).await;
@@ -1855,6 +2139,24 @@ impl Worker {
                     }
                 }
             },
+            GatewayEvent::GroupJoined { openid, at } => {
+                self.note_group(&openid, at, GroupChange::Discovered);
+            }
+            GatewayEvent::GroupLeft { openid, at } => {
+                self.note_group(&openid, at, GroupChange::Left);
+            }
+            GatewayEvent::GroupRejected { openid, at } => {
+                self.note_group(&openid, at, GroupChange::Rejected);
+            }
+            GatewayEvent::GroupAt {
+                openid,
+                msg_id,
+                content,
+                at,
+            } => {
+                self.note_group(&openid, at, GroupChange::Discovered);
+                self.answer_group_query(&openid, &msg_id, &content, at);
+            }
             GatewayEvent::FriendAdd {
                 openid,
                 event_id,
@@ -1960,6 +2262,55 @@ impl Worker {
                 membership_paused: self.was_membership_blocked,
             },
         );
+        self.send_private_reply(&target, &text, format!("notify.command:{cmd:?}"), now)
+            .await;
+    }
+
+    /// The private form of the group 「查询」: the same compact live/upcoming
+    /// list, answered through the passive window the admin just opened.
+    async fn answer_private_query(&mut self, now: u64) {
+        if !self.cfg.enabled || !self.cfg.commands_enabled || !self.gateway_owner {
+            tracing::debug!("QQ 查询未启用或本节点不是网关节点，已忽略");
+            return;
+        }
+        if !self.limiter.allow(now) {
+            tracing::debug!("QQ 查询回复过于频繁，已忽略");
+            return;
+        }
+        let Some(target) = self.passive.clone().filter(|target| target.usable(now)) else {
+            return;
+        };
+        let text = match crate::webui::public::streams::query_streams().await {
+            Ok(query) => {
+                let live = query
+                    .streams
+                    .iter()
+                    .filter(|stream| !stream.is_placeholder && stream.status == "live")
+                    .count();
+                let upcoming = query
+                    .streams
+                    .iter()
+                    .filter(|stream| !stream.is_placeholder && stream.status != "live")
+                    .count();
+                if live + upcoming == 0 {
+                    "当前没有直播或预告".to_string()
+                } else {
+                    super::group_send::text_reply(&query.streams)
+                }
+            }
+            Err(()) => "直播列表暂时不可用".to_string(),
+        };
+        self.send_private_reply(&target, &text, "notify.command:Query".to_string(), now)
+            .await;
+    }
+
+    async fn send_private_reply(
+        &mut self,
+        target: &PassiveTarget,
+        text: &str,
+        key: String,
+        now: u64,
+    ) {
         let Some(sink) = self.sink() else {
             return;
         };
@@ -1975,18 +2326,14 @@ impl Worker {
             &token,
             &C2cMessage {
                 openid: self.openid_value().unwrap_or_default(),
-                content: &text,
+                content: text,
                 markdown: false,
                 mode: QqMode::Passive,
                 msg_id: Some(&target.msg_id),
                 event_id: None,
                 msg_seq: seq,
             },
-            &AttemptContext::new(
-                "notify.command",
-                format!("notify.command:{cmd:?}"),
-                "command",
-            ),
+            &AttemptContext::new("notify.command", key, "command"),
             now,
         )
         .await;

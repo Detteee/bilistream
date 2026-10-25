@@ -209,9 +209,11 @@ impl NotifyLedger {
         });
         let (mut incidents, mut watch) = (0, 0);
         self.incidents.retain(|mark| {
-            let watch_key = mark
-                .key
-                .strip_prefix("stream.live:")
+            // Group notices carry a trailing local id, which the name test
+            // below leaves non-empty, so they share the watch-mark budget.
+            let watch_key = ["stream.live:", "group.stream.live:"]
+                .iter()
+                .find_map(|prefix| mark.key.strip_prefix(prefix))
                 .and_then(|key| key.split_once(':'))
                 .is_some_and(|(kind, name)| {
                     matches!(

@@ -422,8 +422,9 @@ async fn a_credential_commit_after_matching_a_bind_message_wins_the_transaction(
             base_generation: Some(worker.cred_meta.generation),
             appid: Some("9876543210".into()),
             appsecret: Some("synthetic-replacement-secret".into()),
+            clear_appsecret: false,
             watch: None,
-            ..Default::default()
+            group_watch: None,
         },
         "solo",
         now,
@@ -516,8 +517,9 @@ async fn changing_credentials_retires_queued_and_inflight_events_from_the_old_ga
             base_generation: Some(worker.cred_meta.generation),
             appid: Some("9876543210".into()),
             appsecret: Some("synthetic-replacement-secret".into()),
+            clear_appsecret: false,
             watch: None,
-            ..Default::default()
+            group_watch: None,
         },
         "solo",
         now,
@@ -2728,4 +2730,29 @@ async fn a_non_holder_records_the_broadcast_but_never_sends() {
     // No apply_digest yet: no gateway, no term.
     worker.deliver_live(now + 61).await;
     assert!(mock.messages().is_empty());
+}
+
+#[test]
+fn group_queries_accept_three_spellings_and_nothing_else() {
+    for text in ["查询", "/查询", "%查询", " 查 询 ", "/ 查询\n"] {
+        assert!(is_group_query(text), "{text:?}");
+    }
+    for text in ["", "查询吗", "查询 1", "查", "？查询", "%", "/", "check"] {
+        assert!(!is_group_query(text), "{text:?}");
+    }
+}
+
+#[test]
+fn each_group_gets_its_own_query_budget() {
+    let mut query = GroupQuery::default();
+    assert!(query.allow(1_000));
+    assert!(!query.allow(1_001), "3 s minimum spacing");
+    assert!(query.allow(1_003));
+    for step in 1..=18 {
+        assert!(query.allow(1_003 + step * 3));
+    }
+    assert_eq!(query.count, 20);
+    assert!(!query.allow(1_100), "20 per hour");
+    // A new window resets the count.
+    assert!(query.allow(1_003 + 18 * 3 + 3_600));
 }

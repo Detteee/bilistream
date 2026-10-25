@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  addWatch, filterCandidates, normalizeWatch,
+  addWatch, filterCandidates, groupLabel, normalizeWatch,
   toggleWatchCandidate, watchCatalog, watchEntryError, watchForSave, watchKey,
   watchRowLive, watchRows, watchSelection,
 } from '../src/js/notify-watch.js';
@@ -134,4 +134,11 @@ test('legacy-tail: watchRows keys every entry by its kind tag, no kind-less fall
   assert.equal(rows[0].key, watchKey({ kind: 'configured', name: '主频道' }));
   assert.equal(rows[1].historical, true);
   assert.equal(rows[0].historical, false);
+});
+
+test('group rows fall back to the local label until a name is known', () => {
+  assert.equal(groupLabel({ local_id: 3, name: '读书分享会' }), '读书分享会');
+  assert.equal(groupLabel({ local_id: 3, name: '   ' }), '群 3');
+  assert.equal(groupLabel({ local_id: 7, name: null }), '群 7');
+  assert.equal(groupLabel({}), '群');
 });

@@ -8,11 +8,14 @@
 pub mod authority;
 pub mod bind;
 pub mod bus;
+pub mod card_font;
 pub mod commands;
 pub mod config;
 pub mod credentials;
 pub mod event;
 pub mod format;
+pub mod group_send;
+pub mod groups;
 pub mod labels;
 pub mod ledger;
 pub mod live;

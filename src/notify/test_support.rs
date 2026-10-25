@@ -371,6 +371,7 @@ impl PeerLink for MemLink {
             &members,
             supported,
             watch,
+            true,
         )
         .map_err(|_| LinkError::Refused)?;
         // Through JSON, as on the wire.

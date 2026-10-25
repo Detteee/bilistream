@@ -503,6 +503,10 @@ pub struct CredentialSave {
     /// advertise `watch_sync` (their decoder rejects unknown fields).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<super::watch_sync::WatchSave>,
+    /// Group follow list committed with the same save. Separate from `watch`
+    /// because the two lists are independent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_watch: Option<super::watch_sync::WatchSave>,
 }
 
 impl Drop for CredentialSave {
@@ -523,6 +527,10 @@ impl std::fmt::Debug for CredentialSave {
             .field(
                 "watch",
                 &self.watch.as_ref().map(|watch| watch.channels.len()),
+            )
+            .field(
+                "group_watch",
+                &self.group_watch.as_ref().map(|watch| watch.channels.len()),
             )
             .finish()
     }
@@ -550,6 +558,11 @@ pub struct SaveOutcome {
     pub watch_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch_changed: bool,
+    /// Set when this commit also carried a group follow-list save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_watch_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_watch_changed: bool,
 }
 
 /// Why a save was not committed. Fixed codes only.
@@ -566,8 +579,11 @@ pub enum SaveError {
     /// 409 `credentials_holder_moved`: the forwarded node no longer holds
     /// the gateway; the page retries.
     HolderMoved,
-    /// 409 `watch_conflict`: stale `base_watch_revision`.
-    WatchConflict { current: u64 },
+    /// 409 `watch_conflict` / `group_watch_conflict`: stale base revision.
+    WatchConflict {
+        list: super::watch_sync::List,
+        current: u64,
+    },
     /// 400 `base_watch_revision_required`.
     WatchBaseRequired,
     /// 500.
@@ -603,7 +619,10 @@ impl SaveError {
                 "credentials_holder_unreachable"
             }
             SaveError::HolderMoved => "credentials_holder_moved",
-            SaveError::WatchConflict { .. } => "watch_conflict",
+            SaveError::WatchConflict { list, .. } => match list {
+                super::watch_sync::List::Private => "watch_conflict",
+                super::watch_sync::List::Group => "group_watch_conflict",
+            },
             SaveError::WatchBaseRequired => "base_watch_revision_required",
             SaveError::Store => "credentials_store",
             SaveError::HolderRefused { .. } => "credentials_holder_refused",
@@ -622,7 +641,10 @@ impl SaveError {
             }
             // F rev 3 rule 17: handled like the other conflicts.
             SaveError::HolderMoved => "机器人凭据已被其他页面或节点修改，请重新加载后再保存",
-            SaveError::WatchConflict { .. } => "关注列表已被其他节点修改，请重新加载后再保存",
+            SaveError::WatchConflict { list, .. } => match list {
+                super::watch_sync::List::Private => "关注列表已被其他节点修改，请重新加载后再保存",
+                super::watch_sync::List::Group => "群关注列表已被其他节点修改，请重新加载后再保存",
+            },
             SaveError::WatchBaseRequired => "请重新加载通知设置后再保存关注列表",
             SaveError::Store => "机器人凭据保存失败",
             SaveError::HolderRefused { .. } => "持有 QQ 连接的节点拒绝了这次保存，未保存任何更改",
@@ -794,6 +816,8 @@ pub(crate) fn apply_save_tx_with_binding(
             openid_cleared: false,
             watch_revision: None,
             watch_changed: false,
+            group_watch_revision: None,
+            group_watch_changed: false,
         });
     }
     if appid_changed {
@@ -833,6 +857,8 @@ pub(crate) fn apply_save_tx_with_binding(
         openid_cleared,
         watch_revision: None,
         watch_changed: false,
+        group_watch_revision: None,
+        group_watch_changed: false,
     })
 }
 
@@ -923,20 +949,45 @@ pub fn serve_forward(
     if request.is_change() {
         validate_save(&request).map_err(ForwardRefusal::Save)?;
     }
-    if request.watch.is_some() {
-        // Same reason as `watch_sync::apply_save`: a base of 0 must see the
-        // seeded revision, and a conflict must not undo that seed.
-        super::watch_sync::seed_if_needed(store, local, now)
-            .map_err(|_| ForwardRefusal::Save(SaveError::Store))?;
+    for (list, saved) in [
+        (super::watch_sync::List::Private, request.watch.is_some()),
+        (
+            super::watch_sync::List::Group,
+            request.group_watch.is_some(),
+        ),
+    ] {
+        if saved {
+            // Same reason as `watch_sync::apply_save`: a base of 0 must see the
+            // seeded revision, and a conflict must not undo that seed.
+            super::watch_sync::seed_if_needed(list, store, local, now)
+                .map_err(|_| ForwardRefusal::Save(SaveError::Store))?;
+        }
     }
     let local = local.to_string();
     store
         .transaction(move |tx| {
             let mut outcome = apply_save_tx(tx, &request, &local, now)?;
             if let Some(watch) = request.watch.as_ref() {
-                let watch = super::watch_sync::apply_save_tx(tx, watch, &local, now)?;
+                let watch = super::watch_sync::apply_save_tx(
+                    super::watch_sync::List::Private,
+                    tx,
+                    watch,
+                    &local,
+                    now,
+                )?;
                 outcome.watch_revision = Some(watch.revision);
                 outcome.watch_changed = watch.changed;
+            }
+            if let Some(watch) = request.group_watch.as_ref() {
+                let watch = super::watch_sync::apply_save_tx(
+                    super::watch_sync::List::Group,
+                    tx,
+                    watch,
+                    &local,
+                    now,
+                )?;
+                outcome.group_watch_revision = Some(watch.revision);
+                outcome.group_watch_changed = watch.changed;
             }
             Ok(outcome)
         })
