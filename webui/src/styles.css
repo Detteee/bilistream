@@ -3302,6 +3302,12 @@ html:not(.app-ready) #main-page {
 .notify-settings .notify-font-row .notify-watch-meta {
   flex: 0 1 auto;
 }
+.notify-settings .notify-font-emoji {
+  grid-template-columns: minmax(0, 1fr);
+}
+.notify-settings #notify-card-emoji-help {
+  margin: var(--sp-3) 0 0;
+}
 .notify-settings .notify-font-custom {
   margin-top: var(--sp-2);
   min-width: 0;

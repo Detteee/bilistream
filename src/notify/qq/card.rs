@@ -8,7 +8,7 @@
 //! RGBA PNG by `image`. The font is read once and cached in a [`OnceLock`]; when
 //! none parses, [`render`] returns `None` and the caller sends the text list.
 
-use ab_glyph::{point, Font, FontArc, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontArc, FontVec, GlyphId, PxScale, ScaleFont};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -52,8 +52,7 @@ pub struct CardData {
 /// falls back to the text list). Never panics, never blocks on IO beyond
 /// reading a font/avatar once.
 pub fn render(data: &CardData) -> Option<Vec<u8>> {
-    let font = font()?;
-    let font = font.as_ref();
+    let faces = faces()?;
     let plans = plan_sections(data);
     let columns = columns_for(data.live.len() + data.upcoming.len());
     let mut canvas = Canvas::new(
@@ -69,7 +68,7 @@ pub fn render(data: &CardData) -> Option<Vec<u8>> {
         let header = format!("{} {}", plan.title, plan.rows.len());
         draw_text(
             &mut canvas,
-            font,
+            &faces,
             &header,
             HEADER_STYLE,
             (PAD_X as f32, y + 30.0),
@@ -80,7 +79,7 @@ pub fn render(data: &CardData) -> Option<Vec<u8>> {
             let line = if columns == 1 { slot } else { slot / columns };
             draw_row(
                 &mut canvas,
-                font,
+                &faces,
                 entry,
                 plan.live,
                 CellGeom::two_col(column),
@@ -414,7 +413,7 @@ impl Canvas {
 
 fn draw_row(
     canvas: &mut Canvas,
-    font: &FontArc,
+    faces: &Faces,
     entry: &CardEntry,
     live: bool,
     geom: CellGeom,
@@ -441,10 +440,10 @@ fn draw_row(
     let x = geom.text_x();
     let title = clean(&entry.title);
     let title = truncate_to_width(&title, max_width, |text| {
-        text_width(font, text, TITLE_STYLE.scale)
+        text_width(faces, text, TITLE_STYLE.scale)
     });
-    draw_text(canvas, font, &title, TITLE_STYLE, (x, y + 32.0));
-    draw_meta(canvas, font, entry, live, max_width, (x, y + 58.0));
+    draw_text(canvas, faces, &title, TITLE_STYLE, (x, y + 32.0));
+    draw_meta(canvas, faces, entry, live, max_width, (x, y + 58.0));
 }
 
 fn draw_on_air_frame(canvas: &mut Canvas, geom: CellGeom, y: f32) {
@@ -480,7 +479,7 @@ fn rounded_rect_coverage(
 
 fn draw_meta(
     canvas: &mut Canvas,
-    font: &FontArc,
+    faces: &Faces,
     entry: &CardEntry,
     live: bool,
     text_max: f32,
@@ -502,27 +501,27 @@ fn draw_meta(
     };
     let scale = META_STYLE.scale;
     let dot = " · ";
-    let reserved = text_width(font, dot, scale)
-        + text_width(font, &status, scale)
-        + text_width(font, &viewer_text, scale)
-        + text_width(font, &elapsed_text, scale);
+    let reserved = text_width(faces, dot, scale)
+        + text_width(faces, &status, scale)
+        + text_width(faces, &viewer_text, scale)
+        + text_width(faces, &elapsed_text, scale);
     let channel = clean(&entry.channel_name);
     let channel = truncate_to_width(&channel, text_max - reserved, |text| {
-        text_width(font, text, scale)
+        text_width(faces, text, scale)
     });
     let mut pen = at.0;
     if !channel.is_empty() {
-        draw_text(canvas, font, &channel, META_STYLE, (pen, at.1));
-        pen += text_width(font, &channel, scale);
-        draw_text(canvas, font, dot, META_STYLE, (pen, at.1));
-        pen += text_width(font, dot, scale);
+        draw_text(canvas, faces, &channel, META_STYLE, (pen, at.1));
+        pen += text_width(faces, &channel, scale);
+        draw_text(canvas, faces, dot, META_STYLE, (pen, at.1));
+        pen += text_width(faces, dot, scale);
     }
     let status_style = if live { LIVE_STYLE } else { UPCOMING_STYLE };
-    draw_text(canvas, font, &status, status_style, (pen, at.1));
-    pen += text_width(font, &status, scale);
-    draw_text(canvas, font, &viewer_text, META_STYLE, (pen, at.1));
-    pen += text_width(font, &viewer_text, scale);
-    draw_text(canvas, font, &elapsed_text, META_STYLE, (pen, at.1));
+    draw_text(canvas, faces, &status, status_style, (pen, at.1));
+    pen += text_width(faces, &status, scale);
+    draw_text(canvas, faces, &viewer_text, META_STYLE, (pen, at.1));
+    pen += text_width(faces, &viewer_text, scale);
+    draw_text(canvas, faces, &elapsed_text, META_STYLE, (pen, at.1));
 }
 
 fn status_word(live: bool, on_air: bool, premiere: bool, scheduled: Option<&str>) -> String {
@@ -597,11 +596,13 @@ pub(crate) fn format_scheduled_start(
 }
 
 /// Draw one run of `text` from `at` (left edge, baseline).
-fn draw_text(canvas: &mut Canvas, font: &FontArc, text: &str, style: TextStyle, at: (f32, f32)) {
-    let scaled = font.as_scaled(style.scale);
+fn draw_text(canvas: &mut Canvas, faces: &Faces, text: &str, style: TextStyle, at: (f32, f32)) {
     let (mut pen, baseline) = at;
     for ch in text.chars() {
-        let id = scaled.glyph_id(ch);
+        let Some((font, id)) = resolve_glyph(faces, ch) else {
+            continue;
+        };
+        let scaled = font.as_scaled(style.scale);
         let glyph = id.with_scale_and_position(style.scale, point(pen, baseline));
         if let Some(outlined) = scaled.outline_glyph(glyph) {
             // `draw` reports pixels relative to the glyph's own bounds.
@@ -616,11 +617,38 @@ fn draw_text(canvas: &mut Canvas, font: &FontArc, text: &str, style: TextStyle, 
     }
 }
 
-fn text_width(font: &FontArc, text: &str, scale: PxScale) -> f32 {
-    let scaled = font.as_scaled(scale);
+fn text_width(faces: &Faces, text: &str, scale: PxScale) -> f32 {
     text.chars()
-        .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+        .filter_map(|ch| resolve_glyph(faces, ch))
+        .map(|(font, id)| font.as_scaled(scale).h_advance(id))
         .sum()
+}
+
+/// CJK first, then the outline emoji face. Glyph 0 is `.notdef` (the boxed
+/// "?" CJK fonts paint for missing emoji). Variation selectors and ZWJ are
+/// dropped so they cannot occupy width or paint empty marks.
+fn resolve_glyph(faces: &Faces, ch: char) -> Option<(&FontArc, GlyphId)> {
+    if format_mark(ch) {
+        return None;
+    }
+    let primary = faces.primary.as_ref();
+    if let Some(id) = mapped_glyph(primary, ch) {
+        return Some((primary, id));
+    }
+    let emoji = faces.emoji.as_deref()?;
+    mapped_glyph(emoji, ch).map(|id| (emoji, id))
+}
+
+fn mapped_glyph(font: &impl Font, ch: char) -> Option<GlyphId> {
+    let id = font.glyph_id(ch);
+    (id != GlyphId(0)).then_some(id)
+}
+
+fn format_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}'
+    ) || (0xE0100..=0xE01EF).contains(&(ch as u32))
 }
 
 /// Cut `text` to `max_px` measured width and mark the cut with `…`.
@@ -731,11 +759,18 @@ pub(crate) fn prepare_live_cover(bytes: Vec<u8>) -> Vec<u8> {
 static FONT: OnceLock<RwLock<FontCache>> = OnceLock::new();
 
 /// The panel may install several fonts; every card picks one at random so a
-/// mix of installed faces stays visibly in use.
+/// mix of installed faces stays visibly in use. Emoji is a separate fallback
+/// face, never a member of that random pool.
 #[derive(Default)]
 struct FontCache {
     pool: Vec<Arc<FontArc>>,
     fallback: Option<Arc<FontArc>>,
+    emoji: Option<Arc<FontArc>>,
+}
+
+struct Faces {
+    primary: Arc<FontArc>,
+    emoji: Option<Arc<FontArc>>,
 }
 
 static PICK: AtomicU64 = AtomicU64::new(0);
@@ -748,6 +783,9 @@ const FONT_EXTENSIONS: [&str; 4] = [".ttc", ".otc", ".ttf", ".otf"];
 /// Every character a card can draw; a candidate font that cannot map all of
 /// them would paint hollow boxes for that line, so it is skipped.
 const FONT_PROBE: &str = "A1中观预ゆ·【】转播:";
+/// Title-symbol probe. Requires outlines so COLR/CBDT color emoji fonts fail.
+const EMOJI_PROBE: &str = "✨😀💕";
+const EMOJI_FAMILIES: [&str; 2] = ["openmoji", "notoemoji"];
 
 /// Preferred family substrings, best first (case-insensitive).
 const FONT_FAMILIES: [&str; 11] = [
@@ -764,14 +802,27 @@ const FONT_FAMILIES: [&str; 11] = [
     "pingfang",
 ];
 
+fn empty_cache() -> FontCache {
+    FontCache {
+        pool: Vec::new(),
+        fallback: discover_font().map(Arc::new),
+        emoji: discover_emoji_font().map(Arc::new),
+    }
+}
+
+fn font_cache() -> &'static RwLock<FontCache> {
+    FONT.get_or_init(|| RwLock::new(empty_cache()))
+}
+
+fn faces() -> Option<Faces> {
+    Some(Faces {
+        primary: font()?,
+        emoji: emoji_font(),
+    })
+}
+
 fn font() -> Option<Arc<FontArc>> {
-    let cache = FONT.get_or_init(|| {
-        RwLock::new(FontCache {
-            pool: Vec::new(),
-            fallback: discover_font().map(Arc::new),
-        })
-    });
-    let cache = cache.read().ok()?;
+    let cache = font_cache().read().ok()?;
     if cache.pool.is_empty() {
         return cache.fallback.clone();
     }
@@ -784,36 +835,45 @@ fn font() -> Option<Arc<FontArc>> {
     Some(cache.pool[index].clone())
 }
 
-/// Load the fonts the panel activated; an empty list falls back to the
-/// system/env font.
-pub(crate) fn set_font_pool(paths: Vec<PathBuf>) {
+fn emoji_font() -> Option<Arc<FontArc>> {
+    font_cache().read().ok()?.emoji.clone()
+}
+
+/// Whether an outline emoji face is loaded (panel install or system).
+pub(crate) fn emoji_available() -> bool {
+    emoji_font().is_some()
+}
+
+/// Load the fonts the panel activated; an empty CJK list falls back to the
+/// system/env font. `emoji` is the independent title-symbol face.
+pub(crate) fn set_font_pool(paths: Vec<PathBuf>, emoji: Option<PathBuf>) {
     let pool: Vec<Arc<FontArc>> = paths
         .iter()
-        .filter_map(|path| match load_font(path) {
-            Some(font) => {
-                tracing::debug!("QQ 状态卡字体（面板启用）：{}", path.display());
-                Some(Arc::new(font))
-            }
-            None => {
-                tracing::warn!("面板启用的字体无法解析，已跳过：{}", path.display());
-                None
-            }
-        })
+        .filter_map(|path| load_panel_font(path, load_font))
+        .map(Arc::new)
         .collect();
-    let mut cache = FONT
-        .get_or_init(|| {
-            RwLock::new(FontCache {
-                pool: Vec::new(),
-                fallback: discover_font().map(Arc::new),
-            })
-        })
+    let emoji = emoji
+        .as_ref()
+        .and_then(|path| load_panel_font(path, load_emoji_font))
+        .or_else(discover_emoji_font)
+        .map(Arc::new);
+    let mut cache = font_cache()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.pool = pool;
+    cache.emoji = emoji;
     if cache.pool.is_empty() {
         cache.fallback = discover_font().map(Arc::new);
         tracing::debug!("没有启用的面板字体，查询卡改用系统字体");
     }
+}
+
+fn load_panel_font(path: &Path, load: fn(&Path) -> Option<FontArc>) -> Option<FontArc> {
+    let font = load(path);
+    if font.is_none() {
+        tracing::warn!("面板启用的字体无法解析，已跳过：{}", path.display());
+    }
+    font
 }
 
 /// Whether downloaded bytes are a font this card can draw every probe glyph
@@ -824,39 +884,64 @@ pub(crate) fn validate_font_bytes(bytes: &[u8]) -> bool {
         .is_some_and(|font| covers_probe(&font))
 }
 
+/// Whether downloaded bytes can outline title emoji. Color emoji fonts fail.
+pub(crate) fn validate_emoji_font_bytes(bytes: &[u8]) -> bool {
+    FontVec::try_from_vec(bytes.to_vec())
+        .ok()
+        .is_some_and(|font| covers_emoji(&font))
+}
+
 fn discover_font() -> Option<FontArc> {
     // An explicit file wins, so a server can use any font by path without
     // relying on the file name matching the family list.
-    if let Some(path) = std::env::var_os("BILISTREAM_CARD_FONT") {
-        let path = PathBuf::from(path);
-        match load_font(&path) {
-            Some(font) => {
-                tracing::debug!("QQ 状态卡字体（BILISTREAM_CARD_FONT）：{}", path.display());
-                return Some(font);
-            }
-            None => tracing::warn!(
-                "BILISTREAM_CARD_FONT 指向的字体不可用，改按系统字体查找：{}",
+    from_env("BILISTREAM_CARD_FONT", load_font)
+        .or_else(|| pick_discovered(font_rank, load_font))
+        .or_else(|| {
+            tracing::warn!("QQ 状态卡没有可用CJK字体，改发文字列表");
+            None
+        })
+}
+
+fn discover_emoji_font() -> Option<FontArc> {
+    from_env("BILISTREAM_CARD_EMOJI_FONT", load_emoji_font)
+        .or_else(|| pick_discovered(emoji_font_rank, load_emoji_font))
+}
+
+fn from_env(var: &str, load: fn(&Path) -> Option<FontArc>) -> Option<FontArc> {
+    let path = PathBuf::from(std::env::var_os(var)?);
+    match load(&path) {
+        Some(font) => {
+            tracing::debug!("QQ 状态卡字体（{var}）：{}", path.display());
+            Some(font)
+        }
+        None => {
+            tracing::warn!(
+                "{var} 指向的字体不可用，改按系统字体查找：{}",
                 path.display()
-            ),
+            );
+            None
         }
     }
+}
+
+fn pick_discovered(
+    rank: fn(&Path) -> Option<(usize, usize, PathBuf)>,
+    load: fn(&Path) -> Option<FontArc>,
+) -> Option<FontArc> {
     let mut candidates: Vec<(usize, usize, PathBuf)> = Vec::new();
     for dir in font_dirs() {
-        collect_candidates(&dir, 0, &mut candidates);
+        collect_candidates(&dir, 0, &mut candidates, rank);
         if candidates.len() >= MAX_FONT_CANDIDATES {
             break;
         }
     }
-    // Family first, then regular weight before bold/light, then path for
-    // deterministic choice between multiple files of the same family.
     candidates.sort();
     for (_, _, path) in candidates {
-        if let Some(font) = load_font(&path) {
+        if let Some(font) = load(&path) {
             tracing::debug!("QQ 状态卡字体：{}", path.display());
             return Some(font);
         }
     }
-    tracing::warn!("QQ 状态卡没有可用中文字体，改发文字列表");
     None
 }
 
@@ -882,7 +967,12 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn collect_candidates(dir: &Path, depth: usize, out: &mut Vec<(usize, usize, PathBuf)>) {
+fn collect_candidates(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(usize, usize, PathBuf)>,
+    rank: fn(&Path) -> Option<(usize, usize, PathBuf)>,
+) {
     if depth > MAX_FONT_DEPTH || out.len() >= MAX_FONT_CANDIDATES {
         return;
     }
@@ -898,9 +988,9 @@ fn collect_candidates(dir: &Path, depth: usize, out: &mut Vec<(usize, usize, Pat
         };
         let path = entry.path();
         if file_type.is_dir() {
-            collect_candidates(&path, depth + 1, out);
+            collect_candidates(&path, depth + 1, out, rank);
         } else if file_type.is_file() {
-            if let Some(candidate) = font_rank(&path) {
+            if let Some(candidate) = rank(&path) {
                 out.push(candidate);
             }
         }
@@ -908,10 +998,7 @@ fn collect_candidates(dir: &Path, depth: usize, out: &mut Vec<(usize, usize, Pat
 }
 
 fn font_rank(path: &Path) -> Option<(usize, usize, PathBuf)> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    if !FONT_EXTENSIONS.iter().any(|ext| name.ends_with(ext)) {
-        return None;
-    }
+    let name = font_name(path)?;
     let family = FONT_FAMILIES
         .iter()
         .position(|family| name.contains(family))?;
@@ -925,13 +1012,50 @@ fn font_rank(path: &Path) -> Option<(usize, usize, PathBuf)> {
     Some((family, weight, path.to_path_buf()))
 }
 
+fn emoji_font_rank(path: &Path) -> Option<(usize, usize, PathBuf)> {
+    let name = font_name(path)?;
+    if name.contains("color")
+        || name.contains("colr")
+        || name.contains("cbdt")
+        || name.contains("sbix")
+    {
+        return None;
+    }
+    let family = EMOJI_FAMILIES
+        .iter()
+        .position(|family| name.contains(family))?;
+    Some((family, 0, path.to_path_buf()))
+}
+
+fn font_name(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().to_lowercase();
+    FONT_EXTENSIONS
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        .then_some(name)
+}
+
 fn covers_probe(font: &FontVec) -> bool {
     FONT_PROBE
         .chars()
-        .all(|ch| font.glyph_id(ch) != ab_glyph::GlyphId(0))
+        .all(|ch| mapped_glyph(font, ch).is_some())
+}
+
+fn covers_emoji(font: &FontVec) -> bool {
+    EMOJI_PROBE
+        .chars()
+        .all(|ch| mapped_glyph(font, ch).is_some_and(|id| font.outline(id).is_some()))
 }
 
 fn load_font(path: &Path) -> Option<FontArc> {
+    load_font_if(path, covers_probe, "常用字形")
+}
+
+fn load_emoji_font(path: &Path) -> Option<FontArc> {
+    load_font_if(path, covers_emoji, "符号轮廓")
+}
+
+fn load_font_if(path: &Path, accept: fn(&FontVec) -> bool, missing: &str) -> Option<FontArc> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FONT_BYTES {
         return None;
@@ -947,11 +1071,11 @@ fn load_font(path: &Path) -> Option<FontArc> {
         let Ok(font) = FontVec::try_from_vec_and_index(data.clone(), index) else {
             continue;
         };
-        if covers_probe(&font) {
+        if accept(&font) {
             return Some(FontArc::new(font));
         }
         tracing::debug!(
-            "QQ 状态卡字体缺少常用字形，已跳过：{} face={}",
+            "QQ 状态卡字体缺少{missing}，已跳过：{} face={}",
             path.display(),
             index
         );
@@ -1384,6 +1508,76 @@ mod tests {
         for ch in FONT_PROBE.chars() {
             assert_ne!(font.glyph_id(ch), ab_glyph::GlyphId(0), "缺少字形 {ch:?}");
         }
+    }
+
+    fn cjk_only_faces() -> Option<Faces> {
+        Some(Faces {
+            primary: font()?,
+            emoji: None,
+        })
+    }
+
+    fn paint_title(faces: &Faces, text: &str) -> Vec<u8> {
+        let mut canvas = Canvas::new(400, 48, BACKGROUND);
+        draw_text(&mut canvas, faces, text, TITLE_STYLE, (8.0, 32.0));
+        canvas.pixels
+    }
+
+    #[test]
+    fn unmapped_emoji_are_omitted_not_drawn_as_tofu() {
+        let Some(faces) = cjk_only_faces() else {
+            return;
+        };
+        if mapped_glyph(faces.primary.as_ref(), '✨').is_some() {
+            return;
+        }
+        let title = "【BIRTHDAY LIVE】";
+        assert_eq!(
+            text_width(&faces, &format!("✨\u{FE0F}{title}"), TITLE_STYLE.scale),
+            text_width(&faces, title, TITLE_STYLE.scale)
+        );
+        assert_eq!(
+            paint_title(&faces, &format!("✨\u{FE0F}{title}")),
+            paint_title(&faces, title),
+            "unmapped ✨ must be omitted, not drawn as .notdef"
+        );
+    }
+
+    #[test]
+    fn emoji_fallback_paints_sparkles_the_cjk_face_lacks() {
+        let Some(primary) = font() else {
+            return;
+        };
+        if mapped_glyph(primary.as_ref(), '✨').is_some() {
+            return;
+        }
+        let Some(emoji) = emoji_font() else {
+            return;
+        };
+        let with_emoji = Faces {
+            primary: primary.clone(),
+            emoji: Some(emoji),
+        };
+        let cjk_only = Faces {
+            primary,
+            emoji: None,
+        };
+        assert_ne!(
+            paint_title(&with_emoji, "✨A"),
+            paint_title(&cjk_only, "A"),
+            "✨ from the emoji face must change the pixels"
+        );
+        assert_eq!(
+            paint_title(&cjk_only, "✨A"),
+            paint_title(&cjk_only, "A"),
+            "without an emoji face, ✨ stays omitted"
+        );
+    }
+
+    #[test]
+    fn emoji_font_bytes_need_outlines_not_cjk() {
+        assert!(!validate_emoji_font_bytes(b"not a font"));
+        assert!(!validate_emoji_font_bytes(b""));
     }
 
     #[test]

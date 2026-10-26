@@ -1050,7 +1050,7 @@ export function clearSecretBody(settings) {
 }
 
 export const LOCAL_SETTINGS_PENDING_TEXT = '机器人凭据已保存，本节点设置暂未保存，请重试。';
-export const CARD_FONT_REQUIRED = '服务器没有中文字体，请勾选至少一个字体并下载';
+export const CARD_FONT_REQUIRED = '服务器没有CJK字体，请勾选至少一个字体并下载';
 
 export function cardFontApplyError(active, available) {
   if (Array.isArray(active) && active.length === 0 && available === false) {

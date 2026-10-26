@@ -1776,15 +1776,9 @@ pub(crate) async fn update_card_fonts(
             )
         }
     };
-    let active = body.active;
-    let custom_url = body.custom_url;
     // Browser/tunnel disconnect must not abort the write: a retry then finds
     // the file already on disk, same idea as config persistence.
-    match tokio::spawn(async move {
-        notify::card_font::apply(&http, &store, &active, custom_url.as_deref()).await
-    })
-    .await
-    {
+    match tokio::spawn(async move { notify::card_font::apply(&http, &store, body).await }).await {
         Ok(Ok(status)) => reply(
             StatusCode::OK,
             Some(json!({"card_font": status})),
@@ -2423,7 +2417,10 @@ mod tests {
         assert_eq!(fonts.len(), 6);
         assert!(fonts.iter().any(|font| font["id"] == "marker_gothic"));
         assert!(fonts.iter().any(|font| font["id"] == "custom"));
+        assert!(fonts.iter().all(|font| font["id"] != "openmoji"));
         assert_eq!(view["card_font"]["active"], json!([]));
+        assert_eq!(view["card_font"]["emoji"]["id"], "openmoji");
+        assert_eq!(view["card_font"]["emoji"]["active"], false);
     }
 
     #[test]

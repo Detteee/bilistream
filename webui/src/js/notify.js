@@ -500,6 +500,39 @@ function cardFontSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function cardFontRow(font, onChange) {
+  const li = document.createElement('li');
+  li.className = 'notify-font-row';
+  const label = document.createElement('label');
+  label.className = 'notify-watch-option';
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = Boolean(font.active);
+  input.disabled = busy || !settings;
+  input.dataset.font = font.id;
+  label.classList.toggle('is-selected', input.checked);
+  input.addEventListener('change', () => {
+    label.classList.toggle('is-selected', input.checked);
+    onChange();
+  });
+  const text = document.createElement('span');
+  text.className = 'notify-watch-text';
+  const name = document.createElement('span');
+  name.className = 'notify-watch-name';
+  name.textContent = font.label;
+  const meta = document.createElement('span');
+  meta.className = 'notify-watch-meta';
+  const bits = [];
+  if (font.installed) bits.push(`已安装 ${cardFontSize(font.installed_bytes ?? font.size)}`);
+  else if (font.size) bits.push(`约 ${cardFontSize(font.size)}`);
+  if (font.id === 'custom' && font.installed) bits.push('填写新直链可替换');
+  meta.textContent = bits.join(' · ');
+  text.append(name, meta);
+  label.append(input, text);
+  li.append(label);
+  return li;
+}
+
 function renderCardFont() {
   const list = $('notify-card-font-list');
   if (!list) return;
@@ -507,43 +540,20 @@ function renderCardFont() {
   const fonts = Array.isArray(card?.fonts) ? card.fonts : [];
   const apply = $('notify-card-font-apply');
   if (apply) apply.disabled = busy || !settings;
-  const sig = JSON.stringify([fonts, busy]);
+  const sig = JSON.stringify([fonts, card?.emoji, busy]);
   if (sig !== cardFontSig) {
     cardFontSig = sig;
-    reconcileChildren(list, fonts.map(font => {
-      const li = document.createElement('li');
-      li.className = 'notify-font-row';
-      const label = document.createElement('label');
-      label.className = 'notify-watch-option';
-      const input = document.createElement('input');
-      input.type = 'checkbox';
-      input.checked = Boolean(font.active);
-      input.disabled = busy || !settings;
-      input.dataset.font = font.id;
-      label.classList.toggle('is-selected', input.checked);
-      input.addEventListener('change', () => {
-        label.classList.toggle('is-selected', input.checked);
-        syncCardFontCustom();
+    reconcileChildren(list, fonts.map(font => cardFontRow(font, () => {
+      syncCardFontCustom();
+      updateCardFontCopy(card);
+      syncCardFontBulk();
+    })));
+    const emojiList = $('notify-card-emoji-font');
+    if (emojiList) {
+      reconcileChildren(emojiList, card?.emoji ? [cardFontRow(card.emoji, () => {
         updateCardFontCopy(card);
-        syncCardFontBulk();
-      });
-      const text = document.createElement('span');
-      text.className = 'notify-watch-text';
-      const name = document.createElement('span');
-      name.className = 'notify-watch-name';
-      name.textContent = font.label;
-      const meta = document.createElement('span');
-      meta.className = 'notify-watch-meta';
-      const bits = [];
-      if (font.installed) bits.push(`已安装 ${cardFontSize(font.installed_bytes ?? font.size)}`);
-      else if (font.size) bits.push(`约 ${cardFontSize(font.size)}`);
-      if (font.id === 'custom' && font.installed) bits.push('填写新直链可替换');
-      meta.textContent = bits.join(' · ');
-      text.append(name, meta);
-      label.append(input, text);
-      li.append(label);
-      return li;
-    }));
+      })] : []);
+    }
   }
   const url = $('notify-card-font-url');
   if (url && cardFontUrl && url.value !== cardFontUrl) url.value = cardFontUrl;
@@ -590,22 +600,35 @@ function syncCardFontBulk() {
   if (clear) clear.disabled = disabled || !checks.some(input => input.checked);
 }
 
+function emojiFontChecked() {
+  return Boolean($('notify-card-emoji-font')?.querySelector('input')?.checked);
+}
+
 function updateCardFontCopy(card) {
   const checked = checkedCardFonts();
   const active = checked.length;
   const saved = card?.active ?? [];
-  const pending = JSON.stringify([...checked].sort()) !== JSON.stringify([...saved].sort());
+  const emojiChecked = emojiFontChecked();
+  const pending = JSON.stringify([...checked].sort()) !== JSON.stringify([...saved].sort())
+    || emojiChecked !== Boolean(card?.emoji?.active);
   setBadge($('notify-card-font-badge'), card
-    ? (active ? `${active} 个已启用` : (card.available ? '使用系统字体' : '未找到中文字体'))
+    ? (active ? `${active} 个已启用` : (card.available ? '使用系统字体' : '未找到CJK字体'))
     : '读取中', active || !card ? '' : (card.available ? '' : 'warn'));
   const status = $('notify-card-font-status');
   if (!status) return;
   const installed = card?.installed_bytes ? `已安装 ${cardFontSize(card.installed_bytes)}。` : '';
-  status.textContent = active
-    ? `查询图会从这 ${active} 个字体里随机选择。${pending ? '点「下载并应用」后生效。' : ''}${installed}`
-    : (card?.available
-      ? '未勾选字体时使用服务器自带的中文字体。'
-      : '服务器没有中文字体，请勾选至少一个字体并点「下载并应用」。');
+  const emojiLine = emojiChecked
+    ? '标题 emoji 用 OpenMoji。'
+    : (card?.emoji_available ? '未勾选时用服务器已有的符号字体。' : '未勾选则跳过标题里的符号。');
+  const pendingLine = pending ? '点「下载并应用」后生效。' : '';
+  if (!active && card && !card.available) {
+    status.textContent = '服务器没有CJK字体，请勾选至少一个字体并点「下载并应用」。';
+    return;
+  }
+  const cjkLine = active
+    ? `查询图会从这 ${active} 个CJK字体里随机选择。`
+    : '未勾选CJK字体时使用服务器自带的。';
+  status.textContent = `${cjkLine}${emojiLine}${pendingLine}${installed}`;
 }
 
 async function applyCardFonts() {
@@ -636,6 +659,7 @@ async function applyCardFonts() {
     const result = await jsonRequest('PUT', '/api/notify/fonts', {
       active,
       custom_url: url || null,
+      emoji: emojiFontChecked(),
     }, { timeoutMs: 300000 });
     if (settings && result?.data?.card_font) {
       settings.card_font = result.data.card_font;

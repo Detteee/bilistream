@@ -419,6 +419,7 @@ test('font apply uses setButtonLoading(button, icon, loading) like other notify 
     'loading state is (button, icon, on), not a swapped boolean that has no classList');
   assert.match(body, /setButtonLoading\(button, null, false\)/,
     'the finally path restores the same argument order');
+  assert.match(body, /emoji: emojiFontChecked\(\)/, 'font apply sends the independent emoji flag');
 });
 
 test('watch and font lists fill columns from the panel width, not the viewport', async () => {
@@ -438,13 +439,16 @@ test('watch and font lists fill columns from the panel width, not the viewport',
     'group watch list is hidden until JS finds a ticked group');
   assert.match(html, /id="notify-group-watch-select-all"/, 'group watch list has select-all');
   assert.match(html, /id="notify-card-font-select-all"/, 'query-card fonts have select-all');
+  assert.match(html, /id="notify-card-emoji-font"/, 'emoji fallback is a separate roster');
+  assert.match(html, /勾选的CJK字体会下载到服务器/, 'CJK pool copy names CJK, not 中文');
+  assert.match(html, /标题 emoji 用这项，不参与随机/, 'emoji help stays off the CJK random pool');
   assert.doesNotMatch(html, /notify-watch-picker/, 'watch lists are an always-visible roster, not a closed fold');
   assert.match(html, /class="settings-help-text notify-font-status"/,
     'apply-row status is a flex item, not the default block help text');
 });
 
 test('empty font apply is refused when the server has no CJK font', () => {
-  assert.equal(cardFontApplyError([], false), '服务器没有中文字体，请勾选至少一个字体并下载');
+  assert.equal(cardFontApplyError([], false), '服务器没有CJK字体，请勾选至少一个字体并下载');
   assert.equal(cardFontApplyError([], true), '');
   assert.equal(cardFontApplyError(['marker_gothic'], false), '');
 });

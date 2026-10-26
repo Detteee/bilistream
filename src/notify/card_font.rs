@@ -1,8 +1,9 @@
-//! The CJK fonts the 「查询」 card is drawn with.
+//! Fonts the 「查询」 card is drawn with.
 //!
 //! Servers often ship no CJK font, and a partial font paints hollow boxes.
-//! The panel checks the fonts it wants from a small pinned catalog (or adds a
-//! custom URL); every card then picks one of the checked fonts at random.
+//! The panel checks the CJK fonts it wants from a small pinned catalog (or adds
+//! a custom URL); every card then picks one of the checked fonts at random.
+//! Title emoji use a separate outline face that is never in that random pool.
 
 use super::qq::card;
 use crate::storage::Store;
@@ -10,7 +11,7 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -86,6 +87,41 @@ const SOURCES: [Source; 5] = [
     },
 ];
 
+/// Outline emoji face for title symbols. Not a CJK catalog entry: it cannot
+/// draw 「直播中」 and must not be randomly picked as the card body font.
+const EMOJI_SOURCE: Source = Source {
+    id: "openmoji",
+    label: "OpenMoji（标题符号）",
+    size: 1_475_052,
+    urls: &[
+        "https://raw.githubusercontent.com/hfg-gmuend/openmoji/17.0.0/font/OpenMoji-black-glyf/OpenMoji-black-glyf.ttf",
+        "https://cdn.jsdelivr.net/gh/hfg-gmuend/openmoji@17.0.0/font/OpenMoji-black-glyf/OpenMoji-black-glyf.ttf",
+    ],
+    sha256: "bfa18b01a9038fe06f0fe72c72bb6ad38e9de4d6ec99951e170f8e5cb776159a",
+};
+
+#[derive(Clone, Copy)]
+enum Accept {
+    Cjk,
+    Emoji,
+}
+
+impl Accept {
+    fn ok(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Cjk => card::validate_font_bytes(bytes),
+            Self::Emoji => card::validate_emoji_font_bytes(bytes),
+        }
+    }
+
+    fn invalid_message(self) -> &'static str {
+        match self {
+            Self::Cjk => "这个文件不是可用的CJK字体",
+            Self::Emoji => "这个文件不是可用的符号字体",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct FontView {
     pub id: String,
@@ -100,10 +136,13 @@ pub struct FontView {
 pub struct CardFontStatus {
     /// Some font can draw a card: a checked panel font or a system font.
     pub available: bool,
+    /// An outline emoji face is loaded (panel install or system).
+    pub emoji_available: bool,
     pub managed: bool,
     pub active: Vec<String>,
     pub installed_bytes: u64,
     pub fonts: Vec<FontView>,
+    pub emoji: FontView,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -112,6 +151,9 @@ struct Meta {
     fonts: BTreeMap<String, ManagedFont>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     active: Vec<String>,
+    /// Catalog id of the outline emoji fallback, when the panel has it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emoji: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -126,12 +168,16 @@ struct ManagedFont {
 
 #[derive(Debug, Deserialize, Default)]
 pub struct FontsUpdate {
-    /// Checked font ids; an empty list means "use the system font".
+    /// Checked CJK font ids; an empty list means "use the system font".
     #[serde(default)]
     pub active: Vec<String>,
     /// Required the first time `custom` is checked, and to replace it.
     #[serde(default)]
     pub custom_url: Option<String>,
+    /// When set, download or drop the catalog emoji fallback. Omitted keeps
+    /// the current choice so a CJK-only body cannot wipe it.
+    #[serde(default)]
+    pub emoji: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -189,6 +235,8 @@ fn now() -> u64 {
 fn label_of(id: &str) -> String {
     if let Some(source) = SOURCES.iter().find(|source| source.id == id) {
         source.label.to_string()
+    } else if id == EMOJI_SOURCE.id {
+        EMOJI_SOURCE.label.to_string()
     } else if id == "custom" {
         "自定义字体".to_string()
     } else {
@@ -209,13 +257,13 @@ pub fn status(store: &Store) -> CardFontStatus {
     let meta = read_meta(store).unwrap_or_default();
     let mut fonts: Vec<FontView> = SOURCES
         .iter()
-        .map(|source| FontView {
-            id: source.id.to_string(),
-            label: source.label.to_string(),
-            size: source.size,
-            installed: installed(store, source.id),
-            active: meta.active.iter().any(|id| id == source.id),
-            installed_bytes: meta.fonts.get(source.id).map(|font| font.bytes),
+        .map(|source| {
+            source_view(
+                store,
+                &meta,
+                source,
+                meta.active.iter().any(|id| id == source.id),
+            )
         })
         .collect();
     let custom = meta.fonts.get("custom");
@@ -232,10 +280,28 @@ pub fn status(store: &Store) -> CardFontStatus {
     let installed_bytes = meta.fonts.values().map(|font| font.bytes).sum();
     CardFontStatus {
         available: card::available(),
+        emoji_available: card::emoji_available(),
         managed: !meta.active.is_empty(),
         active: meta.active.clone(),
         installed_bytes,
         fonts,
+        emoji: source_view(
+            store,
+            &meta,
+            &EMOJI_SOURCE,
+            meta.emoji.as_deref() == Some(EMOJI_SOURCE.id),
+        ),
+    }
+}
+
+fn source_view(store: &Store, meta: &Meta, source: &Source, active: bool) -> FontView {
+    FontView {
+        id: source.id.to_string(),
+        label: source.label.to_string(),
+        size: source.size,
+        installed: installed(store, source.id),
+        active,
+        installed_bytes: meta.fonts.get(source.id).map(|font| font.bytes),
     }
 }
 
@@ -245,102 +311,174 @@ pub fn adopt(store: &Store) {
     let Some(meta) = read_meta(store) else {
         return;
     };
-    if meta.active.is_empty() {
+    if meta.active.is_empty() && meta.emoji.is_none() {
         return;
     }
-    let paths: Vec<PathBuf> = meta
-        .active
-        .iter()
-        .filter(|id| installed(store, id))
-        .map(|id| font_path(store, id))
-        .collect();
-    if paths.is_empty() {
+    if !meta.active.is_empty() && meta.active.iter().all(|id| !installed(store, id)) {
         tracing::warn!("已勾选的查询图字体文件缺失，继续使用系统字体");
-        return;
     }
-    card::set_font_pool(paths);
+    activate(store, &meta);
 }
 
 pub async fn apply(
     http: &reqwest::Client,
     store: &Store,
-    active: &[String],
-    custom_url: Option<&str>,
+    update: FontsUpdate,
 ) -> Result<CardFontStatus, InstallError> {
     let _guard = APPLY.try_lock().map_err(|_| InstallError::busy())?;
-    let requested = normalize(active)?;
+    let requested = normalize(&update.active)?;
     require_font_if_system_missing(&requested, card::available())?;
-    let custom_url = custom_url.map(str::trim).filter(|url| !url.is_empty());
+    let custom_url = update
+        .custom_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
     let mut meta = read_meta(store).unwrap_or_default();
     for id in &requested {
-        let path = font_path(store, id);
-        let needs = if id == "custom" {
-            match (meta.fonts.get("custom"), custom_url) {
-                (_, Some(url)) if !custom_url_ok(url) => {
-                    return Err(InstallError::new(
-                        StatusCode::BAD_REQUEST,
-                        "card_font_url",
-                        "请填写可公开下载的 https 字体直链",
-                    ));
-                }
-                (Some(font), Some(url)) => {
-                    !path.is_file() || font.custom_url.as_deref() != Some(url)
-                }
-                (Some(_), None) => !path.is_file(),
-                (None, None) => {
-                    return Err(InstallError::new(
-                        StatusCode::BAD_REQUEST,
-                        "card_font_url",
-                        "首次启用自定义字体需要填写字体直链",
-                    ));
-                }
-                (None, Some(_)) => true,
-            }
+        if id == "custom" {
+            ensure_custom(http, store, &mut meta, custom_url).await?;
         } else {
-            !path.is_file()
-        };
-        if !needs {
-            if !meta.fonts.contains_key(id) {
-                meta.fonts.insert(
-                    id.clone(),
-                    ManagedFont {
-                        label: label_of(id),
-                        installed_at: now(),
-                        bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
-                        sha256: String::new(),
-                        custom_url: None,
-                    },
-                );
-            }
-            continue;
+            let source = SOURCES
+                .iter()
+                .find(|source| source.id == id)
+                .ok_or_else(|| InstallError::unknown(id))?;
+            ensure_source(http, store, &mut meta, source, Accept::Cjk).await?;
         }
-        let (label, urls, sha) = resolve(id, custom_url)?;
-        let bytes = download_any(http, &urls, sha).await?;
-        write_font(store, id, &bytes).await?;
-        tracing::info!("查询图字体已安装：{label}");
-        meta.fonts.insert(
-            id.clone(),
-            ManagedFont {
-                label,
-                installed_at: now(),
-                bytes: bytes.len() as u64,
-                sha256: sha
-                    .map(str::to_string)
-                    .unwrap_or_else(|| sha256_hex(&bytes)),
-                custom_url: (id == "custom").then(|| custom_url.unwrap_or_default().to_string()),
-            },
-        );
     }
     meta.active = requested;
+    match update.emoji {
+        Some(true) => {
+            ensure_source(http, store, &mut meta, &EMOJI_SOURCE, Accept::Emoji).await?;
+            meta.emoji = Some(EMOJI_SOURCE.id.to_string());
+        }
+        Some(false) => meta.emoji = None,
+        None => {}
+    }
     write_meta(store, &meta).await?;
+    activate(store, &meta);
+    Ok(status(store))
+}
+
+fn activate(store: &Store, meta: &Meta) {
     card::set_font_pool(
         meta.active
             .iter()
             .filter(|id| installed(store, id))
             .map(|id| font_path(store, id))
             .collect(),
+        meta.emoji
+            .as_ref()
+            .filter(|id| installed(store, id))
+            .map(|id| font_path(store, id)),
     );
-    Ok(status(store))
+}
+
+fn remember_existing(meta: &mut Meta, id: &str, path: &Path) {
+    if meta.fonts.contains_key(id) {
+        return;
+    }
+    meta.fonts.insert(
+        id.to_string(),
+        ManagedFont {
+            label: label_of(id),
+            installed_at: now(),
+            bytes: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+            sha256: String::new(),
+            custom_url: None,
+        },
+    );
+}
+
+fn remember_download(
+    meta: &mut Meta,
+    id: &str,
+    label: String,
+    bytes: &[u8],
+    sha: Option<&str>,
+    custom_url: Option<String>,
+) {
+    meta.fonts.insert(
+        id.to_string(),
+        ManagedFont {
+            label,
+            installed_at: now(),
+            bytes: bytes.len() as u64,
+            sha256: sha.map(str::to_string).unwrap_or_else(|| sha256_hex(bytes)),
+            custom_url,
+        },
+    );
+}
+
+async fn ensure_source(
+    http: &reqwest::Client,
+    store: &Store,
+    meta: &mut Meta,
+    source: &Source,
+    accept: Accept,
+) -> Result<(), InstallError> {
+    let path = font_path(store, source.id);
+    if path.is_file() {
+        remember_existing(meta, source.id, &path);
+        return Ok(());
+    }
+    let urls: Vec<String> = source.urls.iter().map(|url| (*url).to_string()).collect();
+    let bytes = download_any(http, &urls, Some(source.sha256), accept).await?;
+    write_font(store, source.id, &bytes).await?;
+    tracing::info!("查询图字体已安装：{}", source.label);
+    remember_download(
+        meta,
+        source.id,
+        source.label.to_string(),
+        &bytes,
+        Some(source.sha256),
+        None,
+    );
+    Ok(())
+}
+
+async fn ensure_custom(
+    http: &reqwest::Client,
+    store: &Store,
+    meta: &mut Meta,
+    custom_url: Option<&str>,
+) -> Result<(), InstallError> {
+    let path = font_path(store, "custom");
+    let needs = match (meta.fonts.get("custom"), custom_url) {
+        (_, Some(url)) if !custom_url_ok(url) => {
+            return Err(InstallError::new(
+                StatusCode::BAD_REQUEST,
+                "card_font_url",
+                "请填写可公开下载的 https 字体直链",
+            ));
+        }
+        (Some(font), Some(url)) => !path.is_file() || font.custom_url.as_deref() != Some(url),
+        (Some(_), None) => !path.is_file(),
+        (None, None) => {
+            return Err(InstallError::new(
+                StatusCode::BAD_REQUEST,
+                "card_font_url",
+                "首次启用自定义字体需要填写字体直链",
+            ));
+        }
+        (None, Some(_)) => true,
+    };
+    if !needs {
+        remember_existing(meta, "custom", &path);
+        return Ok(());
+    }
+    let (label, urls, sha) = resolve("custom", custom_url)?;
+    let bytes = download_any(http, &urls, sha, Accept::Cjk).await?;
+    write_font(store, "custom", &bytes).await?;
+    tracing::info!("查询图字体已安装：{label}");
+    remember_download(
+        meta,
+        "custom",
+        label,
+        &bytes,
+        sha,
+        Some(custom_url.unwrap_or_default().to_string()),
+    );
+    Ok(())
 }
 
 fn require_font_if_system_missing(
@@ -351,7 +489,7 @@ fn require_font_if_system_missing(
         return Err(InstallError::new(
             StatusCode::BAD_REQUEST,
             "card_font_required",
-            "服务器没有中文字体，请勾选至少一个字体并下载",
+            "服务器没有CJK字体，请勾选至少一个字体并下载",
         ));
     }
     Ok(())
@@ -404,10 +542,11 @@ async fn download_any(
     http: &reqwest::Client,
     urls: &[String],
     expected: Option<&str>,
+    accept: Accept,
 ) -> Result<Vec<u8>, InstallError> {
     let mut last = None;
     for url in urls {
-        match fetch(http, url, expected).await {
+        match fetch(http, url, expected, accept).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 tracing::warn!("查询图字体下载失败：{}（{}）", url_host(url), error.message);
@@ -428,6 +567,7 @@ async fn fetch(
     http: &reqwest::Client,
     url: &str,
     expected: Option<&str>,
+    accept: Accept,
 ) -> Result<Vec<u8>, InstallError> {
     let response = http
         .get(url)
@@ -473,11 +613,11 @@ async fn fetch(
             ));
         }
     }
-    if !card::validate_font_bytes(&bytes) {
+    if !accept.ok(&bytes) {
         return Err(InstallError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "card_font_invalid",
-            "这个文件不是可用的中文字体",
+            accept.invalid_message(),
         ));
     }
     Ok(bytes)
@@ -606,6 +746,9 @@ mod tests {
         let ids: Vec<_> = SOURCES.iter().map(|source| source.id).collect();
         assert_eq!(ids, ["marker_gothic", "wenkai", "yuan975", "yozai", "kose"]);
         assert_eq!(label_of("custom"), "自定义字体");
+        assert_eq!(EMOJI_SOURCE.id, "openmoji");
+        assert_eq!(label_of("openmoji"), "OpenMoji（标题符号）");
+        assert!(!SOURCES.iter().any(|source| source.id == EMOJI_SOURCE.id));
     }
 
     #[test]
@@ -619,15 +762,27 @@ mod tests {
             .all(|font| !font.active && !font.installed));
         assert!(view.active.is_empty());
         assert_eq!(view.installed_bytes, 0);
+        assert_eq!(view.emoji.id, "openmoji");
+        assert!(!view.emoji.active);
+        assert!(!view.emoji.installed);
+        assert!(!view.fonts.iter().any(|font| font.id == "openmoji"));
     }
 
     #[test]
     fn unknown_font_ids_are_rejected_and_duplicates_collapse() {
         let error = normalize(&["nope".to_string()]).unwrap_err();
         assert_eq!(error.code, "card_font_source");
+        let error = normalize(&["openmoji".to_string()]).unwrap_err();
+        assert_eq!(error.code, "card_font_source");
         let normalized =
             normalize(&["wenkai".to_string(), "wenkai".to_string(), " ".to_string()]).unwrap();
         assert_eq!(normalized, ["wenkai"]);
+    }
+
+    #[test]
+    fn emoji_bytes_are_not_accepted_as_cjk() {
+        assert!(!card::validate_emoji_font_bytes(b"not a font"));
+        assert!(!card::validate_font_bytes(b"not a font"));
     }
 
     #[test]
