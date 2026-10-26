@@ -71,14 +71,19 @@ enum GroupChange {
     Rejected,
 }
 
-/// `查询` / `/查询` / `%查询`, whitespace ignored.
+fn live_cover_url(batch: &[OutItem]) -> Option<&str> {
+    let [item] = batch else {
+        return None;
+    };
+    (item.kind == EventKind::StreamLive)
+        .then(|| item.extra.live.as_ref()?.thumbnail.as_deref())
+        .flatten()
+        .filter(|url| format::is_public_image_url(url))
+}
+
+/// `查询` / `/查询` / `%查询`, whitespace and leftover `<@…>` tags ignored.
 fn is_group_query(content: &str) -> bool {
-    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
-    let text = compact
-        .strip_prefix('/')
-        .or_else(|| compact.strip_prefix('%'))
-        .unwrap_or(&compact);
-    text == "查询"
+    commands::parse_query(content)
 }
 
 #[derive(Debug, Default)]
@@ -321,6 +326,9 @@ pub struct Worker {
     watch_index: watch_index::WatchIndex,
     live_now: Vec<live::LiveObservation>,
     watch_channels: Vec<live::ResolvedWatchChannel>,
+    /// Resolved 群开播通知关注列表; the index follows this together with
+    /// [`Self::watch_channels`] so a group-only channel is still polled.
+    group_channels: Vec<live::ResolvedWatchChannel>,
     /// Group fan-out detection (its own absence clock, keyed per group).
     group_live: LiveWatch,
     roster: super::groups::Roster,
@@ -592,6 +600,7 @@ impl Worker {
             watch_index: watch_index::WatchIndex::default(),
             live_now: Vec::new(),
             watch_channels: Vec::new(),
+            group_channels: Vec::new(),
             group_live: LiveWatch::default(),
             roster: super::groups::Roster::default(),
             group_queries: HashMap::new(),
@@ -1333,11 +1342,13 @@ impl Worker {
             Authority::Fallback => Some(format::LABEL_FALLBACK.to_string()),
             _ => None,
         };
-        let rendered = self.render(&batch, now, digest.owner.clone(), label);
-        let outcome = match tokio::time::timeout(
-            Duration::from_secs(SEND_CAP_SECS),
-            self.send(&rendered, now),
-        )
+        let mut rendered = self.render(&batch, now, digest.owner.clone(), label);
+        let outcome = match tokio::time::timeout(Duration::from_secs(SEND_CAP_SECS), async {
+            rendered.cover =
+                group_send::fetch_image(&self.http, live_cover_url(&batch), group_send::COVER_MAX)
+                    .await;
+            self.send(&rendered, now).await
+        })
         .await
         {
             Ok(outcome) => outcome,
@@ -1558,6 +1569,7 @@ impl Worker {
             text,
             minimal: format::minimal(batch, &ctx),
             markdown,
+            cover: None,
             // Only critical alerts may spend a 唤醒推送 (info/warning never).
             critical: batch.iter().any(|item| {
                 item.severity() == super::event::Severity::Critical && item.item == ItemKind::Alert
@@ -1593,7 +1605,9 @@ impl Worker {
     /// `seen` carries the status-card observations: the channel this node
     /// relays. Watched channels that are not relayed come from
     /// `watch_index.rs` (YouTube poll plus Twitch/Niconico overlay cards),
-    /// appended here so both sources feed one detector.
+    /// appended here so both sources feed the private and group detectors.
+    /// The index follows whichever of the two lists is on: they are
+    /// independent, so a group-only roster must still be polled.
     fn channel_live(&mut self, now: u64, seen: &[live::LiveObservation]) {
         let catalog = match super::config::WatchCatalog::load(&self.store) {
             Ok(catalog) => catalog,
@@ -1604,10 +1618,13 @@ impl Worker {
             }
         };
         self.watch_channels = live::resolve_watch(&self.cfg.watch, &catalog);
+        self.group_channels = live::resolve_watch(&self.cfg.group_watch, &catalog);
         let can_send =
             self.cfg.enabled && matches!(self.authority, Authority::Primary | Authority::Delegate);
-        self.watch_index
-            .follow(can_send && self.cfg.watch.enabled, &self.watch_channels);
+        self.watch_index.follow_lists(
+            (can_send && self.cfg.watch.enabled).then_some(self.watch_channels.as_slice()),
+            (can_send && self.cfg.group_watch.enabled).then_some(self.group_channels.as_slice()),
+        );
         let mut seen = seen.to_vec();
         let known: HashSet<String> = seen.iter().map(|obs| obs.ident()).collect();
         seen.extend(
@@ -1677,17 +1694,7 @@ impl Worker {
             .into_iter()
             .map(|(local_id, openid)| (local_id, openid.to_string()))
             .collect();
-        if groups.is_empty() {
-            return;
-        }
-        let Ok(catalog) = super::config::WatchCatalog::load(&self.store) else {
-            return;
-        };
-        let channels = live::resolve_watch(&self.cfg.group_watch, &catalog);
-        if channels.is_empty() {
-            return;
-        }
-        if self.secret.is_none() {
+        if groups.is_empty() || self.group_channels.is_empty() || self.secret.is_none() {
             return;
         }
         let refs: Vec<(u32, &str)> = groups
@@ -1698,7 +1705,7 @@ impl Worker {
             now,
             self.cfg.group_watch.enabled,
             &refs,
-            &channels,
+            &self.group_channels,
             seen,
             &mut self.ledger,
             true,
@@ -1728,6 +1735,7 @@ impl Worker {
                     name: info.name,
                     platforms: info.platforms,
                     title: info.title,
+                    thumbnail: info.thumbnail,
                 },
             ));
         }
@@ -1765,12 +1773,11 @@ impl Worker {
         })
     }
 
-    /// A checked, still-present group for this openid.
-    fn roster_target(&self, openid: &str) -> Option<(u32, String)> {
+    /// A still-present group for this openid. 「查询」 is passive: the
+    /// panel tick and 主动发言 only gate live notices.
+    fn roster_query_target(&self, openid: &str) -> Option<(u32, String)> {
         self.roster
-            .targets()
-            .into_iter()
-            .find(|(_, target)| *target == openid)
+            .query_target(openid)
             .map(|(local_id, target)| (local_id, target.to_string()))
     }
 
@@ -1795,12 +1802,13 @@ impl Worker {
         }
     }
 
-    /// 「查询」 from a checked group: one passive reply, rate limited per group.
+    /// 「查询」 from a group the bot is in: one passive reply, rate limited
+    /// per group. The first @ after a find must answer; ticking is for 开播.
     fn answer_group_query(&mut self, openid: &str, msg_id: &str, content: &str, now: u64) {
         if !self.cfg.enabled || !self.gateway_owner || !is_group_query(content) {
             return;
         }
-        let Some((_local_id, target)) = self.roster_target(openid) else {
+        let Some((_local_id, target)) = self.roster_query_target(openid) else {
             return;
         };
         if !self
@@ -2499,6 +2507,7 @@ impl Worker {
         let watched_accounts: HashSet<_> = self
             .watch_channels
             .iter()
+            .chain(self.group_channels.iter())
             .flat_map(|channel| {
                 channel
                     .accounts
@@ -2512,12 +2521,16 @@ impl Worker {
             .map(|obs| obs.ident())
             .filter(|ident| watched_accounts.contains(ident))
             .collect();
-        let live_entries: Vec<_> = self
-            .watch_channels
-            .iter()
-            .filter(|channel| channel.live_info(&self.live_now).is_some())
-            .map(|channel| serde_json::json!({"kind":channel.kind,"name":channel.name}))
-            .collect();
+        let live_entries: Vec<_> = {
+            let mut names = HashSet::new();
+            self.watch_channels
+                .iter()
+                .chain(self.group_channels.iter())
+                .filter(|channel| channel.live_info(&self.live_now).is_some())
+                .filter(|channel| names.insert((channel.kind, channel.name.as_str())))
+                .map(|channel| serde_json::json!({"kind":channel.kind,"name":channel.name}))
+                .collect()
+        };
         let mut status = serde_json::json!({
             "worker": "running",
             "node_id": self.node_id,

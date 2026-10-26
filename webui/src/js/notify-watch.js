@@ -14,6 +14,11 @@ export function groupLabel(group) {
   return group?.local_id ? `群 ${group.local_id}` : '群';
 }
 
+/// The group channel list has nowhere to send until a group is ticked.
+export function groupWatchVisible(groups) {
+  return (Array.isArray(groups) ? groups : []).some(group => Boolean(group?.enabled));
+}
+
 export function watchKey(channel) {
   if (channel?.kind === 'configured' || channel?.kind === 'manual') return `${channel.kind}:${text(channel.name)}`;
   const id = text(channel?.channel_id);

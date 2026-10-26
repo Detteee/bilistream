@@ -1213,6 +1213,70 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
 }
 
 #[tokio::test]
+async fn group_watch_without_private_watch_reports_live_from_the_index() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    store
+        .write(
+            "channels.json",
+            json!({"channels":[{
+                "name":"主频道","aliases":[],"platforms":{"youtube":"UCwatched"}
+            }]}),
+        )
+        .unwrap();
+    crate::notify::groups::discovered(&store, "group-openid-1", 10, "solo").unwrap();
+    crate::notify::groups::save_enabled(&store, 1, &[(1, true)], "solo", 20).unwrap();
+    let (mut cfg, rev) = store::load_config(&store).unwrap();
+    cfg.watch.enabled = false;
+    cfg.group_watch.enabled = true;
+    cfg.group_watch
+        .channels
+        .push(crate::notify::config::WatchChannel::Configured {
+            name: "主频道".into(),
+        });
+    store::save_config(&store, &cfg, rev).unwrap();
+    let mut worker = ready_worker(&store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    worker.watch_index.publish_rows(
+        now,
+        vec![crate::notify::live::LiveObservation {
+            platform: "youtube".into(),
+            channel_id: "UCwatched".into(),
+            channel_name: "主频道".into(),
+            title: Some("【歌枠】".into()),
+            thumbnail: None,
+        }],
+    );
+    worker.channel_live(now, &[]);
+    assert_eq!(
+        worker.tracker.queued(),
+        0,
+        "the private list is off, so C2C stays quiet"
+    );
+    assert!(
+        crate::notify::live::session_open(&worker.ledger, "group.stream.live:configured:主频道:1"),
+        "a group-only follow must still open the group episode"
+    );
+    let status = worker.status(now, &single_node());
+    assert_eq!(
+        status["watch"]["live_entries"],
+        json!([{"kind":"configured","name":"主频道"}])
+    );
+    worker.channel_live(now + 15, &[]);
+    assert_eq!(
+        worker
+            .ledger
+            .mark("group.stream.live:configured:主频道:1")
+            .map(|mark| mark.notified_at),
+        Some(now),
+        "the same index rows are not a second 开播"
+    );
+}
+
+#[tokio::test]
 async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
     crate::install_crypto_provider();
     let _tw = crate::plugins::twitch_live::WatchTestGuard::acquire();
@@ -2732,12 +2796,69 @@ async fn a_non_holder_records_the_broadcast_but_never_sends() {
     assert!(mock.messages().is_empty());
 }
 
+#[tokio::test]
+async fn a_new_unticked_group_answers_query_on_the_first_at() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    let mut worker = ready_worker(&store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-query-1".into(),
+            content: "<@!BOTID>/查询".into(),
+            at: now,
+        })
+        .await;
+    assert_eq!(worker.roster.groups.len(), 1);
+    assert!(!worker.roster.groups[0].enabled, "新群默认不勾");
+    assert!(worker.roster.targets().is_empty(), "未勾选不推开播");
+    assert_eq!(worker.roster.query_target(GROUP), Some((1, GROUP)));
+    assert!(
+        worker.group_queries.contains_key(GROUP),
+        "第一次 @查询 就要回复，不能等面板勾选"
+    );
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-hi-1".into(),
+            content: "hello".into(),
+            at: now + 10,
+        })
+        .await;
+    assert_eq!(worker.group_queries.len(), 1);
+}
+
 #[test]
 fn group_queries_accept_three_spellings_and_nothing_else() {
-    for text in ["查询", "/查询", "%查询", " 查 询 ", "/ 查询\n"] {
+    for text in [
+        "查询",
+        "/查询",
+        "%查询",
+        " 查 询 ",
+        "/ 查询\n",
+        "／查询",
+        "<@!ABC>查询",
+        "<@ABC>/查询",
+    ] {
         assert!(is_group_query(text), "{text:?}");
     }
-    for text in ["", "查询吗", "查询 1", "查", "？查询", "%", "/", "check"] {
+    for text in [
+        "",
+        "查询吗",
+        "查询 1",
+        "查",
+        "？查询",
+        "%",
+        "/",
+        "check",
+        "<@!ABC>查询吗",
+    ] {
         assert!(!is_group_query(text), "{text:?}");
     }
 }

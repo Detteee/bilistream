@@ -31,6 +31,7 @@ fn message(critical: bool) -> Rendered {
         text: "🔴 节点故障 · b".into(),
         minimal: "节点故障 b".into(),
         markdown: None,
+        cover: None,
         critical,
         undelivered_included: false,
     }

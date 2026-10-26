@@ -4,7 +4,7 @@
 //! relay, or the heartbeat, and a failure is only logged. Fields match the
 //! public page projection, so the cards say the same thing the page shows.
 
-use super::format::delink;
+use super::format::{self, delink};
 use super::qq::api::{self, C2cMessage, GroupMessage, QqMode};
 use super::qq::card::{self, CardData, CardEntry};
 use super::qq::token::TokenCache;
@@ -24,11 +24,15 @@ pub struct Sender {
     pub token_url: String,
 }
 
+/// JPEG/PNG cover cap shared with the query-card thumbnail fetch.
+pub(crate) const COVER_MAX: usize = 2 * 1024 * 1024;
+
 /// One channel that just started, as the group sees it.
 pub struct LiveNotice {
     pub name: String,
     pub platforms: Vec<String>,
     pub title: Option<String>,
+    pub thumbnail: Option<String>,
 }
 
 impl LiveNotice {
@@ -50,7 +54,8 @@ impl LiveNotice {
 }
 
 /// A group opening notice. The switch command is only there when a viewer
-/// could press 「切换」 on the public page.
+/// could press 「切换」 on the public page. No `发送节点` footer: this is
+/// audience-facing, not cluster ops.
 pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
     let mut text = format!("🟢 {} 开播了", delink(&notice.name));
     if let Some(platform) = notice.platform_label() {
@@ -103,6 +108,10 @@ pub fn switch_command(
 
 /// Send one notice to each target, serially (the QQ docs' pacing and the
 /// design's "多群发送串行"). A failed group does not stop the rest.
+///
+/// Cover bytes are fetched once, then uploaded per group (`file_info` is
+/// scoped to that openid). Media (`msg_type=7` + caption) is preferred;
+/// text is the fallback so a cover miss still delivers the notice.
 pub async fn send_live(sender: &Sender, targets: &[String], notice: LiveNotice) {
     let Some(token) = token(sender).await else {
         return;
@@ -113,34 +122,65 @@ pub async fn send_live(sender: &Sender, targets: &[String], notice: LiveNotice) 
     };
     let command = switch_command(&notice, &streams, restreaming);
     let text = live_text(&notice, command.as_deref());
+    let cover = fetch_image(
+        &sender.http,
+        notice
+            .thumbnail
+            .as_deref()
+            .filter(|url| format::is_public_image_url(url)),
+        COVER_MAX,
+    )
+    .await;
     for openid in targets {
-        let result = api::send_group_text(
-            &sender.http,
-            &sender.api_base,
-            &token,
-            openid,
-            &GroupMessage {
-                content: &text,
-                msg_id: None,
-                msg_seq: 1,
-            },
-        )
-        .await;
+        let result = deliver_group(sender, &token, openid, &text, cover.as_deref()).await;
         if !result.ok {
-            tracing::debug!(
-                "QQ 群开播通知未送达 (http {}, code {:?})",
-                result.http_status,
-                result.code
-            );
+            tracing::warn!("QQ 群开播通知未送达：{}", result.reason());
         }
     }
+}
+
+async fn deliver_group(
+    sender: &Sender,
+    token: &super::qq::token::AccessToken,
+    openid: &str,
+    text: &str,
+    cover: Option<&[u8]>,
+) -> api::ApiResult {
+    let message = GroupMessage {
+        content: text,
+        msg_id: None,
+        msg_seq: 1,
+    };
+    if let Some(bytes) = cover {
+        let upload =
+            api::upload_group_image(&sender.http, &sender.api_base, token, openid, bytes).await;
+        if let Some(file_info) = upload.file_info.as_deref() {
+            let result = api::send_group_image(
+                &sender.http,
+                &sender.api_base,
+                token,
+                openid,
+                file_info,
+                &message,
+            )
+            .await;
+            if result.ok {
+                return result;
+            }
+        }
+    }
+    api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await
 }
 
 enum QueryAnswer {
     Empty,
     Unavailable,
     Text(String),
-    Image(Vec<u8>),
+    /// Card bytes plus the text list used when the group image path fails.
+    Image {
+        png: Vec<u8>,
+        fallback: String,
+    },
 }
 
 /// Answer one group 「查询」 with a passive image (or the text fallback).
@@ -158,33 +198,9 @@ pub async fn answer_query(sender: &Sender, group_openid: &str, msg_id: &str) {
         QueryAnswer::Text(text) => {
             reply_group_text(sender, &token, group_openid, msg_id, &text).await;
         }
-        QueryAnswer::Image(png) => {
-            let upload =
-                api::upload_group_image(&sender.http, &sender.api_base, &token, group_openid, &png)
-                    .await;
-            let Some(file_info) = upload.file_info else {
-                tracing::debug!(
-                    "QQ 群查询图上传失败 (http {}, code {:?})",
-                    upload.result.http_status,
-                    upload.result.code
-                );
-                return;
-            };
-            let result = api::send_group_image(
-                &sender.http,
-                &sender.api_base,
-                &token,
-                group_openid,
-                &file_info,
-                msg_id,
-            )
-            .await;
-            if !result.ok {
-                tracing::debug!(
-                    "QQ 群查询图未送达 (http {}, code {:?})",
-                    result.http_status,
-                    result.code
-                );
+        QueryAnswer::Image { png, fallback } => {
+            if !reply_group_card(sender, &token, group_openid, msg_id, &png).await {
+                reply_group_text(sender, &token, group_openid, msg_id, &fallback).await;
             }
         }
     }
@@ -233,35 +249,12 @@ pub async fn answer_c2c_query(
         QueryAnswer::Text(text) => {
             reply_c2c_text(sender, &token, openid, msg_id, msg_seq, &text, context, now).await;
         }
-        QueryAnswer::Image(png) => {
-            let upload =
-                api::upload_c2c_image(&sender.http, &sender.api_base, &token, openid, &png).await;
-            let Some(file_info) = upload.file_info else {
-                tracing::debug!(
-                    "QQ 查询图上传失败 (http {}, code {:?})",
-                    upload.result.http_status,
-                    upload.result.code
-                );
-                return;
-            };
-            let result = api::send_c2c_image(
-                &sender.http,
-                &sender.api_base,
-                &token,
-                openid,
-                &file_info,
-                msg_id,
-                msg_seq,
-                context,
-                now,
-            )
-            .await;
-            if !result.ok {
-                tracing::debug!(
-                    "QQ 查询图未送达 (http {}, code {:?})",
-                    result.http_status,
-                    result.code
-                );
+        QueryAnswer::Image { png, fallback } => {
+            if !reply_c2c_card(sender, &token, openid, msg_id, msg_seq, &png, context, now).await {
+                reply_c2c_text(
+                    sender, &token, openid, msg_id, msg_seq, &fallback, context, now,
+                )
+                .await;
             }
         }
     }
@@ -282,8 +275,9 @@ async fn query_answer(sender: &Sender) -> QueryAnswer {
     if live.is_empty() && upcoming.is_empty() {
         return QueryAnswer::Empty;
     }
+    let fallback = text_list(&live, &upcoming, &channels);
     if !card::available() {
-        return QueryAnswer::Text(text_list(&live, &upcoming, &channels));
+        return QueryAnswer::Text(fallback);
     }
     let entries = futures_util::future::join_all(
         live.iter()
@@ -302,8 +296,8 @@ async fn query_answer(sender: &Sender) -> QueryAnswer {
         .ok()
         .flatten();
     match png {
-        Some(png) if png.len() <= 5 * 1024 * 1024 => QueryAnswer::Image(png),
-        _ => QueryAnswer::Text(text_list(&live, &upcoming, &channels)),
+        Some(png) if png.len() <= 5 * 1024 * 1024 => QueryAnswer::Image { png, fallback },
+        _ => QueryAnswer::Text(fallback),
     }
 }
 
@@ -317,8 +311,8 @@ async fn card_entry(
     let now = chrono::Utc::now();
     let (on_air, elapsed) = card_live_marks(stream, restream, now);
     let (avatar, thumbnail) = tokio::join!(
-        fetch_image(sender, stream.channel_photo.as_deref(), 512 * 1024),
-        fetch_image(sender, stream.thumbnail.as_deref(), 2 * 1024 * 1024),
+        fetch_image(&sender.http, stream.channel_photo.as_deref(), 512 * 1024),
+        fetch_image(&sender.http, stream.thumbnail.as_deref(), COVER_MAX),
     );
     CardEntry {
         title: stream.title.clone(),
@@ -425,6 +419,47 @@ fn card_live_marks(
     )
 }
 
+async fn reply_group_card(
+    sender: &Sender,
+    token: &super::qq::token::AccessToken,
+    group_openid: &str,
+    msg_id: &str,
+    png: &[u8],
+) -> bool {
+    let upload =
+        api::upload_group_image(&sender.http, &sender.api_base, token, group_openid, png).await;
+    let Some(file_info) = upload.file_info else {
+        tracing::warn!(
+            "QQ 群查询图上传失败：已改发文本（http {}, code {:?}）",
+            upload.result.http_status,
+            upload.result.code
+        );
+        return false;
+    };
+    let result = api::send_group_image(
+        &sender.http,
+        &sender.api_base,
+        token,
+        group_openid,
+        &file_info,
+        &GroupMessage {
+            content: " ",
+            msg_id: Some(msg_id),
+            msg_seq: 1,
+        },
+    )
+    .await;
+    if result.ok {
+        return true;
+    }
+    tracing::warn!(
+        "QQ 群查询图未送达：已改发文本（http {}, code {:?}）",
+        result.http_status,
+        result.code
+    );
+    false
+}
+
 async fn reply_group_text(
     sender: &Sender,
     token: &super::qq::token::AccessToken,
@@ -445,12 +480,61 @@ async fn reply_group_text(
     )
     .await;
     if !result.ok {
-        tracing::debug!(
-            "QQ 群查询回复未送达 (http {}, code {:?})",
+        tracing::warn!(
+            "QQ 群查询回复未送达：（http {}, code {:?}）",
             result.http_status,
             result.code
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reply_c2c_card(
+    sender: &Sender,
+    token: &super::qq::token::AccessToken,
+    openid: &str,
+    msg_id: &str,
+    msg_seq: u32,
+    png: &[u8],
+    context: &AttemptContext,
+    now: u64,
+) -> bool {
+    let upload = api::upload_c2c_image(&sender.http, &sender.api_base, token, openid, png).await;
+    let Some(file_info) = upload.file_info else {
+        tracing::warn!(
+            "QQ 查询图上传失败：已改发文本（http {}, code {:?}）",
+            upload.result.http_status,
+            upload.result.code
+        );
+        return false;
+    };
+    let result = api::send_c2c_image(
+        &sender.http,
+        &sender.api_base,
+        token,
+        &file_info,
+        &C2cMessage {
+            openid,
+            content: " ",
+            markdown: false,
+            mode: QqMode::Passive,
+            msg_id: Some(msg_id),
+            event_id: None,
+            msg_seq,
+        },
+        context,
+        now,
+    )
+    .await;
+    if result.ok {
+        return true;
+    }
+    tracing::warn!(
+        "QQ 查询图未送达：已改发文本（http {}, code {:?}）",
+        result.http_status,
+        result.code
+    );
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -482,8 +566,8 @@ async fn reply_c2c_text(
     )
     .await;
     if !result.ok {
-        tracing::debug!(
-            "QQ 查询回复未送达 (http {}, code {:?})",
+        tracing::warn!(
+            "QQ 查询回复未送达：（http {}, code {:?}）",
             result.http_status,
             result.code
         );
@@ -536,7 +620,11 @@ pub(crate) async fn token(sender: &Sender) -> Option<super::qq::token::AccessTok
 /// Prefer the public thumbnail cache (already fetched, YouTube CDN fallback
 /// applied). A live GET is only the miss path, and asks for JPEG/PNG so a
 /// WebP response cannot blank the disc.
-async fn fetch_image(sender: &Sender, url: Option<&str>, limit: usize) -> Option<Vec<u8>> {
+pub(crate) async fn fetch_image(
+    http: &reqwest::Client,
+    url: Option<&str>,
+    limit: usize,
+) -> Option<Vec<u8>> {
     let url = url?;
     if let Some(bytes) = crate::webui::public::thumbnails::bytes_for(url).await {
         if jpeg_or_png(&bytes) && bytes.len() <= limit {
@@ -546,8 +634,7 @@ async fn fetch_image(sender: &Sender, url: Option<&str>, limit: usize) -> Option
     if url.starts_with("/t/") || !crate::webui::public::thumbnails::host_is_allowed(url) {
         return None;
     }
-    let response = sender
-        .http
+    let response = http
         .get(url)
         .header(
             "User-Agent",
@@ -622,7 +709,18 @@ mod tests {
             name: "主频道".into(),
             platforms: platforms.iter().map(|p| (*p).to_string()).collect(),
             title: Some("今晚直播".into()),
+            thumbnail: None,
         }
+    }
+
+    #[test]
+    fn live_text_never_embeds_the_cover_url() {
+        let mut notice = notice(&["youtube"]);
+        notice.thumbnail = Some("https://i.ytimg.com/vi/fixture0001/sddefault.jpg".into());
+        let text = live_text(&notice, None);
+        assert!(!text.contains("http"), "{text}");
+        assert!(!text.contains("ytimg"), "{text}");
+        assert_eq!(text, "🟢 主频道 开播了\nYouTube · 今晚直播");
     }
 
     #[test]
@@ -639,8 +737,16 @@ mod tests {
             name: "主频道".into(),
             platforms: vec!["niconico".into()],
             title: None,
+            thumbnail: None,
         };
         assert_eq!(live_text(&nico, None), "🟢 主频道 开播了");
+        for text in [
+            live_text(&notice(&["youtube"]), None),
+            live_text(&notice(&["twitch"]), Some("%转播%TW%主频道%其他单机")),
+            live_text(&nico, None),
+        ] {
+            assert!(!text.contains("发送节点"), "{text}");
+        }
     }
 
     #[test]

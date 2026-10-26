@@ -432,6 +432,10 @@ test('watch and font lists fill columns from the panel width, not the viewport',
   assert.doesNotMatch(css, /@media \(max-width: 900px\) \{[\s\S]*?\.notify-watch-list/,
     '900px viewport no longer collapses the watch list to one stretched column');
   assert.match(html, /id="notify-watch-select-all"/, 'private watch list has select-all');
+  assert.match(html, /id="notify-groups"[\s\S]*id="notify-group-watch"/,
+    'QQ groups come first so the watch list can stay hidden until a group is ticked');
+  assert.match(html, /<section class="notify-section notify-watch" id="notify-group-watch"[^>]*\bhidden\b/,
+    'group watch list is hidden until JS finds a ticked group');
   assert.match(html, /id="notify-group-watch-select-all"/, 'group watch list has select-all');
   assert.match(html, /id="notify-card-font-select-all"/, 'query-card fonts have select-all');
   assert.doesNotMatch(html, /notify-watch-picker/, 'watch lists are an always-visible roster, not a closed fold');

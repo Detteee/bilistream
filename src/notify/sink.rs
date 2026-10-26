@@ -58,6 +58,9 @@ pub struct Rendered {
     pub minimal: String,
     /// Markdown body, when the style asks for it.
     pub markdown: Option<String>,
+    /// JPEG/PNG cover for a single `stream.live` notice. The sink uploads it
+    /// and sends `msg_type=7` with the text as caption; missing cover stays text.
+    pub cover: Option<Vec<u8>>,
     /// Critical alerts may spend an `is_wakeup` recall.
     pub critical: bool,
     /// Every body carries the 「另有 N 条通知未送达」 count; on delivery the

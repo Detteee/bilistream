@@ -97,32 +97,32 @@ impl QqSink {
                 Ok(token) => token,
                 Err(error) => return Attempt::Done(token_outcome(error), false),
             };
+            let caption = crate::notify::format::with_cta(&message.text, cta, false);
             let content = if minimal {
                 message.minimal.clone()
             } else if markdown {
                 let body = message.markdown.as_deref().unwrap_or(&message.text);
                 crate::notify::format::with_cta(body, cta, true)
             } else {
-                crate::notify::format::with_cta(&message.text, cta, false)
+                caption.clone()
             };
-            let content = content.as_str();
-            let result = api::send_c2c(
-                &self.http,
-                &self.target.api_base,
-                &token,
-                &C2cMessage {
-                    openid: &self.target.openid,
-                    content,
-                    markdown: markdown && !minimal,
-                    mode,
-                    msg_id,
-                    event_id: None,
-                    msg_seq,
-                },
-                &message.attempt,
-                ctx.now,
-            )
-            .await;
+            let result = if !minimal {
+                match self
+                    .send_cover(&token, message, &caption, mode, msg_id, msg_seq, ctx)
+                    .await
+                {
+                    Some(result) if result.ok => result,
+                    _ => {
+                        self.send_text(
+                            &token, message, &content, markdown, mode, msg_id, msg_seq, ctx,
+                        )
+                        .await
+                    }
+                }
+            } else {
+                self.send_text(&token, message, &content, false, mode, msg_id, msg_seq, ctx)
+                    .await
+            };
             tracing::debug!(
                 "QQ 通知发送：mode={} ok={} http={} code={:?} trace={:?}",
                 mode.as_str(),
@@ -197,6 +197,83 @@ impl QqSink {
                 }
             }
         }
+    }
+
+    fn envelope<'a>(
+        &'a self,
+        content: &'a str,
+        markdown: bool,
+        mode: QqMode,
+        msg_id: Option<&'a str>,
+        msg_seq: u32,
+    ) -> C2cMessage<'a> {
+        C2cMessage {
+            openid: &self.target.openid,
+            content,
+            markdown,
+            mode,
+            msg_id,
+            event_id: None,
+            msg_seq,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_cover(
+        &self,
+        token: &token::AccessToken,
+        message: &Rendered,
+        caption: &str,
+        mode: QqMode,
+        msg_id: Option<&str>,
+        msg_seq: u32,
+        ctx: &DeliveryContext<'_>,
+    ) -> Option<ApiResult> {
+        let bytes = message.cover.as_deref().filter(|bytes| !bytes.is_empty())?;
+        let upload = api::upload_c2c_image(
+            &self.http,
+            &self.target.api_base,
+            token,
+            &self.target.openid,
+            bytes,
+        )
+        .await;
+        let file_info = upload.file_info?;
+        Some(
+            api::send_c2c_image(
+                &self.http,
+                &self.target.api_base,
+                token,
+                &file_info,
+                &self.envelope(caption, false, mode, msg_id, msg_seq),
+                &message.attempt,
+                ctx.now,
+            )
+            .await,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text(
+        &self,
+        token: &token::AccessToken,
+        message: &Rendered,
+        content: &str,
+        markdown: bool,
+        mode: QqMode,
+        msg_id: Option<&str>,
+        msg_seq: u32,
+        ctx: &DeliveryContext<'_>,
+    ) -> ApiResult {
+        api::send_c2c(
+            &self.http,
+            &self.target.api_base,
+            token,
+            &self.envelope(content, markdown, mode, msg_id, msg_seq),
+            &message.attempt,
+            ctx.now,
+        )
+        .await
     }
 }
 

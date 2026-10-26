@@ -74,6 +74,31 @@ fn the_receive_switch_turns_active_messages_off_and_on() {
 }
 
 #[test]
+fn query_reaches_an_unticked_or_rejected_group_but_not_a_left_one() {
+    let temp = TestStore::new("groups");
+    let store = &temp.1;
+    discovered(store, "openid-a", 10, "node-a").unwrap();
+    let roster = load(store).unwrap();
+    assert!(roster.targets().is_empty(), "新群默认不勾，开播不推");
+    assert_eq!(roster.query_target("openid-a"), Some((1, "openid-a")));
+    assert!(roster.query_target("openid-other").is_none());
+
+    save_enabled(store, 1, &[(1, true)], "node-a", 20).unwrap();
+    rejected(store, "openid-a", 30, "node-a").unwrap();
+    let roster = load(store).unwrap();
+    assert!(roster.targets().is_empty(), "关掉主动发言就不推开播");
+    assert_eq!(
+        roster.query_target("openid-a"),
+        Some((1, "openid-a")),
+        "查询是被动回复"
+    );
+
+    left(store, "openid-a", 40, "node-a").unwrap();
+    let roster = load(store).unwrap();
+    assert!(roster.query_target("openid-a").is_none());
+}
+
+#[test]
 fn saving_an_older_revision_is_a_conflict_and_never_writes() {
     let temp = TestStore::new("groups");
     let store = &temp.1;

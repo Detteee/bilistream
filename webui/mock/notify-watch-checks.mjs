@@ -47,6 +47,8 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
   try {
     await open('watch');
     const before = (await writes()).length;
+    assert.equal(await evaluate(`${el('notify-group-watch')}.hidden`), true,
+      'group watch list stays hidden until a QQ group is ticked');
     assert.equal(await evaluate(`${el('notify-watch-enabled')}.checked`), false);
     assert.equal(await evaluate(`${el('notify-watch-body')}.hidden`), true);
     assert.equal(await onlyConfiguredControls(), true);

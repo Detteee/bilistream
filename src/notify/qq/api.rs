@@ -69,6 +69,11 @@ pub fn c2c_body(message: &C2cMessage<'_>) -> serde_json::Value {
     } else {
         serde_json::json!({"msg_type": 0, "content": message.content})
     };
+    apply_c2c_mode(&mut body, message);
+    body
+}
+
+fn apply_c2c_mode(body: &mut serde_json::Value, message: &C2cMessage<'_>) {
     match message.mode {
         QqMode::Passive => {
             match (message.msg_id, message.event_id) {
@@ -81,7 +86,6 @@ pub fn c2c_body(message: &C2cMessage<'_>) -> serde_json::Value {
         QqMode::Wakeup => body["is_wakeup"] = true.into(),
         QqMode::Active => {}
     }
-    body
 }
 
 /// Path segments come from config; keep them to the openid alphabet.
@@ -127,12 +131,25 @@ pub fn group_text_body(message: &GroupMessage<'_>) -> serde_json::Value {
     body
 }
 
-fn image_body(file_info: &str, msg_id: Option<&str>, msg_seq: u32) -> serde_json::Value {
-    let mut body = serde_json::json!({"msg_type": 7, "media": {"file_info": file_info}});
-    if let Some(msg_id) = msg_id {
-        body["msg_id"] = msg_id.into();
-        body["msg_seq"] = msg_seq.max(1).into();
-    }
+/// `msg_type=7`. QQ rejects an empty `content` on media, so a blank caption
+/// becomes a single space (the official image-only form).
+fn media_body(content: &str, file_info: &str) -> serde_json::Value {
+    serde_json::json!({
+        "msg_type": 7,
+        "content": if content.is_empty() { " " } else { content },
+        "media": {"file_info": file_info},
+    })
+}
+
+fn group_media_body(file_info: &str, message: &GroupMessage<'_>) -> serde_json::Value {
+    let mut body = media_body(message.content, file_info);
+    passive_group_fields(&mut body, message);
+    body
+}
+
+fn c2c_media_body(file_info: &str, message: &C2cMessage<'_>) -> serde_json::Value {
+    let mut body = media_body(message.content, file_info);
+    apply_c2c_mode(&mut body, message);
     body
 }
 
@@ -150,21 +167,14 @@ pub async fn send_group_text(
     group_openid: &str,
     message: &GroupMessage<'_>,
 ) -> ApiResult {
-    let url = format!(
-        "{}/v2/groups/{}/messages",
-        api_base.trim_end_matches('/'),
-        safe_segment(group_openid)
-    );
-    post_api(
+    post_group(
         http,
-        url,
+        api_base,
         token,
+        group_openid,
         &group_text_body(message),
-        &[group_openid],
-        None,
     )
     .await
-    .result
 }
 
 pub async fn send_group_image(
@@ -173,23 +183,33 @@ pub async fn send_group_image(
     token: &AccessToken,
     group_openid: &str,
     file_info: &str,
-    msg_id: &str,
+    message: &GroupMessage<'_>,
+) -> ApiResult {
+    post_group(
+        http,
+        api_base,
+        token,
+        group_openid,
+        &group_media_body(file_info, message),
+    )
+    .await
+}
+
+async fn post_group(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    body: &serde_json::Value,
 ) -> ApiResult {
     let url = format!(
         "{}/v2/groups/{}/messages",
         api_base.trim_end_matches('/'),
         safe_segment(group_openid)
     );
-    post_api(
-        http,
-        url,
-        token,
-        &image_body(file_info, Some(msg_id), 1),
-        &[group_openid],
-        None,
-    )
-    .await
-    .result
+    post_api(http, url, token, body, &[group_openid], None)
+        .await
+        .result
 }
 
 /// What `GET /v2/groups/{id}/info` reported. Only the name is used here;
@@ -254,7 +274,7 @@ pub struct UploadedFile {
     pub result: ApiResult,
 }
 
-/// `POST /v2/groups/{id}/files` with the PNG as base64 `file_data`.
+/// `POST /v2/groups/{id}/files` with JPEG/PNG as base64 `file_data`.
 pub async fn upload_group_image(
     http: &reqwest::Client,
     api_base: &str,
@@ -265,7 +285,7 @@ pub async fn upload_group_image(
     upload_image(http, api_base, token, "groups", group_openid, png).await
 }
 
-/// `POST /v2/users/{id}/files` with the PNG as base64 `file_data`.
+/// `POST /v2/users/{id}/files` with JPEG/PNG as base64 `file_data`.
 pub async fn upload_c2c_image(
     http: &reqwest::Client,
     api_base: &str,
@@ -313,30 +333,27 @@ async fn upload_image(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn send_c2c_image(
     http: &reqwest::Client,
     api_base: &str,
     token: &AccessToken,
-    openid: &str,
     file_info: &str,
-    msg_id: &str,
-    msg_seq: u32,
+    message: &C2cMessage<'_>,
     context: &AttemptContext,
     at: u64,
 ) -> ApiResult {
     let url = format!(
         "{}/v2/users/{}/messages",
         api_base.trim_end_matches('/'),
-        safe_segment(openid)
+        safe_segment(message.openid)
     );
     post_api(
         http,
         url,
         token,
-        &image_body(file_info, Some(msg_id), msg_seq),
-        &[openid],
-        Some((context, QqMode::Passive.as_str(), at)),
+        &c2c_media_body(file_info, message),
+        &[message.openid],
+        Some((context, message.mode.as_str(), at)),
     )
     .await
     .result
@@ -584,8 +601,16 @@ mod tests {
 
     #[test]
     fn group_image_is_msg_type_7_with_file_info() {
-        let body = image_body("info", Some("m1"), 1);
+        let body = group_media_body(
+            "info",
+            &GroupMessage {
+                content: "",
+                msg_id: Some("m1"),
+                msg_seq: 1,
+            },
+        );
         assert_eq!(body["msg_type"], 7);
+        assert_eq!(body["content"], " ");
         assert_eq!(body["media"]["file_info"], "info");
         assert_eq!(body["msg_id"], "m1");
         assert_eq!(body["msg_seq"], 1);
@@ -593,9 +618,38 @@ mod tests {
 
     #[test]
     fn c2c_image_carries_the_passive_seq() {
-        let body = image_body("info", Some("m1"), 3);
+        let body = c2c_media_body(
+            "info",
+            &C2cMessage {
+                openid: "o",
+                content: "封面",
+                markdown: false,
+                mode: QqMode::Passive,
+                msg_id: Some("m1"),
+                event_id: None,
+                msg_seq: 3,
+            },
+        );
         assert_eq!(body["msg_type"], 7);
+        assert_eq!(body["content"], "封面");
         assert_eq!(body["msg_id"], "m1");
         assert_eq!(body["msg_seq"], 3);
+        assert!(body.get("is_wakeup").is_none());
+    }
+
+    #[test]
+    fn active_group_cover_has_no_msg_id() {
+        let body = group_media_body(
+            "info",
+            &GroupMessage {
+                content: "🟢 主频道 开播了",
+                msg_id: None,
+                msg_seq: 1,
+            },
+        );
+        assert_eq!(body["msg_type"], 7);
+        assert_eq!(body["content"], "🟢 主频道 开播了");
+        assert!(body.get("msg_id").is_none());
+        assert!(body.get("msg_seq").is_none());
     }
 }

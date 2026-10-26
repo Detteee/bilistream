@@ -89,6 +89,12 @@ impl GroupEntry {
         (self.present && self.enabled && self.active && !self.openid.is_empty())
             .then_some((self.local_id, self.openid.as_str()))
     }
+
+    /// Passive 「查询」: still in the group. The panel tick and 主动发言
+    /// only gate live notices.
+    fn queryable(&self) -> Option<(u32, &str)> {
+        (self.present && !self.openid.is_empty()).then_some((self.local_id, self.openid.as_str()))
+    }
 }
 
 /// The whole roster with its ordering metadata.
@@ -174,6 +180,14 @@ impl Roster {
     /// `enabled && present && active`: the groups a live notice goes to.
     pub fn targets(&self) -> Vec<(u32, &str)> {
         self.groups.iter().filter_map(GroupEntry::target).collect()
+    }
+
+    /// A still-present group for a passive 「查询」. New finds start
+    /// unticked; the first @查询 still has to answer.
+    pub fn query_target(&self, openid: &str) -> Option<(u32, &str)> {
+        self.groups
+            .iter()
+            .find_map(|entry| entry.queryable().filter(|(_, target)| *target == openid))
     }
 
     pub fn target_ids(&self) -> Vec<u32> {

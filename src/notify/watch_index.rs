@@ -6,13 +6,14 @@
 //! / Niconico live cards from the status-page overlay. [`super::live::LiveWatch`]
 //! consumes the merged observations.
 //!
-//! The notifier never waits on the network: [`WatchIndex::follow`] only records
-//! the wanted roster (and asks the existing workers to keep scanning the
-//! channels.json roster), and [`WatchIndex::observations`] answers from the last
-//! YouTube snapshot plus `overlay([])`. A failed YouTube poll keeps the previous
-//! rows; once they are older than their freshness window they stop counting, so
-//! a dead source cannot hold an episode open forever. Twitch and Niconico
-//! freshness is the overlay's.
+//! The notifier never waits on the network: [`WatchIndex::follow_lists`]
+//! records the wanted roster from the private and group lists together (and
+//! asks the existing workers to keep scanning the channels.json roster), and
+//! [`WatchIndex::observations`] answers from the last YouTube snapshot plus
+//! `overlay([])`. A failed YouTube poll keeps the previous rows; once they
+//! are older than their freshness window they stop counting, so a dead source
+//! cannot hold an episode open forever. Twitch and Niconico freshness is the
+//! overlay's.
 
 use super::config::watch_account_ident;
 use super::live::{LiveObservation, ResolvedWatchChannel};
@@ -116,6 +117,38 @@ impl WatchIndex {
         }
         let shared = Arc::clone(&self.shared);
         self.task = Some(tokio::spawn(poll(shared)));
+    }
+
+    /// Follow the private and/or group lists through one poller.
+    ///
+    /// The two configs are independent, so a channel that is only on the
+    /// group list still has to produce index rows. Passing `None` for both
+    /// (or a non-sender) clears the YouTube snapshot and turns `keep_roster`
+    /// off, same as [`Self::follow`]`(false, &[])`.
+    pub fn follow_lists(
+        &mut self,
+        watch: Option<&[ResolvedWatchChannel]>,
+        group: Option<&[ResolvedWatchChannel]>,
+    ) {
+        match (watch, group) {
+            (None, None) => self.follow(false, &[]),
+            (Some(watch), None) => self.follow(true, watch),
+            (None, Some(group)) => self.follow(true, group),
+            (Some(watch), Some(group)) => {
+                if group.is_empty() {
+                    self.follow(true, watch);
+                    return;
+                }
+                if watch.is_empty() {
+                    self.follow(true, group);
+                    return;
+                }
+                let mut roster = Vec::with_capacity(watch.len() + group.len());
+                roster.extend_from_slice(watch);
+                roster.extend_from_slice(group);
+                self.follow(true, &roster);
+            }
+        }
     }
 
     /// Follow this roster. Twitch/Niconico keep the status-page roster poll
@@ -293,8 +326,18 @@ fn observation(item: crate::plugins::stream_item::StreamItem) -> Option<LiveObse
         channel_id,
         channel_name: item.channel.name.trim().to_string(),
         title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
-        thumbnail: None,
+        thumbnail: youtube_cover(&item),
     })
+}
+
+fn youtube_cover(item: &crate::plugins::stream_item::StreamItem) -> Option<String> {
+    crate::plugins::stream_thumbnail_url(
+        "YT",
+        item.channel.id.trim(),
+        Some(item.id.trim()).filter(|id| !id.is_empty()),
+        item.thumbnail.as_deref(),
+    )
+    .filter(|url| super::format::is_public_image_url(url))
 }
 
 fn twitch_overlay_rows(logins: &[String]) -> Vec<LiveObservation> {
@@ -381,6 +424,45 @@ mod tests {
             title: Some("【歌枠】".into()),
             thumbnail: None,
         }
+    }
+
+    fn holodex_item(
+        video_id: &str,
+        thumbnail: Option<&str>,
+    ) -> crate::plugins::stream_item::StreamItem {
+        crate::plugins::stream_item::StreamItem {
+            id: video_id.into(),
+            title: "【VALORANT】".into(),
+            stream_type: "live".into(),
+            topic_id: None,
+            published_at: None,
+            available_at: None,
+            status: "live".into(),
+            start_scheduled: None,
+            start_actual: None,
+            live_viewers: None,
+            channel: crate::plugins::stream_item::StreamChannel {
+                id: "UCa".into(),
+                name: "兎咲ミミ".into(),
+                photo: None,
+            },
+            link: None,
+            thumbnail: thumbnail.map(str::to_string),
+            placeholder_type: None,
+            yt_confirmed: false,
+        }
+    }
+
+    #[test]
+    fn youtube_poller_rows_carry_the_cdn_cover() {
+        let from_id = observation(holodex_item("fixture0001", None)).expect("row");
+        assert_eq!(
+            from_id.thumbnail.as_deref(),
+            Some("https://i.ytimg.com/vi/fixture0001/sddefault.jpg")
+        );
+        let listed = "https://i.ytimg.com/vi/fixture0001/maxresdefault.jpg";
+        let from_list = observation(holodex_item("fixture0001", Some(listed))).expect("row");
+        assert_eq!(from_list.thumbnail.as_deref(), Some(listed));
     }
 
     #[test]
@@ -630,5 +712,69 @@ mod tests {
             "激ロー",
         );
         assert_eq!(live.observations(1_000), vec![row("UCa")]);
+    }
+
+    #[test]
+    fn a_group_only_roster_is_followed_without_the_private_list() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow_lists(
+            None,
+            Some(&watched(&[
+                ("youtube", "UCgroup"),
+                ("twitch", "GROUPLOGIN"),
+            ])),
+        );
+        assert_eq!(live.shared.wanted().youtube, vec!["UCgroup".to_string()]);
+        assert_eq!(live.shared.wanted().twitch, vec!["grouplogin".to_string()]);
+        assert!(crate::plugins::twitch_live::roster_kept());
+        live.publish_rows(100, vec![row("UCgroup")]);
+        live.follow_lists(
+            None,
+            Some(&watched(&[
+                ("youtube", "UCgroup"),
+                ("twitch", "GROUPLOGIN"),
+            ])),
+        );
+        assert_eq!(
+            live.observations(100),
+            vec![row("UCgroup")],
+            "a later tick must not treat the private list being off as empty"
+        );
+    }
+
+    #[test]
+    fn private_and_group_rosters_are_unioned_and_deduped() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow_lists(
+            Some(&watched(&[("youtube", "UCprivate"), ("twitch", "priv")])),
+            Some(&watched(&[
+                ("youtube", "UCgroup"),
+                ("youtube", "UCprivate"),
+                ("twitch", "grp"),
+            ])),
+        );
+        assert_eq!(
+            live.shared.wanted().youtube,
+            vec!["UCgroup".to_string(), "UCprivate".to_string()]
+        );
+        assert_eq!(
+            live.shared.wanted().twitch,
+            vec!["grp".to_string(), "priv".to_string()]
+        );
+        assert!(crate::plugins::twitch_live::roster_kept());
+    }
+
+    #[test]
+    fn both_lists_off_clears_the_index() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow_lists(None, Some(&watched(&[("youtube", "UCgroup")])));
+        live.publish_rows(100, vec![row("UCgroup")]);
+        live.follow_lists(None, None);
+        assert!(live.shared.wanted().youtube.is_empty());
+        assert!(live.observations(100).is_empty());
+        assert!(!crate::plugins::twitch_live::roster_kept());
     }
 }

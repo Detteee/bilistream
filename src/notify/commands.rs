@@ -48,16 +48,38 @@ pub fn parse(content: &str) -> Option<Cmd> {
 }
 
 /// The private chat form of the group 「查询」: the same two spellings and
-/// spacing tolerance, no other text.
+/// spacing tolerance, no other text. Group @ leftovers (`<@…>`) are stripped
+/// because a first-in-group send sometimes still carries the mention tag.
 pub fn parse_query(content: &str) -> bool {
-    let text: String = content
+    let stripped = strip_at_tags(content);
+    let text: String = stripped
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();
     text.strip_prefix('/')
         .or_else(|| text.strip_prefix('%'))
+        .or_else(|| text.strip_prefix('／'))
+        .or_else(|| text.strip_prefix('％'))
         .unwrap_or(&text)
         == "查询"
+}
+
+fn strip_at_tags(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '<' && chars.peek() == Some(&'@') {
+            loop {
+                match chars.next() {
+                    Some('>') | None => break,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        out.push(character);
+    }
+    out
 }
 
 /// Sliding-window limiter for answers.
@@ -550,8 +572,13 @@ mod tests {
         assert!(parse_query(" /查询 "));
         assert!(parse_query("%查询"));
         assert!(parse_query("查 询"));
+        assert!(parse_query("／查询"));
+        assert!(parse_query("<@!ABC>查询"));
+        assert!(parse_query("<@ABC>/查询"));
+        assert!(parse_query("<@!x> 查 询 "));
         assert!(!parse_query("查询吗"));
         assert!(!parse_query("查询 1"));
+        assert!(!parse_query("<@!ABC>查询吗"));
         assert!(!parse_query(""));
         assert!(!parse_query("/"));
     }

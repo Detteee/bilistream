@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  addWatch, applyWatchSelection, filterCandidates, groupLabel, normalizeWatch,
+  addWatch, applyWatchSelection, filterCandidates, groupLabel, groupWatchVisible, normalizeWatch,
   toggleWatchCandidate, watchBulkState, watchCatalog, watchEntryError, watchForSave, watchKey,
   watchRowLive, watchRows, watchSelection, WATCH_MAX,
 } from '../src/js/notify-watch.js';
@@ -162,4 +162,15 @@ test('group rows fall back to the local label until a name is known', () => {
   assert.equal(groupLabel({ local_id: 3, name: '   ' }), '群 3');
   assert.equal(groupLabel({ local_id: 7, name: null }), '群 7');
   assert.equal(groupLabel({}), '群');
+});
+
+test('the group watch list stays hidden until a group is ticked', () => {
+  assert.equal(groupWatchVisible(undefined), false);
+  assert.equal(groupWatchVisible([]), false);
+  assert.equal(groupWatchVisible([{ local_id: 1, enabled: false, present: true }]), false);
+  assert.equal(groupWatchVisible([{ local_id: 1, enabled: true }]), true);
+  assert.equal(groupWatchVisible([
+    { local_id: 1, enabled: false },
+    { local_id: 2, enabled: true, present: false },
+  ]), true);
 });

@@ -2562,7 +2562,18 @@
                 <small class="settings-help-text is-invalid" id="notify-watch-error" role="alert" hidden></small>
               </section>
 
-              <section class="notify-section notify-watch" id="notify-group-watch" aria-labelledby="notify-group-watch-title">
+              <section class="notify-section" id="notify-groups" aria-labelledby="notify-groups-title">
+                <h3 class="subsection-title" id="notify-groups-title">
+                  <span>QQ 群</span>
+                  <span class="cluster-badge" id="notify-groups-count" role="status">已发现 0 个群</span>
+                </h3>
+                <ul class="notify-groups-list" id="notify-groups-list" aria-labelledby="notify-groups-title"></ul>
+                <p class="settings-help-text notify-watch-empty" id="notify-groups-empty">暂未发现群。把机器人拉进群，或让群成员 @ 机器人 一次，然后刷新。</p>
+                <small class="settings-help-text" id="notify-groups-help">勾选后接收群开播通知。群名来自机器人有权限时读取的 QQ 群资料，读不到时可点「改名」自行填写。上线前已经在的群，需要有人 @ 机器人一次，或在群内重新开启「接收机器人通知」。勾选至少一个群后，下方会出现群开播关注列表。</small>
+                <small class="settings-help-text is-invalid" id="notify-groups-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section notify-watch" id="notify-group-watch" aria-labelledby="notify-group-watch-title" hidden>
                 <h3 class="subsection-title" id="notify-group-watch-title">
                   <span>群开播通知关注列表</span>
                   <span class="cluster-badge" id="notify-group-watch-count" role="status">已关注 0 / 50</span>
@@ -2598,17 +2609,6 @@
                   <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-group-watch-error" role="alert" hidden></small>
-              </section>
-
-              <section class="notify-section" id="notify-groups" aria-labelledby="notify-groups-title">
-                <h3 class="subsection-title" id="notify-groups-title">
-                  <span>QQ 群</span>
-                  <span class="cluster-badge" id="notify-groups-count" role="status">已发现 0 个群</span>
-                </h3>
-                <ul class="notify-groups-list" id="notify-groups-list" aria-labelledby="notify-groups-title"></ul>
-                <p class="settings-help-text notify-watch-empty" id="notify-groups-empty">暂未发现群。把机器人拉进群，或让群成员 @ 机器人 一次，然后刷新。</p>
-                <small class="settings-help-text" id="notify-groups-help">勾选后接收群开播通知。群名来自机器人有权限时读取的 QQ 群资料，读不到时可点「改名」自行填写。上线前已经在的群，需要有人 @ 机器人一次，或在群内重新开启「接收机器人通知」。</small>
-                <small class="settings-help-text is-invalid" id="notify-groups-error" role="alert" hidden></small>
               </section>
 
               <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">

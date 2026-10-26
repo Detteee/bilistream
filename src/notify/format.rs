@@ -616,7 +616,7 @@ pub fn render(batch: &[OutItem], ctx: &RenderContext) -> String {
 /// Cover images are the only URLs allowed into a message: the QQ side fetches
 /// them itself, so anything that is not a plain public https link (or would
 /// break the markdown image syntax) is dropped instead of sent.
-fn is_public_image_url(url: &str) -> bool {
+pub(crate) fn is_public_image_url(url: &str) -> bool {
     const IMAGE_URL_MAX: usize = 200;
     let url = url.trim();
     url.len() <= IMAGE_URL_MAX

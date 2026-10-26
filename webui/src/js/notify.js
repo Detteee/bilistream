@@ -6,7 +6,7 @@ import { showNotification, setButtonLoading, reconcileChildren } from './dom.js'
 import { isViewActive } from './state.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
-  WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel,
+  WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel, groupWatchVisible,
   applyWatchSelection, toggleWatchCandidate, watchBulkState, watchCatalog, watchForSave, watchKey,
   watchRowLive, watchRows, watchSelection,
 } from './notify-watch.js';
@@ -487,6 +487,12 @@ function renderGroups() {
   const empty = $('notify-groups-empty');
   if (empty) empty.hidden = groups.length > 0;
   setBadge($('notify-groups-count'), settings ? `已发现 ${groups.length} 个群` : '读取中', '');
+}
+
+function syncGroupWatchSection() {
+  const section = $('notify-group-watch');
+  if (!section) return;
+  section.hidden = !groupWatchVisible(settings?.groups);
 }
 
 function cardFontSize(bytes) {
@@ -1107,6 +1113,7 @@ function render() {
   renderBind();
   renderWatchAll();
   renderGroups();
+  syncGroupWatchSection();
   renderCardFont();
 }
 
