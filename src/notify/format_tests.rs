@@ -255,9 +255,12 @@ fn go_live_and_test_messages() {
         title: Some("【歌枠】Singing https://youtu.be/fixture0001".into()),
         ..Default::default()
     });
-    let text = render(&[live], &ctx());
+    let text = render(std::slice::from_ref(&live), &ctx());
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines[0], "🟢 主频道 开播了");
+    live.extra.live.as_mut().unwrap().is_premiere = true;
+    let premiere = render(std::slice::from_ref(&live), &ctx());
+    assert_eq!(premiere.lines().next(), Some("🟢 主频道 首映开始了"));
     assert_eq!(
         lines[1],
         "YouTube、Twitch · 【歌枠】Singing youtu[.]be/fixture0001"

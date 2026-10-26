@@ -22,6 +22,7 @@ export function toCardModel(row) {
     topic: row.topic ?? row.topic_id ?? '',
     status,
     isLive: status.toLowerCase() === 'live',
+    isPremiere: row.is_premiere === true,
     isPlaceholder,
     placeholderType: row.placeholder_type ?? '',
     link,

@@ -36,6 +36,8 @@ pub struct CardEntry {
     pub elapsed: Option<String>,
     /// Upcoming copy from 直播与预告 `formatScheduledStart`.
     pub scheduled: Option<String>,
+    /// YouTube Premiere: live word `Premiere`, upcoming verb `首映`.
+    pub is_premiere: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -488,13 +490,20 @@ fn draw_meta(
         (true, Some(count)) => format!(" · {count} 观看"),
         _ => String::new(),
     };
-    let suffix = status_suffix(live, entry.on_air, entry.scheduled.as_deref());
+    let status = status_word(
+        live,
+        entry.on_air,
+        entry.is_premiere,
+        entry.scheduled.as_deref(),
+    );
     let elapsed_text = match (live, entry.elapsed.as_deref()) {
         (true, Some(elapsed)) => format!(" · {elapsed}"),
         _ => String::new(),
     };
     let scale = META_STYLE.scale;
-    let reserved = text_width(font, &suffix, scale)
+    let dot = " · ";
+    let reserved = text_width(font, dot, scale)
+        + text_width(font, &status, scale)
         + text_width(font, &viewer_text, scale)
         + text_width(font, &elapsed_text, scale);
     let channel = clean(&entry.channel_name);
@@ -505,30 +514,29 @@ fn draw_meta(
     if !channel.is_empty() {
         draw_text(canvas, font, &channel, META_STYLE, (pen, at.1));
         pen += text_width(font, &channel, scale);
+        draw_text(canvas, font, dot, META_STYLE, (pen, at.1));
+        pen += text_width(font, dot, scale);
     }
-    let suffix = if channel.is_empty() {
-        suffix.trim_start().to_string()
-    } else {
-        suffix
-    };
     let status_style = if live { LIVE_STYLE } else { UPCOMING_STYLE };
-    draw_text(canvas, font, &suffix, status_style, (pen, at.1));
-    pen += text_width(font, &suffix, scale);
+    draw_text(canvas, font, &status, status_style, (pen, at.1));
+    pen += text_width(font, &status, scale);
     draw_text(canvas, font, &viewer_text, META_STYLE, (pen, at.1));
     pen += text_width(font, &viewer_text, scale);
     draw_text(canvas, font, &elapsed_text, META_STYLE, (pen, at.1));
 }
 
-fn status_suffix(live: bool, on_air: bool, scheduled: Option<&str>) -> String {
+fn status_word(live: bool, on_air: bool, premiere: bool, scheduled: Option<&str>) -> String {
     if !live {
-        match scheduled.filter(|text| !text.is_empty()) {
-            Some(text) => format!(" · {text}"),
-            None => " · 预告".into(),
-        }
+        scheduled
+            .filter(|text| !text.is_empty())
+            .unwrap_or("预告")
+            .to_string()
     } else if on_air {
-        " · 正在转播".into()
+        "正在转播".into()
+    } else if premiere {
+        "Premiere".into()
     } else {
-        " · 直播中".into()
+        "直播中".into()
     }
 }
 
@@ -558,6 +566,7 @@ pub(crate) fn elapsed_since(
 pub(crate) fn format_scheduled_start(
     start_scheduled: &str,
     now: chrono::DateTime<chrono::Utc>,
+    premiere: bool,
 ) -> Option<String> {
     use chrono::Datelike;
     let start = chrono::DateTime::parse_from_rfc3339(start_scheduled)
@@ -566,20 +575,21 @@ pub(crate) fn format_scheduled_start(
     let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset");
     let local = start.with_timezone(&offset);
     let clock = local.format("%H:%M").to_string();
+    let verb = if premiere { "首映" } else { "开播" };
     let diff_ms = (start - now).num_milliseconds();
     if diff_ms <= 0 {
-        return Some(format!("即将开播 ({clock})"));
+        return Some(format!("即将{verb} ({clock})"));
     }
     if diff_ms < 60 * 60_000 {
         let minutes = ((diff_ms + 59_999) / 60_000).max(1);
-        return Some(format!("将在 {minutes} 分钟内开播 ({clock})"));
+        return Some(format!("将在 {minutes} 分钟内{verb} ({clock})"));
     }
     if diff_ms < 24 * 3_600_000 {
         let hours = (diff_ms + 3_599_999) / 3_600_000;
-        return Some(format!("将在 {hours} 小时内开播 ({clock})"));
+        return Some(format!("将在 {hours} 小时内{verb} ({clock})"));
     }
     Some(format!(
-        "将在 {}/{}/{}开播 ({clock})",
+        "将在 {}/{}/{}{verb} ({clock})",
         local.year(),
         local.month(),
         local.day()
@@ -1245,13 +1255,17 @@ mod tests {
 
     #[test]
     fn on_air_status_replaces_live_copy() {
-        assert_eq!(status_suffix(true, true, None), " · 正在转播");
-        assert_eq!(status_suffix(true, false, None), " · 直播中");
-        assert_eq!(status_suffix(false, true, None), " · 预告");
+        assert_eq!(status_word(true, true, true, None), "正在转播");
+        assert_eq!(status_word(true, false, true, None), "Premiere");
+        assert_eq!(status_word(true, false, false, None), "直播中");
+        assert_eq!(status_word(false, true, false, None), "预告");
         assert_eq!(
-            status_suffix(false, false, Some("将在 13 小时内开播 (20:30)")),
-            " · 将在 13 小时内开播 (20:30)"
+            status_word(false, false, false, Some("将在 13 小时内开播 (20:30)")),
+            "将在 13 小时内开播 (20:30)"
         );
+        assert!(!status_word(true, false, false, None).contains('·'));
+        assert!(!status_word(true, false, true, None).contains('·'));
+        assert!(!status_word(true, true, false, None).contains('·'));
     }
 
     #[test]
@@ -1260,22 +1274,38 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         assert_eq!(
-            format_scheduled_start("2026-10-26T12:30:00Z", now).as_deref(),
+            format_scheduled_start("2026-10-26T12:30:00Z", now, false).as_deref(),
             Some("将在 13 小时内开播 (20:30)")
         );
         assert_eq!(
-            format_scheduled_start("2026-10-26T00:25:00Z", now).as_deref(),
+            format_scheduled_start("2026-10-26T00:25:00Z", now, false).as_deref(),
             Some("将在 25 分钟内开播 (08:25)")
         );
         assert_eq!(
-            format_scheduled_start("2026-10-25T23:00:00Z", now).as_deref(),
+            format_scheduled_start("2026-10-25T23:00:00Z", now, false).as_deref(),
             Some("即将开播 (07:00)")
         );
         assert_eq!(
-            format_scheduled_start("2026-10-28T12:30:00Z", now).as_deref(),
+            format_scheduled_start("2026-10-28T12:30:00Z", now, false).as_deref(),
             Some("将在 2026/10/28开播 (20:30)")
         );
-        assert_eq!(format_scheduled_start("not-a-date", now), None);
+        assert_eq!(
+            format_scheduled_start("2026-10-26T12:30:00Z", now, true).as_deref(),
+            Some("将在 13 小时内首映 (20:30)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-26T00:25:00Z", now, true).as_deref(),
+            Some("将在 25 分钟内首映 (08:25)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-25T23:00:00Z", now, true).as_deref(),
+            Some("即将首映 (07:00)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-28T12:30:00Z", now, true).as_deref(),
+            Some("将在 2026/10/28首映 (20:30)")
+        );
+        assert_eq!(format_scheduled_start("not-a-date", now, false), None);
     }
 
     #[test]

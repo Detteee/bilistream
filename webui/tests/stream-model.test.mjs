@@ -26,6 +26,7 @@ test('toCardModel maps admin field vocabulary', () => {
   assert.equal(model.placeholderType, 'twitch');
   assert.equal(model.topic, 'singing');
   assert.equal(model.isLive, true);
+  assert.equal(model.isPremiere, false);
   assert.equal(model.status, 'LIVE');
   assert.equal(model.suggestedAreaId, 371);
   assert.equal(model.channelId, 'UC123');
@@ -50,6 +51,7 @@ test('toCardModel maps public field vocabulary and command', () => {
   assert.equal(model.isPlaceholder, false);
   assert.equal(model.topic, 'game');
   assert.equal(model.isLive, false);
+  assert.equal(model.isPremiere, false);
   assert.deepEqual(model.command, {
     platform: 'YT',
     name: '示例频道 002',
@@ -136,6 +138,12 @@ test('toCardModel maps current admin names, including a placeholder without stre
   assert.equal(upcoming.topic, 'game');
   assert.equal(upcoming.isPlaceholder, false);
   assert.equal(upcoming.isLive, false);
+});
+
+test('toCardModel maps is_premiere onto isPremiere', () => {
+  assert.equal(toCardModel({ status: 'live', is_premiere: true }).isPremiere, true);
+  assert.equal(toCardModel({ status: 'upcoming', is_premiere: true }).isPremiere, true);
+  assert.equal(toCardModel({ status: 'live', is_premiere: false }).isPremiere, false);
 });
 
 test('absent admin action optionals stay empty or null in the model', () => {

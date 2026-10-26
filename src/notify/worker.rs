@@ -1761,6 +1761,7 @@ impl Worker {
                     title: info.title,
                     thumbnail: info.thumbnail,
                     start_actual: info.start_actual,
+                    is_premiere: info.is_premiere,
                 },
             ));
         }

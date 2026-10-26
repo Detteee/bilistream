@@ -129,6 +129,7 @@ fn base_item(entry: &FeedEntry) -> StreamItem {
         thumbnail: None,
         placeholder_type: None,
         yt_confirmed: false,
+        is_premiere: false,
     }
 }
 
@@ -1546,6 +1547,7 @@ mod tests {
                     actual_start_time: Some("2026-09-27T00:00:00Z".to_string()),
                     ..Default::default()
                 }),
+                content_details: None,
             }],
         );
         let fresh: HashMap<String, Source> = [(entry.video_id.clone(), Source::WebSub)]
@@ -1593,6 +1595,7 @@ mod tests {
                     scheduled_start_time: None,
                     concurrent_viewers: None,
                 }),
+                content_details: None,
             }],
         );
         let fresh: HashMap<String, Source> = [

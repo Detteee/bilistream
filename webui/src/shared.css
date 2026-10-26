@@ -2780,17 +2780,34 @@ a.cluster-node-name-link {
   pointer-events: none;
 }
 
-.stream-on-air {
+.stream-thumb-premiere {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  padding: var(--sp-2);
+  pointer-events: none;
+}
+
+.stream-on-air,
+.stream-premiere {
   display: inline-flex;
   align-items: center;
   padding: 2px var(--sp-2);
   border-radius: var(--r-xs);
-  background: color-mix(in srgb, var(--live) 80%, #000);
   color: #fff;
   font-size: var(--fs-xs);
   font-weight: 700;
   line-height: 1.5;
   letter-spacing: 0.01em;
+}
+
+.stream-on-air,
+.stream-premiere:not(.stream-premiere-upcoming) {
+  background: color-mix(in srgb, var(--live) 80%, #000);
+}
+
+.stream-premiere-upcoming {
+  background: rgba(0, 0, 0, 0.72);
 }
 
 .stream-thumb {

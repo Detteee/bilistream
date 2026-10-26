@@ -1457,6 +1457,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: true,
+            is_premiere: false,
         };
         super::super::youtube_data::remember_live_for_test(live("drop-a", "UCdropA"));
         super::super::youtube_data::remember_live_for_test(live("drop-b", "UCdropB"));
@@ -1546,6 +1547,7 @@ mod tests {
                 scheduled_start_time: Some("2026-10-26T13:00:00Z".to_string()),
                 ..YtLiveDetails::default()
             }),
+            content_details: None,
         };
         crate::plugins::youtube_index::record_for_test(&asked, vec![upcoming.clone()]);
         assert!(
@@ -1671,6 +1673,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 

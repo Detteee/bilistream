@@ -775,6 +775,7 @@ async fn owner_process_failover_reuses_the_delivered_fault_and_linked_watch_ledg
             title: Some("same episode".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         },
         crate::notify::live::LiveObservation {
             platform: "twitch".into(),
@@ -783,6 +784,7 @@ async fn owner_process_failover_reuses_the_delivered_fault_and_linked_watch_ledg
             title: Some("same episode".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         },
     ];
     for t in [90, 100, 101] {

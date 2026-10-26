@@ -104,6 +104,8 @@ pub struct LiveInfo {
     /// YouTube `actualStartTime` (or Twitch/Niconico equivalent). Holodex
     /// flipping a schedule to `live` at the planned time does not set this.
     pub start_actual: Option<String>,
+    /// YouTube Premiere: go-live copy uses 首映开始了.
+    pub is_premiere: bool,
     /// The episode's channel and per-account marks, written only after delivery.
     pub episode_keys: Vec<String>,
 }

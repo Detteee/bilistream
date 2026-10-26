@@ -40,6 +40,7 @@ pub struct LiveNotice {
     pub title: Option<String>,
     pub thumbnail: Option<String>,
     pub start_actual: Option<String>,
+    pub is_premiere: bool,
 }
 
 /// One rostered group for an opening notice. `label` is the panel name
@@ -71,7 +72,11 @@ impl LiveNotice {
 /// could press 「切换」 on the public page. No `发送节点` footer: this is
 /// audience-facing, not cluster ops.
 pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
-    let mut text = format!("🟢 {} 开播了", delink(&notice.name));
+    let mut text = format!(
+        "🟢 {} {}",
+        delink(&notice.name),
+        format::stream_opened_verb(notice.is_premiere)
+    );
     if let Some(platform) = notice.platform_label() {
         text.push('\n');
         text.push_str(platform);
@@ -487,6 +492,7 @@ async fn card_entry(
         on_air,
         elapsed,
         scheduled: card_schedule(stream, now),
+        is_premiere: stream.is_premiere,
     }
 }
 
@@ -652,7 +658,7 @@ fn card_schedule(stream: &PublicStream, now: chrono::DateTime<chrono::Utc>) -> O
     stream
         .start_scheduled
         .as_deref()
-        .and_then(|start| card::format_scheduled_start(start, now))
+        .and_then(|start| card::format_scheduled_start(start, now, stream.is_premiere))
 }
 
 fn card_live_marks(
@@ -935,6 +941,7 @@ mod tests {
             topic: None,
             status: "live".into(),
             is_placeholder: false,
+            is_premiere: false,
             placeholder_type: None,
             start_scheduled: None,
             start_actual: None,
@@ -963,6 +970,7 @@ mod tests {
             title: Some("今晚直播".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }
     }
 
@@ -1062,6 +1070,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         };
         assert_eq!(live_text(&nico, None), "🟢 主频道 开播了");
         for text in [
@@ -1080,6 +1089,21 @@ mod tests {
         assert_eq!(
             live_text(&notice, None),
             "🟢 主频道 开播了\nYouTube · 今晚直播\n开播时间：2020-01-02 12:05"
+        );
+    }
+
+    #[test]
+    fn live_text_uses_the_premiere_verb() {
+        let mut notice = notice(&["youtube"]);
+        notice.is_premiere = true;
+        assert_eq!(
+            live_text(&notice, None),
+            "🟢 主频道 首映开始了\nYouTube · 今晚直播"
+        );
+        notice.is_premiere = false;
+        assert_eq!(
+            live_text(&notice, None),
+            "🟢 主频道 开播了\nYouTube · 今晚直播"
         );
     }
 

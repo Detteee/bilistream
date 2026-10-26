@@ -18,6 +18,7 @@ pub(crate) struct StreamListFacts {
     pub(crate) suggested_area_id: Option<u64>,
     pub(crate) suggested_area_name: Option<String>,
     pub(crate) is_placeholder: bool,
+    pub(crate) is_premiere: bool,
     pub(crate) placeholder_type: Option<String>,
     pub(crate) link: Option<String>,
     pub(crate) thumbnail: Option<String>,
@@ -48,6 +49,7 @@ pub(crate) fn resolve_stream_facts(stream: &StreamItem) -> StreamListFacts {
         suggested_area_id,
         suggested_area_name,
         is_placeholder: stream.stream_type == "placeholder",
+        is_premiere: stream.is_premiere,
         placeholder_type: stream.placeholder_type.clone(),
         link: stream.link.clone(),
         thumbnail: stream.thumbnail.clone(),
@@ -88,6 +90,9 @@ mod tests {
         visible.live_viewers = Some(1);
         assert_ne!(original, list_content(&[visible]));
         let mut visible = item.clone();
+        visible.is_premiere = true;
+        assert_ne!(original, list_content(&[visible]));
+        let mut visible = item.clone();
         visible.title = "Changed title".to_string();
         assert_ne!(original, list_content(&[visible]));
         let mut other = item.clone();
@@ -118,8 +123,11 @@ mod tests {
         let facts = resolve_stream_facts(&item);
         assert_eq!(facts.topic, item.topic_id);
         assert!(facts.is_placeholder);
+        assert!(!facts.is_premiere);
         assert_eq!(facts.channel_photo, None);
         assert_eq!(facts.link, item.link);
         assert_eq!(facts.thumbnail, Some(String::new()));
+        item.is_premiere = true;
+        assert!(resolve_stream_facts(&item).is_premiere);
     }
 }

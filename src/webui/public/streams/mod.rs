@@ -69,6 +69,7 @@ mod test_support {
             thumbnail: Some(format!("https://i.ytimg.com/vi/{id}/maxres.jpg")),
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 

@@ -38,6 +38,7 @@ pub struct PublicStream {
     pub topic: Option<String>,
     pub status: String,
     pub is_placeholder: bool,
+    pub is_premiere: bool,
     pub placeholder_type: Option<String>,
     pub start_scheduled: Option<String>,
     pub start_actual: Option<String>,
@@ -365,6 +366,7 @@ pub(super) fn build_public_streams(
                 topic: facts.topic,
                 status: facts.status,
                 is_placeholder: facts.is_placeholder,
+                is_premiere: facts.is_premiere,
                 placeholder_type: facts.placeholder_type,
                 start_scheduled: facts.start_scheduled,
                 start_actual: facts.start_actual,
@@ -811,6 +813,7 @@ mod tests {
                 "topic",
                 "status",
                 "is_placeholder",
+                "is_premiere",
                 "placeholder_type",
                 "start_scheduled",
                 "start_actual",
@@ -838,6 +841,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn public_rows_keep_is_premiere_and_stay_switchable() {
+        let mut item = stream("ランク", Some("Gaming"), "UCkamito");
+        item.is_premiere = true;
+        let built = build(vec![item], true, &[]);
+        assert!(built[0].is_premiere);
+        assert!(built[0].switchable);
+        assert_eq!(built[0].reason, None);
+        let value = serde_json::to_value(&built[0]).unwrap();
+        assert_eq!(value["is_premiere"], serde_json::json!(true));
+        assert!(!value.as_object().unwrap().contains_key("channel_id"));
+    }
+
     fn youtube_answer(id: &str, end: Option<&str>) -> YtVideo {
         YtVideo {
             id: id.to_string(),
@@ -847,6 +863,7 @@ mod tests {
                 actual_end_time: end.map(str::to_string),
                 ..Default::default()
             }),
+            content_details: None,
         }
     }
 
@@ -984,6 +1001,7 @@ mod tests {
             topic: None,
             status: status.into(),
             is_placeholder: false,
+            is_premiere: false,
             placeholder_type: None,
             start_scheduled: None,
             start_actual: None,

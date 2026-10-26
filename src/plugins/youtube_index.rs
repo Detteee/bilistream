@@ -135,7 +135,7 @@ fn interval(video: Option<&YtVideo>, now: DateTime<Utc>, monitored: bool) -> Dur
     };
     match classify(video) {
         YtLiveState::Live { .. } => LIVE,
-        YtLiveState::Upcoming { scheduled } => {
+        YtLiveState::Upcoming { scheduled, .. } => {
             let until = scheduled
                 .as_deref()
                 .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
@@ -685,6 +685,7 @@ mod tests {
                 scheduled_start_time: scheduled.map(str::to_string),
                 concurrent_viewers: Some("100".to_string()),
             }),
+            content_details: None,
         }
     }
 

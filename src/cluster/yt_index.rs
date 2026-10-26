@@ -788,6 +788,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 
@@ -803,6 +804,7 @@ mod tests {
                 actual_end_time: end.map(str::to_string),
                 ..Default::default()
             }),
+            content_details: None,
         }
     }
 

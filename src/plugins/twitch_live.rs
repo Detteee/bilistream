@@ -501,6 +501,7 @@ fn new_item(entry: &RosterLogin, stream: &TwitchLive, items: &[StreamItem]) -> S
         thumbnail: stream.preview.clone(),
         placeholder_type: Some("external-stream".to_string()),
         yt_confirmed: false,
+        is_premiere: false,
     }
 }
 
@@ -711,6 +712,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: link.map(|_| "external-stream".to_string()),
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 

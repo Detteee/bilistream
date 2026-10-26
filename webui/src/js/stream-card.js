@@ -9,6 +9,23 @@ import { createSvgIcon, createStreamThumbnail } from './dom.js';
 import { formatClock, formatDuration, formatScheduledStart } from './format.js';
 import { placeholderKind, streamStartMs } from './stream-model.js';
 
+/// Live 直播与预告 status word. Premiere stays on the same live path.
+export function liveStatusLabel(premiere) {
+  return premiere ? 'Premiere' : '直播中';
+}
+
+/// Cover overlay: live and upcoming Premieres, never true live or placeholders.
+export function showPremiereThumbMark(model) {
+  return model.isPremiere === true && !model.isPlaceholder;
+}
+
+/// Live Premiere keeps `.stream-premiere` (red). Upcoming adds the dark overlay.
+export function premiereThumbMarkClass(model) {
+  return model.isLive
+    ? 'stream-premiere'
+    : 'stream-premiere stream-premiere-upcoming';
+}
+
 // Icons ----------------------------------------------------------------------
 
 export function createStrokeIcon(pathData) {
@@ -154,7 +171,7 @@ function updateDurations() {
     if (textEl && textEl.textContent !== text) textEl.textContent = text;
   });
   document.querySelectorAll('.stream-scheduled[data-start]').forEach(el => {
-    const text = formatScheduledStart(el.dataset.start);
+    const text = formatScheduledStart(el.dataset.start, el.dataset.premiere === 'true');
     if (el.textContent !== text) el.textContent = text;
   });
 }
@@ -233,6 +250,16 @@ function createThumb(model, onAir, href, thumbnail) {
     thumb.appendChild(badge);
   }
 
+  if (showPremiereThumbMark(model)) {
+    const badge = document.createElement('div');
+    badge.className = 'stream-thumb-premiere';
+    const mark = document.createElement('span');
+    mark.className = premiereThumbMarkClass(model);
+    mark.textContent = liveStatusLabel(true);
+    badge.appendChild(mark);
+    thumb.appendChild(badge);
+  }
+
   const duration = createDurationOverlay(model);
   if (duration) {
     const bottom = document.createElement('div');
@@ -293,8 +320,9 @@ function createStatusMeta(model) {
     const scheduled = document.createElement('span');
     scheduled.className = 'stream-scheduled';
     if (model.startScheduled) scheduled.dataset.start = model.startScheduled;
+    if (model.isPremiere) scheduled.dataset.premiere = 'true';
     scheduled.textContent = model.startScheduled
-      ? formatScheduledStart(model.startScheduled)
+      ? formatScheduledStart(model.startScheduled, model.isPremiere)
       : '预告';
     statusMeta.appendChild(scheduled);
     return statusMeta;
@@ -302,7 +330,7 @@ function createStatusMeta(model) {
 
   const liveLabel = document.createElement('span');
   liveLabel.className = 'stream-live-label';
-  liveLabel.textContent = '直播中';
+  liveLabel.textContent = liveStatusLabel(model.isPremiere);
   statusMeta.appendChild(liveLabel);
 
   const viewers = document.createElement('span');

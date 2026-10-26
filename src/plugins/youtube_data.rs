@@ -45,6 +45,13 @@ pub struct YtSnippet {
     pub channel_id: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct YtContentDetails {
+    #[serde(default)]
+    pub duration: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct YtVideo {
@@ -52,6 +59,8 @@ pub struct YtVideo {
     #[serde(default)]
     pub snippet: YtSnippet,
     pub live_streaming_details: Option<YtLiveDetails>,
+    #[serde(default)]
+    pub content_details: Option<YtContentDetails>,
 }
 
 #[derive(Deserialize)]
@@ -65,9 +74,11 @@ pub enum YtLiveState {
     Live {
         start_actual: String,
         viewers: Option<i32>,
+        premiere: bool,
     },
     Upcoming {
         scheduled: Option<String>,
+        premiere: bool,
     },
     Ended,
     /// Ordinary upload with no live details.
@@ -78,6 +89,56 @@ fn non_empty(value: &Option<String>) -> Option<&String> {
     value.as_ref().filter(|value| !value.is_empty())
 }
 
+/// Zero ISO-8601 durations (`P0D`, `PT0S`, `PT0H0M0S`, …) are true live.
+/// Missing, empty, or any nonzero duration is a Premiere.
+fn duration_is_zero(duration: Option<&str>) -> bool {
+    let Some(raw) = duration.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Some(rest) = raw.strip_prefix('P') else {
+        return false;
+    };
+    let mut num = String::new();
+    let mut seen_designator = false;
+    for ch in rest.chars() {
+        if ch == 'T' {
+            if !num.is_empty() {
+                return false;
+            }
+            continue;
+        }
+        if ch.is_ascii_digit() || ch == '.' {
+            num.push(ch);
+            continue;
+        }
+        if matches!(ch, 'Y' | 'W' | 'D' | 'H' | 'M' | 'S') {
+            if num.is_empty() {
+                return false;
+            }
+            let Ok(value) = num.parse::<f64>() else {
+                return false;
+            };
+            if value != 0.0 {
+                return false;
+            }
+            num.clear();
+            seen_designator = true;
+            continue;
+        }
+        return false;
+    }
+    seen_designator && num.is_empty()
+}
+
+fn is_premiere(video: &YtVideo) -> bool {
+    !duration_is_zero(
+        video
+            .content_details
+            .as_ref()
+            .and_then(|details| details.duration.as_deref()),
+    )
+}
+
 pub fn classify(video: &YtVideo) -> YtLiveState {
     let Some(details) = &video.live_streaming_details else {
         return YtLiveState::Vod;
@@ -85,6 +146,7 @@ pub fn classify(video: &YtVideo) -> YtLiveState {
     if non_empty(&details.actual_end_time).is_some() {
         return YtLiveState::Ended;
     }
+    let premiere = is_premiere(video);
     if let Some(start) = non_empty(&details.actual_start_time) {
         return YtLiveState::Live {
             start_actual: start.clone(),
@@ -92,10 +154,12 @@ pub fn classify(video: &YtVideo) -> YtLiveState {
                 .concurrent_viewers
                 .as_deref()
                 .and_then(|viewers| viewers.parse().ok()),
+            premiere,
         };
     }
     YtLiveState::Upcoming {
         scheduled: non_empty(&details.scheduled_start_time).cloned(),
+        premiere,
     }
 }
 
@@ -104,6 +168,7 @@ pub(crate) fn live_stream_item(video: &YtVideo) -> Option<StreamItem> {
     let YtLiveState::Live {
         start_actual,
         viewers,
+        premiere,
     } = classify(video)
     else {
         return None;
@@ -134,6 +199,7 @@ pub(crate) fn live_stream_item(video: &YtVideo) -> Option<StreamItem> {
         thumbnail: None,
         placeholder_type: None,
         yt_confirmed: true,
+        is_premiere: premiere,
     })
 }
 
@@ -158,16 +224,22 @@ pub fn overlay(streams: Vec<StreamItem>, videos: &HashMap<String, YtVideo>) -> V
                 YtLiveState::Live {
                     start_actual,
                     viewers,
+                    premiere,
                 } => {
                     stream.status = "live".to_string();
                     stream.start_actual = Some(start_actual);
+                    stream.is_premiere = premiere;
                     if viewers.is_some() {
                         stream.live_viewers = viewers;
                     }
                 }
-                YtLiveState::Upcoming { scheduled } => {
+                YtLiveState::Upcoming {
+                    scheduled,
+                    premiere,
+                } => {
                     stream.status = "upcoming".to_string();
                     stream.start_actual = None;
+                    stream.is_premiere = premiere;
                     if scheduled.is_some() {
                         stream.start_scheduled = scheduled;
                     }
@@ -725,7 +797,7 @@ pub(crate) async fn fetch_videos(
     for chunk in ids.chunks(MAX_IDS_PER_CALL) {
         let ids = chunk.join(",");
         let query = [
-            ("part", "snippet,liveStreamingDetails"),
+            ("part", "snippet,contentDetails,liveStreamingDetails"),
             ("id", ids.as_str()),
         ];
         let body: Option<VideosResponse> =
@@ -993,6 +1065,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 
@@ -1042,7 +1115,15 @@ mod tests {
                 ..YtSnippet::default()
             },
             live_streaming_details: details,
+            content_details: None,
         }
+    }
+
+    fn with_duration(mut video: YtVideo, duration: Option<&str>) -> YtVideo {
+        video.content_details = duration.map(|duration| YtContentDetails {
+            duration: Some(duration.to_string()),
+        });
+        video
     }
 
     fn details(start: Option<&str>, end: Option<&str>, scheduled: Option<&str>) -> YtLiveDetails {
@@ -1067,17 +1148,110 @@ mod tests {
             classify(&live),
             YtLiveState::Live {
                 start_actual: "s".to_string(),
-                viewers: Some(1234)
+                viewers: Some(1234),
+                premiere: true,
             }
         );
         let upcoming = video("a", Some(details(None, None, Some("x"))));
         assert_eq!(
             classify(&upcoming),
             YtLiveState::Upcoming {
-                scheduled: Some("x".to_string())
+                scheduled: Some("x".to_string()),
+                premiere: true,
             }
         );
         assert_eq!(classify(&video("a", None)), YtLiveState::Vod);
+    }
+
+    #[test]
+    fn classify_marks_premiere_from_duration() {
+        let live_details = details(Some("s"), None, Some("x"));
+        let upcoming_details = details(None, None, Some("x"));
+        for (duration, premiere) in [
+            (Some("P0D"), false),
+            (Some("PT0S"), false),
+            (Some("PT0H"), false),
+            (Some("PT0M"), false),
+            (Some("PT0H0M0S"), false),
+            (Some("P0DT0H0M0S"), false),
+            (None, true),
+            (Some(""), true),
+            (Some("PT1H23M"), true),
+            (Some("PT4M13S"), true),
+        ] {
+            let live = with_duration(video("a", Some(live_details.clone())), duration);
+            assert_eq!(
+                classify(&live),
+                YtLiveState::Live {
+                    start_actual: "s".to_string(),
+                    viewers: Some(1234),
+                    premiere,
+                },
+                "live duration {duration:?}"
+            );
+            let upcoming = with_duration(video("a", Some(upcoming_details.clone())), duration);
+            assert_eq!(
+                classify(&upcoming),
+                YtLiveState::Upcoming {
+                    scheduled: Some("x".to_string()),
+                    premiere,
+                },
+                "upcoming duration {duration:?}"
+            );
+        }
+        let ended = with_duration(
+            video("a", Some(details(Some("s"), Some("e"), Some("x")))),
+            Some("PT1H23M"),
+        );
+        assert_eq!(classify(&ended), YtLiveState::Ended);
+    }
+
+    #[test]
+    fn overlay_writes_premiere_and_still_drops_ended() {
+        let mut premiere = video("v", Some(details(Some("2026-09-24T10:02:00Z"), None, None)));
+        let out = overlay(
+            vec![item("v", "upcoming", "stream")],
+            &by_id(vec![premiere.clone()]),
+        );
+        assert_eq!(out[0].status, "live");
+        assert!(out[0].is_premiere);
+
+        premiere = with_duration(premiere, Some("P0D"));
+        let out = overlay(
+            vec![item("v", "upcoming", "stream")],
+            &by_id(vec![premiere]),
+        );
+        assert_eq!(out[0].status, "live");
+        assert!(!out[0].is_premiere);
+
+        let upcoming = with_duration(
+            video("u", Some(details(None, None, Some("later")))),
+            Some("PT1H23M"),
+        );
+        let out = overlay(vec![item("u", "live", "stream")], &by_id(vec![upcoming]));
+        assert_eq!(out[0].status, "upcoming");
+        assert!(out[0].is_premiere);
+
+        let true_upcoming = with_duration(
+            video("w", Some(details(None, None, Some("later")))),
+            Some("P0D"),
+        );
+        let out = overlay(
+            vec![item("w", "upcoming", "stream")],
+            &by_id(vec![true_upcoming]),
+        );
+        assert_eq!(out[0].status, "upcoming");
+        assert!(!out[0].is_premiere);
+
+        let ended = with_duration(
+            video("ended", Some(details(Some("s"), Some("e"), None))),
+            Some("PT1H"),
+        );
+        assert!(overlay(vec![item("ended", "live", "stream")], &by_id(vec![ended])).is_empty());
+
+        let without_youtube = overlay(vec![item("v", "live", "stream")], &HashMap::new());
+        assert_eq!(without_youtube.len(), 1);
+        assert!(!without_youtube[0].is_premiere);
     }
 
     #[test]
@@ -1150,6 +1324,9 @@ mod tests {
         assert_eq!(item.channel.id, "UCa");
         assert_eq!(item.start_actual.as_deref(), Some("2026-10-26T13:05:00Z"));
         assert!(item.yt_confirmed);
+        assert!(item.is_premiere, "missing duration is a Premiere");
+        let live = with_duration(live, Some("P0D"));
+        assert!(!live_stream_item(&live).expect("live").is_premiere);
         let upcoming = video("u", Some(details(None, None, Some("2026-10-26T13:00:00Z"))));
         assert!(live_stream_item(&upcoming).is_none());
     }

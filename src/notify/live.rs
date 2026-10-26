@@ -43,6 +43,8 @@ pub struct LiveObservation {
     /// RFC3339 `actualStartTime` when the platform has one. YouTube rows
     /// without it are Holodex's on-schedule "live" and are not a go-live.
     pub start_actual: Option<String>,
+    /// YouTube Premiere. Twitch/Niconico stay false.
+    pub is_premiere: bool,
 }
 
 impl LiveObservation {
@@ -117,6 +119,7 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             title,
             thumbnail: thumbnail.filter(|url| !url.trim().is_empty()),
             start_actual: None,
+            is_premiere: false,
         })
         .collect()
 }
@@ -194,6 +197,9 @@ impl ResolvedWatchChannel {
             start_actual: observed
                 .iter()
                 .find_map(|obs| actual_start(&obs.start_actual)),
+            is_premiere: observed
+                .iter()
+                .any(|obs| obs.platform.eq_ignore_ascii_case("youtube") && obs.is_premiere),
             // Carry the channel mark and every per-account mark, so a renamed
             // configured subscription to the same account keeps its episode.
             episode_keys: self.episode_keys(),
@@ -476,6 +482,7 @@ mod tests {
                 title: Some(title.into()),
                 thumbnail: None,
                 start_actual: None,
+                is_premiere: false,
             },
             LiveObservation {
                 platform: "youtube".into(),
@@ -484,6 +491,7 @@ mod tests {
                 title: None,
                 thumbnail: None,
                 start_actual: None,
+                is_premiere: false,
             },
         ]
     }
@@ -498,11 +506,40 @@ mod tests {
             title: Some("yt".into()),
             thumbnail: None,
             start_actual: Some("2020-01-02T04:05:00Z".into()),
+            is_premiere: false,
         };
         let info = watched[0].live_info(&[youtube.clone()]).expect("live");
         assert_eq!(info.start_actual.as_deref(), Some("2020-01-02T04:05:00Z"));
+        assert!(!info.is_premiere);
         youtube.start_actual = None;
-        assert_eq!(watched[0].live_info(&[youtube]).unwrap().start_actual, None);
+        youtube.is_premiere = true;
+        let info = watched[0].live_info(&[youtube]).unwrap();
+        assert_eq!(info.start_actual, None);
+        assert!(info.is_premiere);
+    }
+
+    #[test]
+    fn a_premiere_flag_flip_does_not_open_a_second_episode() {
+        let mut lw = LiveWatch::default();
+        let mut ledger = NotifyLedger::default();
+        let w = watch();
+        let mut seen = vec![LiveObservation {
+            platform: "youtube".into(),
+            channel_id: "UCwatched".into(),
+            channel_name: String::new(),
+            title: Some("premiere".into()),
+            thumbnail: None,
+            start_actual: Some("2020-01-02T04:05:00Z".into()),
+            is_premiere: true,
+        }];
+        let first = feed(&mut lw, 1_000, &w, &seen, &no_answer(), &mut ledger);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].extra.live.as_ref().unwrap().is_premiere);
+        ledger.record_notified(&first[0].dedup_key(), 1_010);
+        seen[0].is_premiere = false;
+        assert!(feed(&mut lw, 1_100, &w, &seen, &no_answer(), &mut ledger).is_empty());
+        seen[0].is_premiere = true;
+        assert!(feed(&mut lw, 1_200, &w, &seen, &no_answer(), &mut ledger).is_empty());
     }
 
     #[test]
@@ -514,6 +551,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         };
         assert_eq!(named.readable_name().as_deref(), Some("紡木こかげ"));
         let raw = LiveObservation {
@@ -523,6 +561,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         };
         assert_eq!(raw.readable_name(), None);
         let twitch = LiveObservation {
@@ -532,6 +571,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         };
         assert_eq!(twitch.readable_name().as_deref(), Some("夢野あかり"));
     }
@@ -771,6 +811,7 @@ mod tests {
             title: Some("yt title".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         };
         let twitch = live("tw title")[0].clone();
         let both = vec![youtube.clone(), twitch.clone(), youtube.clone()];
@@ -858,6 +899,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }];
         assert!(
             feed(
@@ -1071,6 +1113,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }];
         for queued_key in [first[0].dedup_key(), "stream.live:twitch:somelogin".into()] {
             assert!(lw
@@ -1119,6 +1162,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }];
         let mut lw = LiveWatch::default();
         assert!(lw
@@ -1263,6 +1307,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }];
         assert!(LiveWatch::default()
             .channel_live(
@@ -1283,6 +1328,7 @@ mod tests {
             title: None,
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }];
         let events = LiveWatch::default().channel_live(
             1_000,

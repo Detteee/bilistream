@@ -75,6 +75,25 @@ pub fn utc8_time(at: u64) -> String {
     utc8(at, "%Y-%m-%d %H:%M")
 }
 
+/// `首映开始了` / `开播了`. Shared by C2C `headline`/`summary_line` and group
+/// `live_text`.
+pub(crate) fn stream_opened_verb(premiere: bool) -> &'static str {
+    if premiere {
+        "首映开始了"
+    } else {
+        "开播了"
+    }
+}
+
+fn stream_opened(item: &OutItem) -> &'static str {
+    stream_opened_verb(
+        item.extra
+            .live
+            .as_ref()
+            .is_some_and(|live| live.is_premiere),
+    )
+}
+
 /// One line for a go-live notice: `开播时间：HH:mm` in UTC+8. Missing or
 /// unparseable `actualStartTime` omits the line so Holodex's on-schedule
 /// "live" cannot invent a clock.
@@ -340,7 +359,7 @@ fn headline(item: &OutItem, ctx: &RenderContext) -> String {
             ),
             None => format!("{} 已成为转播节点", ctx.node_name(&item.node)),
         },
-        EventKind::StreamLive => format!("{node} 开播了"),
+        EventKind::StreamLive => format!("{node} {}", stream_opened(item)),
         EventKind::Test => "通知测试".into(),
     }
 }
@@ -419,7 +438,12 @@ fn summary_line(item: &OutItem, ctx: &RenderContext) -> String {
                         .join("、")
                 })
                 .unwrap_or_default();
-            format!("· 🟢 {} 开播了（{}）", subject(item, ctx), platform)
+            format!(
+                "· 🟢 {} {}（{}）",
+                subject(item, ctx),
+                stream_opened(item),
+                platform
+            )
         }
         ItemKind::Alert => {
             let mut line = format!("· {} {}", marker(item), headline(item, ctx));

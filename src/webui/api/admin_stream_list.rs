@@ -28,6 +28,7 @@ pub struct AdminStreamListItem {
     pub suggested_area_id: Option<u64>,
     pub suggested_area_name: Option<String>,
     pub is_placeholder: bool,
+    pub is_premiere: bool,
     pub placeholder_type: Option<String>,
     pub link: Option<String>,
     pub thumbnail: Option<String>,
@@ -54,6 +55,7 @@ pub(crate) fn map_stream_list(streams: &[StreamItem]) -> Vec<AdminStreamListItem
                 suggested_area_id: facts.suggested_area_id,
                 suggested_area_name: facts.suggested_area_name,
                 is_placeholder: facts.is_placeholder,
+                is_premiere: facts.is_premiere,
                 placeholder_type: facts.placeholder_type,
                 link: facts.link,
                 thumbnail: facts.thumbnail,
@@ -118,6 +120,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 
@@ -160,6 +163,7 @@ mod tests {
                     "channel_photo",
                     "id",
                     "is_placeholder",
+                    "is_premiere",
                     "link",
                     "live_viewers",
                     "placeholder_type",
@@ -197,6 +201,18 @@ mod tests {
                 obj.get("channel_id").and_then(|flag| flag.as_str()),
                 Some(source.channel.id.as_str())
             );
+            assert_eq!(obj.get("is_premiere"), Some(&serde_json::json!(false)));
         }
+    }
+
+    #[test]
+    fn admin_rows_serialize_is_premiere_true() {
+        let mut premiere = stream("yt1", "live", None, Some("2026-10-03T01:05:00Z"));
+        premiere.is_premiere = true;
+        let items = map_stream_list(&[premiere]);
+        let value = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(value["is_premiere"], serde_json::json!(true));
+        assert_eq!(value["status"], serde_json::json!("live"));
+        assert!(!value.as_object().unwrap().contains_key("stream_type"));
     }
 }

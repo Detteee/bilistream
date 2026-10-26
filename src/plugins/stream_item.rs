@@ -35,6 +35,9 @@ pub struct StreamItem {
     /// trusted over the backstop's stale-schedule heuristics.
     #[serde(skip)]
     pub yt_confirmed: bool,
+    /// YouTube Premiere (in-progress or upcoming). False when unknown.
+    #[serde(default)]
+    pub is_premiere: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

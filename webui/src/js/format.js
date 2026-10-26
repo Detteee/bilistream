@@ -77,7 +77,7 @@ export function formatDuration(ms) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-export function formatScheduledStart(startScheduled) {
+export function formatScheduledStart(startScheduled, premiere = false) {
   const start = new Date(startScheduled);
   if (Number.isNaN(start.getTime())) {
     return '预告';
@@ -86,27 +86,28 @@ export function formatScheduledStart(startScheduled) {
   const now = Date.now();
   const diffMs = start.getTime() - now;
   const clock = formatClock(start);
+  const verb = premiere ? '首映' : '开播';
 
   if (diffMs <= 0) {
-    return `即将开播 (${clock})`;
+    return `即将${verb} (${clock})`;
   }
 
   const diffMinutes = diffMs / (1000 * 60);
   if (diffMinutes < 60) {
     const minutes = Math.max(1, Math.ceil(diffMinutes));
-    return `将在 ${minutes} 分钟内开播 (${clock})`;
+    return `将在 ${minutes} 分钟内${verb} (${clock})`;
   }
 
   const diffHours = diffMs / (1000 * 60 * 60);
   if (diffHours < 24) {
     const hours = Math.ceil(diffHours);
-    return `将在 ${hours} 小时内开播 (${clock})`;
+    return `将在 ${hours} 小时内${verb} (${clock})`;
   }
 
   const y = start.getFullYear();
   const m = start.getMonth() + 1;
   const d = start.getDate();
-  return `将在 ${y}/${m}/${d}开播 (${clock})`;
+  return `将在 ${y}/${m}/${d}${verb} (${clock})`;
 }
 
 // Technical quality value → operator-facing label. One table for both the

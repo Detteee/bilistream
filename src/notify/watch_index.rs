@@ -359,6 +359,7 @@ fn observation(item: crate::plugins::stream_item::StreamItem) -> Option<LiveObse
         title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
         thumbnail: youtube_cover(&item),
         start_actual: Some(start_actual),
+        is_premiere: item.is_premiere,
     })
 }
 
@@ -391,6 +392,7 @@ fn twitch_overlay_rows(logins: &[String]) -> Vec<LiveObservation> {
                 title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
                 thumbnail: item.thumbnail.filter(|url| !url.trim().is_empty()),
                 start_actual: super::live::actual_start(&item.start_actual),
+                is_premiere: false,
             })
         })
         .collect()
@@ -419,6 +421,7 @@ fn niconico_overlay_rows(pairs: &[(String, String)]) -> Vec<LiveObservation> {
                 title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
                 thumbnail: item.thumbnail.filter(|url| !url.trim().is_empty()),
                 start_actual: super::live::actual_start(&item.start_actual),
+                is_premiere: false,
             })
         })
         .collect()
@@ -458,6 +461,7 @@ mod tests {
             title: Some("【歌枠】".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }
     }
 
@@ -485,6 +489,7 @@ mod tests {
             thumbnail: thumbnail.map(str::to_string),
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 
@@ -507,6 +512,7 @@ mod tests {
                     actual_start_time: Some("2026-10-26T13:05:00Z".to_string()),
                     ..Default::default()
                 }),
+                content_details: None,
             }],
         );
         let mut live = WatchIndex::default();

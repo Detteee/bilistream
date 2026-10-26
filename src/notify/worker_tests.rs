@@ -1053,6 +1053,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         title: Some("【歌枠】".into()),
         thumbnail: None,
         start_actual: Some("2020-01-02T04:05:00Z".into()),
+        is_premiere: false,
     }];
     worker.channel_live(now, &seen);
     let mut linked = seen.clone();
@@ -1063,6 +1064,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         title: Some("同场直播".into()),
         thumbnail: None,
         start_actual: None,
+        is_premiere: false,
     });
     worker.channel_live(now + 5, &linked);
     assert_eq!(worker.tracker.queued(), 1);
@@ -1149,6 +1151,7 @@ async fn a_new_sender_does_not_reannounce_a_stream_the_old_sender_delivered() {
         title: Some("【 League of Legends 】ITNEXTスクリム！".into()),
         thumbnail: None,
         start_actual: None,
+        is_premiere: false,
     }];
     linked.push(crate::notify::live::LiveObservation {
         platform: "twitch".into(),
@@ -1157,6 +1160,7 @@ async fn a_new_sender_does_not_reannounce_a_stream_the_old_sender_delivered() {
         title: None,
         thumbnail: None,
         start_actual: None,
+        is_premiere: false,
     });
     worker.channel_live(now + 3_645, &linked);
     worker.deliver(now + 3_656, &single_node()).await;
@@ -1202,6 +1206,7 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
             title: Some("【歌枠】".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }],
     );
     worker.channel_live(now, &[]);
@@ -1255,6 +1260,7 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
             title: Some("【歌枠】".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }],
     );
     worker.channel_live(now, &[]);
@@ -1338,6 +1344,7 @@ async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
             title: Some("【歌枠】".into()),
             thumbnail: None,
             start_actual: None,
+            is_premiere: false,
         }],
     );
     worker.channel_live(now + 5, &[]);
@@ -1454,6 +1461,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         title: None,
         thumbnail: None,
         start_actual: None,
+        is_premiere: false,
     }];
     worker.tracker.on_event(
         AlertEvent::new(EventKind::StreamLive, Phase::Fire, "manual", now)
@@ -1477,6 +1485,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         title: None,
         thumbnail: None,
         start_actual: None,
+        is_premiere: false,
     }];
     worker.channel_live(now, &seen);
     assert_eq!(worker.tracker.queued(), 1);

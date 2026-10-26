@@ -138,6 +138,7 @@ mod tests {
             thumbnail: None,
             placeholder_type: None,
             yt_confirmed: false,
+            is_premiere: false,
         }
     }
 
