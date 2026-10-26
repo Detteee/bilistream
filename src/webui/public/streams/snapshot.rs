@@ -1,6 +1,6 @@
 //! Serialized public list snapshots, freshness, and rebuild scheduling.
 use super::images::prepare_images;
-use super::payload::{build_public_streams, PublicStream};
+use super::payload::{build_public_streams, OnAirStream, PublicStream};
 use crate::plugins::banned_keywords::danmaku_banned_keywords;
 use axum::body::Bytes;
 use std::sync::RwLock;
@@ -137,6 +137,8 @@ async fn rebuild_public_streams() -> bool {
 pub(crate) struct QueryStreams {
     pub streams: Vec<PublicStream>,
     pub owner_is_restreaming: bool,
+    /// The live row 直播与预告 would mark 正在转播, when the owner is pushing.
+    pub restream: Option<OnAirStream>,
 }
 
 pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
@@ -149,10 +151,22 @@ pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
     let cluster = crate::cluster::get_cluster_status_for_config(&cfg).await;
     let danmaku_enabled = super::super::snapshot::public_danmaku_enabled(&cluster);
     let banned = crate::plugins::banned_keywords::danmaku_banned_keywords();
-    let streams = build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
+    let mut streams =
+        build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
+    super::images::hydrate_query_images(&mut streams, &cfg).await;
     Ok(QueryStreams {
         streams,
         owner_is_restreaming: cluster.owner_is_restreaming(),
+        restream: cluster.owner_restream().map(|stream| OnAirStream {
+            platform: stream.platform.clone(),
+            channel_name: stream.channel_name.clone(),
+            title: stream
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string),
+        }),
     })
 }
 

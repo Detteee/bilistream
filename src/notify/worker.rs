@@ -2130,7 +2130,7 @@ impl Worker {
                         if let Some(cmd) = commands::parse(&content) {
                             self.answer_command(cmd, now).await;
                         } else if commands::parse_query(&content) {
-                            self.answer_private_query(now).await;
+                            self.answer_private_query(now);
                         }
                         // A new passive window: pending 开播/下播 go out now.
                         self.deliver_live(now).await;
@@ -2266,9 +2266,9 @@ impl Worker {
             .await;
     }
 
-    /// The private form of the group 「查询」: the same compact live/upcoming
-    /// list, answered through the passive window the admin just opened.
-    async fn answer_private_query(&mut self, now: u64) {
+    /// The private form of the group 「查询」: the same card, answered
+    /// through the passive window the admin just opened.
+    fn answer_private_query(&mut self, now: u64) {
         if !self.cfg.enabled || !self.cfg.commands_enabled || !self.gateway_owner {
             tracing::debug!("QQ 查询未启用或本节点不是网关节点，已忽略");
             return;
@@ -2280,28 +2280,25 @@ impl Worker {
         let Some(target) = self.passive.clone().filter(|target| target.usable(now)) else {
             return;
         };
-        let text = match crate::webui::public::streams::query_streams().await {
-            Ok(query) => {
-                let live = query
-                    .streams
-                    .iter()
-                    .filter(|stream| !stream.is_placeholder && stream.status == "live")
-                    .count();
-                let upcoming = query
-                    .streams
-                    .iter()
-                    .filter(|stream| !stream.is_placeholder && stream.status != "live")
-                    .count();
-                if live + upcoming == 0 {
-                    "当前没有直播或预告".to_string()
-                } else {
-                    super::group_send::text_reply(&query.streams)
-                }
-            }
-            Err(()) => "直播列表暂时不可用".to_string(),
+        let Some(openid) = self
+            .openid_value()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+        else {
+            return;
         };
-        self.send_private_reply(&target, &text, "notify.command:Query".to_string(), now)
-            .await;
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let seq = target.replies_used + 1;
+        if let Some(passive) = self.passive.as_mut().filter(|p| p.msg_id == target.msg_id) {
+            passive.replies_used = seq;
+        }
+        let msg_id = target.msg_id;
+        let context = AttemptContext::new("notify.command", "notify.command:Query", "command");
+        tokio::spawn(async move {
+            group_send::answer_c2c_query(&sender, &openid, &msg_id, seq, &context, now).await;
+        });
     }
 
     async fn send_private_reply(

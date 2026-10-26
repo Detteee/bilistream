@@ -127,11 +127,11 @@ pub fn group_text_body(message: &GroupMessage<'_>) -> serde_json::Value {
     body
 }
 
-fn group_image_body(file_info: &str, msg_id: Option<&str>) -> serde_json::Value {
+fn image_body(file_info: &str, msg_id: Option<&str>, msg_seq: u32) -> serde_json::Value {
     let mut body = serde_json::json!({"msg_type": 7, "media": {"file_info": file_info}});
     if let Some(msg_id) = msg_id {
         body["msg_id"] = msg_id.into();
-        body["msg_seq"] = 1.into();
+        body["msg_seq"] = msg_seq.max(1).into();
     }
     body
 }
@@ -184,7 +184,7 @@ pub async fn send_group_image(
         http,
         url,
         token,
-        &group_image_body(file_info, Some(msg_id)),
+        &image_body(file_info, Some(msg_id), 1),
         &[group_openid],
         None,
     )
@@ -248,8 +248,8 @@ fn group_info_from(status: u16, body: &serde_json::Value) -> GroupInfo {
     }
 }
 
-/// Uploaded group media: the `file_info` handle plus the upload's result.
-pub struct GroupFile {
+/// Uploaded rich-media handle plus the upload's result.
+pub struct UploadedFile {
     pub file_info: Option<String>,
     pub result: ApiResult,
 }
@@ -261,18 +261,40 @@ pub async fn upload_group_image(
     token: &AccessToken,
     group_openid: &str,
     png: &[u8],
-) -> GroupFile {
+) -> UploadedFile {
+    upload_image(http, api_base, token, "groups", group_openid, png).await
+}
+
+/// `POST /v2/users/{id}/files` with the PNG as base64 `file_data`.
+pub async fn upload_c2c_image(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    openid: &str,
+    png: &[u8],
+) -> UploadedFile {
+    upload_image(http, api_base, token, "users", openid, png).await
+}
+
+async fn upload_image(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    kind: &str,
+    openid: &str,
+    png: &[u8],
+) -> UploadedFile {
     let url = format!(
-        "{}/v2/groups/{}/files",
+        "{}/v2/{kind}/{}/files",
         api_base.trim_end_matches('/'),
-        safe_segment(group_openid)
+        safe_segment(openid)
     );
     let body = serde_json::json!({
         "file_type": 1,
         "srv_send_msg": false,
         "file_data": base64(png),
     });
-    let reply = post_api(http, url, token, &body, &[group_openid], None).await;
+    let reply = post_api(http, url, token, &body, &[openid], None).await;
     let file_info = reply
         .body
         .get("file_info")
@@ -285,10 +307,39 @@ pub async fn upload_group_image(
         .and_then(|value| value.as_str())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    GroupFile {
+    UploadedFile {
         file_info,
         result: reply.result,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_c2c_image(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    openid: &str,
+    file_info: &str,
+    msg_id: &str,
+    msg_seq: u32,
+    context: &AttemptContext,
+    at: u64,
+) -> ApiResult {
+    let url = format!(
+        "{}/v2/users/{}/messages",
+        api_base.trim_end_matches('/'),
+        safe_segment(openid)
+    );
+    post_api(
+        http,
+        url,
+        token,
+        &image_body(file_info, Some(msg_id), msg_seq),
+        &[openid],
+        Some((context, QqMode::Passive.as_str(), at)),
+    )
+    .await
+    .result
 }
 
 struct ApiReply {
@@ -533,9 +584,18 @@ mod tests {
 
     #[test]
     fn group_image_is_msg_type_7_with_file_info() {
-        let body = group_image_body("info", Some("m1"));
+        let body = image_body("info", Some("m1"), 1);
         assert_eq!(body["msg_type"], 7);
         assert_eq!(body["media"]["file_info"], "info");
         assert_eq!(body["msg_id"], "m1");
+        assert_eq!(body["msg_seq"], 1);
+    }
+
+    #[test]
+    fn c2c_image_carries_the_passive_seq() {
+        let body = image_body("info", Some("m1"), 3);
+        assert_eq!(body["msg_type"], 7);
+        assert_eq!(body["msg_id"], "m1");
+        assert_eq!(body["msg_seq"], 3);
     }
 }

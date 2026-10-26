@@ -217,7 +217,13 @@ fn rewrite_image(url: &mut Option<String>) {
     }
 }
 
-pub(super) async fn prepare_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
+/// Fetch missing covers/avatars into the thumbnail cache and replace a Holodex
+/// channel image miss with the YouTube CDN url. Leaves upstream https URLs in
+/// place so the 「查询」 card can read the cache or GET the same address.
+pub(crate) async fn hydrate_query_images(
+    streams: &mut [PublicStream],
+    cfg: &crate::config::Config,
+) {
     // Channel photos use the same cache: the page's CSP only allows same-origin
     // images, and those CDNs are often unreachable from the viewer's network.
     // A Holodex channel image that did not cache is replaced with the YouTube
@@ -233,6 +239,10 @@ pub(super) async fn prepare_images(streams: &mut [PublicStream], cfg: &crate::co
     if resolved != fetched {
         thumbnails::reconcile(&resolved).await;
     }
+}
+
+pub(super) async fn prepare_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
+    hydrate_query_images(streams, cfg).await;
     rewrite_thumbnails(streams);
 }
 

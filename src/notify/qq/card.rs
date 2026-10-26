@@ -29,6 +29,12 @@ pub struct CardEntry {
     /// Raw image bytes (JPEG/PNG) for the 16:9 cover on the right; `None`
     /// leaves the text column full width.
     pub thumbnail: Option<Vec<u8>>,
+    /// The owner is pushing this live row (直播与预告 `is-on-air`).
+    pub on_air: bool,
+    /// Live elapsed `H:MM:SS` / `M:SS` from `start_actual`.
+    pub elapsed: Option<String>,
+    /// Upcoming copy from 直播与预告 `formatScheduledStart`.
+    pub scheduled: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,17 +59,12 @@ pub fn render(data: &CardData) -> Option<Vec<u8>> {
         if index > 0 {
             y += SECTION_GAP as f32;
         }
-        let header = format!("{} {}", plan.title, plan.total);
+        let header = format!("{} {}", plan.title, plan.rows.len());
         draw_text(&mut canvas, font, &header, HEADER_STYLE, (x, y + 30.0));
         y += HEADER_HEIGHT as f32;
         for entry in plan.rows {
             draw_row(&mut canvas, font, entry, plan.live, y);
             y += ROW_HEIGHT as f32;
-        }
-        if plan.hidden > 0 {
-            let tail = format!("另有 {} 个", plan.hidden);
-            draw_text(&mut canvas, font, &tail, TAIL_STYLE, (x, y + 23.0));
-            y += TAIL_HEIGHT as f32;
         }
     }
     let mut png = Vec::new();
@@ -95,10 +96,8 @@ const THUMB_HEIGHT: u32 = 54;
 const THUMB_GAP: u32 = 14;
 const ROW_HEIGHT: u32 = 76;
 const HEADER_HEIGHT: u32 = 42;
-const TAIL_HEIGHT: u32 = 34;
 const SECTION_GAP: u32 = 12;
 const MIN_HEIGHT: u32 = 120;
-const MAX_ROWS: usize = 8;
 /// Left edge of the text column, and its width when the cover is present.
 const TEXT_X: u32 = PAD_X + AVATAR_SIZE + AVATAR_GAP;
 const TEXT_MAX_WIDTH: f32 = (CARD_WIDTH - PAD_X - TEXT_X) as f32;
@@ -112,10 +111,19 @@ const BACKGROUND: Rgba = [20, 22, 28, 255];
 const HEADER_COLOR: Rgba = [232, 236, 244, 255];
 const TITLE_COLOR: Rgba = [242, 244, 248, 255];
 const META_COLOR: Rgba = [154, 163, 178, 255];
-const TAIL_COLOR: Rgba = [122, 130, 145, 255];
 const LIVE_COLOR: Rgba = [255, 107, 129, 255];
 /// The status page paints 「预告」 with `--text-dim`, never the live accent.
 const UPCOMING_COLOR: Rgba = [169, 177, 205, 255];
+/// Wash behind the 正在转播 row (`is-on-air` mix of live over the card).
+const ON_AIR_FILL: Rgba = [52, 30, 36, 255];
+/// Overlay pill: `--live` 80% over black, same as `.stream-duration-live`.
+const PILL_BG: Rgba = [204, 86, 103, 255];
+const PILL_TEXT: Rgba = [255, 255, 255, 255];
+const ON_AIR_INSET_X: u32 = 12;
+const ON_AIR_INSET_Y: u32 = 2;
+const ON_AIR_BORDER: u32 = 2;
+/// Same `--r-md` the 直播与预告 cards use.
+const ON_AIR_RADIUS: u32 = 12;
 /// Fallback avatar colours, `0xRRGGBB`.
 const AVATAR_PALETTE: [u32; 6] = [0x3a5c8c, 0x5c4a8c, 0x306e64, 0x845640, 0x784058, 0x485c48];
 
@@ -136,16 +144,14 @@ const fn style(size: f32, color: Rgba) -> TextStyle {
 const TITLE_STYLE: TextStyle = style(25.0, TITLE_COLOR);
 const HEADER_STYLE: TextStyle = style(22.0, HEADER_COLOR);
 const META_STYLE: TextStyle = style(19.0, META_COLOR);
-const TAIL_STYLE: TextStyle = style(19.0, TAIL_COLOR);
 const LIVE_STYLE: TextStyle = style(19.0, LIVE_COLOR);
 const UPCOMING_STYLE: TextStyle = style(19.0, UPCOMING_COLOR);
+const OVERLAY_STYLE: TextStyle = style(13.0, PILL_TEXT);
 
-/// One non-empty section after the 8-row cap.
+/// One non-empty section. Every live and upcoming row is painted.
 struct SectionPlan<'a> {
     title: &'static str,
     rows: &'a [CardEntry],
-    total: usize,
-    hidden: usize,
     live: bool,
 }
 
@@ -159,26 +165,18 @@ fn plan_sections(data: &CardData) -> Vec<SectionPlan<'_>> {
         if rows.is_empty() {
             continue;
         }
-        plans.push(SectionPlan {
-            title,
-            rows: &rows[..rows.len().min(MAX_ROWS)],
-            total: rows.len(),
-            hidden: rows.len().saturating_sub(MAX_ROWS),
-            live,
-        });
+        plans.push(SectionPlan { title, rows, live });
     }
     plans
 }
 
 fn card_height(plans: &[SectionPlan<'_>]) -> u32 {
     let rows: usize = plans.iter().map(|plan| plan.rows.len()).sum();
-    let tails = plans.iter().filter(|plan| plan.hidden > 0).count();
     let gaps = plans.len().saturating_sub(1);
     PAD_TOP
         + PAD_BOTTOM
         + plans.len() as u32 * HEADER_HEIGHT
         + rows as u32 * ROW_HEIGHT
-        + tails as u32 * TAIL_HEIGHT
         + gaps as u32 * SECTION_GAP
 }
 
@@ -203,6 +201,49 @@ impl Canvas {
         for py in y..(y + height).min(self.height) {
             for px in x..(x + width).min(self.width) {
                 self.write(px, py, color);
+            }
+        }
+    }
+
+    fn fill_rounded_rect(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        radius: u32,
+        color: Rgba,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let radius = radius.min(width / 2).min(height / 2) as f32;
+        let left = x as f32;
+        let top = y as f32;
+        let cx = left + width as f32 * 0.5;
+        let cy = top + height as f32 * 0.5;
+        let half_w = width as f32 * 0.5;
+        let half_h = height as f32 * 0.5;
+        let y0 = y.min(self.height);
+        let y1 = y.saturating_add(height).min(self.height);
+        let x0 = x.min(self.width);
+        let x1 = x.saturating_add(width).min(self.width);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let coverage = rounded_rect_coverage(
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    radius,
+                );
+                if coverage >= 1.0 {
+                    self.write(px, py, color);
+                } else if coverage > 0.0 {
+                    self.blend(px as i32, py as i32, color, coverage);
+                }
             }
         }
     }
@@ -278,6 +319,9 @@ impl Canvas {
 }
 
 fn draw_row(canvas: &mut Canvas, font: &FontArc, entry: &CardEntry, live: bool, y: f32) {
+    if live && entry.on_air {
+        draw_on_air_frame(canvas, y);
+    }
     let center_x = PAD_X as f32 + AVATAR_RADIUS;
     let center_y = y + (ROW_HEIGHT - AVATAR_SIZE) as f32 / 2.0 + AVATAR_RADIUS;
     match entry.avatar.as_deref().and_then(decode_avatar) {
@@ -286,10 +330,24 @@ fn draw_row(canvas: &mut Canvas, font: &FontArc, entry: &CardEntry, live: bool, 
             avatar_fill(&entry.channel_name)
         }),
     }
-    if let Some(cover) = entry.thumbnail.as_deref().and_then(decode_cover) {
+    let cover = entry.thumbnail.as_deref().and_then(decode_cover);
+    let painted_cover = cover.is_some();
+    if let Some(cover) = cover {
         let cover_x = CARD_WIDTH - PAD_X - THUMB_WIDTH;
-        let cover_y = y + (ROW_HEIGHT - THUMB_HEIGHT) as f32 / 2.0;
-        canvas.draw_image(cover_x, cover_y.round() as u32, &cover);
+        let cover_y = (y + (ROW_HEIGHT - THUMB_HEIGHT) as f32 / 2.0).round() as u32;
+        canvas.draw_image(cover_x, cover_y, &cover);
+        if live {
+            if let Some(elapsed) = entry.elapsed.as_deref() {
+                draw_overlay_pill(
+                    canvas,
+                    font,
+                    elapsed,
+                    cover_x + THUMB_WIDTH,
+                    cover_y + THUMB_HEIGHT,
+                    cover_x,
+                );
+            }
+        }
     }
     let max_width = if entry.thumbnail.is_some() {
         TEXT_WITH_COVER_WIDTH
@@ -302,7 +360,82 @@ fn draw_row(canvas: &mut Canvas, font: &FontArc, entry: &CardEntry, live: bool, 
         text_width(font, text, TITLE_STYLE.scale)
     });
     draw_text(canvas, font, &title, TITLE_STYLE, (x, y + 32.0));
-    draw_meta(canvas, font, entry, live, max_width, (x, y + 58.0));
+    draw_meta(
+        canvas,
+        font,
+        entry,
+        live,
+        painted_cover,
+        max_width,
+        (x, y + 58.0),
+    );
+}
+
+fn draw_on_air_frame(canvas: &mut Canvas, y: f32) {
+    let x = ON_AIR_INSET_X;
+    let top = y.round() as u32 + ON_AIR_INSET_Y;
+    let width = CARD_WIDTH.saturating_sub(ON_AIR_INSET_X * 2);
+    let height = ROW_HEIGHT.saturating_sub(ON_AIR_INSET_Y * 2);
+    canvas.fill_rounded_rect(x, top, width, height, ON_AIR_RADIUS, LIVE_COLOR);
+    canvas.fill_rounded_rect(
+        x + ON_AIR_BORDER,
+        top + ON_AIR_BORDER,
+        width.saturating_sub(ON_AIR_BORDER * 2),
+        height.saturating_sub(ON_AIR_BORDER * 2),
+        ON_AIR_RADIUS.saturating_sub(ON_AIR_BORDER),
+        ON_AIR_FILL,
+    );
+}
+
+fn rounded_rect_coverage(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    radius: f32,
+) -> f32 {
+    let qx = (px - cx).abs() - (half_w - radius);
+    let qy = (py - cy).abs() - (half_h - radius);
+    let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.min(0.0).max(qy.min(0.0)) - radius;
+    (0.5 - sdf).clamp(0.0, 1.0)
+}
+
+/// Right-aligned live pill hanging from the bottom of the cover.
+fn draw_overlay_pill(
+    canvas: &mut Canvas,
+    font: &FontArc,
+    text: &str,
+    right: u32,
+    bottom: u32,
+    min_x: u32,
+) {
+    const PILL_PAD_X: u32 = 5;
+    const PILL_PAD_Y: u32 = 2;
+    if text.is_empty() {
+        return;
+    }
+    let text_w = text_width(font, text, OVERLAY_STYLE.scale).ceil() as u32;
+    let text_h = OVERLAY_STYLE.scale.y.ceil() as u32;
+    let width = text_w.saturating_add(PILL_PAD_X * 2);
+    let height = text_h.saturating_add(PILL_PAD_Y * 2);
+    if width == 0 || width > right.saturating_sub(min_x) {
+        return;
+    }
+    let x = right - width;
+    let y = bottom.saturating_sub(height);
+    canvas.fill_rect(x, y, width, height, PILL_BG);
+    draw_text(
+        canvas,
+        font,
+        text,
+        OVERLAY_STYLE,
+        (
+            x as f32 + PILL_PAD_X as f32,
+            y as f32 + PILL_PAD_Y as f32 + text_h as f32 * 0.82,
+        ),
+    );
 }
 
 fn draw_meta(
@@ -310,6 +443,7 @@ fn draw_meta(
     font: &FontArc,
     entry: &CardEntry,
     live: bool,
+    painted_cover: bool,
     text_max: f32,
     at: (f32, f32),
 ) {
@@ -317,9 +451,15 @@ fn draw_meta(
         (true, Some(count)) => format!(" · {count} 观看"),
         _ => String::new(),
     };
-    let suffix = if live { " · 直播中" } else { " · 预告" };
+    let suffix = status_suffix(live, entry.on_air, entry.scheduled.as_deref());
+    let elapsed_text = match (live, painted_cover, entry.elapsed.as_deref()) {
+        (true, false, Some(elapsed)) => format!(" · {elapsed}"),
+        _ => String::new(),
+    };
     let scale = META_STYLE.scale;
-    let reserved = text_width(font, suffix, scale) + text_width(font, &viewer_text, scale);
+    let reserved = text_width(font, &suffix, scale)
+        + text_width(font, &viewer_text, scale)
+        + text_width(font, &elapsed_text, scale);
     let channel = clean(&entry.channel_name);
     let channel = truncate_to_width(&channel, text_max - reserved, |text| {
         text_width(font, text, scale)
@@ -330,14 +470,83 @@ fn draw_meta(
         pen += text_width(font, &channel, scale);
     }
     let suffix = if channel.is_empty() {
-        suffix.trim_start()
+        suffix.trim_start().to_string()
     } else {
         suffix
     };
     let status_style = if live { LIVE_STYLE } else { UPCOMING_STYLE };
-    draw_text(canvas, font, suffix, status_style, (pen, at.1));
-    pen += text_width(font, suffix, scale);
+    draw_text(canvas, font, &suffix, status_style, (pen, at.1));
+    pen += text_width(font, &suffix, scale);
     draw_text(canvas, font, &viewer_text, META_STYLE, (pen, at.1));
+    pen += text_width(font, &viewer_text, scale);
+    draw_text(canvas, font, &elapsed_text, LIVE_STYLE, (pen, at.1));
+}
+
+fn status_suffix(live: bool, on_air: bool, scheduled: Option<&str>) -> String {
+    if !live {
+        match scheduled.filter(|text| !text.is_empty()) {
+            Some(text) => format!(" · {text}"),
+            None => " · 预告".into(),
+        }
+    } else if on_air {
+        " · 正在转播".into()
+    } else {
+        " · 直播中".into()
+    }
+}
+
+/// Same clock 直播与预告 paints (`formatDuration` in `webui/src/js/format.js`).
+pub(crate) fn format_elapsed(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+pub(crate) fn elapsed_since(
+    start_actual: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    let start = chrono::DateTime::parse_from_rfc3339(start_actual).ok()?;
+    let secs = (now - start.with_timezone(&chrono::Utc)).num_seconds();
+    Some(format_elapsed(secs.max(0) as u64))
+}
+
+/// Same upcoming line 直播与预告 paints (`formatScheduledStart`).
+/// Clock and calendar day are UTC+8, matching the rest of QQ notify copy.
+pub(crate) fn format_scheduled_start(
+    start_scheduled: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    use chrono::Datelike;
+    let start = chrono::DateTime::parse_from_rfc3339(start_scheduled)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset");
+    let local = start.with_timezone(&offset);
+    let clock = local.format("%H:%M").to_string();
+    let diff_ms = (start - now).num_milliseconds();
+    if diff_ms <= 0 {
+        return Some(format!("即将开播 ({clock})"));
+    }
+    if diff_ms < 60 * 60_000 {
+        let minutes = ((diff_ms + 59_999) / 60_000).max(1);
+        return Some(format!("将在 {minutes} 分钟内开播 ({clock})"));
+    }
+    if diff_ms < 24 * 3_600_000 {
+        let hours = (diff_ms + 3_599_999) / 3_600_000;
+        return Some(format!("将在 {hours} 小时内开播 ({clock})"));
+    }
+    Some(format!(
+        "将在 {}/{}/{}开播 ({clock})",
+        local.year(),
+        local.month(),
+        local.day()
+    ))
 }
 
 /// Draw one run of `text` from `at` (left edge, baseline).
@@ -462,7 +671,7 @@ const TTC_MAX_FACES: u32 = 8;
 const FONT_EXTENSIONS: [&str; 4] = [".ttc", ".otc", ".ttf", ".otf"];
 /// Every character a card can draw; a candidate font that cannot map all of
 /// them would paint hollow boxes for that line, so it is skipped.
-const FONT_PROBE: &str = "A1中观预ゆ·【】";
+const FONT_PROBE: &str = "A1中观预ゆ·【】转播:";
 
 /// Preferred family substrings, best first (case-insensitive).
 const FONT_FAMILIES: [&str; 11] = [
@@ -683,9 +892,24 @@ mod tests {
             title: title.to_string(),
             channel_name: channel.to_string(),
             viewers,
-            avatar: None,
-            thumbnail: None,
+            ..CardEntry::default()
         }
+    }
+
+    fn encode_solid_png(color: [u8; 4]) -> Vec<u8> {
+        let pixels = image::RgbaImage::from_pixel(64, 32, image::Rgba(color));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(pixels)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test cover");
+        bytes
+    }
+
+    fn first_live_row_y() -> u32 {
+        PAD_TOP + HEADER_HEIGHT
     }
 
     fn rows(count: usize, live: bool) -> Vec<CardEntry> {
@@ -695,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn overflow_rows_become_tail_counts() {
+    fn every_live_and_upcoming_row_is_kept() {
         let data = CardData {
             live: rows(9, true),
             upcoming: rows(10, false),
@@ -703,13 +927,13 @@ mod tests {
         let plans = plan_sections(&data);
         assert_eq!(plans.len(), 2);
         assert_eq!(plans[0].title, "直播中");
-        assert_eq!(plans[0].rows.len(), MAX_ROWS);
-        assert_eq!(plans[0].total, 9);
-        assert_eq!(plans[0].hidden, 1);
+        assert_eq!(plans[0].rows.len(), 9);
         assert_eq!(plans[1].title, "预告");
-        assert_eq!(plans[1].rows.len(), MAX_ROWS);
-        assert_eq!(plans[1].total, 10);
-        assert_eq!(plans[1].hidden, 2);
+        assert_eq!(plans[1].rows.len(), 10);
+        assert_eq!(
+            card_height(&plans),
+            PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT * 2 + ROW_HEIGHT * 19 + SECTION_GAP
+        );
     }
 
     #[test]
@@ -754,15 +978,7 @@ mod tests {
     #[test]
     fn a_cover_narrows_the_text_column_and_fills_the_slot() {
         const { assert!(TEXT_WITH_COVER_WIDTH < TEXT_MAX_WIDTH) };
-        let pixels = image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 50, 50, 255]));
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .expect("encode test cover");
-        let cover = decode_cover(&bytes).expect("cover decodes");
+        let cover = decode_cover(&encode_solid_png([200, 50, 50, 255])).expect("cover decodes");
         assert_eq!((cover.width(), cover.height()), (THUMB_WIDTH, THUMB_HEIGHT));
     }
 
@@ -771,16 +987,8 @@ mod tests {
         if !available() {
             return;
         }
-        let pixels = image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 50, 50, 255]));
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .expect("encode test cover");
         let mut row = entry("测试直播标题", "测试频道", Some(1234));
-        row.thumbnail = Some(bytes);
+        row.thumbnail = Some(encode_solid_png([200, 50, 50, 255]));
         let data = CardData {
             live: vec![row],
             upcoming: vec![],
@@ -788,6 +996,153 @@ mod tests {
         let png = render(&data).expect("a CJK font is available");
         let image = image::load_from_memory(&png).expect("rendered PNG decodes");
         assert_eq!(image.width(), CARD_WIDTH);
+    }
+
+    #[test]
+    fn elapsed_clock_matches_the_stream_cards() {
+        assert_eq!(format_elapsed(5), "0:05");
+        assert_eq!(format_elapsed(65), "1:05");
+        assert_eq!(format_elapsed(3600 + 8 * 60 + 24), "1:08:24");
+        assert_eq!(format_elapsed(6 * 3600 + 8 * 60 + 24), "6:08:24");
+    }
+
+    #[test]
+    fn elapsed_since_clamps_and_parses_rfc3339() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-26T06:08:24Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            elapsed_since("2026-10-26T00:00:00Z", now).as_deref(),
+            Some("6:08:24")
+        );
+        assert_eq!(
+            elapsed_since("2026-10-26T06:08:30Z", now).as_deref(),
+            Some("0:00")
+        );
+        assert_eq!(elapsed_since("not-a-date", now), None);
+    }
+
+    #[test]
+    fn on_air_status_replaces_live_copy() {
+        assert_eq!(status_suffix(true, true, None), " · 正在转播");
+        assert_eq!(status_suffix(true, false, None), " · 直播中");
+        assert_eq!(status_suffix(false, true, None), " · 预告");
+        assert_eq!(
+            status_suffix(false, false, Some("将在 13 小时内开播 (20:30)")),
+            " · 将在 13 小时内开播 (20:30)"
+        );
+    }
+
+    #[test]
+    fn scheduled_copy_matches_the_stream_cards() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-26T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            format_scheduled_start("2026-10-26T12:30:00Z", now).as_deref(),
+            Some("将在 13 小时内开播 (20:30)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-26T00:25:00Z", now).as_deref(),
+            Some("将在 25 分钟内开播 (08:25)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-25T23:00:00Z", now).as_deref(),
+            Some("即将开播 (07:00)")
+        );
+        assert_eq!(
+            format_scheduled_start("2026-10-28T12:30:00Z", now).as_deref(),
+            Some("将在 2026/10/28开播 (20:30)")
+        );
+        assert_eq!(format_scheduled_start("not-a-date", now), None);
+    }
+
+    #[test]
+    fn rounded_rect_coverage_keeps_corners_empty() {
+        assert_eq!(
+            rounded_rect_coverage(0.5, 0.5, 50.0, 20.0, 50.0, 20.0, 12.0),
+            0.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(50.0, 20.0, 50.0, 20.0, 50.0, 20.0, 12.0),
+            1.0
+        );
+        assert_eq!(
+            rounded_rect_coverage(0.5, 20.0, 50.0, 20.0, 50.0, 20.0, 12.0),
+            1.0
+        );
+    }
+
+    fn rgba_at(image: &image::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+        let pixel = image.get_pixel(x, y).0;
+        [pixel[0], pixel[1], pixel[2]]
+    }
+
+    fn region_has_color(
+        image: &image::RgbaImage,
+        color: Rgba,
+        region: (u32, u32, u32, u32),
+    ) -> bool {
+        let (left, top, width, height) = region;
+        for y in top..top.saturating_add(height).min(image.height()) {
+            for x in left..left.saturating_add(width).min(image.width()) {
+                let pixel = image.get_pixel(x, y).0;
+                if pixel[0] == color[0] && pixel[1] == color[1] && pixel[2] == color[2] {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn on_air_row_paints_the_live_highlight() {
+        if !available() {
+            return;
+        }
+        let mut on_air = entry("测试直播标题", "测试频道", Some(1234));
+        on_air.on_air = true;
+        on_air.elapsed = Some("6:08:24".into());
+        on_air.thumbnail = Some(encode_solid_png([0, 255, 0, 255]));
+        let idle = entry("另一场", "其他频道", Some(10));
+        let png = render(&CardData {
+            live: vec![on_air, idle],
+            upcoming: vec![],
+        })
+        .expect("a CJK font is available");
+        let image = image::load_from_memory(&png)
+            .expect("rendered PNG decodes")
+            .to_rgba8();
+        let on_air_y = first_live_row_y();
+        assert_eq!(
+            rgba_at(&image, ON_AIR_INSET_X, on_air_y + ON_AIR_INSET_Y),
+            [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2]],
+            "on-air frame corner should be rounded off"
+        );
+        let mid_y = on_air_y + ON_AIR_INSET_Y + (ROW_HEIGHT - ON_AIR_INSET_Y * 2) / 2;
+        assert_eq!(
+            rgba_at(&image, ON_AIR_INSET_X, mid_y),
+            [LIVE_COLOR[0], LIVE_COLOR[1], LIVE_COLOR[2]]
+        );
+        let idle_y = on_air_y + ROW_HEIGHT;
+        assert_eq!(
+            rgba_at(&image, ON_AIR_INSET_X, idle_y + ON_AIR_INSET_Y),
+            [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2]]
+        );
+        let cover_x = CARD_WIDTH - PAD_X - THUMB_WIDTH;
+        let cover_y = on_air_y + (ROW_HEIGHT - THUMB_HEIGHT) / 2;
+        assert!(
+            !region_has_color(&image, PILL_BG, (cover_x, cover_y, THUMB_WIDTH, 16)),
+            "正在转播 pill should not sit on the cover"
+        );
+        assert!(
+            region_has_color(
+                &image,
+                PILL_BG,
+                (cover_x, cover_y + THUMB_HEIGHT - 20, THUMB_WIDTH, 20)
+            ),
+            "elapsed pill missing on the cover"
+        );
     }
 
     #[test]

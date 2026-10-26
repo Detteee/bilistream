@@ -66,6 +66,86 @@ pub struct PublicStream {
     pub reason_keywords: Vec<String>,
 }
 
+/// Who the owner is pushing right now. Same fields `activeRestream` returns
+/// to 直播与预告 (`webui/src/js/on-air.js`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OnAirStream {
+    pub platform: String,
+    pub channel_name: String,
+    pub title: Option<String>,
+}
+
+fn norm_on_air(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn platform_code(platform: &str) -> String {
+    match platform.trim().to_ascii_uppercase().as_str() {
+        "YOUTUBE" => "YT".into(),
+        "TWITCH" => "TW".into(),
+        "NICONICO" | "NICO" => "NC".into(),
+        other => other.to_string(),
+    }
+}
+
+impl PublicStream {
+    /// Same match `streamIsOnAir` uses on the public/admin cards.
+    pub(crate) fn is_on_air(&self, on_air: Option<&OnAirStream>) -> bool {
+        let Some(on_air) = on_air else {
+            return false;
+        };
+        if self.status != "live" {
+            return false;
+        }
+        let platform = platform_code(&on_air.platform);
+        if platform.is_empty() || self.card_platform() != platform {
+            return false;
+        }
+        let target = norm_on_air(&on_air.channel_name);
+        let names = [
+            self.channel_name.as_str(),
+            self.command_channel.as_deref().unwrap_or(""),
+            self.command_channel_short.as_deref().unwrap_or(""),
+        ];
+        if !target.is_empty()
+            && names
+                .iter()
+                .map(|name| norm_on_air(name))
+                .any(|name| name == target)
+        {
+            return true;
+        }
+        let air_title = on_air.title.as_deref().map(norm_on_air).unwrap_or_default();
+        let card_title = norm_on_air(&self.title);
+        !air_title.is_empty() && air_title == card_title
+    }
+
+    fn card_platform(&self) -> String {
+        let command = self
+            .command_platform
+            .as_deref()
+            .map(platform_code)
+            .unwrap_or_default();
+        if matches!(command.as_str(), "YT" | "TW" | "NC") {
+            return command;
+        }
+        let link = self.link.as_deref().unwrap_or("").to_ascii_lowercase();
+        if link.contains("nicovideo.jp") {
+            "NC".into()
+        } else if self.placeholder_type.as_deref() == Some("twitch") || link.contains("twitch.tv") {
+            "TW".into()
+        } else if !self.is_placeholder {
+            "YT".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
 /// What the page needs to know about a configured channel to build a command.
 struct CommandTarget {
     platform: &'static str,
@@ -889,5 +969,97 @@ mod tests {
             Some("https://example.com/twitch.tv/example_channel_001"),
         );
         assert_eq!(target.unwrap().platform, "YT");
+    }
+
+    fn on_air_row(
+        status: &str,
+        platform: Option<&str>,
+        channel: &str,
+        command: Option<&str>,
+        title: &str,
+    ) -> PublicStream {
+        PublicStream {
+            id: "id".into(),
+            title: title.into(),
+            topic: None,
+            status: status.into(),
+            is_placeholder: false,
+            placeholder_type: None,
+            start_scheduled: None,
+            start_actual: None,
+            available_at: None,
+            published_at: None,
+            live_viewers: Some(12),
+            channel_name: channel.into(),
+            channel_photo: None,
+            thumbnail: None,
+            link: None,
+            suggested_area_id: None,
+            suggested_area_name: None,
+            command_platform: platform.map(str::to_string),
+            command_channel: command.map(str::to_string),
+            command_channel_short: None,
+            switchable: true,
+            reason: None,
+            reason_keywords: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn is_on_air_matches_the_live_row_the_owner_is_pushing() {
+        let restream = OnAirStream {
+            platform: "YT".into(),
+            channel_name: "示例频道 001".into(),
+            title: Some("示例直播".into()),
+        };
+        let live = on_air_row(
+            "live",
+            Some("YT"),
+            "Holodex Name",
+            Some("示例频道 001"),
+            "别的标题",
+        );
+        assert!(live.is_on_air(Some(&restream)));
+        assert!(!on_air_row(
+            "upcoming",
+            Some("YT"),
+            "Holodex Name",
+            Some("示例频道 001"),
+            "别的标题",
+        )
+        .is_on_air(Some(&restream)));
+
+        let mut twitch = on_air_row("live", None, "示例频道 001", None, "示例直播");
+        twitch.is_placeholder = true;
+        twitch.placeholder_type = Some("twitch".into());
+        twitch.link = Some("https://www.twitch.tv/example_channel_001".into());
+        assert!(twitch.is_on_air(Some(&OnAirStream {
+            platform: "TW".into(),
+            channel_name: "示例频道 001".into(),
+            title: Some("示例直播".into()),
+        })));
+        assert!(
+            on_air_row("live", None, "示例频道 001", None, "别的标题").is_on_air(Some(&restream))
+        );
+
+        let mut nico = on_air_row("live", None, "示例频道 001", None, "示例直播");
+        nico.is_placeholder = true;
+        nico.link = Some("https://live.nicovideo.jp/watch/lv1".into());
+        assert!(nico.is_on_air(Some(&OnAirStream {
+            platform: "NC".into(),
+            channel_name: "示例频道 001".into(),
+            title: Some("示例直播".into()),
+        })));
+
+        let other_title = on_air_row("live", Some("YT"), "其他频道", None, "示例直播");
+        assert!(other_title.is_on_air(Some(&restream)));
+        assert!(
+            !on_air_row("live", Some("YT"), "其他频道", None, "另一场").is_on_air(Some(&restream))
+        );
+        assert!(!live.is_on_air(None));
+        assert!(
+            !on_air_row("live", Some("TW"), "示例频道 001", None, "示例直播")
+                .is_on_air(Some(&restream))
+        );
     }
 }

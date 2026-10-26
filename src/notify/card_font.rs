@@ -410,11 +410,7 @@ async fn download_any(
         match fetch(http, url, expected).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
-                tracing::warn!(
-                    "查询图字体下载失败：{}（{}）",
-                    url_host(url),
-                    error.message
-                );
+                tracing::warn!("查询图字体下载失败：{}（{}）", url_host(url), error.message);
                 last = Some(error);
             }
         }

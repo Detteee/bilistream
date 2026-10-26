@@ -66,7 +66,7 @@ static INDEX: RwLock<Option<CacheIndex>> = RwLock::new(None);
 
 /// Content-addressed by url, so a changed thumbnail is a new key and the
 /// stored bytes can be served as immutable.
-pub(super) fn thumbnail_key(url: &str) -> String {
+pub(crate) fn thumbnail_key(url: &str) -> String {
     let digest = Sha256::digest(url.as_bytes());
     hex_prefix(&digest, 16)
 }
@@ -95,7 +95,7 @@ fn file_path(dir: &Path, key: &str) -> PathBuf {
 }
 
 /// True when the url is one this node will fetch.
-pub(super) fn host_is_allowed(url: &str) -> bool {
+pub(crate) fn host_is_allowed(url: &str) -> bool {
     let Some(host) = host_of(url) else {
         return false;
     };
@@ -139,7 +139,7 @@ fn cached_entry(key: &str) -> Option<CacheEntry> {
 }
 
 /// The stored bytes and content type for a key.
-pub(super) async fn read_thumbnail(key: &str) -> Option<(Vec<u8>, String)> {
+pub(crate) async fn read_thumbnail(key: &str) -> Option<(Vec<u8>, String)> {
     // Reject anything that is not a plain hex key before touching the path,
     // so a crafted key cannot escape the cache directory.
     if !key.chars().all(|c| c.is_ascii_hexdigit()) || key.is_empty() {
@@ -149,6 +149,22 @@ pub(super) async fn read_thumbnail(key: &str) -> Option<(Vec<u8>, String)> {
     let dir = cache_dir()?;
     let bytes = tokio::fs::read(file_path(&dir, key)).await.ok()?;
     Some((bytes, entry.content_type))
+}
+
+/// Cache key for a public `/t/{key}` path or an allowed upstream image url.
+pub(crate) fn cache_key_for_image_url(url: &str) -> Option<String> {
+    if let Some(key) = url.strip_prefix("/t/") {
+        let key = key.trim_end_matches('/');
+        return (!key.is_empty() && key.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| key.to_string());
+    }
+    host_is_allowed(url).then(|| thumbnail_key(url))
+}
+
+/// Bytes already stored for this url, if the public list fetched it.
+pub(crate) async fn bytes_for(url: &str) -> Option<Vec<u8>> {
+    let key = cache_key_for_image_url(url)?;
+    read_thumbnail(&key).await.map(|(bytes, _)| bytes)
 }
 
 // Reconcile -----------------------------------------------------------------
@@ -300,7 +316,19 @@ async fn fetch_thumbnail(dir: &Path, key: &str, url: &str) -> Option<CacheEntry>
         return None;
     }
     let client = thumbnail_client().ok()?;
-    let response = match client.get(url).timeout(FETCH_TIMEOUT).send().await {
+    // JPEG/PNG only: the 「查询」 card cannot decode WebP, and YouTube's CDN
+    // prefers WebP when Accept is missing or lists it.
+    let response = match client
+        .get(url)
+        .header(
+            "User-Agent",
+            concat!("bilistream/", env!("CARGO_PKG_VERSION")),
+        )
+        .header("Accept", "image/jpeg,image/png")
+        .timeout(FETCH_TIMEOUT)
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(_) => {
             if holodex_channel_image(url) {
@@ -561,5 +589,18 @@ mod tests {
         assert!(index_path(&dir).exists());
 
         tokio::fs::remove_dir_all(&dir).await.unwrap();
+    }
+
+    #[test]
+    fn query_card_keys_match_the_public_cache() {
+        assert_eq!(cache_key_for_image_url("/t/abc123"), Some("abc123".into()));
+        assert_eq!(cache_key_for_image_url("/t/"), None);
+        assert_eq!(cache_key_for_image_url("/t/../etc"), None);
+        let src = "https://yt3.ggpht.com/a.jpg";
+        assert_eq!(
+            cache_key_for_image_url(src).as_deref(),
+            Some(thumbnail_key(src).as_str())
+        );
+        assert_eq!(cache_key_for_image_url("https://evil.example/x.jpg"), None);
     }
 }

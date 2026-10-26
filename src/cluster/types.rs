@@ -158,9 +158,20 @@ impl ClusterNodeSnapshot {
 impl ClusterStatus {
     /// An active owner is on the wire. Idle active is 活跃, not 转播中.
     pub(crate) fn owner_is_restreaming(&self) -> bool {
+        self.owner_restream_node().is_some()
+    }
+
+    /// Identity of the stream the active owner is pushing, if any. Same source
+    /// 直播与预告 uses for the 正在转播 highlight (`active_stream`).
+    pub(crate) fn owner_restream(&self) -> Option<&ClusterStreamIdentity> {
+        self.owner_restream_node()
+            .and_then(|node| node.active_stream.as_ref())
+    }
+
+    fn owner_restream_node(&self) -> Option<&ClusterNodeSnapshot> {
         self.nodes
             .iter()
-            .any(|node| node.role == ClusterNodeRole::Active && node.is_restreaming())
+            .find(|node| node.role == ClusterNodeRole::Active && node.is_restreaming())
     }
 }
 
