@@ -2779,8 +2779,8 @@ html:not(.app-ready) #main-page {
 .warning-exempt-remove { margin-left: auto; min-height: 44px; }
 .warning-exempt-empty { margin-block: var(--sp-2); }
 
-/* Shared 选择频道 fold: 违规后可续播 and 开播通知. Chevron
-   geometry and motion match the public status fold. */
+/* Shared 选择频道 fold: 违规后可续播. Chevron geometry and
+   motion match the public status fold. */
 .channel-picker { margin-top: var(--sp-3); min-width: 0; }
 .channel-picker > summary {
   position: relative;
@@ -3166,16 +3166,19 @@ html:not(.app-ready) #main-page {
   gap: var(--sp-2);
   min-height: 44px;
 }
-.notify-settings .notify-watch-list,
 .notify-settings .notify-watch-results,
 .notify-settings .notify-font-list {
   list-style: none;
   margin: var(--sp-2) 0 0;
-  padding: 0;
+  padding: var(--sp-1);
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-  gap: var(--sp-2);
+  grid-template-columns: repeat(auto-fill, minmax(min(12.5rem, 100%), 1fr));
+  gap: var(--sp-1);
   min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  align-items: stretch;
 }
 .notify-settings .notify-watch > .cluster-settings-panel-header {
   flex-wrap: wrap;
@@ -3183,23 +3186,41 @@ html:not(.app-ready) #main-page {
 .notify-settings .notify-watch {
   scroll-margin-top: calc(var(--appbar-h) + var(--tabbar-h) + var(--sp-4));
 }
-.notify-settings .notify-watch-list {
+.notify-settings .notify-watch-roster,
+.notify-settings .notify-font-roster {
   margin-top: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface-1));
+  min-width: 0;
+}
+.notify-settings .notify-watch-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-watch-bulk {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  flex: 0 0 auto;
 }
 .notify-settings .notify-watch-item,
 .notify-settings .notify-watch-option {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: var(--sp-2);
   min-height: 44px;
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2);
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   min-width: 0;
 }
 .notify-settings .notify-watch-item {
-  background: var(--surface-2);
+  background: var(--surface-1);
 }
 .notify-settings .notify-watch-name {
   font-weight: 550;
@@ -3210,16 +3231,21 @@ html:not(.app-ready) #main-page {
   color: inherit;
   text-align: left;
   cursor: pointer;
-  min-height: 56px;
 }
-.notify-settings .notify-watch-option:hover:not(.is-disabled),
-.notify-settings .notify-watch-option:has(:focus-visible) {
+.notify-settings .notify-watch-option:hover:not(.is-disabled):not(.is-selected),
+.notify-settings .notify-watch-option:has(:focus-visible):not(.is-selected) {
   border-color: var(--brand);
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--brand) 6%, var(--surface-1));
 }
 .notify-settings .notify-watch-option.is-selected {
-  background: color-mix(in srgb, var(--brand) 8%, var(--surface-1));
-  border-color: color-mix(in srgb, var(--brand) 50%, var(--line));
+  background: color-mix(in srgb, var(--brand) 10%, var(--surface-1));
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
+  box-shadow: inset 2px 0 0 var(--brand);
+}
+.notify-settings .notify-watch-option.is-selected:hover:not(.is-disabled),
+.notify-settings .notify-watch-option.is-selected:has(:focus-visible) {
+  background: color-mix(in srgb, var(--brand) 16%, var(--surface-1));
+  border-color: var(--brand);
 }
 .notify-settings .notify-watch-option.is-disabled {
   cursor: default;
@@ -3230,11 +3256,13 @@ html:not(.app-ready) #main-page {
   width: 18px;
   height: 18px;
   min-height: 0;
-  margin: 0;
+  margin: 0.15em 0 0;
 }
 .notify-settings .notify-watch-text {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
   min-width: 0;
   flex: 1;
 }
@@ -3267,22 +3295,12 @@ html:not(.app-ready) #main-page {
 .notify-settings .notify-font-row .notify-watch-option {
   width: 100%;
   height: 100%;
-  align-items: flex-start;
-}
-.notify-settings .notify-font-row .notify-watch-text {
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  column-gap: var(--sp-2);
-  row-gap: 0;
 }
 .notify-settings .notify-font-row .notify-watch-name {
   overflow-wrap: break-word;
 }
 .notify-settings .notify-font-row .notify-watch-meta {
   flex: 0 1 auto;
-  white-space: nowrap;
 }
 .notify-settings .notify-font-custom {
   margin-top: var(--sp-2);
@@ -3322,6 +3340,12 @@ html:not(.app-ready) #main-page {
   overflow-wrap: anywhere;
   min-width: 0;
 }
+.notify-settings .notify-watch-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1);
+}
 .notify-settings .notify-watch-meta {
   font-size: var(--fs-xs);
   color: var(--text-mute);
@@ -3331,15 +3355,48 @@ html:not(.app-ready) #main-page {
   min-width: 44px;
   min-height: 44px;
 }
+.notify-settings .notify-watch-held {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin: 0 0 var(--sp-2);
+  padding: 0;
+}
+.notify-settings .notify-watch-held:empty,
+.notify-settings .notify-watch-held-label[hidden] + .notify-watch-held {
+  display: none;
+}
+.notify-settings .notify-watch-held-label {
+  margin: var(--sp-2) 0 var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-mute);
+}
+.notify-settings .notify-watch-held .notify-watch-item {
+  flex: 1 1 12.5rem;
+  align-items: center;
+}
+.notify-settings .notify-watch-held .notify-watch-item[data-unavailable="true"] {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--line));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface-1));
+}
+.notify-settings .notify-watch-name > .notify-watch-live {
+  padding-block: 0;
+  padding-inline: var(--sp-1);
+}
 .notify-settings .notify-watch-results {
   max-height: 20rem;
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  padding: var(--sp-1);
   scrollbar-gutter: stable;
 }
-.notify-settings .notify-watch-results > li {
+.notify-settings .notify-watch-results > li,
+.notify-settings .notify-font-list > li {
   min-width: 0;
+  display: flex;
+}
+.notify-settings .notify-watch-results .notify-watch-option {
+  height: 100%;
 }
 .notify-settings .notify-watch-results:empty {
   display: none;
@@ -3350,11 +3407,14 @@ html:not(.app-ready) #main-page {
 .notify-settings .notify-watch-search-row {
   display: flex;
   gap: var(--sp-2);
+  flex: 1 1 100%;
+  min-width: 0;
 }
 .notify-settings .notify-watch-search-row > input { flex: 1; min-width: 0; }
 .notify-settings .notify-watch-search-row > button { flex: 0 0 auto; min-width: 44px; }
 .notify-settings .notify-watch input:not([type="checkbox"]),
-.notify-settings .notify-watch button {
+.notify-settings .notify-watch button,
+.notify-settings .notify-font-roster button {
   min-height: 44px;
 }
 .notify-settings .notify-watch-no-results { padding: var(--sp-4) var(--sp-2); text-align: center; }
@@ -3376,9 +3436,6 @@ html:not(.app-ready) #main-page {
   .warning-exempt-result label,
   .notify-settings .notify-watch-item,
   .notify-settings .notify-watch-option { padding: var(--sp-2); }
-  .notify-settings .notify-font-row .notify-watch-text {
-    flex-direction: column;
-  }
   .notify-settings .notify-font-row .notify-watch-meta {
     white-space: normal;
   }

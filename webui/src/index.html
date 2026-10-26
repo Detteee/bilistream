@@ -2538,34 +2538,26 @@
                 </label>
                 <small class="settings-help-text" id="notify-watch-help">按频道关注，自动涵盖已关联的平台。同一场直播只通知一次，不占用唤醒推送额度。保存后同步到所有节点。</small>
                 <div class="notify-watch-body" id="notify-watch-body">
-                  <ul class="notify-watch-list" id="notify-watch-list" aria-labelledby="notify-watch-title"></ul>
-                  <p class="settings-help-text notify-watch-empty" id="notify-watch-empty">还没有关注的频道，点「选择频道」开始添加。</p>
-                  <details class="channel-picker notify-watch-picker" id="notify-watch-picker">
-                    <summary class="btn-secondary" id="notify-watch-picker-toggle" aria-controls="notify-watch-picker-content">
-                      <span>选择频道</span>
-                      <span class="channel-picker__chevron" aria-hidden="true">
-                        <svg class="channel-picker__chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                          <polyline points="6 9 12 15 18 9"></polyline>
-                        </svg>
-                      </span>
-                      <span class="channel-picker__ripples" aria-hidden="true"></span>
-                    </summary>
-                    <div class="channel-picker__content notify-watch-picker-content" id="notify-watch-picker-content">
-                      <div class="control-group">
-                        <label for="notify-watch-search">搜索频道名称</label>
-                        <div class="notify-watch-search-row">
-                          <input type="search" id="notify-watch-search" placeholder="输入名称筛选（可选）" autocomplete="off"
-                            aria-controls="notify-watch-results" aria-describedby="notify-watch-results-count" disabled>
-                          <button type="button" class="btn-ghost" id="notify-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
-                        </div>
+                  <div class="notify-watch-roster" id="notify-watch-roster">
+                    <div class="notify-watch-toolbar">
+                      <div class="notify-watch-search-row">
+                        <input type="search" id="notify-watch-search" placeholder="筛选频道名称" autocomplete="off"
+                          aria-label="筛选频道名称"
+                          aria-controls="notify-watch-results" aria-describedby="notify-watch-results-count" disabled>
+                        <button type="button" class="btn-ghost" id="notify-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
                       </div>
-                      <small class="settings-help-text" id="notify-watch-results-count" role="status"></small>
-                      <ul class="notify-watch-results" id="notify-watch-results" aria-label="频道列表"></ul>
-                      <p class="settings-help-text notify-watch-no-results" id="notify-watch-no-results" hidden></p>
+                      <div class="notify-watch-bulk">
+                        <button type="button" class="btn-ghost" id="notify-watch-select-all">全选可见</button>
+                        <button type="button" class="btn-ghost" id="notify-watch-clear">清除可见</button>
+                      </div>
                     </div>
-                  </details>
-                  <small class="settings-help-text notify-watch-draft-help">选择或移除后，点「保存通知设置」生效。</small>
+                    <small class="settings-help-text" id="notify-watch-results-count" role="status"></small>
+                    <p class="notify-watch-held-label" id="notify-watch-held-label" hidden>需处理的关注项</p>
+                    <ul class="notify-watch-held" id="notify-watch-held" aria-labelledby="notify-watch-held-label"></ul>
+                    <ul class="notify-watch-results" id="notify-watch-results" aria-label="频道列表"></ul>
+                    <p class="settings-help-text notify-watch-no-results" id="notify-watch-no-results" hidden></p>
+                  </div>
+                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-watch-error" role="alert" hidden></small>
               </section>
@@ -2584,34 +2576,26 @@
                 </label>
                 <small class="settings-help-text" id="notify-group-watch-help">与私聊关注互相独立。同一场直播只向每个勾选群发送一次；群消息不含链接。保存后同步到所有节点。</small>
                 <div class="notify-watch-body" id="notify-group-watch-body">
-                  <ul class="notify-watch-list" id="notify-group-watch-list" aria-labelledby="notify-group-watch-title"></ul>
-                  <p class="settings-help-text notify-watch-empty" id="notify-group-watch-empty">还没有关注的频道，点「选择频道」开始添加。</p>
-                  <details class="channel-picker notify-watch-picker" id="notify-group-watch-picker">
-                    <summary class="btn-secondary" id="notify-group-watch-picker-toggle" aria-controls="notify-group-watch-picker-content">
-                      <span>选择频道</span>
-                      <span class="channel-picker__chevron" aria-hidden="true">
-                        <svg class="channel-picker__chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                          <polyline points="6 9 12 15 18 9"></polyline>
-                        </svg>
-                      </span>
-                      <span class="channel-picker__ripples" aria-hidden="true"></span>
-                    </summary>
-                    <div class="channel-picker__content notify-watch-picker-content" id="notify-group-watch-picker-content">
-                      <div class="control-group">
-                        <label for="notify-group-watch-search">搜索频道名称</label>
-                        <div class="notify-watch-search-row">
-                          <input type="search" id="notify-group-watch-search" placeholder="输入名称筛选（可选）" autocomplete="off"
-                            aria-controls="notify-group-watch-results" aria-describedby="notify-group-watch-results-count" disabled>
-                          <button type="button" class="btn-ghost" id="notify-group-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
-                        </div>
+                  <div class="notify-watch-roster" id="notify-group-watch-roster">
+                    <div class="notify-watch-toolbar">
+                      <div class="notify-watch-search-row">
+                        <input type="search" id="notify-group-watch-search" placeholder="筛选频道名称" autocomplete="off"
+                          aria-label="筛选频道名称"
+                          aria-controls="notify-group-watch-results" aria-describedby="notify-group-watch-results-count" disabled>
+                        <button type="button" class="btn-ghost" id="notify-group-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
                       </div>
-                      <small class="settings-help-text" id="notify-group-watch-results-count" role="status"></small>
-                      <ul class="notify-watch-results" id="notify-group-watch-results" aria-label="频道列表"></ul>
-                      <p class="settings-help-text notify-watch-no-results" id="notify-group-watch-no-results" hidden></p>
+                      <div class="notify-watch-bulk">
+                        <button type="button" class="btn-ghost" id="notify-group-watch-select-all">全选可见</button>
+                        <button type="button" class="btn-ghost" id="notify-group-watch-clear">清除可见</button>
+                      </div>
                     </div>
-                  </details>
-                  <small class="settings-help-text notify-watch-draft-help">选择或移除后，点「保存通知设置」生效。</small>
+                    <small class="settings-help-text" id="notify-group-watch-results-count" role="status"></small>
+                    <p class="notify-watch-held-label" id="notify-group-watch-held-label" hidden>需处理的关注项</p>
+                    <ul class="notify-watch-held" id="notify-group-watch-held" aria-labelledby="notify-group-watch-held-label"></ul>
+                    <ul class="notify-watch-results" id="notify-group-watch-results" aria-label="频道列表"></ul>
+                    <p class="settings-help-text notify-watch-no-results" id="notify-group-watch-no-results" hidden></p>
+                  </div>
+                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-group-watch-error" role="alert" hidden></small>
               </section>
@@ -2633,7 +2617,15 @@
                   <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
                 </h3>
                 <p class="settings-help-text">勾选的字体都会下载到服务器；生成「查询」图片时随机使用其中一个。没有勾选时使用服务器自带的中文字体。</p>
-                <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
+                <div class="notify-font-roster">
+                  <div class="notify-watch-toolbar">
+                    <div class="notify-watch-bulk">
+                      <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
+                      <button type="button" class="btn-ghost" id="notify-card-font-clear">全不选</button>
+                    </div>
+                  </div>
+                  <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
+                </div>
                 <div class="notify-font-custom" id="notify-card-font-custom" hidden>
                   <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
                 </div>

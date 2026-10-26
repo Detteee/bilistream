@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  addWatch, filterCandidates, groupLabel, normalizeWatch,
-  toggleWatchCandidate, watchCatalog, watchEntryError, watchForSave, watchKey,
-  watchRowLive, watchRows, watchSelection,
+  addWatch, applyWatchSelection, filterCandidates, groupLabel, normalizeWatch,
+  toggleWatchCandidate, watchBulkState, watchCatalog, watchEntryError, watchForSave, watchKey,
+  watchRowLive, watchRows, watchSelection, WATCH_MAX,
 } from '../src/js/notify-watch.js';
 import { configToForm, formToPatch, mergeDraft, notifyRefusal, saveBody } from '../src/js/notify-state.js';
 
@@ -66,6 +66,27 @@ test('unresolved configured entries remain removable and round-trip without resp
   assert.deepEqual(watchForSave(list, { configured_channels: [], config: loaded }).list, [configured]);
   assert.match(watchForSave(list, { configured_channels: [] }).error, /找不到/);
   assert.deepEqual(toggleWatchCandidate(list, configured, false).list, []);
+});
+
+test('select-all fills visible names up to the cap and clear-all only drops the visible set', () => {
+  const catalog = watchCatalog({
+    configured_channels: ['甲', '乙', '丙', '丁'].map(name => ({ name, platforms: ['youtube'] })),
+  });
+  const added = applyWatchSelection([], catalog.slice(0, 2), true);
+  assert.equal(added.error, '');
+  assert.deepEqual(added.list.map(c => c.name), ['甲', '乙']);
+  assert.deepEqual(watchBulkState(added.list, catalog), {
+    visible: 4, checked: 2, room: WATCH_MAX - 2, canSelectMore: true, canClear: true,
+  });
+  const filled = applyWatchSelection(added.list, catalog, true);
+  assert.deepEqual(filled.list.map(c => c.name), ['甲', '乙', '丙', '丁']);
+  const filtered = applyWatchSelection(filled.list, catalog.slice(0, 2), false);
+  assert.deepEqual(filtered.list.map(c => c.name), ['丙', '丁']);
+  let capped = [];
+  for (let i = 0; i < WATCH_MAX; i++) capped = addWatch(capped, { kind: 'configured', name: `满 ${i}` }).list;
+  const overflow = applyWatchSelection(capped, catalog, true);
+  assert.match(overflow.error, /50/);
+  assert.equal(overflow.list.length, WATCH_MAX);
 });
 
 test('50 grouped channels may cover more than 50 accounts', () => {

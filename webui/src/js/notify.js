@@ -7,7 +7,8 @@ import { isViewActive } from './state.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
   WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel,
-  toggleWatchCandidate, watchCatalog, watchForSave, watchKey, watchRowLive, watchRows, watchSelection,
+  applyWatchSelection, toggleWatchCandidate, watchBulkState, watchCatalog, watchForSave, watchKey,
+  watchRowLive, watchRows, watchSelection,
 } from './notify-watch.js';
 import {
   DEFAULTS, bindView, configToForm, errorCopy,
@@ -59,7 +60,7 @@ let statusSig = '';     // same for renderStatus()
 let statusRowCache = new Map();  // key -> { el, sig }: rows that survived a redraw
 let liveEventsError = '';  // inline invalid_field copy for the 开播/下播 switch
 const watchChips = new Map();    // watchKey → <li>, reused so focus survives
-const watchOptions = new Map();  // watchKey → <li> in the picker
+const watchOptions = new Map();  // watchKey → <li> in the always-visible roster
 const groupWatchChips = new Map();
 const groupWatchOptions = new Map();
 // Unbind progress (§16.9): node ids that still had the openid when the user
@@ -284,12 +285,17 @@ function watchOption(view, channel) {
     text.className = 'notify-watch-text';
     const name = document.createElement('span');
     name.className = 'notify-watch-name';
+    const live = document.createElement('span');
+    live.className = 'cluster-badge active notify-watch-live';
+    live.textContent = '直播中';
+    live.hidden = true;
+    const labelText = document.createElement('span');
+    labelText.className = 'notify-watch-label';
+    name.append(labelText, live);
     const meta = document.createElement('span');
     meta.className = 'notify-watch-meta';
-    const selected = document.createElement('span');
-    selected.className = 'notify-watch-selected';
     text.append(name, meta);
-    label.append(input, text, selected);
+    label.append(input, text);
     input.addEventListener('change', () => {
       const candidate = watchCatalog(settings).find(c => watchKey(c) === key);
       if (!candidate) return;
@@ -313,9 +319,16 @@ function watchOption(view, channel) {
   input.disabled = busy || !settings || (view.getDraft().length >= WATCH_MAX && !selected.checked);
   label.classList.toggle('is-selected', selected.checked);
   label.classList.toggle('is-disabled', input.disabled);
-  label.querySelector('.notify-watch-name').textContent = channel.name;
+  label.querySelector('.notify-watch-label').textContent = channel.name;
   label.querySelector('.notify-watch-meta').textContent = channel.platforms.map(p => WATCH_PLATFORMS[p]).join('、');
-  label.querySelector('.notify-watch-selected').textContent = selected.partial ? '部分已关注' : selected.checked ? '已关注' : '';
+  const live = label.querySelector('.notify-watch-live');
+  const onAir = view.live && watchRowLive({
+    key: watchKey(channel),
+    unavailable: false,
+  }, status);
+  live.hidden = !onAir;
+  live.classList.toggle('active', true);
+  live.textContent = '直播中';
   return li;
 }
 
@@ -332,7 +345,7 @@ function removeFromWatch(view, key) {
   render();
   const remaining = watchRows(view.getDraft(), watchCatalog(settings));
   const next = remaining[index] || remaining[index - 1];
-  const target = next ? view.chips.get(next.key)?.querySelector('.notify-watch-remove') : $(`${view.prefix}-picker-toggle`);
+  const target = next ? view.chips.get(next.key)?.querySelector('.notify-watch-remove') : $(`${view.prefix}-search`);
   target?.focus();
 }
 
@@ -344,9 +357,9 @@ function setWatchError(view, error) {
   }
 }
 
-// The list, the picker and their hints only describe what happens while the
-// switch is on. Off, they collapse into the switch instead of sitting there as
-// a wall of disabled controls.
+// The roster and its hints only describe what happens while the switch is on.
+// Off, they collapse into the switch instead of sitting there as a wall of
+// disabled controls.
 function syncWatchBody(view) {
   const body = $(`${view.prefix}-body`);
   if (!body) return;
@@ -354,15 +367,14 @@ function syncWatchBody(view) {
 }
 
 function renderWatch(view) {
-  const listEl = $(`${view.prefix}-list`);
-  if (!listEl) return;
+  const results = $(`${view.prefix}-results`);
+  if (!results) return;
   syncWatchBody(view);
   const disabled = busy || !settings;
   for (const name of ['search', 'search-clear']) {
     const el = $(`${view.prefix}-${name}`);
     if (el) el.disabled = disabled;
   }
-  $(`${view.prefix}-picker-toggle`)?.setAttribute('aria-disabled', String(disabled));
   // Only rebuild when something the list shows changed (F1): typing in other
   // fields and status polls must not move focus.
   const query = $(`${view.prefix}-search`)?.value || '';
@@ -372,32 +384,54 @@ function renderWatch(view) {
   if (sig === view.getSig()) return;
   view.setSig(sig);
   const rows = watchRows(draft, catalog);
-  reconcileChildren(listEl, rows.map(channel => watchChip(view, channel)));
-  const rowKeys = new Set(rows.map(c => c.key));
-  for (const key of view.chips.keys()) if (!rowKeys.has(key)) view.chips.delete(key);
+  const held = rows.filter(channel => channel.historical || channel.missing);
+  const heldEl = $(`${view.prefix}-held`);
+  if (heldEl) {
+    reconcileChildren(heldEl, held.map(channel => watchChip(view, channel)));
+    const heldKeys = new Set(held.map(channel => channel.key));
+    for (const key of view.chips.keys()) if (!heldKeys.has(key)) view.chips.delete(key);
+  }
+  const heldLabel = $(`${view.prefix}-held-label`);
+  if (heldLabel) heldLabel.hidden = held.length === 0;
   const catalogKeys = new Set(catalog.map(watchKey));
   for (const key of view.options.keys()) if (!catalogKeys.has(key)) view.options.delete(key);
-  const empty = $(`${view.prefix}-empty`);
-  if (empty) empty.hidden = rows.length > 0;
-  setBadge($(`${view.prefix}-count`), `已关注 ${rows.length} / ${WATCH_MAX}`, draft.length >= WATCH_MAX ? 'sync-warning' : '');
-  const clear = $(`${view.prefix}-search-clear`);
-  if (clear) clear.hidden = !query;
-  const results = $(`${view.prefix}-results`);
-  if (results) {
-    const matches = filterCandidates(catalog, query);
-    reconcileChildren(results, matches.map(channel => watchOption(view, channel)));
-    const selected = catalog.filter(c => watchSelection(c, draft).checked).length;
-    const countText = query.trim() ? `找到 ${matches.length} 个频道` : `共 ${catalog.length} 个频道 · 已选 ${selected} 个`;
-    const resultsCount = $(`${view.prefix}-results-count`);
-    if (resultsCount && resultsCount.textContent !== countText) resultsCount.textContent = countText;
-    const none = $(`${view.prefix}-no-results`);
-    if (none) {
-      none.hidden = matches.length > 0;
-      none.textContent = !settings ? '正在读取频道列表…' : !catalog.length
-        ? '还没有可关注的频道，请先在频道管理中添加频道。'
-        : '没有匹配的频道，可清空搜索，或先在频道管理中添加频道。';
-    }
+  const watched = rows.length;
+  setBadge($(`${view.prefix}-count`), `已关注 ${watched} / ${WATCH_MAX}`, draft.length >= WATCH_MAX ? 'sync-warning' : '');
+  const clearSearch = $(`${view.prefix}-search-clear`);
+  if (clearSearch) clearSearch.hidden = !query;
+  const matches = filterCandidates(catalog, query);
+  reconcileChildren(results, matches.map(channel => watchOption(view, channel)));
+  const bulk = watchBulkState(draft, matches);
+  const selectAll = $(`${view.prefix}-select-all`);
+  if (selectAll) selectAll.disabled = disabled || !bulk.canSelectMore;
+  const clearVisible = $(`${view.prefix}-clear`);
+  if (clearVisible) clearVisible.disabled = disabled || !bulk.canClear;
+  const countText = !settings
+    ? '正在读取频道列表…'
+    : query.trim()
+      ? `找到 ${matches.length} 个 · 已关注 ${watched} / ${WATCH_MAX}`
+      : `共 ${catalog.length} 个频道 · 已关注 ${watched} / ${WATCH_MAX}`;
+  const resultsCount = $(`${view.prefix}-results-count`);
+  if (resultsCount && resultsCount.textContent !== countText) resultsCount.textContent = countText;
+  const none = $(`${view.prefix}-no-results`);
+  if (none) {
+    none.hidden = matches.length > 0;
+    none.textContent = !settings ? '正在读取频道列表…' : !catalog.length
+      ? '还没有可关注的频道，请先在频道管理中添加频道。'
+      : '没有匹配的频道，可清空搜索，或先在频道管理中添加频道。';
   }
+}
+
+function bulkWatch(view, selected) {
+  if (busy || !settings) return;
+  const query = $(`${view.prefix}-search`)?.value || '';
+  const visible = filterCandidates(watchCatalog(settings), query);
+  const result = applyWatchSelection(view.getDraft(), visible, selected);
+  setWatchError(view, result.error);
+  view.setDraft(result.list);
+  if (!result.error) clearRefusalOnEdit();
+  view.setSig('');
+  render();
 }
 
 function renderWatchAll() {
@@ -480,9 +514,12 @@ function renderCardFont() {
       input.checked = Boolean(font.active);
       input.disabled = busy || !settings;
       input.dataset.font = font.id;
+      label.classList.toggle('is-selected', input.checked);
       input.addEventListener('change', () => {
+        label.classList.toggle('is-selected', input.checked);
         syncCardFontCustom();
         updateCardFontCopy(card);
+        syncCardFontBulk();
       });
       const text = document.createElement('span');
       text.className = 'notify-watch-text';
@@ -504,8 +541,11 @@ function renderCardFont() {
   }
   const url = $('notify-card-font-url');
   if (url && cardFontUrl && url.value !== cardFontUrl) url.value = cardFontUrl;
+  const roster = list.closest('.notify-font-roster');
+  if (roster) roster.hidden = fonts.length === 0;
   syncCardFontCustom();
   updateCardFontCopy(card);
+  syncCardFontBulk();
 }
 
 function syncCardFontCustom() {
@@ -521,6 +561,27 @@ function checkedCardFonts() {
   return [...list.querySelectorAll('input[data-font]')]
     .filter(input => input.checked)
     .map(input => input.dataset.font);
+}
+
+function setCardFontChecks(checked) {
+  const list = $('notify-card-font-list');
+  if (!list || busy || !settings) return;
+  for (const input of list.querySelectorAll('input[data-font]')) {
+    if (!input.disabled) input.checked = checked;
+    input.closest('.notify-watch-option')?.classList.toggle('is-selected', input.checked);
+  }
+  syncCardFontCustom();
+  updateCardFontCopy(settings.card_font);
+  syncCardFontBulk();
+}
+
+function syncCardFontBulk() {
+  const checks = [...($('notify-card-font-list')?.querySelectorAll('input[data-font]') || [])];
+  const disabled = busy || !settings;
+  const selectAll = $('notify-card-font-select-all');
+  const clear = $('notify-card-font-clear');
+  if (selectAll) selectAll.disabled = disabled || !checks.length || checks.every(input => input.checked);
+  if (clear) clear.disabled = disabled || !checks.some(input => input.checked);
 }
 
 function updateCardFontCopy(card) {
@@ -1086,14 +1147,16 @@ function renderAlert(alert) {
 
 function actionTarget(target) {
   if (target === 'credentials') return !$('notify-app-id').value.trim() ? $('notify-app-id') : $('notify-app-secret');
-  if (target === 'watch-remove') return $('notify-watch-list')?.querySelector('.notify-watch-remove') || $('notify-watch-picker-toggle');
+  if (target === 'watch-remove') {
+    return $('notify-watch-held')?.querySelector('.notify-watch-remove') || $('notify-watch-search');
+  }
   return $(target);
 }
 
 // B1 recovery focus after a refusal: no fallback to another control (the
 // banner takes focus instead), unlike actionTarget for the banner buttons.
 function refusalFocusTarget(key) {
-  if (key === 'watch-remove') return $('notify-watch-list')?.querySelector('.notify-watch-remove') || null;
+  if (key === 'watch-remove') return $('notify-watch-held')?.querySelector('.notify-watch-remove') || null;
   return key === 'notify-app-secret' ? $('notify-app-secret') : null;
 }
 
@@ -1205,7 +1268,7 @@ async function save() {
     const encoded = watchForSave(watchDraft, settings);
     if (encoded.error) {
       setWatchError(PRIVATE_WATCH, encoded.error);
-      $('notify-watch-picker-toggle')?.focus();
+      $('notify-watch-search')?.focus();
       return;
     }
     patch.watch.channels = encoded.list;
@@ -1214,7 +1277,7 @@ async function save() {
     const encoded = watchForSave(groupWatchDraft, settings, 'group_watch');
     if (encoded.error) {
       setWatchError(GROUP_WATCH, encoded.error);
-      $('notify-group-watch-picker-toggle')?.focus();
+      $('notify-group-watch-search')?.focus();
       return;
     }
     patch.group_watch.channels = encoded.list;
@@ -1445,24 +1508,28 @@ export function liveTickActive() {
 }
 function liveTickFn() { if (liveTickActive()) { renderStatus(); renderLiveEvents(); } }
 
-// Both pickers behave identically; `view` selects the ids and the draft.
+// Private and group rosters share the same search / bulk / keyboard wiring.
 function wireWatchPicker(view) {
   const id = name => $(`${view.prefix}-${name}`);
+  const roster = id('roster');
   id('search')?.addEventListener('input', () => renderWatch(view));
   id('search-clear')?.addEventListener('click', () => {
     id('search').value = '';
     renderWatch(view);
     id('search').focus();
   });
-  id('picker-toggle')?.addEventListener('click', event => {
-    if (busy || !settings) event.preventDefault();
-  });
-  id('picker')?.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !id('picker').open) return;
-    event.preventDefault();
-    event.stopPropagation();
-    id('picker').open = false;
-    id('picker-toggle').focus();
+  id('select-all')?.addEventListener('click', () => bulkWatch(view, true));
+  id('clear')?.addEventListener('click', () => bulkWatch(view, false));
+  roster?.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const search = id('search');
+    if (search?.value) {
+      event.preventDefault();
+      event.stopPropagation();
+      search.value = '';
+      renderWatch(view);
+      search.focus();
+    }
   });
   id('search')?.addEventListener('keydown', event => {
     if (event.key !== 'ArrowDown') return;
@@ -1475,12 +1542,12 @@ export function initNotifySettings() {
   const panel = $('notify-settings');
   if (!panel) return;
   panel.addEventListener('input', event => {
-    if (event.target.id === 'notify-bind-any' || event.target.closest('.notify-watch-picker')) return;
+    if (event.target.id === 'notify-bind-any' || event.target.closest('.notify-watch-roster')) return;
     clearRefusalOnEdit();
     render();
   });
   panel.addEventListener('change', event => {
-    if (event.target.closest('.notify-watch-picker')) return;
+    if (event.target.closest('.notify-watch-roster')) return;
     if (event.target.id === 'notify-live-events') liveEventsError = '';
     clearRefusalOnEdit();
     render();
@@ -1502,6 +1569,8 @@ export function initNotifySettings() {
   $('notify-bind-btn')?.addEventListener('click', startBind);
   $('notify-bind-cancel')?.addEventListener('click', cancelBind);
   $('notify-card-font-apply')?.addEventListener('click', applyCardFonts);
+  $('notify-card-font-select-all')?.addEventListener('click', () => setCardFontChecks(true));
+  $('notify-card-font-clear')?.addEventListener('click', () => setCardFontChecks(false));
   $('notify-card-font-url')?.addEventListener('input', event => {
     cardFontUrl = event.target.value;
   });

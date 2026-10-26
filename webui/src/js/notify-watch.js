@@ -82,6 +82,41 @@ export function toggleWatchCandidate(list, candidate, selected) {
   return selected ? addWatch(list, candidate) : { list: removeWatch(list, watchKey(candidate)), error: '' };
 }
 
+/// Bulk-toggle the currently visible catalog rows. Select fills up to
+/// `WATCH_MAX`; already-watched names are skipped. Clear only removes the
+/// visible set, so a search filter cannot wipe hidden watches.
+export function applyWatchSelection(list, candidates, selected) {
+  if (!selected) {
+    const keys = new Set(candidates.map(watchKey));
+    return { list: list.filter(channel => !keys.has(watchKey(channel))), error: '' };
+  }
+  let next = list;
+  let error = '';
+  for (const channel of candidates) {
+    const result = addWatch(next, channel);
+    if (!result.error) {
+      next = result.list;
+      continue;
+    }
+    if (result.error === '已在关注列表中') continue;
+    error = result.error;
+    break;
+  }
+  return { list: next, error };
+}
+
+export function watchBulkState(list, visible) {
+  const selected = new Set(list.map(watchKey));
+  const checked = visible.filter(channel => selected.has(watchKey(channel))).length;
+  return {
+    visible: visible.length,
+    checked,
+    room: Math.max(0, WATCH_MAX - list.length),
+    canSelectMore: checked < visible.length && list.length < WATCH_MAX,
+    canClear: checked > 0,
+  };
+}
+
 // Defensive boundary for a page whose data changed while a draft was open:
 // a retained historical entry may stay or be removed, but a new save cannot
 // create or edit one.

@@ -425,10 +425,16 @@ test('watch and font lists fill columns from the panel width, not the viewport',
   const { readFile } = await import('node:fs/promises');
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(css, /notify-watch-list,\s*\n\.notify-settings \.notify-watch-results,\s*\n\.notify-settings \.notify-font-list \{[\s\S]*?grid-template-columns: repeat\(auto-fill, minmax\(min\(18rem, 100%\), 1fr\)\)/,
-    'chips and fonts share one auto-fill grid so a wide panel does not stretch one row');
+  assert.match(css, /notify-watch-results,\s*\n\.notify-settings \.notify-font-list \{[\s\S]*?grid-template-columns: repeat\(auto-fill, minmax\(min\(12\.5rem, 100%\), 1fr\)\)/,
+    'roster and fonts share a dense auto-fill grid so a wide panel packs more names');
+  assert.match(css, /\.notify-settings \.notify-watch-results \{[\s\S]*?max-height: 20rem/,
+    'watch roster stays a bounded scroll, not a page-length wall');
   assert.doesNotMatch(css, /@media \(max-width: 900px\) \{[\s\S]*?\.notify-watch-list/,
     '900px viewport no longer collapses the watch list to one stretched column');
+  assert.match(html, /id="notify-watch-select-all"/, 'private watch list has select-all');
+  assert.match(html, /id="notify-group-watch-select-all"/, 'group watch list has select-all');
+  assert.match(html, /id="notify-card-font-select-all"/, 'query-card fonts have select-all');
+  assert.doesNotMatch(html, /notify-watch-picker/, 'watch lists are an always-visible roster, not a closed fold');
   assert.match(html, /class="settings-help-text notify-font-status"/,
     'apply-row status is a flex item, not the default block help text');
 });

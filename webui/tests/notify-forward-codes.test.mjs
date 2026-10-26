@@ -436,7 +436,7 @@ test('B1 wiring: every refusal route reveals the banner after the render; banner
   assert.match(handler, /queueMicrotask\(\(\) => \{[\s\S]*revealRefusal\(refusal, \{[\s\S]*banner: \$\('notify-alert'\),[\s\S]*resolve: refusalFocusTarget,[\s\S]*prefers-reduced-motion: reduce/);
   // Recovery targets: the AppSecret field, or the first 移除 with no fallback to another control.
   const resolveFn = js.slice(js.indexOf('function refusalFocusTarget('), js.indexOf('function setResult('));
-  assert.match(resolveFn, /key === 'watch-remove'\) return \$\('notify-watch-list'\)\?\.querySelector\('\.notify-watch-remove'\) \|\| null;/);
+  assert.match(resolveFn, /key === 'watch-remove'\) return \$\('notify-watch-held'\)\?\.querySelector\('\.notify-watch-remove'\) \|\| null;/);
   assert.match(resolveFn, /key === 'notify-app-secret' \? \$\('notify-app-secret'\) : null/);
   assert.ok(!/picker-toggle/.test(resolveFn), 'no fallback to the picker toggle');
   assert.ok(!/\.focus\(\)/.test(handler), 'no unconditional focus() that scrolls the banner away');
