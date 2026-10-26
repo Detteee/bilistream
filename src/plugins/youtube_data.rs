@@ -12,7 +12,7 @@
 //! budget spent, or any API error.
 
 use super::http::{pooled_client, response_json_limited};
-use super::stream_item::StreamItem;
+use super::stream_item::{StreamChannel, StreamItem};
 use crate::config::load_config;
 use chrono::{Datelike, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,44 @@ pub fn classify(video: &YtVideo) -> YtLiveState {
     YtLiveState::Upcoming {
         scheduled: non_empty(&details.scheduled_start_time).cloned(),
     }
+}
+
+/// A watch-list row from a `videos.list` answer that already has an actual start.
+pub(crate) fn live_stream_item(video: &YtVideo) -> Option<StreamItem> {
+    let YtLiveState::Live {
+        start_actual,
+        viewers,
+    } = classify(video)
+    else {
+        return None;
+    };
+    let channel_id = video.snippet.channel_id.trim();
+    if channel_id.is_empty() {
+        return None;
+    }
+    Some(StreamItem {
+        id: video.id.clone(),
+        title: video.snippet.title.clone(),
+        stream_type: "live".to_string(),
+        topic_id: None,
+        published_at: None,
+        available_at: None,
+        status: "live".to_string(),
+        start_scheduled: video
+            .live_streaming_details
+            .as_ref()
+            .and_then(|details| non_empty(&details.scheduled_start_time).cloned()),
+        start_actual: Some(start_actual),
+        live_viewers: viewers,
+        channel: StreamChannel {
+            id: channel_id.to_string(),
+            ..StreamChannel::default()
+        },
+        link: None,
+        thumbnail: None,
+        placeholder_type: None,
+        yt_confirmed: true,
+    })
 }
 
 /// Re-classify stream items from YouTube's answer.
@@ -1097,6 +1135,23 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|s| s.status == "live" && !s.yt_confirmed));
         assert!(out.iter().all(|s| s.title == "holodex title"));
+    }
+
+    #[test]
+    fn a_videos_list_live_answer_is_a_watch_row() {
+        let mut live = video("v", Some(details(Some("2026-10-26T13:05:00Z"), None, None)));
+        assert!(
+            live_stream_item(&live).is_none(),
+            "a live answer without a channel is not a watch row"
+        );
+        live.snippet.channel_id = "UCa".to_string();
+        let item = live_stream_item(&live).expect("live");
+        assert_eq!(item.status, "live");
+        assert_eq!(item.channel.id, "UCa");
+        assert_eq!(item.start_actual.as_deref(), Some("2026-10-26T13:05:00Z"));
+        assert!(item.yt_confirmed);
+        let upcoming = video("u", Some(details(None, None, Some("2026-10-26T13:00:00Z"))));
+        assert!(live_stream_item(&upcoming).is_none());
     }
 
     #[test]

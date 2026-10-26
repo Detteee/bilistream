@@ -229,6 +229,19 @@ fn monitored_from_nodes<'a>(
     channels
 }
 
+/// Whether any video in `next` turned live relative to `previous`.
+fn any_video_went_live(previous: Option<&YtIndexPayload>, next: &YtIndexPayload) -> bool {
+    next.videos.iter().any(|(id, video)| {
+        let Some(video) = video.as_ref() else {
+            return false;
+        };
+        let before = previous
+            .and_then(|copy| copy.videos.get(id))
+            .and_then(Option::as_ref);
+        crate::plugins::youtube_index::went_live(before, video)
+    })
+}
+
 /// Monitored channels whose video the new copy answers live and the previous
 /// copy did not.
 fn went_live_channels(
@@ -336,6 +349,9 @@ impl Worker {
                     // own, so its monitor learns of a go-live here.
                     let monitored = crate::plugins::youtube::monitored_channels(cfg);
                     let previous = self.copy.as_ref().map(|copy| copy.index.as_ref());
+                    if any_video_went_live(previous, &index) {
+                        crate::plugins::youtube::note_index_live();
+                    }
                     for channel in went_live_channels(previous, &index, &monitored) {
                         crate::plugins::youtube::wake_monitor(&channel);
                     }
@@ -832,6 +848,10 @@ mod tests {
             went_live_channels(None, &after, &monitored),
             vec!["UCpriority".to_string(), "UCtarget".to_string()],
             "a first copy counts every live answer"
+        );
+        assert!(
+            any_video_went_live(Some(&before), &after),
+            "UCroster going live still wakes the watch poller"
         );
     }
 

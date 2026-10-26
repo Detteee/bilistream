@@ -236,12 +236,16 @@ impl Store {
             .map(|video| (video.id.clone(), video))
             .collect();
         let mut woken = Vec::new();
+        let mut went_live_any = false;
         for id in asked {
             let video = returned.remove(id);
             let previous = self.entries.get(id).and_then(|entry| entry.video.as_ref());
             if let Some(next) = &video {
-                if self.monitored.contains(&next.snippet.channel_id) && went_live(previous, next) {
-                    woken.push(next.snippet.channel_id.clone());
+                if went_live(previous, next) {
+                    went_live_any = true;
+                    if self.monitored.contains(&next.snippet.channel_id) {
+                        woken.push(next.snippet.channel_id.clone());
+                    }
                 }
             }
             match self.entries.get_mut(id) {
@@ -260,6 +264,9 @@ impl Store {
             }
         }
         self.cap();
+        if went_live_any {
+            super::youtube::note_index_live();
+        }
         woken
     }
 
@@ -484,6 +491,37 @@ pub(crate) async fn refresh(keys: &[String], proxy: Option<&str>) -> bool {
 /// Drops everything once this node answers from another node's index.
 pub(crate) fn clear() {
     *STORE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Fresh `videos.list` answers that YouTube already classified live.
+///
+/// The Channels list and the QQ watch poller share this: a go-live is the
+/// store's `actualStartTime`, not a second Holodex round.
+pub(crate) fn confirmed_live() -> Vec<YtVideo> {
+    match crate::cluster::yt_index_role() {
+        crate::cluster::YtIndexRole::Peer(index) => index
+            .videos
+            .values()
+            .filter_map(|video| live_video(video.as_ref()))
+            .collect(),
+        _ => with_store(|store| {
+            let now = Instant::now();
+            let utc = Utc::now();
+            let stretch = store.stretch();
+            let monitored = &store.monitored;
+            store
+                .entries
+                .values()
+                .filter(|entry| entry.fresh(now, utc, stretch, monitored))
+                .filter_map(|entry| live_video(entry.video.as_ref()))
+                .collect()
+        }),
+    }
+}
+
+fn live_video(video: Option<&YtVideo>) -> Option<YtVideo> {
+    let video = video?;
+    matches!(classify(video), YtLiveState::Live { .. }).then(|| video.clone())
 }
 
 /// The index peers download, once there is one.
@@ -730,6 +768,7 @@ mod tests {
 
     #[test]
     fn recording_a_go_live_names_only_monitored_channels() {
+        let _ = super::super::youtube::take_index_live();
         let t0 = Instant::now();
         let mut store = Store {
             monitored: HashSet::from(["UCchannel".to_string()]),
@@ -737,15 +776,25 @@ mod tests {
         };
         let upcoming = video("v", None, None, Some("2026-09-25T12:00:00Z"));
         assert!(store.record(&ids(&["v"]), vec![upcoming], t0).is_empty());
+        assert!(
+            !super::super::youtube::take_index_live(),
+            "a waiting room is not a go-live"
+        );
         assert_eq!(
             store.record(&ids(&["v"]), vec![live("v")], t0),
             ids(&["UCchannel"])
         );
+        assert!(super::super::youtube::take_index_live());
         assert!(store.record(&ids(&["v"]), vec![live("v")], t0).is_empty());
+        assert!(!super::super::youtube::take_index_live());
 
         let mut other = live("w");
         other.snippet.channel_id = "UCother".to_string();
         assert!(store.record(&ids(&["w"]), vec![other], t0).is_empty());
+        assert!(
+            super::super::youtube::take_index_live(),
+            "a watched channel is not only the relay target"
+        );
     }
 
     #[test]

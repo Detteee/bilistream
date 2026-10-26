@@ -231,6 +231,11 @@ pub fn cluster_changed() {
     WAKE.notify_one();
 }
 
+/// The watch-index snapshot changed. Same wake as [`cluster_changed`].
+pub(crate) fn watch_rows_changed() {
+    WAKE.notify_one();
+}
+
 /// The runtime selected this source and the Bilibili room is live: opens the
 /// session's 开播 or records a 换台 inside it (Addendum A/E item 20). Never
 /// waits; a stopped notifier ignores it.

@@ -2,9 +2,11 @@
 //!
 //! The status card only describes the channel this node relays, so a watched
 //! channel that is not restreamed never reported going live. This module is the
-//! facade for that unrelayed signal: it polls YouTube itself, and reads Twitch
-//! / Niconico live cards from the status-page overlay. [`super::live::LiveWatch`]
-//! consumes the merged observations.
+//! facade for that unrelayed signal: it polls YouTube itself, wakes as soon as
+//! the shared `videos.list` store records an actual start (the same answer the
+//! Channels list overlays), and reads Twitch / Niconico live cards from the
+//! status-page overlay. [`super::live::LiveWatch`] consumes the merged
+//! observations.
 //!
 //! The notifier never waits on the network: [`WatchIndex::follow_lists`]
 //! records the wanted roster from the private and group lists together (and
@@ -80,8 +82,14 @@ impl Shared {
         lock_or_recover(&self.wanted, "notify watch roster").clone()
     }
 
-    fn publish(&self, at: u64, rows: Vec<LiveObservation>) {
-        *lock_or_recover(&self.snapshot, "notify watch snapshot") = Some((at, rows));
+    /// `true` when the live rows changed (the read time always moves).
+    fn publish(&self, at: u64, rows: Vec<LiveObservation>) -> bool {
+        let mut snapshot = lock_or_recover(&self.snapshot, "notify watch snapshot");
+        let changed = snapshot
+            .as_ref()
+            .is_none_or(|(_, previous)| previous != &rows);
+        *snapshot = Some((at, rows));
+        changed
     }
 }
 
@@ -293,26 +301,45 @@ fn niconico_pairs(watched: &[ResolvedWatchChannel]) -> Vec<(String, String)> {
 
 async fn poll(shared: Arc<Shared>) {
     loop {
-        let wanted = shared.wanted().youtube;
-        if !wanted.is_empty() {
-            let result = crate::plugins::youtube::watch_live_rows(&wanted).await;
-            // Drop a poll whose roster was replaced while it ran.
-            if shared.wanted().youtube == wanted {
-                match result {
-                    Ok(rows) => {
-                        let rows = rows.into_iter().filter_map(observation).collect();
-                        shared.publish(now_secs(), rows);
-                    }
-                    Err(error) => tracing::debug!("QQ 关注频道开播信号获取失败：{error}"),
-                }
-            }
-        }
-        // A roster change wakes a sleeping poller; an empty roster costs one
-        // no-op wakeup per interval.
+        let from_index = crate::plugins::youtube::take_index_live();
+        poll_once(&shared, from_index).await;
+        // A roster change or a store go-live wakes a sleeping poller; an
+        // empty roster costs one no-op wakeup per interval.
         tokio::select! {
             _ = tokio::time::sleep(POLL_EVERY) => {}
             _ = shared.wake.notified() => {}
+            _ = crate::plugins::youtube::wait_index_live() => {}
         }
+    }
+}
+
+async fn poll_once(shared: &Shared, from_index: bool) {
+    let wanted = shared.wanted().youtube;
+    if wanted.is_empty() {
+        return;
+    }
+    let result = if from_index {
+        Ok(crate::plugins::youtube::watch_live_from_index(&wanted))
+    } else {
+        crate::plugins::youtube::watch_live_rows(&wanted).await
+    };
+    // Drop a poll whose roster was replaced while it ran.
+    if shared.wanted().youtube != wanted {
+        return;
+    }
+    match result {
+        Ok(rows) => {
+            if from_index && rows.is_empty() {
+                // The store has no live row for this roster. That is not an
+                // offline answer: a Holodex poll still owns silence.
+                return;
+            }
+            let rows = rows.into_iter().filter_map(observation).collect();
+            if shared.publish(now_secs(), rows) {
+                crate::notify::watch_rows_changed();
+            }
+        }
+        Err(error) => tracing::debug!("QQ 关注频道开播信号获取失败：{error}"),
     }
 }
 
@@ -459,6 +486,55 @@ mod tests {
             placeholder_type: None,
             yt_confirmed: false,
         }
+    }
+
+    #[tokio::test]
+    async fn an_index_go_live_publishes_without_waiting_for_holodex() {
+        let _lock = isolate();
+        let _ = crate::plugins::youtube::take_index_live();
+        let channel = "UCwatchPollOnce01";
+        let id = "watchPollOnceVid1";
+        let asked = [id.to_string()];
+        crate::plugins::youtube_index::record_for_test(
+            &asked,
+            vec![crate::plugins::youtube_data::YtVideo {
+                id: id.to_string(),
+                snippet: crate::plugins::youtube_data::YtSnippet {
+                    title: "歌枠".to_string(),
+                    channel_id: channel.to_string(),
+                },
+                live_streaming_details: Some(crate::plugins::youtube_data::YtLiveDetails {
+                    actual_start_time: Some("2026-10-26T13:05:00Z".to_string()),
+                    ..Default::default()
+                }),
+            }],
+        );
+        let mut live = WatchIndex::default();
+        live.follow(true, &watched(&[("youtube", channel)]));
+        poll_once(&live.shared, true).await;
+        let rows = live.observations(now_secs());
+        assert_eq!(rows.len(), 1, "the store live is the opening");
+        assert_eq!(rows[0].channel_id, channel);
+        assert_eq!(
+            rows[0].start_actual.as_deref(),
+            Some("2026-10-26T13:05:00Z")
+        );
+        crate::plugins::youtube_index::clear();
+        let _ = crate::plugins::youtube::take_index_live();
+    }
+
+    #[tokio::test]
+    async fn an_empty_index_wake_is_not_an_offline_answer() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow(true, &watched(&[("youtube", "UCemptyIndexWake01")]));
+        live.publish_rows(100, vec![row("UCemptyIndexWake01")]);
+        poll_once(&live.shared, true).await;
+        assert_eq!(
+            live.observations(100),
+            vec![row("UCemptyIndexWake01")],
+            "silence from the store must not wipe a Holodex snapshot"
+        );
     }
 
     #[test]

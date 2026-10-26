@@ -14,8 +14,10 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 // Helper function to get yt-dlp command path
 fn get_yt_dlp_command() -> String {
@@ -317,6 +319,9 @@ pub(crate) fn monitored_channels(cfg: &crate::config::Config) -> HashSet<String>
 
 /// Channels whose go-live YouTube answered and no monitor pass picked up yet.
 static MONITOR_WAKES: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// A `videos.list` answer just turned some video live (any channel).
+static INDEX_LIVE: Notify = Notify::const_new();
+static INDEX_LIVE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Ends the channel's monitor wait early: YouTube answered live.
 pub(crate) fn wake_monitor(channel_id: &str) {
@@ -324,6 +329,23 @@ pub(crate) fn wake_monitor(channel_id: &str) {
     guard
         .get_or_insert_with(HashSet::new)
         .insert(channel_id.to_string());
+}
+
+/// The YouTube index recorded a go-live. Coalescing; does not wait.
+pub(crate) fn note_index_live() {
+    INDEX_LIVE_PENDING.store(true, Ordering::SeqCst);
+    INDEX_LIVE.notify_one();
+}
+
+/// Whether a go-live is waiting; taking it clears it.
+pub(crate) fn take_index_live() -> bool {
+    INDEX_LIVE_PENDING.swap(false, Ordering::SeqCst)
+}
+
+/// Sleeps until [`note_index_live`]. A permit stored while nobody waited is
+/// delivered on the next call.
+pub(crate) async fn wait_index_live() {
+    INDEX_LIVE.notified().await;
 }
 
 /// Whether the channel has a wake waiting; taking it clears it.
@@ -592,13 +614,7 @@ const WATCH_FRESH_FOR: Duration = Duration::from_secs(90);
 /// `Err` means no source could answer at all, which lets the caller keep its
 /// last items instead of reading silence as "offline".
 pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, String> {
-    let mut wanted: Vec<String> = channel_ids
-        .iter()
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty())
-        .collect();
-    wanted.sort();
-    wanted.dedup();
+    let wanted = watch_roster(channel_ids);
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
@@ -610,7 +626,6 @@ pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, 
     if !has_holodex_key && !super::youtube_data::youtube_configured(&cfg) {
         return Err("没有可用的开播数据源".to_string());
     }
-    let roster: HashSet<&str> = wanted.iter().map(String::as_str).collect();
     let streams = if has_holodex_key {
         get_holodex_streams(wanted.clone(), false)
             .await
@@ -621,7 +636,41 @@ pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, 
     let streams = super::youtube_discovery::merge_discovered(streams);
     let streams =
         super::youtube_data::apply_youtube_overlay_within(streams, Some(WATCH_FRESH_FOR)).await;
-    Ok(streams
+    Ok(keep_watch_live(streams, &wanted))
+}
+
+/// Live items already confirmed in the YouTube index, with no Holodex call.
+///
+/// The Channels list rebuilds from this store as soon as `actualStartTime`
+/// appears; the watch poller reads the same answers instead of waiting out
+/// its own interval. An empty result is "the store has no live row", not a
+/// failed fetch.
+pub fn watch_live_from_index(channel_ids: &[String]) -> Vec<StreamItem> {
+    let wanted = watch_roster(channel_ids);
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let streams = super::youtube_index::confirmed_live()
+        .iter()
+        .filter_map(super::youtube_data::live_stream_item)
+        .collect();
+    keep_watch_live(streams, &wanted)
+}
+
+fn watch_roster(channel_ids: &[String]) -> Vec<String> {
+    let mut wanted: Vec<String> = channel_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted
+}
+
+fn keep_watch_live(streams: Vec<StreamItem>, wanted: &[String]) -> Vec<StreamItem> {
+    let roster: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    streams
         .into_iter()
         .filter(|item| {
             item.status == "live"
@@ -631,7 +680,7 @@ pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, 
                     .as_deref()
                     .is_some_and(|start| !start.trim().is_empty())
         })
-        .collect())
+        .collect()
 }
 
 /// Stream items plus this channel's streams found by RSS discovery.
@@ -1468,6 +1517,65 @@ mod tests {
         assert!(!take_monitor_wake("UCwakeB"));
         assert!(take_monitor_wake("UCwakeA"));
         assert!(!take_monitor_wake("UCwakeA"), "taking it clears it");
+    }
+
+    #[test]
+    fn an_index_go_live_is_taken_once() {
+        let _ = take_index_live();
+        note_index_live();
+        note_index_live();
+        assert!(take_index_live());
+        assert!(!take_index_live(), "taking it clears it");
+    }
+
+    #[test]
+    fn watch_rows_from_the_index_need_an_actual_start_on_the_roster() {
+        use crate::plugins::youtube_data::{YtLiveDetails, YtSnippet, YtVideo};
+
+        let _ = take_index_live();
+        let channel = "UCwatchIndexLive01";
+        let id = "watchIndexLiveVid1";
+        let asked = [id.to_string()];
+        let upcoming = YtVideo {
+            id: id.to_string(),
+            snippet: YtSnippet {
+                title: "歌枠".to_string(),
+                channel_id: channel.to_string(),
+            },
+            live_streaming_details: Some(YtLiveDetails {
+                scheduled_start_time: Some("2026-10-26T13:00:00Z".to_string()),
+                ..YtLiveDetails::default()
+            }),
+        };
+        crate::plugins::youtube_index::record_for_test(&asked, vec![upcoming.clone()]);
+        assert!(
+            watch_live_from_index(&[channel.to_string()]).is_empty(),
+            "a waiting room is not a go-live"
+        );
+        assert!(!take_index_live());
+
+        let mut live = upcoming;
+        live.live_streaming_details
+            .as_mut()
+            .expect("details")
+            .actual_start_time = Some("2026-10-26T13:05:00Z".to_string());
+        crate::plugins::youtube_index::record_for_test(&asked, vec![live]);
+        assert!(
+            take_index_live(),
+            "any channel going live wakes the watch poller"
+        );
+        let rows = watch_live_from_index(&[channel.to_string()]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(
+            rows[0].start_actual.as_deref(),
+            Some("2026-10-26T13:05:00Z")
+        );
+        assert!(
+            watch_live_from_index(&["UCnotOnTheRoster".to_string()]).is_empty(),
+            "other channels stay off this roster"
+        );
+        crate::plugins::youtube_index::clear();
     }
 
     #[test]
