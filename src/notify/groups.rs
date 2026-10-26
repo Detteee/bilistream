@@ -182,6 +182,18 @@ impl Roster {
         self.groups.iter().filter_map(GroupEntry::target).collect()
     }
 
+    /// Same filter as `targets`, plus the panel display name for 系统日志.
+    pub fn live_targets(&self) -> Vec<(u32, &str, String)> {
+        self.groups
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .target()
+                    .map(|(local_id, openid)| (local_id, openid, entry.display()))
+            })
+            .collect()
+    }
+
     /// A still-present group for a passive 「查询」. New finds start
     /// unticked; the first @查询 still has to answer.
     pub fn query_target(&self, openid: &str) -> Option<(u32, &str)> {

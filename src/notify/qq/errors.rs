@@ -42,26 +42,27 @@ pub fn classify_code(code: i64) -> Option<ErrorClass> {
         // 11242 is listed both as a token problem and as transient; a refetch
         // costs nothing, so reauth first (it retries once anyway).
         11242 => NeedsReauth,
-        50055002 | 100001 | 11252 | 11263 => Transient,
+        50055001 | 50055002 | 100001 | 11252 | 11263 => Transient,
         40034100 => RateLimited,
         40034105 | 40034122 | 40034123 | 40034128 | 40034005 | 304103 => ModeUnavailable,
-        40054004 | 40054013 | 40054016 | 11253 | 11254 | 11265 | 100007 | 100016 | 10004 => {
-            Undeliverable
-        }
+        40034101 | 40054003 | 40054004 | 40054013 | 40054016 | 11253 | 11254 | 11265 | 100007
+        | 100016 | 10004 => Undeliverable,
         40034006 | 40054007 | 40054018 | 304003 | 22006 => ContentRejected,
         40034127 | 50056 => Markdown,
         _ => return None,
     })
 }
 
-/// Short Chinese reason for logs, status and the "未送达" summary.
-pub fn describe(code: Option<i64>, http_status: u16) -> String {
-    let text = match code {
+/// Operator wording without a wire-code suffix. System-log records use this
+/// plus a full-width aside; panel/status copy still goes through `describe`.
+pub fn describe_label(code: Option<i64>, http_status: u16) -> &'static str {
+    match code {
         Some(100016) => "AppID 或 AppSecret 无效",
         Some(100007) => "AppID 无效或机器人已封禁",
         Some(10004) => "机器人不存在",
         Some(100001) => "获取令牌过于频繁",
         Some(40034100) => "主动消息频率超限",
+        Some(40034101) | Some(40054003) => "机器人不是群成员",
         Some(40034105) => "主动消息无权限",
         Some(40034122) | Some(40034123) => "唤醒推送额度已用完",
         Some(40034128) | Some(40034005) | Some(304103) => "被动回复窗口已过期",
@@ -80,7 +81,12 @@ pub fn describe(code: Option<i64>, http_status: u16) -> String {
             429 => "请求过多",
             _ => "发送失败",
         },
-    };
+    }
+}
+
+/// Short Chinese reason for logs, status and the "未送达" summary.
+pub fn describe(code: Option<i64>, http_status: u16) -> String {
+    let text = describe_label(code, http_status);
     match code {
         Some(code) => format!("{text} ({code})"),
         None if http_status > 0 => format!("{text} (HTTP {http_status})"),
@@ -97,7 +103,7 @@ mod tests {
         use ErrorClass::*;
         let table: &[(&[i64], ErrorClass)] = &[
             (&[11241, 11242, 11243, 11251], NeedsReauth),
-            (&[50055002, 100001, 11252, 11263], Transient),
+            (&[50055001, 50055002, 100001, 11252, 11263], Transient),
             (&[40034100], RateLimited),
             (
                 &[40034105, 40034122, 40034123, 40034128, 40034005, 304103],
@@ -105,7 +111,8 @@ mod tests {
             ),
             (
                 &[
-                    40054004, 40054013, 40054016, 11253, 11254, 11265, 100007, 100016, 10004,
+                    40034101, 40054003, 40054004, 40054013, 40054016, 11253, 11254, 11265, 100007,
+                    100016, 10004,
                 ],
                 Undeliverable,
             ),
@@ -138,5 +145,7 @@ mod tests {
             describe(Some(100016), 200),
             "AppID 或 AppSecret 无效 (100016)"
         );
+        assert_eq!(describe_label(Some(40034100), 429), "主动消息频率超限");
+        assert_eq!(describe_label(Some(40034101), 400), "机器人不是群成员");
     }
 }

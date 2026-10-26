@@ -205,6 +205,8 @@ fn component(target: &str) -> Cow<'_, str> {
         "websub"
     } else if local.starts_with("plugins::youtube_discovery") {
         "yt-discovery"
+    } else if local == "notify" || local.starts_with("notify::") {
+        "notify"
     } else {
         return Cow::Owned(safe_text(target.rsplit("::").next().unwrap_or(target), 24));
     };
@@ -869,6 +871,8 @@ mod tests {
             ("bilistream::plugins::youtube_discovery::rss", "rss"),
             ("bilistream::plugins::youtube_websub", "websub"),
             ("bilistream::webui::api::setup", "webui"),
+            ("bilistream::notify::group_send", "notify"),
+            ("bilistream::notify::worker", "notify"),
             ("dependency::transport", "transport"),
         ] {
             assert_eq!(component(target), expected);

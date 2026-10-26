@@ -27,6 +27,11 @@ fn a_found_group_gets_the_next_local_id_and_keeps_its_tick() {
     assert!(roster.groups[0].enabled, "发现事件不能清掉勾选");
     assert_eq!(roster.groups[0].last_seen_at, 40);
     assert_eq!(roster.targets(), vec![(1, "openid-a")]);
+    assert_eq!(
+        roster.live_targets(),
+        vec![(1, "openid-a", "群 1".into())],
+        "系统日志用显示名，不用 openid"
+    );
 }
 
 #[test]

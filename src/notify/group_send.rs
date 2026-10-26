@@ -7,11 +7,17 @@
 use super::format::{self, delink};
 use super::qq::api::{self, C2cMessage, GroupMessage, QqMode};
 use super::qq::card::{self, CardData, CardEntry};
+use super::qq::errors::ErrorClass;
 use super::qq::token::TokenCache;
 use super::sink::AttemptContext;
 use crate::config::Channel;
 use crate::webui::public::streams::{OnAirStream, PublicStream};
 use std::time::Duration;
+
+/// Serial fan-out pause between groups (QQ 主动消息 pacing).
+pub(crate) const GROUP_SEND_GAP_SECS: u64 = 2;
+/// Official 40034100 is a per-minute cap; wait one window then try once more.
+const GROUP_RATE_LIMIT_WAIT_SECS: u64 = 60;
 
 /// The QQ credentials one send needs, cloned so the task outlives the tick.
 #[derive(Clone)]
@@ -33,6 +39,14 @@ pub struct LiveNotice {
     pub platforms: Vec<String>,
     pub title: Option<String>,
     pub thumbnail: Option<String>,
+    pub start_actual: Option<String>,
+}
+
+/// One rostered group for an opening notice. `label` is the panel name
+/// (`群 1` or a display name); `openid` is only for the OpenAPI path.
+pub struct GroupTarget {
+    pub openid: String,
+    pub label: String,
 }
 
 impl LiveNotice {
@@ -68,11 +82,23 @@ pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
             }
         }
     }
+    if let Some(line) = super::format::live_started_line(notice.start_actual.as_deref(), now_secs())
+    {
+        text.push('\n');
+        text.push_str(&line);
+    }
     if let Some(command) = command {
         text.push('\n');
         text.push_str(command);
     }
     text
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// `%转播%` for the stream this notice is about, when the public page's
@@ -109,11 +135,21 @@ pub fn switch_command(
 /// Send one notice to each target, serially (the QQ docs' pacing and the
 /// design's "多群发送串行"). A failed group does not stop the rest.
 ///
-/// Cover bytes are fetched once, then uploaded per group (`file_info` is
-/// scoped to that openid). Media (`msg_type=7` + caption) is preferred;
-/// text is the fallback so a cover miss still delivers the notice.
-pub async fn send_live(sender: &Sender, targets: &[String], notice: LiveNotice) {
+/// Cover bytes are fetched once, fill-cropped to 16:9, then uploaded per
+/// group (`file_info` is scoped to that openid). Media (`msg_type=7` +
+/// caption) is preferred; text is the fallback so a cover miss still
+/// delivers the notice.
+///
+/// Rate-limit / transient failures retry inside this task so the second
+/// group is not dropped when the first burst trips 40034100. The worker
+/// tick is not blocked. Each group writes one 系统日志 record after the
+/// final HTTP attempt, using the same channel name the QQ copy uses
+/// (`X 开播了`). Openids stay out.
+pub async fn send_live(sender: &Sender, targets: &[GroupTarget], notice: LiveNotice) {
     let Some(token) = token(sender).await else {
+        for target in targets {
+            log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
+        }
         return;
     };
     let (streams, restreaming) = match crate::webui::public::streams::query_streams().await {
@@ -130,12 +166,136 @@ pub async fn send_live(sender: &Sender, targets: &[String], notice: LiveNotice) 
             .filter(|url| format::is_public_image_url(url)),
         COVER_MAX,
     )
-    .await;
-    for openid in targets {
-        let result = deliver_group(sender, &token, openid, &text, cover.as_deref()).await;
-        if !result.ok {
-            tracing::warn!("QQ 群开播通知未送达：{}", result.reason());
+    .await
+    .map(card::prepare_live_cover);
+    for (index, target) in targets.iter().enumerate() {
+        wait_group_gap(index).await;
+        let result =
+            deliver_group_with_retry(sender, &token, &target.openid, &text, cover.as_deref()).await;
+        log_group_live(&notice.name, &target.label, &result);
+    }
+}
+
+pub(crate) async fn wait_group_gap(index: usize) {
+    if index == 0 {
+        return;
+    }
+    sleep_group_pace(Duration::from_secs(GROUP_SEND_GAP_SECS)).await;
+}
+
+fn group_retry_wait(class: ErrorClass, attempt: u32) -> Option<Duration> {
+    match class {
+        ErrorClass::RateLimited if attempt == 0 => {
+            Some(Duration::from_secs(GROUP_RATE_LIMIT_WAIT_SECS))
         }
+        ErrorClass::Transient if attempt < 2 => Some(Duration::from_secs(2 << attempt)),
+        _ => None,
+    }
+}
+
+async fn sleep_group_pace(wait: Duration) {
+    #[cfg(test)]
+    {
+        let _ = wait;
+        tokio::task::yield_now().await;
+    }
+    #[cfg(not(test))]
+    tokio::time::sleep(wait).await;
+}
+
+async fn deliver_group_with_retry(
+    sender: &Sender,
+    access_token: &super::qq::token::AccessToken,
+    openid: &str,
+    text: &str,
+    cover: Option<&[u8]>,
+) -> api::ApiResult {
+    let mut access = access_token.clone();
+    let mut reauthed = false;
+    let mut attempt = 0u32;
+    loop {
+        let result = deliver_group(sender, &access, openid, text, cover).await;
+        if result.ok {
+            return result;
+        }
+        if result.class() == ErrorClass::NeedsReauth && !reauthed {
+            reauthed = true;
+            sender.tokens.invalidate(&access).await;
+            match token(sender).await {
+                Some(next) => {
+                    access = next;
+                    continue;
+                }
+                None => return result,
+            }
+        }
+        let Some(wait) = group_retry_wait(result.class(), attempt) else {
+            return result;
+        };
+        sleep_group_pace(wait).await;
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+const LIVE_NAME_COLS: usize = 40;
+
+/// 系统日志 copy that pairs with the QQ opening notice. INFO on delivery,
+/// WARN on a definite miss. The group field is the roster display name.
+pub(crate) fn log_group_live(name: &str, group: &str, result: &api::ApiResult) {
+    if result.ok {
+        tracing::info!("{}", group_live_delivered_line(name, group));
+        return;
+    }
+    tracing::warn!(
+        "{}",
+        group_live_failed_line(name, group, &live_log_reason(result))
+    );
+}
+
+pub(crate) fn log_group_live_unsent(name: &str, group: &str, reason: &str) {
+    tracing::warn!("{}", group_live_unsent_line(name, group, reason));
+}
+
+fn live_name(name: &str) -> String {
+    crate::logging::safe_text(name, LIVE_NAME_COLS)
+}
+
+fn live_group(group: &str) -> String {
+    crate::logging::safe_text(group, LIVE_NAME_COLS)
+}
+
+pub(crate) fn group_live_delivered_line(name: &str, group: &str) -> String {
+    format!(
+        "QQ 群开播通知已送达：{}（{}）",
+        live_name(name),
+        live_group(group)
+    )
+}
+
+pub(crate) fn group_live_failed_line(name: &str, group: &str, reason: &str) -> String {
+    format!(
+        "QQ 群开播通知未送达：{}（{}）；{}",
+        live_name(name),
+        live_group(group),
+        reason
+    )
+}
+
+pub(crate) fn group_live_unsent_line(name: &str, group: &str, reason: &str) -> String {
+    format!(
+        "QQ 群开播通知未发送：{}（{}）；{}",
+        live_name(name),
+        live_group(group),
+        reason
+    )
+}
+
+fn live_log_reason(result: &api::ApiResult) -> String {
+    let label = super::qq::errors::describe_label(result.code, result.http_status);
+    match result.code {
+        Some(code) => format!("{label}（{code}）"),
+        None if result.http_status > 0 => format!("{label}（HTTP {}）", result.http_status),
+        None => label.to_string(),
     }
 }
 
@@ -183,12 +343,19 @@ enum QueryAnswer {
     },
 }
 
+enum QueryScope {
+    /// Private 「查询」: the public live/upcoming list, unfiltered.
+    All,
+    /// Group 「查询」: only channels on 群开播通知关注列表.
+    GroupWatch,
+}
+
 /// Answer one group 「查询」 with a passive image (or the text fallback).
 pub async fn answer_query(sender: &Sender, group_openid: &str, msg_id: &str) {
     let Some(token) = token(sender).await else {
         return;
     };
-    match query_answer(sender).await {
+    match query_answer(sender, QueryScope::GroupWatch).await {
         QueryAnswer::Empty => {
             reply_group_text(sender, &token, group_openid, msg_id, "当前没有直播或预告").await;
         }
@@ -206,7 +373,7 @@ pub async fn answer_query(sender: &Sender, group_openid: &str, msg_id: &str) {
     }
 }
 
-/// Answer the admin's private 「查询」 with the same card the group gets.
+/// Answer the admin's private 「查询」 with the unfiltered public card.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_c2c_query(
     sender: &Sender,
@@ -219,7 +386,7 @@ pub async fn answer_c2c_query(
     let Some(token) = token(sender).await else {
         return;
     };
-    match query_answer(sender).await {
+    match query_answer(sender, QueryScope::All).await {
         QueryAnswer::Empty => {
             reply_c2c_text(
                 sender,
@@ -260,18 +427,15 @@ pub async fn answer_c2c_query(
     }
 }
 
-async fn query_answer(sender: &Sender) -> QueryAnswer {
+async fn query_answer(sender: &Sender, scope: QueryScope) -> QueryAnswer {
     let query = match crate::webui::public::streams::query_streams().await {
         Ok(query) => query,
         Err(()) => return QueryAnswer::Unavailable,
     };
     let restream = query.restream;
     let channels = sql_channels();
-    let (live, upcoming): (Vec<&PublicStream>, Vec<&PublicStream>) = query
-        .streams
-        .iter()
-        .filter(|stream| !stream.is_placeholder)
-        .partition(|stream| stream.status == "live");
+    let watched = matches!(scope, QueryScope::GroupWatch).then(group_watch_names);
+    let (live, upcoming) = select_query_rows(&query.streams, &channels, watched.as_deref());
     if live.is_empty() && upcoming.is_empty() {
         return QueryAnswer::Empty;
     }
@@ -330,6 +494,94 @@ fn sql_channels() -> Vec<Channel> {
     crate::config::load_channels()
         .map(|data| data.channels)
         .unwrap_or_default()
+}
+
+fn group_watch_names() -> Vec<String> {
+    crate::storage::global()
+        .ok()
+        .and_then(|store| super::store::load_config(&store).ok())
+        .map(|(cfg, _)| {
+            cfg.group_watch
+                .channels
+                .iter()
+                .map(|channel| channel.name().trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn select_query_rows<'a>(
+    streams: &'a [PublicStream],
+    channels: &[Channel],
+    watched: Option<&[String]>,
+) -> (Vec<&'a PublicStream>, Vec<&'a PublicStream>) {
+    let mut live = Vec::new();
+    let mut upcoming = Vec::new();
+    for stream in streams {
+        if stream.is_placeholder {
+            continue;
+        }
+        if watched.is_some_and(|names| !stream_on_group_watch(stream, channels, names)) {
+            continue;
+        }
+        if stream.status == "live" {
+            live.push(stream);
+        } else {
+            upcoming.push(stream);
+        }
+    }
+    sort_upcoming(&mut upcoming);
+    (live, upcoming)
+}
+
+fn stream_on_group_watch(stream: &PublicStream, channels: &[Channel], names: &[String]) -> bool {
+    names
+        .iter()
+        .any(|name| stream_matches_watch_name(stream, channels, name))
+}
+
+fn stream_matches_watch_name(stream: &PublicStream, channels: &[Channel], name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    if sql_channel_for(stream, channels).is_some_and(|channel| channel_has_name(channel, name)) {
+        return true;
+    }
+    [
+        stream.command_channel.as_deref(),
+        stream.command_channel_short.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|token| token.trim() == name)
+        || holodex_has_name(&stream.channel_name, name)
+}
+
+fn holodex_has_name(holodex: &str, name: &str) -> bool {
+    let holodex = holodex.trim();
+    holodex == name
+        || holodex
+            .split_once('/')
+            .is_some_and(|(left, right)| left.trim() == name || right.trim() == name)
+}
+
+fn scheduled_at(stream: &PublicStream) -> Option<chrono::DateTime<chrono::Utc>> {
+    stream
+        .start_scheduled
+        .as_deref()
+        .and_then(|start| chrono::DateTime::parse_from_rfc3339(start).ok())
+        .map(|start| start.with_timezone(&chrono::Utc))
+}
+
+fn sort_upcoming(upcoming: &mut [&PublicStream]) {
+    upcoming.sort_by(|a, b| match (scheduled_at(a), scheduled_at(b)) {
+        (Some(left), Some(right)) => left.cmp(&right),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
 }
 
 /// `name` from the SQL `channels.json` document. Holodex bilingual names are
@@ -710,6 +962,7 @@ mod tests {
             platforms: platforms.iter().map(|p| (*p).to_string()).collect(),
             title: Some("今晚直播".into()),
             thumbnail: None,
+            start_actual: None,
         }
     }
 
@@ -721,6 +974,76 @@ mod tests {
         assert!(!text.contains("http"), "{text}");
         assert!(!text.contains("ytimg"), "{text}");
         assert_eq!(text, "🟢 主频道 开播了\nYouTube · 今晚直播");
+    }
+
+    #[test]
+    fn group_live_logs_pair_the_qq_notice_without_openid() {
+        let delivered = group_live_delivered_line("主频道", "群 1");
+        let failed = group_live_failed_line("主频道", "测试群", "主动消息频率超限（40034100）");
+        let unsent = group_live_unsent_line("主频道", "群 2", "未能取得访问令牌");
+        assert_eq!(delivered, "QQ 群开播通知已送达：主频道（群 1）");
+        assert_eq!(
+            failed,
+            "QQ 群开播通知未送达：主频道（测试群）；主动消息频率超限（40034100）"
+        );
+        assert_eq!(
+            unsent,
+            "QQ 群开播通知未发送：主频道（群 2）；未能取得访问令牌"
+        );
+        for line in [&delivered, &failed, &unsent] {
+            assert!(!line.contains('('), "{line}");
+            assert!(!line.contains(')'), "{line}");
+            assert!(!line.contains('，'), "{line}");
+            assert!(!line.contains('='), "{line}");
+            assert!(!line.contains("group-openid"), "{line}");
+        }
+        let result = api::ApiResult {
+            ok: false,
+            http_status: 400,
+            code: Some(40034100),
+            trace_id: None,
+        };
+        assert_eq!(live_log_reason(&result), "主动消息频率超限（40034100）");
+    }
+
+    #[test]
+    fn a_group_live_delivery_log_is_info_and_names_the_channel() {
+        let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
+        tracing::dispatcher::with_default(&dispatch, || {
+            log_group_live(
+                "主频道",
+                "群 1",
+                &api::ApiResult {
+                    ok: true,
+                    http_status: 200,
+                    code: None,
+                    trace_id: None,
+                },
+            );
+            log_group_live(
+                "主频道",
+                "测试群",
+                &api::ApiResult {
+                    ok: false,
+                    http_status: 429,
+                    code: Some(40034100),
+                    trace_id: None,
+                },
+            );
+        });
+        let text = logs.text();
+        assert!(
+            text.contains("INFO [notify]") && text.contains("QQ 群开播通知已送达：主频道（群 1）"),
+            "{text}"
+        );
+        assert!(
+            text.contains("WARN")
+                && text.contains(
+                    "QQ 群开播通知未送达：主频道（测试群）；主动消息频率超限（40034100）"
+                ),
+            "{text}"
+        );
+        assert!(!text.contains("openid"), "{text}");
     }
 
     #[test]
@@ -738,6 +1061,7 @@ mod tests {
             platforms: vec!["niconico".into()],
             title: None,
             thumbnail: None,
+            start_actual: None,
         };
         assert_eq!(live_text(&nico, None), "🟢 主频道 开播了");
         for text in [
@@ -747,6 +1071,95 @@ mod tests {
         ] {
             assert!(!text.contains("发送节点"), "{text}");
         }
+    }
+
+    #[test]
+    fn live_text_adds_the_actual_start_clock() {
+        let mut notice = notice(&["youtube"]);
+        notice.start_actual = Some("2020-01-02T04:05:00Z".into());
+        assert_eq!(
+            live_text(&notice, None),
+            "🟢 主频道 开播了\nYouTube · 今晚直播\n开播时间：2020-01-02 12:05"
+        );
+    }
+
+    #[test]
+    fn group_retry_waits_a_minute_once_on_rate_limit() {
+        assert_eq!(
+            group_retry_wait(ErrorClass::RateLimited, 0),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(group_retry_wait(ErrorClass::RateLimited, 1), None);
+        assert_eq!(
+            group_retry_wait(ErrorClass::Transient, 0),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            group_retry_wait(ErrorClass::Transient, 1),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(group_retry_wait(ErrorClass::Transient, 2), None);
+        assert_eq!(group_retry_wait(ErrorClass::Undeliverable, 0), None);
+        assert_eq!(group_retry_wait(ErrorClass::NeedsReauth, 0), None);
+    }
+
+    fn test_sender(mock: &crate::notify::test_support::MockQq) -> Sender {
+        crate::install_crypto_provider();
+        Sender {
+            http: reqwest::Client::new(),
+            tokens: std::sync::Arc::new(TokenCache::default()),
+            app_id: "1234567890".into(),
+            secret: crate::notify::store::AppSecret::new("synthetic-secret"),
+            api_base: mock.base.clone(),
+            token_url: mock.token_url(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_group_is_retried_then_the_next_group_sends() {
+        use serde_json::json;
+        crate::install_crypto_provider();
+        let mock = crate::notify::test_support::MockQq::start().await;
+        mock.script([
+            (429, json!({"code": 40034100})),
+            (200, json!({"id": "g1"})),
+            (200, json!({"id": "g2"})),
+        ]);
+        send_live(
+            &test_sender(&mock),
+            &[
+                GroupTarget {
+                    openid: "g-a".into(),
+                    label: "群 1".into(),
+                },
+                GroupTarget {
+                    openid: "g-b".into(),
+                    label: "群 2".into(),
+                },
+            ],
+            notice(&["youtube"]),
+        )
+        .await;
+        let ids: Vec<_> = mock.messages().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["g-a", "g-a", "g-b"]);
+    }
+
+    #[tokio::test]
+    async fn an_undeliverable_group_is_not_retried() {
+        use serde_json::json;
+        crate::install_crypto_provider();
+        let mock = crate::notify::test_support::MockQq::start().await;
+        mock.script([(400, json!({"code": 40034101}))]);
+        send_live(
+            &test_sender(&mock),
+            &[GroupTarget {
+                openid: "g-a".into(),
+                label: "群 1".into(),
+            }],
+            notice(&["youtube"]),
+        )
+        .await;
+        assert_eq!(mock.messages().len(), 1);
     }
 
     #[test]
@@ -854,6 +1267,79 @@ mod tests {
         assert_eq!(card_channel_name(&stream, &channels), "猫汰つな");
         stream.channel_name = "未知频道 / Unknown".into();
         assert_eq!(card_channel_name(&stream, &channels), "未知频道");
+    }
+
+    #[test]
+    fn group_query_keeps_only_watched_channels() {
+        let channels = vec![
+            sql_channel("猫汰つな", &["tsuna", "红猫"]),
+            sql_channel("夜祢ニウ", &["niu"]),
+        ];
+        let mut watched_live = stream("猫汰つな / Nekota Tsuna", Some("tsuna"), "YT", true, None);
+        watched_live.title = "红猫直播".into();
+        let mut watched_upcoming = stream("夜祢ニウ / yozunā niu", Some("niu"), "YT", false, None);
+        watched_upcoming.status = "upcoming".into();
+        watched_upcoming.title = "ニウ预告".into();
+        let mut other = stream("其他频道", Some("其他频道"), "YT", true, None);
+        other.title = "不在名单".into();
+        let mut placeholder = stream("猫汰つな / Nekota Tsuna", Some("tsuna"), "YT", false, None);
+        placeholder.is_placeholder = true;
+        placeholder.title = "占位".into();
+        let rows = [other, watched_upcoming, placeholder, watched_live];
+        let names = vec!["猫汰つな".into(), "夜祢ニウ".into()];
+        let (live, upcoming) = select_query_rows(&rows, &channels, Some(&names));
+        assert_eq!(
+            live.iter()
+                .map(|stream| stream.title.as_str())
+                .collect::<Vec<_>>(),
+            ["红猫直播"]
+        );
+        assert_eq!(
+            upcoming
+                .iter()
+                .map(|stream| stream.title.as_str())
+                .collect::<Vec<_>>(),
+            ["ニウ预告"]
+        );
+        let (all_live, _) = select_query_rows(&rows, &channels, None);
+        assert_eq!(all_live.len(), 2);
+        let (empty_live, empty_upcoming) = select_query_rows(&rows, &channels, Some(&[]));
+        assert!(empty_live.is_empty());
+        assert!(empty_upcoming.is_empty());
+    }
+
+    #[test]
+    fn upcoming_query_rows_are_soonest_first() {
+        let mut later_utc = stream("晚场", Some("晚场"), "YT", false, None);
+        later_utc.status = "upcoming".into();
+        later_utc.title = "晚".into();
+        later_utc.start_scheduled = Some("2026-10-26T06:00:00Z".into());
+        let mut sooner_offset = stream("早场", Some("早场"), "YT", false, None);
+        sooner_offset.status = "upcoming".into();
+        sooner_offset.title = "早".into();
+        sooner_offset.start_scheduled = Some("2026-10-26T13:00:00+08:00".into());
+        let mut missing = stream("未定", Some("未定"), "YT", false, None);
+        missing.status = "upcoming".into();
+        missing.title = "未定".into();
+        let mut live = stream("直播", Some("直播"), "YT", true, None);
+        live.title = "直播".into();
+        live.start_scheduled = Some("2026-10-26T01:00:00Z".into());
+        let rows = [later_utc, missing, live, sooner_offset];
+        let (live_rows, upcoming) = select_query_rows(&rows, &[], None);
+        assert_eq!(
+            live_rows
+                .iter()
+                .map(|stream| stream.title.as_str())
+                .collect::<Vec<_>>(),
+            ["直播"]
+        );
+        assert_eq!(
+            upcoming
+                .iter()
+                .map(|stream| stream.title.as_str())
+                .collect::<Vec<_>>(),
+            ["早", "晚", "未定"]
+        );
     }
 
     #[test]

@@ -45,6 +45,9 @@ impl MockQq {
         let app = Router::new()
             .route("/app/getAppAccessToken", post(token))
             .route("/v2/users/{openid}/messages", post(message))
+            .route("/v2/groups/{openid}/messages", post(message))
+            .route("/v2/users/{openid}/files", post(message))
+            .route("/v2/groups/{openid}/files", post(message))
             .route("/gateway", get(gateway))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

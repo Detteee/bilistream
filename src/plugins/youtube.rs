@@ -587,6 +587,8 @@ const WATCH_FRESH_FOR: Duration = Duration::from_secs(90);
 ///
 /// [`index_rows`] answers for the channel being relayed; this covers channels
 /// that are only watched, so a go-live signal no longer waits for a relay.
+/// Holodex marks a scheduled stream `live` at the planned clock; only a
+/// non-empty `start_actual` (`videos.list` actualStartTime) is a go-live.
 /// `Err` means no source could answer at all, which lets the caller keep its
 /// last items instead of reading silence as "offline".
 pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, String> {
@@ -621,7 +623,14 @@ pub async fn watch_live_rows(channel_ids: &[String]) -> Result<Vec<StreamItem>, 
         super::youtube_data::apply_youtube_overlay_within(streams, Some(WATCH_FRESH_FOR)).await;
     Ok(streams
         .into_iter()
-        .filter(|item| item.status == "live" && roster.contains(item.channel.id.as_str()))
+        .filter(|item| {
+            item.status == "live"
+                && roster.contains(item.channel.id.as_str())
+                && item
+                    .start_actual
+                    .as_deref()
+                    .is_some_and(|start| !start.trim().is_empty())
+        })
         .collect())
 }
 

@@ -75,6 +75,22 @@ pub fn utc8_time(at: u64) -> String {
     utc8(at, "%Y-%m-%d %H:%M")
 }
 
+/// One line for a go-live notice: `开播时间：HH:mm` in UTC+8. Missing or
+/// unparseable `actualStartTime` omits the line so Holodex's on-schedule
+/// "live" cannot invent a clock.
+pub fn live_started_line(start_actual: Option<&str>, now: u64) -> Option<String> {
+    let at = unix_secs_from_rfc3339(start_actual?)?;
+    let clock = short_time(at, now);
+    (!clock.is_empty()).then(|| format!("开播时间：{clock}"))
+}
+
+pub fn unix_secs_from_rfc3339(value: &str) -> Option<u64> {
+    let secs = chrono::DateTime::parse_from_rfc3339(value.trim())
+        .ok()?
+        .timestamp();
+    (secs >= 0).then_some(secs as u64)
+}
+
 fn utc8(at: u64, pattern: &str) -> String {
     let offset = FixedOffset::east_opt(8 * 3600).expect("UTC+8 offset");
     offset
@@ -675,6 +691,9 @@ fn single(
                     ));
                 } else if !platform.is_empty() {
                     parts.body.push(platform);
+                }
+                if let Some(line) = live_started_line(live.start_actual.as_deref(), ctx.now) {
+                    parts.body.push(line);
                 }
             }
         }

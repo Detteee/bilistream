@@ -9,6 +9,7 @@
 //! none parses, [`render`] returns `None` and the caller sends the text list.
 
 use ab_glyph::{point, Font, FontArc, FontVec, PxScale, ScaleFont};
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
@@ -52,20 +53,39 @@ pub fn render(data: &CardData) -> Option<Vec<u8>> {
     let font = font()?;
     let font = font.as_ref();
     let plans = plan_sections(data);
-    let mut canvas = Canvas::new(CARD_WIDTH, card_height(&plans).max(MIN_HEIGHT), BACKGROUND);
-    let x = PAD_X as f32;
+    let columns = columns_for(data.live.len() + data.upcoming.len());
+    let mut canvas = Canvas::new(
+        canvas_width(columns),
+        card_height(&plans, columns).max(MIN_HEIGHT),
+        BACKGROUND,
+    );
     let mut y = PAD_TOP as f32;
     for (index, plan) in plans.iter().enumerate() {
         if index > 0 {
             y += SECTION_GAP as f32;
         }
         let header = format!("{} {}", plan.title, plan.rows.len());
-        draw_text(&mut canvas, font, &header, HEADER_STYLE, (x, y + 30.0));
+        draw_text(
+            &mut canvas,
+            font,
+            &header,
+            HEADER_STYLE,
+            (PAD_X as f32, y + 30.0),
+        );
         y += HEADER_HEIGHT as f32;
-        for entry in plan.rows {
-            draw_row(&mut canvas, font, entry, plan.live, y);
-            y += ROW_HEIGHT as f32;
+        for (slot, entry) in plan.rows.iter().enumerate() {
+            let column = if columns == 1 { 0 } else { slot % columns };
+            let line = if columns == 1 { slot } else { slot / columns };
+            draw_row(
+                &mut canvas,
+                font,
+                entry,
+                plan.live,
+                CellGeom::two_col(column),
+                y + line as f32 * ROW_HEIGHT as f32,
+            );
         }
+        y += section_row_lines(plan.rows.len(), columns) as f32 * ROW_HEIGHT as f32;
     }
     let mut png = Vec::new();
     PngEncoder::new(&mut png)
@@ -93,15 +113,19 @@ const AVATAR_RADIUS: f32 = AVATAR_SIZE as f32 / 2.0;
 const AVATAR_GAP: u32 = 18;
 const THUMB_WIDTH: u32 = 96;
 const THUMB_HEIGHT: u32 = 54;
+/// Live-notice media is 16:9. YouTube `sddefault.jpg` is 640×480 with
+/// letterbox bars; uploading that file as-is is what puts 黑边 on the QQ
+/// thumbnail. Query cards already fill-crop to [`THUMB_WIDTH`]×[`THUMB_HEIGHT`].
+pub(crate) const LIVE_COVER_WIDTH: u32 = 640;
+pub(crate) const LIVE_COVER_HEIGHT: u32 = 360;
+const LIVE_COVER_JPEG_QUALITY: u8 = 85;
 const THUMB_GAP: u32 = 14;
 const ROW_HEIGHT: u32 = 76;
 const HEADER_HEIGHT: u32 = 42;
 const SECTION_GAP: u32 = 12;
 const MIN_HEIGHT: u32 = 120;
-/// Left edge of the text column, and its width when the cover is present.
-const TEXT_X: u32 = PAD_X + AVATAR_SIZE + AVATAR_GAP;
-const TEXT_MAX_WIDTH: f32 = (CARD_WIDTH - PAD_X - TEXT_X) as f32;
-const TEXT_WITH_COVER_WIDTH: f32 = (CARD_WIDTH - PAD_X - THUMB_WIDTH - THUMB_GAP - TEXT_X) as f32;
+/// Total live+upcoming rows that switch the card to two columns.
+const TWO_COL_MIN: usize = 10;
 
 const ELLIPSIS: &str = "…";
 
@@ -116,9 +140,6 @@ const LIVE_COLOR: Rgba = [255, 107, 129, 255];
 const UPCOMING_COLOR: Rgba = [169, 177, 205, 255];
 /// Wash behind the 正在转播 row (`is-on-air` mix of live over the card).
 const ON_AIR_FILL: Rgba = [52, 30, 36, 255];
-/// Overlay pill: `--live` 80% over black, same as `.stream-duration-live`.
-const PILL_BG: Rgba = [204, 86, 103, 255];
-const PILL_TEXT: Rgba = [255, 255, 255, 255];
 const ON_AIR_INSET_X: u32 = 12;
 const ON_AIR_INSET_Y: u32 = 2;
 const ON_AIR_BORDER: u32 = 2;
@@ -146,7 +167,6 @@ const HEADER_STYLE: TextStyle = style(22.0, HEADER_COLOR);
 const META_STYLE: TextStyle = style(19.0, META_COLOR);
 const LIVE_STYLE: TextStyle = style(19.0, LIVE_COLOR);
 const UPCOMING_STYLE: TextStyle = style(19.0, UPCOMING_COLOR);
-const OVERLAY_STYLE: TextStyle = style(13.0, PILL_TEXT);
 
 /// One non-empty section. Every live and upcoming row is painted.
 struct SectionPlan<'a> {
@@ -170,14 +190,86 @@ fn plan_sections(data: &CardData) -> Vec<SectionPlan<'_>> {
     plans
 }
 
-fn card_height(plans: &[SectionPlan<'_>]) -> u32 {
-    let rows: usize = plans.iter().map(|plan| plan.rows.len()).sum();
+fn columns_for(row_count: usize) -> usize {
+    if row_count >= TWO_COL_MIN {
+        2
+    } else {
+        1
+    }
+}
+
+fn canvas_width(columns: usize) -> u32 {
+    CARD_WIDTH * columns.max(1) as u32
+}
+
+fn section_row_lines(rows: usize, columns: usize) -> u32 {
+    rows.div_ceil(columns.max(1)) as u32
+}
+
+fn card_height(plans: &[SectionPlan<'_>], columns: usize) -> u32 {
+    let lines: u32 = plans
+        .iter()
+        .map(|plan| section_row_lines(plan.rows.len(), columns))
+        .sum();
     let gaps = plans.len().saturating_sub(1);
     PAD_TOP
         + PAD_BOTTOM
         + plans.len() as u32 * HEADER_HEIGHT
-        + rows as u32 * ROW_HEIGHT
+        + lines * ROW_HEIGHT
         + gaps as u32 * SECTION_GAP
+}
+
+#[derive(Clone, Copy)]
+struct CellGeom {
+    x: u32,
+    width: u32,
+    frame_x: u32,
+    frame_width: u32,
+}
+
+impl CellGeom {
+    fn one_col() -> Self {
+        Self {
+            x: PAD_X,
+            width: CARD_WIDTH - PAD_X * 2,
+            frame_x: ON_AIR_INSET_X,
+            frame_width: CARD_WIDTH - ON_AIR_INSET_X * 2,
+        }
+    }
+
+    fn two_col(column: usize) -> Self {
+        Self::one_col().shifted(column as u32 * CARD_WIDTH)
+    }
+
+    fn shifted(self, dx: u32) -> Self {
+        Self {
+            x: self.x + dx,
+            width: self.width,
+            frame_x: self.frame_x + dx,
+            frame_width: self.frame_width,
+        }
+    }
+
+    fn avatar_cx(&self) -> f32 {
+        self.x as f32 + AVATAR_RADIUS
+    }
+
+    fn text_x(&self) -> f32 {
+        (self.x + AVATAR_SIZE + AVATAR_GAP) as f32
+    }
+
+    fn cover_x(&self) -> u32 {
+        self.x + self.width - THUMB_WIDTH
+    }
+
+    fn text_max(&self, has_cover: bool) -> f32 {
+        let right = if has_cover {
+            self.x + self.width - THUMB_WIDTH - THUMB_GAP
+        } else {
+            self.x + self.width
+        };
+        right.saturating_sub(self.x + AVATAR_SIZE + AVATAR_GAP) as f32
+    }
 }
 
 struct Canvas {
@@ -318,11 +410,18 @@ impl Canvas {
     }
 }
 
-fn draw_row(canvas: &mut Canvas, font: &FontArc, entry: &CardEntry, live: bool, y: f32) {
+fn draw_row(
+    canvas: &mut Canvas,
+    font: &FontArc,
+    entry: &CardEntry,
+    live: bool,
+    geom: CellGeom,
+    y: f32,
+) {
     if live && entry.on_air {
-        draw_on_air_frame(canvas, y);
+        draw_on_air_frame(canvas, geom, y);
     }
-    let center_x = PAD_X as f32 + AVATAR_RADIUS;
+    let center_x = geom.avatar_cx();
     let center_y = y + (ROW_HEIGHT - AVATAR_SIZE) as f32 / 2.0 + AVATAR_RADIUS;
     match entry.avatar.as_deref().and_then(decode_avatar) {
         Some(avatar) => canvas.draw_avatar(center_x, center_y, AVATAR_RADIUS, &avatar),
@@ -331,50 +430,25 @@ fn draw_row(canvas: &mut Canvas, font: &FontArc, entry: &CardEntry, live: bool, 
         }),
     }
     let cover = entry.thumbnail.as_deref().and_then(decode_cover);
-    let painted_cover = cover.is_some();
     if let Some(cover) = cover {
-        let cover_x = CARD_WIDTH - PAD_X - THUMB_WIDTH;
+        let cover_x = geom.cover_x();
         let cover_y = (y + (ROW_HEIGHT - THUMB_HEIGHT) as f32 / 2.0).round() as u32;
         canvas.draw_image(cover_x, cover_y, &cover);
-        if live {
-            if let Some(elapsed) = entry.elapsed.as_deref() {
-                draw_overlay_pill(
-                    canvas,
-                    font,
-                    elapsed,
-                    cover_x + THUMB_WIDTH,
-                    cover_y + THUMB_HEIGHT,
-                    cover_x,
-                );
-            }
-        }
     }
-    let max_width = if entry.thumbnail.is_some() {
-        TEXT_WITH_COVER_WIDTH
-    } else {
-        TEXT_MAX_WIDTH
-    };
-    let x = TEXT_X as f32;
+    let max_width = geom.text_max(entry.thumbnail.is_some());
+    let x = geom.text_x();
     let title = clean(&entry.title);
     let title = truncate_to_width(&title, max_width, |text| {
         text_width(font, text, TITLE_STYLE.scale)
     });
     draw_text(canvas, font, &title, TITLE_STYLE, (x, y + 32.0));
-    draw_meta(
-        canvas,
-        font,
-        entry,
-        live,
-        painted_cover,
-        max_width,
-        (x, y + 58.0),
-    );
+    draw_meta(canvas, font, entry, live, max_width, (x, y + 58.0));
 }
 
-fn draw_on_air_frame(canvas: &mut Canvas, y: f32) {
-    let x = ON_AIR_INSET_X;
+fn draw_on_air_frame(canvas: &mut Canvas, geom: CellGeom, y: f32) {
+    let x = geom.frame_x;
     let top = y.round() as u32 + ON_AIR_INSET_Y;
-    let width = CARD_WIDTH.saturating_sub(ON_AIR_INSET_X * 2);
+    let width = geom.frame_width;
     let height = ROW_HEIGHT.saturating_sub(ON_AIR_INSET_Y * 2);
     canvas.fill_rounded_rect(x, top, width, height, ON_AIR_RADIUS, LIVE_COLOR);
     canvas.fill_rounded_rect(
@@ -402,48 +476,11 @@ fn rounded_rect_coverage(
     (0.5 - sdf).clamp(0.0, 1.0)
 }
 
-/// Right-aligned live pill hanging from the bottom of the cover.
-fn draw_overlay_pill(
-    canvas: &mut Canvas,
-    font: &FontArc,
-    text: &str,
-    right: u32,
-    bottom: u32,
-    min_x: u32,
-) {
-    const PILL_PAD_X: u32 = 5;
-    const PILL_PAD_Y: u32 = 2;
-    if text.is_empty() {
-        return;
-    }
-    let text_w = text_width(font, text, OVERLAY_STYLE.scale).ceil() as u32;
-    let text_h = OVERLAY_STYLE.scale.y.ceil() as u32;
-    let width = text_w.saturating_add(PILL_PAD_X * 2);
-    let height = text_h.saturating_add(PILL_PAD_Y * 2);
-    if width == 0 || width > right.saturating_sub(min_x) {
-        return;
-    }
-    let x = right - width;
-    let y = bottom.saturating_sub(height);
-    canvas.fill_rect(x, y, width, height, PILL_BG);
-    draw_text(
-        canvas,
-        font,
-        text,
-        OVERLAY_STYLE,
-        (
-            x as f32 + PILL_PAD_X as f32,
-            y as f32 + PILL_PAD_Y as f32 + text_h as f32 * 0.82,
-        ),
-    );
-}
-
 fn draw_meta(
     canvas: &mut Canvas,
     font: &FontArc,
     entry: &CardEntry,
     live: bool,
-    painted_cover: bool,
     text_max: f32,
     at: (f32, f32),
 ) {
@@ -452,8 +489,8 @@ fn draw_meta(
         _ => String::new(),
     };
     let suffix = status_suffix(live, entry.on_air, entry.scheduled.as_deref());
-    let elapsed_text = match (live, painted_cover, entry.elapsed.as_deref()) {
-        (true, false, Some(elapsed)) => format!(" · {elapsed}"),
+    let elapsed_text = match (live, entry.elapsed.as_deref()) {
+        (true, Some(elapsed)) => format!(" · {elapsed}"),
         _ => String::new(),
     };
     let scale = META_STYLE.scale;
@@ -479,7 +516,7 @@ fn draw_meta(
     pen += text_width(font, &suffix, scale);
     draw_text(canvas, font, &viewer_text, META_STYLE, (pen, at.1));
     pen += text_width(font, &viewer_text, scale);
-    draw_text(canvas, font, &elapsed_text, LIVE_STYLE, (pen, at.1));
+    draw_text(canvas, font, &elapsed_text, META_STYLE, (pen, at.1));
 }
 
 fn status_suffix(live: bool, on_air: bool, scheduled: Option<&str>) -> String {
@@ -631,10 +668,10 @@ fn decode_avatar(bytes: &[u8]) -> Option<RgbaImage> {
     ))
 }
 
-/// Scale to fill the 16:9 slot, then crop the middle so covers are not
-/// stretched.
-fn decode_cover(bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.is_empty() {
+/// Scale to fill `target_width`×`target_height`, then crop the middle so
+/// covers are not stretched and letterbox bars are not kept.
+fn fill_crop(bytes: &[u8], target_width: u32, target_height: u32) -> Option<RgbaImage> {
+    if bytes.is_empty() || target_width == 0 || target_height == 0 {
         return None;
     }
     let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
@@ -642,14 +679,43 @@ fn decode_cover(bytes: &[u8]) -> Option<RgbaImage> {
     if width == 0 || height == 0 {
         return None;
     }
-    let scale = (THUMB_WIDTH as f32 / width as f32).max(THUMB_HEIGHT as f32 / height as f32);
-    let scaled_width = ((width as f32 * scale).ceil() as u32).max(THUMB_WIDTH);
-    let scaled_height = ((height as f32 * scale).ceil() as u32).max(THUMB_HEIGHT);
+    let scale = (target_width as f32 / width as f32).max(target_height as f32 / height as f32);
+    let scaled_width = ((width as f32 * scale).ceil() as u32).max(target_width);
+    let scaled_height = ((height as f32 * scale).ceil() as u32).max(target_height);
     let scaled =
         image::imageops::resize(&decoded, scaled_width, scaled_height, FilterType::Triangle);
-    let left = (scaled_width - THUMB_WIDTH) / 2;
-    let top = (scaled_height - THUMB_HEIGHT) / 2;
-    Some(image::imageops::crop_imm(&scaled, left, top, THUMB_WIDTH, THUMB_HEIGHT).to_image())
+    let left = (scaled_width - target_width) / 2;
+    let top = (scaled_height - target_height) / 2;
+    Some(image::imageops::crop_imm(&scaled, left, top, target_width, target_height).to_image())
+}
+
+/// Scale to fill the 16:9 slot, then crop the middle so covers are not
+/// stretched.
+fn decode_cover(bytes: &[u8]) -> Option<RgbaImage> {
+    fill_crop(bytes, THUMB_WIDTH, THUMB_HEIGHT)
+}
+
+/// JPEG for a C2C/group 开播 media image: 640×360, fill-cropped so a YouTube
+/// `sddefault` letterbox does not ship as 黑边.
+pub(crate) fn live_cover_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    let rgba = fill_crop(bytes, LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT)?;
+    let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, LIVE_COVER_JPEG_QUALITY)
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .ok()?;
+    Some(out)
+}
+
+/// Crop when the bytes decode; otherwise keep the original so a broken
+/// cover still falls through to QQ's text fallback.
+pub(crate) fn prepare_live_cover(bytes: Vec<u8>) -> Vec<u8> {
+    live_cover_jpeg(&bytes).unwrap_or(bytes)
 }
 
 static FONT: OnceLock<RwLock<FontCache>> = OnceLock::new();
@@ -930,9 +996,85 @@ mod tests {
         assert_eq!(plans[0].rows.len(), 9);
         assert_eq!(plans[1].title, "预告");
         assert_eq!(plans[1].rows.len(), 10);
+        let columns = columns_for(9 + 10);
+        assert_eq!(columns, 2);
         assert_eq!(
-            card_height(&plans),
-            PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT * 2 + ROW_HEIGHT * 19 + SECTION_GAP
+            card_height(&plans, columns),
+            PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT * 2 + ROW_HEIGHT * 10 + SECTION_GAP
+        );
+    }
+
+    #[test]
+    fn ten_stream_rows_pack_into_two_columns() {
+        assert_eq!(columns_for(9), 1);
+        assert_eq!(columns_for(10), 2);
+        assert_eq!(canvas_width(1), CARD_WIDTH);
+        assert_eq!(canvas_width(2), CARD_WIDTH * 2);
+        let nine = CardData {
+            live: rows(9, true),
+            upcoming: vec![],
+        };
+        let ten = CardData {
+            live: rows(10, true),
+            upcoming: vec![],
+        };
+        let nine_height = card_height(&plan_sections(&nine), 1);
+        let ten_height = card_height(&plan_sections(&ten), 2);
+        assert_eq!(
+            nine_height,
+            PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT + ROW_HEIGHT * 9
+        );
+        assert_eq!(
+            ten_height,
+            PAD_TOP + PAD_BOTTOM + HEADER_HEIGHT + ROW_HEIGHT * 5
+        );
+        assert!(ten_height < nine_height);
+        if !available() {
+            return;
+        }
+        let mut packed = rows(10, true);
+        packed[0].on_air = true;
+        packed[0].thumbnail = Some(encode_solid_png([0, 255, 0, 255]));
+        packed[1].thumbnail = Some(encode_solid_png([0, 0, 255, 255]));
+        let png = render(&CardData {
+            live: packed,
+            upcoming: vec![],
+        })
+        .expect("a CJK font is available");
+        let image = image::load_from_memory(&png)
+            .expect("rendered PNG decodes")
+            .to_rgba8();
+        assert_eq!(image.width(), CARD_WIDTH * 2);
+        assert_eq!(image.height(), ten_height.max(MIN_HEIGHT));
+        let y = first_live_row_y();
+        let left = CellGeom::two_col(0);
+        let right = CellGeom::two_col(1);
+        let cover_y = y + (ROW_HEIGHT - THUMB_HEIGHT) / 2;
+        assert_eq!(
+            rgba_at(
+                &image,
+                left.cover_x() + THUMB_WIDTH / 2,
+                cover_y + THUMB_HEIGHT / 2
+            ),
+            [0, 255, 0]
+        );
+        assert_eq!(
+            rgba_at(
+                &image,
+                right.cover_x() + THUMB_WIDTH / 2,
+                cover_y + THUMB_HEIGHT / 2
+            ),
+            [0, 0, 255]
+        );
+        let mid_y = y + ON_AIR_INSET_Y + (ROW_HEIGHT - ON_AIR_INSET_Y * 2) / 2;
+        assert_eq!(
+            rgba_at(&image, left.frame_x, mid_y),
+            [LIVE_COLOR[0], LIVE_COLOR[1], LIVE_COLOR[2]]
+        );
+        assert_eq!(
+            rgba_at(&image, right.frame_x, mid_y),
+            [BACKGROUND[0], BACKGROUND[1], BACKGROUND[2]],
+            "on-air wash stays in the left cell"
         );
     }
 
@@ -977,9 +1119,88 @@ mod tests {
 
     #[test]
     fn a_cover_narrows_the_text_column_and_fills_the_slot() {
-        const { assert!(TEXT_WITH_COVER_WIDTH < TEXT_MAX_WIDTH) };
+        let geom = CellGeom::one_col();
+        assert!(geom.text_max(true) < geom.text_max(false));
+        assert_eq!(CellGeom::two_col(0).text_max(true), geom.text_max(true));
+        assert_eq!(CellGeom::two_col(1).cover_x(), geom.cover_x() + CARD_WIDTH);
         let cover = decode_cover(&encode_solid_png([200, 50, 50, 255])).expect("cover decodes");
         assert_eq!((cover.width(), cover.height()), (THUMB_WIDTH, THUMB_HEIGHT));
+    }
+
+    fn encode_png(image: image::RgbaImage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test cover");
+        bytes
+    }
+
+    /// YouTube `sddefault`: 640×480 4:3 with a 640×360 16:9 picture and 60 px
+    /// black bars. The live-notice upload used to send this file as-is.
+    fn letterboxed_sddefault() -> Vec<u8> {
+        let mut image = image::RgbaImage::from_pixel(640, 480, image::Rgba([0, 0, 0, 255]));
+        for y in 60..420 {
+            for x in 0..640 {
+                image.put_pixel(x, y, image::Rgba([200, 50, 50, 255]));
+            }
+        }
+        encode_png(image)
+    }
+
+    #[test]
+    fn live_cover_crops_youtube_letterbox_bars() {
+        let cover = fill_crop(
+            &letterboxed_sddefault(),
+            LIVE_COVER_WIDTH,
+            LIVE_COVER_HEIGHT,
+        )
+        .expect("cover decodes");
+        assert_eq!(
+            (cover.width(), cover.height()),
+            (LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT)
+        );
+        for (x, y) in [(0, 0), (639, 0), (0, 359), (639, 359), (320, 180)] {
+            assert_eq!(
+                cover.get_pixel(x, y).0,
+                [200, 50, 50, 255],
+                "letterbox pixel kept at {x},{y}"
+            );
+        }
+        let jpeg = live_cover_jpeg(&letterboxed_sddefault()).expect("jpeg");
+        assert!(
+            jpeg.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "live cover must be JPEG for QQ file_type=1"
+        );
+        let decoded = image::load_from_memory(&jpeg).expect("jpeg decodes");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT)
+        );
+        assert_eq!(
+            prepare_live_cover(b"not-an-image".to_vec()),
+            b"not-an-image"
+        );
+    }
+
+    #[test]
+    fn query_cover_also_crops_letterbox_bars() {
+        let mut image = image::RgbaImage::from_pixel(64, 48, image::Rgba([0, 0, 0, 255]));
+        for y in 6..42 {
+            for x in 0..64 {
+                image.put_pixel(x, y, image::Rgba([200, 50, 50, 255]));
+            }
+        }
+        let cover = decode_cover(&encode_png(image)).expect("cover decodes");
+        assert_eq!((cover.width(), cover.height()), (THUMB_WIDTH, THUMB_HEIGHT));
+        let [r, g, b, _] = cover.get_pixel(THUMB_WIDTH / 2, THUMB_HEIGHT / 2).0;
+        assert!(
+            r > 150 && g < 80 && b < 80,
+            "query thumb kept the letterbox: {:?}",
+            cover.get_pixel(THUMB_WIDTH / 2, THUMB_HEIGHT / 2).0
+        );
     }
 
     #[test]
@@ -1078,23 +1299,6 @@ mod tests {
         [pixel[0], pixel[1], pixel[2]]
     }
 
-    fn region_has_color(
-        image: &image::RgbaImage,
-        color: Rgba,
-        region: (u32, u32, u32, u32),
-    ) -> bool {
-        let (left, top, width, height) = region;
-        for y in top..top.saturating_add(height).min(image.height()) {
-            for x in left..left.saturating_add(width).min(image.width()) {
-                let pixel = image.get_pixel(x, y).0;
-                if pixel[0] == color[0] && pixel[1] == color[1] && pixel[2] == color[2] {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     #[test]
     fn on_air_row_paints_the_live_highlight() {
         if !available() {
@@ -1131,17 +1335,14 @@ mod tests {
         );
         let cover_x = CARD_WIDTH - PAD_X - THUMB_WIDTH;
         let cover_y = on_air_y + (ROW_HEIGHT - THUMB_HEIGHT) / 2;
-        assert!(
-            !region_has_color(&image, PILL_BG, (cover_x, cover_y, THUMB_WIDTH, 16)),
-            "正在转播 pill should not sit on the cover"
-        );
-        assert!(
-            region_has_color(
+        assert_eq!(
+            rgba_at(
                 &image,
-                PILL_BG,
-                (cover_x, cover_y + THUMB_HEIGHT - 20, THUMB_WIDTH, 20)
+                cover_x + THUMB_WIDTH / 2,
+                cover_y + THUMB_HEIGHT - 4
             ),
-            "elapsed pill missing on the cover"
+            [0, 255, 0],
+            "elapsed clock belongs after 观看, not on the cover"
         );
     }
 

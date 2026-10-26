@@ -232,6 +232,21 @@ fn held_resolved_items_ride_along() {
 }
 
 #[test]
+fn live_started_line_is_one_utc8_clock() {
+    assert_eq!(
+        live_started_line(Some("2026-10-11T07:05:00Z"), NOW).as_deref(),
+        Some("开播时间：15:05")
+    );
+    assert_eq!(
+        live_started_line(Some("2020-01-02T04:05:00Z"), NOW).as_deref(),
+        Some("开播时间：2020-01-02 12:05")
+    );
+    assert_eq!(live_started_line(None, NOW), None);
+    assert_eq!(live_started_line(Some(""), NOW), None);
+    assert_eq!(live_started_line(Some("not-a-date"), NOW), None);
+}
+
+#[test]
 fn go_live_and_test_messages() {
     let mut live = item(EventKind::StreamLive, "youtube", "UCabc");
     live.extra.live = Some(LiveInfo {
@@ -251,6 +266,27 @@ fn go_live_and_test_messages() {
     let test = render(&[item(EventKind::Test, "tokyo-1", "")], &ctx());
     assert!(test.starts_with("🧪 通知测试\n这是一条 bilistream 测试消息"));
     assert!(test.ends_with("发送节点：tokyo-1"));
+}
+
+#[test]
+fn go_live_message_includes_the_actual_start_clock() {
+    let mut live = item(EventKind::StreamLive, "youtube", "UCabc");
+    live.extra.live = Some(LiveInfo {
+        platforms: vec!["youtube".into()],
+        name: "主频道".into(),
+        title: Some("【歌枠】".into()),
+        start_actual: Some("2020-01-02T04:05:00Z".into()),
+        ..Default::default()
+    });
+    let text = render(&[live], &ctx());
+    assert!(text.contains("开播时间：2020-01-02 12:05"), "{text}");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("开播时间"))
+            .count(),
+        1,
+        "{text}"
+    );
 }
 
 #[test]
@@ -275,6 +311,7 @@ fn live_cover_rides_the_markdown_body_only() {
         "{text}"
     );
     assert_eq!(lines[2], "- YouTube · 【歌枠】Singing", "{text}");
+    assert!(!text.contains("开播时间"), "{text}");
 
     // Plain text keeps its promise: no image syntax, no URL.
     let plain = render(&[live.clone()], &ctx());

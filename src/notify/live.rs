@@ -40,6 +40,9 @@ pub struct LiveObservation {
     /// Public cover of this broadcast, straight from the platform status.
     /// Empty when the platform exposes none (Niconico today).
     pub thumbnail: Option<String>,
+    /// RFC3339 `actualStartTime` when the platform has one. YouTube rows
+    /// without it are Holodex's on-schedule "live" and are not a go-live.
+    pub start_actual: Option<String>,
 }
 
 impl LiveObservation {
@@ -63,6 +66,14 @@ impl LiveObservation {
     }
 }
 
+pub(crate) fn actual_start(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|start| !start.is_empty())
+        .map(str::to_string)
+}
+
 fn looks_like_youtube_channel_id(value: &str) -> bool {
     let compact: String = value.chars().filter(|ch| !ch.is_whitespace()).collect();
     compact.len() >= 22
@@ -73,17 +84,12 @@ fn looks_like_youtube_channel_id(value: &str) -> bool {
 }
 
 /// Live channels in one node's status.
+///
+/// YouTube is omitted: Holodex flips a scheduled stream to `live` at the
+/// planned clock, and the status card has no `actualStartTime`. Watch-index
+/// rows after `videos.list` are the YouTube go-live signal.
 pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
     let mut out = Vec::new();
-    if let Some(yt) = status.youtube.as_ref().filter(|s| s.is_live) {
-        out.push((
-            "youtube",
-            yt.channel_id.clone(),
-            yt.channel_name.clone(),
-            yt.title.clone(),
-            yt.thumbnail.clone(),
-        ));
-    }
     if let Some(tw) = status.twitch.as_ref().filter(|s| s.is_live) {
         out.push((
             "twitch",
@@ -110,6 +116,7 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             channel_name: name.trim().to_string(),
             title,
             thumbnail: thumbnail.filter(|url| !url.trim().is_empty()),
+            start_actual: None,
         })
         .collect()
 }
@@ -184,6 +191,9 @@ impl ResolvedWatchChannel {
             thumbnail: observed
                 .iter()
                 .find_map(|obs| obs.thumbnail.clone().filter(|url| !url.trim().is_empty())),
+            start_actual: observed
+                .iter()
+                .find_map(|obs| actual_start(&obs.start_actual)),
             // Carry the channel mark and every per-account mark, so a renamed
             // configured subscription to the same account keeps its episode.
             episode_keys: self.episode_keys(),
@@ -465,6 +475,7 @@ mod tests {
                 channel_name: String::new(),
                 title: Some(title.into()),
                 thumbnail: None,
+                start_actual: None,
             },
             LiveObservation {
                 platform: "youtube".into(),
@@ -472,8 +483,26 @@ mod tests {
                 channel_name: String::new(),
                 title: None,
                 thumbnail: None,
+                start_actual: None,
             },
         ]
+    }
+
+    #[test]
+    fn live_info_carries_the_actual_start() {
+        let watched = watch();
+        let mut youtube = LiveObservation {
+            platform: "youtube".into(),
+            channel_id: "UCwatched".into(),
+            channel_name: String::new(),
+            title: Some("yt".into()),
+            thumbnail: None,
+            start_actual: Some("2020-01-02T04:05:00Z".into()),
+        };
+        let info = watched[0].live_info(&[youtube.clone()]).expect("live");
+        assert_eq!(info.start_actual.as_deref(), Some("2020-01-02T04:05:00Z"));
+        youtube.start_actual = None;
+        assert_eq!(watched[0].live_info(&[youtube]).unwrap().start_actual, None);
     }
 
     #[test]
@@ -484,6 +513,7 @@ mod tests {
             channel_name: "紡木こかげ".into(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         };
         assert_eq!(named.readable_name().as_deref(), Some("紡木こかげ"));
         let raw = LiveObservation {
@@ -492,6 +522,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         };
         assert_eq!(raw.readable_name(), None);
         let twitch = LiveObservation {
@@ -500,6 +531,7 @@ mod tests {
             channel_name: "夢野あかり".into(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         };
         assert_eq!(twitch.readable_name().as_deref(), Some("夢野あかり"));
     }
@@ -738,6 +770,7 @@ mod tests {
             channel_name: String::new(),
             title: Some("yt title".into()),
             thumbnail: None,
+            start_actual: None,
         };
         let twitch = live("tw title")[0].clone();
         let both = vec![youtube.clone(), twitch.clone(), youtube.clone()];
@@ -824,6 +857,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         }];
         assert!(
             feed(
@@ -1036,6 +1070,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         }];
         for queued_key in [first[0].dedup_key(), "stream.live:twitch:somelogin".into()] {
             assert!(lw
@@ -1083,6 +1118,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         }];
         let mut lw = LiveWatch::default();
         assert!(lw
@@ -1226,6 +1262,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         }];
         assert!(LiveWatch::default()
             .channel_live(
@@ -1245,6 +1282,7 @@ mod tests {
             channel_name: String::new(),
             title: None,
             thumbnail: None,
+            start_actual: None,
         }];
         let events = LiveWatch::default().channel_live(
             1_000,
@@ -1264,7 +1302,22 @@ mod tests {
     fn statuses_map_to_observations() {
         let status = StatusData {
             bilibili: Default::default(),
-            youtube: None,
+            youtube: Some(crate::webui::state::YtStatus {
+                is_live: true,
+                enable_monitor: true,
+                warning_held: false,
+                title: Some("歌枠".into()),
+                topic: None,
+                thumbnail: None,
+                channel_name: "主频道".into(),
+                channel_id: "UCwatched".into(),
+                quality: "best".into(),
+                area_id: 0,
+                area_name: String::new(),
+                crop_enabled: false,
+                ffmpeg_cache_enabled: false,
+                ffmpeg_cache_latency_secs: 0,
+            }),
             twitch: Some(crate::webui::state::TwStatus {
                 is_live: true,
                 enable_monitor: true,
@@ -1287,6 +1340,10 @@ mod tests {
         let obs = observations(&status);
         assert_eq!(obs.len(), 1);
         assert_eq!(obs[0].ident(), "twitch:somelogin");
+        assert!(
+            obs.iter().all(|row| row.platform != "youtube"),
+            "YouTube go-live waits for actualStartTime on the watch index"
+        );
     }
 
     #[test]

@@ -321,12 +321,17 @@ fn observation(item: crate::plugins::stream_item::StreamItem) -> Option<LiveObse
     if channel_id.is_empty() {
         return None;
     }
+    // Holodex marks a scheduled stream `live` when the clock hits the
+    // planned start. YouTube `actualStartTime` is the real go-live; without
+    // it this is not an opening, so the later actual start stays one notice.
+    let start_actual = super::live::actual_start(&item.start_actual)?;
     Some(LiveObservation {
         platform: "youtube".to_string(),
         channel_id,
         channel_name: item.channel.name.trim().to_string(),
         title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
         thumbnail: youtube_cover(&item),
+        start_actual: Some(start_actual),
     })
 }
 
@@ -358,6 +363,7 @@ fn twitch_overlay_rows(logins: &[String]) -> Vec<LiveObservation> {
                 channel_name: item.channel.name.trim().to_string(),
                 title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
                 thumbnail: item.thumbnail.filter(|url| !url.trim().is_empty()),
+                start_actual: super::live::actual_start(&item.start_actual),
             })
         })
         .collect()
@@ -385,6 +391,7 @@ fn niconico_overlay_rows(pairs: &[(String, String)]) -> Vec<LiveObservation> {
                 channel_name: item.channel.name.trim().to_string(),
                 title: Some(item.title.trim().to_string()).filter(|title| !title.is_empty()),
                 thumbnail: item.thumbnail.filter(|url| !url.trim().is_empty()),
+                start_actual: super::live::actual_start(&item.start_actual),
             })
         })
         .collect()
@@ -423,6 +430,7 @@ mod tests {
             channel_name: "被关注的频道".into(),
             title: Some("【歌枠】".into()),
             thumbnail: None,
+            start_actual: None,
         }
     }
 
@@ -439,7 +447,7 @@ mod tests {
             available_at: None,
             status: "live".into(),
             start_scheduled: None,
-            start_actual: None,
+            start_actual: Some("2026-10-26T13:05:00Z".into()),
             live_viewers: None,
             channel: crate::plugins::stream_item::StreamChannel {
                 id: "UCa".into(),
@@ -451,6 +459,21 @@ mod tests {
             placeholder_type: None,
             yt_confirmed: false,
         }
+    }
+
+    #[test]
+    fn a_holodex_live_without_actual_start_is_not_a_go_live() {
+        let mut premature = holodex_item("fixture0001", None);
+        premature.start_actual = None;
+        assert!(
+            observation(premature).is_none(),
+            "Holodex flipping a schedule to live is not the opening"
+        );
+        let started = observation(holodex_item("fixture0001", None)).expect("actual start");
+        assert_eq!(
+            started.start_actual.as_deref(),
+            Some("2026-10-26T13:05:00Z")
+        );
     }
 
     #[test]

@@ -86,6 +86,24 @@ fn is_group_query(content: &str) -> bool {
     commands::parse_query(content)
 }
 
+/// 系统日志 pair for the private `X 开播了` notice. Group fan-out logs in
+/// `group_send` after its own HTTP attempt.
+fn log_watch_live_delivered(item: &OutItem) {
+    if item.kind != EventKind::StreamLive {
+        return;
+    }
+    let Some(name) = item
+        .extra
+        .live
+        .as_ref()
+        .map(|live| live.name.as_str())
+        .filter(|name| !name.is_empty())
+    else {
+        return;
+    };
+    tracing::info!("QQ 开播通知已送达：{}", crate::logging::safe_text(name, 40));
+}
+
 #[derive(Debug, Default)]
 struct GroupQuery {
     window_start: u64,
@@ -1346,7 +1364,8 @@ impl Worker {
         let outcome = match tokio::time::timeout(Duration::from_secs(SEND_CAP_SECS), async {
             rendered.cover =
                 group_send::fetch_image(&self.http, live_cover_url(&batch), group_send::COVER_MAX)
-                    .await;
+                    .await
+                    .map(super::qq::card::prepare_live_cover);
             self.send(&rendered, now).await
         })
         .await
@@ -1370,6 +1389,7 @@ impl Worker {
                                     self.ledger.record_notified(key, now);
                                 }
                             }
+                            log_watch_live_delivered(item);
                         }
                         ItemKind::Resolved { .. } => self.ledger.record_resolved(&item.key, now),
                         _ => {}
@@ -1626,13 +1646,15 @@ impl Worker {
             (can_send && self.cfg.group_watch.enabled).then_some(self.group_channels.as_slice()),
         );
         let mut seen = seen.to_vec();
-        let known: HashSet<String> = seen.iter().map(|obs| obs.ident()).collect();
-        seen.extend(
-            self.watch_index
-                .observations(now)
-                .into_iter()
-                .filter(|obs| !known.contains(&obs.ident())),
-        );
+        for obs in self.watch_index.observations(now) {
+            match seen.iter_mut().find(|row| row.ident() == obs.ident()) {
+                Some(existing) if existing.start_actual.is_none() && obs.start_actual.is_some() => {
+                    *existing = obs;
+                }
+                Some(_) => {}
+                None => seen.push(obs),
+            }
+        }
         self.live_now = seen.clone();
         let allowed: HashSet<String> = self
             .watch_channels
@@ -1686,20 +1708,21 @@ impl Worker {
 
     /// Fan the opening notices out to every checked group. Marks and quota
     /// are recorded here, before the task runs, so a failed send is not
-    /// retried in a loop; the send itself never blocks this tick.
+    /// retried every tick. The spawn retries 40034100 / 5xx / network inside
+    /// itself (and waits 2 s between groups) without blocking this tick.
     fn announce_groups(&mut self, now: u64, seen: &[live::LiveObservation]) {
-        let groups: Vec<(u32, String)> = self
+        let groups: Vec<(u32, String, String)> = self
             .roster
-            .targets()
+            .live_targets()
             .into_iter()
-            .map(|(local_id, openid)| (local_id, openid.to_string()))
+            .map(|(local_id, openid, label)| (local_id, openid.to_string(), label))
             .collect();
         if groups.is_empty() || self.group_channels.is_empty() || self.secret.is_none() {
             return;
         }
         let refs: Vec<(u32, &str)> = groups
             .iter()
-            .map(|(local_id, openid)| (*local_id, openid.as_str()))
+            .map(|(local_id, openid, _)| (*local_id, openid.as_str()))
             .collect();
         let tick = self.group_live.group_live(
             now,
@@ -1713,29 +1736,31 @@ impl Worker {
         if tick.resolved {
             self.dirty = true;
         }
-        let mut pending: Vec<(String, group_send::LiveNotice)> = Vec::new();
+        let mut pending: Vec<(group_send::GroupTarget, group_send::LiveNotice)> = Vec::new();
         for (local_id, key, info) in tick.events {
+            let Some((_, openid, label)) = groups.iter().find(|(id, _, _)| *id == local_id) else {
+                continue;
+            };
             if !self.ledger.active_budget_left(now) || self.ledger.modes.active_unavailable(now) {
+                // Not marked: the next tick retries when the budget returns.
+                // Do not WARN here — this loop runs every wake.
                 tracing::debug!("QQ 群开播通知额度不足，其余群本轮不再发送");
                 break;
             }
-            let Some(openid) = groups
-                .iter()
-                .find(|(id, _)| *id == local_id)
-                .map(|(_, openid)| openid.clone())
-            else {
-                continue;
-            };
             self.ledger.record_notified(&key, now);
             self.ledger.record_active(now);
             self.dirty = true;
             pending.push((
-                openid,
+                group_send::GroupTarget {
+                    openid: openid.clone(),
+                    label: label.clone(),
+                },
                 group_send::LiveNotice {
                     name: info.name,
                     platforms: info.platforms,
                     title: info.title,
                     thumbnail: info.thumbnail,
+                    start_actual: info.start_actual,
                 },
             ));
         }
@@ -1746,17 +1771,19 @@ impl Worker {
             return;
         };
         tokio::spawn(async move {
-            let mut notices: Vec<(group_send::LiveNotice, Vec<String>)> = Vec::new();
-            for (openid, notice) in pending {
+            let mut notices: Vec<(group_send::LiveNotice, Vec<group_send::GroupTarget>)> =
+                Vec::new();
+            for (target, notice) in pending {
                 match notices
                     .iter_mut()
                     .find(|(queued, _)| queued.name == notice.name)
                 {
-                    Some((_, targets)) => targets.push(openid),
-                    None => notices.push((notice, vec![openid])),
+                    Some((_, targets)) => targets.push(target),
+                    None => notices.push((notice, vec![target])),
                 }
             }
-            for (notice, targets) in notices {
+            for (index, (notice, targets)) in notices.into_iter().enumerate() {
+                group_send::wait_group_gap(index).await;
                 group_send::send_live(&sender, &targets, notice).await;
             }
         });

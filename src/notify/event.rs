@@ -101,6 +101,9 @@ pub struct LiveInfo {
     /// as `msg_type=7`; markdown style can also embed the URL. Empty when the
     /// platform gave no cover (or the source is not live).
     pub thumbnail: Option<String>,
+    /// YouTube `actualStartTime` (or Twitch/Niconico equivalent). Holodex
+    /// flipping a schedule to `live` at the planned time does not set this.
+    pub start_actual: Option<String>,
     /// The episode's channel and per-account marks, written only after delivery.
     pub episode_keys: Vec<String>,
 }

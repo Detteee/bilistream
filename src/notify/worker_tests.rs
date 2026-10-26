@@ -1052,6 +1052,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         channel_name: String::new(),
         title: Some("【歌枠】".into()),
         thumbnail: None,
+        start_actual: Some("2020-01-02T04:05:00Z".into()),
     }];
     worker.channel_live(now, &seen);
     let mut linked = seen.clone();
@@ -1061,6 +1062,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         channel_name: String::new(),
         title: Some("同场直播".into()),
         thumbnail: None,
+        start_actual: None,
     });
     worker.channel_live(now + 5, &linked);
     assert_eq!(worker.tracker.queued(), 1);
@@ -1073,6 +1075,7 @@ async fn watched_channel_going_live_sends_one_green_notice() {
         content.contains("YouTube、Twitch"),
         "send-time sources: {content}"
     );
+    assert!(content.contains("开播时间：2020-01-02 12:05"), "{content}");
     assert!(messages[0].1.get("is_wakeup").is_none());
     // Still live on the next wakes: no second notice.
     for t in [30, 60, 90] {
@@ -1145,6 +1148,7 @@ async fn a_new_sender_does_not_reannounce_a_stream_the_old_sender_delivered() {
         channel_name: String::new(),
         title: Some("【 League of Legends 】ITNEXTスクリム！".into()),
         thumbnail: None,
+        start_actual: None,
     }];
     linked.push(crate::notify::live::LiveObservation {
         platform: "twitch".into(),
@@ -1152,6 +1156,7 @@ async fn a_new_sender_does_not_reannounce_a_stream_the_old_sender_delivered() {
         channel_name: String::new(),
         title: None,
         thumbnail: None,
+        start_actual: None,
     });
     worker.channel_live(now + 3_645, &linked);
     worker.deliver(now + 3_656, &single_node()).await;
@@ -1196,6 +1201,7 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
             channel_name: "主频道".into(),
             title: Some("【歌枠】".into()),
             thumbnail: None,
+            start_actual: None,
         }],
     );
     worker.channel_live(now, &[]);
@@ -1248,6 +1254,7 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
             channel_name: "主频道".into(),
             title: Some("【歌枠】".into()),
             thumbnail: None,
+            start_actual: None,
         }],
     );
     worker.channel_live(now, &[]);
@@ -1330,6 +1337,7 @@ async fn watched_channel_without_relay_reports_live_from_the_twitch_cache() {
             channel_name: "主频道".into(),
             title: Some("【歌枠】".into()),
             thumbnail: None,
+            start_actual: None,
         }],
     );
     worker.channel_live(now + 5, &[]);
@@ -1445,6 +1453,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         channel_name: String::new(),
         title: None,
         thumbnail: None,
+        start_actual: None,
     }];
     worker.tracker.on_event(
         AlertEvent::new(EventKind::StreamLive, Phase::Fire, "manual", now)
@@ -1467,6 +1476,7 @@ fn only_configured_entries_are_live_and_peer_delivery_discards_their_pending_not
         channel_name: String::new(),
         title: None,
         thumbnail: None,
+        start_actual: None,
     }];
     worker.channel_live(now, &seen);
     assert_eq!(worker.tracker.queued(), 1);
