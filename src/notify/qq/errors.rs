@@ -1,4 +1,9 @@
 //! QQ OpenAPI error classification (design §7, research §2–§3).
+//!
+//! One table answers three questions — what a wire code means, which class of
+//! handling it needs, and what to say about it — so a code can never be
+//! classified one way and described another. Rows are sorted by code; the
+//! tests hold both the order and the labels.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorClass {
@@ -16,6 +21,75 @@ pub enum ErrorClass {
     ContentRejected,
     /// Downgrade markdown to plain text and remember it.
     Markdown,
+}
+
+/// One wire code: what it means, how to react, and what to tell the operator.
+pub struct Row {
+    pub code: i64,
+    pub class: ErrorClass,
+    pub label: &'static str,
+}
+
+const fn row(code: i64, class: ErrorClass, label: &'static str) -> Row {
+    Row { code, class, label }
+}
+
+/// Sorted by code: `describe_label` binary-searches it.
+pub const ROWS: &[Row] = &[
+    row(10004, ErrorClass::Undeliverable, "机器人不存在"),
+    row(11241, ErrorClass::NeedsReauth, "令牌无效"),
+    // costs nothing, so reauth first (it retries once anyway).
+    row(11242, ErrorClass::NeedsReauth, "令牌无效"),
+    row(11243, ErrorClass::NeedsReauth, "令牌无效"),
+    row(11251, ErrorClass::NeedsReauth, "令牌无效"),
+    row(11252, ErrorClass::Transient, "获取令牌失败"),
+    row(11253, ErrorClass::Undeliverable, "接口无权限"),
+    row(11254, ErrorClass::Undeliverable, "接口无权限"),
+    row(11263, ErrorClass::Transient, "网关暂时异常"),
+    row(11265, ErrorClass::Undeliverable, "机器人已封禁"),
+    row(22006, ErrorClass::ContentRejected, "富媒体内容被拒绝"),
+    row(50056, ErrorClass::Markdown, "无 Markdown 权限"),
+    // Not a delivery problem: the token endpoint is being asked too often.
+    row(100001, ErrorClass::RateLimited, "获取令牌过于频繁"),
+    row(
+        100007,
+        ErrorClass::Undeliverable,
+        "AppID 无效或机器人已封禁",
+    ),
+    row(100016, ErrorClass::Undeliverable, "AppID 或 AppSecret 无效"),
+    row(304003, ErrorClass::ContentRejected, "消息含未报备链接"),
+    row(304103, ErrorClass::ModeUnavailable, "被动回复窗口已过期"),
+    row(40034005, ErrorClass::ModeUnavailable, "被动回复窗口已过期"),
+    row(40034006, ErrorClass::ContentRejected, "消息内容违规"),
+    row(40034100, ErrorClass::RateLimited, "主动消息频率超限"),
+    row(40034101, ErrorClass::Undeliverable, "机器人不是群成员"),
+    // The day's quota is gone: another mode will not help today.
+    // Active-only refusal: the passive window is a different door, so the
+    // caller still gets its fallback. Astra treats this as terminal; here it
+    // is not, because our fallback is the reply that was already available.
+    row(40034105, ErrorClass::ModeUnavailable, "主动消息无权限"),
+    row(40034122, ErrorClass::ModeUnavailable, "唤醒推送额度已用完"),
+    row(40034123, ErrorClass::ModeUnavailable, "唤醒推送额度已用完"),
+    row(40034127, ErrorClass::Markdown, "无 Markdown 权限"),
+    row(40034128, ErrorClass::ModeUnavailable, "被动回复窗口已过期"),
+    row(40054003, ErrorClass::Undeliverable, "机器人不是群成员"),
+    row(40054004, ErrorClass::Undeliverable, "管理员尚未添加机器人"),
+    row(40054007, ErrorClass::ContentRejected, "消息内容违规"),
+    row(
+        40054013,
+        ErrorClass::Undeliverable,
+        "管理员已关闭「允许主动发送」",
+    ),
+    row(40054016, ErrorClass::Undeliverable, "机器人离线"),
+    row(40054018, ErrorClass::ContentRejected, "消息内容违规"),
+    row(50055001, ErrorClass::Transient, "服务暂时不可用"),
+    row(50055002, ErrorClass::Transient, "服务暂时不可用"),
+];
+
+fn find(code: i64) -> Option<&'static Row> {
+    ROWS.binary_search_by_key(&code, |row| row.code)
+        .ok()
+        .map(|index| &ROWS[index])
 }
 
 /// Classify by business code first (QQ often answers HTTP 200/4xx with a code
@@ -36,51 +110,20 @@ pub fn classify(http_status: u16, code: Option<i64>) -> ErrorClass {
 }
 
 pub fn classify_code(code: i64) -> Option<ErrorClass> {
-    use ErrorClass::*;
-    Some(match code {
-        11241 | 11243 | 11251 => NeedsReauth,
-        // 11242 is listed both as a token problem and as transient; a refetch
-        // costs nothing, so reauth first (it retries once anyway).
-        11242 => NeedsReauth,
-        50055001 | 50055002 | 100001 | 11252 | 11263 => Transient,
-        40034100 => RateLimited,
-        40034105 | 40034122 | 40034123 | 40034128 | 40034005 | 304103 => ModeUnavailable,
-        40034101 | 40054003 | 40054004 | 40054013 | 40054016 | 11253 | 11254 | 11265 | 100007
-        | 100016 | 10004 => Undeliverable,
-        40034006 | 40054007 | 40054018 | 304003 | 22006 => ContentRejected,
-        40034127 | 50056 => Markdown,
-        _ => return None,
-    })
+    find(code).map(|row| row.class)
 }
 
 /// Operator wording without a wire-code suffix. System-log records use this
 /// plus a full-width aside; panel/status copy still goes through `describe`.
 pub fn describe_label(code: Option<i64>, http_status: u16) -> &'static str {
-    match code {
-        Some(100016) => "AppID 或 AppSecret 无效",
-        Some(100007) => "AppID 无效或机器人已封禁",
-        Some(10004) => "机器人不存在",
-        Some(100001) => "获取令牌过于频繁",
-        Some(40034100) => "主动消息频率超限",
-        Some(40034101) | Some(40054003) => "机器人不是群成员",
-        Some(40034105) => "主动消息无权限",
-        Some(40034122) | Some(40034123) => "唤醒推送额度已用完",
-        Some(40034128) | Some(40034005) | Some(304103) => "被动回复窗口已过期",
-        Some(40054004) => "管理员尚未添加机器人",
-        Some(40054013) => "管理员已关闭「允许主动发送」",
-        Some(40054016) => "机器人离线",
-        Some(11253) | Some(11254) => "接口无权限",
-        Some(11265) => "机器人已封禁",
-        Some(304003) => "消息含未报备链接",
-        Some(40034006) => "消息内容违规",
-        Some(40034127) | Some(50056) => "无 Markdown 权限",
-        Some(11241) | Some(11242) | Some(11243) => "令牌无效",
-        _ => match http_status {
-            0 => "网络错误",
-            401 => "鉴权失败",
-            429 => "请求过多",
-            _ => "发送失败",
-        },
+    if let Some(row) = code.and_then(find) {
+        return row.label;
+    }
+    match http_status {
+        0 => "网络错误",
+        401 => "鉴权失败",
+        429 => "请求过多",
+        _ => "发送失败",
     }
 }
 
@@ -99,35 +142,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_design_code_has_its_class() {
-        use ErrorClass::*;
-        let table: &[(&[i64], ErrorClass)] = &[
-            (&[11241, 11242, 11243, 11251], NeedsReauth),
-            (&[50055001, 50055002, 100001, 11252, 11263], Transient),
-            (&[40034100], RateLimited),
-            (
-                &[40034105, 40034122, 40034123, 40034128, 40034005, 304103],
-                ModeUnavailable,
-            ),
-            (
-                &[
-                    40034101, 40054003, 40054004, 40054013, 40054016, 11253, 11254, 11265, 100007,
-                    100016, 10004,
-                ],
-                Undeliverable,
-            ),
-            (
-                &[40034006, 40054007, 40054018, 304003, 22006],
-                ContentRejected,
-            ),
-            (&[40034127, 50056], Markdown),
-        ];
-        for (codes, class) in table {
-            for code in *codes {
-                assert_eq!(classify(200, Some(*code)), *class, "code {code}");
-                assert!(!describe(Some(*code), 200).is_empty());
-            }
+    fn the_table_is_sorted_and_codes_are_unique() {
+        for pair in ROWS.windows(2) {
+            assert!(
+                pair[0].code < pair[1].code,
+                "码表没按升序排：{} 在 {} 前面",
+                pair[0].code,
+                pair[1].code
+            );
         }
+    }
+
+    #[test]
+    fn every_row_answers_all_three_questions() {
+        for row in ROWS {
+            assert!(!row.label.trim().is_empty(), "码 {} 没有说明", row.code);
+            assert_eq!(
+                classify(200, Some(row.code)),
+                row.class,
+                "码 {} 的分类与表不一致",
+                row.code
+            );
+            assert_eq!(
+                describe_label(Some(row.code), 200),
+                row.label,
+                "码 {} 的说明与表不一致",
+                row.code
+            );
+            assert!(describe(Some(row.code), 200).starts_with(row.label));
+        }
+    }
+
+    #[test]
+    fn the_codes_the_plan_called_out_are_fixed() {
+        // Active-only refusals keep their fallback: the passive window is a
+        // different door, so these must not be terminal.
+        for code in [40034105, 40034122, 40034123] {
+            assert_eq!(
+                classify(200, Some(code)),
+                ErrorClass::ModeUnavailable,
+                "码 {code} 应当还能换一种发法"
+            );
+        }
+        // The token endpoint is a throttle, not a transient blip.
+        assert_eq!(classify(200, Some(100001)), ErrorClass::RateLimited);
     }
 
     #[test]
@@ -147,5 +205,6 @@ mod tests {
         );
         assert_eq!(describe_label(Some(40034100), 429), "主动消息频率超限");
         assert_eq!(describe_label(Some(40034101), 400), "机器人不是群成员");
+        assert_eq!(describe_label(Some(1), 500), "发送失败");
     }
 }
