@@ -137,9 +137,10 @@ fn answer(text: &str) -> Value {
     json!({"choices": [{"message": {"content": text}}]})
 }
 
-fn catalog() -> crate::notify::config::Catalog {
-    crate::notify::config::Catalog {
-        display_name: "中转".into(),
+fn catalog() -> crate::notify::config::Provider {
+    crate::notify::config::Provider {
+        id: "p1".into(),
+        name: "提供商".into(),
         protocol: crate::notify::config::Protocol::ChatCompletions,
         auth: crate::notify::config::Auth::Auto,
         thinking_format: crate::notify::config::ThinkingFormat::Auto,
@@ -163,11 +164,11 @@ fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
     // Distillation would add a background relay call and blur the counts.
     cfg.llm.episodic = false;
     cfg.llm.model = "m-1".into();
-    cfg.llm.catalogs = vec![catalog()];
+    cfg.llm.providers = vec![catalog()];
     store::save_config(store, &cfg, revision).unwrap();
     store::save_llm_providers(
         store,
-        vec![LlmProvider::new(relay.base(), "test-key")],
+        vec![LlmProvider::new("p1", relay.base(), "test-key")],
         None,
     )
     .unwrap();

@@ -1,45 +1,71 @@
-// 群助手面板：纯函数 + 假 DOM。不连网、不启动浏览器。
-// 重点守三条线：Key 永不回填/回显、provider 三态 payload、记忆按群分组。
+// 群助手面板：提供商卡片、模型目录、情景记忆、人格卡与名册联动。
+// 纯 DOM/纯函数测试，不连网；只验证面板契约，不启动浏览器。
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import test from 'node:test';
 
-// notify-llm.js -> dom.js -> dialog.js 在模块顶层就注册 document 事件；
-// 测试进程没有浏览器，先给一个最小 stub 再动态 import。
+// dom.js -> dialog.js 在模块顶层就会登记 document 监听，必须先给一个桩。
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
 const {
-  LLM_MAX_PERSONAS,
+  LLM_MAX_EFFORTS,
+  LLM_MAX_MODELS,
+  LLM_MAX_PIN_BYTES,
   LLM_MAX_PINS,
+  LLM_MAX_PROVIDERS,
   LLM_PRESETS,
-  LLM_SWITCHES,
+  NEW_PROVIDER_ID,
   assistantUpdate,
-  baseUrlProblem,
-  catalogPayload,
-  llmElements,
   llmPatch,
   llmPatchMatches,
+  llmElements,
   llmView,
   memoryDeletePath,
   memoryGroups,
+  modelsMeta,
+  normalizeProvider,
   parsePins,
   personaCopyDraft,
   personaErrorMessage,
+  personaSaveBody,
   personaTableAfterDelete,
   personaViewFromResponse,
   pinStats,
   pinsProblem,
-  relayPayload,
+  providerEditor,
+  providerErrorMessage,
+  providerFromResponse,
+  providerKey,
+  providerLabel,
+  providerPayload,
+  providerPreset,
+  providersPayload,
+  providerTableAfterDelete,
   renderLlmInto,
-  showPersonaError,
-  submitPersonaTable,
-  validatePersonaCards,
+  validateLlmPatch,
+  validateProviders,
 } = await import('../src/js/notify-llm.js');
 
+const IDS = [
+  'notify-llm', 'notify-llm-state-badge', 'notify-llm-summary', 'notify-llm-enabled',
+  'notify-llm-switches', 'notify-llm-provider-list', 'notify-llm-provider-count',
+  'notify-llm-provider-empty', 'notify-llm-provider-add', 'notify-llm-provider-result',
+  'notify-llm-provider-error', 'notify-llm-model', 'notify-llm-pins', 'notify-llm-pins-count',
+  'notify-llm-config-dirty', 'notify-llm-config-result', 'notify-llm-config-error',
+  'notify-llm-save-config', 'notify-llm-memory-groups', 'notify-llm-memory-count',
+  'notify-llm-memory-empty', 'notify-llm-memory-clear', 'notify-llm-memory-error',
+  'notify-llm-persona-default', 'notify-llm-persona-list', 'notify-llm-persona-count',
+  'notify-llm-persona-empty', 'notify-llm-persona-editor-title', 'notify-llm-persona-name',
+  'notify-llm-persona-content', 'notify-llm-persona-save', 'notify-llm-persona-cancel',
+  'notify-llm-persona-new', 'notify-llm-persona-copy', 'notify-llm-persona-save-default',
+  'notify-llm-persona-reload', 'notify-llm-persona-dirty', 'notify-llm-persona-result',
+  'notify-llm-persona-error',
+];
+
 class FakeElement {
-  constructor(tagName, id = '') {
+  constructor(tagName) {
     this.tagName = String(tagName).toUpperCase();
-    this.id = id;
+    this.id = '';
     this.children = [];
     this.dataset = {};
     this.attributes = new Map();
@@ -55,128 +81,111 @@ class FakeElement {
     this.title = '';
     this.selected = false;
     this.spellcheck = true;
-  }
-
-  get textContent() {
-    return this._text + this.children.map(child => child?.textContent ?? '').join('');
-  }
-
-  set textContent(value) {
-    this._text = String(value ?? '');
-    this.children = [];
+    this.open = false;
+    this.maxLength = 0;
+    this.min = '';
+    this.max = '';
+    this.inputMode = '';
+    this.autocomplete = '';
   }
 
   append(...nodes) {
-    this.children.push(...nodes);
+    for (const node of nodes) {
+      if (node !== null && node !== undefined) this.children.push(node);
+    }
   }
 
   replaceChildren(...nodes) {
-    this._text = '';
-    this.children = [...nodes];
+    this.children = [];
+    this.append(...nodes);
   }
 
-  setAttribute(name, value) {
-    this.attributes.set(name, String(value));
+  setAttribute(name, value) { this.attributes.set(String(name), String(value)); }
+  getAttribute(name) { return this.attributes.has(String(name)) ? this.attributes.get(String(name)) : null; }
+  removeAttribute(name) { this.attributes.delete(String(name)); }
+  addEventListener(type, listener) { this.listeners.set(String(type), listener); }
+  focus() {}
+
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this.children.map(child => child.textContent ?? '').join('');
   }
 
-  getAttribute(name) {
-    return this.attributes.has(name) ? this.attributes.get(name) : null;
-  }
-
-  removeAttribute(name) {
-    this.attributes.delete(name);
-  }
-
-  addEventListener(type, listener) {
-    const list = this.listeners.get(type) || [];
-    list.push(listener);
-    this.listeners.set(type, list);
+  set textContent(value) {
+    this._text = String(value);
+    this.children = [];
   }
 }
 
 function makeDocument() {
   const nodes = new Map();
   const doc = {
-    createElement(tag) {
-      return new FakeElement(tag);
-    },
-    getElementById(id) {
-      return nodes.get(id) || null;
-    },
-    register(id) {
-      const node = new FakeElement('div', id);
-      nodes.set(id, node);
-      return node;
-    },
+    createElement(tag) { return new FakeElement(tag); },
+    createTextNode(text) { return { textContent: String(text), text: true }; },
+    getElementById(id) { return nodes.get(id) || null; },
   };
-  for (const id of Object.values({
-    panel: 'notify-llm',
-    badge: 'notify-llm-state-badge',
-    summary: 'notify-llm-summary',
-    enabled: 'notify-llm-enabled',
-    switches: 'notify-llm-switches',
-    presets: 'notify-llm-presets',
-    relays: 'notify-llm-relays',
-    relayCount: 'notify-llm-relay-count',
-    addRow: 'notify-llm-add-row',
-    saveKeys: 'notify-llm-save-keys',
-    keyResult: 'notify-llm-key-result',
-    relayError: 'notify-llm-relay-error',
-    model: 'notify-llm-model',
-    pins: 'notify-llm-pins',
-    pinsCount: 'notify-llm-pins-count',
-    configDirty: 'notify-llm-config-dirty',
-    configResult: 'notify-llm-config-result',
-    configError: 'notify-llm-config-error',
-    saveConfig: 'notify-llm-save-config',
-    memoryGroups: 'notify-llm-memory-groups',
-    memoryCount: 'notify-llm-memory-count',
-    memoryEmpty: 'notify-llm-memory-empty',
-    memoryClear: 'notify-llm-memory-clear',
-    memoryError: 'notify-llm-memory-error',
-    personaDefault: 'notify-llm-persona-default',
-    personaList: 'notify-llm-persona-list',
-    personaCount: 'notify-llm-persona-count',
-    personaEmpty: 'notify-llm-persona-empty',
-    personaEditorTitle: 'notify-llm-persona-editor-title',
-    personaName: 'notify-llm-persona-name',
-    personaContent: 'notify-llm-persona-content',
-    personaSave: 'notify-llm-persona-save',
-    personaCancel: 'notify-llm-persona-cancel',
-    personaNew: 'notify-llm-persona-new',
-    personaCopy: 'notify-llm-persona-copy',
-    personaSaveDefault: 'notify-llm-persona-save-default',
-    personaReload: 'notify-llm-persona-reload',
-    personaDirty: 'notify-llm-persona-dirty',
-    personaResult: 'notify-llm-persona-result',
-    personaError: 'notify-llm-persona-error',
-  })) {
-    doc.register(id);
-  }
+  for (const id of IDS) nodes.set(id, new FakeElement(id === 'notify-llm-pins' ? 'textarea' : 'div'));
+  nodes.get('notify-llm-enabled').type = 'checkbox';
+  nodes.get('notify-llm-model').tagName = 'SELECT';
   return doc;
 }
 
-function collect(node, out = new Map()) {
-  if (!node) return out;
-  if (node.id) out.set(node.id, node);
-  for (const child of node.children || []) collect(child, out);
+function collect(root, out = []) {
+  if (!root || typeof root !== 'object') return out;
+  if (root.id) out.push(root);
+  if (Array.isArray(root.children)) for (const child of root.children) collect(child, out);
   return out;
 }
 
-function pageText(els) {
-  return [
-    els.summary,
-    els.switches,
-    els.presets,
-    els.relays,
-    els.model,
-    els.pins,
-    els.memoryGroups,
-    els.memoryCount,
-  ].map(node => node?.textContent ?? '').join('\n');
+function byId(doc, id) {
+  const found = collect(doc).find(node => node.id === id);
+  assert.ok(found, `missing element #${id}`);
+  return found;
 }
 
-function notifyData({ llm = {}, providers = [], memory = [] } = {}) {
+function findByClass(root, className) {
+  const out = [];
+  const walk = node => {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.className === 'string' && node.className.split(/\s+/).includes(className)) out.push(node);
+    if (Array.isArray(node.children)) for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+function pageText(root) {
+  return root?.textContent ?? '';
+}
+
+function provider(overrides = {}) {
+  return {
+    id: 'p1',
+    name: '我的中转',
+    base_url: 'https://relay.example/v1',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'auto',
+    set: false,
+    models: [],
+    ...overrides,
+  };
+}
+
+function model(overrides = {}) {
+  return {
+    id: 'm-1',
+    name: '模型一',
+    vision: false,
+    context_window: 8192,
+    max_tokens: 128,
+    reasoning: '',
+    efforts: [],
+    ...overrides,
+  };
+}
+
+function notifyData({ providers = [], memory = [], selection = '', llm = {} } = {}) {
   return {
     revision: 11,
     secret_revision: 4,
@@ -187,15 +196,15 @@ function notifyData({ llm = {}, providers = [], memory = [] } = {}) {
         members: true,
         auto: false,
         direct: true,
-        knowledge: false,
+        knowledge: true,
         stickers: true,
         model: '',
         pins: [],
-        catalogs: [],
+        providers,
         ...llm,
       },
     },
-    llm: { providers, memory },
+    llm: { memory, selection },
   };
 }
 
@@ -206,490 +215,345 @@ function render(data) {
   return { doc, els };
 }
 
-test('中转行的占位符只看 set，页面不回显 Key / base_url', () => {
-  const catalogs = [
-    {
-      display_name: '中转一',
-      protocol: 'chat_completions',
-      auth: 'bearer',
-      thinking_format: 'auto',
-      // 这两个字段是「后端不该给」的诱饵：即使误传也不能渲染出来。
-      base_url: 'https://secret.example/v1',
-      api_key: 'sk-LEAK-123',
-      models: [{ id: 'm-1', name: '模型', vision: false, context_window: 8192, max_tokens: 128, reasoning: '', efforts: [] }],
-    },
-    { display_name: '', protocol: 'responses', auth: 'x-api-key', thinking_format: 'anthropic', models: [] },
+test('提供商空态显示 0 / 8 与添加入口，不渲染卡片', () => {
+  const { els } = render(notifyData({ providers: [] }));
+  assert.equal(els.providerCount.textContent, `0 / ${LLM_MAX_PROVIDERS}`);
+  assert.equal(els.providerEmpty.hidden, false);
+  assert.equal(findByClass(els.providerList, 'notify-llm-provider-card').length, 0);
+  assert.equal(els.providerAdd.disabled, false);
+});
+
+test('提供商卡片只由 set 决定密钥圆点，折叠态不显示 Key 或地址', () => {
+  const preset = LLM_PRESETS.find(item => item.key === 'deepseek');
+  const providers = [
+    provider({ id: 'p1', name: preset.label, base_url: preset.base_url, set: true, models: [model({ id: 'deepseek-flash' })] }),
+    provider({ id: 'p2', name: '我的中转', base_url: 'https://relay.example/v1', set: false }),
   ];
-  const { doc, els } = render(notifyData({
-    llm: { catalogs },
-    providers: [
-      { index: 0, set: true, base_url: 'https://secret.example/v1', api_key: 'sk-LEAK-123' },
-      { index: 1, set: false, base_url: 'https://secret.example/v1', api_key: 'sk-LEAK-123' },
-    ],
-  }));
-  const nodes = collect(els.relays);
-  const key0 = nodes.get('notify-llm-key-0');
-  const key1 = nodes.get('notify-llm-key-1');
-  assert.equal(key0.placeholder, '已保存');
-  assert.equal(key1.placeholder, '未设置');
-  assert.equal(key0.value, '');
-  assert.equal(key1.value, '');
-  assert.equal(key0.type, 'password');
-  assert.equal(nodes.get('notify-llm-base-0').value, '');
-  assert.equal(nodes.get('notify-llm-base-1').value, '');
+  const { els } = render(notifyData({ providers }));
 
-  const text = pageText(els);
-  assert.ok(!text.includes('sk-LEAK-123'), '页面文本不得出现 API Key');
-  assert.ok(!text.includes('https://secret.example'), '页面文本不得出现 base_url');
-  assert.equal(nodes.get('notify-llm-display-0').value, '中转一');
-  assert.equal(nodes.get('notify-llm-set-0').textContent, '已保存 Key');
-  assert.equal(doc.getElementById('notify-llm-state-badge').textContent, '已启用');
+  assert.equal(els.providerCount.textContent, `2 / ${LLM_MAX_PROVIDERS}`);
+  assert.equal(els.providerEmpty.hidden, true);
+  const cards = findByClass(els.providerList, 'notify-llm-provider-card');
+  assert.equal(cards.length, 2);
+
+  const firstDot = findByClass(cards[0], 'notify-llm-provider-dot')[0];
+  const secondDot = findByClass(cards[1], 'notify-llm-provider-dot')[0];
+  assert.equal(firstDot.className.includes('is-set'), true);
+  assert.equal(firstDot.getAttribute('title'), '已配置密钥');
+  assert.equal(secondDot.className.includes('is-set'), false);
+  assert.equal(secondDot.getAttribute('title'), '未配置');
+
+  assert.deepEqual(findByClass(els.providerList, 'notify-llm-provider-tag').map(node => node.textContent), ['预设', '自定义']);
+  assert.deepEqual(findByClass(els.providerList, 'notify-llm-provider-edit').map(node => node.textContent), ['编辑', '编辑']);
+  assert.deepEqual(findByClass(els.providerList, 'notify-llm-provider-delete').map(node => node.textContent), ['删除', '删除']);
+
+  const text = pageText(els.providerList);
+  assert.equal(text.includes('relay.example'), false);
+  assert.equal(text.includes('api.deepseek.com'), false);
+  assert.equal(text.includes('sk-'), false);
 });
 
-test('未改动的已存槽不提交 api_key 字段（缺省 = 保留）', () => {
-  const payload = relayPayload(2, [
-    { set: true, base_url: '' },
-    { set: true, base_url: '', key: '' },
-  ]);
-  assert.deepEqual(payload, [{ base_url: '' }, { base_url: '' }]);
-  assert.equal('api_key' in payload[0], false);
-  assert.equal('api_key' in payload[1], false);
+test('预设标签由 name + base_url 命中，preset 字段已废弃', () => {
+  const deepseek = LLM_PRESETS.find(item => item.key === 'deepseek');
+  assert.equal(providerPreset({ name: deepseek.label, base_url: deepseek.base_url })?.key, 'deepseek');
+  assert.equal(providerPreset({ name: deepseek.label, base_url: 'https://api.deepseek.com/v1' }), null);
+  assert.equal(providerPreset({ name: '自定义名字', base_url: deepseek.base_url }), null);
+  assert.equal(modelsMeta({ name: deepseek.label, base_url: deepseek.base_url, models: deepseek.models }), '预设默认');
+  assert.equal(modelsMeta({ name: deepseek.label, base_url: deepseek.base_url, models: [] }), '已自定义');
+  assert.equal(modelsMeta({ name: '其他', base_url: 'https://x.example', models: [] }), '已自定义');
+});
 
-  // 只改 URL、Key 留空：同样保留已存 Key。
-  assert.deepEqual(relayPayload(1, [{ set: true, base_url: 'https://api.example.com' }]), [
-    { base_url: 'https://api.example.com' },
+test('后端扁平的思考档格式在 GET→PUT 之间原样往返', () => {
+  const view = llmView({
+    config: { llm: { enabled: true, providers: [] } },
+    llm: {
+      providers: [{
+        id: 'p1', name: 'P', base_url: 'https://x.example', api_key_set: false,
+        protocol: 'chat_completions', auth: 'auto', thinking_format: 'auto',
+        models: [{
+          id: 'm-1', name: '', vision: false, context_window: 0, max_tokens: 8192, reasoning: '',
+          efforts: [
+            { id: 'high', kind: 'level', value: 'high' },
+            { id: 'long', kind: 'budget', value: 32000 },
+            { id: 'off', kind: 'off', value: null },
+          ],
+        }],
+      }],
+    },
+  });
+  assert.deepEqual(view.providers[0].models[0].efforts.map(item => item.kind), [
+    { kind: 'level', value: 'high' },
+    { kind: 'budget', value: 32000 },
+    { kind: 'off' },
   ]);
-  // 输入新 Key：替换。
-  assert.deepEqual(relayPayload(1, [{ set: true, key: ' sk-new ' }]), [
-    { base_url: '', api_key: 'sk-new' },
+  const payload = providerPayload(view.providers[0], '');
+  assert.deepEqual(payload.models[0].efforts, [
+    { id: 'high', kind: 'level', value: 'high' },
+    { id: 'long', kind: 'budget', value: 32000 },
+    { id: 'off', kind: 'off', value: null },
   ]);
 });
 
-test('清除某个槽提交空串，并保持数组长度与下标占位', () => {
-  const payload = relayPayload(3, [
-    { set: true, base_url: 'https://keep.example' },
-    { set: true, clear: true },
-    { set: false },
-  ]);
+test('优先使用 GET llm.providers 回读视图（含 base_url 与 api_key_set）', () => {
+  const view = llmView({
+    revision: 1,
+    secret_revision: 2,
+    config: { llm: { enabled: true, model: 'm-1', providers: [{ id: 'p1', name: '配置快照' }] } },
+    llm: {
+      providers: [{ id: 'p1', name: '回读名称', base_url: 'https://x.example', api_key_set: true, models: [] }],
+      personas: { revision: 3, default_id: '', builtin: { name: '内置卡：大肥鱼', content: '' }, cards: [{ id: 'c1', name: '群友', content: '' }] },
+    },
+  });
+  assert.equal(view.providers[0].name, '回读名称');
+  assert.equal(view.providers[0].base_url, 'https://x.example');
+  assert.equal(view.providers[0].set, true);
+  assert.equal(view.model, 'm-1');
+  assert.equal(view.personas.cards[0].id, 'c1');
+});
+
+test('保存提供商的 api_key 三态：未填写则省略，填写则替换，null 则清空', () => {
+  const existing = provider({ id: 'p1', set: true, name: '已存在', base_url: '' });
+  const untouched = providerPayload(existing, '');
+  assert.equal(Object.hasOwn(untouched, 'api_key'), false);
+  assert.equal(Object.hasOwn(untouched, 'base_url'), false);
+  assert.equal(untouched.id, 'p1');
+
+  const replaced = providerPayload(existing, 'sk-new');
+  assert.equal(replaced.api_key, 'sk-new');
+
+  const cleared = providerPayload(existing, null);
+  assert.equal(cleared.api_key, '');
+
+  const created = providerPayload(provider({ id: '', name: '新提供商', base_url: 'https://new.example' }), '');
+  assert.equal(created.id, '');
+  assert.equal(created.base_url, 'https://new.example');
+  assert.equal(Object.hasOwn(created, 'api_key'), false);
+});
+
+test('providersPayload 保持顺序与长度，并按卡片的本地 key 取本次输入', () => {
+  const providers = [
+    provider({ id: 'p1', name: '甲', base_url: '', set: true }),
+    provider({ id: 'p2', name: '乙', base_url: 'https://b.example', set: false }),
+    provider({ id: '', name: '新', base_url: 'https://c.example', set: false }),
+  ];
+  const keys = new Map([['p1', 'sk-one'], ['p2', ''], [NEW_PROVIDER_ID, 'sk-new']]);
+  const payload = providersPayload(providers, keys);
   assert.equal(payload.length, 3);
-  assert.deepEqual(payload[0], { base_url: 'https://keep.example' });
-  assert.deepEqual(payload[1], { base_url: '', api_key: '' });
-  // 从未配置、也没输入的空槽：显式清空，避免「保留服务器旧值」的歧义。
-  assert.deepEqual(payload[2], { base_url: '', api_key: '' });
+  assert.equal(payload[0].api_key, 'sk-one');
+  assert.equal(Object.hasOwn(payload[1], 'api_key'), false);
+  assert.equal(payload[2].id, '');
+  assert.equal(payload[2].api_key, 'sk-new');
+  assert.deepEqual(payload.map(item => item.name), ['甲', '乙', '新']);
 });
 
-test('协议 / 鉴权 / 思考档与六个子开关都写进 config.llm patch', () => {
-  const patch = llmPatch({
-    enabled: true,
-    switches: { episodic: false, knowledge: true, members: true, auto: true, direct: false, stickers: true },
-    model: 'm-1',
-    pins: [' 置顶一 ', '', '置顶二'],
-    catalogs: [{
-      display_name: ' 中转 ',
-      protocol: 'responses',
-      auth: 'x-api-key',
-      thinking_format: 'deepseek',
-      models: [{ id: 'm-1', name: '模型', vision: true, context_window: 8192, max_tokens: 256, reasoning: 'r', efforts: [] }],
-    }],
-  });
-  assert.equal(patch.enabled, true);
-  assert.equal(patch.episodic, false);
-  assert.equal(patch.knowledge, true);
-  assert.equal(patch.model, 'm-1');
-  assert.deepEqual(patch.pins, ['置顶一', '置顶二']);
-  assert.equal(patch.catalogs[0].protocol, 'responses');
-  assert.equal(patch.catalogs[0].auth, 'x-api-key');
-  assert.equal(patch.catalogs[0].thinking_format, 'deepseek');
-  assert.equal(patch.catalogs[0].display_name, '中转');
-  assert.equal(patch.catalogs[0].models[0].max_tokens, 256);
-  assert.equal(patch.catalogs[0].models[0].vision, true);
-
-  assert.equal(patch.members, true);
-  assert.equal(patch.auto, true);
-  assert.equal(patch.direct, false);
-  assert.equal(patch.stickers, true);
+test('协议、认证、思维链原值写入提供商 payload', () => {
+  const payload = providerPayload(provider({
+    id: '',
+    name: 'Anthropic',
+    base_url: 'https://api.anthropic.com',
+    protocol: 'anthropic_messages',
+    auth: 'x-api-key',
+    thinking_format: 'anthropic',
+  }), 'sk-key');
+  assert.equal(payload.protocol, 'anthropic_messages');
+  assert.equal(payload.auth, 'x-api-key');
+  assert.equal(payload.thinking_format, 'anthropic');
+  assert.equal(payload.api_key, 'sk-key');
 });
 
-test('保存后回读校验：字段被改写或没生效时拒绝报「已保存」', () => {
+test('配置补丁只含开关/模型/置顶，不再带 catalogs', () => {
   const patch = llmPatch({
     enabled: true,
-    switches: { episodic: true, knowledge: true },
+    switches: { episodic: true, members: false, auto: true, direct: false, knowledge: true, stickers: true },
     model: 'm-1',
-    pins: ['a'],
-    catalogs: [{
-      display_name: '中转',
-      protocol: 'chat_completions',
-      auth: 'bearer',
-      thinking_format: 'auto',
-      models: [{ id: 'm-1', name: '模型', vision: false, context_window: 0, max_tokens: 128 }],
-    }],
+    pins: ['  第一条  ', ''],
   });
-  const saved = {
+  assert.deepEqual(patch, {
     enabled: true,
     episodic: true,
+    members: false,
+    auto: true,
+    direct: false,
     knowledge: true,
+    stickers: true,
     model: 'm-1',
-    pins: ['a'],
-    catalogs: patch.catalogs,
-  };
-  assert.equal(llmPatchMatches(patch, saved), true);
-  assert.equal(llmPatchMatches(patch, { ...saved, enabled: false }), false);
-  assert.equal(llmPatchMatches(patch, { ...saved, pins: ['b'] }), false);
-  assert.equal(llmPatchMatches(patch, { ...saved, catalogs: [] }), false);
-  assert.equal(llmPatchMatches(patch, null), false);
+    pins: ['第一条'],
+  });
+  assert.equal(Object.hasOwn(patch, 'catalogs'), false);
+  assert.equal(llmPatchMatches(patch, { ...patch }), true);
+  assert.equal(llmPatchMatches(patch, { ...patch, enabled: false }), false);
+  assert.deepEqual(validateLlmPatch(patch), []);
 });
 
-test('置顶与 base_url 的客户端校验', () => {
-  assert.deepEqual(parsePins(' a \r\n\r\n b\n'), ['a', 'b']);
-  assert.equal(pinStats(['ab', '中文']).count, 2);
-  assert.equal(pinStats(['ab', '中文']).bytes, 8);
-  assert.equal(pinsProblem(['x']), '');
-  assert.match(pinsProblem(Array.from({ length: LLM_MAX_PINS + 1 }, (_, i) => `p${i}`)), /最多 8 条/);
-  assert.match(pinsProblem(['x'.repeat(2049)]), /2048 字节/);
+test('客户端预校验：8 个提供商 / 8 个模型 / 8 个档位与 URL 规则', () => {
+  const nineProviders = Array.from({ length: LLM_MAX_PROVIDERS + 1 }, (_, index) => provider({
+    id: `p${index}`, name: `P${index}`, base_url: 'https://x.example',
+  }));
+  assert.match(validateProviders(nineProviders).join('\n'), /最多 8 个提供商/);
 
-  assert.equal(baseUrlProblem(''), '');
-  assert.equal(baseUrlProblem('https://api.deepseek.com'), '');
-  assert.equal(baseUrlProblem('http://127.0.0.1:8080/v1'), '');
-  assert.equal(baseUrlProblem('http://localhost:3000'), '');
-  assert.match(baseUrlProblem('http://api.example.com'), /https/);
-  assert.match(baseUrlProblem('https://user:pass@api.example.com'), /用户名或密码/);
-  assert.match(baseUrlProblem('https://api.example.com/?x=1'), /查询参数/);
-  assert.match(baseUrlProblem('not a url'), /合法的 URL/);
+  const tooManyModels = provider({
+    id: 'p1', name: 'P', base_url: 'https://x.example',
+    models: Array.from({ length: LLM_MAX_MODELS + 1 }, (_, index) => model({ id: `m${index}` })),
+  });
+  assert.match(validateProviders([tooManyModels]).join('\n'), /最多 8 个模型/);
+
+  const tooManyEfforts = provider({
+    id: 'p1', name: 'P', base_url: 'https://x.example',
+    models: [model({ efforts: Array.from({ length: LLM_MAX_EFFORTS + 1 }, (_, index) => ({ id: `e${index}`, kind: { kind: 'off' } })) })],
+  });
+  assert.match(validateProviders([tooManyEfforts]).join('\n'), /最多 8 个档位/);
+
+  const emptyLevel = provider({
+    id: 'p1', name: 'P', base_url: 'https://x.example',
+    models: [model({ efforts: [{ id: 'high', kind: 'level', value: '' }] })],
+  });
+  assert.match(validateProviders([emptyLevel]).join('\n'), /level 档位需要一个名字/);
+
+  assert.match(validateProviders([provider({ id: 'p1', name: 'P', base_url: 'http://example.com' })]).join('\n'), /必须使用 https/);
+  assert.deepEqual(validateProviders([provider({ id: 'p1', name: 'P', base_url: 'http://127.0.0.1:8080/v1' })]), []);
+  assert.match(validateProviders([provider({ id: 'p1', name: 'P', base_url: 'https://user:pass@example.com' })]).join('\n'), /用户名或密码/);
+  assert.match(validateProviders([provider({ id: '', name: '新', base_url: '' })]).join('\n'), /需要 API 地址/);
+  assert.match(validateProviders([provider({ id: 'p1', name: '', base_url: 'https://x.example' })]).join('\n'), /名称不能为空/);
 });
 
-test('名册「助手」列提交 assistant 数组，且不影响 enabled 数组', async () => {
-  assert.deepEqual(assistantUpdate(42, true), [{ local_id: 42, assistant: true }]);
-  assert.deepEqual(assistantUpdate(42, false), [{ local_id: 42, assistant: false }]);
+test('PUT 响应可直接回读，409 提示另一个页签更新', () => {
+  const saved = providerFromResponse({
+    success: true,
+    data: {
+      revision: 12,
+      secret_revision: 5,
+      providers: [provider({ id: 'p1', set: true, api_key_set: true })],
+    },
+  });
+  assert.equal(saved.revision, 12);
+  assert.equal(saved.secretRevision, 5);
+  assert.equal(saved.providers[0].set, true);
 
-  const source = await readFile(new URL('../src/js/notify.js', import.meta.url), 'utf8');
-  assert.match(source, /notify-assistant-option/);
-  assert.match(source, /body\.assistant = \[\{ local_id: localId, assistant: options\.assistant \}\]/);
-  assert.match(source, /saveGroups\(group\.local_id, undefined, \{ assistant: assistantInput\.checked \}\)/);
-  // 两列独立：assistant 提交仍带完整 enabled 数组（后端要求整表）。
-  assert.match(source, /const enabled = \(settings\.groups \|\| \[\]\)\.map/);
+  const raw = providerFromResponse({ providers: [provider({ id: 'p2' })] });
+  assert.equal(raw.providers[0].id, 'p2');
+  assert.equal(providerFromResponse({ data: {} }), null);
+
+  assert.match(providerErrorMessage({ status: 409, body: { data: { code: 'revision_conflict', current_revision: 9 } } }), /另一个页签.*9/);
+  assert.equal(providerErrorMessage({ status: 400, body: { data: { field: 'llm.providers', message: '名称不能为空' } } }), '名称不能为空');
 });
 
-test('情景记忆按 local_id 分组，组内按 at 倒序，绝不串台', () => {
+test('删除提供商后保持其余卡片顺序', () => {
+  const providers = [provider({ id: 'p1' }), provider({ id: 'p2' }), provider({ id: 'p3' })];
+  assert.deepEqual(providerTableAfterDelete(providers, 'p2').map(item => item.id), ['p1', 'p3']);
+  assert.equal(providerTableAfterDelete(providers, 'nope').length, 3);
+});
+
+test('编辑器：密码框恒空、占位符与提示只来自 set，且显示 URL 与模型表', () => {
+  const doc = makeDocument();
+  const deepseek = LLM_PRESETS.find(item => item.key === 'deepseek');
+  const editor = providerEditor(doc, provider({
+    id: 'p1', name: deepseek.label, base_url: deepseek.base_url,
+    protocol: deepseek.protocol, auth: deepseek.auth, thinking_format: deepseek.thinking_format,
+    set: true, models: deepseek.models,
+  }));
+  const key = byId(editor, 'notify-llm-provider-key-p1');
+  assert.equal(key.type, 'password');
+  assert.equal(key.value, '');
+  assert.equal(key.autocomplete, 'new-password');
+  assert.equal(key.placeholder, '留空使用已保存凭据');
+  assert.match(editor.textContent, /已配置：服务器只告诉你有没有存/);
+  assert.ok(byId(editor, 'notify-llm-provider-clear-key-p1'));
+  assert.equal(byId(editor, 'notify-llm-provider-url-p1').value, deepseek.base_url);
+  assert.equal(byId(editor, 'notify-llm-provider-protocol-p1').value, 'chat_completions');
+  assert.equal(byId(editor, 'notify-llm-provider-auth-p1').value, 'bearer');
+  assert.equal(byId(editor, 'notify-llm-provider-thinking-p1').value, 'deepseek');
+  assert.equal(byId(editor, 'notify-llm-provider-meta-p1').textContent, '预设默认');
+  assert.match(editor.textContent, /自定义设置/);
+  assert.match(editor.textContent, /模型目录/);
+  assert.ok(byId(editor, 'notify-llm-model-id-p1-0'));
+
+  const fresh = makeDocument();
+  const freshEditor = providerEditor(fresh, provider({ id: 'p2', name: '未配置', base_url: 'https://x.example', set: false }));
+  assert.match(freshEditor.textContent, /未配置：输入 API Key 后保存/);
+  assert.equal(collect(freshEditor).some(node => node.id === 'notify-llm-provider-clear-key-p2'), false);
+  assert.match(freshEditor.textContent, /还没有模型；目录外 ID 仍可直接发送/);
+});
+
+test('接话模型下拉按提供商展开，保留目录外的已选值', () => {
+  const providers = [
+    provider({ id: 'p1', name: '甲', models: [model({ id: 'm-1', name: '模型一' }), model({ id: 'm-2', name: '模型二' })] }),
+    provider({ id: 'p2', name: '乙', models: [model({ id: 'm-3', name: '模型三' })] }),
+  ];
+  const { els } = render(notifyData({ providers, selection: 'gone-model' }));
+  const options = els.model.children;
+  assert.deepEqual(options.map(option => option.value), ['', 'm-1', 'm-2', 'm-3', 'gone-model']);
+  assert.match(options[1].textContent, /甲 · 模型一/);
+  assert.match(options[4].textContent, /已不在目录中/);
+  assert.equal(els.model.value, 'gone-model');
+});
+
+test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
   const memory = [
-    { local_id: 1, group: 'A 群', text: 'a-old', at: 100 },
-    { local_id: 2, group: '', text: 'b-only', at: 200 },
-    { local_id: 1, group: 'A 群', text: 'a-new', at: 300 },
+    { local_id: 2, group: 'B 群', text: '旧', at: 10 },
+    { local_id: 2, group: 'B 群', text: '新', at: 30 },
+    { local_id: 1, group: '', text: 'A', at: 20 },
   ];
   const groups = memoryGroups(memory);
-  assert.equal(groups.length, 2);
-  assert.equal(groups[0].local_id, 1);
-  assert.equal(groups[0].label, 'A 群');
-  assert.deepEqual(groups[0].items.map(item => item.text), ['a-new', 'a-old']);
-  assert.equal(groups[1].local_id, 2);
-  assert.equal(groups[1].label, '群 2');
+  assert.deepEqual(groups.map(group => group.local_id), [2, 1]);
+  assert.deepEqual(groups[0].items.map(item => item.text), ['新', '旧']);
+  assert.equal(groups[1].label, '群 1');
   assert.equal(memoryDeletePath(123), '/api/notify/llm/memory?local_id=123');
   assert.equal(memoryDeletePath(null), '/api/notify/llm/memory');
-});
 
-test('情景记忆渲染成可视分组，每组一个删除本群按钮', async () => {
-  const { els } = render(notifyData({
-    memory: [
-      { local_id: 1, group: 'A 群', text: 'a-old', at: 100 },
-      { local_id: 2, group: '', text: 'b-only', at: 200 },
-      { local_id: 1, group: 'A 群', text: 'a-new', at: 300 },
-    ],
-  }));
-  const cards = els.memoryGroups.children;
+  const { els } = render(notifyData({ memory }));
+  const cards = findByClass(els.memoryGroups, 'notify-llm-memory-group');
   assert.equal(cards.length, 2);
-  assert.equal(cards[0].dataset.localId, '1');
-  assert.equal(cards[1].dataset.localId, '2');
-  assert.equal(cards[0].children[0].children[0].textContent, 'A 群');
-  assert.equal(cards[1].children[0].children[0].textContent, '群 2');
-  assert.equal(cards[0].children[1].children.length, 2);
-  const clear = cards[0].children[0].children[2];
-  assert.equal(clear.textContent, '删除本群');
-  assert.equal(clear.getAttribute('data-local-id'), '1');
-  assert.equal(els.memoryCount.textContent, '2 个群 · 3 条');
-  assert.equal(els.memoryEmpty.hidden, true);
-
-  // 隔离说明是静态骨架里的可见文案，不在 render 的文本节点里。
-  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /记忆按群隔离/);
-  assert.match(html, /私聊不建情景记忆/);
-  assert.equal(html.includes('共享记忆'), false);
+  assert.equal(cards[0].getAttribute('data-local-id'), '2');
 });
 
-test('六个子开关都有可见说明；已接线的可用，未接线的只读并讲明', () => {
-  const { els } = render(notifyData({ llm: { catalogs: [] } }));
-  const nodes = collect(els.switches);
-  // 本任务接线的只有情景记忆与频道知识；其余四个等后续步骤。
-  const wired = ['episodic', 'knowledge'];
-  const pending = ['members', 'auto', 'direct', 'stickers'];
-  for (const key of [...wired, ...pending]) {
-    const input = nodes.get(`notify-llm-switch-${key}`);
-    assert.ok(input, `${key} 必须渲染`);
-    const help = nodes.get(`notify-llm-switch-help-${key}`);
-    assert.ok(help.textContent.trim().length > 0, `${key} 必须有可见说明`);
-    if (pending.includes(key)) {
-      assert.equal(input.disabled, true, `${key} 还没接线，不能让人以为它有效`);
-      assert.match(help.textContent, /未实现/);
-    } else {
-      assert.equal(input.disabled, false, `${key} 已接线，不能禁用`);
-      assert.doesNotMatch(help.textContent, /未实现/);
-    }
-  }
+test('置顶行数与字节上限在客户端就能提示', () => {
+  assert.equal(pinsProblem(Array.from({ length: LLM_MAX_PINS }, (_, index) => `第 ${index} 条`)), '');
+  assert.match(pinsProblem(Array.from({ length: LLM_MAX_PINS + 1 }, () => 'x')), new RegExp(`最多 ${LLM_MAX_PINS} 条`));
+  assert.match(pinsProblem(['中'.repeat(LLM_MAX_PIN_BYTES)]), new RegExp(`最多 ${LLM_MAX_PIN_BYTES} 字节`));
+  assert.deepEqual(parsePins(' a \n\n b '), ['a', 'b']);
+  assert.deepEqual(pinStats(['ab']), { count: 1, bytes: 2 });
 });
 
-test('操作者私聊的文案不把 QQ 群管理员混进来', () => {
-  const { els } = render(notifyData({ llm: { catalogs: [] } }));
-  const nodes = collect(els.switches);
-  const help = nodes.get('notify-llm-switch-help-direct').textContent;
-  const label = LLM_SWITCHES.find(item => item.key === 'direct').label;
-  assert.match(label, /操作者私聊/);
-  assert.doesNotMatch(label, /管理员私聊/);
-  // 这段文案的唯一职责就是分清两个「管理员」：绑定在面板上的操作者 openid
-  // 会被回复，群里的群主/管理员不会。
-  assert.match(help, /QQ \u901a\u77e5| QQ 通知|绑定的那个操作者/);
-  assert.match(help, /群主/);
+test('名册「助手」列与清空记忆的请求体形状', () => {
+  assert.deepEqual(assistantUpdate(12, true), [{ local_id: 12, assistant: true }]);
+  assert.deepEqual(assistantUpdate(12, false), [{ local_id: 12, assistant: false }]);
 });
 
-test('三条预设分别覆盖 DeepSeek / OpenAI / Anthropic 的地址、协议、鉴权与模型 id', () => {
-  assert.equal(LLM_PRESETS.length, 3);
-  const by = Object.fromEntries(LLM_PRESETS.map(preset => [preset.key, preset]));
-  assert.equal(by.deepseek.base_url, 'https://api.deepseek.com');
-  assert.equal(by.deepseek.catalog.protocol, 'chat_completions');
-  assert.equal(by.deepseek.catalog.auth, 'bearer');
-  assert.equal(by.deepseek.catalog.models[0].id, 'deepseek-flash');
-  assert.equal(by.openai.base_url, 'https://api.openai.com');
-  assert.equal(by.openai.catalog.protocol, 'chat_completions');
-  assert.equal(by.openai.catalog.auth, 'bearer');
-  assert.ok(by.openai.catalog.models[0].id);
-  assert.equal(by.anthropic.base_url, 'https://api.anthropic.com');
-  assert.equal(by.anthropic.catalog.protocol, 'anthropic_messages');
-  assert.equal(by.anthropic.catalog.auth, 'x-api-key');
-  assert.ok(by.anthropic.catalog.models[0].id);
-});
-
-test('main.js 真的初始化了群助手面板，index.html 有骨架', async () => {
-  const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');
-  assert.match(main, /initNotifyLlm\s*\(/);
-  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="notify-llm"/);
-  assert.match(html, /id="notify-llm-save-config"/);
-  assert.match(html, /id="notify-llm-save-keys"/);
-});
-
-test('目录 payload 只保留后端认识的字段（不透传 base_url）', () => {
-  const payload = catalogPayload({
-    display_name: 'x',
-    protocol: 'anthropic_messages',
-    auth: 'auto',
-    thinking_format: 'anthropic',
-    base_url: 'https://secret.example',
-    api_key: 'sk-nope',
-    models: [{ id: 'm', name: '', vision: false, context_window: 0, max_tokens: 128, base_url: 'https://secret.example' }],
-  });
-  assert.deepEqual(Object.keys(payload).sort(), ['auth', 'display_name', 'models', 'protocol', 'thinking_format']);
-  assert.equal(JSON.stringify(payload).includes('secret.example'), false);
-});
-
-// ---------- 人格卡 ----------
-
-const PERSONAS = {
-  revision: 4,
-  default_id: '',
-  builtin: { name: '内置卡：大肥鱼', content: '内置人格正文' },
-  cards: [
-    { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
-    { id: 'c2', name: '客服', content: '简短、准确', updated_at: 0 },
-  ],
-};
-
-function personaData(personas = PERSONAS) {
-  return notifyData({ llm: { personas } });
-}
-
-test('内置卡恒为下拉首项；default_id 为空时选中它，命中时显示「默认」徽标', () => {
-  const empty = render(personaData({ ...PERSONAS, default_id: '' })).els;
-  const options = empty.personaDefault.children;
-  assert.equal(options.length, 3);
-  assert.equal(options[0].value, '');
-  assert.equal(options[0].textContent, '内置卡：大肥鱼');
-  assert.equal(options[0].selected, true);
-  assert.equal(empty.personaDefault.value, '');
-  assert.equal(empty.personaCount.textContent, '共 2 张');
-  assert.equal(empty.personaList.children.length, 2);
-
-  const picked = render(personaData({ ...PERSONAS, default_id: 'c1' })).els;
-  assert.equal(picked.personaDefault.value, 'c1');
-  assert.equal(picked.personaDefault.children[1].selected, true);
-  const first = picked.personaList.children[0];
-  const second = picked.personaList.children[1];
-  assert.equal(first.getAttribute('data-persona-id'), 'c1');
-  assert.ok(first.children.some(child => child.className.includes('notify-llm-persona-default-badge')));
-  assert.equal(second.children.some(child => child.className.includes('notify-llm-persona-default-badge')), false);
-  const actions = first.children[first.children.length - 1];
-  assert.deepEqual(actions.children.map(button => button.textContent), ['编辑', '设为默认', '删除']);
-});
-
-test('GET 还没有 personas 时回退内置卡，不崩也不显示空白下拉', () => {
-  const { els } = render(notifyData({ llm: {} }));
-  assert.equal(els.personaDefault.children.length, 1);
-  assert.equal(els.personaDefault.children[0].value, '');
-  assert.equal(els.personaDefault.children[0].textContent, '内置卡：大肥鱼');
-  assert.equal(els.personaCount.textContent, '共 0 张');
-  assert.equal(els.personaEmpty.hidden, false);
-});
-
-test('新建卡提交 id 为空串，已有卡 id 原样回传', async () => {
-  const calls = [];
-  const send = async (path, body) => {
-    calls.push({ path, body });
-    return {
-      success: true,
-      data: {
-        revision: 5,
-        default_id: '',
-        builtin: PERSONAS.builtin,
-        cards: [
-          { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
-          { id: 'c3', name: '新卡', content: '新正文', updated_at: 1700000001 },
-        ],
-      },
-    };
-  };
-  const saved = await submitPersonaTable(
-    { revision: 4, default_id: '', cards: PERSONAS.cards },
-    [
-      { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
-      { id: '', name: ' 新卡 ', content: '新正文' },
-    ],
-    '',
-    send,
-  );
-  assert.equal(calls[0].path, '/api/notify/llm/personas');
-  assert.deepEqual(calls[0].body, {
-    expected_revision: 4,
-    default_id: '',
+test('人格卡纯函数：默认卡删除、复制内置卡、409 文案', () => {
+  const personas = {
+    revision: 3,
+    default_id: 'c1',
+    builtin: { name: '内置卡：大肥鱼', content: '正文' },
     cards: [
-      { id: 'c1', name: '群友', content: '像群友一样说话' },
-      { id: '', name: '新卡', content: '新正文' },
+      { id: 'c1', name: '群友', content: '像群友', updated_at: 1 },
+      { id: 'c2', name: '客服', content: '简短', updated_at: 2 },
     ],
-  });
-  // 新卡 id 采用服务端回读值，而不是本地补一个。
-  assert.equal(saved.cards[1].id, 'c3');
-});
-
-test('删除默认卡时 body.default_id 变空，其余卡保持原顺序', async () => {
-  const personas = { revision: 2, default_id: 'c1', cards: PERSONAS.cards };
+  };
   const next = personaTableAfterDelete(personas, 'c1');
   assert.equal(next.default_id, '');
   assert.deepEqual(next.cards.map(card => card.id), ['c2']);
-  // 删非默认卡时保留当前默认。
   assert.equal(personaTableAfterDelete({ ...personas, default_id: 'c2' }, 'c1').default_id, 'c2');
-
-  const calls = [];
-  const send = async (path, body) => {
-    calls.push({ path, body });
-    return {
-      data: {
-        revision: 3,
-        default_id: '',
-        builtin: PERSONAS.builtin,
-        cards: [{ id: 'c2', name: '客服', content: '简短、准确' }],
-      },
-    };
-  };
-  await submitPersonaTable(personas, next.cards, next.default_id, send);
-  assert.equal(calls[0].body.default_id, '');
-  assert.equal(calls[0].body.cards.length, 1);
-  assert.equal(calls[0].body.cards[0].id, 'c2');
+  assert.deepEqual(personaCopyDraft(personas), { id: '', name: '大肥鱼（副本）', content: '正文' });
+  assert.match(personaErrorMessage({ status: 409, body: { data: { code: 'revision_conflict', current_revision: 7 } } }), /另一个页签.*7/);
+  const body = personaSaveBody(personas, [{ id: '', name: '新', content: '正文' }], '');
+  assert.equal(body.expected_revision, 3);
+  assert.deepEqual(body.cards, [{ id: '', name: '新', content: '正文' }]);
+  const fromResponse = personaViewFromResponse({ revision: 4, default_id: '', cards: [{ id: 'c9', name: 'x', content: '' }] });
+  assert.equal(fromResponse.cards[0].id, 'c9');
 });
 
-test('409 提示「另一个页签」，且不改本地 revision', async () => {
-  const personas = { revision: 7, default_id: '', cards: [] };
-  const conflict = { status: 409, body: { data: { code: 'revision_conflict', current_revision: 9 } } };
-  let caught;
-  try {
-    await submitPersonaTable(personas, [{ id: '', name: 'x', content: '' }], '', async () => { throw conflict; });
-  } catch (error) {
-    caught = error;
-  }
-  assert.equal(caught, conflict);
-  assert.equal(personas.revision, 7);
-  assert.match(personaErrorMessage(conflict), /另一个页签/);
-  assert.match(personaErrorMessage(conflict), /服务器版本 9/);
-
-  const { els } = render(personaData(personas));
-  showPersonaError(els, conflict);
-  assert.equal(els.personaError.hidden, false);
-  assert.match(els.personaError.textContent, /另一个页签/);
-});
-
-test('400 的 data.message 原样显示，不追加 data.field', () => {
-  const { els } = render(personaData());
-  const bad = {
-    status: 400,
-    body: {
-      success: false,
-      data: { code: 'invalid_field', field: 'llm.personas.cards' },
-      message: '人格卡最多 20 张',
-    },
-  };
-  showPersonaError(els, bad);
-  assert.equal(els.personaError.textContent, '人格卡最多 20 张');
-  assert.equal(els.personaError.hidden, false);
-  assert.equal(els.personaResult.textContent, '');
-  // 需求写的是 data.message；后端 reply() 把文案放在顶层 message，两条都兼容。
-  showPersonaError(els, {
-    status: 400,
-    body: { data: { field: 'llm.personas.default_id', message: '默认卡不在列表里' } },
-  });
-  assert.equal(els.personaError.textContent, '默认卡不在列表里');
-});
-
-test('复制内置卡只生成新卡草稿，不发起保存', () => {
-  assert.deepEqual(personaCopyDraft(PERSONAS), {
-    id: '',
-    name: '大肥鱼（副本）',
-    content: '内置人格正文',
-  });
-});
-
-test('人格卡客户端校验：张数、卡名、内容长度与默认卡归属', () => {
-  assert.deepEqual(validatePersonaCards([{ id: 'c1', name: '群友', content: '' }], 'c1'), []);
-  assert.match(validatePersonaCards([{ id: '', name: '  ', content: '' }], '')[0], /卡名不能为空/);
-  assert.match(validatePersonaCards([{ id: '', name: 'x'.repeat(41), content: '' }], '')[0], /40/);
-  assert.match(validatePersonaCards([{ id: '', name: 'x', content: 'y'.repeat(4097) }], '')[0], /4096/);
-  assert.match(validatePersonaCards([], 'c1').join(''), /默认卡不在列表里/);
-  const many = Array.from({ length: LLM_MAX_PERSONAS + 1 }, (_, i) => ({ id: `c${i}`, name: 'x', content: '' }));
-  assert.match(validatePersonaCards(many, '').join(''), /最多 20 张/);
-});
-
-test('人格卡响应兼容裸视图与 { data } 两种包法', () => {
-  const view = { revision: 1, default_id: 'c1', builtin: PERSONAS.builtin, cards: [PERSONAS.cards[0]] };
-  assert.equal(personaViewFromResponse(view).cards[0].id, 'c1');
-  assert.equal(personaViewFromResponse({ success: true, data: view }).cards[0].id, 'c1');
-  assert.equal(personaViewFromResponse({ success: true }), null);
-});
-
-test('index.html 有人格卡骨架与文案；删除/设为默认前会检查未保存改动', async () => {
+test('页面骨架与接线：提供商区块、保存入口、名册助手列', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  for (const id of [
-    'notify-llm-persona-default',
-    'notify-llm-persona-list',
-    'notify-llm-persona-count',
-    'notify-llm-persona-name',
-    'notify-llm-persona-content',
-    'notify-llm-persona-save',
-    'notify-llm-persona-cancel',
-    'notify-llm-persona-new',
-    'notify-llm-persona-copy',
-    'notify-llm-persona-error',
-  ]) {
-    assert.match(html, new RegExp(`id="${id}"`), `${id} 必须存在`);
+  for (const id of ['notify-llm', 'notify-llm-provider-list', 'notify-llm-provider-add', 'notify-llm-save-config']) {
+    assert.match(html, new RegExp(`id="${id}"`));
   }
-  assert.match(html, /人格卡决定 TA 怎么说话/);
-  assert.match(html, /官方硬规则|平台硬规则/);
-  assert.match(html, /覆盖层/);
+  assert.match(html, /提供商/);
+  assert.equal(html.includes('id="notify-llm-relays"'), false);
 
-  const source = await readFile(new URL('../src/js/notify-llm.js', import.meta.url), 'utf8');
-  assert.match(source, /async function deletePersona[\s\S]{0,300}confirmPersonaDiscard\(\)/);
-  assert.match(source, /async function setDefaultPersona[\s\S]{0,300}confirmPersonaDiscard\(\)/);
-  assert.match(source, /submitPersonaTable\(view\.personas, cards, defaultId\)/);
+  const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');
+  assert.match(main, /initNotifyLlm\(loadNotifySettings\)/);
+
+  const notify = await readFile(new URL('../src/js/notify.js', import.meta.url), 'utf8');
+  assert.match(notify, /notify-assistant-option/);
+  assert.match(notify, /notifyLlmUpdate/);
 });

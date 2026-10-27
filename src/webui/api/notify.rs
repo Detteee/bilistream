@@ -110,6 +110,9 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     let credentials_view = notify::credentials::view_settings(&settings);
     let (config, revision) = settings.config;
     let (secret, secret_revision) = settings.secret;
+    // `config` is replaced by its JSON view below; the provider cards need the
+    // typed half, so it is taken first.
+    let llm_config = config.llm.clone();
     let openid = settings.openid;
     let catalog = notify::config::WatchCatalog::load(store)?;
     // F rule 16: the AppID is write-only like the AppSecret. The config
@@ -162,8 +165,9 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     if view["openid_rebind"] == json!(true) {
         view["openid_set"] = json!(false);
     }
-    // The relay slots and the assistant memory. `set` flags only: the
-    // panel never sees a key or a URL, so a screenshot cannot leak one.
+    // The provider cards and the assistant memory. A card echoes its name and
+    // address — the panel has to show what it edits — but only `api_key_set`
+    // stands in for the key, so a screenshot cannot leak a secret.
     // Every memory row carries the roster's display name for its group, so the
     // panel can show which group a row belongs to instead of a bare id.
     let group_names: std::collections::HashMap<u32, String> = settings
@@ -173,7 +177,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         .map(|entry| (entry.local_id, entry.display()))
         .collect();
     view["llm"] = json!({
-        "providers": llm_api::providers_view(&settings.llm_providers),
+        "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
         "memory": llm_api::memory_view(store, &group_names),
         "personas": llm_api::personas_view(store),
     });
@@ -436,6 +440,13 @@ pub(crate) fn updated_config(
         if qq.get("app_id").is_some_and(Value::is_null) {
             qq.remove("app_id");
         }
+    }
+    // The provider cards are written by `PUT /api/notify/llm/providers`, in one
+    // transaction with their sealed keys. A whole-state PUT that echoed the
+    // view back must not overwrite them here — the two would disagree.
+    if let Some(llm) = patch.get_mut("llm").and_then(Value::as_object_mut) {
+        llm.remove("providers");
+        llm.remove("catalogs");
     }
     let watch_saved = patch.get("watch").is_some();
     let group_saved = patch.get("group_watch").is_some();
@@ -2460,14 +2471,30 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_view_carries_the_relay_flags_and_never_a_key_or_url() {
+    fn the_settings_view_carries_provider_cards_and_never_a_key() {
         let (_root, store) = temp_store();
-        store::save_llm_providers(
+        let mut cfg = notify::config::NotifyConfig::default();
+        cfg.llm.providers = vec![
+            notify::config::Provider {
+                id: "p1".into(),
+                name: "DeepSeek".into(),
+                ..Default::default()
+            },
+            notify::config::Provider {
+                id: "p2".into(),
+                name: "备用".into(),
+                ..Default::default()
+            },
+        ];
+        store::save_providers(
             &store,
-            vec![
-                notify::store::LlmProvider::new("https://relay.example.com/v1", "sk-marker-key"),
-                notify::store::LlmProvider::new("", ""),
-            ],
+            &cfg,
+            None,
+            vec![notify::store::LlmProvider::new(
+                "p1",
+                "https://relay.example.com/v1",
+                "sk-marker-key",
+            )],
             None,
         )
         .unwrap();
@@ -2475,15 +2502,21 @@ mod tests {
         let text = view.to_string();
         assert!(text.contains("\"llm\""), "面板要拿到 llm 视图");
         assert!(!text.contains("sk-marker-key"), "Key 不能出现在任何响应里");
-        assert!(!text.contains("relay.example.com"), "URL 也不回显");
-        assert_eq!(
-            view["llm"]["providers"][0],
-            json!({"index": 0, "set": true})
+        assert!(
+            text.contains("relay.example.com"),
+            "地址要回显：面板得能编辑它"
         );
-        assert_eq!(
-            view["llm"]["providers"][1],
-            json!({"index": 1, "set": false})
-        );
+        let rows = view["llm"]["providers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "卡片来自设置，不是来自密钥记录");
+        assert_eq!(rows[0]["id"], "p1");
+        assert_eq!(rows[0]["name"], "DeepSeek");
+        assert_eq!(rows[0]["base_url"], "https://relay.example.com/v1");
+        assert_eq!(rows[0]["api_key_set"], true);
+        // A card with no sealed half still shows: the operator has to be able
+        // to find it and type the key.
+        assert_eq!(rows[1]["id"], "p2");
+        assert_eq!(rows[1]["base_url"], "");
+        assert_eq!(rows[1]["api_key_set"], false);
         assert!(view["llm"]["memory"].as_array().unwrap().is_empty());
         // The persona block is always present, even with no cards: the panel
         // needs the shipped card it may copy and the revision it must quote.

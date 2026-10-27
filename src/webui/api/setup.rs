@@ -3,7 +3,7 @@ use super::*;
 use crate::plugins::holodex::HolodexFavoriteChannel;
 use crate::webui::listen::{session_set_cookie_header, AuthState};
 use axum::{
-    extract::ConnectInfo,
+    extract::{ConnectInfo, Query},
     http::{header, HeaderMap},
     response::{IntoResponse, Response},
     Extension,
@@ -65,20 +65,38 @@ pub async fn check_setup() -> Result<Json<SetupStatus>, StatusCode> {
     }))
 }
 
+#[derive(Deserialize)]
+pub struct LogsQuery {
+    /// `system` (default page), `notify` (the QQ half, shown on the notify
+    /// page) or absent for everything. An unknown value returns everything
+    /// rather than an empty page nobody can explain.
+    #[serde(default)]
+    scope: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct LogsResponse {
     success: bool,
     logs: String,
 }
 
-pub async fn get_logs_endpoint() -> Result<Json<LogsResponse>, StatusCode> {
-    let logs = get_logs();
-    let logs_text = logs.join("\n");
+pub async fn get_logs_endpoint(Query(query): Query<LogsQuery>) -> Json<LogsResponse> {
+    let scope = crate::logging::LogScope::from_query(query.scope.as_deref());
+    let logs_text = filter_logs(get_logs(), scope).join("\n");
 
-    Ok(Json(LogsResponse {
+    Json(LogsResponse {
         success: true,
         logs: logs_text,
-    }))
+    })
+}
+
+/// The one place a scope is applied, so the two pages cannot disagree about
+/// which records they own.
+fn filter_logs(lines: Vec<String>, scope: Option<crate::logging::LogScope>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| crate::logging::keep_scope(line, scope))
+        .collect()
 }
 
 #[derive(Deserialize)]

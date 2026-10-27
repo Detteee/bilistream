@@ -167,8 +167,11 @@ pub struct LlmConfig {
     pub model: String,
     /// Operator-written pins, injected into every turn.
     pub pins: Vec<String>,
-    /// One entry per relay, in the same order as the sealed providers.
-    pub catalogs: Vec<Catalog>,
+    /// Every provider the operator added, in panel order: official endpoint or
+    /// relay alike. The sealed record holds the address and key per `id`; a
+    /// provider without a key simply does not answer.
+    #[serde(default, alias = "catalogs")]
+    pub providers: Vec<Provider>,
 }
 
 impl Default for LlmConfig {
@@ -183,7 +186,7 @@ impl Default for LlmConfig {
             stickers: true,
             model: String::new(),
             pins: Vec::new(),
-            catalogs: Vec::new(),
+            providers: Vec::new(),
         }
     }
 }
@@ -191,26 +194,34 @@ impl Default for LlmConfig {
 impl LlmConfig {
     /// The selected model, or the first one when the selection is stale.
     /// `None` only when no catalog holds a model at all.
-    pub fn selected(&self) -> Option<(&Catalog, &LlmModel)> {
+    pub fn selected(&self) -> Option<(&Provider, &LlmModel)> {
         let mut first = None;
-        for catalog in &self.catalogs {
-            for model in &catalog.models {
+        for provider in &self.providers {
+            for model in &provider.models {
                 if model.id == self.model {
-                    return Some((catalog, model));
+                    return Some((provider, model));
                 }
-                first.get_or_insert((catalog, model));
+                first.get_or_insert((provider, model));
             }
         }
         first
     }
 }
 
-/// One relay. `protocol` / `auth` / `thinking_format` describe how to talk to
-/// it; none of them is a secret, so all three are echoed to the panel.
+/// One relay the assistant may call. Everything here is non-secret and is
+/// echoed to the panel; the API key alone lives in the sealed record, keyed by
+/// [`Provider::id`].
+///
+/// The id is a stable handle the store assigns (`p1`, `p2`, …) precisely so
+/// that deleting a row in the panel cannot shift another row's key: an index
+/// as identity makes a delete into a silent credential transplant.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
-pub struct Catalog {
-    pub display_name: String,
+pub struct Provider {
+    pub id: String,
+    /// What the panel shows. Empty falls back to the host.
+    #[serde(alias = "display_name")]
+    pub name: String,
     pub protocol: Protocol,
     pub auth: Auth,
     pub thinking_format: ThinkingFormat,
@@ -314,7 +325,7 @@ fn is_deepseek(base_url: &str) -> bool {
 
 /// Upper bounds the panel shares. Kept next to `validate` so one edit changes
 /// both the check and the message.
-pub const LLM_MAX_CATALOGS: usize = 3;
+pub const LLM_MAX_PROVIDERS: usize = 8;
 pub const LLM_MAX_MODELS: usize = 8;
 pub const LLM_MAX_EFFORTS: usize = 8;
 pub const LLM_MAX_PINS: usize = 8;
@@ -324,8 +335,23 @@ pub const LLM_CARD_NAME_MAX: usize = 40;
 pub const LLM_CARD_CONTENT_MAX: usize = 4096;
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
-    if llm.catalogs.len() > LLM_MAX_CATALOGS {
-        return Err(format!("最多 {LLM_MAX_CATALOGS} 条中转"));
+    if llm.providers.len() > LLM_MAX_PROVIDERS {
+        return Err(format!("最多 {LLM_MAX_PROVIDERS} 个提供商"));
+    }
+    // Ids are what pairs a provider with its sealed key: a duplicate would make
+    // that pairing ambiguous, an empty one impossible.
+    let mut seen: Vec<&str> = Vec::new();
+    for provider in &llm.providers {
+        let id = provider.id.trim();
+        if id.chars().count() > 16 {
+            return Err("提供商 id 应为 1–16 字".to_string());
+        }
+        if !id.is_empty() {
+            if seen.contains(&id) {
+                return Err("提供商 id 重复".to_string());
+            }
+            seen.push(id);
+        }
     }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
@@ -337,20 +363,20 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if llm.pins.iter().any(|pin| pin.trim().is_empty()) {
         return Err("置顶不能是空行".to_string());
     }
-    for (index, catalog) in llm.catalogs.iter().enumerate() {
-        let name = catalog.display_name.trim();
-        if name.chars().count() > 120 {
-            return Err(format!("第 {} 条中转的名称过长", index + 1));
+    for (index, provider) in llm.providers.iter().enumerate() {
+        let name = provider.name.trim();
+        if name.chars().count() > 40 {
+            return Err(format!("第 {} 个提供商的名称过长", index + 1));
         }
-        if catalog.models.len() > LLM_MAX_MODELS {
+        if provider.models.len() > LLM_MAX_MODELS {
             return Err(format!(
-                "第 {} 条中转最多 {LLM_MAX_MODELS} 个模型",
+                "第 {} 个提供商最多 {LLM_MAX_MODELS} 个模型",
                 index + 1
             ));
         }
-        for model in &catalog.models {
+        for model in &provider.models {
             if model.id.trim().is_empty() || model.id.chars().count() > 120 {
-                return Err(format!("第 {} 条中转有模型 id 为空或过长", index + 1));
+                return Err(format!("第 {} 个提供商有模型 id 为空或过长", index + 1));
             }
             if model.name.chars().count() > 120 {
                 return Err(format!(
@@ -540,15 +566,23 @@ mod tests {
         }
     }
 
-    fn catalog(id: &str, max_tokens: u32) -> Catalog {
-        Catalog {
-            display_name: "中转".into(),
+    fn provider(id: &str, max_tokens: u32) -> Provider {
+        Provider {
+            id: "p1".into(),
+            name: "提供商".into(),
             models: vec![LlmModel {
                 id: id.into(),
                 max_tokens,
                 ..Default::default()
             }],
             ..Default::default()
+        }
+    }
+
+    fn numbered(index: usize, max_tokens: u32) -> Provider {
+        Provider {
+            id: format!("p{}", index + 1),
+            ..provider(&format!("m{index}"), max_tokens)
         }
     }
 
@@ -559,15 +593,15 @@ mod tests {
 
         let mut llm = LlmConfig {
             model: "gone".into(),
-            catalogs: vec![catalog("a", 4096), catalog("b", 8192)],
+            providers: vec![numbered(0, 4096), numbered(1, 8192)],
             ..Default::default()
         };
         let (_, model) = llm.selected().expect("第一条被当成回落");
-        assert_eq!(model.id, "a");
+        assert_eq!(model.id, "m0");
 
-        llm.model = "b".into();
+        llm.model = "m1".into();
         let (_, model) = llm.selected().unwrap();
-        assert_eq!(model.id, "b");
+        assert_eq!(model.id, "m1");
 
         let cfg = NotifyConfig {
             llm,
@@ -577,16 +611,15 @@ mod tests {
     }
 
     #[test]
-    fn llm_validation_bounds_catalogs_models_and_pins() {
+    fn llm_validation_bounds_providers_models_and_pins() {
         let too_many = LlmConfig {
-            catalogs: (0..4).map(|i| catalog(&format!("m{i}"), 4096)).collect(),
+            providers: (0..9).map(|index| numbered(index, 4096)).collect(),
             ..Default::default()
         };
         assert!(validate_llm(&too_many).is_err());
 
         let mut cfg = NotifyConfig::default();
-        cfg.llm.catalogs = vec![Catalog {
-            display_name: "中转".into(),
+        cfg.llm.providers = vec![Provider {
             models: (0..9)
                 .map(|i| LlmModel {
                     id: format!("m{i}"),
@@ -594,14 +627,14 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
-            ..Default::default()
+            ..provider("m0", 4096)
         }];
-        assert!(validate(&cfg).is_err(), "每条中转最多八个模型");
+        assert!(validate(&cfg).is_err(), "每个提供商最多八个模型");
 
-        cfg.llm.catalogs = vec![catalog("m", 0)];
+        cfg.llm.providers = vec![provider("m", 0)];
         assert!(validate(&cfg).is_err(), "输出上限必须有值");
 
-        cfg.llm.catalogs = vec![catalog("m", 4096)];
+        cfg.llm.providers = vec![provider("m", 4096)];
         cfg.llm.pins = vec!["规则".into()];
         assert!(validate(&cfg).is_ok());
         cfg.llm.pins = (0..9).map(|i| format!("规则{i}")).collect();
@@ -780,5 +813,22 @@ mod tests {
             },
         };
         assert!(validate(&bad).is_err());
+    }
+
+    #[test]
+    fn an_old_catalog_list_is_still_read_as_providers() {
+        // Before provider cards there was a `catalogs` array whose entries had
+        // `display_name` and no id. An upgraded install must keep its models.
+        let old = serde_json::json!({
+            "catalogs": [{
+                "display_name": "中转",
+                "models": [{ "id": "m-1", "max_tokens": 512 }]
+            }]
+        });
+        let llm: LlmConfig = serde_json::from_value(old).expect("旧设置要能读进来");
+        assert_eq!(llm.providers.len(), 1);
+        assert_eq!(llm.providers[0].name, "中转");
+        assert_eq!(llm.providers[0].id, "", "旧条目没有 id，等第一次保存再发号");
+        assert_eq!(llm.providers[0].models[0].id, "m-1");
     }
 }

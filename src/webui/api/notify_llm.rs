@@ -1,11 +1,15 @@
-//! `/api/notify/llm/*`: the relay credentials and the assistant's memory.
+//! `/api/notify/llm/*`: the assistant's providers, persona cards and memory.
 //!
-//! Three writes the panel needs, and nothing else lives here. Relay keys sit in
-//! the sealed `notify-secrets` record, so they are never part of the config
-//! merge-patch: a save takes the whole slot list, pairs it with
-//! `config.llm.catalogs` by index, and bumps the same `secret_revision` the
-//! AppSecret uses. Responses carry `set` flags and a revision — never a key and
-//! never a base URL.
+//! A provider is one card in the panel — an official endpoint or a relay — and
+//! it lives in two records: the non-secret half (`name`, protocol, models) in
+//! `notify-config`, the address and key in the sealed `notify-secrets`. Both
+//! halves are written in one Store transaction, so a card is never half-saved.
+//! The `id` is what pairs them; that is why deleting a row cannot hand its key
+//! to the row that moves up.
+//!
+//! Responses carry `api_key_set`, never a key. `base_url` is echoed because the
+//! panel has to show what it is about to edit, and a URL with a userinfo, query
+//! or fragment is refused on the way in, so echoing it cannot leak a token.
 //!
 //! The delete route is here rather than in `llm::memory` because the panel is
 //! its only caller: the module that owns the merge rules exposes
@@ -13,13 +17,16 @@
 //! HTTP shape.
 //!
 //! The persona cards are a whole-record replace with a revision check, for the
-//! same reason the relays are: the panel edits a list, and merging two lists
-//! element-by-element has no obviously right answer when one tab deletes what
-//! the other renames.
+//! same reason the provider list is: the panel edits a list, and merging two
+//! lists element-by-element has no obviously right answer when one tab deletes
+//! what the other renames.
 
 use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
-    config::{llm_base_url_allowed, LLM_MAX_CATALOGS},
+    config::{
+        llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmModel, Protocol,
+        ThinkingFormat, LLM_MAX_PROVIDERS,
+    },
     llm::memory,
     store::{self, LlmProvider},
     Refusal,
@@ -36,56 +43,143 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
-/// One relay slot as the panel submits it.
+/// One provider as the panel submits it.
+///
+/// `id` is empty for a card the panel just created; the store hands those out
+/// so an id is never reused and a key is never inherited by a new row.
 #[derive(Deserialize)]
-pub(crate) struct RelaySlot {
+pub(crate) struct ProviderUpdate {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    /// Empty keeps the address already stored under this `id`.
     #[serde(default)]
     base_url: String,
     /// Three states, and the difference matters: omitted keeps the stored key
     /// (so editing a URL never means re-typing the secret), an empty string
-    /// clears the slot, a value replaces it.
+    /// clears it, a value replaces it.
     #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    protocol: Protocol,
+    #[serde(default)]
+    auth: Auth,
+    #[serde(default)]
+    thinking_format: ThinkingFormat,
+    #[serde(default)]
+    models: Vec<ModelUpdate>,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct RelaysUpdate {
-    /// The `secret_revision` the panel read. A stale value is a 409, so a
-    /// second tab cannot overwrite a key it never saw.
+pub(crate) struct ProvidersUpdate {
+    /// The `notify-config` revision the panel read. Stale is a 409.
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    /// The `notify-secrets` revision the panel read. Stale is a 409.
     #[serde(default)]
     expected_secret_revision: Option<u64>,
     #[serde(default)]
-    providers: Vec<RelaySlot>,
+    providers: Vec<ProviderUpdate>,
 }
 
-impl RelaysUpdate {
-    /// Drop the secrets as soon as the request is done with them. Every exit
-    /// path calls it, including the failures: a rejected save must not leave a
-    /// key sitting in a buffer for the rest of the allocation's life.
+impl ProvidersUpdate {
+    /// Drop the keys as soon as the request is done with them. Every exit path
+    /// calls it, including the failures: a rejected save must not leave a key
+    /// sitting in a buffer for the rest of the allocation's life.
     fn wipe(&mut self) {
-        for slot in &mut self.providers {
-            if let Some(key) = slot.api_key.as_mut() {
+        for provider in &mut self.providers {
+            if let Some(key) = provider.api_key.as_mut() {
                 key.zeroize();
             }
-            slot.base_url.zeroize();
+            provider.base_url.zeroize();
         }
     }
 }
 
+/// One model as the panel submits it. `efforts` is flattened — the panel never
+/// sees serde's tag-inside-a-field shape.
 #[derive(Deserialize)]
-pub(crate) struct MemoryQuery {
-    /// Which group's episodes to drop. Absent clears every group.
+pub(crate) struct ModelUpdate {
     #[serde(default)]
-    local_id: Option<u32>,
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    vision: bool,
+    #[serde(default)]
+    context_window: u32,
+    #[serde(default)]
+    max_tokens: u32,
+    #[serde(default)]
+    reasoning: String,
+    #[serde(default)]
+    efforts: Vec<EffortUpdate>,
 }
 
-/// The only thing the panel learns about a stored credential.
-pub(super) fn providers_view(providers: &[LlmProvider]) -> Vec<Value> {
-    providers
+#[derive(Deserialize)]
+pub(crate) struct EffortUpdate {
+    #[serde(default)]
+    id: String,
+    /// `off`, `level` or `budget`.
+    #[serde(default)]
+    kind: String,
+    /// The named level, or the token budget.
+    #[serde(default)]
+    value: Value,
+}
+
+/// The provider list as the panel sees it: both halves joined by `id`, with
+/// `api_key_set` standing in for the key itself.
+pub(super) fn providers_view(cfg: &LlmConfig, secrets: &[LlmProvider]) -> Vec<Value> {
+    cfg.providers
         .iter()
         .enumerate()
-        .map(|(index, provider)| json!({ "index": index, "set": provider.is_set() }))
+        .map(|(index, entry)| {
+            let secret = crate::notify::llm::secret_for(entry, secrets, index);
+            json!({
+                "id": entry.id,
+                "name": display_name(entry, secret),
+                "base_url": secret.map(|secret| secret.base_url.clone()).unwrap_or_default(),
+                "api_key_set": secret.is_some_and(|secret| !secret.api_key.trim().is_empty()),
+                "protocol": entry.protocol,
+                "auth": entry.auth,
+                "thinking_format": entry.thinking_format,
+                "models": entry.models.iter().map(model_view).collect::<Vec<Value>>(),
+            })
+        })
         .collect()
+}
+
+/// The host is the only sensible label for a card whose name is still empty.
+fn display_name(entry: &crate::notify::config::Provider, secret: Option<&LlmProvider>) -> String {
+    let name = entry.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    secret
+        .and_then(|secret| reqwest::Url::parse(&secret.base_url).ok())
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn model_view(model: &LlmModel) -> Value {
+    json!({
+        "id": model.id,
+        "name": model.name,
+        "vision": model.vision,
+        "context_window": model.context_window,
+        "max_tokens": model.max_tokens,
+        "reasoning": model.reasoning,
+        "efforts": model.efforts.iter().map(|effort| {
+            let (kind, value) = match &effort.kind {
+                EffortKind::Off => ("off", Value::Null),
+                EffortKind::Level { value } => ("level", json!(value)),
+                EffortKind::Budget { value } => ("budget", json!(value)),
+            };
+            json!({ "id": effort.id, "kind": kind, "value": value })
+        }).collect::<Vec<Value>>(),
+    })
 }
 
 /// The panel's episodic list: group, sentence, time. The record holds no
@@ -121,11 +215,11 @@ pub(super) fn memory_view(
     }
 }
 
-pub(crate) async fn update_llm_relays(
+pub(crate) async fn update_llm_providers(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
-    Json(mut update): Json<RelaysUpdate>,
+    Json(mut update): Json<ProvidersUpdate>,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
@@ -137,48 +231,83 @@ pub(crate) async fn update_llm_relays(
             return reply(io_status(&error), None, error.to_string());
         }
     };
-    match apply_relays(&store, &mut update) {
+    match apply_providers(&store, &mut update) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
         Err(RelayError::Refused(refusal)) => super::refused(refusal),
         Err(RelayError::Status(status, message)) => reply(status, None, message),
-        // `apply_relays` never names a field; a relay is the whole list.
-        Err(RelayError::Invalid(_, message)) => reply(StatusCode::BAD_REQUEST, None, message),
+        Err(RelayError::Invalid(field, message)) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": field })),
+            message,
+        ),
     }
 }
 
 /// The handler's body, minus the HTTP envelope: everything here takes the store
 /// so a test can drive it without the process-global database.
-fn apply_relays(
+fn apply_providers(
     store: &crate::storage::Store,
-    update: &mut RelaysUpdate,
+    update: &mut ProvidersUpdate,
 ) -> Result<Value, RelayError> {
-    let (existing, _) = store::load_llm_providers(store)
+    let mut cfg = load_config(store)?;
+    let (secrets, _) = store::load_llm_providers(store)
         .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
-    let built = merge_relays(&existing, &mut update.providers)
-        .map_err(|message| RelayError::Status(StatusCode::BAD_REQUEST, message))?;
-    let expected = update.expected_secret_revision;
-    // The keys are already resolved into `built`; nothing below needs the
-    // request body again, so it is scrubbed before the write.
-    update.wipe();
-    if let Err(error) = store::save_llm_providers(store, built.clone(), expected) {
-        return Err(match store::revision_conflict(&error) {
-            Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
-            None => RelayError::Status(io_status(&error), error.to_string()),
-        });
+    let (entries, next_secrets) = build_providers(&cfg.llm, &secrets, &mut update.providers)?;
+    cfg.llm.providers = entries;
+    // One definition of "valid config", so the panel and the worker cannot
+    // disagree: the url/limit rules live in `config`, not here.
+    if let Err(message) = crate::notify::config::validate(&cfg) {
+        update.wipe();
+        return Err(RelayError::Invalid("llm.providers", message));
     }
-    // Read back instead of trusting the write's return value: "已保存" in the
-    // panel has to mean the record says so, not that a call came back `Ok`.
-    let (providers, revision) = store::load_llm_providers(store)
+    // Nothing below needs the request body again, so it is scrubbed first.
+    update.wipe();
+    let saved = store::save_providers(
+        store,
+        &cfg,
+        update.expected_revision,
+        next_secrets.clone(),
+        update.expected_secret_revision,
+    );
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            return Err(match store::revision_conflict(&error) {
+                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
+                None => RelayError::Status(io_status(&error), error.to_string()),
+            })
+        }
+    };
+    // Read back instead of trusting the write: "已保存" in the panel has to
+    // mean the records say so, not that a call came back `Ok`.
+    let landed_cfg = load_config(store)?;
+    let (landed_secrets, _) = store::load_llm_providers(store)
         .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
-    if !landed(&built, &providers) {
+    if !landed(&next_secrets, &landed_secrets) || landed_cfg.llm.providers != cfg.llm.providers {
         return Err(RelayError::Refused(Refusal::revision_conflict(
-            revision.unwrap_or(0),
+            saved.config.unwrap_or(0),
         )));
     }
     Ok(json!({
-        "secret_revision": revision.unwrap_or(0),
-        "providers": providers_view(&providers),
+        "revision": saved.config.unwrap_or(0),
+        "secret_revision": saved.secret.unwrap_or(0),
+        "providers": providers_view(&landed_cfg.llm, &landed_secrets),
     }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MemoryQuery {
+    /// Which group's episodes to drop. Absent clears every group.
+    #[serde(default)]
+    local_id: Option<u32>,
+}
+
+fn load_config(
+    store: &crate::storage::Store,
+) -> Result<crate::notify::config::NotifyConfig, RelayError> {
+    store::load_config(store)
+        .map(|(cfg, _)| cfg)
+        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))
 }
 
 #[derive(Debug)]
@@ -219,66 +348,160 @@ pub(crate) async fn delete_llm_memory(
     }
 }
 
-/// Resolve the submitted slots against what the record already holds.
+/// Resolve the submitted list against what the records already hold.
 ///
-/// A cleared slot stays in the list as an empty placeholder rather than closing
-/// the gap: providers are paired with `config.llm.catalogs` **by index**, so
-/// dropping one would silently hand the next relay's key to the wrong catalog.
-/// Only trailing empty slots are trimmed, because nothing pairs with them.
-fn merge_relays(
+/// Deletion is "absent from the list": a provider the panel dropped loses both
+/// its config half and its sealed key, because nothing pairs with it any more.
+/// An empty `base_url` or a missing `api_key` keeps what was stored under the
+/// same `id`, which is what makes editing a card without re-typing the secret
+/// work.
+fn build_providers(
+    cfg: &LlmConfig,
     existing: &[LlmProvider],
-    slots: &mut [RelaySlot],
-) -> Result<Vec<LlmProvider>, String> {
-    if slots.len() > LLM_MAX_CATALOGS {
-        return Err(format!("最多 {LLM_MAX_CATALOGS} 条中转"));
+    submitted: &mut [ProviderUpdate],
+) -> Result<(Vec<crate::notify::config::Provider>, Vec<LlmProvider>), RelayError> {
+    if submitted.len() > LLM_MAX_PROVIDERS {
+        return Err(RelayError::Invalid(
+            "llm.providers",
+            format!("最多 {LLM_MAX_PROVIDERS} 个提供商"),
+        ));
     }
-    let mut out = Vec::with_capacity(slots.len());
-    for (index, slot) in slots.iter_mut().enumerate() {
-        let kept = existing.get(index);
-        let base_url = if slot.base_url.trim().is_empty() {
-            kept.map(|provider| provider.base_url.clone())
+    // Both halves' ids: a row deleted in this very request still holds its key
+    // in `existing`, so a new row must not be handed that id.
+    let mut used: Vec<String> = cfg
+        .providers
+        .iter()
+        .map(|entry| entry.id.clone())
+        .chain(existing.iter().map(|secret| secret.id.clone()))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut entries = Vec::with_capacity(submitted.len());
+    let mut secrets = Vec::with_capacity(submitted.len());
+    for provider in submitted.iter_mut() {
+        let id = match provider.id.trim() {
+            "" => next_id(&mut used),
+            id => {
+                let id = id.to_string();
+                if seen.contains(&id) {
+                    return Err(RelayError::Invalid(
+                        "llm.providers",
+                        "同一个提供商出现了两次，请刷新后重试".to_string(),
+                    ));
+                }
+                id
+            }
+        };
+        seen.push(id.clone());
+        let kept = existing.iter().find(|secret| secret.id == id);
+        let base_url = if provider.base_url.trim().is_empty() {
+            kept.map(|secret| secret.base_url.clone())
                 .unwrap_or_default()
         } else {
-            let url = slot.base_url.trim().to_string();
+            let url = provider.base_url.trim().to_string();
             if !llm_base_url_allowed(&url) {
-                return Err("中转地址必须是 https，或本机 127.0.0.1/localhost".to_string());
+                return Err(RelayError::Invalid(
+                    "llm.providers",
+                    "API 地址必须是 https（本机可以是 http），且不能带用户名、查询串或片段"
+                        .to_string(),
+                ));
             }
             url
         };
-        let api_key = match slot.api_key.take() {
+        let api_key = match provider.api_key.take() {
             Some(mut key) => {
                 let trimmed = key.trim().to_string();
                 key.zeroize();
                 trimmed
             }
             None => kept
-                .map(|provider| provider.api_key.to_string())
+                .map(|secret| secret.api_key.to_string())
                 .unwrap_or_default(),
         };
-        // A URL with no key is a half slot. Keeping it empty (instead of
-        // storing a keyless entry) is what `LlmProvider::is_set` and `ready`
-        // already mean by "not configured".
-        out.push(if api_key.is_empty() || base_url.is_empty() {
-            LlmProvider::new("", "")
-        } else {
-            LlmProvider::new(&base_url, &api_key)
-        });
+        let entry = crate::notify::config::Provider {
+            id: id.clone(),
+            name: provider.name.trim().to_string(),
+            protocol: provider.protocol,
+            auth: provider.auth,
+            thinking_format: provider.thinking_format,
+            models: provider
+                .models
+                .iter_mut()
+                .map(parse_model)
+                .collect::<Result<Vec<LlmModel>, RelayError>>()?,
+        };
+        secrets.push(LlmProvider::new(&id, &base_url, &api_key));
+        entries.push(entry);
     }
-    while out.last().is_some_and(|provider| !provider.is_set()) {
-        out.pop();
-    }
-    Ok(out)
+    Ok((entries, secrets))
 }
 
-/// Did the record keep exactly what we asked for? Counts, set flags and URLs
-/// only — the keys are compared by presence, never by value, so this can never
-/// log one.
+/// `p1`, `p2`, … — the smallest handle nobody is using, so a deleted id is
+/// never handed out again to a row that would inherit its key.
+fn next_id(used: &mut Vec<String>) -> String {
+    for index in 0..u32::MAX as usize {
+        let id = store::provider_id(index);
+        if !used.contains(&id) {
+            used.push(id.clone());
+            return id;
+        }
+    }
+    unreachable!("a provider id is always free")
+}
+
+fn parse_model(model: &mut ModelUpdate) -> Result<LlmModel, RelayError> {
+    let efforts = model
+        .efforts
+        .iter_mut()
+        .map(|effort| {
+            let kind = match effort.kind.trim() {
+                "off" | "" => EffortKind::Off,
+                "level" => EffortKind::Level {
+                    value: effort.value.as_str().unwrap_or_default().trim().to_string(),
+                },
+                "budget" => EffortKind::Budget {
+                    value: effort.value.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+                },
+                _ => {
+                    return Err(RelayError::Invalid(
+                        "llm.providers",
+                        "思维链档位的类型只能是 off、level 或 budget".to_string(),
+                    ))
+                }
+            };
+            if let EffortKind::Level { value } = &kind {
+                if value.is_empty() {
+                    return Err(RelayError::Invalid(
+                        "llm.providers",
+                        "level 档位需要一个名字".to_string(),
+                    ));
+                }
+            }
+            Ok(Effort {
+                id: effort.id.trim().to_string(),
+                kind,
+            })
+        })
+        .collect::<Result<Vec<Effort>, RelayError>>()?;
+    Ok(LlmModel {
+        id: model.id.trim().to_string(),
+        name: model.name.trim().to_string(),
+        vision: model.vision,
+        context_window: model.context_window,
+        max_tokens: model.max_tokens,
+        reasoning: model.reasoning.trim().to_string(),
+        efforts,
+    })
+}
+
+/// Did the records keep exactly what we asked for? Ids, addresses and set
+/// flags only — keys are compared by presence, never by value, so this can
+/// never log one.
 fn landed(wanted: &[LlmProvider], got: &[LlmProvider]) -> bool {
     wanted.len() == got.len()
-        && wanted
-            .iter()
-            .zip(got)
-            .all(|(want, got)| want.is_set() == got.is_set() && want.base_url == got.base_url)
+        && wanted.iter().zip(got).all(|(want, got)| {
+            want.id == got.id && want.is_set() == got.is_set() && want.base_url == got.base_url
+        })
 }
 
 /// The persona cards as the panel sees them, plus the shipped one it may copy
@@ -610,89 +833,303 @@ mod tests {
     use super::*;
     use crate::notify::test_support::TestStore;
 
-    fn update(base_url: &str, api_key: Option<&str>) -> RelaysUpdate {
-        RelaysUpdate {
+    fn provider_card(
+        id: &str,
+        name: &str,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> ProviderUpdate {
+        ProviderUpdate {
+            id: id.to_string(),
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            api_key: api_key.map(str::to_string),
+            protocol: crate::notify::config::Protocol::ChatCompletions,
+            auth: crate::notify::config::Auth::Auto,
+            thinking_format: crate::notify::config::ThinkingFormat::Auto,
+            models: Vec::new(),
+        }
+    }
+
+    fn update(providers: Vec<ProviderUpdate>) -> ProvidersUpdate {
+        ProvidersUpdate {
+            expected_revision: None,
             expected_secret_revision: None,
-            providers: vec![RelaySlot {
-                base_url: base_url.to_string(),
-                api_key: api_key.map(str::to_string),
-            }],
+            providers,
+        }
+    }
+
+    fn model(id: &str) -> ModelUpdate {
+        ModelUpdate {
+            id: id.to_string(),
+            name: String::new(),
+            vision: false,
+            context_window: 0,
+            max_tokens: 512,
+            reasoning: String::new(),
+            efforts: Vec::new(),
         }
     }
 
     #[test]
-    fn a_saved_relay_round_trips_and_the_reply_only_carries_flags() {
-        let store = TestStore::new("llm-api-relays");
-        let mut body = update("https://api.deepseek.com", Some("sk-marker-value"));
-        let view = apply_relays(&store.1, &mut body).expect("第一次保存");
+    fn a_saved_provider_round_trips_and_the_reply_never_carries_the_key() {
+        let store = TestStore::new("llm-api-providers");
+        let mut body = update(vec![provider_card(
+            "",
+            "DeepSeek",
+            "https://api.deepseek.com",
+            Some("sk-marker-value"),
+        )]);
+        let view = apply_providers(&store.1, &mut body).expect("第一次保存");
 
         let text = serde_json::to_string(&view).unwrap();
         assert!(
             !text.contains("sk-marker-value"),
             "响应里不能有 Key：{text}"
         );
-        assert!(
-            !text.contains("api.deepseek.com"),
-            "响应里不能有 URL：{text}"
+        assert_eq!(view["providers"][0]["id"], "p1", "新行由服务端发号");
+        assert_eq!(view["providers"][0]["name"], "DeepSeek");
+        assert_eq!(
+            view["providers"][0]["base_url"], "https://api.deepseek.com",
+            "地址要回显，面板得能编辑它"
         );
-        assert_eq!(view["providers"][0]["set"], true);
-        assert_eq!(view["secret_revision"], 1);
+        assert_eq!(view["providers"][0]["api_key_set"], true);
+        // The store's revision counter is global, so the exact number is not
+        // the point — that it moved, and that the record agrees, is.
+        assert!(view["secret_revision"].as_u64().unwrap() > 0);
+        let (_, revision) = store::load_llm_providers(&store.1).unwrap();
+        assert_eq!(view["secret_revision"].as_u64(), revision);
 
         let (stored, _) = store::load_llm_providers(&store.1).unwrap();
-        assert_eq!(stored[0].base_url, "https://api.deepseek.com");
+        assert_eq!(stored[0].id, "p1");
         assert_eq!(stored[0].api_key.to_string(), "sk-marker-value");
     }
 
     #[test]
-    fn a_second_save_that_omits_the_key_keeps_it_and_bumps_the_revision() {
-        let store = TestStore::new("llm-api-keep");
-        apply_relays(
+    fn an_omitted_key_keeps_the_stored_one_while_the_url_changes() {
+        let store = TestStore::new("llm-api-providers-keep");
+        apply_providers(
             &store.1,
-            &mut update("https://a.example.com", Some("sk-keep")),
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-keep"),
+            )]),
         )
         .expect("第一次保存");
-        // Only the URL changes: the key field is absent from the patch.
-        let view =
-            apply_relays(&store.1, &mut update("https://b.example.com", None)).expect("第二次保存");
-        assert_eq!(view["secret_revision"], 2);
+        // The panel edits the address only; the key field is absent.
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "p1",
+                "A",
+                "https://b.example.com",
+                None,
+            )]),
+        )
+        .expect("第二次保存");
         let (stored, _) = store::load_llm_providers(&store.1).unwrap();
         assert_eq!(stored[0].base_url, "https://b.example.com");
         assert_eq!(stored[0].api_key.to_string(), "sk-keep");
     }
 
     #[test]
-    fn a_stale_secret_revision_is_refused_and_nothing_is_written() {
-        let store = TestStore::new("llm-api-cas");
-        apply_relays(
+    fn an_empty_key_clears_the_stored_one() {
+        let store = TestStore::new("llm-api-providers-clear");
+        apply_providers(
             &store.1,
-            &mut update("https://a.example.com", Some("sk-one")),
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-a"),
+            )]),
         )
         .expect("第一次保存");
-        let mut stale = update("https://evil.example.com", Some("sk-two"));
-        stale.expected_secret_revision = Some(0);
-        let error = apply_relays(&store.1, &mut stale).unwrap_err();
+        let view = apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "p1",
+                "A",
+                "https://a.example.com",
+                Some(""),
+            )]),
+        )
+        .expect("清空 Key");
+        assert_eq!(view["providers"][0]["api_key_set"], false);
+        let (stored, _) = store::load_llm_providers(&store.1).unwrap();
+        assert!(stored[0].api_key.is_empty());
+        assert_eq!(stored[0].base_url, "https://a.example.com", "地址留着");
+    }
+
+    #[test]
+    fn a_deleted_row_takes_its_key_with_it_and_does_not_hand_it_to_the_next() {
+        let store = TestStore::new("llm-api-providers-delete");
+        apply_providers(
+            &store.1,
+            &mut update(vec![
+                provider_card("", "A", "https://a.example.com", Some("sk-a")),
+                provider_card("", "B", "https://b.example.com", Some("sk-b")),
+            ]),
+        )
+        .expect("两次保存");
+        // Deleting the first card: the panel now sends only B.
+        let view = apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "p2",
+                "B",
+                "https://b.example.com",
+                None,
+            )]),
+        )
+        .expect("删掉第一张");
+        assert_eq!(view["providers"][0]["id"], "p2");
+        assert_eq!(view["providers"][0]["api_key_set"], true);
+        let (stored, _) = store::load_llm_providers(&store.1).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, "p2");
+        assert_eq!(stored[0].api_key.to_string(), "sk-b");
+        let (cfg, _) = store::load_config(&store.1).unwrap();
+        assert_eq!(cfg.llm.providers.len(), 1);
+        assert_eq!(cfg.llm.providers[0].id, "p2");
+    }
+
+    #[test]
+    fn a_new_card_never_reuses_a_deleted_id() {
+        // Reuse would pair the new card with the deleted card's stored address
+        // and key, which is a credential transplant by another name.
+        let store = TestStore::new("llm-api-providers-id");
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-a"),
+            )]),
+        )
+        .expect("第一次保存");
+        let view = apply_providers(
+            &store.1,
+            &mut update(vec![provider_card("", "B", "https://b.example.com", None)]),
+        )
+        .expect("换一张");
+        assert_eq!(view["providers"][0]["id"], "p2");
+        assert_eq!(view["providers"][0]["api_key_set"], false);
+    }
+
+    #[test]
+    fn the_same_id_twice_is_refused_rather_than_duplicated() {
+        let store = TestStore::new("llm-api-providers-dupe");
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-a"),
+            )]),
+        )
+        .expect("第一次保存");
+        match apply_providers(
+            &store.1,
+            &mut update(vec![
+                provider_card("p1", "A", "https://a.example.com", None),
+                provider_card("p1", "B", "https://b.example.com", Some("sk-b")),
+            ]),
+        )
+        .unwrap_err()
+        {
+            RelayError::Invalid(field, _) => assert_eq!(field, "llm.providers"),
+            _ => panic!("重复 id 应当是 400"),
+        }
+        let (stored, _) = store::load_llm_providers(&store.1).unwrap();
+        assert_eq!(stored.len(), 1, "拒绝就是不写");
+    }
+
+    #[test]
+    fn a_row_replacing_a_deleted_one_cannot_take_its_id_in_the_same_request() {
+        // Delete p1 and add a new card in one save: the new card is empty, so
+        // if it were given `p1` it would inherit the deleted card's address and
+        // key — a credential transplant.
+        let store = TestStore::new("llm-api-providers-replace");
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-a"),
+            )]),
+        )
+        .expect("第一次保存");
+        let view = apply_providers(
+            &store.1,
+            &mut update(vec![
+                provider_card("", "B", "https://b.example.com", None),
+                provider_card("", "C", "https://c.example.com", None),
+            ]),
+        )
+        .expect("换两张");
+        assert_eq!(view["providers"][0]["id"], "p2");
+        assert_eq!(view["providers"][1]["id"], "p3");
+        assert_eq!(view["providers"][0]["api_key_set"], false);
+        let (stored, _) = store::load_llm_providers(&store.1).unwrap();
+        assert_eq!(stored.len(), 2, "p1 的密钥跟着它一起走了");
+        assert!(stored.iter().all(|secret| secret.id != "p1"));
+    }
+
+    #[test]
+    fn a_stale_config_revision_is_refused_and_nothing_is_written() {
+        let store = TestStore::new("llm-api-providers-cas");
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-one"),
+            )]),
+        )
+        .expect("第一次保存");
+        let mut stale = update(vec![provider_card(
+            "p1",
+            "A",
+            "https://evil.example.com",
+            Some("sk-two"),
+        )]);
+        stale.expected_revision = Some(0);
+        let error = apply_providers(&store.1, &mut stale).unwrap_err();
         match error {
-            RelayError::Refused(refusal) => {
-                assert_eq!(refusal.code(), "revision_conflict");
-                assert_eq!(refusal.data["current_revision"], 1);
-            }
+            RelayError::Refused(refusal) => assert_eq!(refusal.code(), "revision_conflict"),
             RelayError::Status(..) | RelayError::Invalid(..) => {
                 panic!("应当拒绝，而不是状态错误")
             }
         }
+        let (cfg, _) = store::load_config(&store.1).unwrap();
+        assert_eq!(cfg.llm.providers[0].name, "A");
         let (stored, _) = store::load_llm_providers(&store.1).unwrap();
-        assert_eq!(stored[0].base_url, "https://a.example.com");
         assert_eq!(stored[0].api_key.to_string(), "sk-one", "旧 Key 不能被覆盖");
     }
 
     #[test]
-    fn saving_relays_never_disturbs_the_app_secret() {
-        // Both live in `notify-secrets`; a relay write must not clear the QQ
+    fn saving_providers_never_disturbs_the_app_secret() {
+        // Both live in `notify-secrets`; a provider write must not clear the QQ
         // half, which is the failure mode the record-level test exists for.
-        let store = TestStore::new("llm-api-appsecret");
+        let store = TestStore::new("llm-api-providers-appsecret");
         store::save_secret(&store.1, Some("app-secret-marker"), None).expect("写入 AppSecret");
-        apply_relays(&store.1, &mut update("https://a.example.com", Some("sk-a")))
-            .expect("保存中转");
+        apply_providers(
+            &store.1,
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "https://a.example.com",
+                Some("sk-a"),
+            )]),
+        )
+        .expect("保存提供商");
         let (secret, _) = store::load_secret(&store.1).unwrap();
         assert_eq!(
             secret.map(|s| s.expose().to_string()).as_deref(),
@@ -701,24 +1138,116 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_relay_is_refused_and_leaves_the_record_alone() {
-        let store = TestStore::new("llm-api-refuse");
-        let error = apply_relays(
+    fn a_plain_http_address_is_refused_as_a_field_error() {
+        let store = TestStore::new("llm-api-providers-url");
+        let error = apply_providers(
             &store.1,
-            &mut update("http://not-loopback.example", Some("sk")),
+            &mut update(vec![provider_card(
+                "",
+                "A",
+                "http://not-loopback.example",
+                Some("sk"),
+            )]),
         )
         .unwrap_err();
         match error {
-            RelayError::Status(status, message) => {
-                assert_eq!(status, StatusCode::BAD_REQUEST);
+            RelayError::Invalid(field, message) => {
+                assert_eq!(field, "llm.providers");
                 assert!(message.contains("https"), "{message}");
             }
-            RelayError::Refused(_) | RelayError::Invalid(_, _) => {
-                panic!("地址不合法应当是 400")
-            }
+            RelayError::Refused(_) | RelayError::Status(..) => panic!("地址不合法应当是 400"),
         }
-        let (stored, _) = store::load_llm_providers(&store.1).unwrap();
-        assert!(stored.is_empty());
+        assert!(store::load_llm_providers(&store.1).unwrap().0.is_empty());
+        assert!(store::load_config(&store.1)
+            .unwrap()
+            .0
+            .llm
+            .providers
+            .is_empty());
+    }
+
+    #[test]
+    fn more_providers_than_the_limit_are_refused_before_anything_is_written() {
+        let store = TestStore::new("llm-api-providers-limit");
+        let many: Vec<ProviderUpdate> = (0..=LLM_MAX_PROVIDERS)
+            .map(|index| {
+                provider_card(
+                    "",
+                    "A",
+                    &format!("https://a{index}.example.com"),
+                    Some("sk"),
+                )
+            })
+            .collect();
+        let error = apply_providers(&store.1, &mut update(many)).unwrap_err();
+        match error {
+            RelayError::Invalid(_, message) => {
+                assert!(
+                    message.contains(&LLM_MAX_PROVIDERS.to_string()),
+                    "{message}"
+                )
+            }
+            _ => panic!("超过上限应当是 400"),
+        }
+        assert!(store::load_llm_providers(&store.1).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn models_and_their_efforts_survive_the_round_trip() {
+        let store = TestStore::new("llm-api-providers-models");
+        let mut entry = provider_card("", "A", "https://a.example.com", Some("sk"));
+        entry.models = vec![ModelUpdate {
+            id: "deepseek-v4".to_string(),
+            name: "V4".to_string(),
+            vision: true,
+            context_window: 128_000,
+            max_tokens: 8192,
+            reasoning: "high".to_string(),
+            efforts: vec![
+                EffortUpdate {
+                    id: "high".to_string(),
+                    kind: "level".to_string(),
+                    value: json!("high"),
+                },
+                EffortUpdate {
+                    id: "long".to_string(),
+                    kind: "budget".to_string(),
+                    value: json!(32000),
+                },
+                EffortUpdate {
+                    id: "off".to_string(),
+                    kind: "off".to_string(),
+                    value: Value::Null,
+                },
+            ],
+        }];
+        let view = apply_providers(&store.1, &mut update(vec![entry])).expect("保存模型目录");
+        let model = &view["providers"][0]["models"][0];
+        assert_eq!(model["id"], "deepseek-v4");
+        assert_eq!(model["vision"], true);
+        assert_eq!(model["efforts"][0]["kind"], "level");
+        assert_eq!(model["efforts"][0]["value"], "high");
+        assert_eq!(model["efforts"][1]["kind"], "budget");
+        assert_eq!(model["efforts"][1]["value"], 32000);
+        assert_eq!(model["efforts"][2]["kind"], "off");
+    }
+
+    #[test]
+    fn an_unknown_effort_kind_is_a_field_error() {
+        let store = TestStore::new("llm-api-providers-effort");
+        let mut entry = provider_card("", "A", "https://a.example.com", Some("sk"));
+        entry.models = vec![ModelUpdate {
+            efforts: vec![EffortUpdate {
+                id: "x".to_string(),
+                kind: "turbo".to_string(),
+                value: json!("y"),
+            }],
+            ..model("m")
+        }];
+        match apply_providers(&store.1, &mut update(vec![entry])).unwrap_err() {
+            RelayError::Invalid(field, _) => assert_eq!(field, "llm.providers"),
+            _ => panic!("未知档位应当是 400"),
+        }
     }
 
     #[test]
@@ -787,120 +1316,57 @@ mod tests {
         assert_eq!(rows[1]["local_id"], 11);
     }
 
-    fn slot(base_url: &str, api_key: Option<&str>) -> RelaySlot {
-        RelaySlot {
-            base_url: base_url.to_string(),
-            api_key: api_key.map(str::to_string),
-        }
-    }
-
-    fn provider(base_url: &str, api_key: &str) -> LlmProvider {
-        LlmProvider::new(base_url, api_key)
-    }
-
     #[test]
-    fn an_omitted_key_keeps_the_stored_one_and_only_the_url_changes() {
-        let existing = [provider("https://old.example.com", "sk-stored-marker")];
-        let mut slots = [slot("https://new.example.com/v1", None)];
-        let merged = merge_relays(&existing, &mut slots).unwrap();
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].base_url, "https://new.example.com/v1");
-        assert_eq!(merged[0].api_key.to_string(), "sk-stored-marker");
-    }
-
-    #[test]
-    fn an_empty_key_clears_the_slot_without_closing_the_gap() {
-        // The second slot is cleared while the third still holds a key. The
-        // list must keep its length: slot three is paired with catalog three.
-        let existing = [
-            provider("https://a.example.com", "sk-a"),
-            provider("https://b.example.com", "sk-b"),
-            provider("https://c.example.com", "sk-c"),
-        ];
-        let mut slots = [slot("", Some("")), slot("", Some("")), slot("", None)];
-        let merged = merge_relays(&existing, &mut slots).unwrap();
-        assert_eq!(merged.len(), 3);
-        assert!(!merged[0].is_set());
-        assert!(!merged[1].is_set());
-        assert_eq!(merged[2].api_key.to_string(), "sk-c");
-    }
-
-    #[test]
-    fn trailing_empty_slots_are_trimmed_but_a_hole_in_the_middle_is_not() {
-        // Both slots ask to be cleared, so nothing is left to pair with.
-        let existing = [provider("https://a.example.com", "sk-a")];
-        let mut slots = [slot("", Some("")), slot("", Some(""))];
-        assert!(merge_relays(&existing, &mut slots).unwrap().is_empty());
-
-        let mut slots = [
-            slot("https://a.example.com", None),
-            slot("", Some("")),
-            slot("https://c.example.com", Some("sk-c")),
-        ];
-        let merged =
-            merge_relays(&[provider("https://a.example.com", "sk-a")], &mut slots).unwrap();
-        assert_eq!(merged.len(), 3);
-        assert!(merged[0].is_set() && !merged[1].is_set() && merged[2].is_set());
-    }
-
-    #[test]
-    fn a_plain_http_relay_is_refused_and_a_loopback_one_is_not() {
-        let mut slots = [slot("http://relay.example.com", Some("sk-a"))];
-        assert!(merge_relays(&[], &mut slots).is_err());
-
-        let mut slots = [slot("http://127.0.0.1:8080/v1", Some("sk-a"))];
-        assert!(merge_relays(&[], &mut slots).is_ok());
-    }
-
-    #[test]
-    fn a_key_without_a_url_is_not_stored() {
-        let mut slots = [slot("", Some("sk-orphan"))];
-        assert!(merge_relays(&[], &mut slots).unwrap().is_empty());
-    }
-
-    #[test]
-    fn four_slots_are_refused_before_anything_is_written() {
-        let mut slots = [
-            slot("https://a.example.com", Some("sk-a")),
-            slot("https://b.example.com", Some("sk-b")),
-            slot("https://c.example.com", Some("sk-c")),
-            slot("https://d.example.com", Some("sk-d")),
-        ];
-        let error = merge_relays(&[], &mut slots).unwrap_err();
-        assert!(error.contains("最多 3 条中转"), "{error}");
-    }
-
-    #[test]
-    fn the_view_carries_flags_and_never_a_key_or_a_url() {
-        let providers = [
-            provider("https://a.example.com", "sk-secret-marker"),
-            provider("", ""),
-        ];
-        let view = serde_json::to_string(&providers_view(&providers)).unwrap();
-        assert!(view.contains("\"set\":true"));
-        assert!(view.contains("\"set\":false"));
-        assert!(!view.contains("sk-secret-marker"));
-        assert!(!view.contains("a.example.com"));
+    fn the_view_shows_flags_and_the_address_but_never_the_key() {
+        let cfg = crate::notify::config::LlmConfig {
+            providers: vec![crate::notify::config::Provider {
+                id: "p1".to_string(),
+                name: String::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let secrets = [LlmProvider::new(
+            "p1",
+            "https://a.example.com",
+            "sk-secret-marker",
+        )];
+        let view = serde_json::to_string(&providers_view(&cfg, &secrets)).unwrap();
+        assert!(!view.contains("sk-secret-marker"), "{view}");
+        assert!(view.contains("\"api_key_set\":true"), "{view}");
+        assert!(view.contains("a.example.com"), "地址要看得见：{view}");
+        assert!(
+            view.contains("\"name\":\"a.example.com\""),
+            "空名字回落成主机名"
+        );
     }
 
     #[test]
     fn a_wipe_leaves_no_key_in_the_request() {
-        let mut update = RelaysUpdate {
+        let mut body = ProvidersUpdate {
+            expected_revision: Some(1),
             expected_secret_revision: Some(1),
-            providers: vec![slot("https://a.example.com", Some("sk-marker"))],
+            providers: vec![provider_card(
+                "p1",
+                "A",
+                "https://a.example.com",
+                Some("sk-marker"),
+            )],
         };
-        update.wipe();
-        assert_eq!(update.providers[0].api_key.as_deref(), Some(""));
-        assert!(update.providers[0].base_url.is_empty());
+        body.wipe();
+        assert_eq!(body.providers[0].api_key.as_deref(), Some(""));
+        assert!(body.providers[0].base_url.is_empty());
     }
 
     #[test]
-    fn landed_compares_presence_not_secret_values() {
-        let wanted = [provider("https://a.example.com", "sk-one")];
-        let same = [provider("https://a.example.com", "sk-two")];
-        let missing = [provider("", "")];
-        assert!(landed(&wanted, &same));
-        assert!(!landed(&wanted, &missing));
-        assert!(!landed(&wanted, &[]));
+    fn landed_compares_ids_and_presence_not_secret_values() {
+        let a = LlmProvider::new("p1", "https://a.example.com", "sk-one");
+        let same = LlmProvider::new("p1", "https://a.example.com", "sk-two");
+        let other_id = LlmProvider::new("p2", "https://a.example.com", "sk-one");
+        let missing = LlmProvider::new("p1", "https://a.example.com", "");
+        assert!(landed(std::slice::from_ref(&a), &[same]));
+        assert!(!landed(std::slice::from_ref(&a), &[other_id]));
+        assert!(!landed(std::slice::from_ref(&a), &[missing]));
+        assert!(!landed(&[a], &[]));
     }
 }

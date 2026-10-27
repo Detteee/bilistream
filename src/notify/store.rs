@@ -65,7 +65,7 @@ pub struct SettingsSnapshot {
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
     let mut records = settings_records(store)?;
     let secrets = records.remove(SECRETS_RECORD);
-    let llm_providers = SecretDocState::from_doc(secrets.clone())?.llm;
+    let llm_providers = with_ids(SecretDocState::from_doc(secrets.clone())?.llm);
     Ok(SettingsSnapshot {
         config: parse_config(records.remove(CONFIG_RECORD))?,
         secret: parse_secret(secrets)?,
@@ -115,7 +115,8 @@ impl PartialEq for AppSecret {
 struct SecretsDoc {
     #[serde(default)]
     qq: QqSecrets,
-    /// 中转 keys, in the same order as `notify-config.llm.catalogs`. Both
+    /// Provider addresses and keys, paired with `notify-config.llm.providers`
+    /// by `id`. Both
     /// halves are written through their own paths, so every writer must carry
     /// the other side back unchanged (`secret_value`, `save_secret`,
     /// `save_all_with`) or saving one silently clears the other.
@@ -141,10 +142,13 @@ struct LlmSecrets {
     providers: Vec<LlmProvider>,
 }
 
-/// One relay credential. `Debug` never prints the key; the URL stays out too:
-/// the panel only learns that a slot is set.
+/// One provider's address and key, paired with [`crate::notify::config`]'s
+/// entry of the same `id`. `Debug` never prints the key.
 #[derive(Default)]
 pub struct LlmProvider {
+    /// The handle the panel and the config entry share. Empty only in records
+    /// written before ids existed; [`load_llm_providers`] fills those in.
+    pub id: String,
     pub base_url: String,
     pub api_key: Zeroizing<String>,
 }
@@ -154,12 +158,15 @@ impl<'de> Deserialize<'de> for LlmProvider {
         #[derive(Deserialize)]
         struct Raw {
             #[serde(default)]
+            id: String,
+            #[serde(default)]
             base_url: String,
             #[serde(default)]
             api_key: String,
         }
         let raw = Raw::deserialize(deserializer)?;
         Ok(Self {
+            id: raw.id,
             base_url: raw.base_url,
             api_key: Zeroizing::new(raw.api_key),
         })
@@ -169,6 +176,7 @@ impl<'de> Deserialize<'de> for LlmProvider {
 impl std::fmt::Debug for LlmProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmProvider")
+            .field("id", &self.id)
             .field("base_url_set", &!self.base_url.is_empty())
             .field("api_key_set", &!self.api_key.is_empty())
             .finish()
@@ -178,6 +186,7 @@ impl std::fmt::Debug for LlmProvider {
 impl Clone for LlmProvider {
     fn clone(&self) -> Self {
         Self {
+            id: self.id.clone(),
             base_url: self.base_url.clone(),
             api_key: Zeroizing::new(self.api_key.to_string()),
         }
@@ -185,8 +194,9 @@ impl Clone for LlmProvider {
 }
 
 impl LlmProvider {
-    pub fn new(base_url: &str, api_key: &str) -> Self {
+    pub fn new(id: &str, base_url: &str, api_key: &str) -> Self {
         Self {
+            id: id.trim().to_string(),
             base_url: base_url.trim().to_string(),
             api_key: Zeroizing::new(api_key.trim().to_string()),
         }
@@ -201,7 +211,8 @@ impl LlmProvider {
 impl Serialize for LlmProvider {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("LlmProvider", 2)?;
+        let mut state = serializer.serialize_struct("LlmProvider", 3)?;
+        state.serialize_field("id", &self.id)?;
         state.serialize_field("base_url", &self.base_url)?;
         state.serialize_field("api_key", &self.api_key.as_str())?;
         state.end()
@@ -842,7 +853,23 @@ impl SecretDocState {
 pub fn load_llm_providers(store: &Store) -> io::Result<(Vec<LlmProvider>, Option<u64>)> {
     let doc = store.read(SECRETS_RECORD)?;
     let revision = doc.as_ref().map(|doc| doc.revision);
-    Ok((SecretDocState::from_doc(doc)?.llm, revision))
+    Ok((with_ids(SecretDocState::from_doc(doc)?.llm), revision))
+}
+
+/// Records written before ids existed hold the same order as the config's
+/// provider list, so a positional id keeps the two halves paired.
+fn with_ids(mut providers: Vec<LlmProvider>) -> Vec<LlmProvider> {
+    for (index, provider) in providers.iter_mut().enumerate() {
+        if provider.id.trim().is_empty() {
+            provider.id = provider_id(index);
+        }
+    }
+    providers
+}
+
+/// The handle a fresh provider gets: `p1`, `p2`, … — stable across edits.
+pub fn provider_id(index: usize) -> String {
+    format!("p{}", index + 1)
 }
 
 /// Replace every relay credential in one write. Callers pass the whole list
@@ -868,6 +895,37 @@ pub fn save_llm_providers(
         tx.write(SECRETS_RECORD, value)
     })?;
     Ok(value)
+}
+
+/// Save the provider list: the config half and the sealed half in ONE Store
+/// transaction, each against the revision the caller loaded. All lands or none
+/// does, so the panel can never end up with a card whose half is missing.
+pub fn save_providers(
+    store: &Store,
+    cfg: &NotifyConfig,
+    expected_config: Option<u64>,
+    providers: Vec<LlmProvider>,
+    expected_secret: Option<u64>,
+) -> io::Result<SavedRevisions> {
+    let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
+    store.transaction(move |tx| {
+        let config = match expected_config {
+            Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
+            None => tx.write(CONFIG_RECORD, value.clone())?,
+        };
+        let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+        state.llm = providers;
+        let secret = state.into_value()?;
+        let secret = match expected_secret {
+            Some(expected) => cas(tx, "secret", SECRETS_RECORD, expected, secret)?,
+            None => tx.write(SECRETS_RECORD, secret)?,
+        };
+        Ok(SavedRevisions {
+            config: Some(config),
+            secret: Some(secret),
+            openid: None,
+        })
+    })
 }
 
 /// Save settings. With `expected`, fails with `WouldBlock` when the record
@@ -1316,7 +1374,7 @@ mod tests {
     const MARKER: &str = "synthetic-notify-secret-marker";
 
     fn provider(base: &str, key: &str) -> LlmProvider {
-        LlmProvider::new(base, key)
+        LlmProvider::new("", base, key)
     }
 
     #[test]
@@ -1337,6 +1395,8 @@ mod tests {
         assert_eq!(providers[0].base_url, "https://api.deepseek.com");
         assert_eq!(providers[0].api_key.as_str(), MARKER);
         assert!(providers[0].is_set());
+        // A record from before ids existed gets one on the way out.
+        assert_eq!(providers[0].id, "p1");
 
         // Debug says only that the slot is set; neither half leaks.
         let debug = format!("{:?}", providers[0]);
@@ -1348,6 +1408,35 @@ mod tests {
         let error = save_llm_providers(store, Vec::new(), Some(first + 100)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(load_llm_providers(store).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn ids_survive_a_write_so_a_deleted_row_cannot_take_anothers_key() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        save_llm_providers(
+            store,
+            vec![
+                LlmProvider::new("p1", "https://a.example", "key-a"),
+                LlmProvider::new("p2", "https://b.example", "key-b"),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Deleting the first row leaves the second one's key with its own id,
+        // not with the row that moved into index 0.
+        save_llm_providers(
+            store,
+            vec![LlmProvider::new("p2", "https://b.example", "key-b")],
+            None,
+        )
+        .unwrap();
+        let (providers, _) = load_llm_providers(store).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "p2");
+        assert_eq!(providers[0].api_key.as_str(), "key-b");
+        assert_eq!(providers[0].base_url, "https://b.example");
     }
 
     #[test]

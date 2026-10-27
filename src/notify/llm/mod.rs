@@ -54,29 +54,50 @@ pub(crate) fn retain_ends(text: &str, cap: usize) -> String {
 
 /// Which relay to use for one reply, in order, or nothing at all.
 ///
-/// A catalog and a provider are paired by index: the panel edits them as one
-/// list, so a relay with no key is simply absent rather than half-configured.
-/// The selection is rebuilt per reply because `wants_vision` changes which
-/// model of a catalog is the right one.
+/// A provider entry and its sealed credentials are paired by `id`: the panel
+/// edits them as one card, so a provider with no key is simply absent rather
+/// than half-configured. Records written before ids existed fall back to the
+/// index, which is the order they were written in. The selection is rebuilt per
+/// reply because `wants_vision` changes which model is the right one.
 pub(crate) fn plan_routes(
     cfg: &LlmConfig,
     providers: &[LlmProvider],
     wants_vision: bool,
 ) -> Vec<Route> {
     let mut routes = Vec::new();
-    for (catalog, provider) in cfg.catalogs.iter().zip(providers) {
-        if !provider.is_set() || !crate::notify::config::llm_base_url_allowed(&provider.base_url) {
-            continue;
-        }
-        let Some(model) = pick_model(catalog, &cfg.model, wants_vision) else {
+    for (index, entry) in cfg.providers.iter().enumerate() {
+        let Some(secret) = secret_for(entry, providers, index) else {
             continue;
         };
-        routes.push(Route::new(catalog, provider.clone(), model.clone()));
+        if !secret.is_set() || !crate::notify::config::llm_base_url_allowed(&secret.base_url) {
+            continue;
+        }
+        let Some(model) = pick_model(entry, &cfg.model, wants_vision) else {
+            continue;
+        };
+        routes.push(Route::new(entry, secret.clone(), model.clone()));
         if routes.len() == complete::MAX_ROUTES {
             break;
         }
     }
     routes
+}
+
+/// The sealed half of a provider entry: by `id` when both sides have one, by
+/// position otherwise (a record from before ids existed).
+pub(crate) fn secret_for<'a>(
+    entry: &crate::notify::config::Provider,
+    providers: &'a [LlmProvider],
+    index: usize,
+) -> Option<&'a LlmProvider> {
+    let id = entry.id.trim();
+    if id.is_empty() {
+        // A record from before ids existed: position is all there is.
+        return providers.get(index);
+    }
+    // An id with no secret is a provider whose key was deleted — never fall
+    // back to the position, which is how a key would land on the wrong card.
+    providers.iter().find(|provider| provider.id == id)
 }
 
 /// Whether the assistant could answer right now. One definition, so the panel
@@ -89,7 +110,7 @@ pub(crate) fn ready(cfg: &LlmConfig, providers: &[LlmProvider]) -> bool {
 /// the turn, otherwise the first one that does. A picture outranks the pick,
 /// because a text-only model would reject the whole request.
 fn pick_model<'a>(
-    catalog: &'a crate::notify::config::Catalog,
+    catalog: &'a crate::notify::config::Provider,
     wanted: &str,
     wants_vision: bool,
 ) -> Option<&'a crate::notify::config::LlmModel> {
@@ -108,7 +129,7 @@ fn pick_model<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::config::{Catalog, LlmModel, Protocol};
+    use crate::notify::config::{LlmModel, Protocol, Provider};
 
     fn model(id: &str, vision: bool) -> LlmModel {
         LlmModel {
@@ -119,24 +140,25 @@ mod tests {
         }
     }
 
-    fn catalog(models: Vec<LlmModel>) -> Catalog {
-        Catalog {
-            display_name: "relay".to_string(),
+    fn entry(id: &str, models: Vec<LlmModel>) -> Provider {
+        Provider {
+            id: id.to_string(),
+            name: "provider".to_string(),
             protocol: Protocol::ChatCompletions,
             models,
-            ..Catalog::default()
+            ..Provider::default()
         }
     }
 
-    fn provider(key: &str) -> LlmProvider {
-        LlmProvider::new("https://relay.example.com", key)
+    fn secret(id: &str, key: &str) -> LlmProvider {
+        LlmProvider::new(id, "https://relay.example.com", key)
     }
 
-    fn config(catalogs: Vec<Catalog>, model: &str) -> LlmConfig {
+    fn config(providers: Vec<Provider>, model: &str) -> LlmConfig {
         LlmConfig {
             enabled: true,
             model: model.to_string(),
-            catalogs,
+            providers,
             ..LlmConfig::default()
         }
     }
@@ -147,43 +169,75 @@ mod tests {
 
     #[test]
     fn a_disabled_assistant_is_never_ready() {
-        let mut cfg = config(vec![catalog(vec![model("a", false)])], "a");
-        let providers = vec![provider("k")];
+        let mut cfg = config(vec![entry("p1", vec![model("a", false)])], "a");
+        let providers = vec![secret("p1", "k")];
         assert!(ready(&cfg, &providers));
         cfg.enabled = false;
         assert!(!ready(&cfg, &providers));
     }
 
     #[test]
-    fn a_relay_without_a_key_is_skipped_rather_than_half_used() {
+    fn a_provider_without_a_key_is_skipped_rather_than_half_used() {
         let cfg = config(
             vec![
-                catalog(vec![model("a", false)]),
-                catalog(vec![model("b", false)]),
+                entry("p1", vec![model("a", false)]),
+                entry("p2", vec![model("b", false)]),
             ],
             "a",
         );
-        let providers = vec![provider(""), provider("k")];
-        assert!(!ready(&cfg, &providers[..1]), "the first relay has no key");
+        let providers = vec![secret("p1", ""), secret("p2", "k")];
+        assert!(
+            !ready(&cfg, &providers[..1]),
+            "the first provider has no key"
+        );
         let routes = plan_routes(&cfg, &providers, false);
-        assert_eq!(ids(&routes), ["b"], "only the keyed relay answers");
+        assert_eq!(ids(&routes), ["b"], "only the keyed provider answers");
     }
 
     #[test]
-    fn a_relay_url_that_could_not_be_used_plans_no_route() {
-        let cfg = config(vec![catalog(vec![model("a", false)])], "a");
-        let plain = LlmProvider::new("http://relay.example.com", "k");
+    fn a_provider_url_that_could_not_be_used_plans_no_route() {
+        let cfg = config(vec![entry("p1", vec![model("a", false)])], "a");
+        let plain = LlmProvider::new("p1", "http://relay.example.com", "k");
         assert!(plan_routes(&cfg, &[plain], false).is_empty());
         assert!(!ready(&cfg, &[]), "no provider means nothing to call");
     }
 
     #[test]
+    fn a_key_follows_its_id_when_a_row_above_it_is_deleted() {
+        // Two providers; the panel deletes the first one. Without ids the
+        // second one's key would slide onto the first one's address.
+        let cfg = config(vec![entry("p2", vec![model("b", false)])], "b");
+        let providers = vec![secret("p2", "key-b")];
+        let routes = plan_routes(&cfg, &providers, false);
+        assert_eq!(ids(&routes), ["b"]);
+
+        let wrong = vec![secret("p1", "key-a")];
+        assert!(
+            plan_routes(&cfg, &wrong, false).is_empty(),
+            "no key under this id and no room to fall back"
+        );
+    }
+
+    #[test]
+    fn records_without_ids_still_pair_by_position() {
+        let cfg = config(
+            vec![
+                entry("", vec![model("a", false)]),
+                entry("", vec![model("b", false)]),
+            ],
+            "b",
+        );
+        let providers = vec![secret("p1", "k1"), secret("p2", "k2")];
+        assert_eq!(ids(&plan_routes(&cfg, &providers, false)), ["a", "b"]);
+    }
+
+    #[test]
     fn the_picture_outranks_the_operators_pick() {
         let cfg = config(
-            vec![catalog(vec![model("text", false), model("eyes", true)])],
+            vec![entry("p1", vec![model("text", false), model("eyes", true)])],
             "text",
         );
-        let providers = vec![provider("k")];
+        let providers = vec![secret("p1", "k")];
         assert_eq!(
             ids(&plan_routes(&cfg, &providers, false)),
             ["text"],
@@ -198,39 +252,42 @@ mod tests {
 
     #[test]
     fn a_picture_with_no_vision_model_still_answers_in_text() {
-        let cfg = config(vec![catalog(vec![model("text", false)])], "text");
-        assert_eq!(ids(&plan_routes(&cfg, &[provider("k")], true)), ["text"]);
+        let cfg = config(vec![entry("p1", vec![model("text", false)])], "text");
+        assert_eq!(
+            ids(&plan_routes(&cfg, &[secret("p1", "k")], true)),
+            ["text"]
+        );
     }
 
     #[test]
-    fn only_two_relays_are_planned_even_with_three_configured() {
+    fn only_two_providers_are_planned_even_with_three_configured() {
         let cfg = config(
             vec![
-                catalog(vec![model("a", false)]),
-                catalog(vec![model("b", false)]),
-                catalog(vec![model("c", false)]),
+                entry("p1", vec![model("a", false)]),
+                entry("p2", vec![model("b", false)]),
+                entry("p3", vec![model("c", false)]),
             ],
             "a",
         );
-        let providers = vec![provider("k1"), provider("k2"), provider("k3")];
+        let providers = vec![secret("p1", "k1"), secret("p2", "k2"), secret("p3", "k3")];
         assert_eq!(
             ids(&plan_routes(&cfg, &providers, false)),
             ["a", "b"],
-            "the third relay is capacity, not a retry budget"
+            "the third provider is capacity, not a retry budget"
         );
     }
 
     #[test]
     fn a_stale_model_pick_falls_back_to_the_first_model() {
-        let cfg = config(vec![catalog(vec![model("a", false)])], "gone");
-        assert_eq!(ids(&plan_routes(&cfg, &[provider("k")], false)), ["a"]);
+        let cfg = config(vec![entry("p1", vec![model("a", false)])], "gone");
+        assert_eq!(ids(&plan_routes(&cfg, &[secret("p1", "k")], false)), ["a"]);
     }
 
     #[test]
-    fn a_catalog_with_no_models_plans_nothing() {
-        let cfg = config(vec![catalog(Vec::new())], "");
-        assert!(plan_routes(&cfg, &[provider("k")], false).is_empty());
-        assert!(!ready(&cfg, &[provider("k")]));
+    fn a_provider_with_no_models_plans_nothing() {
+        let cfg = config(vec![entry("p1", Vec::new())], "");
+        assert!(plan_routes(&cfg, &[secret("p1", "k")], false).is_empty());
+        assert!(!ready(&cfg, &[secret("p1", "k")]));
     }
 }
 

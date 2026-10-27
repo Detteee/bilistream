@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::{Image, Message, Role};
 use crate::notify::config::{
-    Auth, Catalog, Effort, EffortKind, LlmModel, Protocol, ThinkingFormat,
+    Auth, Effort, EffortKind, LlmModel, Protocol, Provider, ThinkingFormat,
 };
 use crate::notify::store::LlmProvider;
 
@@ -45,7 +45,7 @@ pub struct Route {
 }
 
 impl Route {
-    pub fn new(catalog: &Catalog, provider: LlmProvider, model: LlmModel) -> Self {
+    pub fn new(catalog: &Provider, provider: LlmProvider, model: LlmModel) -> Self {
         Self {
             thinking: catalog
                 .thinking_format
@@ -576,7 +576,7 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::notify::config::{Catalog, Effort, EffortKind, LlmModel};
+    use crate::notify::config::{Effort, EffortKind, LlmModel, Provider};
     use axum::{
         extract::State,
         http::{HeaderMap as AxumHeaders, StatusCode},
@@ -730,14 +730,15 @@ mod tests {
         thinking: ThinkingFormat,
         model: LlmModel,
     ) -> Route {
-        let catalog = Catalog {
-            display_name: "中转".into(),
+        let catalog = Provider {
+            id: "p1".into(),
+            name: "提供商".into(),
             protocol,
             auth,
             thinking_format: thinking,
             models: vec![model.clone()],
         };
-        Route::new(&catalog, LlmProvider::new(base, "test-key"), model)
+        Route::new(&catalog, LlmProvider::new("p1", base, "test-key"), model)
     }
 
     fn turn() -> Vec<Message> {
@@ -1058,7 +1059,7 @@ mod tests {
             model(&[]),
         );
         // Plain http to a public host is refused by the shared guard.
-        bad.provider = LlmProvider::new("http://example.com", "test-key");
+        bad.provider = LlmProvider::new("p1", "http://example.com", "test-key");
         let routes = [
             bad,
             route(

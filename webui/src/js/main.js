@@ -10,6 +10,7 @@ import { formatNetworkRate, formatSpeedRatio, formatFps } from './format.js';
 import { createAnalyticsLoader } from './analytics-loader.js';
 import { configureEventStream, initEventStream } from './events.js';
 import { startLogRefresh, initLogControls, refreshLogs } from './logs.js';
+import { initNotifyLogs, startNotifyLogRefresh, refreshNotifyLogs } from './notify-logs.js';
 import { initManagementControls, loadManagementListsOnce } from './manage.js';
 import {
   initAntiCollisionControls,
@@ -77,6 +78,9 @@ function loadViewData(name) {
       // QQ 通知 has its own endpoint and save contract, so it owns its own
       // view and its own first-load fetch instead of riding on 系统设置.
       loadNotifySettings();
+      // The QQ log table belongs to this page (系统日志 keeps the rest), so it
+      // loads with the page rather than on the shared log timer alone.
+      refreshNotifyLogs();
       break;
     case 'logs':
       refreshLogs();
@@ -226,12 +230,14 @@ function boot() {
 
   bindEventStream();
   startLogRefresh();
+  startNotifyLogRefresh();
   initStreamListFold();
   initViewRouter();
   initDashboardControls();
   initAntiCollisionControls();
   initSystemSettingsActions();
   initLogControls();
+  initNotifyLogs();
   initFooterUpdateControls();
   initThemeControls();
   initSetupControls();
@@ -253,6 +259,9 @@ function boot() {
       startStreamListDurationTicker();
       if (isViewActive('logs')) {
         refreshLogs();
+      }
+      if (isViewActive('notify')) {
+        refreshNotifyLogs();
       }
       if (isViewActive('analytics')) analytics.refreshIfVisible();
       refreshStatus();

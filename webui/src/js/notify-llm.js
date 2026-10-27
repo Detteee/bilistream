@@ -1,13 +1,14 @@
 // 群助手（QQ 群 LLM）面板。刻意从 notify.js 拆出来：它有三条保存路径
-// （配置走 PUT /api/notify，中转 Key 走 PUT /api/notify/llm/providers，
-// 人格卡走 PUT /api/notify/llm/personas），而且中转 Key 是 write-only ——
+// （配置走 PUT /api/notify，提供商与密钥走 PUT /api/notify/llm/providers，
+// 人格卡走 PUT /api/notify/llm/personas），而且 API 密钥是 write-only ——
 // 前端永不回填、永不显示、永不记录。
 import { deleteJson, putJson } from './api.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-export const LLM_MAX_CATALOGS = 3;
+export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
+export const LLM_MAX_EFFORTS = 8;
 export const LLM_MAX_PINS = 8;
 export const LLM_MAX_PIN_BYTES = 2048;
 export const LLM_MAX_PERSONAS = 20;
@@ -89,66 +90,95 @@ function off() {
 }
 
 // 预设只填表单，不发任何网络请求；保存后生效。
+// 卡片的「预设」标签按 name + base_url 命中这里；恢复默认模型也只改本地草稿。
+function presetModel(id, name, efforts) {
+  return { id, name, vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts };
+}
+
 export const LLM_PRESETS = [
   {
     key: 'deepseek',
-    label: 'DeepSeek',
+    label: 'DeepSeek 官方',
     base_url: 'https://api.deepseek.com',
-    catalog: {
-      display_name: 'DeepSeek',
-      protocol: 'chat_completions',
-      auth: 'bearer',
-      thinking_format: 'deepseek',
-      models: [{
-        id: 'deepseek-flash',
-        name: 'DeepSeek Flash',
-        vision: true,
-        context_window: 1000000,
-        max_tokens: 8192,
-        reasoning: '',
-        efforts: [off(), effort('low', { kind: 'level', value: 'low' }), effort('high', { kind: 'level', value: 'high' }), effort('max', { kind: 'level', value: 'max' })],
-      }],
-    },
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'deepseek',
+    models: [presetModel('deepseek-flash', 'DeepSeek Flash', [
+      off(),
+      effort('low', { kind: 'level', value: 'low' }),
+      effort('high', { kind: 'level', value: 'high' }),
+      effort('max', { kind: 'level', value: 'max' }),
+    ])],
+  },
+  {
+    key: 'deepseek-anthropic',
+    label: 'DeepSeek 官方（Anthropic 端点）',
+    base_url: 'https://api.deepseek.com/anthropic',
+    protocol: 'anthropic_messages',
+    auth: 'x-api-key',
+    thinking_format: 'anthropic',
+    models: [presetModel('deepseek-flash', 'DeepSeek Flash', [
+      off(),
+      effort('low', { kind: 'level', value: 'low' }),
+      effort('high', { kind: 'level', value: 'high' }),
+      effort('max', { kind: 'level', value: 'max' }),
+    ])],
   },
   {
     key: 'openai',
-    label: 'OpenAI',
+    label: 'OpenAI 官方',
     base_url: 'https://api.openai.com',
-    catalog: {
-      display_name: 'OpenAI',
-      protocol: 'chat_completions',
-      auth: 'bearer',
-      thinking_format: 'openai',
-      models: [{
-        id: 'gpt-4o-mini',
-        name: 'GPT-4o mini',
-        vision: true,
-        context_window: 1000000,
-        max_tokens: 8192,
-        reasoning: '',
-        efforts: [off(), effort('minimal', { kind: 'level', value: 'minimal' }), effort('low', { kind: 'level', value: 'low' }), effort('medium', { kind: 'level', value: 'medium' }), effort('high', { kind: 'level', value: 'high' })],
-      }],
-    },
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'openai',
+    models: [presetModel('gpt-4o-mini', 'GPT-4o mini', [
+      off(),
+      effort('minimal', { kind: 'level', value: 'minimal' }),
+      effort('low', { kind: 'level', value: 'low' }),
+      effort('medium', { kind: 'level', value: 'medium' }),
+      effort('high', { kind: 'level', value: 'high' }),
+    ])],
   },
   {
     key: 'anthropic',
-    label: 'Anthropic',
+    label: 'Anthropic 官方',
     base_url: 'https://api.anthropic.com',
-    catalog: {
-      display_name: 'Anthropic',
-      protocol: 'anthropic_messages',
-      auth: 'x-api-key',
-      thinking_format: 'anthropic',
-      models: [{
-        id: 'claude-sonnet-4-5',
-        name: 'Claude Sonnet 4.5',
-        vision: true,
-        context_window: 1000000,
-        max_tokens: 8192,
-        reasoning: '',
-        efforts: [off(), effort('low', { kind: 'level', value: 'low' }), effort('medium', { kind: 'level', value: 'medium' }), effort('high', { kind: 'level', value: 'high' })],
-      }],
-    },
+    protocol: 'anthropic_messages',
+    auth: 'x-api-key',
+    thinking_format: 'anthropic',
+    models: [presetModel('claude-sonnet-4-5', 'Claude Sonnet 4.5', [
+      off(),
+      effort('low', { kind: 'level', value: 'low' }),
+      effort('medium', { kind: 'level', value: 'medium' }),
+      effort('high', { kind: 'level', value: 'high' }),
+    ])],
+  },
+  {
+    key: 'moonshot',
+    label: 'Moonshot',
+    base_url: 'https://api.moonshot.cn/v1',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'openai',
+    models: [presetModel('moonshot-v1-8k', 'Moonshot v1 8K', [off()])],
+  },
+  {
+    key: 'zhipu',
+    label: '智谱',
+    base_url: 'https://open.bigmodel.cn/api/paas/v4',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'openai',
+    models: [presetModel('glm-4-flash', 'GLM-4 Flash', [off()])],
+  },
+  {
+    key: 'qwen',
+    label: '通义',
+    base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'openai',
+    models: [presetModel('qwen-plus', 'Qwen Plus', [off()])],
   },
 ];
 
@@ -158,13 +188,12 @@ const IDS = {
   summary: 'notify-llm-summary',
   enabled: 'notify-llm-enabled',
   switches: 'notify-llm-switches',
-  presets: 'notify-llm-presets',
-  relays: 'notify-llm-relays',
-  relayCount: 'notify-llm-relay-count',
-  addRow: 'notify-llm-add-row',
-  saveKeys: 'notify-llm-save-keys',
-  keyResult: 'notify-llm-key-result',
-  relayError: 'notify-llm-relay-error',
+  providerList: 'notify-llm-provider-list',
+  providerCount: 'notify-llm-provider-count',
+  providerEmpty: 'notify-llm-provider-empty',
+  providerAdd: 'notify-llm-provider-add',
+  providerResult: 'notify-llm-provider-result',
+  providerError: 'notify-llm-provider-error',
   model: 'notify-llm-model',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
@@ -212,6 +241,13 @@ let personaEditor = { open: false, id: '' };
 // 下拉框选了但还没提交的默认卡；null = 跟随服务端。
 let personaDraftDefault = null;
 
+// 提供商卡片：编辑中的草稿是本地副本，取消即丢；providerKeys 只存本次输入的
+// 新 Key，永不写进 provider 对象，也永不回填到输入框。
+let providerDraft = null;
+let editingProvider = null;
+const providerKeys = new Map();
+const expandedModels = new Set();
+
 // ---------- 纯函数：把 GET 响应变成面板视图 ----------
 
 function intOr(value, fallback) {
@@ -219,16 +255,22 @@ function intOr(value, fallback) {
   return Number.isInteger(n) ? n : fallback;
 }
 
-function normalizeEffortKind(kind) {
-  if (!kind || typeof kind !== 'object') return { kind: 'off' };
-  if (kind.kind === 'level') return { kind: 'level', value: String(kind.value ?? '') };
-  if (kind.kind === 'budget') return { kind: 'budget', value: intOr(kind.value, 0) };
+// 后端线格式是扁平的 `{ id, kind: 'level', value }`；早期草案用过嵌套
+// `{ kind: { kind, value } }`。两种都收，统一成内部嵌套形状。
+function normalizeEffortKind(kind, value) {
+  if (kind && typeof kind === 'object') {
+    if (kind.kind === 'level') return { kind: 'level', value: String(kind.value ?? '') };
+    if (kind.kind === 'budget') return { kind: 'budget', value: intOr(kind.value, 0) };
+    return { kind: 'off' };
+  }
+  if (kind === 'level') return { kind: 'level', value: String(value ?? '') };
+  if (kind === 'budget') return { kind: 'budget', value: intOr(value, 0) };
   return { kind: 'off' };
 }
 
 function normalizeEffort(item) {
   const raw = item && typeof item === 'object' ? item : {};
-  const kind = normalizeEffortKind(raw.kind);
+  const kind = normalizeEffortKind(raw.kind, raw.value);
   const fallback = kind.kind === 'level' ? kind.value : kind.kind;
   return { id: String(raw.id ?? fallback), kind };
 }
@@ -246,15 +288,78 @@ export function normalizeModel(model = {}) {
   };
 }
 
-export function normalizeCatalog(catalog = {}) {
-  const raw = catalog && typeof catalog === 'object' ? catalog : {};
+export const NEW_PROVIDER_ID = '__new__';
+
+export function normalizeProvider(provider = {}) {
+  const raw = provider && typeof provider === 'object' ? provider : {};
   return {
-    display_name: String(raw.display_name ?? ''),
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    base_url: String(raw.base_url ?? ''),
     protocol: LLM_PROTOCOLS.includes(raw.protocol) ? raw.protocol : 'chat_completions',
     auth: LLM_AUTHS.includes(raw.auth) ? raw.auth : 'auto',
     thinking_format: LLM_THINKING_FORMATS.includes(raw.thinking_format) ? raw.thinking_format : 'auto',
+    set: raw.set === true || raw.api_key_set === true,
     models: Array.isArray(raw.models) ? raw.models.slice(0, LLM_MAX_MODELS).map(normalizeModel) : [],
   };
+}
+
+// 已存在的提供商以服务器 id 为身份；新增行还没有 id，先占一个稳定的本地 key。
+export function providerKey(provider) {
+  const raw = provider && typeof provider === 'object' ? provider : {};
+  return String(raw.id || NEW_PROVIDER_ID);
+}
+
+export function cloneProvider(provider) {
+  const normalized = normalizeProvider(provider);
+  return {
+    ...normalized,
+    models: normalized.models.map(model => ({
+      ...model,
+      efforts: model.efforts.map(item => ({ id: item.id, kind: { ...item.kind } })),
+    })),
+  };
+}
+
+function modelPayload(model) {
+  const m = normalizeModel(model);
+  return {
+    id: m.id.trim(),
+    name: m.name.trim(),
+    vision: m.vision,
+    context_window: m.context_window,
+    max_tokens: m.max_tokens,
+    reasoning: m.reasoning,
+    efforts: m.efforts.map(item => ({
+      id: item.id,
+      kind: item.kind.kind,
+      value: item.kind.kind === 'off' ? null : item.kind.value,
+    })),
+  };
+}
+
+function sameModels(a, b) {
+  return JSON.stringify((a || []).map(modelPayload)) === JSON.stringify((b || []).map(modelPayload));
+}
+
+export function providerLabel(provider) {
+  const p = normalizeProvider(provider);
+  return p.name.trim() || p.base_url.trim() || '未命名提供商';
+}
+
+// 「预设」标签 = name 与某个预设 label 相同且 base_url 与它相同；preset 字段已废弃。
+export function providerPreset(provider) {
+  const p = normalizeProvider(provider);
+  const name = p.name.trim();
+  const baseUrl = p.base_url.trim();
+  if (!name || !baseUrl) return null;
+  return LLM_PRESETS.find(preset => preset.label === name && preset.base_url === baseUrl) || null;
+}
+
+export function modelsMeta(provider) {
+  const preset = providerPreset(provider);
+  const p = normalizeProvider(provider);
+  return preset && sameModels(preset.models, p.models) ? '预设默认' : '已自定义';
 }
 
 export function normalizeMemory(memory) {
@@ -279,7 +384,6 @@ export function llmView(data) {
       ready: false,
       enabled: false,
       switches: { episodic: true, knowledge: true, members: true, auto: false, direct: true, stickers: true },
-      catalogs: [],
       providers: [],
       memory: [],
       model: '',
@@ -290,14 +394,14 @@ export function llmView(data) {
     };
   }
   const llm = root.config.llm && typeof root.config.llm === 'object' ? root.config.llm : {};
-  const catalogs = (Array.isArray(llm.catalogs) ? llm.catalogs : []).slice(0, LLM_MAX_CATALOGS).map(normalizeCatalog);
-  const flags = [];
-  for (const provider of Array.isArray(root.llm?.providers) ? root.llm.providers : []) {
-    if (Number.isInteger(provider?.index) && provider.index >= 0 && provider.index < LLM_MAX_CATALOGS) {
-      flags[provider.index] = provider.set === true;
-    }
-  }
-  const rows = Math.max(1, Math.min(LLM_MAX_CATALOGS, Math.max(catalogs.length, flags.length)));
+  // GET 的回读视图 `llm.providers` 带 base_url/api_key_set；`config.llm.providers`
+  // 只是配置快照，不含密封的地址与密钥状态。优先用回读视图。
+  const providerSource = Array.isArray(root.llm?.providers)
+    ? root.llm.providers
+    : (Array.isArray(llm.providers) ? llm.providers : []);
+  const providers = providerSource
+    .slice(0, LLM_MAX_PROVIDERS)
+    .map(normalizeProvider);
   return {
     ready: true,
     enabled: llm.enabled === true,
@@ -309,34 +413,74 @@ export function llmView(data) {
       direct: llm.direct !== false,
       stickers: llm.stickers !== false,
     },
-    catalogs: Array.from({ length: rows }, (_, i) => catalogs[i] || normalizeCatalog({})),
-    providers: Array.from({ length: rows }, (_, i) => flags[i] === true),
+    providers,
     memory: normalizeMemory(root.llm?.memory),
-    model: String(llm.model ?? ''),
+    model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
-    personas: normalizePersonas(llm.personas),
+    personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
   };
 }
 
-export function catalogPayload(catalog) {
-  const c = normalizeCatalog(catalog);
-  return {
-    display_name: c.display_name.trim(),
-    protocol: c.protocol,
-    auth: c.auth,
-    thinking_format: c.thinking_format,
-    models: c.models.map(model => ({
-      id: model.id.trim(),
-      name: model.name.trim(),
-      vision: model.vision,
-      context_window: model.context_window,
-      max_tokens: model.max_tokens,
-      reasoning: model.reasoning,
-      efforts: model.efforts.map(item => ({ id: item.id, kind: normalizeEffortKind(item.kind) })),
-    })),
+// 保存时只送三态字段：新增行必须带 id:'' 由服务端发号；已有行带原 id。
+// base_url 对已有行留空 = 不修改；新增行显式空串。api_key 只在本次输入了值时才出现。
+export function providerPayload(provider, key = '') {
+  const p = normalizeProvider(provider);
+  const payload = {
+    id: p.id,
+    name: p.name.trim(),
+    protocol: p.protocol,
+    auth: p.auth,
+    thinking_format: p.thinking_format,
+    models: p.models.map(modelPayload),
   };
+  if (p.base_url.trim() || !p.id) payload.base_url = p.base_url.trim();
+  if (key === null) payload.api_key = '';
+  else {
+    const apiKey = String(key ?? '').trim();
+    if (apiKey) payload.api_key = apiKey;
+  }
+  return payload;
+}
+
+export function providersPayload(providers, keys = {}) {
+  const list = Array.isArray(providers) ? providers : [];
+  const lookup = keys instanceof Map ? null : (keys && typeof keys === 'object' ? keys : {});
+  return list.map(provider => {
+    const key = keys instanceof Map ? keys.get(providerKey(provider)) : lookup[providerKey(provider)];
+    return providerPayload(provider, key);
+  });
+}
+
+export function providerTableAfterDelete(providers, id) {
+  return (Array.isArray(providers) ? providers : []).filter(provider => normalizeProvider(provider).id !== id);
+}
+
+// PUT 响应已经带回完整提供商列表；直接回读，不再额外 GET 一次。
+export function providerFromResponse(result) {
+  const root = result && typeof result === 'object' ? result : null;
+  const payload = root && root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+    ? root.data
+    : root;
+  if (!payload || !Array.isArray(payload.providers)) return null;
+  return {
+    providers: payload.providers.map(normalizeProvider),
+    revision: intOr(payload.revision, null),
+    secretRevision: intOr(payload.secret_revision, null),
+  };
+}
+
+export function providerErrorMessage(error) {
+  const body = error && error.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  if (error?.status === 409 || data.code === 'revision_conflict') {
+    const current = intOr(data.current_revision, null);
+    return current === null
+      ? '提供商列表已在另一个页签更新，正在重新读取…'
+      : `提供商列表已在另一个页签更新（服务器版本 ${current}），正在重新读取…`;
+  }
+  return body.message || data.message || error?.message || '保存失败，请稍后重试。';
 }
 
 export function llmPatch(input) {
@@ -352,7 +496,6 @@ export function llmPatch(input) {
     stickers: switches.stickers !== false,
     model: String(source.model ?? ''),
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
-    catalogs: (Array.isArray(source.catalogs) ? source.catalogs : []).map(catalogPayload),
   };
 }
 
@@ -367,9 +510,7 @@ export function llmPatchMatches(patch, savedLlm) {
   if ((savedLlm.stickers !== false) !== patch.stickers) return false;
   if (String(savedLlm.model ?? '') !== patch.model) return false;
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
-  if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
-  const catalogs = (Array.isArray(savedLlm.catalogs) ? savedLlm.catalogs : []).map(catalogPayload);
-  return JSON.stringify(catalogs) === JSON.stringify(patch.catalogs);
+  return JSON.stringify(pins) === JSON.stringify(patch.pins);
 }
 
 export function parsePins(text) {
@@ -399,28 +540,11 @@ function charLength(value) {
   return [...String(value ?? '')].length;
 }
 
+// 配置补丁现在只管开关/接话模型/置顶；提供商走独立保存路径。
 export function validateLlmPatch(patch) {
   const problems = [];
-  if (!Array.isArray(patch.catalogs)) return ['中转配置不合法。'];
-  if (patch.catalogs.length > LLM_MAX_CATALOGS) problems.push(`最多 ${LLM_MAX_CATALOGS} 条中转。`);
-  const pinIssue = pinsProblem(patch.pins);
+  const pinIssue = pinsProblem(patch?.pins);
   if (pinIssue) problems.push(pinIssue);
-  patch.catalogs.forEach((catalog, index) => {
-    const row = index + 1;
-    const c = normalizeCatalog(catalog);
-    if (charLength(c.display_name) > 120) problems.push(`中转 ${row}：显示名最多 120 个字符。`);
-    if (c.models.length > LLM_MAX_MODELS) problems.push(`中转 ${row}：最多 ${LLM_MAX_MODELS} 个模型。`);
-    c.models.forEach((model, modelIndex) => {
-      const slot = `中转 ${row} 模型 ${modelIndex + 1}`;
-      if (!model.id.trim()) problems.push(`${slot}：模型 id 不能为空。`);
-      else if (charLength(model.id) > 120) problems.push(`${slot}：模型 id 最多 120 个字符。`);
-      if (charLength(model.name) > 120) problems.push(`${slot}：显示名最多 120 个字符。`);
-      if (model.max_tokens < 1 || model.max_tokens > 1000000) problems.push(`${slot}：最大输出需在 1–1000000 之间。`);
-      if (model.context_window !== 0 && (model.context_window < 1024 || model.context_window > 2000000)) {
-        problems.push(`${slot}：上下文窗口需为 0（未知）或 1024–2000000。`);
-      }
-    });
-  });
   return problems;
 }
 
@@ -441,21 +565,54 @@ export function baseUrlProblem(value) {
   return '必须使用 https://（仅本机可用 http://127.0.0.1 / localhost / [::1]）。';
 }
 
-// 三态语义：api_key 缺失 = 保留；api_key: "" = 清除；有值 = 替换。
-// 下标即身份，数组长度必须与右栏行数一致，清空的槽也要占位。
-export function relayEntry(input = {}) {
-  const row = input && typeof input === 'object' ? input : {};
-  if (row.clear === true) return { base_url: '', api_key: '' };
-  const baseUrl = String(row.base_url ?? '').trim();
-  const key = String(row.key ?? '').trim();
-  const entry = { base_url: baseUrl };
-  if (key) entry.api_key = key;
-  else if (row.set !== true) entry.api_key = '';
-  return entry;
-}
-
-export function relayPayload(count, rows = []) {
-  return Array.from({ length: count }, (_, i) => relayEntry(rows[i]));
+// 保存前本地预校验；后端仍会完整校验，错误以 data.message 为准。
+export function validateProviders(providers) {
+  const list = Array.isArray(providers) ? providers : [];
+  const problems = [];
+  if (list.length > LLM_MAX_PROVIDERS) problems.push(`最多 ${LLM_MAX_PROVIDERS} 个提供商。`);
+  const seen = new Set();
+  list.forEach((provider, index) => {
+    const raw = provider && typeof provider === 'object' ? provider : {};
+    const p = normalizeProvider(raw);
+    const slot = `提供商 ${index + 1}`;
+    if (p.id) {
+      if (seen.has(p.id)) problems.push(`${slot}：id 重复。`);
+      seen.add(p.id);
+    }
+    if (!p.name.trim()) problems.push(`${slot}：名称不能为空。`);
+    else if (charLength(p.name) > 40) problems.push(`${slot}：名称最多 40 个字符。`);
+    const urlIssue = baseUrlProblem(p.base_url);
+    if (urlIssue) problems.push(`${slot}：${urlIssue}`);
+    if (!p.id && !p.base_url.trim()) problems.push(`${slot}：新提供商需要 API 地址。`);
+    const rawModels = Array.isArray(raw.models) ? raw.models : [];
+    if (rawModels.length > LLM_MAX_MODELS) problems.push(`${slot}：最多 ${LLM_MAX_MODELS} 个模型。`);
+    rawModels.forEach((rawModel, modelIndex) => {
+      const rawEfforts = rawModel && Array.isArray(rawModel.efforts) ? rawModel.efforts : [];
+      if (rawEfforts.length > LLM_MAX_EFFORTS) problems.push(`${slot} 模型 ${modelIndex + 1}：最多 ${LLM_MAX_EFFORTS} 个档位。`);
+    });
+    p.models.forEach((model, modelIndex) => {
+      const modelSlot = `${slot} 模型 ${modelIndex + 1}`;
+      if (!model.id.trim()) problems.push(`${modelSlot}：模型 ID 不能为空。`);
+      else if (charLength(model.id) > 120) problems.push(`${modelSlot}：模型 ID 最多 120 个字符。`);
+      if (charLength(model.name) > 120) problems.push(`${modelSlot}：显示名最多 120 个字符。`);
+      if (model.max_tokens < 1 || model.max_tokens > 1000000) problems.push(`${modelSlot}：输出上限需在 1–1000000 之间。`);
+      if (model.context_window !== 0 && (model.context_window < 1024 || model.context_window > 2000000)) {
+        problems.push(`${modelSlot}：上下文窗口需为 0（未知）或 1024–2000000。`);
+      }
+      if (model.efforts.length > LLM_MAX_EFFORTS) problems.push(`${modelSlot}：最多 ${LLM_MAX_EFFORTS} 个档位。`);
+      model.efforts.forEach((item, effortIndex) => {
+        if (!item.id.trim()) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位 ID 不能为空。`);
+        else if (charLength(item.id) > 32) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位 ID 最多 32 个字符。`);
+        if (item.kind.kind === 'level' && !item.kind.value.trim()) {
+          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：level 档位需要一个名字。`);
+        }
+        if (item.kind.kind === 'budget' && (!Number.isInteger(item.kind.value) || item.kind.value <= 0)) {
+          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：预算必须是正整数。`);
+        }
+      });
+    });
+  });
+  return problems;
 }
 
 export function assistantUpdate(localId, assistant) {
@@ -560,6 +717,10 @@ export function personaTableAfterDelete(personas, id, selectedDefault) {
 export function personaCopyDraft(personas) {
   const builtin = personas?.builtin || PERSONA_BUILTIN_FALLBACK;
   return { id: '', name: '大肥鱼（副本）', content: String(builtin.content ?? '') };
+}
+
+function isConflict(error) {
+  return error?.status === 409 || error?.body?.data?.code === 'revision_conflict';
 }
 
 // 400 的 data.message 是可直接显示的中文整句，原样展示，不追加 field；
@@ -698,206 +859,378 @@ function renderSwitches(doc, container, current, disabled) {
   }));
 }
 
-function renderPresets(doc, container, disabled) {
-  if (!container) return;
-  container.replaceChildren(...LLM_PRESETS.map(preset => {
-    const button = doc.createElement('button');
-    button.type = 'button';
-    button.id = `notify-llm-preset-${preset.key}`;
-    button.className = 'btn-ghost compact-btn notify-llm-preset';
-    button.textContent = preset.label;
-    button.title = `填入「${preset.label}」的地址、协议、鉴权与默认模型；不发请求，保存后生效。`;
-    button.disabled = disabled;
-    button.addEventListener('click', () => applyPreset(preset.key));
-    return button;
-  }));
+function compactField(doc, id, labelText, control, className = 'notify-llm-model-field') {
+  const wrap = doc.createElement('label');
+  wrap.className = className;
+  wrap.setAttribute('for', id);
+  const span = doc.createElement('span');
+  span.className = 'notify-llm-model-field-label';
+  span.textContent = labelText;
+  wrap.append(span, control);
+  return wrap;
 }
 
-function modelRow(doc, model, rowIndex, modelIndex, disabled) {
+function providerRows(doc, providers, options = {}) {
+  return providers.map(provider => {
+    const key = providerKey(provider);
+    const preset = providerPreset(provider);
+    const editingHere = options.editing === true && key === options.editingKey;
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-provider-card';
+    card.id = `notify-llm-provider-card-${key}`;
+    card.dataset.providerId = key;
+    card.setAttribute('data-provider-id', key);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-provider-head';
+
+    const info = doc.createElement('div');
+    info.className = 'notify-llm-provider-info';
+    const dot = doc.createElement('span');
+    dot.className = provider.set ? 'notify-llm-provider-dot is-set' : 'notify-llm-provider-dot';
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('title', provider.set ? '已配置密钥' : '未配置');
+    dot.setAttribute('aria-label', provider.set ? '已配置密钥' : '未配置');
+    const name = doc.createElement('strong');
+    name.className = 'notify-llm-provider-name';
+    name.textContent = providerLabel(provider);
+    const tag = doc.createElement('span');
+    tag.className = 'cluster-badge notify-llm-provider-tag';
+    tag.textContent = preset ? '预设' : '自定义';
+    info.append(dot, name, tag);
+
+    const actions = doc.createElement('div');
+    actions.className = 'notify-llm-provider-actions';
+    const edit = doc.createElement('button');
+    edit.type = 'button';
+    edit.id = `notify-llm-provider-edit-${key}`;
+    edit.className = 'btn-ghost compact-btn notify-llm-provider-edit';
+    edit.textContent = '编辑';
+    edit.disabled = options.disabled === true || options.editing === true;
+    edit.addEventListener('click', () => beginProviderEdit(key));
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.id = `notify-llm-provider-delete-${key}`;
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-provider-delete';
+    remove.textContent = '删除';
+    remove.disabled = options.disabled === true || options.editing === true;
+    remove.addEventListener('click', () => deleteProvider(key));
+    actions.append(edit, remove);
+    head.append(info, actions);
+    card.append(head);
+    if (editingHere) card.append(providerEditor(doc, provider, options));
+    return card;
+  });
+}
+
+export function providerEditor(doc, provider, options = {}) {
+  const key = providerKey(provider);
+  const preset = providerPreset(provider);
+  const disabled = options.disabled === true;
+  const editor = doc.createElement('div');
+  editor.className = 'notify-llm-provider-editor';
+
+  const head = doc.createElement('div');
+  head.className = 'notify-llm-provider-editor-head';
+  const nameField = doc.createElement('div');
+  nameField.className = 'control-group notify-llm-provider-name-field';
+  const nameLabel = doc.createElement('label');
+  nameLabel.setAttribute('for', `notify-llm-provider-name-${key}`);
+  nameLabel.textContent = '名称';
+  const name = textInput(doc, `notify-llm-provider-name-${key}`, '', provider.name, '例如：DeepSeek 官方');
+  name.maxLength = 40;
+  name.disabled = disabled;
+  nameField.append(nameLabel, name);
+  const actions = doc.createElement('div');
+  actions.className = 'notify-llm-provider-editor-actions';
+  const cancel = doc.createElement('button');
+  cancel.type = 'button';
+  cancel.id = `notify-llm-provider-cancel-${key}`;
+  cancel.className = 'btn-ghost compact-btn notify-llm-provider-cancel';
+  cancel.textContent = '取消';
+  cancel.disabled = disabled;
+  cancel.addEventListener('click', cancelProviderEdit);
+  const save = doc.createElement('button');
+  save.type = 'button';
+  save.id = `notify-llm-provider-save-${key}`;
+  save.className = 'btn-primary compact-btn notify-llm-provider-save';
+  save.textContent = '保存';
+  save.disabled = disabled;
+  save.addEventListener('click', () => saveProviderEditor(key));
+  actions.append(cancel, save);
+  head.append(nameField, actions);
+  editor.append(head);
+
+  const keyField = doc.createElement('div');
+  keyField.className = 'control-group notify-llm-provider-key-field';
+  const keyLabel = doc.createElement('label');
+  keyLabel.setAttribute('for', `notify-llm-provider-key-${key}`);
+  keyLabel.textContent = 'API 密钥';
+  const keyInput = doc.createElement('input');
+  keyInput.type = 'password';
+  keyInput.id = `notify-llm-provider-key-${key}`;
+  keyInput.className = 'notify-llm-provider-key';
+  keyInput.value = '';
+  keyInput.placeholder = '留空使用已保存凭据';
+  keyInput.autocomplete = 'new-password';
+  keyInput.spellcheck = false;
+  keyInput.disabled = disabled;
+  keyInput.setAttribute('aria-describedby', `notify-llm-provider-key-hint-${key}`);
+  const keyHint = doc.createElement('small');
+  keyHint.className = 'settings-help-text notify-llm-provider-key-hint';
+  keyHint.id = `notify-llm-provider-key-hint-${key}`;
+  keyHint.textContent = providerKeys.get(key) === null
+    ? '保存后会清除已保存的密钥。'
+    : providerKeys.has(key)
+      ? '已输入新 Key（不会回显），保存后生效。'
+      : provider.set
+      ? '已配置：服务器只告诉你有没有存，不会回显。留空 = 保留；重新输入 = 替换。'
+      : '未配置：输入 API Key 后保存；服务器不会回显已保存的 Key。';
+  keyField.append(keyLabel, keyInput, keyHint);
+  if (provider.set || providerKeys.get(key) === null) {
+    const clear = doc.createElement('button');
+    clear.type = 'button';
+    clear.id = `notify-llm-provider-clear-key-${key}`;
+    clear.className = 'btn-ghost compact-btn btn-danger notify-llm-provider-clear-key';
+    clear.textContent = '清除已保存的密钥';
+    clear.disabled = disabled;
+    clear.addEventListener('click', () => {
+      providerKeys.set(key, null);
+      refreshProviderSection();
+    });
+    keyField.append(clear);
+  }
+  editor.append(keyField);
+
+  const details = doc.createElement('details');
+  details.className = 'notify-llm-provider-details';
+  details.open = true;
+  const summary = doc.createElement('summary');
+  summary.className = 'notify-llm-provider-summary';
+  summary.textContent = '自定义设置';
+  details.append(summary);
+
+  const fields = doc.createElement('div');
+  fields.className = 'cluster-settings-fields notify-llm-provider-fields';
+  const url = textInput(doc, `notify-llm-provider-url-${key}`, 'notify-mono', provider.base_url, preset?.base_url || 'https://api.example.com');
+  url.inputMode = 'url';
+  url.disabled = disabled;
+  url.setAttribute('aria-describedby', `notify-llm-provider-url-hint-${key}`);
+  const protocol = selectInput(doc, `notify-llm-provider-protocol-${key}`, '', LLM_PROTOCOLS, PROTOCOL_LABELS, provider.protocol);
+  const auth = selectInput(doc, `notify-llm-provider-auth-${key}`, '', LLM_AUTHS, AUTH_LABELS, provider.auth);
+  const thinking = selectInput(doc, `notify-llm-provider-thinking-${key}`, '', LLM_THINKING_FORMATS, THINKING_LABELS, provider.thinking_format);
+  for (const select of [protocol, auth, thinking]) select.disabled = disabled;
+  fields.append(
+    field(doc, url.id, 'API 地址', url, `请填写兼容「${PROTOCOL_LABELS[provider.protocol] || provider.protocol}」协议的地址；只接受 https（本机可以是 http）。`, `notify-llm-provider-url-hint-${key}`),
+    field(doc, protocol.id, 'API 协议', protocol),
+    field(doc, auth.id, '认证方式', auth),
+    field(doc, thinking.id, '思维链格式', thinking),
+  );
+  details.append(fields);
+  editor.append(details);
+
+  // 模型目录
+  const section = doc.createElement('div');
+  section.className = 'notify-llm-provider-models';
+  const board = doc.createElement('div');
+  board.className = 'notify-llm-provider-models-head';
+  const title = doc.createElement('h4');
+  title.className = 'notify-llm-provider-models-title';
+  title.textContent = '模型目录';
+  const meta = doc.createElement('span');
+  meta.className = 'notify-llm-provider-models-meta';
+  meta.id = `notify-llm-provider-meta-${key}`;
+  meta.textContent = modelsMeta(provider);
+  const tools = doc.createElement('div');
+  tools.className = 'notify-llm-provider-models-actions';
+  const restore = doc.createElement('button');
+  restore.type = 'button';
+  restore.id = `notify-llm-provider-restore-${key}`;
+  restore.className = 'btn-ghost compact-btn notify-llm-provider-restore';
+  restore.textContent = '恢复默认模型';
+  restore.disabled = disabled || !preset;
+  restore.addEventListener('click', () => restoreProviderModels(key));
+  tools.append(restore);
+  board.append(title, meta, tools);
+  section.append(board);
+
+  const list = doc.createElement('div');
+  list.className = 'notify-llm-model-list';
+  list.id = `notify-llm-provider-models-${key}`;
+  list.replaceChildren(...provider.models.map((model, index) => modelRow(doc, key, model, index, disabled, expandedModels.has(`${key}:${index}`))));
+  section.append(list);
+
+  if (!provider.models.length) {
+    const empty = doc.createElement('p');
+    empty.className = 'settings-help-text notify-llm-provider-models-empty';
+    empty.textContent = '还没有模型；目录外 ID 仍可直接发送。';
+    section.append(empty);
+  }
+
+  const addModel = doc.createElement('button');
+  addModel.type = 'button';
+  addModel.id = `notify-llm-provider-add-model-${key}`;
+  addModel.className = 'btn-ghost compact-btn notify-llm-provider-add-model';
+  addModel.textContent = '+ 添加模型';
+  addModel.disabled = disabled || provider.models.length >= LLM_MAX_MODELS;
+  addModel.addEventListener('click', () => addProviderModel(key));
+  section.append(addModel);
+  editor.append(section);
+  return editor;
+}
+
+function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
+  const row = doc.createElement('div');
+  row.className = 'notify-llm-effort-row';
+  row.dataset.effortIndex = String(effortIndex);
+  const kind = selectInput(doc, `notify-llm-effort-kind-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-kind',
+    ['off', 'level', 'budget'], EFFORT_KIND_LABELS, item.kind.kind);
+  const id = textInput(doc, `notify-llm-effort-id-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-id', item.id, 'low');
+  id.maxLength = 32;
+  const value = doc.createElement('input');
+  value.type = 'text';
+  value.id = `notify-llm-effort-value-${key}-${modelIndex}-${effortIndex}`;
+  value.className = 'notify-llm-effort-value';
+  value.value = item.kind.kind === 'off' ? '' : String(item.kind.value ?? '');
+  value.disabled = disabled || item.kind.kind === 'off';
+  value.placeholder = item.kind.kind === 'budget' ? '4096' : 'low';
+  if (item.kind.kind === 'budget') value.inputMode = 'numeric';
+  kind.disabled = disabled;
+  kind.addEventListener('change', () => {
+    value.disabled = disabled || kind.value === 'off';
+    value.placeholder = kind.value === 'budget' ? '4096' : 'low';
+  });
+  const remove = doc.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn-ghost compact-btn btn-danger notify-llm-effort-remove';
+  remove.textContent = '删除';
+  remove.disabled = disabled;
+  remove.addEventListener('click', () => removeProviderEffort(key, modelIndex, effortIndex));
+  row.append(compactField(doc, id.id, '档位 ID', id, 'notify-llm-effort-field'),
+    compactField(doc, kind.id, '类型', kind, 'notify-llm-effort-field'),
+    compactField(doc, value.id, '值', value, 'notify-llm-effort-field'),
+    remove);
+  return row;
+}
+
+function modelRow(doc, key, model, modelIndex, disabled, expanded) {
   const row = doc.createElement('div');
   row.className = 'notify-llm-model-row';
   row.dataset.modelIndex = String(modelIndex);
 
-  const id = textInput(doc, `notify-llm-model-id-${rowIndex}-${modelIndex}`, 'notify-llm-model-id notify-mono', model.id, 'deepseek-flash');
+  const id = textInput(doc, `notify-llm-model-id-${key}-${modelIndex}`, 'notify-llm-model-id notify-mono', model.id, 'deepseek-flash');
   id.maxLength = 120;
-  const name = textInput(doc, `notify-llm-model-name-${rowIndex}-${modelIndex}`, 'notify-llm-model-name', model.name, '留空用 id');
+  const name = textInput(doc, `notify-llm-model-name-${key}-${modelIndex}`, 'notify-llm-model-name', model.name, '留空用 ID');
   name.maxLength = 120;
-  const maxTokens = numberInput(doc, `notify-llm-model-max-${rowIndex}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
-  const context = numberInput(doc, `notify-llm-model-ctx-${rowIndex}-${modelIndex}`, 'notify-llm-model-ctx', model.context_window, 0, 2000000);
-
-  const vision = doc.createElement('label');
-  vision.className = 'notify-llm-model-vision';
   const visionInput = doc.createElement('input');
   visionInput.type = 'checkbox';
-  visionInput.className = 'notify-llm-model-vision-input';
-  visionInput.id = `notify-llm-model-vision-${rowIndex}-${modelIndex}`;
+  visionInput.id = `notify-llm-model-vision-${key}-${modelIndex}`;
+  visionInput.className = 'notify-llm-model-vision';
   visionInput.checked = model.vision === true;
-  visionInput.disabled = disabled;
+  const vision = doc.createElement('label');
+  vision.className = 'notify-llm-model-vision-field';
+  vision.setAttribute('for', visionInput.id);
   const visionText = doc.createElement('span');
-  visionText.textContent = '支持图片';
+  visionText.textContent = '探图';
   vision.append(visionInput, visionText);
-
+  const context = numberInput(doc, `notify-llm-model-ctx-${key}-${modelIndex}`, 'notify-llm-model-ctx', model.context_window, 0, 2000000);
+  context.placeholder = '0';
+  const maxTokens = numberInput(doc, `notify-llm-model-max-${key}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
+  maxTokens.placeholder = '8192';
+  const reasoningValues = ['', ...model.efforts.map(item => item.id)];
+  const reasoning = selectInput(doc, `notify-llm-model-reasoning-${key}-${modelIndex}`, 'notify-llm-model-reasoning',
+    reasoningValues, { '': '默认' }, model.reasoning);
+  if (model.reasoning && !reasoningValues.includes(model.reasoning)) {
+    const option = doc.createElement('option');
+    option.value = model.reasoning;
+    option.textContent = model.reasoning;
+    option.selected = true;
+    reasoning.append(option);
+    reasoning.value = model.reasoning;
+  }
+  const effortButton = doc.createElement('button');
+  effortButton.type = 'button';
+  effortButton.id = `notify-llm-model-efforts-${key}-${modelIndex}`;
+  effortButton.className = 'btn-ghost compact-btn notify-llm-effort-toggle';
+  effortButton.textContent = `档位 ${model.efforts.length}`;
+  effortButton.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  effortButton.disabled = disabled;
+  effortButton.addEventListener('click', () => toggleProviderEfforts(key, modelIndex));
   const remove = doc.createElement('button');
   remove.type = 'button';
-  remove.className = 'btn-ghost compact-btn notify-llm-model-remove';
+  remove.id = `notify-llm-model-remove-${key}-${modelIndex}`;
+  remove.className = 'btn-ghost compact-btn btn-danger notify-llm-model-remove';
   remove.textContent = '删除';
   remove.disabled = disabled;
-  remove.addEventListener('click', () => {
-    row.remove();
-    refreshModelSelect();
-    markDirty();
-  });
+  remove.addEventListener('click', () => removeProviderModel(key, modelIndex));
 
-  const actions = doc.createElement('div');
-  actions.className = 'notify-llm-model-actions';
-  actions.append(vision, remove);
+  for (const control of [id, name, visionInput, context, maxTokens, reasoning]) control.disabled = disabled;
 
   row.append(
-    field(doc, id.id, '模型 id', id),
-    field(doc, name.id, '显示名', name),
-    field(doc, maxTokens.id, '最大输出', maxTokens),
-    field(doc, context.id, '上下文', context),
-    actions,
+    compactField(doc, id.id, '模型 ID', id),
+    compactField(doc, name.id, '显示名', name),
+    vision,
+    compactField(doc, context.id, '上下文', context),
+    compactField(doc, maxTokens.id, '输出上限', maxTokens),
+    compactField(doc, reasoning.id, '推理', reasoning),
+    effortButton,
+    remove,
   );
-
-  if (disabled) {
-    id.disabled = true;
-    name.disabled = true;
-    maxTokens.disabled = true;
-    context.disabled = true;
-  }
-  id.addEventListener('change', refreshModelSelect);
+  if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled));
   return row;
 }
 
-function relayRow(doc, catalog, set, index, disabled) {
-  const row = doc.createElement('div');
-  row.className = 'notify-llm-relay';
-  row.id = `notify-llm-relay-${index}`;
-  row.dataset.index = String(index);
-  row.dataset.clear = 'false';
-
+function effortTable(doc, key, modelIndex, model, disabled) {
+  const table = doc.createElement('div');
+  table.className = 'notify-llm-effort-table';
+  table.id = `notify-llm-efforts-${key}-${modelIndex}`;
   const head = doc.createElement('div');
-  head.className = 'notify-llm-relay-head';
-  const title = doc.createElement('h4');
-  title.className = 'notify-llm-relay-title';
-  title.textContent = `中转 ${index + 1}`;
-  const state = badge(doc, `notify-llm-set-${index}`, set ? '已保存 Key' : '未设置 Key');
-  const clear = doc.createElement('button');
-  clear.type = 'button';
-  clear.id = `notify-llm-clear-${index}`;
-  clear.className = 'btn-ghost compact-btn notify-llm-clear';
-  clear.textContent = '清除 Key';
-  clear.disabled = disabled || !set;
-  clear.addEventListener('click', () => markRelayClear(index));
-  head.append(title, state, clear);
+  head.className = 'notify-llm-effort-head';
+  const title = doc.createElement('span');
+  title.className = 'notify-llm-effort-title';
+  title.textContent = '思考档（off 不需要值；level 填档位名；budget 填 token 数）';
+  head.append(title);
+  table.append(head);
+  table.append(...model.efforts.map((item, index) => effortRow(doc, key, modelIndex, item, index, disabled)));
+  const add = doc.createElement('button');
+  add.type = 'button';
+  add.id = `notify-llm-effort-add-${key}-${modelIndex}`;
+  add.className = 'btn-ghost compact-btn notify-llm-effort-add';
+  add.textContent = '+ 添加档位';
+  add.disabled = disabled || model.efforts.length >= LLM_MAX_EFFORTS;
+  add.addEventListener('click', () => addProviderEffort(key, modelIndex));
+  table.append(add);
+  return table;
+}
 
-  const fields = doc.createElement('div');
-  fields.className = 'cluster-settings-fields';
+function renderProviders(doc, els, current, options = {}) {
+  if (!els?.providerList) return;
+  const disabled = options.disabled === true;
+  const editing = options.editing === true;
+  const providers = editing ? (providerDraft || []) : (current?.ready ? current.providers : []);
+  els.providerList.replaceChildren(...providerRows(doc, providers, {
+    disabled,
+    editing,
+    editingKey: editingProvider,
+  }));
+  setText(els.providerCount, `${providers.length} / ${LLM_MAX_PROVIDERS}`);
+  setHidden(els.providerEmpty, providers.length > 0 || editing);
+  if (els.providerAdd) els.providerAdd.disabled = disabled || editing || providers.length >= LLM_MAX_PROVIDERS;
+}
 
-  // base_url：同样永不回填服务端值（后端在 llm.providers 里只回 set）。
-  const base = textInput(doc, `notify-llm-base-${index}`, 'notify-mono', '', 'https://api.example.com（留空 = 未设置）');
-  base.inputMode = 'url';
-  base.setAttribute('aria-describedby', `notify-llm-base-help-${index}`);
-  const key = doc.createElement('input');
-  key.type = 'password';
-  key.id = `notify-llm-key-${index}`;
-  key.className = 'notify-llm-key';
-  key.value = '';
-  key.placeholder = set ? '已保存' : '未设置';
-  key.autocomplete = 'new-password';
-  key.spellcheck = false;
-  key.setAttribute('aria-describedby', `notify-llm-key-help-${index}`);
-
-  const protocol = selectInput(doc, `notify-llm-protocol-${index}`, 'notify-llm-protocol', LLM_PROTOCOLS, PROTOCOL_LABELS, catalog.protocol);
-  const auth = selectInput(doc, `notify-llm-auth-${index}`, 'notify-llm-auth', LLM_AUTHS, AUTH_LABELS, catalog.auth);
-  const thinking = selectInput(doc, `notify-llm-thinking-${index}`, 'notify-llm-thinking', LLM_THINKING_FORMATS, THINKING_LABELS, catalog.thinking_format);
-  const display = textInput(doc, `notify-llm-display-${index}`, '', catalog.display_name, '例如：中转 / DeepSeek');
-  display.maxLength = 120;
-
-  fields.append(
-    field(doc, base.id, '中转地址', base, '只接受 https://；本机可用 http://127.0.0.1 / localhost / [::1]。', `notify-llm-base-help-${index}`),
-    field(doc, key.id, 'API Key', key, '永不回填。留空 = 保留已保存的 Key；点「清除 Key」并保存才会删除。', `notify-llm-key-help-${index}`),
-    field(doc, protocol.id, '协议', protocol),
-    field(doc, auth.id, '鉴权', auth),
-    field(doc, thinking.id, '思考档', thinking),
-    field(doc, display.id, '显示名', display),
-  );
-
-  const modelsHead = doc.createElement('div');
-  modelsHead.className = 'notify-llm-models-head';
-  const modelsTitle = doc.createElement('span');
-  modelsTitle.className = 'notify-llm-models-title';
-  modelsTitle.textContent = '模型目录';
-  const addModel = doc.createElement('button');
-  addModel.type = 'button';
-  addModel.id = `notify-llm-add-model-${index}`;
-  addModel.className = 'btn-ghost compact-btn notify-llm-add-model';
-  addModel.textContent = '添加模型';
-  addModel.disabled = disabled || catalog.models.length >= LLM_MAX_MODELS;
-  addModel.addEventListener('click', () => addModelRow(index));
-  modelsHead.append(modelsTitle, addModel);
-
-  const models = doc.createElement('div');
-  models.className = 'notify-llm-model-list';
-  models.id = `notify-llm-models-${index}`;
-  models.replaceChildren(...catalog.models.map((model, modelIndex) => modelRow(doc, model, index, modelIndex, disabled)));
-
-  row.append(
-    head,
-    fields,
-    modelsHead,
-    models,
-    (() => {
-      const help = doc.createElement('small');
-      help.className = 'settings-help-text';
-      help.textContent = `每个中转最多 ${LLM_MAX_MODELS} 个模型；id 必填，未知上下文窗口填 0。`;
-      return help;
-    })(),
-  );
-
-  const unmarkClear = () => {
-    if (row.dataset.clear !== 'true') return;
-    row.dataset.clear = 'false';
-    state.textContent = set ? '已保存 Key' : '未设置 Key';
-    clear.textContent = '清除 Key';
-    clear.disabled = disabled || !set;
-  };
-  base.addEventListener('input', unmarkClear);
-  key.addEventListener('input', unmarkClear);
-  if (disabled) {
-    base.disabled = true;
-    key.disabled = true;
-    protocol.disabled = true;
-    auth.disabled = true;
-    thinking.disabled = true;
-    display.disabled = true;
+function modelOptions(providers) {
+  const options = [{ value: '', label: '（第一个提供商的第一个模型）' }];
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    for (const model of provider.models || []) {
+      if (model.id) options.push({ value: model.id, label: `${providerLabel(provider)} · ${model.name || model.id}` });
+    }
   }
-  return row;
-}
-
-function renderRelays(doc, els, current, disabled) {
-  if (!els.relays) return;
-  const catalogs = current?.ready ? current.catalogs : [normalizeCatalog({})];
-  const providers = current?.ready ? current.providers : [];
-  els.relays.replaceChildren(...catalogs.map((catalog, index) => relayRow(doc, catalog, providers[index] === true, index, disabled)));
-  setText(els.relayCount, `${catalogs.length} / ${LLM_MAX_CATALOGS}`);
-  if (els.addRow) els.addRow.disabled = disabled || catalogs.length >= LLM_MAX_CATALOGS;
-}
-
-function modelOptions(catalogs) {
-  const options = [{ value: '', label: '（第一条中转的第一个模型）' }];
-  catalogs.forEach((catalog, index) => {
-    catalog.models.forEach(model => {
-      if (model.id) options.push({ value: model.id, label: `${index + 1} · ${model.name || model.id}` });
-    });
-  });
   return options;
 }
 
-function renderModelSelect(doc, select, catalogs, selected, disabled) {
+function renderModelSelect(doc, select, providers, selected, disabled) {
   if (!select) return;
-  const options = modelOptions(catalogs);
+  const options = modelOptions(providers);
   if (selected && !options.some(option => option.value === selected)) {
     options.push({ value: selected, label: `${selected}（已不在目录中）` });
   }
@@ -1088,16 +1421,21 @@ export function renderLlmInto(doc, els, current, options = {}) {
   setText(els.summary, !ready
     ? '正在读取群助手设置…'
     : current.enabled
-      ? `群助手已启用：${current.catalogs.length} 条中转 · ${current.catalogs.reduce((n, c) => n + c.models.length, 0)} 个模型 · ${memoryGroups(current.memory).length} 个群有情景记忆。`
-      : '群助手未启用。配好中转与模型后打开总开关。');
+      ? `群助手已启用：${current.providers.length} 个提供商 · ${current.providers.reduce((n, p) => n + p.models.length, 0)} 个模型 · ${memoryGroups(current.memory).length} 个群有情景记忆。`
+      : '群助手未启用。配好提供商与模型后打开总开关。');
   if (els.enabled) {
     els.enabled.checked = current?.enabled === true;
     els.enabled.disabled = disabled;
   }
   renderSwitches(doc, els.switches, current, disabled);
-  renderPresets(doc, els.presets, disabled);
-  renderRelays(doc, els, current, disabled);
-  renderModelSelect(doc, els.model, ready ? current.catalogs : [], ready ? current.model : '', disabled);
+  renderProviders(doc, els, current, { disabled, editing: editingProvider !== null });
+  renderModelSelect(
+    doc,
+    els.model,
+    editingProvider !== null && providerDraft ? providerDraft : (ready ? current.providers : []),
+    ready ? current.model : '',
+    disabled || editingProvider !== null,
+  );
   if (els.pins) {
     els.pins.value = (current?.pins || []).join('\n');
     els.pins.disabled = disabled;
@@ -1105,207 +1443,212 @@ export function renderLlmInto(doc, els, current, options = {}) {
   updatePinsCount(els);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
-  if (els.saveConfig) els.saveConfig.disabled = disabled;
-  if (els.saveKeys) els.saveKeys.disabled = disabled;
+  if (els.saveConfig) els.saveConfig.disabled = disabled || editingProvider !== null;
   if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
 }
 
 // ---------- DOM 读取 ----------
 
-function readCatalogsFromDom() {
-  const els = elements();
-  const rows = els.relays ? Array.from(els.relays.children) : [];
-  return rows.map((_, index) => {
-    const previous = view?.catalogs?.[index] || normalizeCatalog({});
-    const list = document.getElementById(`notify-llm-models-${index}`);
-    const models = list
-      ? Array.from(list.children).map(row => {
-        const pick = selector => row.querySelector(selector);
-        const id = pick('.notify-llm-model-id')?.value.trim() || '';
-        // 只按 id 继承 reasoning / efforts；预设替换目录时不能把上一模型的
-        // 思考档错配给新模型（同下标的旧模型可能完全无关）。
-        const prior = previous.models.find(model => model.id === id);
-        const maxRaw = Number.parseInt(pick('.notify-llm-model-max')?.value ?? '', 10);
-        const contextRaw = Number.parseInt(pick('.notify-llm-model-ctx')?.value ?? '', 10);
-        return {
-          id,
-          name: pick('.notify-llm-model-name')?.value.trim() || '',
-          vision: pick('.notify-llm-model-vision-input')?.checked === true,
-          context_window: Number.isInteger(contextRaw) ? contextRaw : 0,
-          max_tokens: Number.isInteger(maxRaw) ? maxRaw : 128,
-          reasoning: prior?.reasoning || '',
-          efforts: prior?.efforts || [],
-        };
-      })
-      : previous.models;
-    return normalizeCatalog({
-      display_name: document.getElementById(`notify-llm-display-${index}`)?.value.trim() || '',
-      protocol: document.getElementById(`notify-llm-protocol-${index}`)?.value,
-      auth: document.getElementById(`notify-llm-auth-${index}`)?.value,
-      thinking_format: document.getElementById(`notify-llm-thinking-${index}`)?.value,
-      models,
-    });
-  });
+function draftProvider(key) {
+  return (providerDraft || []).find(provider => providerKey(provider) === key) || null;
 }
 
-function readRelayInputs() {
-  const els = elements();
-  const count = els.relays ? els.relays.children.length : 0;
-  return Array.from({ length: count }, (_, index) => {
-    const row = document.getElementById(`notify-llm-relay-${index}`);
-    return {
-      set: view?.providers?.[index] === true,
-      clear: row?.dataset?.clear === 'true',
-      base_url: document.getElementById(`notify-llm-base-${index}`)?.value.trim() || '',
-      key: document.getElementById(`notify-llm-key-${index}`)?.value.trim() || '',
-    };
-  });
+function providerInput(id) {
+  return document.getElementById(id);
 }
 
-function checkedSwitch(key) {
-  return document.getElementById(`notify-llm-switch-${key}`)?.checked === true;
-}
+// 把卡片编辑器里当前可见的值收进草稿；折叠的档位表沿用草稿里的旧值。
+function collectProviderDom(key) {
+  const provider = draftProvider(key);
+  if (!provider) return null;
+  const name = providerInput(`notify-llm-provider-name-${key}`);
+  if (name) provider.name = name.value.trim();
+  const keyInput = providerInput(`notify-llm-provider-key-${key}`);
+  if (keyInput && keyInput.value.trim()) providerKeys.set(key, keyInput.value);
+  const url = providerInput(`notify-llm-provider-url-${key}`);
+  if (url) provider.base_url = url.value.trim();
+  const protocol = providerInput(`notify-llm-provider-protocol-${key}`);
+  if (protocol) provider.protocol = protocol.value;
+  const auth = providerInput(`notify-llm-provider-auth-${key}`);
+  if (auth) provider.auth = auth.value;
+  const thinking = providerInput(`notify-llm-provider-thinking-${key}`);
+  if (thinking) provider.thinking_format = thinking.value;
 
-function markDirty() {
-  dirty = true;
-  const marker = document.getElementById(IDS.configDirty);
-  if (marker) marker.hidden = false;
-}
-
-function hideError(el) {
-  if (!el) return;
-  el.hidden = true;
-  el.textContent = '';
-}
-
-function showError(el, message) {
-  if (!el) return;
-  el.textContent = message;
-  el.hidden = false;
-}
-
-function errorMessage(error) {
-  const data = error?.body?.data || {};
-  const message = error?.body?.message || error?.message || '保存失败，请稍后重试。';
-  return data.field ? `${message}（${data.field}）` : message;
-}
-
-function isConflict(error) {
-  const code = error?.body?.data?.code;
-  return error?.status === 409 || code === 'revision_conflict' || code === 'group_roster_conflict';
-}
-
-function elements() {
-  return llmElements(document);
-}
-
-// ---------- 交互 ----------
-
-function applyPreset(key) {
-  const preset = LLM_PRESETS.find(item => item.key === key);
-  const els = elements();
-  if (!preset || busy || !view?.ready || !els.relays) return;
-  const base = document.getElementById('notify-llm-base-0');
-  if (!base) return;
-  base.value = preset.base_url;
-  const display = document.getElementById('notify-llm-display-0');
-  if (display) display.value = preset.catalog.display_name;
-  setSelectValue('notify-llm-protocol-0', preset.catalog.protocol);
-  setSelectValue('notify-llm-auth-0', preset.catalog.auth);
-  setSelectValue('notify-llm-thinking-0', preset.catalog.thinking_format);
-  const list = document.getElementById('notify-llm-models-0');
-  if (list) {
-    list.replaceChildren(...preset.catalog.models.map((model, index) => modelRow(document, normalizeModel(model), 0, index, false)));
+  const models = [];
+  for (let index = 0; ; index += 1) {
+    const idInput = providerInput(`notify-llm-model-id-${key}-${index}`);
+    if (!idInput) break;
+    const prior = provider.models[index];
+    const expanded = expandedModels.has(`${key}:${index}`);
+    const contextRaw = Number.parseInt(providerInput(`notify-llm-model-ctx-${key}-${index}`)?.value ?? '', 10);
+    const maxRaw = Number.parseInt(providerInput(`notify-llm-model-max-${key}-${index}`)?.value ?? '', 10);
+    models.push(normalizeModel({
+      id: idInput.value,
+      name: providerInput(`notify-llm-model-name-${key}-${index}`)?.value ?? '',
+      vision: providerInput(`notify-llm-model-vision-${key}-${index}`)?.checked === true,
+      context_window: Number.isInteger(contextRaw) ? contextRaw : 0,
+      max_tokens: Number.isInteger(maxRaw) ? maxRaw : 128,
+      reasoning: providerInput(`notify-llm-model-reasoning-${key}-${index}`)?.value || '',
+      efforts: expanded ? readEffortsFromDom(key, index) : (prior?.efforts || []),
+    }));
   }
-  const row = document.getElementById('notify-llm-relay-0');
-  if (row && row.dataset.clear === 'true') row.dataset.clear = 'false';
-  // 思考档（efforts / reasoning）不在 DOM 里，保存时从 view 的模型目录继承；
-  // 预设必须先写回 view.catalogs[0]，否则 effort 会丢。
-  view.catalogs[0] = normalizeCatalog(preset.catalog);
-  const chosen = preset.catalog.models[0]?.id || '';
-  renderModelSelect(document, els.model, readCatalogsFromDom(), chosen, false);
-  markDirty();
+  provider.models = models;
+  return provider;
 }
 
-function setSelectValue(id, value) {
-  const select = document.getElementById(id);
-  if (select) select.value = value;
-}
-
-function addModelRow(index) {
-  if (busy || !view?.ready) return;
-  const list = document.getElementById(`notify-llm-models-${index}`);
-  if (!list || list.children.length >= LLM_MAX_MODELS) return;
-  list.append(modelRow(document, normalizeModel({}), index, list.children.length, false));
-  const add = document.getElementById(`notify-llm-add-model-${index}`);
-  if (add) add.disabled = list.children.length >= LLM_MAX_MODELS;
-  refreshModelSelect();
-  markDirty();
-}
-
-function addRelayRow() {
-  const els = elements();
-  if (busy || !view?.ready || !els.relays) return;
-  const count = els.relays.children.length;
-  if (count >= LLM_MAX_CATALOGS) return;
-  const catalog = normalizeCatalog({});
-  els.relays.append(relayRow(document, catalog, false, count, false));
-  view.catalogs.push(catalog);
-  view.providers.push(false);
-  setText(els.relayCount, `${count + 1} / ${LLM_MAX_CATALOGS}`);
-  if (els.addRow) els.addRow.disabled = count + 1 >= LLM_MAX_CATALOGS;
-  markDirty();
-}
-
-function refreshModelSelect() {
-  if (!view?.ready) return;
-  const els = elements();
-  if (!els.model) return;
-  const chosen = els.model.value || view.model;
-  renderModelSelect(document, els.model, readCatalogsFromDom(), chosen, busy);
-}
-
-function markRelayClear(index) {
-  const row = document.getElementById(`notify-llm-relay-${index}`);
-  if (!row) return;
-  row.dataset.clear = 'true';
-  const base = document.getElementById(`notify-llm-base-${index}`);
-  const key = document.getElementById(`notify-llm-key-${index}`);
-  if (base) base.value = '';
-  if (key) key.value = '';
-  const state = document.getElementById(`notify-llm-set-${index}`);
-  setText(state, '待清除');
-  const button = document.getElementById(`notify-llm-clear-${index}`);
-  if (button) {
-    button.textContent = '保存后清除';
-    button.disabled = true;
+function readEffortsFromDom(key, modelIndex) {
+  const efforts = [];
+  for (let index = 0; ; index += 1) {
+    const kindInput = providerInput(`notify-llm-effort-kind-${key}-${modelIndex}-${index}`);
+    if (!kindInput) break;
+    const rawId = providerInput(`notify-llm-effort-id-${key}-${modelIndex}-${index}`)?.value.trim() || '';
+    const rawValue = providerInput(`notify-llm-effort-value-${key}-${modelIndex}-${index}`)?.value ?? '';
+    if (kindInput.value === 'off') {
+      efforts.push({ id: rawId || 'off', kind: { kind: 'off' } });
+    } else if (kindInput.value === 'budget') {
+      const budget = Number.parseInt(rawValue, 10);
+      efforts.push({ id: rawId || `budget-${index + 1}`, kind: { kind: 'budget', value: Number.isInteger(budget) ? budget : 0 } });
+    } else {
+      efforts.push({ id: rawId || rawValue, kind: { kind: 'level', value: String(rawValue) } });
+    }
   }
+  return efforts;
+}
+
+function refreshProviderSection() {
+  const els = elements();
+  renderProviders(document, els, view, { disabled: busy, editing: editingProvider !== null });
+  const chosen = els.model?.value || view?.model || '';
+  const providers = editingProvider !== null && providerDraft ? providerDraft : (view?.providers || []);
+  renderModelSelect(document, els.model, providers, chosen, busy || !view?.ready);
+}
+
+function beginProviderEdit(key) {
+  if (busy || !view?.ready || editingProvider !== null) return;
+  const provider = view.providers.find(item => providerKey(item) === key);
+  if (!provider) return;
+  providerDraft = view.providers.map(cloneProvider);
+  editingProvider = key;
+  providerKeys.clear();
+  expandedModels.clear();
+  hideError(elements().providerError);
+  setText(elements().providerResult, '');
+  refreshProviderSection();
+  providerInput(`notify-llm-provider-name-${key}`)?.focus?.();
+}
+
+function beginProviderAdd() {
+  if (busy || !view?.ready || editingProvider !== null) return;
+  providerDraft = view.providers.map(cloneProvider);
+  providerDraft.push(normalizeProvider({
+    name: '',
+    base_url: '',
+    protocol: 'chat_completions',
+    auth: 'auto',
+    thinking_format: 'auto',
+    models: [],
+  }));
+  editingProvider = NEW_PROVIDER_ID;
+  providerKeys.clear();
+  expandedModels.clear();
+  hideError(elements().providerError);
+  setText(elements().providerResult, '');
+  refreshProviderSection();
+  providerInput(`notify-llm-provider-name-${NEW_PROVIDER_ID}`)?.focus?.();
+}
+
+function cancelProviderEdit() {
+  if (busy || editingProvider === null) return;
+  editingProvider = null;
+  providerDraft = null;
+  providerKeys.clear();
+  expandedModels.clear();
+  hideError(elements().providerError);
+  refreshProviderSection();
+}
+
+function deleteProvider(key) {
+  if (busy || !view?.ready || editingProvider !== null) return;
+  const provider = view.providers.find(item => providerKey(item) === key);
+  if (!provider || !provider.id) return;
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(`删除提供商「${providerLabel(provider)}」？已保存的 API 密钥也会一起删除。`)) return;
+  const providers = providerTableAfterDelete(view.providers, provider.id);
+  submitProviderTable(providers, new Map(), '提供商已删除', { validate: false });
+}
+
+function restoreProviderModels(key) {
+  if (busy) return;
+  const provider = draftProvider(key);
+  const preset = providerPreset(provider);
+  if (!provider || !preset) return;
+  collectProviderDom(key);
+  provider.models = preset.models.map(normalizeModel);
+  expandedModels.clear();
+  refreshProviderSection();
+  markDirty();
+}
+
+function addProviderModel(key) {
+  if (busy) return;
+  collectProviderDom(key);
+  const provider = draftProvider(key);
+  if (!provider || provider.models.length >= LLM_MAX_MODELS) return;
+  provider.models.push(normalizeModel({}));
+  expandedModels.add(`${key}:${provider.models.length - 1}`);
+  refreshProviderSection();
+  markDirty();
+}
+
+function removeProviderModel(key, modelIndex) {
+  if (busy) return;
+  collectProviderDom(key);
+  const provider = draftProvider(key);
+  if (!provider) return;
+  provider.models.splice(modelIndex, 1);
+  expandedModels.clear();
+  refreshProviderSection();
+  markDirty();
+}
+
+function toggleProviderEfforts(key, modelIndex) {
+  if (busy) return;
+  collectProviderDom(key);
+  const tag = `${key}:${modelIndex}`;
+  if (expandedModels.has(tag)) expandedModels.delete(tag);
+  else expandedModels.add(tag);
+  refreshProviderSection();
+}
+
+function addProviderEffort(key, modelIndex) {
+  if (busy) return;
+  collectProviderDom(key);
+  const provider = draftProvider(key);
+  const model = provider?.models[modelIndex];
+  if (!model || model.efforts.length >= LLM_MAX_EFFORTS) return;
+  model.efforts.push({ id: '', kind: { kind: 'level', value: '' } });
+  expandedModels.add(`${key}:${modelIndex}`);
+  refreshProviderSection();
+  markDirty();
+}
+
+function removeProviderEffort(key, modelIndex, effortIndex) {
+  if (busy) return;
+  collectProviderDom(key);
+  const model = draftProvider(key)?.models[modelIndex];
+  if (!model) return;
+  model.efforts.splice(effortIndex, 1);
+  expandedModels.add(`${key}:${modelIndex}`);
+  refreshProviderSection();
   markDirty();
 }
 
 function setBusy(next) {
   busy = next;
   const els = elements();
-  if (els.saveConfig) els.saveConfig.disabled = next || !view?.ready;
-  if (els.saveKeys) els.saveKeys.disabled = next || !view?.ready;
+  if (els.saveConfig) els.saveConfig.disabled = next || !view?.ready || editingProvider !== null;
+  if (els.providerAdd) els.providerAdd.disabled = next || !view?.ready || editingProvider !== null;
   setPersonaControls(next || !view?.ready);
-}
-
-function setPersonaControls(disabled) {
-  const els = elements();
-  for (const key of ['personaDefault', 'personaName', 'personaContent', 'personaSave',
-    'personaCancel', 'personaNew', 'personaCopy', 'personaSaveDefault', 'personaReload']) {
-    if (els[key]) els[key].disabled = disabled;
-  }
-  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    for (const button of document.querySelectorAll('.notify-llm-persona-edit, .notify-llm-persona-default-action, .notify-llm-persona-delete')) {
-      button.disabled = disabled;
-    }
-  }
-}
-
-async function reloadPanel() {
-  if (typeof reload === 'function') await reload();
 }
 
 async function saveConfig() {
@@ -1324,7 +1667,6 @@ async function saveConfig() {
     },
     model: els.model?.value || '',
     pins: parsePins(els.pins?.value),
-    catalogs: readCatalogsFromDom(),
   });
   const problems = validateLlmPatch(patch);
   if (problems.length) {
@@ -1363,65 +1705,83 @@ async function saveConfig() {
   }
 }
 
-async function saveRelays() {
-  if (busy || !view?.ready) return;
-  const els = elements();
-  hideError(els.relayError);
-  const inputs = readRelayInputs();
-  const problems = [];
-  inputs.forEach((row, index) => {
-    const problem = baseUrlProblem(row.base_url);
-    if (problem) problems.push(`中转 ${index + 1}：${problem}`);
-    if (!row.clear && !row.set && row.base_url && !row.key) problems.push(`中转 ${index + 1}：新地址需要同时填写 API Key。`);
-    if (!row.clear && !row.set && !row.base_url && row.key) problems.push(`中转 ${index + 1}：填写 API Key 前请先填写中转地址。`);
-  });
+async function saveProviderEditor(key) {
+  if (busy || !view?.ready || editingProvider !== key) return;
+  collectProviderDom(key);
+  const providers = (providerDraft || []).map(cloneProvider);
+  const problems = validateProviders(providers);
   if (problems.length) {
-    showError(els.relayError, problems[0]);
+    showError(elements().providerError, problems[0]);
     return;
   }
-  const expected = inputs.map(row => {
-    if (row.clear) return false;
-    if (row.set) return true;
-    return Boolean(row.key && row.base_url);
-  });
-  const body = { providers: relayPayload(inputs.length, inputs) };
+  await submitProviderTable(providers, new Map(providerKeys), '提供商已保存');
+}
+
+// 保存 = 一次 PUT；成功后直接用响应回读并收起卡片，不再额外 GET。
+async function submitProviderTable(providers, keys, successText, options = {}) {
+  if (busy || !view?.ready) return false;
+  const els = elements();
+  hideError(els.providerError);
+  if (options.validate !== false) {
+    const problems = validateProviders(providers);
+    if (problems.length) {
+      showError(els.providerError, problems[0]);
+      return false;
+    }
+  }
+  const body = { providers: providersPayload(providers, keys) };
+  if (Number.isSafeInteger(view.revision)) body.expected_revision = view.revision;
   if (Number.isSafeInteger(view.secretRevision)) body.expected_secret_revision = view.secretRevision;
   busy = true;
   setBusy(true);
-  setText(els.keyResult, '正在保存中转 Key…');
+  setText(els.providerResult, '正在保存提供商…');
   try {
-    const result = await putJson('/api/notify/llm/providers', body);
-    const data = result?.data;
-    if (!data || !Array.isArray(data.providers)) throw new Error('服务器未返回中转状态。');
-    const actual = [];
-    for (const provider of data.providers) {
-      if (Number.isInteger(provider?.index)) actual[provider.index] = provider.set === true;
-    }
-    const confirmed = inputs.every((_, index) => (actual[index] === true) === expected[index]);
-    view.providers = Array.from({ length: inputs.length }, (_, index) => actual[index] === true);
-    if (Number.isSafeInteger(data.secret_revision)) view.secretRevision = data.secret_revision;
-    dirty = false;
-    if (!confirmed) {
+    const response = await putJson('/api/notify/llm/providers', body);
+    const saved = providerFromResponse(response);
+    const complete = saved !== null
+      && saved.providers.length === providers.length
+      && saved.providers.every(provider => provider.id);
+    // 名称留空时服务器会回落成主机名；只有我们明确填了名称才做回读比对。
+    const namesMatch = complete
+      && saved.providers.every((provider, index) => {
+        const name = providers[index].name.trim();
+        return !name || provider.name === name;
+      });
+    if (!complete || !namesMatch) {
+      setText(els.providerResult, '保存未确认生效（可能与其他页签冲突），正在重新读取…');
+      showNotification('提供商保存未确认生效，已重新读取', 'warning');
+      busy = false;
       setBusy(false);
-      setText(els.keyResult, '中转 Key 未确认生效，正在重新读取…');
-      showNotification('中转 Key 未确认生效，已重新读取', 'warning');
       await reloadPanel();
-      return;
+      return false;
     }
+    view.providers = saved.providers;
+    if (saved.revision !== null) view.revision = saved.revision;
+    if (saved.secretRevision !== null) view.secretRevision = saved.secretRevision;
+    editingProvider = null;
+    providerDraft = null;
+    providerKeys.clear();
+    expandedModels.clear();
+    dirty = false;
     renderLlmInto(document, elements(), view, { busy: false, dirty: false });
-    setText(els.keyResult, '中转 Key 已保存');
-    showNotification('中转 Key 已保存', 'success');
+    setText(els.providerResult, successText);
+    showNotification(successText, 'success');
+    busy = false;
     setBusy(false);
     await reloadPanel();
+    return true;
   } catch (error) {
+    busy = false;
     setBusy(false);
     if (isConflict(error)) {
-      setText(els.keyResult, '中转 Key 已在其他节点更新，正在重新读取…');
-      showNotification('中转 Key 冲突，已重新读取', 'warning');
+      setText(els.providerResult, providerErrorMessage(error));
+      showNotification('提供商列表已在另一个页签更新，已重新读取', 'warning');
       await reloadPanel();
     } else {
-      showError(els.relayError, errorMessage(error));
+      showError(els.providerError, providerErrorMessage(error));
+      setText(els.providerResult, '');
     }
+    return false;
   }
 }
 
@@ -1637,20 +1997,13 @@ function wire() {
   const els = elements();
   if (!els.panel) return;
   els.enabled?.addEventListener('change', markDirty);
-  els.panel.addEventListener('input', event => {
-    if (event.target?.closest?.('.notify-llm-relay')) markDirty();
-  });
-  els.panel.addEventListener('change', event => {
-    if (event.target?.closest?.('.notify-llm-relay')) markDirty();
-  });
   els.pins?.addEventListener('input', () => {
     updatePinsCount(elements());
     markDirty();
   });
   els.model?.addEventListener('change', markDirty);
   els.saveConfig?.addEventListener('click', saveConfig);
-  els.saveKeys?.addEventListener('click', saveRelays);
-  els.addRow?.addEventListener('click', addRelayRow);
+  els.providerAdd?.addEventListener('click', beginProviderAdd);
   els.memoryClear?.addEventListener('click', () => deleteMemory(null));
   els.personaDefault?.addEventListener('change', () => {
     personaDraftDefault = els.personaDefault.value || '';

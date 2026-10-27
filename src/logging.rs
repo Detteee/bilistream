@@ -248,6 +248,67 @@ pub(crate) fn node_tag(raw: &str) -> String {
     }
 }
 
+/// Which page a record belongs to.
+///
+/// The card format prints the emitting module as the first bracket tag
+/// (`[notify]`, `[webui]`, `[ffmpeg]` …), so the split is taken from the
+/// record's identity, never from its text: a QQ failure and a stream failure
+/// say the same Chinese words, and guessing by message would drift the moment
+/// either module is reworded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogScope {
+    /// Everything that is not the notification stack.
+    System,
+    /// Records from `bilistream::notify::*` — the QQ bot, its worker and the
+    /// group/private senders.
+    Notify,
+}
+
+impl LogScope {
+    /// The `?scope=` value this scope answers, `None` for "everything".
+    pub fn from_query(value: Option<&str>) -> Option<Self> {
+        match value.map(str::trim) {
+            None | Some("") | Some("all") => None,
+            Some("notify") | Some("qq") => Some(Self::Notify),
+            Some("system") => Some(Self::System),
+            // An unknown scope must not silently hide every record.
+            Some(_) => None,
+        }
+    }
+}
+
+const LEVELS: [&str; 5] = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+
+/// Classify one captured record.
+///
+/// The stamp may or may not be present (`2026-10-27 19:14:03+0800`, a bare
+/// clock, or a UI-only line), so the level token is located first and the tag
+/// right after it is read. Anything without a level is a system record.
+pub fn scope(line: &str) -> LogScope {
+    let mut tokens = line.split_whitespace();
+    for token in tokens.by_ref() {
+        if !LEVELS.contains(&token) {
+            continue;
+        }
+        let tag = tokens.next().unwrap_or_default();
+        let name = tag.trim_start_matches('[').trim_end_matches(']');
+        return if name == "notify" {
+            LogScope::Notify
+        } else {
+            LogScope::System
+        };
+    }
+    LogScope::System
+}
+
+/// Keep the records that belong to `scope`; `None` keeps everything.
+pub fn keep_scope(line: &str, wanted: Option<LogScope>) -> bool {
+    match wanted {
+        None => true,
+        Some(wanted) => scope(line) == wanted,
+    }
+}
+
 pub(crate) fn safe_diagnostic(raw: &str) -> String {
     let text = safe_text(raw.trim(), DIAGNOSTIC_COLUMNS);
     if text.trim().is_empty() {
@@ -878,6 +939,68 @@ mod tests {
             assert_eq!(component(target), expected);
         }
         assert!(component("dependency::a_very_long_final_component_name").width() <= 24);
+    }
+
+    #[test]
+    fn records_split_on_the_emitting_module_not_on_the_message() {
+        // Both records say the same words; only the module tag differs, and
+        // that is what decides which page shows them.
+        let qq = "2026-10-27 19:14:03+0800 INFO [notify] 群 7 回复失败：这会儿接不上";
+        let stream = "2026-10-27 19:14:04+0800 ERROR [runtime] 群 7 回复失败：这会儿接不上";
+        assert_eq!(scope(qq), LogScope::Notify);
+        assert_eq!(scope(stream), LogScope::System);
+
+        // A bare clock, a stamp with the date, and a line with no level at all
+        // (a UI-only note) all still classify.
+        assert_eq!(scope("19:14:03 WARN [notify] 限流"), LogScope::Notify);
+        assert_eq!(scope("INFO [webui] 已启动"), LogScope::System);
+        assert_eq!(scope("from-a"), LogScope::System);
+        assert_eq!(scope(""), LogScope::System);
+        // A message that merely mentions the word must not move the record.
+        assert_eq!(
+            scope("2026-10-27 19:14:03+0800 INFO [webui] 打开了通知页 notify"),
+            LogScope::System
+        );
+    }
+
+    #[test]
+    fn the_scope_query_never_hides_every_record_by_accident() {
+        assert_eq!(LogScope::from_query(None), None);
+        assert_eq!(LogScope::from_query(Some("")), None);
+        assert_eq!(LogScope::from_query(Some("all")), None);
+        assert_eq!(LogScope::from_query(Some("system")), Some(LogScope::System));
+        assert_eq!(LogScope::from_query(Some("notify")), Some(LogScope::Notify));
+        assert_eq!(LogScope::from_query(Some("qq")), Some(LogScope::Notify));
+        assert_eq!(
+            LogScope::from_query(Some("system ")),
+            Some(LogScope::System)
+        );
+        assert_eq!(LogScope::from_query(Some("nonsense")), None);
+    }
+
+    #[test]
+    fn keep_scope_partitions_the_buffer_without_losing_a_record() {
+        let lines = [
+            "2026-10-27 19:14:03+0800 INFO [notify] 收到 @",
+            "2026-10-27 19:14:04+0800 INFO [runtime] 开播",
+            "2026-10-27 19:14:05+0800 WARN [notify] 限流",
+        ]
+        .map(str::to_string);
+        let notify: Vec<&String> = lines
+            .iter()
+            .filter(|line| keep_scope(line, Some(LogScope::Notify)))
+            .collect();
+        let system: Vec<&String> = lines
+            .iter()
+            .filter(|line| keep_scope(line, Some(LogScope::System)))
+            .collect();
+        assert_eq!(notify.len(), 2);
+        assert_eq!(system.len(), 1);
+        assert_eq!(notify.len() + system.len(), lines.len());
+        assert_eq!(
+            lines.iter().filter(|line| keep_scope(line, None)).count(),
+            3
+        );
     }
 
     #[test]

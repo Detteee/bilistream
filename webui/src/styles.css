@@ -4660,47 +4660,118 @@ html.light-theme .analytics {
 .notify-settings #notify-llm-pins-count[data-tone="warn"] {
   color: var(--warn);
 }
-.notify-settings .notify-llm-presets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  margin: var(--sp-3) 0 0;
-}
-.notify-settings .notify-llm-relays {
+.notify-settings .notify-llm-provider-list {
   display: grid;
-  gap: var(--sp-3);
+  gap: var(--sp-2);
   margin-top: var(--sp-3);
 }
-.notify-settings .notify-llm-relay {
+.notify-settings .notify-llm-provider-card {
   min-width: 0;
-  padding: var(--sp-3);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface-1);
 }
-.notify-settings .notify-llm-relay-head {
+.notify-settings .notify-llm-provider-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+}
+.notify-settings .notify-llm-provider-info {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.notify-settings .notify-llm-provider-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-mute);
+  opacity: 0.55;
+}
+.notify-settings .notify-llm-provider-dot.is-set {
+  background: var(--ok);
+  opacity: 1;
+}
+.notify-settings .notify-llm-provider-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-sm);
+}
+.notify-settings .notify-llm-provider-tag {
+  flex: 0 0 auto;
+}
+.notify-settings .notify-llm-provider-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: var(--sp-1);
+}
+.notify-settings .notify-llm-provider-delete {
+  color: var(--danger);
+}
+.notify-settings .notify-llm-provider-editor {
+  padding: 0 var(--sp-3) var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+.notify-settings .notify-llm-provider-editor-head {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-provider-name-field {
+  flex: 1 1 14rem;
+  margin: 0;
+}
+.notify-settings .notify-llm-provider-editor-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+.notify-settings .notify-llm-provider-key-field {
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-provider-details {
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-provider-summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  color: var(--text-mute);
+}
+.notify-settings .notify-llm-provider-fields {
+  margin-top: var(--sp-2);
+}
+.notify-settings .notify-llm-provider-models {
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-provider-models-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--sp-2);
 }
-.notify-settings .notify-llm-relay-title {
+.notify-settings .notify-llm-provider-models-title {
   margin: 0;
   font-size: var(--fs-sm);
 }
-.notify-settings .notify-llm-clear {
-  margin-left: auto;
-}
-.notify-settings .notify-llm-models-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  margin-top: var(--sp-3);
-}
-.notify-settings .notify-llm-models-title {
+.notify-settings .notify-llm-provider-models-meta {
   font-size: var(--fs-xs);
   color: var(--text-mute);
+}
+.notify-settings .notify-llm-provider-models-actions {
+  display: flex;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.notify-settings .notify-llm-provider-models-empty {
+  margin: var(--sp-2) 0 0;
 }
 .notify-settings .notify-llm-model-list {
   display: grid;
@@ -4709,33 +4780,68 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-model-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
   align-items: end;
   gap: var(--sp-2);
-  padding-top: var(--sp-2);
-  border-top: 1px dashed var(--line);
+  padding: var(--sp-2);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-sm);
 }
-.notify-settings .notify-llm-model-row .control-group {
+.notify-settings .notify-llm-model-field {
+  display: grid;
+  gap: 4px;
   min-width: 0;
 }
-.notify-settings .notify-llm-model-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  min-height: 44px;
+.notify-settings .notify-llm-model-field-label {
+  font-size: var(--fs-xs);
+  color: var(--text-mute);
 }
-.notify-settings .notify-llm-model-vision {
+.notify-settings .notify-llm-model-vision-field {
   display: flex;
   align-items: center;
   gap: var(--sp-1);
+  min-height: 44px;
   font-size: var(--fs-xs);
   white-space: nowrap;
 }
-.notify-settings .notify-llm-model-vision > input {
+.notify-settings .notify-llm-model-vision {
   width: 16px;
   height: 16px;
   min-height: 0;
   margin: 0;
+}
+.notify-settings .notify-llm-effort-toggle {
+  align-self: end;
+}
+.notify-settings .notify-llm-effort-table {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line);
+}
+.notify-settings .notify-llm-effort-head {
+  font-size: var(--fs-xs);
+  color: var(--text-mute);
+}
+.notify-settings .notify-llm-effort-row {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-effort-field {
+  display: grid;
+  flex: 1 1 7rem;
+  gap: 4px;
+  min-width: 0;
+}
+.notify-settings .notify-llm-effort-id,
+.notify-settings .notify-llm-effort-value {
+  min-width: 0;
+}
+.notify-settings .notify-llm-provider-add-model {
+  margin-top: var(--sp-2);
 }
 .notify-settings .notify-llm-actions {
   display: flex;
