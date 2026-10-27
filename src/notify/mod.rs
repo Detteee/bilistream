@@ -5,6 +5,8 @@
 //! the sender, applies the anti-spam policy and talks to QQ. A dead or slow
 //! notifier can never delay a heartbeat or a stream.
 
+#[cfg(test)]
+pub(crate) mod architecture_tests;
 pub mod authority;
 pub mod bind;
 pub mod bus;
@@ -23,6 +25,7 @@ pub mod live_events;
 pub mod llm;
 pub mod observer;
 pub mod openid_sync;
+pub(crate) mod outbound;
 pub mod policy;
 pub mod qq;
 pub mod readiness;

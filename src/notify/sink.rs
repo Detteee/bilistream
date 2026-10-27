@@ -76,9 +76,12 @@ pub struct PassiveTarget {
     pub replies_used: u32,
 }
 
-/// QQ allows 4 passive replies per message within its reply window.
-pub const PASSIVE_MAX_REPLIES: u32 = 4;
-pub const PASSIVE_WINDOW_SECS: u64 = 3600;
+/// QQ allows four passive replies per message within its reply window.
+///
+/// One home for the platform's numbers: [`super::outbound`] owns them, and this
+/// path (the admin's notification chat) is C2C, so it borrows the C2C window.
+pub const PASSIVE_MAX_REPLIES: u32 = super::outbound::PASSIVE_MAX;
+pub const PASSIVE_WINDOW_SECS: u64 = super::outbound::PASSIVE_WINDOW_C2C;
 
 impl PassiveTarget {
     pub fn usable(&self, now: u64) -> bool {

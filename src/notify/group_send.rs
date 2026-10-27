@@ -5,6 +5,7 @@
 //! public page projection, so the cards say the same thing the page shows.
 
 use super::format::{self, delink};
+use super::outbound;
 use super::qq::api::{self, C2cMessage, GroupMessage, QqMode};
 use super::qq::card::{self, CardData, CardEntry};
 use super::qq::errors::ErrorClass;
@@ -356,24 +357,27 @@ enum QueryScope {
 }
 
 /// Answer one group 「查询」 with a passive image (or the text fallback).
-pub async fn answer_query(sender: &Sender, group_openid: &str, msg_id: &str) {
+pub(crate) async fn answer_query(sender: &Sender, group_openid: &str, ticket: &outbound::Ticket) {
+    let (msg_id, seq) = (ticket.msg_id.as_str(), ticket.seq);
     match query_answer(sender, QueryScope::GroupWatch).await {
         QueryAnswer::Empty => {
-            reply_passive(sender, group_openid, msg_id, "当前没有直播或预告").await;
+            reply_passive(sender, group_openid, msg_id, seq, "当前没有直播或预告").await;
         }
         QueryAnswer::Unavailable => {
-            reply_passive(sender, group_openid, msg_id, "直播列表暂时不可用").await;
+            reply_passive(sender, group_openid, msg_id, seq, "直播列表暂时不可用").await;
         }
         QueryAnswer::Text(text) => {
-            reply_passive(sender, group_openid, msg_id, &text).await;
+            reply_passive(sender, group_openid, msg_id, seq, &text).await;
         }
         QueryAnswer::Image { png, fallback } => {
             let sent = match token(sender).await {
-                Some(token) => reply_group_card(sender, &token, group_openid, msg_id, &png).await,
+                Some(token) => {
+                    reply_group_card(sender, &token, group_openid, msg_id, seq, &png).await
+                }
                 None => false,
             };
             if !sent {
-                reply_passive(sender, group_openid, msg_id, &fallback).await;
+                reply_passive(sender, group_openid, msg_id, seq, &fallback).await;
             }
         }
     }
@@ -683,6 +687,7 @@ async fn reply_group_card(
     token: &super::qq::token::AccessToken,
     group_openid: &str,
     msg_id: &str,
+    seq: u32,
     png: &[u8],
 ) -> bool {
     let upload =
@@ -704,7 +709,7 @@ async fn reply_group_card(
         &GroupMessage {
             content: " ",
             msg_id: Some(msg_id),
-            msg_seq: 1,
+            msg_seq: seq,
         },
     )
     .await;
@@ -728,9 +733,10 @@ pub(crate) async fn reply_passive(
     sender: &Sender,
     group_openid: &str,
     msg_id: &str,
+    seq: u32,
     raw: &str,
 ) -> bool {
-    reply_passive_tracked(sender, group_openid, msg_id, raw)
+    reply_passive_tracked(sender, group_openid, msg_id, seq, raw)
         .await
         .sent
 }
@@ -742,6 +748,32 @@ pub(crate) struct Outcome {
     /// The id QQ gave it, when the response carried one. This is the only
     /// handle that lets a later message be recognised as a quote of us.
     pub id: Option<String>,
+    /// The platform's code, when it refused. Fed to the outbound gate so a
+    /// throttle becomes a pause instead of a faster retry.
+    pub code: Option<i64>,
+    /// HTTP status, 0 for a network error.
+    pub http: u16,
+}
+
+impl Outcome {
+    /// A mode that answered without a platform result (a C2C reply).
+    pub(crate) fn bare(sent: bool) -> Self {
+        Self {
+            sent,
+            id: None,
+            code: None,
+            http: 0,
+        }
+    }
+
+    pub(crate) fn refused(code: Option<i64>, http: u16) -> Self {
+        Self {
+            sent: false,
+            id: None,
+            code,
+            http,
+        }
+    }
 }
 
 /// [`reply_passive`], plus the id QQ gave the message it accepted.
@@ -749,21 +781,28 @@ pub(crate) async fn reply_passive_tracked(
     sender: &Sender,
     group_openid: &str,
     msg_id: &str,
+    seq: u32,
     raw: &str,
 ) -> Outcome {
     let Some(token) = token(sender).await else {
-        return Outcome {
-            sent: false,
-            id: None,
-        };
+        return Outcome::refused(None, 0);
     };
     let Some(text) = passive_text(raw) else {
-        return Outcome {
-            sent: false,
-            id: None,
-        };
+        return Outcome::refused(None, 0);
     };
-    reply_group_text(sender, &token, group_openid, msg_id, &text).await
+    reply_group_text(sender, &token, group_openid, Some(msg_id), seq, &text).await
+}
+
+/// One active push: no inbound message to answer, so no passive window is
+/// spent. The outbound gate decides when this is the only way left.
+pub(crate) async fn reply_active(sender: &Sender, group_openid: &str, raw: &str) -> Outcome {
+    let Some(token) = token(sender).await else {
+        return Outcome::refused(None, 0);
+    };
+    let Some(text) = passive_text(raw) else {
+        return Outcome::refused(None, 0);
+    };
+    reply_group_text(sender, &token, group_openid, None, 0, &text).await
 }
 
 /// One passive message that carries a sticker instead of plain text.
@@ -777,21 +816,16 @@ pub(crate) async fn reply_sticker(
     sender: &Sender,
     group_openid: &str,
     msg_id: &str,
+    seq: u32,
     raw: &str,
     file: &str,
     bytes: &[u8],
 ) -> Outcome {
     let Some(token) = token(sender).await else {
-        return Outcome {
-            sent: false,
-            id: None,
-        };
+        return Outcome::refused(None, 0);
     };
     let Some(text) = passive_text(raw) else {
-        return Outcome {
-            sent: false,
-            id: None,
-        };
+        return Outcome::refused(None, 0);
     };
     let upload =
         api::upload_group_image(&sender.http, &sender.api_base, &token, group_openid, bytes).await;
@@ -801,10 +835,7 @@ pub(crate) async fn reply_sticker(
             upload.result.http_status,
             upload.result.code
         );
-        return Outcome {
-            sent: false,
-            id: None,
-        };
+        return Outcome::refused(upload.result.code, upload.result.http_status);
     };
     let (result, id) = api::send_group_image_tracked(
         &sender.http,
@@ -815,7 +846,7 @@ pub(crate) async fn reply_sticker(
         &GroupMessage {
             content: &text,
             msg_id: Some(msg_id),
-            msg_seq: 1,
+            msg_seq: seq,
         },
     )
     .await;
@@ -830,6 +861,8 @@ pub(crate) async fn reply_sticker(
     Outcome {
         sent: result.ok,
         id,
+        code: result.code,
+        http: result.http_status,
     }
 }
 
@@ -844,7 +877,8 @@ async fn reply_group_text(
     sender: &Sender,
     token: &super::qq::token::AccessToken,
     group_openid: &str,
-    msg_id: &str,
+    msg_id: Option<&str>,
+    seq: u32,
     content: &str,
 ) -> Outcome {
     let (result, id) = api::send_group_text_tracked(
@@ -854,20 +888,25 @@ async fn reply_group_text(
         group_openid,
         &GroupMessage {
             content,
-            msg_id: Some(msg_id),
-            msg_seq: 1,
+            msg_id,
+            msg_seq: seq,
         },
     )
     .await;
     let ok = result.ok;
     if !ok {
         tracing::warn!(
-            "QQ 群被动回复未送达：（http {}, code {:?}）",
+            "QQ 群消息未送达：（http {}, code {:?}）",
             result.http_status,
             result.code
         );
     }
-    Outcome { sent: ok, id }
+    Outcome {
+        sent: ok,
+        id,
+        code: result.code,
+        http: result.http_status,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

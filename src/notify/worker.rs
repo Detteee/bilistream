@@ -15,6 +15,7 @@ use super::group_send;
 use super::ledger::{mask_reason, NotifyLedger};
 use super::live::{self, LiveWatch};
 use super::observer::{self, ClusterDigest};
+use super::outbound::{self, Chat, Gate, Reply};
 use super::policy::{ItemKind, Mode, OutItem, PolicyConfig, Tracker};
 use super::qq::api::{self, C2cMessage, QqMode};
 use super::qq::gateway::{self, GatewayEvent, GatewayParams};
@@ -394,6 +395,9 @@ pub struct Worker {
     /// The assistant's own budget, kept apart so chatter can never eat the
     /// 3 s window a 查询 needs.
     llm_queries: HashMap<String, Budget>,
+    /// Every assistant reply passes here first: QQ lends at most four passive
+    /// replies per message, and a throttled call pauses all of them.
+    gate: Arc<std::sync::Mutex<Gate>>,
     /// Admin private chat, its own budget: talking to the bot in DMs must not
     /// spend the rate limit of a group nor be spent by one.
     llm_direct: Budget,
@@ -678,6 +682,7 @@ impl Worker {
             roster: super::groups::Roster::default(),
             group_queries: HashMap::new(),
             llm_queries: HashMap::new(),
+            gate: Arc::new(std::sync::Mutex::new(Gate::new())),
             llm_direct: Budget::default(),
             llm_auto: HashMap::new(),
             llm_providers: Vec::new(),
@@ -1940,9 +1945,16 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
-        let msg_id = msg_id.to_string();
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
+        let outbound::Reply::Passive(ticket) = reply else {
+            // A query answers the question that was asked; it is never pushed
+            // into a group that has stopped waiting.
+            return;
+        };
         tokio::spawn(async move {
-            group_send::answer_query(&sender, &target, &msg_id).await;
+            group_send::answer_query(&sender, &target, &ticket).await;
         });
     }
 
@@ -1991,6 +2003,9 @@ impl Worker {
         if routes.is_empty() {
             return;
         }
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
         // Remember the id before the job runs: the same message also arrives
         // as a `GROUP_MESSAGE_CREATE`, and the auto path must not answer it a
         // second time.
@@ -2004,8 +2019,8 @@ impl Worker {
             lease,
             scope,
             openid: openid.to_string(),
-            msg_id: msg_id.to_string(),
-            msg_seq: 1,
+            reply,
+            gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
             trigger: super::llm::Trigger::Mention,
             speaker: author.map(str::to_string),
@@ -2027,6 +2042,43 @@ impl Worker {
     /// thing and never reach this branch. Three gates stay here: the panel's
     /// `admin 私聊` switch, a ready relay, and a budget of its own, so a
     /// private conversation can never eat the window a group `@` needs.
+    /// Remember that this inbound message can lend passive replies later.
+    fn note_arrival(&mut self, chat: Chat, session: &str, msg_id: &str, now: u64) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(now, chat, session, msg_id);
+    }
+
+    /// Ask the outbound gate what this reply is allowed to be.
+    ///
+    /// `None` means "not now": the caller returns without spawning a job. A
+    /// spent passive window is not the end for a group — an active push is
+    /// allowed as long as the daily cap holds — but it is the end in private
+    /// chat, where an unprompted message would be a different kind of thing.
+    fn open_reply(&mut self, chat: Chat, session: &str, msg_id: &str, now: u64) -> Option<Reply> {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match gate.admit_passive(now, chat, session, Some(msg_id)) {
+            Ok(ticket) => Some(Reply::Passive(ticket)),
+            Err(outbound::Denied::Cooldown { wait }) => {
+                tracing::debug!("QQ 出站冷却中（还有 {wait} 秒），本条不回复");
+                None
+            }
+            Err(denied) => {
+                if matches!(chat, Chat::Group) && gate.admit_active(now, session).is_ok() {
+                    tracing::info!("QQ 群被动回复已用尽（{denied:?}），改发主动消息");
+                    Some(Reply::Active)
+                } else {
+                    tracing::debug!("QQ 出站闸门拒绝（{denied:?}），本条不回复");
+                    None
+                }
+            }
+        }
+    }
+
     /// The sticker names the model may use this turn. Empty when the switch is
     /// off or the gallery is empty, which is also what keeps the prompt's
     /// sticker section out of the text.
@@ -2078,6 +2130,14 @@ impl Worker {
                 passive.replies_used
             })
             .unwrap_or(1);
+        // Private chat keeps its own passive counter (`self.passive`): the
+        // notification sink and `deliver_live` spend from it too, and two
+        // counters over one platform budget would drift apart. The gate is
+        // still told what QQ answered, so a throttle pauses group replies.
+        let reply = Reply::Passive(outbound::Ticket {
+            msg_id: msg_id.to_string(),
+            seq: msg_seq,
+        });
         let job = super::llm::Job {
             sender,
             http: self.llm_http.clone(),
@@ -2087,8 +2147,8 @@ impl Worker {
             lease,
             scope,
             openid: openid.to_string(),
-            msg_id: msg_id.to_string(),
-            msg_seq,
+            reply,
+            gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
             // Private chat is someone talking to the bot directly: as
             // addressed as an `@`, so it keeps the full-length budget.
@@ -2180,6 +2240,9 @@ impl Worker {
         if routes.is_empty() {
             return;
         }
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
         let job = super::llm::Job {
             sender,
             http: self.llm_http.clone(),
@@ -2189,8 +2252,8 @@ impl Worker {
             lease,
             scope,
             openid: openid.to_string(),
-            msg_id: msg_id.to_string(),
-            msg_seq: 1,
+            reply,
+            gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
             trigger,
             speaker: author.map(str::to_string),
@@ -2501,6 +2564,7 @@ impl Worker {
                 }
                 BindDecision::Ignore => {
                     if !openid.is_empty() && Some(openid.as_str()) == self.openid_value() {
+                        self.note_arrival(Chat::C2c, &openid, &msg_id, at);
                         // The admin wrote to the bot: a passive reply window
                         // opens and the wakeup cycle restarts.
                         self.passive = Some(PassiveTarget {
@@ -2543,6 +2607,7 @@ impl Worker {
                 at,
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
+                self.note_arrival(Chat::Group, &openid, &msg_id, at);
                 self.answer_group_at(
                     &openid,
                     &msg_id,
@@ -2561,6 +2626,7 @@ impl Worker {
                 reply_id,
                 at,
             } => {
+                self.note_arrival(Chat::Group, &openid, &msg_id, at);
                 self.answer_group_message(
                     &openid,
                     &msg_id,

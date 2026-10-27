@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::notify::config::LlmConfig;
 use crate::notify::group_send;
+use crate::notify::outbound;
 use crate::notify::stickers;
 use crate::notify::store::LlmProvider;
 use crate::storage::Store;
@@ -334,11 +335,11 @@ pub(crate) struct Job {
     /// Who to answer and which of their messages opens the passive window:
     /// a `group_openid` for a group, the admin's `openid` for private chat.
     pub(crate) openid: String,
-    pub(crate) msg_id: String,
-    /// The private-reply sequence number. QQ counts replies inside one passive
-    /// window; group replies always send 1 from a fresh `@`, private chat has
-    /// already answered commands in the same window.
-    pub(crate) msg_seq: u32,
+    /// What the outbound gate allowed this turn to be: a passive reply to a
+    /// named message with its own sequence number, or an active push.
+    pub(crate) reply: outbound::Reply,
+    /// Shared with the worker so a refusal teaches the gate to slow down.
+    pub(crate) gate: Arc<Mutex<outbound::Gate>>,
     pub(crate) user_text: String,
     /// Why the bot is answering. Only shapes the prompt: whether to answer at
     /// all was already decided.
@@ -392,17 +393,24 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     if !job.stickers.iter().any(|offered| offered == name) {
         return None;
     }
+    // An active push carries no sticker: the gallery is an answer, and there
+    // is nothing left to answer.
+    let outbound::Reply::Passive(ticket) = &job.reply else {
+        return None;
+    };
     let item = stickers::by_name(&job.store, name)?;
     let (bytes, _) = stickers::read(&job.store, &item.file)?;
     let outcome = group_send::reply_sticker(
         &job.sender,
         &job.openid,
-        &job.msg_id,
+        &ticket.msg_id,
+        ticket.seq,
         caption,
         &item.file,
         &bytes,
     )
     .await;
+    job.observe(&outcome);
     outcome.sent.then_some(outcome)
 }
 
@@ -505,21 +513,46 @@ pub(crate) async fn run(job: Job) {
 /// the reverse) would look like a delivery in the logs and reach nobody, so the
 /// channel is derived from the scope rather than passed in beside it.
 async fn send(job: &Job, text: &str) -> group_send::Outcome {
-    match job.scope {
-        memory::Scope::Direct => group_send::Outcome {
-            sent: group_send::reply_c2c_passive(
+    let outcome = match (job.scope, &job.reply) {
+        (_, outbound::Reply::Active) => {
+            group_send::reply_active(&job.sender, &job.openid, text).await
+        }
+        (memory::Scope::Direct, outbound::Reply::Passive(ticket)) => group_send::Outcome::bare(
+            group_send::reply_c2c_passive(
                 &job.sender,
                 &job.openid,
-                &job.msg_id,
-                job.msg_seq,
+                &ticket.msg_id,
+                ticket.seq,
                 text,
             )
             .await,
-            id: None,
-        },
-        memory::Scope::Group(_) => {
-            group_send::reply_passive_tracked(&job.sender, &job.openid, &job.msg_id, text).await
+        ),
+        (memory::Scope::Group(_), outbound::Reply::Passive(ticket)) => {
+            group_send::reply_passive_tracked(
+                &job.sender,
+                &job.openid,
+                &ticket.msg_id,
+                ticket.seq,
+                text,
+            )
+            .await
         }
+    };
+    job.observe(&outcome);
+    outcome
+}
+
+impl Job {
+    /// Tell the outbound gate what QQ thought, so a throttle becomes a pause.
+    fn observe(&self, outcome: &group_send::Outcome) {
+        if outcome.sent {
+            return;
+        }
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.observe(self.now, outcome.code, outcome.http, None);
     }
 }
 

@@ -1,0 +1,168 @@
+//! 出站闸门的测试：只喂参数与时钟，不碰网络。
+
+use super::*;
+
+const GROUP: &str = "group-openid";
+
+fn ticket(msg_id: &str, seq: u32) -> Ticket {
+    Ticket {
+        msg_id: msg_id.to_string(),
+        seq,
+    }
+}
+
+#[test]
+fn a_fresh_message_lends_four_replies() {
+    let mut gate = Gate::new();
+    gate.record(0, Chat::Group, GROUP, "m1");
+    for seq in 1..=PASSIVE_MAX {
+        assert_eq!(
+            gate.admit_passive(0, Chat::Group, GROUP, Some("m1")),
+            Ok(ticket("m1", seq))
+        );
+    }
+    assert_eq!(
+        gate.admit_passive(0, Chat::Group, GROUP, Some("m1")),
+        Err(Denied::Quota)
+    );
+}
+
+#[test]
+fn the_group_window_closes_after_five_minutes() {
+    let mut gate = Gate::new();
+    gate.record(0, Chat::Group, GROUP, "m1");
+    assert!(gate
+        .admit_passive(299, Chat::Group, GROUP, Some("m1"))
+        .is_ok());
+    assert_eq!(
+        gate.admit_passive(PASSIVE_WINDOW_GROUP, Chat::Group, GROUP, Some("m1")),
+        Err(Denied::Window)
+    );
+}
+
+#[test]
+fn private_chat_keeps_its_window_open_for_half_an_hour() {
+    let mut gate = Gate::new();
+    gate.record(0, Chat::C2c, "admin", "m1");
+    assert!(gate
+        .admit_passive(1799, Chat::C2c, "admin", Some("m1"))
+        .is_ok());
+    assert_eq!(
+        gate.admit_passive(PASSIVE_WINDOW_C2C, Chat::C2c, "admin", Some("m1")),
+        Err(Denied::Window)
+    );
+}
+
+#[test]
+fn an_exhausted_message_falls_back_to_an_older_one() {
+    let mut gate = Gate::new();
+    gate.record(0, Chat::Group, GROUP, "old");
+    gate.record(10, Chat::Group, GROUP, "new");
+    for _ in 0..PASSIVE_MAX {
+        assert!(gate
+            .admit_passive(20, Chat::Group, GROUP, Some("new"))
+            .is_ok());
+    }
+    assert_eq!(
+        gate.admit_passive(20, Chat::Group, GROUP, Some("new")),
+        Ok(ticket("old", 1))
+    );
+}
+
+#[test]
+fn the_pool_keeps_only_the_newest_ten() {
+    let mut gate = Gate::new();
+    for index in 0..12 {
+        gate.record(index, Chat::Group, GROUP, &format!("m{index}"));
+    }
+    let picked = gate
+        .admit_passive(20, Chat::Group, GROUP, Some("m0"))
+        .expect("the newest message is still available");
+    assert_ne!(picked.msg_id, "m0", "the two oldest fell out of the pool");
+}
+
+#[test]
+fn duplicate_frames_do_not_restart_the_window() {
+    let mut gate = Gate::new();
+    gate.record(0, Chat::Group, GROUP, "m1");
+    gate.record(400, Chat::Group, GROUP, "m1");
+    assert_eq!(
+        gate.admit_passive(PASSIVE_WINDOW_GROUP, Chat::Group, GROUP, Some("m1")),
+        Err(Denied::Window)
+    );
+}
+
+#[test]
+fn a_throttled_answer_pauses_every_mode() {
+    let mut gate = Gate::new();
+    gate.record(100, Chat::Group, GROUP, "m1");
+    gate.observe(100, None, 429, None);
+    assert_eq!(
+        gate.admit_passive(100, Chat::Group, GROUP, Some("m1")),
+        Err(Denied::Cooldown {
+            wait: COOLDOWN_DEFAULT
+        })
+    );
+    assert_eq!(
+        gate.admit_active(100, GROUP),
+        Err(Denied::Cooldown {
+            wait: COOLDOWN_DEFAULT
+        })
+    );
+    assert!(gate.cooldown(100 + COOLDOWN_DEFAULT).is_none());
+    assert!(gate
+        .admit_passive(160, Chat::Group, GROUP, Some("m1"))
+        .is_ok());
+}
+
+#[test]
+fn a_busy_code_pauses_like_a_429() {
+    let mut gate = Gate::new();
+    gate.observe(0, Some(100001), 200, None);
+    assert_eq!(
+        gate.admit_active(0, GROUP),
+        Err(Denied::Cooldown {
+            wait: COOLDOWN_DEFAULT
+        })
+    );
+}
+
+#[test]
+fn a_header_wait_wins_over_the_default_and_is_capped() {
+    let mut gate = Gate::new();
+    gate.observe(0, None, 429, Some(7));
+    assert_eq!(
+        gate.admit_active(0, GROUP),
+        Err(Denied::Cooldown { wait: 7 })
+    );
+
+    let mut gate = Gate::new();
+    gate.observe(0, None, 429, Some(9_999));
+    assert_eq!(
+        gate.admit_active(0, GROUP),
+        Err(Denied::Cooldown { wait: COOLDOWN_MAX })
+    );
+}
+
+#[test]
+fn an_ordinary_refusal_leaves_the_gate_open() {
+    let mut gate = Gate::new();
+    gate.observe(0, Some(40034), 400, None);
+    assert!(gate.cooldown(0).is_none());
+    assert!(gate.admit_active(0, GROUP).is_ok());
+}
+
+#[test]
+fn active_pushes_are_capped_per_day_and_reset_next_day() {
+    let mut gate = Gate::new();
+    for _ in 0..ACTIVE_DAILY_MAX {
+        assert!(gate.admit_active(0, GROUP).is_ok());
+    }
+    assert_eq!(gate.admit_active(0, GROUP), Err(Denied::Quota));
+    assert!(gate.admit_active(DAY, GROUP).is_ok());
+    assert_eq!(
+        gate.admit_active(DAY, "another-group"),
+        Ok(()),
+        "the cap is per chat"
+    );
+}
