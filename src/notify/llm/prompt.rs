@@ -186,7 +186,9 @@ fn reference_block(ctx: &Context<'_>) -> String {
     wrote |= push_list(&mut out, "【置顶】", ctx.pins);
     wrote |= push_list(&mut out, "【你记得的】", ctx.recalled);
     if let Some(member) = ctx.member.map(str::trim).filter(|s| !s.is_empty()) {
-        wrote |= line(&mut out, "【发言人】", member);
+        // A profile is what this bot has observed, not a fact about the
+        // person: say so where the model reads it, not in a manual.
+        wrote |= line(&mut out, "【发言人】（本地观察，可能不全）", member);
     }
     wrote |= push_list(&mut out, "【频道知识】", ctx.knowledge);
     if push_list(&mut out, "【可用表情】", ctx.stickers) {
@@ -461,6 +463,24 @@ mod tests {
             .filter(|message| message.role == Role::System)
             .map(|message| message.content.as_str())
             .collect()
+    }
+
+    #[test]
+    fn the_speaker_line_says_where_it_came_from() {
+        let rich = Context {
+            member: Some("阿草：喜欢美式 · 3 天前"),
+            ..empty()
+        };
+        let messages = assemble("", &[], "在播啥", &rich);
+        let everything = systems(&messages).join("\n");
+        assert!(
+            everything.contains("【发言人】（本地观察，可能不全）"),
+            "档案是本地观察，提示词里要说清楚"
+        );
+        assert!(
+            everything.contains("阿草：喜欢美式 · 3 天前"),
+            "时间要跟着档案一起进提示词"
+        );
     }
 
     #[test]

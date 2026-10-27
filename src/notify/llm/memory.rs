@@ -652,7 +652,7 @@ pub(crate) fn profile(store: &Store, scope: Scope, openid: &str) -> Option<Strin
         .members
         .iter()
         .find(|member| member.local_id == local_id && member.key == key)?;
-    let line = member_line(member);
+    let line = member_line(member, crate::storage::now());
     if line.is_empty() {
         None
     } else {
@@ -750,9 +750,11 @@ pub(crate) fn delete_member(store: &Store, local_id: u32, key: &str) -> std::io:
     })
 }
 
-/// The one injected line: `阿草：喜欢美式` when a label is known, the facts alone
-/// otherwise. Delinked and flattened so it cannot break the tail's line layout.
-fn member_line(member: &Member) -> String {
+/// The one injected line: `阿草：喜欢美式 · 3 天前` when a label is known, the
+/// facts alone otherwise. The age is not decoration: a profile written a month
+/// ago is a guess about a person who may have moved on, and the model should
+/// weigh it that way. Delinked and flattened like everything else in the tail.
+fn member_line(member: &Member, now: u64) -> String {
     let facts = member
         .facts
         .split_whitespace()
@@ -767,7 +769,26 @@ fn member_line(member: &Member) -> String {
     } else {
         format!("{label}：{facts}")
     };
+    let line = if line.is_empty() {
+        line
+    } else {
+        format!("{line} · {}", age(member.at, now))
+    };
     crate::notify::format::delink(&line)
+}
+
+/// How long ago the profile was written, in the words a person would use.
+fn age(observed_at: u64, now: u64) -> String {
+    if observed_at == 0 {
+        return "时间不详".to_string();
+    }
+    let secs = now.saturating_sub(observed_at);
+    match secs {
+        0..=3_599 => "刚刚".to_string(),
+        3_600..=86_399 => format!("{} 小时前", secs / 3_600),
+        86_400..=2_591_999 => format!("{} 天前", secs / 86_400),
+        _ => format!("{} 个月前", secs / 2_592_000),
+    }
 }
 
 fn read_record(store: &Store) -> Option<MemoryRecord> {
@@ -1650,14 +1671,13 @@ mod tests {
         save_member(&store.1, 7, "openid-a", "阿草", "常来，爱吐槽", 100).expect("A 的档案");
         save_member(&store.1, 7, "openid-b", "", "只在深夜出现", 101).expect("B 的档案");
 
-        assert_eq!(
-            profile(&store.1, Scope::Group(7), "openid-a").as_deref(),
-            Some("阿草：常来，爱吐槽")
-        );
-        assert_eq!(
-            profile(&store.1, Scope::Group(7), "openid-b").as_deref(),
-            Some("只在深夜出现"),
-            "没有称呼就只给事实，不要凭空造一个名字"
+        // The profile carries its age; this test is about scope, not wording.
+        let a = profile(&store.1, Scope::Group(7), "openid-a").expect("A 的档案");
+        assert!(a.starts_with("阿草：常来，爱吐槽 · "), "{a}");
+        let b = profile(&store.1, Scope::Group(7), "openid-b").expect("B 的档案");
+        assert!(
+            b.starts_with("只在深夜出现 · "),
+            "没有称呼就只给事实，不要凭空造一个名字：{b}"
         );
         assert!(
             profile(&store.1, Scope::Group(8), "openid-a").is_none(),
@@ -1731,6 +1751,53 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].facts, "深夜出现");
         delete_member(&store.1, 7, &key).expect("重复删除不报错");
+    }
+
+    fn a_member(facts: &str, at: u64) -> Member {
+        Member {
+            local_id: 7,
+            key: "k1".to_string(),
+            label: "阿草".to_string(),
+            facts: facts.to_string(),
+            at,
+        }
+    }
+
+    #[test]
+    fn the_profile_says_how_old_it_is() {
+        let member = a_member("喜欢美式", 1_000);
+        assert_eq!(
+            member_line(&member, 1_000 + 90),
+            "阿草：喜欢美式 · 刚刚",
+            "刚写下的也带时间，格式统一"
+        );
+        assert_eq!(
+            member_line(&member, 1_000 + 7 * 3_600),
+            "阿草：喜欢美式 · 7 小时前"
+        );
+        assert_eq!(
+            member_line(&member, 1_000 + 3 * 86_400),
+            "阿草：喜欢美式 · 3 天前"
+        );
+        assert_eq!(
+            member_line(&member, 1_000 + 40 * 86_400),
+            "阿草：喜欢美式 · 1 个月前"
+        );
+    }
+
+    #[test]
+    fn an_unknown_age_is_said_plainly() {
+        // Records written before the timestamp existed carry zero.
+        assert_eq!(
+            member_line(&a_member("爱吐槽", 0), 9_000),
+            "阿草：爱吐槽 · 时间不详"
+        );
+    }
+
+    #[test]
+    fn a_member_without_facts_stays_empty() {
+        // No facts means no line at all — an age alone would describe nobody.
+        assert_eq!(member_line(&a_member("   ", 1_000), 2_000), "");
     }
 
     #[test]
