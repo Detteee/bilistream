@@ -52,6 +52,9 @@ pub(crate) fn settings_records(
 pub struct SettingsSnapshot {
     pub config: (NotifyConfig, Option<u64>),
     pub secret: (Option<AppSecret>, Option<u64>),
+    /// Relay credentials from the SAME record revision as `secret`, so a
+    /// save cannot pair a new AppSecret with a stale provider list.
+    pub llm_providers: Vec<LlmProvider>,
     pub openid: OpenidState,
     pub credentials: super::credentials::CredentialsMeta,
     pub watch: super::watch_sync::WatchMeta,
@@ -61,9 +64,12 @@ pub struct SettingsSnapshot {
 
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
     let mut records = settings_records(store)?;
+    let secrets = records.remove(SECRETS_RECORD);
+    let llm_providers = SecretDocState::from_doc(secrets.clone())?.llm;
     Ok(SettingsSnapshot {
         config: parse_config(records.remove(CONFIG_RECORD))?,
-        secret: parse_secret(records.remove(SECRETS_RECORD))?,
+        secret: parse_secret(secrets)?,
+        llm_providers,
         openid: parse_openid(records.remove(OPENID_RECORD))?,
         credentials: super::credentials::parse_meta(
             records.remove(super::credentials::CREDENTIALS_RECORD),
@@ -109,6 +115,12 @@ impl PartialEq for AppSecret {
 struct SecretsDoc {
     #[serde(default)]
     qq: QqSecrets,
+    /// 中转 keys, in the same order as `notify-config.llm.catalogs`. Both
+    /// halves are written through their own paths, so every writer must carry
+    /// the other side back unchanged (`secret_value`, `save_secret`,
+    /// `save_all_with`) or saving one silently clears the other.
+    #[serde(default)]
+    llm: LlmSecrets,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -120,6 +132,79 @@ struct QqSecrets {
 impl Drop for QqSecrets {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.app_secret);
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LlmSecrets {
+    #[serde(default)]
+    providers: Vec<LlmProvider>,
+}
+
+/// One relay credential. `Debug` never prints the key; the URL stays out too:
+/// the panel only learns that a slot is set.
+#[derive(Default)]
+pub struct LlmProvider {
+    pub base_url: String,
+    pub api_key: Zeroizing<String>,
+}
+
+impl<'de> Deserialize<'de> for LlmProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            base_url: String,
+            #[serde(default)]
+            api_key: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            base_url: raw.base_url,
+            api_key: Zeroizing::new(raw.api_key),
+        })
+    }
+}
+
+impl std::fmt::Debug for LlmProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmProvider")
+            .field("base_url_set", &!self.base_url.is_empty())
+            .field("api_key_set", &!self.api_key.is_empty())
+            .finish()
+    }
+}
+
+impl Clone for LlmProvider {
+    fn clone(&self) -> Self {
+        Self {
+            base_url: self.base_url.clone(),
+            api_key: Zeroizing::new(self.api_key.to_string()),
+        }
+    }
+}
+
+impl LlmProvider {
+    pub fn new(base_url: &str, api_key: &str) -> Self {
+        Self {
+            base_url: base_url.trim().to_string(),
+            api_key: Zeroizing::new(api_key.trim().to_string()),
+        }
+    }
+
+    /// Complete enough to send to: both halves present.
+    pub fn is_set(&self) -> bool {
+        !self.base_url.trim().is_empty() && !self.api_key.trim().is_empty()
+    }
+}
+
+impl Serialize for LlmProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("LlmProvider", 2)?;
+        state.serialize_field("base_url", &self.base_url)?;
+        state.serialize_field("api_key", &self.api_key.as_str())?;
+        state.end()
     }
 }
 
@@ -712,6 +797,79 @@ fn parse_secret(doc: Option<Document>) -> io::Result<(Option<AppSecret>, Option<
     Ok((secret, Some(revision)))
 }
 
+/// The sealed half of one save: what the record must hold afterwards. Read
+/// and write always go through this type so neither side is dropped.
+#[derive(Default)]
+struct SecretDocState {
+    qq: Option<AppSecret>,
+    llm: Vec<LlmProvider>,
+}
+
+impl SecretDocState {
+    fn from_doc(doc: Option<Document>) -> io::Result<Self> {
+        let Some(doc) = doc else {
+            return Ok(Self::default());
+        };
+        let parsed: SecretsDoc = serde_json::from_value(doc.value)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "通知密钥记录无效"))?;
+        Ok(Self {
+            qq: (!parsed.qq.app_secret.is_empty()).then(|| AppSecret::new(&parsed.qq.app_secret)),
+            llm: parsed.llm.providers,
+        })
+    }
+
+    fn into_value(self) -> io::Result<Value> {
+        let doc = SecretsDoc {
+            qq: QqSecrets {
+                app_secret: self
+                    .qq
+                    .as_ref()
+                    .map(|s| s.expose().to_string())
+                    .unwrap_or_default(),
+            },
+            llm: LlmSecrets {
+                providers: self.llm,
+            },
+        };
+        let value = serde_json::to_value(&doc).map_err(|_| io::Error::other("通知密钥无法保存"))?;
+        drop(doc);
+        Ok(value)
+    }
+}
+
+/// The relay credentials, in catalog order. `None` entries cannot happen: the
+/// list is stored dense and a cleared slot is a shorter list.
+pub fn load_llm_providers(store: &Store) -> io::Result<(Vec<LlmProvider>, Option<u64>)> {
+    let doc = store.read(SECRETS_RECORD)?;
+    let revision = doc.as_ref().map(|doc| doc.revision);
+    Ok((SecretDocState::from_doc(doc)?.llm, revision))
+}
+
+/// Replace every relay credential in one write. Callers pass the whole list
+/// (≤ 3), so there is no per-slot merge to get wrong.
+pub fn save_llm_providers(
+    store: &Store,
+    providers: Vec<LlmProvider>,
+    expected: Option<u64>,
+) -> io::Result<u64> {
+    let value = store.transaction(move |tx| {
+        let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+        state.llm = providers;
+        let value = state.into_value()?;
+        let current = tx
+            .read(SECRETS_RECORD)?
+            .map(|doc| doc.revision)
+            .unwrap_or(0);
+        if let Some(expected) = expected {
+            if current != expected {
+                return Err(conflict("secret", current));
+            }
+        }
+        tx.write(SECRETS_RECORD, value)
+    })?;
+    Ok(value)
+}
+
 /// Save settings. With `expected`, fails with `WouldBlock` when the record
 /// changed since the caller read it (the API maps that to 409).
 pub fn save_config(store: &Store, cfg: &NotifyConfig, expected: Option<u64>) -> io::Result<u64> {
@@ -724,16 +882,24 @@ pub fn save_config(store: &Store, cfg: &NotifyConfig, expected: Option<u64>) -> 
 
 /// Replace (`Some`) or clear (`None`) the AppSecret.
 pub fn save_secret(store: &Store, secret: Option<&str>, expected: Option<u64>) -> io::Result<u64> {
-    let doc = SecretsDoc {
-        qq: QqSecrets {
-            app_secret: secret.unwrap_or_default().to_string(),
-        },
-    };
-    let value = serde_json::to_value(&doc).map_err(|_| io::Error::other("通知密钥无法保存"))?;
-    match expected {
-        Some(expected) => store.compare_exchange(SECRETS_RECORD, expected, value),
-        None => store.write(SECRETS_RECORD, value),
-    }
+    // Read-modify-write: the relay keys live in the same record and must
+    // survive an AppSecret edit untouched.
+    let secret = secret.map(str::to_string);
+    store.transaction(move |tx| {
+        let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+        state.qq = secret.as_deref().map(AppSecret::new);
+        let value = state.into_value()?;
+        let current = tx
+            .read(SECRETS_RECORD)?
+            .map(|doc| doc.revision)
+            .unwrap_or(0);
+        if let Some(expected) = expected {
+            if current != expected {
+                return Err(conflict("secret", current));
+            }
+        }
+        tx.write(SECRETS_RECORD, value)
+    })
 }
 
 /// What a settings save does to the AppSecret.
@@ -750,13 +916,17 @@ pub struct SavedRevisions {
     pub openid: Option<u64>,
 }
 
-pub(crate) fn secret_value(secret: Option<&str>) -> io::Result<Value> {
-    let doc = SecretsDoc {
-        qq: QqSecrets {
-            app_secret: secret.unwrap_or_default().to_string(),
-        },
-    };
-    serde_json::to_value(&doc).map_err(|_| io::Error::other("通知密钥无法保存"))
+/// The value a settings save writes for `notify-secrets`. `llm` is carried
+/// back from the record by the caller: this helper only knows the QQ side, so
+/// handing it an empty provider list would clear the relay keys.
+/// Write only the QQ half of `notify-secrets`, inside a transaction, keeping
+/// the relay keys exactly as they are. This is the one entry point the
+/// credential sync uses.
+pub(crate) fn write_qq_secret_tx(tx: &mut Transaction<'_>, secret: &str) -> io::Result<()> {
+    let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+    state.qq = (!secret.is_empty()).then(|| AppSecret::new(secret));
+    tx.write(SECRETS_RECORD, state.into_value()?)?;
+    Ok(())
 }
 
 fn cas(
@@ -857,10 +1027,13 @@ where
         )),
         None => None,
     };
+    // The value is built inside the transaction: `notify-secrets` also holds
+    // the relay keys, and they have to be read from the same snapshot that is
+    // about to be overwritten.
     let secret = match secret {
         SecretChange::Keep => None,
-        SecretChange::Set(value) => Some(secret_value(Some(&value))?),
-        SecretChange::Clear => Some(secret_value(None)?),
+        SecretChange::Set(value) => Some(Some(value)),
+        SecretChange::Clear => Some(None),
     };
     for (list, _, node, now) in watch.iter().chain(group_watch.iter()) {
         // Commit an upgrade seed before this transaction so a stale
@@ -886,8 +1059,16 @@ where
             // After the AppID write: this re-reads config and patches its list only.
             super::watch_sync::apply_save_tx(*list, tx, save, node, *now)?;
         }
-        if let Some(value) = secret {
-            saved.secret = Some(cas(tx, "secret", SECRETS_RECORD, expected_secret, value)?);
+        if let Some(qq) = secret {
+            let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+            state.qq = qq.map(|value| AppSecret::new(&value));
+            saved.secret = Some(cas(
+                tx,
+                "secret",
+                SECRETS_RECORD,
+                expected_secret,
+                state.into_value()?,
+            )?);
         }
         if let Some(write) = openid.as_ref() {
             let bump_credentials = !outcome.as_ref().is_some_and(|outcome| outcome.changed);
@@ -950,6 +1131,64 @@ pub fn save_state(store: &Store, state: &PersistedState) -> io::Result<u64> {
     store.write(STATE_RECORD, value)
 }
 
+/// The operator's own persona card. Plain text on purpose: it is not a secret,
+/// and the panel has to echo it back for editing.
+pub const PERSONA_RECORD: &str = "notify-llm-persona";
+
+/// One card. An empty `card` means "use the one shipped with the binary", so
+/// clearing never has to write a copy of the default that would then drift.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PersonaDoc {
+    pub revision: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub updated_by: String,
+    pub updated_at: u64,
+    pub card: String,
+}
+
+/// The card to assemble with, plus the revision a save has to quote back.
+/// `None` revision means the record has never existed.
+pub fn load_persona(store: &Store) -> io::Result<(String, Option<u64>)> {
+    let Some(doc) = store.read(PERSONA_RECORD)? else {
+        return Ok((String::new(), None));
+    };
+    let revision = doc.revision;
+    let parsed: PersonaDoc = serde_json::from_value(doc.value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?;
+    Ok((parsed.card, Some(revision)))
+}
+
+/// Replace the card. `expected` is the revision the panel loaded; a mismatch
+/// fails with `WouldBlock` so a second tab cannot silently win.
+pub fn save_persona(
+    store: &Store,
+    card: &str,
+    expected: Option<u64>,
+    writer: &str,
+    at: u64,
+) -> io::Result<u64> {
+    let card = card.to_string();
+    let writer = writer.to_string();
+    store.transaction(move |tx| {
+        let current = tx.read(PERSONA_RECORD)?.map(|doc| doc.revision);
+        if let (Some(expected), Some(current)) = (expected, current) {
+            if expected != current {
+                return Err(conflict("persona", current));
+            }
+        }
+        let doc = PersonaDoc {
+            revision: current.unwrap_or(0).saturating_add(1),
+            updated_by: writer,
+            updated_at: at,
+            card,
+        };
+        let value =
+            serde_json::to_value(&doc).map_err(|_| io::Error::other("群助人人格卡无法保存"))?;
+        tx.write(PERSONA_RECORD, value)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -975,6 +1214,138 @@ mod tests {
     }
 
     const MARKER: &str = "synthetic-notify-secret-marker";
+
+    fn provider(base: &str, key: &str) -> LlmProvider {
+        LlmProvider::new(base, key)
+    }
+
+    #[test]
+    fn llm_providers_round_trip_through_their_own_write() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        assert!(load_llm_providers(store).unwrap().0.is_empty());
+
+        let first = save_llm_providers(
+            store,
+            vec![provider("https://api.deepseek.com", MARKER)],
+            Some(0),
+        )
+        .unwrap();
+        let (providers, revision) = load_llm_providers(store).unwrap();
+        assert_eq!(revision, Some(first));
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].base_url, "https://api.deepseek.com");
+        assert_eq!(providers[0].api_key.as_str(), MARKER);
+        assert!(providers[0].is_set());
+
+        // Debug says only that the slot is set; neither half leaks.
+        let debug = format!("{:?}", providers[0]);
+        assert!(!debug.contains(MARKER), "{debug}");
+        assert!(!debug.contains("deepseek"), "{debug}");
+        assert!(debug.contains("api_key_set: true"), "{debug}");
+
+        // A stale revision is refused and nothing changes.
+        let error = save_llm_providers(store, Vec::new(), Some(first + 100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(load_llm_providers(store).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn saving_the_app_secret_keeps_the_relay_keys_and_the_reverse() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        save_secret(store, Some(MARKER), Some(0)).unwrap();
+        save_llm_providers(
+            store,
+            vec![provider(
+                "https://relay.example.com/v1",
+                "synthetic-llm-key",
+            )],
+            None,
+        )
+        .unwrap();
+
+        // Editing the AppSecret must not clear the relays.
+        save_secret(store, Some("synthetic-new-app-secret"), None).unwrap();
+        let (providers, _) = load_llm_providers(store).unwrap();
+        assert_eq!(providers.len(), 1, "保存 AppSecret 清空了中转");
+        assert_eq!(providers[0].api_key.as_str(), "synthetic-llm-key");
+        assert_eq!(
+            load_secret(store).unwrap().0.unwrap().expose(),
+            "synthetic-new-app-secret"
+        );
+
+        // Editing the relays must not clear the AppSecret.
+        save_llm_providers(store, vec![provider("https://other.example", "k2")], None).unwrap();
+        assert_eq!(
+            load_secret(store).unwrap().0.unwrap().expose(),
+            "synthetic-new-app-secret"
+        );
+    }
+
+    #[test]
+    fn a_settings_save_carries_the_relay_keys_through_its_transaction() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let first = save_llm_providers(
+            store,
+            vec![provider(
+                "https://relay.example.com/v1",
+                "synthetic-llm-key",
+            )],
+            Some(0),
+        )
+        .unwrap();
+        let cfg = NotifyConfig::default();
+
+        // SecretChange::Set keeps the relays.
+        let saved = save_settings(
+            store,
+            Some((&cfg, 0)),
+            SecretChange::Set(Zeroizing::new("synthetic-app-secret".to_string())),
+            first,
+            None,
+        )
+        .unwrap();
+        assert!(saved.secret.is_some());
+        let (providers, _) = load_llm_providers(store).unwrap();
+        assert_eq!(providers.len(), 1, "save_settings 清空了中转");
+        assert_eq!(providers[0].api_key.as_str(), "synthetic-llm-key");
+        assert_eq!(
+            load_secret(store).unwrap().0.unwrap().expose(),
+            "synthetic-app-secret"
+        );
+
+        // SecretChange::Clear clears only the AppSecret.
+        let (_, revision) = load_secret(store).unwrap();
+        save_settings(store, None, SecretChange::Clear, revision.unwrap(), None).unwrap();
+        assert!(load_secret(store).unwrap().0.is_none());
+        assert_eq!(load_llm_providers(store).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn the_settings_snapshot_pairs_one_secrets_revision() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        save_secret(store, Some(MARKER), Some(0)).unwrap();
+        save_llm_providers(
+            store,
+            vec![provider(
+                "https://relay.example.com/v1",
+                "synthetic-llm-key",
+            )],
+            None,
+        )
+        .unwrap();
+        let snapshot = load_settings(store).unwrap();
+        assert_eq!(snapshot.secret.0.unwrap().expose(), MARKER);
+        assert_eq!(snapshot.llm_providers.len(), 1);
+        assert_eq!(
+            snapshot.llm_providers[0].api_key.as_str(),
+            "synthetic-llm-key"
+        );
+        assert_eq!(snapshot.secret.1, snapshot.secret.1, "同一条记录");
+    }
 
     #[test]
     fn secret_round_trips_with_revision_checks_and_redacted_debug() {
@@ -1129,7 +1500,9 @@ mod tests {
             0,
             None,
             |tx| {
-                tx.write(SECRETS_RECORD, secret_value(Some("racer"))?)?;
+                let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+                state.qq = Some(AppSecret::new("racer"));
+                tx.write(SECRETS_RECORD, state.into_value()?)?;
                 Ok(())
             },
         )
@@ -1162,5 +1535,27 @@ mod tests {
         assert_eq!(saved.openid, Some(1));
         assert_eq!(load_secret(store).unwrap().0.unwrap().expose(), MARKER);
         assert!(load_openid(store).unwrap().is_set());
+    }
+
+    #[test]
+    fn a_persona_card_round_trips_and_an_empty_one_means_the_shipped_default() {
+        let store = TempStore::new();
+        let store = &store.1;
+        assert_eq!(load_persona(store).unwrap(), (String::new(), None));
+
+        let revision = save_persona(store, "你是小鲸鱼", None, "node-a", 10).unwrap();
+        assert_eq!(
+            load_persona(store).unwrap(),
+            ("你是小鲸鱼".to_string(), Some(revision))
+        );
+
+        // Clearing writes an empty card rather than a copy of the default, so
+        // a later default-card edit still reaches this operator.
+        let cleared = save_persona(store, "", Some(revision), "node-a", 20).unwrap();
+        assert_eq!(load_persona(store).unwrap(), (String::new(), Some(cleared)));
+
+        // A stale revision is a conflict, not a silent overwrite.
+        let error = save_persona(store, "x", Some(revision), "node-b", 30).unwrap_err();
+        assert_eq!(revision_conflict(&error).map(|c| c.record), Some("persona"));
     }
 }

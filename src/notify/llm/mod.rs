@@ -1,0 +1,548 @@
+//! The group assistant: one passive text reply per @, through the operator's
+//! own relay.
+//!
+//! Everything here is best effort and off by default. A reply costs at most two
+//! relay calls and never touches the worker tick, the relay loop, or the
+//! heartbeat; a slow or dead relay only loses its own answer.
+//!
+//! Layer order (each may only depend on the ones above it):
+//!
+//! ```text
+//! worker  →  llm  →  complete (network) / prompt (text) / memory (state)
+//! ```
+//!
+//! The vocabulary the three halves share lives here, so none of them has to
+//! depend on a sibling. Relay URL validation stays in
+//! [`crate::notify::config::llm_base_url_allowed`]: one guard for the panel and
+//! the wire alike.
+
+pub(crate) mod complete;
+pub(crate) mod memory;
+pub(crate) mod prompt;
+
+use std::sync::{Arc, Mutex};
+
+use crate::notify::config::LlmConfig;
+use crate::notify::group_send;
+use crate::notify::store::LlmProvider;
+use crate::storage::Store;
+
+pub(crate) use complete::Route;
+
+/// The only text a failure ever produces. No host, no status URL, no relay
+/// message: the group asked the bot a question, not for an incident report.
+pub(crate) const FAILED_LINE: &str = "这会儿接不上";
+
+/// Keep both ends when a block is too long: the head says what it is about and
+/// the tail is the most recently added, so cutting only the middle loses the
+/// least. The marker matters — without it the model reads a truncated list as
+/// the whole truth.
+///
+/// Shared by the summary and the distillation prompt, because two copies of
+/// this arithmetic would drift and only one of them would keep the marker.
+pub(crate) fn retain_ends(text: &str, cap: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= cap {
+        return text.to_string();
+    }
+    let head_len = cap.div_ceil(2);
+    let tail_len = cap - head_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}\n…\n{tail}\n（部分内容未注入）")
+}
+
+/// Which relay to use for one reply, in order, or nothing at all.
+///
+/// A catalog and a provider are paired by index: the panel edits them as one
+/// list, so a relay with no key is simply absent rather than half-configured.
+/// The selection is rebuilt per reply because `wants_vision` changes which
+/// model of a catalog is the right one.
+pub(crate) fn plan_routes(
+    cfg: &LlmConfig,
+    providers: &[LlmProvider],
+    wants_vision: bool,
+) -> Vec<Route> {
+    let mut routes = Vec::new();
+    for (catalog, provider) in cfg.catalogs.iter().zip(providers) {
+        if !provider.is_set() || !crate::notify::config::llm_base_url_allowed(&provider.base_url) {
+            continue;
+        }
+        let Some(model) = pick_model(catalog, &cfg.model, wants_vision) else {
+            continue;
+        };
+        routes.push(Route::new(catalog, provider.clone(), model.clone()));
+        if routes.len() == complete::MAX_ROUTES {
+            break;
+        }
+    }
+    routes
+}
+
+/// Whether the assistant could answer right now. One definition, so the panel
+/// and the worker cannot disagree about what "configured" means.
+pub(crate) fn ready(cfg: &LlmConfig, providers: &[LlmProvider]) -> bool {
+    cfg.enabled && !plan_routes(cfg, providers, false).is_empty()
+}
+
+/// The model this catalog should answer with: the operator's pick when it fits
+/// the turn, otherwise the first one that does. A picture outranks the pick,
+/// because a text-only model would reject the whole request.
+fn pick_model<'a>(
+    catalog: &'a crate::notify::config::Catalog,
+    wanted: &str,
+    wants_vision: bool,
+) -> Option<&'a crate::notify::config::LlmModel> {
+    let picked = catalog.models.iter().find(|model| model.id == wanted);
+    if wants_vision {
+        if let Some(model) = picked.filter(|model| model.vision) {
+            return Some(model);
+        }
+        if let Some(model) = catalog.models.iter().find(|model| model.vision) {
+            return Some(model);
+        }
+    }
+    picked.or_else(|| catalog.models.first())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notify::config::{Catalog, LlmModel, Protocol};
+
+    fn model(id: &str, vision: bool) -> LlmModel {
+        LlmModel {
+            id: id.to_string(),
+            max_tokens: 512,
+            vision,
+            ..LlmModel::default()
+        }
+    }
+
+    fn catalog(models: Vec<LlmModel>) -> Catalog {
+        Catalog {
+            display_name: "relay".to_string(),
+            protocol: Protocol::ChatCompletions,
+            models,
+            ..Catalog::default()
+        }
+    }
+
+    fn provider(key: &str) -> LlmProvider {
+        LlmProvider::new("https://relay.example.com", key)
+    }
+
+    fn config(catalogs: Vec<Catalog>, model: &str) -> LlmConfig {
+        LlmConfig {
+            enabled: true,
+            model: model.to_string(),
+            catalogs,
+            ..LlmConfig::default()
+        }
+    }
+
+    fn ids(routes: &[Route]) -> Vec<&str> {
+        routes.iter().map(|route| route.model.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_disabled_assistant_is_never_ready() {
+        let mut cfg = config(vec![catalog(vec![model("a", false)])], "a");
+        let providers = vec![provider("k")];
+        assert!(ready(&cfg, &providers));
+        cfg.enabled = false;
+        assert!(!ready(&cfg, &providers));
+    }
+
+    #[test]
+    fn a_relay_without_a_key_is_skipped_rather_than_half_used() {
+        let cfg = config(
+            vec![
+                catalog(vec![model("a", false)]),
+                catalog(vec![model("b", false)]),
+            ],
+            "a",
+        );
+        let providers = vec![provider(""), provider("k")];
+        assert!(!ready(&cfg, &providers[..1]), "the first relay has no key");
+        let routes = plan_routes(&cfg, &providers, false);
+        assert_eq!(ids(&routes), ["b"], "only the keyed relay answers");
+    }
+
+    #[test]
+    fn a_relay_url_that_could_not_be_used_plans_no_route() {
+        let cfg = config(vec![catalog(vec![model("a", false)])], "a");
+        let plain = LlmProvider::new("http://relay.example.com", "k");
+        assert!(plan_routes(&cfg, &[plain], false).is_empty());
+        assert!(!ready(&cfg, &[]), "no provider means nothing to call");
+    }
+
+    #[test]
+    fn the_picture_outranks_the_operators_pick() {
+        let cfg = config(
+            vec![catalog(vec![model("text", false), model("eyes", true)])],
+            "text",
+        );
+        let providers = vec![provider("k")];
+        assert_eq!(
+            ids(&plan_routes(&cfg, &providers, false)),
+            ["text"],
+            "a text turn honours the pick"
+        );
+        assert_eq!(
+            ids(&plan_routes(&cfg, &providers, true)),
+            ["eyes"],
+            "a text-only model would reject the whole request"
+        );
+    }
+
+    #[test]
+    fn a_picture_with_no_vision_model_still_answers_in_text() {
+        let cfg = config(vec![catalog(vec![model("text", false)])], "text");
+        assert_eq!(ids(&plan_routes(&cfg, &[provider("k")], true)), ["text"]);
+    }
+
+    #[test]
+    fn only_two_relays_are_planned_even_with_three_configured() {
+        let cfg = config(
+            vec![
+                catalog(vec![model("a", false)]),
+                catalog(vec![model("b", false)]),
+                catalog(vec![model("c", false)]),
+            ],
+            "a",
+        );
+        let providers = vec![provider("k1"), provider("k2"), provider("k3")];
+        assert_eq!(
+            ids(&plan_routes(&cfg, &providers, false)),
+            ["a", "b"],
+            "the third relay is capacity, not a retry budget"
+        );
+    }
+
+    #[test]
+    fn a_stale_model_pick_falls_back_to_the_first_model() {
+        let cfg = config(vec![catalog(vec![model("a", false)])], "gone");
+        assert_eq!(ids(&plan_routes(&cfg, &[provider("k")], false)), ["a"]);
+    }
+
+    #[test]
+    fn a_catalog_with_no_models_plans_nothing() {
+        let cfg = config(vec![catalog(Vec::new())], "");
+        assert!(plan_routes(&cfg, &[provider("k")], false).is_empty());
+        assert!(!ready(&cfg, &[provider("k")]));
+    }
+}
+
+/// Everything one reply needs, resolved by the worker before it spawns.
+///
+/// The worker owns every decision that reads shared state (roster tick, ready,
+/// budgets, the reply slot), so a `Job` is already the answer to "yes, go".
+/// `run` then only talks to the network and the store, which keeps the spawn
+/// cheap and lets a test drive `run` with a hand-built job.
+pub(crate) struct Job {
+    pub(crate) sender: group_send::Sender,
+    /// The 25 s, no-redirect client. Separate from the QQ one on purpose.
+    pub(crate) http: reqwest::Client,
+    /// At most two relays, in order. Empty means nothing could be tried.
+    pub(crate) routes: Vec<Route>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) memory: Arc<Mutex<memory::Memory>>,
+    /// Held until `run` returns; dropping it frees the slot even on a panic.
+    pub(crate) lease: memory::Lease,
+    /// The memory bucket this reply belongs to.
+    pub(crate) scope: memory::Scope,
+    /// The group to answer in, and the message to answer to.
+    pub(crate) openid: String,
+    pub(crate) msg_id: String,
+    pub(crate) user_text: String,
+    /// QQ attachment URL. Fetched only when a vision model is planned, and
+    /// never handed to the relay as a URL.
+    pub(crate) image_url: Option<String>,
+    /// Operator switches, copied so a settings save mid-reply cannot change
+    /// what this one reply is allowed to do.
+    pub(crate) pins: Vec<String>,
+    pub(crate) episodic: bool,
+    pub(crate) knowledge: bool,
+    pub(crate) stickers: Vec<String>,
+    pub(crate) now: u64,
+}
+
+/// Answer one message, or say one short line and stop.
+///
+/// Every step degrades to "less context" rather than "no reply": a dead
+/// attachment, an unreadable memory record, or a missing snapshot each cost
+/// their own contribution and nothing else. Only the relay call itself is
+/// allowed to end the attempt without a send.
+pub(crate) async fn run(job: Job) {
+    // The lease is the proof this reply owns the slot, so it is also where the
+    // scope comes from: holding it keeps the slot, dropping it frees the slot.
+    let scope = job.lease.scope();
+    let image = match job.image_url.as_deref() {
+        Some(url) if job.routes.iter().any(|route| route.model.vision) => {
+            complete::fetch_image(&job.http, url).await
+        }
+        _ => None,
+    };
+    let vision = image.is_some();
+
+    let history = memory::lock(&job.memory).turns(scope, job.now);
+    let recalled = recall(&job);
+    let knowledge = if job.knowledge {
+        memory::lock(&job.memory).knowledge(&job.store, &job.user_text)
+    } else {
+        Vec::new()
+    };
+    let snapshot = snapshot().await;
+    let context = prompt::Context {
+        snapshot: snapshot.as_deref(),
+        pins: &job.pins,
+        recalled: &recalled,
+        member: None,
+        knowledge: &knowledge,
+        stickers: &job.stickers,
+        vision,
+    };
+
+    let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
+    if let (Some(image), Some(turn)) = (image, messages.last_mut()) {
+        turn.image = Some(image);
+    }
+
+    let text = match complete::chat(&job.http, &job.routes, &messages).await {
+        Ok(text) => text,
+        Err(fail) => {
+            tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
+            send(&job, FAILED_LINE).await;
+            return;
+        }
+    };
+    if !send(&job, &text).await {
+        // The relay answered but QQ refused the message: the group never saw
+        // this turn, so remembering it would teach the next reply from a reply
+        // that never happened.
+        return;
+    }
+    memory::lock(&job.memory).remember(scope, &job.user_text, &text, job.now);
+    if job.episodic {
+        distill(&job, &text);
+    }
+}
+
+/// One passive text reply. The single exit for everything the assistant says,
+/// which is what makes the delink-and-clip contract hold for all of it.
+async fn send(job: &Job, text: &str) -> bool {
+    group_send::reply_passive(&job.sender, &job.openid, &job.msg_id, text).await
+}
+
+/// E: the episodes that match this message. A broken sealed record costs the
+/// episodes, not the reply.
+fn recall(job: &Job) -> Vec<String> {
+    match memory::load_episodes(&job.store) {
+        // The scope goes in, not a pre-filtered slice: making the boundary a
+        // parameter of `recall` is what stops a future caller from injecting
+        // another group's history by forgetting to filter.
+        Ok(episodes) => memory::Memory::recall(&episodes, job.scope, &job.user_text),
+        Err(_) => {
+            tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
+            Vec::new()
+        }
+    }
+}
+
+/// W: what is on air, from the same snapshot the `/查询` picture uses, so the
+/// model and the picture cannot disagree about who is live. A failure is
+/// `None` rather than an error: a reply without the snapshot is still a reply.
+async fn snapshot() -> Option<String> {
+    let query = crate::webui::public::streams::query_streams().await.ok()?;
+    let owner = crate::config::load_config()
+        .await
+        .ok()
+        .map(|cfg| cfg.priority_channel.channel_name)
+        .filter(|name| !name.trim().is_empty());
+    let items: Vec<(&str, Option<&str>)> = query
+        .streams
+        .iter()
+        .filter(|stream| !stream.is_placeholder && stream.status == "live")
+        .map(|stream| (stream.channel_name.as_str(), Some(stream.title.as_str())))
+        .collect();
+    prompt::brief(&items, owner.as_deref())
+}
+
+/// P: the operator's card, or the shipped one when they have not written one.
+/// Read per reply from the store cache, so a panel save lands on the next turn.
+fn card(store: &Store) -> String {
+    match crate::notify::store::load_persona(store) {
+        Ok((card, _)) => card,
+        Err(_) => {
+            tracing::debug!("LLM 助手：人格卡读取失败，本轮用内置卡");
+            String::new()
+        }
+    }
+}
+
+/// Distil the turn just answered into episodic memory, off the reply path.
+///
+/// Single flight per group with a 60 s lease and a 10 min cooldown after a
+/// failure: a dead relay must not cost one extra request per turn, and the
+/// group must never wait for a memory write.
+fn distill(job: &Job, text: &str) {
+    let memory::Scope::Group(local_id) = job.scope else {
+        return;
+    };
+    {
+        let mut held = memory::lock(&job.memory);
+        if !held.wants_distill(job.scope, job.now) || !held.distill_slot(job.scope, job.now) {
+            return;
+        }
+    }
+    let http = job.http.clone();
+    let store = Arc::clone(&job.store);
+    let memory = Arc::clone(&job.memory);
+    let routes = job.routes.clone();
+    let now = job.now;
+    let scope = job.scope;
+    let messages = prompt::distill(&job.user_text, text);
+    tokio::spawn(async move {
+        let ok = distil_once(&http, &routes, &store, local_id, &messages, now).await;
+        let mut held = memory::lock(&memory);
+        held.distill_done(scope, ok, now);
+        if ok {
+            held.mark_distilled(scope, now);
+        }
+    });
+}
+
+/// One relay call, one JSON parse. Anything unreadable is a failure, because a
+/// reply nobody can parse taught us nothing.
+async fn distil_once(
+    http: &reqwest::Client,
+    routes: &[Route],
+    store: &Store,
+    local_id: u32,
+    messages: &[Message],
+    now: u64,
+) -> bool {
+    let Ok(raw) = complete::chat(http, routes, messages).await else {
+        return false;
+    };
+    let Some((fresh, _member)) = prompt::parse_distill(&raw) else {
+        return false;
+    };
+    if fresh.is_empty() {
+        // Nothing worth keeping is a success: retrying would spend a relay call
+        // to learn the same nothing.
+        return true;
+    }
+    let mut episodes = match memory::load_episodes(store) {
+        Ok(episodes) => episodes,
+        Err(_) => {
+            tracing::debug!("LLM 助手：情景记忆读取失败，跳过本次蒸馏");
+            return false;
+        }
+    };
+    memory::merge_episodes(&mut episodes, local_id, fresh, now);
+    match memory::save_episodes(store, &episodes) {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::debug!("LLM 助手：情景记忆写入失败 ({:?})", error.kind());
+            false
+        }
+    }
+}
+
+/// One turn as a relay sees it. Text plus at most one attachment, because the
+/// three protocols each place an image differently and none of them should have
+/// to dig a data URL out of the prose.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub content: String,
+    pub image: Option<Image>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+impl Message {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new(Role::System, content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new(Role::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, content)
+    }
+
+    fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            image: None,
+        }
+    }
+
+    /// Attach the one image this turn may carry. Only the current user turn
+    /// ever gets one; history never does, so a retry cannot replay pixels.
+    pub fn with_image(mut self, image: Image) -> Self {
+        self.image = Some(image);
+        self
+    }
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Message")
+            .field("role", &self.role)
+            .field("content", &self.content)
+            .field("image", &self.image)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One attachment, already reduced to what goes on the wire. `media_type` is
+/// sniffed from the bytes rather than trusted from a response header, and the
+/// base64 is computed once so a retry does not encode it again.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub media_type: &'static str,
+    pub base64: String,
+}
+
+impl Image {
+    fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.base64)
+    }
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("media_type", &self.media_type)
+            .field("bytes", &(self.base64.len() * 3 / 4))
+            .finish()
+    }
+}

@@ -174,6 +174,7 @@ fn a_newer_peer_copy_is_adopted_but_keeps_the_local_tick() {
                 present: true,
                 enabled: true,
                 active: true,
+                assistant: true,
             },
             GroupEntry {
                 name: Some("远端群".to_string()),
@@ -184,6 +185,7 @@ fn a_newer_peer_copy_is_adopted_but_keeps_the_local_tick() {
                 present: true,
                 enabled: true,
                 active: true,
+                assistant: true,
             },
         ],
     };
@@ -282,8 +284,10 @@ fn an_auto_name_fills_once_and_a_manual_rename_always_wins() {
     let renamed = save_changes(
         store,
         roster.revision,
-        &[],
-        Some((1, Some("小屋".to_string()))),
+        RosterEdit {
+            rename: Some((1, Some("小屋".to_string()))),
+            ..RosterEdit::default()
+        },
         "node-a",
         40,
     )
@@ -298,8 +302,10 @@ fn an_auto_name_fills_once_and_a_manual_rename_always_wins() {
     let cleared = save_changes(
         store,
         ticked.revision,
-        &[],
-        Some((1, Some(String::new()))),
+        RosterEdit {
+            rename: Some((1, Some(String::new()))),
+            ..RosterEdit::default()
+        },
         "node-a",
         70,
     )
@@ -318,8 +324,10 @@ fn a_rename_uses_the_same_revision_check_as_the_ticks() {
     save_changes(
         store,
         roster.revision,
-        &[],
-        Some((1, Some("小屋".to_string()))),
+        RosterEdit {
+            rename: Some((1, Some("小屋".to_string()))),
+            ..RosterEdit::default()
+        },
         "node-a",
         20,
     )
@@ -327,8 +335,10 @@ fn a_rename_uses_the_same_revision_check_as_the_ticks() {
     let stale = save_changes(
         store,
         roster.revision,
-        &[],
-        Some((1, Some("旧页".to_string()))),
+        RosterEdit {
+            rename: Some((1, Some("旧页".to_string()))),
+            ..RosterEdit::default()
+        },
         "node-a",
         30,
     );

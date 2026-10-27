@@ -234,9 +234,7 @@ fn secret_tx(tx: &mut Transaction<'_>) -> io::Result<Zeroizing<String>> {
 }
 
 fn write_secret_tx(tx: &mut Transaction<'_>, secret: &str) -> io::Result<()> {
-    let secret = (!secret.is_empty()).then_some(secret);
-    tx.write(store::SECRETS_RECORD, store::secret_value(secret)?)?;
-    Ok(())
+    store::write_qq_secret_tx(tx, secret)
 }
 
 fn openid_set_tx(tx: &mut Transaction<'_>) -> io::Result<bool> {

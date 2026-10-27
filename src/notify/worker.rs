@@ -61,6 +61,10 @@ const SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A group's 「查询」 budget: at most one reply every 3 s and 20 an hour.
 const GROUP_QUERY_MIN_SECS: u64 = 3;
 const GROUP_QUERY_PER_HOUR: u32 = 20;
+/// The assistant's own @ budget. Same floor as 查询 and the same hourly cap:
+/// a group that talks a lot must not spend more than it would on queries.
+const LLM_AT_MIN_SECS: u64 = 3;
+const LLM_AT_PER_HOUR: u32 = 20;
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -104,22 +108,24 @@ fn log_watch_live_delivered(item: &OutItem) {
     tracing::info!("QQ 开播通知已送达：{}", crate::logging::safe_text(name, 40));
 }
 
+/// A rolling-hour budget for one conversation: at most one reply every
+/// `min_secs`, and at most `per_hour` inside any hour. One struct for the four
+/// tables (查询 / 助手 @ / 自动搭话 / 私聊) because the arithmetic is identical
+/// and four copies would drift apart.
 #[derive(Debug, Default)]
-struct GroupQuery {
+struct Budget {
     window_start: u64,
     count: u32,
     last_at: u64,
 }
 
-impl GroupQuery {
-    fn allow(&mut self, now: u64) -> bool {
+impl Budget {
+    fn allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> bool {
         if now.saturating_sub(self.window_start) >= 3600 {
             self.window_start = now;
             self.count = 0;
         }
-        if now.saturating_sub(self.last_at) < GROUP_QUERY_MIN_SECS
-            || self.count >= GROUP_QUERY_PER_HOUR
-        {
+        if now.saturating_sub(self.last_at) < min_secs || self.count >= per_hour {
             return false;
         }
         self.count += 1;
@@ -276,6 +282,9 @@ pub(crate) fn next_pull(
 pub struct Worker {
     store: Arc<Store>,
     http: reqwest::Client,
+    /// 25 s, no redirects: the group assistant's own client. Built once and
+    /// kept, because its settings (timeouts, policy) are not operator-tunable.
+    llm_http: reqwest::Client,
     tokens: Arc<TokenCache>,
     node_id: String,
     cfg: NotifyConfig,
@@ -351,7 +360,15 @@ pub struct Worker {
     group_live: LiveWatch,
     roster: super::groups::Roster,
     /// Per-group query rate limits: 3 s apart and 20 per hour.
-    group_queries: HashMap<String, GroupQuery>,
+    group_queries: HashMap<String, Budget>,
+    /// The assistant's own budget, kept apart so chatter can never eat the
+    /// 3 s window a 查询 needs.
+    llm_queries: HashMap<String, Budget>,
+    /// Relay endpoints and keys, carried by the same record revision as the
+    /// AppSecret. Never logged, never projected as plaintext.
+    llm_providers: Vec<super::store::LlmProvider>,
+    /// Short-term turns and the per-group job slots. One lock, no await inside.
+    llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without
     /// a name is not probed on every gateway event.
     name_attempts: HashMap<u32, u64>,
@@ -570,6 +587,7 @@ impl Worker {
         let mut worker = Self {
             store,
             http: reqwest::Client::new(),
+            llm_http: build_llm_http(),
             tokens: Arc::new(TokenCache::default()),
             node_id,
             cfg: NotifyConfig::default(),
@@ -622,6 +640,11 @@ impl Worker {
             group_live: LiveWatch::default(),
             roster: super::groups::Roster::default(),
             group_queries: HashMap::new(),
+            llm_queries: HashMap::new(),
+            llm_providers: Vec::new(),
+            llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
+                super::llm::memory::Memory::new(),
+            )),
             name_attempts: HashMap::new(),
             limiter: commands::Limiter::default(),
             was_membership_blocked: false,
@@ -735,6 +758,9 @@ impl Worker {
         let (cfg, revision) = snapshot.config;
         let (secret, secret_revision) = snapshot.secret;
         self.roster = snapshot.groups;
+        // Same record revision as the secret, so a save cannot pair a new
+        // AppSecret with a stale relay list.
+        self.llm_providers = snapshot.llm_providers;
         let mut openid = snapshot.openid;
         // Any save of the settings or the secret clears `bad_credentials`
         // (contract: "clears on the next successful READY or on a save").
@@ -1830,12 +1856,34 @@ impl Worker {
         }
     }
 
-    /// 「查询」 from a group the bot is in: one passive reply, rate limited
-    /// per group. The first @ after a find must answer; ticking is for 开播.
-    fn answer_group_query(&mut self, openid: &str, msg_id: &str, content: &str, now: u64) {
-        if !self.cfg.enabled || !self.gateway_owner || !is_group_query(content) {
+    /// One @ in a group: 「查询」 gets the picture, anything else may get one
+    /// assistant line. A query never reaches a relay, and an @ the assistant
+    /// cannot answer stays silent exactly as before.
+    ///
+    /// The checks run in this order on purpose. Nothing before step four
+    /// creates state, so a group with the assistant off never even grows a
+    /// budget entry, and the two paths cannot spend each other's allowance.
+    fn answer_group_at(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        now: u64,
+    ) {
+        if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
+        if is_group_query(content) {
+            self.answer_group_query(openid, msg_id, now);
+            return;
+        }
+        self.answer_group_chat(openid, msg_id, content, attachment, now);
+    }
+
+    /// 「查询」 from a group the bot is in: one passive reply, rate limited
+    /// per group. The first @ after a find must answer; ticking is for 开播.
+    fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
         let Some((_local_id, target)) = self.roster_query_target(openid) else {
             return;
         };
@@ -1843,7 +1891,7 @@ impl Worker {
             .group_queries
             .entry(openid.to_string())
             .or_default()
-            .allow(now)
+            .allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR)
         {
             tracing::debug!("QQ 群查询过于频繁，已忽略");
             return;
@@ -1855,6 +1903,70 @@ impl Worker {
         tokio::spawn(async move {
             group_send::answer_query(&sender, &target, &msg_id).await;
         });
+    }
+
+    /// A non-query @ in a group that ticked the assistant: one relay reply, or
+    /// silence. Silence covers every "not our problem" case — unticked group,
+    /// no relay configured, over budget, two replies already running — because
+    /// a queue would answer a question the group has moved past.
+    fn answer_group_chat(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        now: u64,
+    ) {
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        if !super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        if !self
+            .llm_queries
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
+        {
+            tracing::debug!("QQ 群助手过于频繁，已忽略");
+            return;
+        }
+        let scope = super::llm::memory::Scope::Group(local_id);
+        let Some(lease) = super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let image_url = attachment
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| attachment.url.clone());
+        let routes =
+            super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, image_url.is_some());
+        if routes.is_empty() {
+            return;
+        }
+        let job = super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            msg_id: msg_id.to_string(),
+            user_text: content.to_string(),
+            image_url,
+            pins: self.cfg.llm.pins.clone(),
+            episodic: self.cfg.llm.episodic,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: Vec::new(),
+            now,
+        };
+        tokio::spawn(super::llm::run(job));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2188,10 +2300,11 @@ impl Worker {
                 openid,
                 msg_id,
                 content,
+                attachment,
                 at,
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
-                self.answer_group_query(&openid, &msg_id, &content, at);
+                self.answer_group_at(&openid, &msg_id, &content, attachment.as_ref(), at);
             }
             GatewayEvent::FriendAdd {
                 openid,
@@ -2707,6 +2820,22 @@ fn build_http(cfg: &NotifyConfig) -> reqwest::Client {
         }
     }
     builder.build().unwrap_or_default()
+}
+
+/// The client the group assistant talks to relays with.
+///
+/// Separate from [`build_http`] on purpose: a relay that thinks for 20 s is
+/// normal, a QQ API call that thinks for 20 s is a bug, and one shared client
+/// cannot express both. Redirects are off because the only URL this client is
+/// given that we did not build ourselves is a QQ attachment, and following a
+/// hop would let a relay point us at the LAN.
+fn build_llm_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(super::llm::complete::REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -2569,7 +2569,7 @@
                 </h3>
                 <ul class="notify-groups-list" id="notify-groups-list" aria-labelledby="notify-groups-title"></ul>
                 <p class="settings-help-text notify-watch-empty" id="notify-groups-empty">暂未发现群。把机器人拉进群，或让群成员 @ 机器人 一次，然后刷新。</p>
-                <small class="settings-help-text" id="notify-groups-help">勾选后接收群开播通知。群名来自机器人有权限时读取的 QQ 群资料，读不到时可点「改名」自行填写。上线前已经在的群，需要有人 @ 机器人一次，或在群内重新开启「接收机器人通知」。勾选至少一个群后，下方会出现群开播关注列表。</small>
+                <small class="settings-help-text" id="notify-groups-help">「开播通知」列勾选后接收群开播通知；「群助手」列独立控制这个群是否启用群助手，两列互不影响。群名来自机器人有权限时读取的 QQ 群资料，读不到时可点「改名」自行填写。上线前已经在的群，需要有人 @ 机器人一次，或在群内重新开启「接收机器人通知」。勾选至少一个群后，下方会出现群开播关注列表。</small>
                 <small class="settings-help-text is-invalid" id="notify-groups-error" role="alert" hidden></small>
               </section>
 
@@ -2709,6 +2709,92 @@
                 <small class="settings-help-text is-invalid" id="notify-hosts-error" hidden></small>
                 <small class="settings-help-text" id="notify-hosts-help">一般无需修改。留空使用默认地址。</small>
               </details>
+            </div>
+          </section>
+
+          <section class="panel notify-llm" id="notify-llm" aria-labelledby="notify-llm-title" data-state="loading">
+            <div class="panel__head">
+              <h2 class="panel__title" id="notify-llm-title">群助手</h2>
+              <p class="panel__sub">让机器人在群里接话：模型、中转与按群隔离的情景记忆。</p>
+              <div class="panel__actions">
+                <span class="cluster-badge" id="notify-llm-state-badge" role="status">读取中</span>
+              </div>
+            </div>
+            <div class="panel__body">
+              <small class="settings-help-text" id="notify-llm-summary" role="status"></small>
+
+              <section class="notify-section" aria-labelledby="notify-llm-switches-title">
+                <h3 class="subsection-title" id="notify-llm-switches-title"><span>总开关与行为</span></h3>
+                <label class="toggle-label notify-llm-master">
+                  <span class="toggle-switch">
+                    <input type="checkbox" id="notify-llm-enabled">
+                    <span class="toggle-slider" aria-hidden="true"></span>
+                  </span>
+                  <span class="toggle-text">
+                    <strong>启用群助手</strong>
+                    <small class="settings-help-text">关闭后所有群都不再回复，配置仍然保留。</small>
+                  </span>
+                </label>
+                <div class="notify-llm-switches" id="notify-llm-switches"></div>
+              </section>
+
+              <section class="notify-section" aria-labelledby="notify-llm-relay-title">
+                <h3 class="subsection-title" id="notify-llm-relay-title">
+                  <span>中转与模型目录</span>
+                  <span class="cluster-badge" id="notify-llm-relay-count" role="status">1 / 3</span>
+                </h3>
+                <p class="notify-llm-presets" id="notify-llm-presets" aria-label="官方预设"></p>
+                <p class="settings-help-text">预设只填表单、不发请求，保存后才生效。API Key 只用于保存，保存后不再回显；Key 输入框留空表示保留已存的 Key。</p>
+                <div class="notify-llm-relays" id="notify-llm-relays"></div>
+                <div class="notify-llm-actions">
+                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-add-row">增加一条中转</button>
+                  <button type="button" class="btn-primary" id="notify-llm-save-keys">保存中转 Key</button>
+                  <p class="settings-help-text" id="notify-llm-key-result" role="status" aria-live="polite"></p>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-llm-relay-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section" aria-labelledby="notify-llm-model-title">
+                <h3 class="subsection-title" id="notify-llm-model-title"><span>接话模型</span></h3>
+                <div class="control-group">
+                  <label for="notify-llm-model">默认模型</label>
+                  <select id="notify-llm-model"></select>
+                  <small class="settings-help-text">留空表示用第一条中转目录的第一个模型。</small>
+                </div>
+              </section>
+
+              <section class="notify-section" aria-labelledby="notify-llm-pins-title">
+                <h3 class="subsection-title" id="notify-llm-pins-title">
+                  <span>置顶</span>
+                  <span class="cluster-badge" id="notify-llm-pins-count" role="status">0 / 8 行</span>
+                </h3>
+                <div class="control-group">
+                  <label for="notify-llm-pins">置顶内容</label>
+                  <textarea id="notify-llm-pins" rows="4" spellcheck="false" aria-describedby="notify-llm-pins-help"></textarea>
+                  <small class="settings-help-text" id="notify-llm-pins-help">一行一条，最多 8 条、合计 2048 字节，会拼进每轮对话的稳定前缀。</small>
+                </div>
+              </section>
+
+              <section class="notify-section" aria-labelledby="notify-llm-memory-title">
+                <h3 class="subsection-title" id="notify-llm-memory-title">
+                  <span>情景记忆</span>
+                  <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 个群 · 0 条</span>
+                </h3>
+                <p class="settings-help-text"><strong>记忆按群隔离</strong>：A 群的记忆不会进 B 群的回复；私聊不建情景记忆。</p>
+                <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
+                <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有情景记忆。</p>
+                <div class="notify-llm-actions">
+                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-memory-clear">清空全部</button>
+                  <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
+                </div>
+              </section>
+
+              <div class="notify-llm-actions notify-llm-save">
+                <button type="button" class="btn-primary" id="notify-llm-save-config">保存群助手设置</button>
+                <p class="settings-help-text notify-dirty" id="notify-llm-config-dirty" hidden>有未保存的更改</p>
+                <p class="settings-help-text" id="notify-llm-config-result" role="status" aria-live="polite"></p>
+              </div>
+              <small class="settings-help-text is-invalid" id="notify-llm-config-error" role="alert" hidden></small>
             </div>
           </section>
 

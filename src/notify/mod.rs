@@ -20,6 +20,7 @@ pub mod labels;
 pub mod ledger;
 pub mod live;
 pub mod live_events;
+pub mod llm;
 pub mod observer;
 pub mod openid_sync;
 pub mod policy;

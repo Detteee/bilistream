@@ -4,6 +4,7 @@
 import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
+import { notifyLlmUpdate } from './notify-llm.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
   WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel, groupWatchVisible,
@@ -474,6 +475,26 @@ function renderGroups() {
     state.className = 'notify-watch-selected';
     state.textContent = group.present ? (group.enabled ? '已勾选' : '') : '已退出';
     label.append(input, text, state);
+    // 群助手列与「开播通知」列互相独立：同一个群可以只开播通知、只开群助手，
+    // 或两者都开。提交时只带 assistant，后端会保留 enabled 的原值。
+    const assistantLabel = document.createElement('label');
+    assistantLabel.className = 'notify-watch-option notify-assistant-option';
+    const assistantInput = document.createElement('input');
+    assistantInput.type = 'checkbox';
+    assistantInput.checked = Boolean(group.assistant);
+    assistantInput.disabled = busy || !settings || !group.present;
+    assistantInput.setAttribute('aria-label', `${groupLabel(group)} 启用群助手`);
+    assistantInput.addEventListener('change', () => saveGroups(group.local_id, undefined, { assistant: assistantInput.checked }));
+    const assistantText = document.createElement('span');
+    assistantText.className = 'notify-watch-text notify-assistant-text';
+    const assistantName = document.createElement('span');
+    assistantName.className = 'notify-watch-name';
+    assistantName.textContent = '群助手';
+    assistantText.append(assistantName);
+    const assistantState = document.createElement('span');
+    assistantState.className = 'notify-watch-selected';
+    assistantState.textContent = group.assistant ? '已启用' : '';
+    assistantLabel.append(assistantInput, assistantText, assistantState);
     const rename = document.createElement('button');
     rename.type = 'button';
     rename.className = 'btn-ghost compact-btn notify-group-rename';
@@ -481,7 +502,7 @@ function renderGroups() {
     rename.disabled = busy || !settings;
     rename.setAttribute('aria-label', `修改 ${groupLabel(group)} 的显示名`);
     rename.addEventListener('click', () => startGroupRename(li, group));
-    li.append(label, rename);
+    li.append(label, assistantLabel, rename);
     return li;
   }));
   const empty = $('notify-groups-empty');
@@ -743,16 +764,21 @@ async function saveGroupName(localId, name) {
   }
 }
 
-async function saveGroups(localId, checked) {
+async function saveGroups(localId, checked, options = {}) {
   if (!settings) return;
   const errEl = $('notify-groups-error');
   if (errEl) errEl.hidden = true;
-  const enabled = (settings.groups || []).map(g => ({ local_id: g.local_id, enabled: g.local_id === localId ? checked : Boolean(g.enabled) }));
+  const enabled = (settings.groups || []).map(g => ({
+    local_id: g.local_id,
+    enabled: g.local_id === localId && typeof checked === 'boolean' ? checked : Boolean(g.enabled),
+  }));
+  const body = { revision: settings.group_roster_revision, enabled };
+  if (typeof options.assistant === 'boolean') body.assistant = [{ local_id: localId, assistant: options.assistant }];
   try {
-    const result = await putJson('/api/notify/groups', { revision: settings.group_roster_revision, enabled });
+    const result = await putJson('/api/notify/groups', body);
     if (Array.isArray(result.data?.groups)) settings.groups = result.data.groups;
     if (Number.isSafeInteger(result.data?.revision)) settings.group_roster_revision = result.data.revision;
-    showNotification('群关注设置已保存', 'success');
+    showNotification(typeof options.assistant === 'boolean' ? '群助手开关已保存' : '群关注设置已保存', 'success');
   } catch (error) {
     const data = error?.body?.data || {};
     if (data.code === 'group_roster_conflict') {
@@ -1210,6 +1236,8 @@ export async function loadNotifySettings() {
     // L1: a newer load has started; this response is stale.
     if (!settingsReq.isCurrent(token)) return;
     applySettings(config.data, { force: !isDirty() });
+    // 群助手区块共用这份 view；只有 applySettings 真的接受了它才转交。
+    if (settings === config.data) notifyLlmUpdate(config.data);
     setStatus(st?.data, stToken);
     loadError = null;
   } catch (error) {
@@ -1573,11 +1601,14 @@ export function initNotifySettings() {
   const panel = $('notify-settings');
   if (!panel) return;
   panel.addEventListener('input', event => {
+    // 群助手区块有自己的草稿与保存路径，别让它的输入触发整页 render/dirty。
+    if (event.target.closest('#notify-llm')) return;
     if (event.target.id === 'notify-bind-any' || event.target.closest('.notify-watch-roster')) return;
     clearRefusalOnEdit();
     render();
   });
   panel.addEventListener('change', event => {
+    if (event.target.closest('#notify-llm')) return;
     if (event.target.closest('.notify-watch-roster')) return;
     if (event.target.id === 'notify-live-events') liveEventsError = '';
     clearRefusalOnEdit();

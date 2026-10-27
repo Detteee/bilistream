@@ -1,0 +1,555 @@
+//! The group assistant's seams in the worker: which @ reaches the relay, how
+//! often, and what the group sees when the relay does not answer.
+//!
+//! Every case here goes through the real `handle_gateway_event` path and the
+//! real loopback QQ mock, so a reply that lands in `mock.messages()` has passed
+//! through `reply_passive` and the passive-send contract.
+
+use super::*;
+use crate::notify::llm::memory;
+use crate::notify::store::LlmProvider;
+use crate::notify::test_support::MockQq;
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::post,
+    Router,
+};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
+
+/// One scripted relay answer, consumed in order by the mock.
+type Step = (u16, Value);
+
+type RelayState = (
+    Arc<Mutex<Vec<(String, Value)>>>,
+    Arc<Mutex<VecDeque<Step>>>,
+    Duration,
+    Arc<Mutex<Vec<String>>>,
+);
+
+/// A loopback stand-in for an OpenAI-compatible relay. Records every request
+/// so a test can prove a case never reached it, and answers from a script.
+struct Relay {
+    base: String,
+    seen: Arc<Mutex<Vec<(String, Value)>>>,
+    moved: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Relay {
+    async fn start(steps: impl IntoIterator<Item = Step>) -> Self {
+        Self::with_delay(steps, Duration::ZERO).await
+    }
+
+    async fn with_delay(steps: impl IntoIterator<Item = Step>, delay: Duration) -> Self {
+        crate::install_crypto_provider();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let moved = Arc::new(Mutex::new(Vec::new()));
+        let state: RelayState = (
+            Arc::clone(&seen),
+            Arc::new(Mutex::new(steps.into_iter().collect())),
+            delay,
+            Arc::clone(&moved),
+        );
+        let app = Router::new()
+            .route("/chat/completions", post(any))
+            .route("/moved/chat/completions", post(record_moved))
+            .route("/redirect", axum::routing::get(redirect))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            base,
+            seen,
+            moved,
+            task,
+        }
+    }
+
+    fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn calls(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn moved(&self) -> usize {
+        self.moved.lock().unwrap().len()
+    }
+}
+
+async fn any(
+    State((seen, queue, delay, _moved)): State<RelayState>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    seen.lock().unwrap().push((uri.path().to_string(), value));
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    let (status, body) = queue
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or_else(|| (200, answer("好的")));
+    // A 302 in the script carries its target in `location`, so the
+    // no-redirect assertion needs one route, not two.
+    if status == 302 {
+        let target = body["location"].as_str().unwrap_or("/moved").to_string();
+        return (StatusCode::FOUND, [(axum::http::header::LOCATION, target)]).into_response();
+    }
+    (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response()
+}
+
+/// Answer a GET with a 302 to another path on the same host.
+async fn redirect() -> Response {
+    (
+        StatusCode::FOUND,
+        [(axum::http::header::LOCATION, "/moved/chat/completions")],
+    )
+        .into_response()
+}
+
+async fn record_moved(State((_, _, _, moved)): State<RelayState>, uri: Uri) -> Response {
+    moved.lock().unwrap().push(uri.path().to_string());
+    axum::Json(answer("转过去了")).into_response()
+}
+
+fn answer(text: &str) -> Value {
+    json!({"choices": [{"message": {"content": text}}]})
+}
+
+fn catalog() -> crate::notify::config::Catalog {
+    crate::notify::config::Catalog {
+        display_name: "中转".into(),
+        protocol: crate::notify::config::Protocol::ChatCompletions,
+        auth: crate::notify::config::Auth::Auto,
+        thinking_format: crate::notify::config::ThinkingFormat::Auto,
+        models: vec![crate::notify::config::LlmModel {
+            id: "m-1".into(),
+            name: "模型".into(),
+            vision: false,
+            context_window: 8192,
+            max_tokens: 128,
+            reasoning: String::new(),
+            efforts: Vec::new(),
+        }],
+    }
+}
+
+/// Turn the assistant on and point it at `relay`; nothing else about the
+/// worker changes.
+fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
+    let (mut cfg, revision) = store::load_config(store).unwrap();
+    cfg.llm.enabled = enabled;
+    // Distillation would add a background relay call and blur the counts.
+    cfg.llm.episodic = false;
+    cfg.llm.model = "m-1".into();
+    cfg.llm.catalogs = vec![catalog()];
+    store::save_config(store, &cfg, revision).unwrap();
+    store::save_llm_providers(
+        store,
+        vec![LlmProvider::new(relay.base(), "test-key")],
+        None,
+    )
+    .unwrap();
+}
+
+/// Discover the group and tick both switches the assistant needs.
+fn tick_the_assistant(store: &Store) {
+    crate::notify::groups::discovered(store, GROUP, 10, "solo").unwrap();
+    let revision = crate::notify::groups::load(store).unwrap().revision;
+    crate::notify::groups::save_changes(
+        store,
+        revision,
+        crate::notify::groups::RosterEdit {
+            enabled: &[(1, true)],
+            assistant: &[(1, true)],
+            rename: None,
+        },
+        "solo",
+        20,
+    )
+    .unwrap();
+}
+
+async fn wait_messages(mock: &MockQq, want: usize) -> Vec<(String, Value)> {
+    for _ in 0..400 {
+        let messages = mock.messages();
+        if messages.len() >= want {
+            return messages;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    mock.messages()
+}
+
+/// Give a spawned job time to finish before asserting it stayed silent.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
+    GatewayEvent::GroupAt {
+        openid: GROUP.into(),
+        msg_id: msg_id.into(),
+        content: content.into(),
+        attachment: None,
+        at: now,
+    }
+}
+
+async fn worker_with(store: &Arc<Store>) -> (Worker, u64) {
+    let mut worker = ready_worker(store, "solo").await;
+    let now = now_secs();
+    worker.apply_digest(&single_node(), false, now);
+    (worker, now)
+}
+
+#[tokio::test]
+async fn a_ticked_group_gets_one_passive_reply_from_the_relay() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "g-hi-1", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].0, GROUP);
+    assert_eq!(messages[0].1["content"], "在的");
+    assert_eq!(
+        messages[0].1["msg_id"], "g-hi-1",
+        "passive reply rides the @"
+    );
+    assert_eq!(relay.calls(), 1);
+    // A successful reply is the only thing that writes the short-term ring.
+    assert_eq!(
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Group(1), now),
+        vec![("<@!BOTID> 在吗".to_string(), "在的".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_query_still_wins_and_never_reaches_the_relay() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID>/查询", "g-query-1", now))
+        .await;
+    settle().await;
+    assert_eq!(
+        worker.group_queries.len(),
+        1,
+        "the query took its own budget"
+    );
+    assert!(worker.llm_queries.is_empty(), "and none of the assistant's");
+    assert_eq!(
+        relay.calls(),
+        0,
+        "a query is drawn from the list, not the model"
+    );
+}
+
+#[tokio::test]
+async fn an_unticked_group_is_silent_and_costs_nothing() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    // Discovered (present, reachable) but never ticked.
+    crate::notify::groups::discovered(&store, GROUP, 10, "solo").unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("hello", "g-hi-1", now))
+        .await;
+    settle().await;
+    assert_eq!(relay.calls(), 0);
+    assert!(mock.messages().is_empty());
+    assert!(
+        worker.llm_queries.is_empty(),
+        "an unticked group must not grow a budget entry"
+    );
+}
+
+#[tokio::test]
+async fn a_disabled_assistant_is_silent_even_for_a_ticked_group() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, false);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("hello", "g-hi-1", now))
+        .await;
+    settle().await;
+    assert_eq!(relay.calls(), 0);
+    assert!(mock.messages().is_empty());
+    assert!(worker.llm_queries.is_empty());
+}
+
+#[tokio::test]
+async fn a_dead_relay_answers_the_short_line_and_remembers_nothing() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(500, json!({"error": {"message": "boom"}}))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker.handle_gateway_event(at("在吗", "g-hi-1", now)).await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let content = messages[0].1["content"].as_str().unwrap_or_default();
+    assert_eq!(content, crate::notify::llm::FAILED_LINE);
+    assert!(!content.contains(&relay.base()[7..]), "{content}");
+    assert!(
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Group(1), now)
+            .is_empty(),
+        "a failure is not a turn"
+    );
+}
+
+#[tokio::test]
+async fn two_ats_in_the_same_group_share_one_budget() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("一")), (200, answer("二"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker.handle_gateway_event(at("一", "g-1", now)).await;
+    wait_messages(&mock, 1).await;
+    worker.handle_gateway_event(at("二", "g-2", now + 1)).await;
+    settle().await;
+    assert_eq!(relay.calls(), 1, "3 s apart, same table as queries");
+    assert_eq!(mock.messages().len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_at_while_one_is_still_running_is_dropped_not_queued() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    // Long enough that the second @ arrives while the first job holds the slot.
+    let relay = Relay::with_delay([(200, answer("一"))], Duration::from_millis(400)).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker.handle_gateway_event(at("一", "g-1", now)).await;
+    // Ten logical seconds later, so the per-hour budget is not what stops it.
+    worker.handle_gateway_event(at("二", "g-2", now + 10)).await;
+    let messages = wait_messages(&mock, 1).await;
+    settle().await;
+    assert_eq!(
+        relay.calls(),
+        1,
+        "one job per group, and no queue behind it"
+    );
+    assert_eq!(messages.len(), 1);
+}
+
+#[tokio::test]
+async fn the_relay_client_refuses_to_follow_a_redirect() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    // A relay that answers 302 pointing at another path on the same host: with
+    // redirects off the second path is never reached and the turn fails.
+    let relay = Relay::start([(302, json!({"location": "/moved/chat/completions"}))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker.handle_gateway_event(at("在吗", "g-hi-1", now)).await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(relay.moved(), 0, "a followed redirect is an SSRF hop");
+    assert_eq!(messages[0].1["content"], crate::notify::llm::FAILED_LINE);
+
+    // The client that does the fetching is the assistant's own, not the QQ
+    // one, and it reports the 302 instead of chasing it.
+    let hop = super::build_llm_http()
+        .get(format!("{}/redirect", relay.base()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hop.status().as_u16(), 302);
+    assert_eq!(relay.moved(), 0);
+}
+
+#[tokio::test]
+async fn an_image_attachment_is_only_offered_to_a_vision_route() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("看了"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // The only model in the catalog is text-only, so the plan carries the
+    // request but not the picture.
+    let routes = crate::notify::llm::plan_routes(&worker.cfg.llm, &worker.llm_providers, true);
+    assert_eq!(routes.len(), 1);
+    assert!(
+        !routes[0].model.vision,
+        "the plan says this route cannot see"
+    );
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-img-1".into(),
+            content: "这图啥意思".into(),
+            attachment: Some(gateway::Attachment {
+                content_type: "image/png".into(),
+                url: "https://multimedia.nt.qq.com.cn/a.png?rkey=x".into(),
+            }),
+            at: now,
+        })
+        .await;
+    wait_messages(&mock, 1).await;
+    let seen = relay.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let sent = seen[0].1.to_string();
+    assert!(
+        !sent.contains("multimedia.nt.qq.com.cn") && !sent.contains("rkey"),
+        "the QQ attachment URL never reaches the relay: {sent}"
+    );
+}
+
+/// Two groups, two memories: the second group must never read the first's.
+///
+/// This is the whole reason `Scope` exists. A shared recall would answer group
+/// B with what group A's regulars said, which is both wrong and a privacy leak
+/// between two unrelated chats.
+#[tokio::test]
+async fn two_groups_never_see_each_others_memory() {
+    crate::install_crypto_provider();
+    const OTHER: &str = "G2B3C4D5E6F708192A3B4C5D6E7F809";
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("二号群在"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+
+    // Group 1 is `GROUP`, discovered first, so it is `local_id` 1; `OTHER` is 2.
+    crate::notify::groups::discovered(&store, GROUP, 10, "solo").unwrap();
+    crate::notify::groups::discovered(&store, OTHER, 11, "solo").unwrap();
+    let revision = crate::notify::groups::load(&store).unwrap().revision;
+    crate::notify::groups::save_changes(
+        &store,
+        revision,
+        crate::notify::groups::RosterEdit {
+            enabled: &[(1, true), (2, true)],
+            assistant: &[(1, true), (2, true)],
+            rename: None,
+        },
+        "solo",
+        20,
+    )
+    .unwrap();
+
+    // The same keyword, distilled separately in each group.
+    memory::save_episodes(
+        &store,
+        &[
+            memory::Episode {
+                local_id: 1,
+                text: "落日飞车\n一号群聊过的事".to_string(),
+                at: 100,
+            },
+            memory::Episode {
+                local_id: 2,
+                text: "落日飞车\n二号群聊过的事".to_string(),
+                at: 200,
+            },
+        ],
+    )
+    .unwrap();
+
+    let (mut worker, now) = worker_with(&store).await;
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: OTHER.into(),
+            msg_id: "g-two-1".into(),
+            content: "<@!BOTID> 落日飞车怎么样".into(),
+            attachment: None,
+            at: now,
+        })
+        .await;
+    wait_messages(&mock, 1).await;
+
+    let seen = relay.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "二号群应当走一次中转");
+    let sent = seen[0].1.to_string();
+    assert!(sent.contains("二号群聊过的事"), "本群的记忆要注入：{sent}");
+    assert!(
+        !sent.contains("一号群聊过的事"),
+        "别的群的记忆一个字都不能进：{sent}"
+    );
+
+    // The short-term ring follows the same boundary.
+    let memory = worker.llm_memory.lock().unwrap();
+    assert_eq!(memory.turns(memory::Scope::Group(2), now).len(), 1);
+    assert!(
+        memory.turns(memory::Scope::Group(1), now).is_empty(),
+        "一号群什么都没发生，不能有轮次"
+    );
+}

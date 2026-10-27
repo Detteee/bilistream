@@ -1,0 +1,1282 @@
+//! One lock and one sealed record: the assistant's memory.
+//!
+//! Two pieces of state live here because the same two callers (`llm::run` and
+//! the worker) read and write both:
+//!
+//! * one `Arc<Mutex<Memory>>` — the per-scope short-term rings, the reply
+//!   leases, and the distillation clock. The lock is never held across an
+//!   `await`: a caller takes it, calls one synchronous method, and lets go.
+//! * one sealed store record, [`MEMORY_RECORD`] — the distilled episodes. It is
+//!   read and written **outside** that lock so a slow database never blocks a
+//!   reply, and it is sealed by the storage layer because only the five plain
+//!   names in [`crate::storage::NAMES`] are stored in the clear.
+//!
+//! Everything is best effort by design: a full lease returns `None` and the
+//! caller stays silent, a turn that looks like a secret is dropped rather than
+//! stored, and losing the RAM half on restart is acceptable because the record
+//! is the durable half.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+
+use crate::storage::Store;
+
+/// The record the distilled episodes live in. Deliberately absent from
+/// [`crate::storage::NAMES`], which is what keeps it out of the exportable
+/// backups and out of the plaintext whitelist.
+pub(crate) const MEMORY_RECORD: &str = "notify-llm-memory";
+
+/// The channel roster `knowledge` reads. Owned by the WebUI; we only borrow the
+/// names out of it.
+const CHANNELS_RECORD: &str = "channels.json";
+
+/// Turns kept for the prompt: six rounds, four thousand characters, thirty idle
+/// minutes. Counted in characters rather than bytes because the budget that
+/// matters is the model's context window, and a relay tokenizes one CJK
+/// character as roughly one unit however many bytes it costs here.
+const SHORT_TURNS: usize = 6;
+const SHORT_CHARS: usize = 4 * 1024;
+const IDLE_SECS: u64 = 1800;
+
+/// One reply at a time per conversation, two at a time across the process.
+const SCOPE_LIMIT: u32 = 1;
+const GLOBAL_LIMIT: u32 = 2;
+
+/// Eight undistilled turns are enough to be worth a relay call.
+const PENDING_DISTILL: u32 = 8;
+const DISTILL_SECS: u64 = 60;
+const DISTILL_COOLDOWN: u64 = 600;
+
+/// Recall and knowledge caps. Both are tiny on purpose: the tail `system` block
+/// competes with the conversation, not with itself.
+const RECALL_LIMIT: usize = 4;
+const QUERY_TERMS: usize = 64;
+const KNOWLEDGE_LIMIT: usize = 2;
+const KNOWLEDGE_CHARS: usize = 240;
+
+/// Episode caps, applied on every write so the sealed record stays small
+/// enough to load per turn.
+const EPISODES_PER_GROUP: usize = 40;
+const EPISODES_TOTAL: usize = 200;
+
+/// Which conversation a turn belongs to. Groups are keyed by their local id so
+/// a group rename cannot split or merge a bucket; private chat is one bucket.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Scope {
+    Group(u32),
+    /// Only the private-chat branch of `run` constructs this, and that branch
+    /// arrives after the group one. The variant is part of the contract the
+    /// orchestrator is written against, so it stays rather than being added
+    /// back later: every bucket here is keyed by `Scope` and a missing variant
+    /// would mean a second memory map for direct chat.
+    #[allow(dead_code)]
+    Direct,
+}
+
+/// One distilled memory, one line per member of `fresh` at distillation time.
+///
+/// `text` is already desensitised by the caller and the write path re-checks
+/// it: the record must never carry a link, a key, or an openid.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Episode {
+    pub local_id: u32,
+    pub text: String,
+    pub at: u64,
+}
+
+/// A held reply slot. Dropping it is the only way to give the slot back, so a
+/// cancelled or panicking reply cannot leak capacity.
+pub(crate) struct Lease {
+    memory: Arc<Mutex<Memory>>,
+    scope: Scope,
+}
+
+impl Lease {
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut memory = lock(&self.memory);
+        memory.release(self.scope);
+    }
+}
+
+/// The in-RAM half. Fields are private: every read and write goes through a
+/// method so the budgets cannot be bypassed.
+#[derive(Default)]
+pub(crate) struct Memory {
+    short: HashMap<Scope, Ring>,
+    inflight: HashMap<Scope, u32>,
+    running: u32,
+    distill: HashMap<Scope, Clock>,
+    channels: ChannelIndex,
+}
+
+impl Memory {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take a reply slot for `scope`, or `None` when one is already running
+    /// here or two are running anywhere. `None` means silence, never a queue:
+    /// a queued reply would answer a question the group has moved past.
+    ///
+    /// This is an associated function rather than a method because
+    /// `self: &Arc<Mutex<Self>>` is not a legal receiver: the type has to
+    /// dereference to `Self`, and `&Arc<Mutex<Self>>` dereferences to
+    /// `Mutex<Self>`. Call it as `Memory::begin(&memory, scope)`.
+    pub(crate) fn begin(memory: &Arc<Mutex<Self>>, scope: Scope) -> Option<Lease> {
+        let mut held = lock(memory);
+        if held.inflight.get(&scope).copied().unwrap_or(0) >= SCOPE_LIMIT {
+            return None;
+        }
+        if held.running >= GLOBAL_LIMIT {
+            return None;
+        }
+        held.inflight.insert(scope, SCOPE_LIMIT);
+        held.running += 1;
+        Some(Lease {
+            memory: Arc::clone(memory),
+            scope,
+        })
+    }
+
+    /// Record a turn that the group actually saw. Only a successful passive
+    /// reply gets here, so a query, a failure line, or a refusal never pollutes
+    /// the history the next turn is built from.
+    pub(crate) fn remember(&mut self, scope: Scope, user: &str, assistant: &str, now: u64) {
+        let user = user.trim();
+        let assistant = assistant.trim();
+        if user.is_empty() || assistant.is_empty() {
+            return;
+        }
+        if is_rejected(user) || is_rejected(assistant) {
+            // No text in the log: the whole point of dropping it is that it is
+            // not ours to repeat.
+            tracing::debug!("LLM 助手：短期记忆跳过一条疑似含密钥或链接的对话");
+            return;
+        }
+        let ring = self.short.entry(scope).or_default();
+        if !ring.fresh(now) && ring.last_at != 0 {
+            // Idle long enough that the turns are no longer the conversation
+            // the group is having; keeping them would make the next reply
+            // answer a stale question.
+            ring.clear();
+        }
+        ring.turns.push_back(Turn {
+            user: user.to_owned(),
+            assistant: assistant.to_owned(),
+        });
+        ring.chars += user.chars().count() + assistant.chars().count();
+        ring.last_at = now;
+        ring.pending = ring.pending.saturating_add(1);
+        while ring.turns.len() > SHORT_TURNS {
+            ring.drop_oldest();
+        }
+        while ring.chars > SHORT_CHARS && !ring.turns.is_empty() {
+            ring.drop_oldest();
+        }
+    }
+
+    /// The turns to replay, oldest first. A stale bucket reads as empty without
+    /// being cleared, so a reader never needs the write side of the lock.
+    pub(crate) fn turns(&self, scope: Scope, now: u64) -> Vec<(String, String)> {
+        let Some(ring) = self.short.get(&scope) else {
+            return Vec::new();
+        };
+        if !ring.fresh(now) {
+            return Vec::new();
+        }
+        ring.turns
+            .iter()
+            .map(|turn| (turn.user.clone(), turn.assistant.clone()))
+            .collect()
+    }
+
+    /// Keyword recall over the distilled episodes **of one conversation**.
+    ///
+    /// The scope filter is not an optimisation, it is the boundary: an episode
+    /// distilled in group A carries what group A's regulars said, and
+    /// injecting it into group B's reply would answer one group with another
+    /// group's history. `Direct` keeps no episodes at all (distillation
+    /// returns early for it), so it recalls nothing rather than the union of
+    /// every group.
+    ///
+    /// Scoring is label 4 / summary 2 / body 1 summed over the query terms, and
+    /// only the label+summary line is returned: injecting whole bodies would
+    /// blow the tail budget and hand the model text nobody vetted.
+    pub(crate) fn recall(episodes: &[Episode], scope: Scope, query: &str) -> Vec<String> {
+        let terms = query_terms(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let mine = match scope {
+            Scope::Group(local_id) => Some(local_id),
+            Scope::Direct => None,
+        };
+        let mut best: HashMap<String, u32> = HashMap::new();
+        for episode in episodes {
+            // Someone else's group: never even scored, so a shared
+            // keyword cannot pull it in.
+            if mine != Some(episode.local_id) {
+                continue;
+            }
+            let (label, summary, body) = episode_parts(&episode.text);
+            let label = label.to_lowercase();
+            let summary = summary.to_lowercase();
+            let body = body.to_lowercase();
+            let mut score = 0u32;
+            for term in &terms {
+                if label.contains(term.as_str()) {
+                    score += 4;
+                } else if summary.contains(term.as_str()) {
+                    score += 2;
+                } else if body.contains(term.as_str()) {
+                    score += 1;
+                }
+            }
+            if score == 0 {
+                continue;
+            }
+            let line = episode_line(&episode.text);
+            if line.is_empty() {
+                continue;
+            }
+            let slot = best.entry(line).or_insert(0);
+            *slot = (*slot).max(score);
+        }
+        let mut ranked: Vec<(u32, String)> = best
+            .into_iter()
+            .map(|(line, score)| (score, line))
+            .collect();
+        // Ties break on the text so two runs over the same record inject the
+        // same block in the same order (the tail must stay byte-stable).
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(RECALL_LIMIT);
+        ranked.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// Whether undistilled turns are about to be lost.
+    ///
+    /// `pending` counts every turn remembered since the last distillation, kept
+    /// or already dropped, so the two things that make a turn worth keeping are
+    /// both derivable from it: turns that were evicted without being distilled
+    /// (`pending` outgrew the ring), and a ring whose members are all
+    /// undistilled, where the next turn pushes one out. A ring that is merely
+    /// full but fully distilled is *not* a reason to call the relay again — that
+    /// would be one request per turn, which is the cost this gate exists to
+    /// avoid.
+    pub(crate) fn wants_distill(&self, scope: Scope, now: u64) -> bool {
+        let Some(ring) = self.short.get(&scope) else {
+            return false;
+        };
+        if !ring.fresh(now) || ring.turns.is_empty() {
+            return false;
+        }
+        if ring.pending >= PENDING_DISTILL {
+            return true;
+        }
+        let kept = ring.turns.len();
+        let pending = ring.pending as usize;
+        pending > kept || (kept >= SHORT_TURNS && pending >= kept)
+    }
+
+    /// The ring was distilled: whatever this bucket had pending is now in the
+    /// record. The turns themselves stay; they are still the conversation.
+    pub(crate) fn mark_distilled(&mut self, scope: Scope, _now: u64) {
+        let ring = self.short.entry(scope).or_default();
+        ring.pending = 0;
+    }
+
+    /// Claim the single distillation slot. Refuses while a run is in flight
+    /// (60 s) or while a failure is still cooling down (10 min); both are what
+    /// keeps a dead relay from being retried once per turn.
+    pub(crate) fn distill_slot(&mut self, scope: Scope, now: u64) -> bool {
+        let clock = self.distill.entry(scope).or_default();
+        if now < clock.until {
+            return false;
+        }
+        if clock.failed_at != 0 && now < clock.failed_at.saturating_add(DISTILL_COOLDOWN) {
+            return false;
+        }
+        clock.until = now.saturating_add(DISTILL_SECS);
+        true
+    }
+
+    /// Release the slot. `ok` is the whole result: a parse failure is a
+    /// failure, because a reply we cannot read taught us nothing.
+    pub(crate) fn distill_done(&mut self, scope: Scope, ok: bool, now: u64) {
+        let clock = self.distill.entry(scope).or_default();
+        clock.until = 0;
+        clock.failed_at = if ok { 0 } else { now };
+    }
+
+    /// K: the operator's channel roster, matched by the longest alias in the
+    /// query. Cached on `channels.json`'s store revision, so the roster is
+    /// re-parsed only when the panel actually saved it — and a failed parse
+    /// keeps the previous index and leaves the revision alone so the next turn
+    /// tries again.
+    ///
+    /// Both store calls are cache reads, never a transaction: this runs while
+    /// the caller holds the memory lock.
+    pub(crate) fn knowledge(&mut self, store: &Store, query: &str) -> Vec<String> {
+        self.refresh_channels(store);
+        let needle = query.to_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<(usize, String)> = Vec::new();
+        for entry in &self.channels.entries {
+            let mut longest = 0usize;
+            for candidate in std::iter::once(&entry.name).chain(entry.aliases.iter()) {
+                let candidate = candidate.trim().to_lowercase();
+                let length = candidate.chars().count();
+                // A one-character alias matches half the alphabet and would
+                // drag an unrelated channel into every reply.
+                if length < 2 {
+                    continue;
+                }
+                if needle.contains(&candidate) {
+                    longest = longest.max(length);
+                }
+            }
+            if longest > 0 {
+                hits.push((longest, entry.line()));
+            }
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut out: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for (_, line) in hits {
+            if out.len() >= KNOWLEDGE_LIMIT {
+                break;
+            }
+            let cost = line.chars().count();
+            if used + cost > KNOWLEDGE_CHARS {
+                break;
+            }
+            used += cost;
+            out.push(line);
+        }
+        out
+    }
+
+    fn refresh_channels(&mut self, store: &Store) {
+        let revision = match store.revision(CHANNELS_RECORD) {
+            Ok(revision) => revision,
+            Err(_) => {
+                tracing::debug!("LLM 助手：频道索引 revision 读取失败，沿用上次");
+                return;
+            }
+        };
+        if revision == self.channels.rev {
+            return;
+        }
+        let document = match store.read(CHANNELS_RECORD) {
+            Ok(document) => document,
+            Err(_) => {
+                tracing::debug!("LLM 助手：频道索引读取失败，沿用上次");
+                return;
+            }
+        };
+        let Some(document) = document else {
+            // No roster at all: drop the index so a deleted channel cannot
+            // linger in replies.
+            self.channels = ChannelIndex::default();
+            return;
+        };
+        match serde_json::from_value::<ChannelsDoc>(document.value) {
+            Ok(doc) => {
+                let entries = doc
+                    .channels
+                    .into_iter()
+                    .filter(|channel| !channel.name.trim().is_empty())
+                    .map(|channel| ChannelEntry {
+                        name: channel.name.trim().to_owned(),
+                        aliases: channel
+                            .aliases
+                            .into_iter()
+                            .map(|alias| alias.trim().to_owned())
+                            .filter(|alias| !alias.is_empty())
+                            .collect(),
+                    })
+                    .collect();
+                self.channels = ChannelIndex {
+                    rev: revision,
+                    entries,
+                };
+            }
+            Err(_) => {
+                // Keep the old entries and the old revision: the next turn
+                // retries instead of pinning a broken parse forever.
+                tracing::debug!("LLM 助手：频道索引解析失败，沿用上次");
+            }
+        }
+    }
+
+    /// Give the slot back. Split from `Drop` so the release is testable and the
+    /// counters cannot underflow into a permanent refusal.
+    fn release(&mut self, scope: Scope) {
+        if let Some(count) = self.inflight.get_mut(&scope) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.inflight.remove(&scope);
+            }
+        }
+        self.running = self.running.saturating_sub(1);
+    }
+}
+
+/// Fold freshly distilled strings in, replacing this group's older episodes.
+///
+/// `run` would otherwise have to reimplement the cap and the reject rule, and
+/// the two copies would drift.
+pub(crate) fn merge_episodes(
+    existing: &mut Vec<Episode>,
+    local_id: u32,
+    fresh: Vec<String>,
+    at: u64,
+) {
+    existing.retain(|episode| episode.local_id != local_id);
+    for text in fresh {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if is_rejected(text) {
+            tracing::debug!("LLM 助手：情景蒸馏结果疑似含密钥或链接，已丢弃");
+            continue;
+        }
+        existing.push(Episode {
+            local_id,
+            text: text.to_owned(),
+            at,
+        });
+    }
+    cap_episodes(existing);
+}
+
+/// Read the sealed record. A corrupt record is an error rather than an empty
+/// list: silently forgetting every episode would look like the feature working.
+pub(crate) fn load_episodes(store: &Store) -> std::io::Result<Vec<Episode>> {
+    let Some(document) = store.read(MEMORY_RECORD)? else {
+        return Ok(Vec::new());
+    };
+    let record: MemoryRecord =
+        serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+    Ok(record.episodes)
+}
+
+/// Merge `episodes` into the record and return the store revision it landed at.
+///
+/// Merging (rather than replacing) is what lets the caller persist the list it
+/// recalled while a concurrent distillation writes a different group: the two
+/// writes cannot erase each other because they touch different `local_id`s.
+pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Result<u64> {
+    let incoming = episodes.to_vec();
+    store.transaction(move |tx| {
+        let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
+            Some(document) => {
+                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
+            }
+            None => MemoryRecord::default(),
+        };
+        merge_into(&mut record.episodes, &incoming);
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+        tx.write(MEMORY_RECORD, value)
+    })
+}
+
+/// Drop every episode of one group — the panel's per-group delete button.
+///
+/// The caller is the panel's delete action, which lands after this module; the
+/// function is here rather than there because the merge rules it has to undo
+/// (`read-modify-write` under one transaction) live here.
+pub(crate) fn delete_episodes(store: &Store, local_id: u32) -> std::io::Result<u64> {
+    store.transaction(move |tx| {
+        let Some(document) = tx.read(MEMORY_RECORD)? else {
+            return Ok(0);
+        };
+        let mut record: MemoryRecord =
+            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+        let before = record.episodes.len();
+        record
+            .episodes
+            .retain(|episode| episode.local_id != local_id);
+        if record.episodes.len() == before {
+            return Ok(0);
+        }
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+        tx.write(MEMORY_RECORD, value)
+    })
+}
+
+/// Drop every episode of every group — the panel's "clear all" button.
+///
+/// Same transaction rule as [`delete_episodes`]: one read-modify-write, so a
+/// distillation writing a group at the same moment cannot resurrect the rows
+/// this call just cleared.
+pub(crate) fn clear_episodes(store: &Store) -> std::io::Result<u64> {
+    store.transaction(move |tx| {
+        let Some(document) = tx.read(MEMORY_RECORD)? else {
+            return Ok(0);
+        };
+        let mut record: MemoryRecord =
+            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+        if record.episodes.is_empty() {
+            return Ok(0);
+        }
+        record.episodes.clear();
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+        tx.write(MEMORY_RECORD, value)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Internals
+
+/// Recover a poisoned lock instead of propagating the panic: a memory bucket is
+/// not a consistency boundary anyone else depends on, and refusing every reply
+/// for the rest of the process is the worse failure.
+///
+/// Shared with the orchestrator so the poison policy is stated once instead of
+/// being re-derived wherever the lock is taken.
+pub(crate) fn lock(memory: &Mutex<Memory>) -> MutexGuard<'_, Memory> {
+    match memory.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            tracing::warn!("LLM 助手：记忆锁已中毒，强制恢复");
+            poisoned.into_inner()
+        }
+    }
+}
+
+fn invalid(message: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+struct Turn {
+    user: String,
+    assistant: String,
+}
+
+/// One scope's short-term history plus the counters that decide when it is
+/// worth distilling.
+#[derive(Default)]
+struct Ring {
+    turns: VecDeque<Turn>,
+    chars: usize,
+    last_at: u64,
+    /// Turns remembered since the last distillation, kept or already dropped.
+    /// Deriving the two "about to lose something" cases from one counter keeps
+    /// them from disagreeing; see [`Memory::wants_distill`].
+    pending: u32,
+}
+
+impl Ring {
+    fn fresh(&self, now: u64) -> bool {
+        self.last_at != 0 && now.saturating_sub(self.last_at) <= IDLE_SECS
+    }
+
+    fn clear(&mut self) {
+        self.turns.clear();
+        self.chars = 0;
+        self.pending = 0;
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some(turn) = self.turns.pop_front() {
+            self.chars = self
+                .chars
+                .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
+        }
+    }
+}
+
+#[derive(Default)]
+struct Clock {
+    /// Single-flight deadline: while `now < until`, a distillation is running.
+    until: u64,
+    /// When the last failed run ended; 0 means the last run succeeded.
+    failed_at: u64,
+}
+
+#[derive(Default)]
+struct ChannelIndex {
+    /// `None` means "channels.json does not exist right now".
+    rev: Option<u64>,
+    entries: Vec<ChannelEntry>,
+}
+
+struct ChannelEntry {
+    name: String,
+    aliases: Vec<String>,
+}
+
+impl ChannelEntry {
+    /// One injected line. Names and aliases only — never a platform id or a
+    /// PUUID, which is why the parse below keeps nothing else.
+    fn line(&self) -> String {
+        if self.aliases.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}（别名：{}）", self.name, self.aliases.join("/"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ChannelsDoc {
+    #[serde(default)]
+    channels: Vec<ChannelDoc>,
+}
+
+/// Deliberately no `deny_unknown_fields`: `channels.json` carries platforms,
+/// PUUIDs and fields a newer panel may add, and none of them are ours to keep.
+#[derive(Deserialize)]
+struct ChannelDoc {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MemoryRecord {
+    revision: u64,
+    updated_at: u64,
+    episodes: Vec<Episode>,
+}
+
+/// Newest wins, then the two caps apply newest-first so the oldest are the ones
+/// that go: an episode about last month is less likely to be the answer than
+/// one about yesterday.
+fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode]) {
+    let replaced: std::collections::HashSet<u32> =
+        incoming.iter().map(|episode| episode.local_id).collect();
+    existing.retain(|episode| !replaced.contains(&episode.local_id));
+    for episode in incoming {
+        let text = episode.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if is_rejected(text) {
+            tracing::debug!("LLM 助手：情景写入跳过一条疑似含密钥或链接的记录");
+            continue;
+        }
+        existing.push(Episode {
+            local_id: episode.local_id,
+            text: text.to_owned(),
+            at: episode.at,
+        });
+    }
+    cap_episodes(existing);
+}
+
+fn cap_episodes(episodes: &mut Vec<Episode>) {
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    let mut kept: Vec<Episode> = Vec::with_capacity(episodes.len().min(EPISODES_TOTAL));
+    let mut drain = std::mem::take(episodes);
+    drain.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.text.cmp(&b.text)));
+    for episode in drain.into_iter().rev() {
+        let count = seen.entry(episode.local_id).or_insert(0);
+        if *count >= EPISODES_PER_GROUP || kept.len() >= EPISODES_TOTAL {
+            continue;
+        }
+        *count += 1;
+        kept.push(episode);
+    }
+    kept.reverse();
+    *episodes = kept;
+}
+
+/// Split an episode into the three fields the scorer treats differently.
+fn episode_parts(text: &str) -> (&str, &str, &str) {
+    let mut parts = text.splitn(3, '\n');
+    let label = parts.next().unwrap_or_default();
+    let summary = parts.next().unwrap_or_default();
+    let body = parts.next().unwrap_or_default();
+    (label, summary, body)
+}
+
+/// The single injected line: what the episode is about, then its one-line
+/// summary, clipped and delinked so the tail block stays stable.
+fn episode_line(text: &str) -> String {
+    let (label, summary, _) = episode_parts(text);
+    let label = first_chars(label.trim(), 40);
+    let summary = first_chars(summary.trim(), 120);
+    let line = if summary.is_empty() {
+        label
+    } else if label.is_empty() {
+        summary
+    } else {
+        format!("{label}：{summary}")
+    };
+    let line = crate::notify::format::delink(&line);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::notify::format::clip(&line, 160)
+}
+
+fn first_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// The query, cut the way a Chinese query has to be cut: there are no spaces,
+/// so adjacent character pairs are the only thing that can partially match.
+fn query_terms(query: &str) -> Vec<String> {
+    let lower = query.to_lowercase();
+    let mut terms: Vec<String> = Vec::new();
+    let mut segment = String::new();
+    for ch in lower.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            segment.push(ch);
+        } else {
+            fill_terms(&segment, &mut terms);
+            segment.clear();
+        }
+        if terms.len() >= QUERY_TERMS {
+            break;
+        }
+    }
+    if terms.len() < QUERY_TERMS {
+        fill_terms(&segment, &mut terms);
+    }
+    terms.truncate(QUERY_TERMS);
+    terms
+}
+
+fn fill_terms(segment: &str, terms: &mut Vec<String>) {
+    let chars: Vec<char> = segment.chars().collect();
+    if chars.len() > 1 {
+        push_term(segment, terms);
+    }
+    for pair in chars.windows(2) {
+        let term: String = pair.iter().collect();
+        push_term(&term, terms);
+    }
+}
+
+fn push_term(term: &str, terms: &mut Vec<String>) {
+    // A single character matches too much to mean anything.
+    if term.chars().count() < 2 {
+        return;
+    }
+    if terms.iter().any(|existing| existing == term) {
+        return;
+    }
+    terms.push(term.to_owned());
+}
+
+/// What may never be remembered. Delinking is the URL test: the repo already
+/// owns one definition of "this is a link", and a second one would drift.
+fn is_rejected(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("sk-") || lower.contains("bearer ") || lower.contains("api_key=") {
+        return true;
+    }
+    if has_long_credential(text) {
+        return true;
+    }
+    crate::notify::format::delink(text) != text
+}
+
+/// A 32-character run of hex or of upper-case alphanumerics is a key or a
+/// session token far more often than it is prose.
+fn has_long_credential(text: &str) -> bool {
+    const RUN: usize = 32;
+    let mut hex = 0usize;
+    let mut numbered = 0usize;
+    for ch in text.chars() {
+        hex = if ch.is_ascii_hexdigit() { hex + 1 } else { 0 };
+        numbered = if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            numbered + 1
+        } else {
+            0
+        };
+        if hex >= RUN || numbered >= RUN {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn group() -> Scope {
+        Scope::Group(7)
+    }
+
+    fn lease_pair() -> (Arc<Mutex<Memory>>, Lease) {
+        let memory = Arc::new(Mutex::new(Memory::new()));
+        let lease = Memory::begin(&memory, group()).expect("第一个名额");
+        (memory, lease)
+    }
+
+    #[test]
+    fn a_second_at_in_the_same_group_is_refused_until_the_first_lease_drops() {
+        let (memory, lease) = lease_pair();
+        assert_eq!(lease.scope(), group());
+        assert!(
+            Memory::begin(&memory, group()).is_none(),
+            "同群已经在回一条，第二条必须沉默而不是排队"
+        );
+        assert!(
+            Memory::begin(&memory, Scope::Group(8)).is_some(),
+            "别的群不受影响"
+        );
+        drop(lease);
+        assert!(
+            Memory::begin(&memory, group()).is_some(),
+            "第一条结束后名额归还"
+        );
+    }
+
+    #[test]
+    fn the_third_job_globally_is_refused() {
+        let memory = Arc::new(Mutex::new(Memory::new()));
+        let first = Memory::begin(&memory, Scope::Group(1)).expect("全局第一个");
+        let second = Memory::begin(&memory, Scope::Group(2)).expect("全局第二个");
+        assert!(
+            Memory::begin(&memory, Scope::Group(3)).is_none(),
+            "全局只放两个，第三个直接沉默"
+        );
+        assert!(
+            Memory::begin(&memory, Scope::Direct).is_none(),
+            "私聊也只是第三个"
+        );
+        drop(first);
+        assert!(Memory::begin(&memory, Scope::Group(3)).is_some());
+        drop(second);
+    }
+
+    #[test]
+    fn short_term_memory_keeps_six_turns_and_forgets_after_thirty_idle_minutes() {
+        let mut memory = Memory::new();
+        let start = 1_000_000;
+        for index in 0..8u64 {
+            memory.remember(
+                group(),
+                &format!("问{index}"),
+                &format!("答{index}"),
+                start + index,
+            );
+        }
+        let turns = memory.turns(group(), start + 8);
+        assert_eq!(turns.len(), 6, "只保留最近六轮");
+        assert_eq!(turns[0].0, "问2", "最旧的两轮被挤掉");
+        assert_eq!(turns[5].1, "答7", "最新一轮在最后");
+
+        // 空闲从最后一次写入算起：恰好三十分钟还算新鲜，多一秒就整桶作废。
+        assert_eq!(
+            memory.turns(group(), start + 7 + 1_800).len(),
+            6,
+            "恰好三十分钟还在窗口内"
+        );
+        assert!(
+            memory.turns(group(), start + 7 + 1_801).is_empty(),
+            "闲置超过三十分钟，整桶作废"
+        );
+
+        memory.remember(group(), "新问", "新答", start + 7 + 1_802);
+        assert_eq!(
+            memory.turns(group(), start + 7 + 1_803),
+            vec![("新问".to_string(), "新答".to_string())],
+            "闲置后重新开始，而不是接上旧话题"
+        );
+    }
+
+    #[test]
+    fn short_term_memory_stays_under_the_character_budget() {
+        let mut memory = Memory::new();
+        let bulk = "字".repeat(1_500);
+        for index in 0..4u64 {
+            memory.remember(group(), &bulk, &bulk, 5_000 + index);
+        }
+        let turns = memory.turns(group(), 5_100);
+        let chars: usize = turns
+            .iter()
+            .map(|(user, assistant)| user.chars().count() + assistant.chars().count())
+            .sum();
+        assert!(chars <= SHORT_CHARS, "四千字符是硬预算，实际 {chars}");
+        assert_eq!(turns.len(), 1, "三千字符一轮，只剩得下一轮");
+    }
+
+    #[test]
+    fn a_turn_that_looks_like_a_secret_is_never_stored() {
+        let mut memory = Memory::new();
+        let at = 7_000;
+        memory.remember(group(), "这个 key 是 sk-live-abcdef", "收到", at);
+        memory.remember(group(), "帮我看看 https://relay.example.com", "不看", at);
+        memory.remember(group(), "api_key=abcdef", "收到", at);
+        memory.remember(
+            group(),
+            "token 是 0123456789abcdef0123456789abcdef",
+            "收到",
+            at,
+        );
+        assert!(
+            memory.turns(group(), at).is_empty(),
+            "疑似密钥或链接的一律不写短期记忆"
+        );
+
+        memory.remember(group(), "今晚播什么", "播杂谈", at);
+        assert_eq!(memory.turns(group(), at).len(), 1, "正常对话照写");
+    }
+
+    #[test]
+    fn retain_ends_keeps_both_ends_and_marks_the_gap() {
+        // The helper itself moved up to `llm/mod.rs` once the prompt needed the
+        // same arithmetic; the contract test stays here, next to the module
+        // that defined the semantics, so the two halves cannot drift apart.
+        let short = "一行短文本";
+        assert_eq!(
+            super::super::retain_ends(short, 40),
+            short,
+            "不超预算就原样返回"
+        );
+
+        let text: String = ('a'..='z').cycle().take(100).collect();
+        let cut = super::super::retain_ends(&text, 20);
+        let chars: Vec<char> = text.chars().collect();
+        assert!(cut.starts_with(&chars[..10].iter().collect::<String>()));
+        assert!(cut.contains("\n…\n"), "中间必须有截断标记");
+        assert!(cut.ends_with("（部分内容未注入）"), "说明这是部分内容");
+        assert!(
+            cut.contains(&chars[90..].iter().collect::<String>()),
+            "尾部保留"
+        );
+    }
+
+    #[test]
+    fn recall_scores_a_label_hit_above_a_body_hit() {
+        let episodes = vec![
+            Episode {
+                local_id: 1,
+                text: "落日飞车\n独立乐队\n来自台北".to_string(),
+                at: 100,
+            },
+            Episode {
+                local_id: 1,
+                text: "闲聊\n随便聊聊\n昨天聊到落日飞车".to_string(),
+                at: 200,
+            },
+            Episode {
+                local_id: 1,
+                text: "开播\n周五晚上\n固定档".to_string(),
+                at: 300,
+            },
+        ];
+        // 中文没有空格，整段查询对不上任何一行；命中的只有相邻双字。
+        let hits = Memory::recall(&episodes, Scope::Group(1), "昨天有人问落日飞车的歌");
+        assert_eq!(hits.len(), 2, "第三条完全不沾边");
+        assert!(
+            hits[0].starts_with("落日飞车"),
+            "首行命中权重最高：{hits:?}"
+        );
+        assert!(hits[1].starts_with("闲聊"), "正文命中排在后面：{hits:?}");
+        assert!(hits.iter().all(|line| !line.contains('\n')), "每条一行");
+        assert!(
+            !hits.iter().any(|line| line.contains("来自台北")),
+            "只注入摘要，不注入正文"
+        );
+    }
+
+    #[test]
+    fn recall_never_crosses_into_another_group() {
+        // Same keyword in two groups. Group 7 keeps its own row and must not
+        // see group 9's, and `Direct` sees nothing at all.
+        let episodes = vec![
+            Episode {
+                local_id: 7,
+                text: "落日飞车\n七号群聊过".to_string(),
+                at: 100,
+            },
+            Episode {
+                local_id: 9,
+                text: "落日飞车\n九号群也聊过".to_string(),
+                at: 200,
+            },
+        ];
+        let seven = Memory::recall(&episodes, Scope::Group(7), "落日飞车");
+        assert_eq!(seven.len(), 1, "{seven:?}");
+        assert!(seven[0].contains("七号群聊过"), "{seven:?}");
+        assert!(!seven[0].contains("九号群"), "另一个群的记忆不能串过来");
+
+        let nine = Memory::recall(&episodes, Scope::Group(9), "落日飞车");
+        assert_eq!(nine.len(), 1, "{nine:?}");
+        assert!(nine[0].contains("九号群也聊过"), "{nine:?}");
+
+        assert!(
+            Memory::recall(&episodes, Scope::Group(11), "落日飞车").is_empty(),
+            "没聊过的群拿到空列表"
+        );
+        assert!(
+            Memory::recall(&episodes, Scope::Direct, "落日飞车").is_empty(),
+            "私聊不共用任何群的记忆"
+        );
+    }
+
+    #[test]
+    fn recall_ignores_a_query_with_nothing_to_match() {
+        let episodes = vec![Episode {
+            local_id: 2,
+            text: "落日飞车\n独立乐队".to_string(),
+            at: 1,
+        }];
+        assert!(Memory::recall(&episodes, Scope::Group(2), "，。！").is_empty());
+        assert!(Memory::recall(&episodes, Scope::Group(2), "").is_empty());
+    }
+
+    #[test]
+    fn episodes_round_trip_through_the_sealed_record() {
+        let store = crate::notify::test_support::TestStore::new("llm-memory");
+        assert!(
+            !crate::storage::NAMES.contains(&MEMORY_RECORD),
+            "记忆记录不进备份、也不在明文白名单里"
+        );
+
+        let episodes = vec![
+            Episode {
+                local_id: 7,
+                text: "落日飞车\n独立乐队".to_string(),
+                at: 1_700_000_000,
+            },
+            Episode {
+                local_id: 9,
+                text: "开播\n周五晚上".to_string(),
+                at: 1_700_000_100,
+            },
+        ];
+        let revision = save_episodes(&store.1, &episodes).expect("写入密封记录");
+        assert!(revision > 0);
+
+        let loaded = load_episodes(&store.1).expect("读回密封记录");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].text, episodes[0].text);
+        assert_eq!(loaded[1].local_id, 9);
+
+        // 同一 local_id 的写入是替换，不是追加。
+        let replaced = vec![Episode {
+            local_id: 7,
+            text: "落日飞车\n换了个说法".to_string(),
+            at: 1_700_000_200,
+        }];
+        save_episodes(&store.1, &replaced).expect("替换写入");
+        let loaded = load_episodes(&store.1).expect("再读一次");
+        assert_eq!(loaded.len(), 2, "七号群只有一条");
+        let replaced = loaded
+            .iter()
+            .find(|episode| episode.local_id == 7)
+            .expect("七号群还在");
+        assert_eq!(replaced.text, "落日飞车\n换了个说法", "同 id 覆盖旧文本");
+        assert_eq!(replaced.at, 1_700_000_200);
+
+        let deleted = delete_episodes(&store.1, 7).expect("删除七号群");
+        assert!(deleted > 0);
+        let loaded = load_episodes(&store.1).expect("删除后读回");
+        assert_eq!(loaded.len(), 1, "只剩九号群");
+        assert_eq!(loaded[0].local_id, 9);
+        assert_eq!(loaded[0].text, "开播\n周五晚上");
+        assert_eq!(
+            delete_episodes(&store.1, 7).expect("重复删除"),
+            0,
+            "没有可删的就是 0"
+        );
+    }
+
+    #[test]
+    fn the_record_keeps_per_group_and_total_caps() {
+        // 每群上限：三条群各五十条，总量还够，只剩每群的四十条硬顶。
+        let mut per_group: Vec<Episode> = Vec::new();
+        for group_id in 0..3u32 {
+            for index in 0..50u64 {
+                per_group.push(Episode {
+                    local_id: group_id,
+                    text: format!("第{index}条\n摘要"),
+                    at: 1_000 + index,
+                });
+            }
+        }
+        cap_episodes(&mut per_group);
+        assert_eq!(per_group.len(), 3 * EPISODES_PER_GROUP);
+        for group_id in 0..3u32 {
+            let kept = per_group
+                .iter()
+                .filter(|episode| episode.local_id == group_id)
+                .count();
+            assert_eq!(kept, EPISODES_PER_GROUP, "每群上限，实际 {kept}");
+            let oldest = per_group
+                .iter()
+                .filter(|episode| episode.local_id == group_id)
+                .map(|episode| episode.at)
+                .min();
+            assert_eq!(oldest, Some(1_010), "超限时丢最旧的那几条");
+        }
+
+        // 总量上限：六个群各四十条正好二百四十，多出的四十条得丢。
+        let mut total: Vec<Episode> = Vec::new();
+        for group_id in 0..6u32 {
+            for index in 0..EPISODES_PER_GROUP {
+                total.push(Episode {
+                    local_id: group_id,
+                    text: format!("第{index}条\n摘要"),
+                    at: 1_000 + index as u64,
+                });
+            }
+        }
+        cap_episodes(&mut total);
+        assert_eq!(total.len(), EPISODES_TOTAL, "总量上限就是硬上限");
+        for group_id in 0..6u32 {
+            let kept = total
+                .iter()
+                .filter(|episode| episode.local_id == group_id)
+                .count();
+            assert!(kept <= EPISODES_PER_GROUP, "没有任何一群越过每群上限");
+        }
+    }
+
+    #[test]
+    fn merge_episodes_replaces_one_group_and_never_stores_a_secret() {
+        let mut existing = vec![Episode {
+            local_id: 3,
+            text: "旧情景\n旧摘要".to_string(),
+            at: 10,
+        }];
+        merge_episodes(
+            &mut existing,
+            3,
+            vec![
+                "新情景\n新摘要".to_string(),
+                "key 是 sk-live-xyz".to_string(),
+                "  ".to_string(),
+            ],
+            20,
+        );
+        assert_eq!(existing.len(), 1, "旧情景被替换，密钥和空串都不写");
+        assert_eq!(existing[0].text, "新情景\n新摘要");
+        assert_eq!(existing[0].at, 20);
+    }
+
+    #[test]
+    fn a_distillation_failure_cools_down_for_ten_minutes() {
+        let mut memory = Memory::new();
+        let at = 50_000;
+        assert!(memory.distill_slot(group(), at), "第一次可以起");
+        assert!(
+            !memory.distill_slot(group(), at + 30),
+            "单飞：六十分钟内第二次不行"
+        );
+        memory.distill_done(group(), false, at + 60);
+        assert!(
+            !memory.distill_slot(group(), at + 60 + 599),
+            "失败冷却十分钟"
+        );
+        assert!(
+            memory.distill_slot(group(), at + 60 + 600),
+            "冷却结束后可以重试"
+        );
+        memory.distill_done(group(), true, at + 700);
+        assert!(memory.distill_slot(group(), at + 701), "成功不留冷却");
+
+        assert!(
+            memory.distill_slot(Scope::Group(9), at + 701),
+            "别的群互不影响"
+        );
+    }
+
+    #[test]
+    fn distillation_is_wanted_only_when_the_ring_has_something_to_lose() {
+        let mut memory = Memory::new();
+        let at = 80_000;
+        assert!(!memory.wants_distill(group(), at), "空桶没什么可蒸的");
+        memory.remember(group(), "问", "答", at);
+        assert!(!memory.wants_distill(group(), at + 1), "一轮还不值得");
+
+        for index in 0..7u64 {
+            memory.remember(group(), "问", "答", at + 2 + index);
+        }
+        assert!(
+            memory.wants_distill(group(), at + 20),
+            "环满了，下一轮就要挤掉最旧的"
+        );
+        memory.mark_distilled(group(), at + 21);
+        assert!(
+            !memory.wants_distill(group(), at + 22),
+            "刚蒸完，还没再丢过轮次"
+        );
+
+        let mut fresh = Memory::new();
+        for index in 0..8u64 {
+            fresh.remember(Scope::Direct, "问", "答", at + index);
+        }
+        assert!(
+            fresh.wants_distill(Scope::Direct, at + 8),
+            "累计八条未蒸馏也要蒸"
+        );
+    }
+
+    #[test]
+    fn knowledge_matches_the_longest_alias_and_ignores_one_character_aliases() {
+        let store = crate::notify::test_support::TestStore::new("llm-memory-channels");
+        store
+            .1
+            .write(
+                "channels.json",
+                json!({
+                    "channels": [
+                        {"name": "主播A", "aliases": ["A", "小A"], "platforms": {"bili": "12345"}},
+                        {"name": "主播B", "aliases": ["B"], "platforms": {}},
+                        {"name": "落日飞车", "aliases": ["太阳车"], "platforms": {}},
+                    ]
+                }),
+            )
+            .expect("写入频道表");
+
+        let mut memory = Memory::new();
+        let hits = memory.knowledge(&store.1, "小a今晚播什么");
+        assert_eq!(hits, vec!["主播A（别名：A/小A）".to_string()]);
+        assert!(!hits[0].contains("12345"), "只取 name 与 aliases");
+
+        assert!(
+            memory.knowledge(&store.1, "b 呢").is_empty(),
+            "单字符别名不参与匹配"
+        );
+        assert_eq!(
+            memory.knowledge(&store.1, "聊聊落日飞车"),
+            vec!["落日飞车（别名：太阳车）".to_string()]
+        );
+
+        // 面板改名后 revision 变化，索引跟着换。
+        store
+            .1
+            .write(
+                "channels.json",
+                json!({"channels": [{"name": "新主播", "aliases": ["新新"], "platforms": {}}]}),
+            )
+            .expect("改写频道表");
+        assert!(
+            memory.knowledge(&store.1, "落日飞车").is_empty(),
+            "旧频道不能留在索引里"
+        );
+        assert_eq!(
+            memory.knowledge(&store.1, "新新在哪"),
+            vec!["新主播（别名：新新）".to_string()]
+        );
+    }
+}

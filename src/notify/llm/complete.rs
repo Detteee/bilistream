@@ -1,0 +1,1406 @@
+//! Talking to the operator's relay: three request shapes, one ordered retry.
+//!
+//! Nothing here reads the store, spawns, or logs a URL or a key. A relay that
+//! misbehaves costs one reply; it can never stall the worker.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
+use serde_json::{json, Value};
+
+use super::{Image, Message, Role};
+use crate::notify::config::{
+    Auth, Catalog, Effort, EffortKind, LlmModel, Protocol, ThinkingFormat,
+};
+use crate::notify::store::LlmProvider;
+
+/// At most two relays per reply: the third catalog entry is capacity, not a
+/// retry budget.
+pub const MAX_ROUTES: usize = 2;
+/// One relay call. Two of these plus the image fetch still fit inside QQ's
+/// five-minute passive window with room to spare.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
+const BODY_LIMIT: usize = 256 * 1024;
+const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const USER_AGENT_VALUE: &str = concat!("bilistream/", env!("CARGO_PKG_VERSION"));
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// One relay, fully resolved: which endpoint, how to authenticate it, which
+/// dialect it speaks for the reasoning switch, and which model to ask for.
+/// Built at reply time from a catalog plus its sealed provider, never stored.
+///
+/// `Clone` because the background distillation outlives the reply and needs the
+/// same relays; cloning one small struct beats re-planning and risking a
+/// different route than the reply used.
+#[derive(Clone)]
+pub struct Route {
+    pub provider: LlmProvider,
+    pub protocol: Protocol,
+    pub auth: Auth,
+    /// Already resolved: `Auto` is gone by the time a body is built.
+    pub thinking: ThinkingFormat,
+    pub model: LlmModel,
+}
+
+impl Route {
+    pub fn new(catalog: &Catalog, provider: LlmProvider, model: LlmModel) -> Self {
+        Self {
+            thinking: catalog
+                .thinking_format
+                .resolved(catalog.protocol, &provider.base_url),
+            protocol: catalog.protocol,
+            auth: catalog.auth,
+            provider,
+            model,
+        }
+    }
+
+    /// Where to post and what to say besides the body, or `None` when this
+    /// relay cannot be used at all (bad URL, unusable key). A skipped relay is
+    /// silent: the next one still gets its turn.
+    fn wire(&self) -> Option<(String, HeaderMap)> {
+        Some((self.endpoint()?, self.headers()?))
+    }
+
+    fn endpoint(&self) -> Option<String> {
+        join(&self.provider.base_url, self.protocol)
+    }
+
+    fn headers(&self) -> Option<HeaderMap> {
+        let key = self.provider.api_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let bearer = match self.auth {
+            Auth::Auto => self.protocol != Protocol::AnthropicMessages,
+            Auth::Bearer => true,
+            Auth::XApiKey => false,
+        };
+        let mut headers = HeaderMap::new();
+        // `from_str` rejects control characters, which is the only way an
+        // operator's key could split a header. Refuse the relay instead of
+        // sending an unauthenticated request that would look like a 401.
+        if bearer {
+            let value = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+            headers.insert(AUTHORIZATION, value);
+        } else {
+            let value = HeaderValue::from_str(key).ok()?;
+            headers.insert(HeaderName::from_static("x-api-key"), value);
+        }
+        if self.protocol == Protocol::AnthropicMessages {
+            headers.insert(
+                HeaderName::from_static("anthropic-version"),
+                HeaderValue::from_static(ANTHROPIC_VERSION),
+            );
+        }
+        Some(headers)
+    }
+}
+
+/// `{base}{path}`, unless the operator already pasted the full endpoint. No
+/// `/v1` is invented: whatever they wrote is what the relay expects.
+fn join(base_url: &str, protocol: Protocol) -> Option<String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if !crate::notify::config::llm_base_url_allowed(base) {
+        return None;
+    }
+    let path = protocol.endpoint();
+    Some(if base.ends_with(path) {
+        base.to_string()
+    } else {
+        format!("{base}{path}")
+    })
+}
+
+/// Why a relay did not answer. `Debug` is safe to log: no URL, no key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fail {
+    Timeout,
+    Connect,
+    Http(u16),
+    /// 400: the body shape is wrong for this relay, so repeating it verbatim
+    /// cannot help.
+    BadRequest,
+    /// A 2xx whose body we could not read or that carried no text.
+    Body,
+    NoRoute,
+}
+
+/// Whether another relay is worth trying. A plain 400 is not: it describes the
+/// request, not the relay, and every relay would say the same.
+pub fn failover(fail: Fail) -> bool {
+    match fail {
+        Fail::Timeout | Fail::Connect | Fail::Body => true,
+        Fail::Http(status) => matches!(status, 401 | 403 | 404 | 408 | 429 | 500..=599),
+        Fail::BadRequest | Fail::NoRoute => false,
+    }
+}
+
+/// Ask the relays in order and return the first text one of them produced.
+///
+/// The only shape adaptation is the picture: a relay that answers 400 to a body
+/// carrying an image gets the same body once more without it, because "cannot
+/// read this image" and "cannot read this request" look identical from here.
+/// After that the picture stays off for the remaining relays.
+pub async fn chat(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+) -> Result<String, Fail> {
+    let mut image = messages.iter().any(|message| message.image.is_some());
+    let mut last = Fail::NoRoute;
+    for route in routes.iter().take(MAX_ROUTES) {
+        let Some((url, headers)) = route.wire() else {
+            continue;
+        };
+        match send(http, &url, &headers, route, messages, image).await {
+            Ok(text) => return Ok(text),
+            // Only the picture can be blamed here, so ask this relay once
+            // more without it. From now on no relay gets a picture.
+            Err(Fail::BadRequest) if image => {
+                image = false;
+                match send(http, &url, &headers, route, messages, false).await {
+                    Ok(text) => return Ok(text),
+                    Err(fail) => last = fail,
+                }
+            }
+            Err(fail) if failover(fail) => last = fail,
+            // A 400 on a body that carried no picture describes the request
+            // itself; another relay would answer the same way.
+            Err(fail) => return Err(fail),
+        }
+    }
+    Err(last)
+}
+
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    route: &Route,
+    messages: &[Message],
+    image: bool,
+) -> Result<String, Fail> {
+    let body = route
+        .protocol
+        .request(&route.model, messages, image, route.thinking);
+    let reply = http
+        .post(url)
+        .timeout(REQUEST_TIMEOUT)
+        .headers(headers.clone())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                Fail::Timeout
+            } else {
+                // Every remaining transport failure (connect, TLS, redirect
+                // loop) means the same thing to us: try the next relay.
+                Fail::Connect
+            }
+        })?;
+    let status = reply.status().as_u16();
+    if !(200..300).contains(&status) {
+        // Drain so the connection can be reused. The body is never logged: it
+        // can echo the request.
+        let _ = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT).await;
+        return Err(if status == 400 {
+            Fail::BadRequest
+        } else {
+            Fail::Http(status)
+        });
+    }
+    let bytes = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT)
+        .await
+        .map_err(|_| Fail::Body)?;
+    route.protocol.parse(&bytes)
+}
+
+impl Protocol {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "/chat/completions",
+            Self::Responses => "/responses",
+            Self::AnthropicMessages => "/messages",
+        }
+    }
+
+    /// The request body for this dialect. `image` is whether a picture may
+    /// still be attached; the message itself decides whether one exists.
+    fn request(
+        self,
+        model: &LlmModel,
+        messages: &[Message],
+        image: bool,
+        thinking: ThinkingFormat,
+    ) -> Value {
+        let effort = effort_of(model);
+        match self {
+            Self::ChatCompletions => {
+                let mut body = json!({
+                    "model": model.id,
+                    "messages": chat_messages(messages, image),
+                    "max_tokens": model.max_tokens,
+                    "stream": false,
+                });
+                if let Some(effort) = effort {
+                    match &effort.kind {
+                        EffortKind::Level { value } => {
+                            body["reasoning_effort"] = json!(value);
+                        }
+                        // Only the DeepSeek dialect has a field that turns
+                        // thinking off; an OpenAI-shaped relay would reject an
+                        // unknown `thinking` key, so we simply stay quiet.
+                        EffortKind::Off if thinking == ThinkingFormat::Deepseek => {
+                            body["thinking"] = json!({"type": "disabled"});
+                        }
+                        _ => {}
+                    }
+                }
+                body
+            }
+            Self::Responses => {
+                let mut body = json!({
+                    "model": model.id,
+                    "input": responses_input(messages, image),
+                    "max_output_tokens": model.max_tokens,
+                    "stream": false,
+                });
+                if let Some(Effort {
+                    kind: EffortKind::Level { value },
+                    ..
+                }) = effort
+                {
+                    body["reasoning"] = json!({"effort": value});
+                }
+                body
+            }
+            Self::AnthropicMessages => {
+                let system = messages
+                    .iter()
+                    .filter(|message| message.role == Role::System)
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                let mut body = json!({
+                    "model": model.id,
+                    "messages": anthropic_messages(messages, image),
+                    "max_tokens": model.max_tokens,
+                    "stream": false,
+                });
+                if !system.is_empty() {
+                    body["system"] = json!(system);
+                }
+                if let Some(effort) = effort {
+                    match &effort.kind {
+                        // Both the real Anthropic API and DeepSeek's
+                        // Anthropic-shaped endpoint read the level from
+                        // `output_config.effort`; the older
+                        // `thinking.budget_tokens` form is deprecated and
+                        // rejected by current models, so it is only ever sent
+                        // when the operator explicitly chose a budget.
+                        EffortKind::Level { value } => {
+                            body["output_config"] = json!({"effort": value});
+                        }
+                        EffortKind::Budget { value } => {
+                            body["thinking"] = json!({
+                                "type": "enabled",
+                                "budget_tokens": value,
+                            });
+                        }
+                        // `reasoning.effort: "none"` is how DeepSeek's
+                        // Anthropic-shaped endpoint turns thinking off. The
+                        // real Anthropic API has no `none` level, and its
+                        // `thinking.type: "disabled"` is rejected outright by
+                        // models that require thinking, so there we send
+                        // nothing and accept the model default rather than
+                        // trade a lost reply for a quieter bill.
+                        EffortKind::Off if thinking == ThinkingFormat::Deepseek => {
+                            body["reasoning"] = json!({"effort": "none"});
+                        }
+                        _ => {}
+                    }
+                }
+                body
+            }
+        }
+    }
+
+    /// Just the reply text: reasoning and thinking blocks are dropped.
+    fn parse(self, body: &[u8]) -> Result<String, Fail> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| Fail::Body)?;
+        let text = match self {
+            Self::ChatCompletions => chat_text(&value),
+            Self::Responses => responses_text(&value),
+            Self::AnthropicMessages => anthropic_text(&value),
+        };
+        let text = text.unwrap_or_default();
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Fail::Body);
+        }
+        Ok(text.to_string())
+    }
+}
+
+/// The selected effort, falling back to the first one: a stale selection is a
+/// config slip, not a reason to lose the reply.
+fn effort_of(model: &LlmModel) -> Option<&Effort> {
+    model
+        .efforts
+        .iter()
+        .find(|effort| effort.id == model.reasoning)
+        .or_else(|| model.efforts.first())
+}
+
+fn chat_messages(messages: &[Message], image: bool) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| match (&message.image, image) {
+            (Some(picture), true) => json!({
+                "role": message.role.as_str(),
+                "content": [
+                    {"type": "text", "text": message.content},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": picture.data_url(), "detail": "low"},
+                    },
+                ],
+            }),
+            _ => json!({"role": message.role.as_str(), "content": message.content}),
+        })
+        .collect()
+}
+
+/// One shape for every turn: the array form is what the Responses API
+/// documents, and a relay that only reads strings is rarer than one that
+/// rejects a mixed body.
+fn responses_input(messages: &[Message], image: bool) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut parts = vec![json!({"type": "input_text", "text": message.content})];
+            if let (Some(picture), true) = (&message.image, image) {
+                parts.push(json!({"type": "input_image", "image_url": picture.data_url()}));
+            }
+            json!({"role": message.role.as_str(), "content": parts})
+        })
+        .collect()
+}
+
+fn anthropic_messages(messages: &[Message], image: bool) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|message| message.role != Role::System)
+        .map(|message| {
+            let mut parts = vec![json!({"type": "text", "text": message.content})];
+            if let (Some(picture), true) = (&message.image, image) {
+                parts.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": picture.media_type,
+                        "data": picture.base64,
+                    },
+                }));
+            }
+            json!({"role": message.role.as_str(), "content": parts})
+        })
+        .collect()
+}
+
+fn chat_text(value: &Value) -> Option<String> {
+    match &value["choices"][0]["message"]["content"] {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => Some(join_text(parts)),
+        _ => None,
+    }
+}
+
+fn responses_text(value: &Value) -> Option<String> {
+    let mut text = String::new();
+    for item in value["output"].as_array().into_iter().flatten() {
+        for part in item["content"].as_array().into_iter().flatten() {
+            if part["type"] == "output_text" {
+                if let Some(chunk) = part["text"].as_str() {
+                    text.push_str(chunk);
+                }
+            }
+        }
+    }
+    if text.is_empty() {
+        // Some relays only fill the convenience field.
+        return value["output_text"].as_str().map(str::to_string);
+    }
+    Some(text)
+}
+
+fn anthropic_text(value: &Value) -> Option<String> {
+    let mut text = String::new();
+    for part in value["content"].as_array().into_iter().flatten() {
+        if part["type"] == "text" {
+            if let Some(chunk) = part["text"].as_str() {
+                text.push_str(chunk);
+            }
+        }
+    }
+    Some(text)
+}
+
+fn join_text(parts: &[Value]) -> String {
+    let mut text = String::new();
+    for part in parts {
+        if part["type"] == "text" {
+            if let Some(chunk) = part["text"].as_str() {
+                text.push_str(chunk);
+            }
+        }
+    }
+    text
+}
+
+/// Download one attachment so the relay never learns the QQ CDN URL (which
+/// carries a `rkey`). Best effort: any doubt returns `None` and the reply is
+/// simply text.
+pub async fn fetch_image(http: &reqwest::Client, url: &str) -> Option<Image> {
+    if !image_url_ok(url) {
+        return None;
+    }
+    let reply = http
+        .get(url)
+        .header(USER_AGENT, USER_AGENT_VALUE)
+        .header(ACCEPT, "image/jpeg,image/png,image/gif,image/webp")
+        .timeout(IMAGE_TIMEOUT)
+        .send()
+        .await
+        .ok()?;
+    if !reply.status().is_success() {
+        return None;
+    }
+    let bytes = crate::plugins::http::response_bytes_limited(reply, IMAGE_LIMIT)
+        .await
+        .ok()?;
+    let media_type = sniff(&bytes)?;
+    Some(Image {
+        media_type,
+        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+}
+
+/// Attachment URLs come from QQ, so they may carry a query string, but the host
+/// still has to be a public one: following the operator's own network would be
+/// an SSRF. Same posture as the font downloader.
+fn image_url_ok(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => !is_private_host(host),
+        // Only so the tests can serve an image from a loopback mock.
+        "http" => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+        _ => false,
+    }
+}
+
+fn is_private_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    // `Url::host_str` keeps the brackets around a literal IPv6 address.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = bare.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    is_private_ip(ip)
+}
+
+/// Every address a QQ attachment could never legitimately live on.
+///
+/// The list is longer than `is_private()` because a relay-side redirect is not
+/// the only trick: `100.64.0.0/10` reaches carrier gear, `0.0.0.0` reaches the
+/// local host on Linux, and `::ffff:127.0.0.1` is loopback wearing a hat
+/// (`Ipv6Addr::is_loopback` says false for it).
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                // 100.64.0.0/10: carrier-grade NAT, reachable inside some ISPs.
+                || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_private_ip(std::net::IpAddr::V4(mapped)))
+        }
+    }
+}
+
+/// Trust the bytes, not the header: a relay-side redirect can claim any type.
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notify::config::{Catalog, Effort, EffortKind, LlmModel};
+    use axum::{
+        extract::State,
+        http::{HeaderMap as AxumHeaders, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+        Router,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// What a mock relay answered: the body it saw plus what it was told to
+    /// say. Recorded so a test can assert on the request shape afterwards.
+    #[derive(Clone, Default)]
+    struct Seen {
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+    }
+
+    #[derive(Clone)]
+    struct Reply {
+        status: u16,
+        body: Value,
+    }
+
+    impl Reply {
+        fn ok(body: Value) -> Self {
+            Self { status: 200, body }
+        }
+
+        fn status(status: u16) -> Self {
+            Self {
+                status,
+                body: json!({"error": {"message": "nope"}}),
+            }
+        }
+    }
+
+    struct Relay {
+        base: String,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Relay {
+        /// A relay that answers `/chat/completions`, `/responses` and
+        /// `/messages`, consuming `script` in order.
+        async fn start(script: impl IntoIterator<Item = Reply>) -> Self {
+            crate::install_crypto_provider();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let queue = Arc::new(Mutex::new(
+                script
+                    .into_iter()
+                    .collect::<std::collections::VecDeque<_>>(),
+            ));
+            let state = (Arc::clone(&seen), Arc::clone(&queue));
+            let app = Router::new()
+                .route("/chat/completions", post(any))
+                .route("/responses", post(any))
+                .route("/messages", post(any))
+                .with_state(state);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            Self { base, seen, task }
+        }
+
+        fn base(&self) -> &str {
+            &self.base
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    type MockState = (
+        Arc<Mutex<Vec<Seen>>>,
+        Arc<Mutex<std::collections::VecDeque<Reply>>>,
+    );
+
+    async fn any(
+        State((seen, queue)): State<MockState>,
+        uri: axum::http::Uri,
+        headers: AxumHeaders,
+        body: axum::body::Bytes,
+    ) -> Response {
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let headers = headers
+            .iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+            .collect();
+        seen.lock().unwrap().push(Seen {
+            path: uri.path().to_string(),
+            headers,
+            body,
+        });
+        let reply = queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Reply::ok(json!({})));
+        (
+            StatusCode::from_u16(reply.status).unwrap(),
+            axum::Json(reply.body),
+        )
+            .into_response()
+    }
+
+    fn client() -> reqwest::Client {
+        crate::install_crypto_provider();
+        reqwest::Client::new()
+    }
+
+    fn model(protocol_efforts: &[(&str, EffortKind)]) -> LlmModel {
+        LlmModel {
+            id: "m-1".into(),
+            name: "模型".into(),
+            vision: true,
+            context_window: 8192,
+            max_tokens: 512,
+            reasoning: String::new(),
+            efforts: protocol_efforts
+                .iter()
+                .map(|(id, kind)| Effort {
+                    id: (*id).to_string(),
+                    kind: kind.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn level(value: &str) -> EffortKind {
+        EffortKind::Level {
+            value: value.to_string(),
+        }
+    }
+
+    fn route(
+        base: &str,
+        protocol: Protocol,
+        auth: Auth,
+        thinking: ThinkingFormat,
+        model: LlmModel,
+    ) -> Route {
+        let catalog = Catalog {
+            display_name: "中转".into(),
+            protocol,
+            auth,
+            thinking_format: thinking,
+            models: vec![model.clone()],
+        };
+        Route::new(&catalog, LlmProvider::new(base, "test-key"), model)
+    }
+
+    fn turn() -> Vec<Message> {
+        vec![
+            Message::system("人格"),
+            Message::user("在吗"),
+            Message::assistant("在"),
+            Message::user("现在播谁"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn each_protocol_posts_its_own_shape_and_reads_its_own_text() {
+        let cases = [
+            (
+                Protocol::ChatCompletions,
+                "/chat/completions",
+                json!({"choices": [{"message": {"content": "答案一"}}]}),
+                "答案一",
+            ),
+            (
+                Protocol::Responses,
+                "/responses",
+                json!({"output": [{"content": [{"type": "output_text", "text": "答案二"}]}]}),
+                "答案二",
+            ),
+            (
+                Protocol::AnthropicMessages,
+                "/messages",
+                json!({"content": [{"type": "text", "text": "答案三"}]}),
+                "答案三",
+            ),
+        ];
+        for (protocol, path, body, expected) in cases {
+            let relay = Relay::start([Reply::ok(body)]).await;
+            let route = route(
+                relay.base(),
+                protocol,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[("off", EffortKind::Off)]),
+            );
+            let text = chat(&client(), &[route], &turn()).await.unwrap();
+            assert_eq!(text, expected, "{protocol:?}");
+            let seen = relay.seen();
+            assert_eq!(seen.len(), 1, "{protocol:?}");
+            assert_eq!(seen[0].path, path, "{protocol:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_protocol_authenticates_the_way_its_docs_say() {
+        for (protocol, wants_bearer) in [
+            (Protocol::ChatCompletions, true),
+            (Protocol::Responses, true),
+            (Protocol::AnthropicMessages, false),
+        ] {
+            let relay = Relay::start([Reply::ok(json!({
+                "choices": [{"message": {"content": "ok"}}],
+                "output": [{"content": [{"type": "output_text", "text": "ok"}]}],
+                "content": [{"type": "text", "text": "ok"}],
+            }))])
+            .await;
+            let route = route(
+                relay.base(),
+                protocol,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            );
+            chat(&client(), &[route], &turn()).await.unwrap();
+            let headers: std::collections::HashMap<_, _> =
+                relay.seen().remove(0).headers.into_iter().collect();
+            if wants_bearer {
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer test-key"),
+                    "{protocol:?}"
+                );
+                assert!(!headers.contains_key("x-api-key"), "{protocol:?}");
+            } else {
+                assert_eq!(
+                    headers.get("x-api-key").map(String::as_str),
+                    Some("test-key"),
+                    "{protocol:?}"
+                );
+                assert!(!headers.contains_key("authorization"), "{protocol:?}");
+                assert_eq!(
+                    headers.get("anthropic-version").map(String::as_str),
+                    Some(ANTHROPIC_VERSION),
+                    "{protocol:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_auth_overrides_what_the_protocol_would_pick() {
+        let relay = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "ok"}}]}),
+        )])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::XApiKey,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        chat(&client(), &[route], &turn()).await.unwrap();
+        let headers: std::collections::HashMap<_, _> =
+            relay.seen().remove(0).headers.into_iter().collect();
+        assert_eq!(
+            headers.get("x-api-key").map(String::as_str),
+            Some("test-key")
+        );
+        assert!(!headers.contains_key("authorization"));
+    }
+
+    #[test]
+    fn failover_only_moves_on_a_failure_the_next_relay_could_fix() {
+        for fail in [Fail::Timeout, Fail::Connect, Fail::Body] {
+            assert!(failover(fail), "{fail:?}");
+        }
+        for status in [401, 403, 404, 408, 429, 500, 502, 503, 599] {
+            assert!(failover(Fail::Http(status)), "{status}");
+        }
+        for status in [400, 402, 409, 422] {
+            assert!(!failover(Fail::Http(status)), "{status}");
+        }
+        assert!(!failover(Fail::BadRequest));
+        assert!(!failover(Fail::NoRoute));
+    }
+
+    #[tokio::test]
+    async fn a_dead_relay_is_skipped_and_the_next_one_answers() {
+        let dead = Relay::start([Reply::status(401)]).await;
+        let alive = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "第二条"}}]}),
+        )])
+        .await;
+        let routes = [
+            route(
+                dead.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+            route(
+                alive.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+        ];
+        let text = chat(&client(), &routes, &turn()).await.unwrap();
+        assert_eq!(text, "第二条");
+        assert_eq!(dead.seen().len(), 1);
+        assert_eq!(alive.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_four_hundred_without_a_picture_never_reaches_the_second_relay() {
+        let first = Relay::start([Reply::status(400)]).await;
+        let second = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "不该到这里"}}]}),
+        )])
+        .await;
+        let routes = [
+            route(
+                first.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+            route(
+                second.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+        ];
+        assert_eq!(
+            chat(&client(), &routes, &turn()).await,
+            Err(Fail::BadRequest)
+        );
+        assert_eq!(first.seen().len(), 1);
+        assert!(second.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_the_relay_refuses_is_dropped_then_the_relay_retried() {
+        let relay = Relay::start([
+            Reply::status(400),
+            Reply::ok(json!({"choices": [{"message": {"content": "只看文字"}}]})),
+        ])
+        .await;
+        let picture = Message::user("这是什么").with_image(Image {
+            media_type: "image/png",
+            base64: "AAAA".into(),
+        });
+        let mut messages = turn();
+        messages.push(picture);
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        let text = chat(&client(), &[route], &messages).await.unwrap();
+        assert_eq!(text, "只看文字");
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 2);
+        assert!(serde_json::to_string(&seen[0].body)
+            .unwrap()
+            .contains("image_url"));
+        assert!(!serde_json::to_string(&seen[1].body)
+            .unwrap()
+            .contains("image_url"));
+    }
+
+    #[tokio::test]
+    async fn a_picture_refused_twice_moves_on_without_carrying_it() {
+        let first = Relay::start([Reply::status(400), Reply::status(400)]).await;
+        let second = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "换路了"}}]}),
+        )])
+        .await;
+        let mut messages = turn();
+        messages.push(Message::user("看图").with_image(Image {
+            media_type: "image/jpeg",
+            base64: "AAAA".into(),
+        }));
+        let routes = [
+            route(
+                first.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+            route(
+                second.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+        ];
+        assert_eq!(
+            chat(&client(), &routes, &messages).await,
+            Ok("换路了".into())
+        );
+        assert_eq!(first.seen().len(), 2);
+        let carried = serde_json::to_string(&second.seen()[0].body).unwrap();
+        assert!(!carried.contains("image_url"), "{carried}");
+    }
+
+    #[tokio::test]
+    async fn only_two_relays_are_ever_tried() {
+        let relays: Vec<Relay> = {
+            let mut relays = Vec::new();
+            for _ in 0..3 {
+                relays.push(Relay::start([Reply::status(503)]).await);
+            }
+            relays
+        };
+        let routes: Vec<Route> = relays
+            .iter()
+            .map(|relay| {
+                route(
+                    relay.base(),
+                    Protocol::ChatCompletions,
+                    Auth::Auto,
+                    ThinkingFormat::Openai,
+                    model(&[]),
+                )
+            })
+            .collect();
+        assert!(chat(&client(), &routes, &turn()).await.is_err());
+        assert_eq!(relays[0].seen().len(), 1);
+        assert_eq!(relays[1].seen().len(), 1);
+        assert!(relays[2].seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_a_body_failure_not_a_reply() {
+        let relay = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "   "}}]}),
+        )])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        assert_eq!(chat(&client(), &[route], &turn()).await, Err(Fail::Body));
+    }
+
+    #[tokio::test]
+    async fn a_relay_whose_url_is_unusable_is_skipped_without_a_request() {
+        let alive = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "还在"}}]}),
+        )])
+        .await;
+        let mut bad = route(
+            "http://example.com",
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        // Plain http to a public host is refused by the shared guard.
+        bad.provider = LlmProvider::new("http://example.com", "test-key");
+        let routes = [
+            bad,
+            route(
+                alive.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[]),
+            ),
+        ];
+        assert_eq!(chat(&client(), &routes, &turn()).await, Ok("还在".into()));
+        assert_eq!(alive.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_pasted_endpoint_is_not_suffixed_twice() {
+        for (protocol, path) in [
+            (Protocol::ChatCompletions, "/chat/completions"),
+            (Protocol::Responses, "/responses"),
+            (Protocol::AnthropicMessages, "/messages"),
+        ] {
+            assert_eq!(
+                join(&format!("https://relay.test{path}"), protocol).as_deref(),
+                Some(format!("https://relay.test{path}").as_str())
+            );
+            assert_eq!(
+                join(&format!("https://relay.test{path}/"), protocol).as_deref(),
+                Some(format!("https://relay.test{path}").as_str())
+            );
+            assert_eq!(
+                join("https://relay.test", protocol).as_deref(),
+                Some(format!("https://relay.test{path}").as_str())
+            );
+        }
+        // No `/v1` is invented for a bare host.
+        assert_eq!(
+            join("https://relay.test/v1", Protocol::ChatCompletions).as_deref(),
+            Some("https://relay.test/v1/chat/completions")
+        );
+        assert_eq!(join("http://relay.test", Protocol::ChatCompletions), None);
+        assert_eq!(
+            join("https://user:key@relay.test", Protocol::Responses),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_thinking_switch_speaks_each_dialect() {
+        // Chat Completions + DeepSeek: off is a real field.
+        let relay = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "ok"}}]}),
+        )])
+        .await;
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Deepseek,
+                model(&[("off", EffortKind::Off)]),
+            )],
+            &turn(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relay.seen()[0].body["thinking"]["type"], "disabled");
+
+        // Chat Completions + OpenAI: off sends nothing at all.
+        let relay = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "ok"}}]}),
+        )])
+        .await;
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                model(&[("off", EffortKind::Off)]),
+            )],
+            &turn(),
+        )
+        .await
+        .unwrap();
+        let body = &relay.seen()[0].body;
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_level_effort_goes_to_the_field_its_protocol_reads() {
+        let cases = [
+            (Protocol::ChatCompletions, "/chat/completions"),
+            (Protocol::Responses, "/responses"),
+        ];
+        for (protocol, _) in cases {
+            let relay = Relay::start([Reply::ok(json!({
+                "choices": [{"message": {"content": "ok"}}],
+                "output": [{"content": [{"type": "output_text", "text": "ok"}]}],
+            }))])
+            .await;
+            chat(
+                &client(),
+                &[route(
+                    relay.base(),
+                    protocol,
+                    Auth::Auto,
+                    ThinkingFormat::Openai,
+                    model(&[("fast", level("low"))]),
+                )],
+                &turn(),
+            )
+            .await
+            .unwrap();
+            let body = &relay.seen()[0].body;
+            match protocol {
+                Protocol::ChatCompletions => assert_eq!(body["reasoning_effort"], "low"),
+                _ => assert_eq!(body["reasoning"]["effort"], "low"),
+            }
+        }
+
+        // Anthropic reads the level from `output_config`, never from a budget.
+        let relay = Relay::start([Reply::ok(
+            json!({"content": [{"type": "text", "text": "ok"}]}),
+        )])
+        .await;
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::AnthropicMessages,
+                Auth::Auto,
+                ThinkingFormat::Anthropic,
+                model(&[("fast", level("low"))]),
+            )],
+            &turn(),
+        )
+        .await
+        .unwrap();
+        let body = &relay.seen()[0].body;
+        assert_eq!(body["output_config"]["effort"], "low");
+        assert!(body.get("thinking").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_body_carries_the_model_the_cap_and_no_stream() {
+        let relay = Relay::start([Reply::ok(
+            json!({"choices": [{"message": {"content": "ok"}}]}),
+        )])
+        .await;
+        let mut chosen = model(&[]);
+        chosen.id = "relay-model".into();
+        chosen.max_tokens = 700;
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::ChatCompletions,
+                Auth::Auto,
+                ThinkingFormat::Openai,
+                chosen,
+            )],
+            &turn(),
+        )
+        .await
+        .unwrap();
+        let body = &relay.seen()[0].body;
+        assert_eq!(body["model"], "relay-model");
+        assert_eq!(body["max_tokens"], 700);
+        assert_eq!(body["stream"], false);
+        assert!(body.get("max_completion_tokens").is_none(), "{body}");
+        assert!(body.get("developer").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_system_turn_is_lifted_out_of_the_anthropic_history() {
+        let relay = Relay::start([Reply::ok(
+            json!({"content": [{"type": "text", "text": "ok"}]}),
+        )])
+        .await;
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::AnthropicMessages,
+                Auth::Auto,
+                ThinkingFormat::Anthropic,
+                model(&[]),
+            )],
+            &turn(),
+        )
+        .await
+        .unwrap();
+        let body = &relay.seen()[0].body;
+        assert_eq!(body["system"], "人格");
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
+    }
+
+    #[tokio::test]
+    async fn the_picture_rides_only_the_turn_that_carries_it() {
+        let relay = Relay::start([Reply::ok(
+            json!({"content": [{"type": "text", "text": "ok"}]}),
+        )])
+        .await;
+        let mut messages = turn();
+        messages.push(Message::user("这张图").with_image(Image {
+            media_type: "image/webp",
+            base64: "AAAA".into(),
+        }));
+        chat(
+            &client(),
+            &[route(
+                relay.base(),
+                Protocol::AnthropicMessages,
+                Auth::Auto,
+                ThinkingFormat::Anthropic,
+                model(&[]),
+            )],
+            &messages,
+        )
+        .await
+        .unwrap();
+        let body = &relay.seen()[0].body;
+        let blocks = body["messages"][3]["content"].as_array().unwrap();
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/webp");
+        assert_eq!(blocks[1]["source"]["data"], "AAAA");
+        // History stays text-only.
+        assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_attachment_url_must_be_a_public_host() {
+        assert!(image_url_ok("https://multimedia.nt.qq.com.cn/a.png?rkey=x"));
+        assert!(image_url_ok("http://127.0.0.1:9/a.png"));
+        assert!(image_url_ok("http://localhost/a.png"));
+        for bad in [
+            "http://multimedia.nt.qq.com.cn/a.png",
+            "https://127.0.0.1/a.png",
+            "https://10.1.2.3/a.png",
+            "https://192.168.1.4/a.png",
+            "https://169.254.1.1/a.png",
+            "https://[::1]/a.png",
+            "https://localhost/a.png",
+            "https://box.local/a.png",
+            "https://user:pass@example.com/a.png",
+            "ftp://example.com/a.png",
+            "not a url",
+            // Addresses `is_private()` alone would let through.
+            "https://100.64.0.1/a.png",
+            "https://100.127.255.254/a.png",
+            "https://0.0.0.0/a.png",
+            "https://224.0.0.1/a.png",
+            "https://255.255.255.255/a.png",
+            "https://[::ffff:127.0.0.1]/a.png",
+            "https://[::ffff:10.0.0.1]/a.png",
+            "https://[fe80::1]/a.png",
+            "https://[::]/a.png",
+            "https://[ff02::1]/a.png",
+        ] {
+            assert!(!image_url_ok(bad), "{bad}");
+        }
+        // Just outside the CGNAT block: still a public address.
+        assert!(image_url_ok("https://100.128.0.1/a.png"));
+    }
+
+    #[test]
+    fn the_media_type_comes_from_the_bytes() {
+        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
+        assert_eq!(sniff(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(sniff(b"RIFF\x10\x00\x00\x00WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff(b"<html>"), None);
+        assert_eq!(sniff(b""), None);
+    }
+
+    #[tokio::test]
+    async fn an_image_is_downloaded_and_encoded_but_a_refusal_is_just_none() {
+        let state = Arc::new(Mutex::new(()));
+        let app = Router::new()
+            .route(
+                "/good.png",
+                axum::routing::get(|| async {
+                    (
+                        [("content-type", "image/png")],
+                        b"\x89PNG\r\n\x1a\nok".to_vec(),
+                    )
+                }),
+            )
+            .route(
+                "/missing.png",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/page.png",
+                axum::routing::get(|| async { "<html>not an image</html>" }),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let image = fetch_image(&client(), &format!("{base}/good.png"))
+            .await
+            .unwrap();
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&image.base64)
+                .unwrap(),
+            b"\x89PNG\r\n\x1a\nok"
+        );
+        assert!(fetch_image(&client(), &format!("{base}/missing.png"))
+            .await
+            .is_none());
+        assert!(fetch_image(&client(), &format!("{base}/page.png"))
+            .await
+            .is_none());
+        assert!(fetch_image(&client(), "https://127.0.0.1/a.png")
+            .await
+            .is_none());
+        task.abort();
+    }
+
+    #[test]
+    fn a_stale_effort_selection_falls_back_to_the_first_one() {
+        let mut chosen = model(&[("a", EffortKind::Off), ("b", level("high"))]);
+        chosen.reasoning = "gone".into();
+        assert_eq!(effort_of(&chosen).unwrap().id, "a");
+        chosen.reasoning = "b".into();
+        assert_eq!(effort_of(&chosen).unwrap().id, "b");
+        chosen.efforts.clear();
+        assert!(effort_of(&chosen).is_none());
+    }
+}

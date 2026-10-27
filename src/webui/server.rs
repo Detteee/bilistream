@@ -189,6 +189,8 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/config", get(api::get_config).post(api::update_config))
         .route("/notify", get(api::get_notify).put(api::update_notify))
         .route("/notify/groups", put(api::update_notify_groups))
+        .route("/notify/llm/providers", put(api::update_llm_relays))
+        .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/fonts", put(api::update_card_fonts))
         .route("/notify/status", get(api::notify_status))
         .route("/notify/test", post(api::notify_test))

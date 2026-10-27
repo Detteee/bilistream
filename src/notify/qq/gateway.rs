@@ -6,6 +6,7 @@
 //! backoff lives in this task, not in the worker loop.
 
 use super::token::{AccessToken, TokenCache};
+use crate::notify::format::MAX_CHARS;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -18,6 +19,40 @@ use tokio_tungstenite::tungstenite::Message;
 pub const INTENTS: u64 = 1 << 25;
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// One `attachments[]` entry of a group message. `url` carries a short-lived
+/// `rkey`; it is fetched by us and handed to no third party, and it never
+/// reaches a log (see the manual `Debug`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub content_type: String,
+    pub url: String,
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachment")
+            .field("content_type", &self.content_type)
+            .field("url", &"<set>")
+            .finish()
+    }
+}
+
+impl Attachment {
+    /// Only the first entry matters: one image per turn is the contract.
+    fn first(data: &serde_json::Value) -> Option<Self> {
+        let entry = data.get("attachments")?.as_array()?.first()?;
+        Some(Self {
+            content_type: text(entry, "content_type")?,
+            url: text(entry, "url")?,
+        })
+    }
+
+    /// Whether this looks like an image we could hand to a vision model.
+    pub fn is_image(&self) -> bool {
+        self.content_type.starts_with("image/")
+    }
+}
 
 /// `Debug` is manual: openids and message text (which may be the pairing
 /// code) never reach a log or panic message.
@@ -78,6 +113,9 @@ pub enum GatewayEvent {
         msg_id: String,
         /// Raw text; matched against 查询 only, never logged above debug.
         content: String,
+        /// `attachments[0]`, if any. Nothing else is kept: the URL is fetched
+        /// by us and dropped, never forwarded to a relay.
+        attachment: Option<Attachment>,
         at: u64,
     },
 }
@@ -148,16 +186,34 @@ impl std::fmt::Debug for GatewayEvent {
                 openid: _,
                 msg_id,
                 content: _,
+                attachment,
                 at,
             } => f
                 .debug_struct("GroupAt")
                 .field("group", &REDACTED)
                 .field("msg_id", msg_id)
                 .field("content", &REDACTED)
+                .field("attachment", &attachment)
                 .field("at", at)
                 .finish(),
         }
     }
+}
+
+/// Message text, capped at the same window a rendered alert may use. A
+/// longer message is cut rather than refused: the head is what the model
+/// actually answers about.
+fn content_of(data: &serde_json::Value) -> String {
+    let raw = data
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or_default();
+    let mut out: String = raw.chars().take(MAX_CHARS).collect();
+    if raw.chars().count() > MAX_CHARS {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 fn text(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -179,13 +235,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             Some(GatewayEvent::C2c {
                 openid,
                 msg_id: text(data, "id")?,
-                content: data
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or_default()
-                    .chars()
-                    .take(200)
-                    .collect(),
+                content: content_of(data),
                 at: now,
             })
         }
@@ -221,13 +271,8 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
         "GROUP_AT_MESSAGE_CREATE" => Some(GatewayEvent::GroupAt {
             openid: text(data, "group_openid")?,
             msg_id: text(data, "id")?,
-            content: data
-                .get("content")
-                .and_then(|c| c.as_str())
-                .unwrap_or_default()
-                .chars()
-                .take(200)
-                .collect(),
+            content: content_of(data),
+            attachment: Attachment::first(data),
             at: now,
         }),
         _ => None,
@@ -727,6 +772,55 @@ mod tests {
     fn author_id_is_not_an_openid() {
         let raw = r#"{"op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"m","content":"x","author":{"id":"U1"}}}"#;
         assert!(parse_frame(raw, 0).unwrap().event.is_none());
+    }
+
+    #[test]
+    fn a_group_at_keeps_one_attachment_and_a_five_hundred_char_head() {
+        let long = "肥".repeat(900);
+        let data = serde_json::json!({
+            "id": "g-msg-1",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": long,
+            "attachments": [
+                {"content_type": "image/png", "url": "https://multimedia.nt.qq.com/x?rkey=SECRET"},
+                {"content_type": "image/jpeg", "url": "https://multimedia.nt.qq.com/y"}
+            ],
+        });
+        let Some(GatewayEvent::GroupAt {
+            content,
+            attachment,
+            ..
+        }) = parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupAt");
+        };
+        assert_eq!(content.chars().count(), MAX_CHARS);
+        assert!(content.ends_with('…'));
+        let attachment = attachment.expect("first attachment is kept");
+        assert_eq!(attachment.content_type, "image/png");
+        assert!(attachment.is_image());
+        let debug = format!("{attachment:?}");
+        assert!(
+            !debug.contains("rkey"),
+            "attachment Debug leaks the url: {debug}"
+        );
+        assert!(debug.contains("<set>"), "{debug}");
+    }
+
+    #[test]
+    fn a_group_at_without_attachments_has_none() {
+        let data = serde_json::json!({
+            "id": "g-msg-2",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": "hello",
+            "attachments": [],
+        });
+        let Some(GatewayEvent::GroupAt { attachment, .. }) =
+            parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupAt");
+        };
+        assert!(attachment.is_none());
     }
 
     #[test]

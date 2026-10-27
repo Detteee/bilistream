@@ -27,6 +27,7 @@ import { initCropModalControls } from './crop.js';
 import { initClusterControls, startClusterRefresh, refreshClusterStatus } from './cluster.js';
 import { initClusterMembership, refreshMembership } from './cluster-membership.js';
 import { initNotifySettings, loadNotifySettings, refreshNotifyStatus } from './notify.js';
+import { initNotifyLlm } from './notify-llm.js';
 import {
   applyStreamListConfig,
   initDashboardControls,
@@ -242,6 +243,7 @@ function boot() {
   initClusterControls();
   initClusterMembership();
   initNotifySettings();
+  initNotifyLlm(loadNotifySettings);
   initTooltips();
   initPlatformCardLinks();
   initAccountBadge();

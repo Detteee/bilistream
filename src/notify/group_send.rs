@@ -357,22 +357,23 @@ enum QueryScope {
 
 /// Answer one group 「查询」 with a passive image (or the text fallback).
 pub async fn answer_query(sender: &Sender, group_openid: &str, msg_id: &str) {
-    let Some(token) = token(sender).await else {
-        return;
-    };
     match query_answer(sender, QueryScope::GroupWatch).await {
         QueryAnswer::Empty => {
-            reply_group_text(sender, &token, group_openid, msg_id, "当前没有直播或预告").await;
+            reply_passive(sender, group_openid, msg_id, "当前没有直播或预告").await;
         }
         QueryAnswer::Unavailable => {
-            reply_group_text(sender, &token, group_openid, msg_id, "直播列表暂时不可用").await;
+            reply_passive(sender, group_openid, msg_id, "直播列表暂时不可用").await;
         }
         QueryAnswer::Text(text) => {
-            reply_group_text(sender, &token, group_openid, msg_id, &text).await;
+            reply_passive(sender, group_openid, msg_id, &text).await;
         }
         QueryAnswer::Image { png, fallback } => {
-            if !reply_group_card(sender, &token, group_openid, msg_id, &png).await {
-                reply_group_text(sender, &token, group_openid, msg_id, &fallback).await;
+            let sent = match token(sender).await {
+                Some(token) => reply_group_card(sender, &token, group_openid, msg_id, &png).await,
+                None => false,
+            };
+            if !sent {
+                reply_passive(sender, group_openid, msg_id, &fallback).await;
             }
         }
     }
@@ -718,13 +719,40 @@ async fn reply_group_card(
     false
 }
 
+/// The one way this crate sends passive group text.
+///
+/// Everything that answers an event goes through here so the contract holds
+/// everywhere: fresh token, links removed, at most `format::MAX_CHARS`
+/// characters, an empty body never sent. Returns whether QQ accepted it.
+pub(crate) async fn reply_passive(
+    sender: &Sender,
+    group_openid: &str,
+    msg_id: &str,
+    raw: &str,
+) -> bool {
+    let Some(token) = token(sender).await else {
+        return false;
+    };
+    let Some(text) = passive_text(raw) else {
+        return false;
+    };
+    reply_group_text(sender, &token, group_openid, msg_id, &text).await
+}
+
+/// The sanitised body of a passive reply, or `None` when nothing is left to
+/// send. Split out so the contract is testable without a QQ round trip.
+fn passive_text(raw: &str) -> Option<String> {
+    let text = format::clip(&delink(raw), format::MAX_CHARS);
+    (!text.trim().is_empty()).then_some(text)
+}
+
 async fn reply_group_text(
     sender: &Sender,
     token: &super::qq::token::AccessToken,
     group_openid: &str,
     msg_id: &str,
     content: &str,
-) {
+) -> bool {
     let result = api::send_group_text(
         &sender.http,
         &sender.api_base,
@@ -737,13 +765,15 @@ async fn reply_group_text(
         },
     )
     .await;
-    if !result.ok {
+    let ok = result.ok;
+    if !ok {
         tracing::warn!(
-            "QQ 群查询回复未送达：（http {}, code {:?}）",
+            "QQ 群被动回复未送达：（http {}, code {:?}）",
             result.http_status,
             result.code
         );
     }
+    ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -972,6 +1002,19 @@ mod tests {
             start_actual: None,
             is_premiere: false,
         }
+    }
+
+    #[test]
+    fn passive_text_delinks_clips_and_refuses_empty() {
+        assert_eq!(passive_text("普通一句话").as_deref(), Some("普通一句话"));
+        let linked = passive_text("看 https://example.com/abc 这个").unwrap();
+        assert!(!linked.contains("://"), "{linked}");
+        assert!(!linked.contains("example.com"), "{linked}");
+        assert_eq!(passive_text("").as_deref(), None);
+        assert_eq!(passive_text("   ").as_deref(), None);
+        let long = passive_text(&"鱼".repeat(900)).unwrap();
+        assert_eq!(long.chars().count(), format::MAX_CHARS);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

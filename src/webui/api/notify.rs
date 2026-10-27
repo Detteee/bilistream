@@ -25,6 +25,10 @@ use std::time::Duration;
 #[path = "notify_forward.rs"]
 pub(crate) mod forwarded;
 
+/// `/api/notify/llm/*`: relay credentials and the assistant's memory.
+#[path = "notify_llm.rs"]
+pub(crate) mod llm_api;
+
 /// Stable code on a 503 that carries none of its own (never a bare 503).
 pub const UNAVAILABLE_CODE: &str = "notify_unavailable";
 
@@ -158,6 +162,20 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     if view["openid_rebind"] == json!(true) {
         view["openid_set"] = json!(false);
     }
+    // The relay slots and the assistant memory. `set` flags only: the
+    // panel never sees a key or a URL, so a screenshot cannot leak one.
+    // Every memory row carries the roster's display name for its group, so the
+    // panel can show which group a row belongs to instead of a bare id.
+    let group_names: std::collections::HashMap<u32, String> = settings
+        .groups
+        .groups
+        .iter()
+        .map(|entry| (entry.local_id, entry.display()))
+        .collect();
+    view["llm"] = json!({
+        "providers": llm_api::providers_view(&settings.llm_providers),
+        "memory": llm_api::memory_view(store, &group_names),
+    });
     Ok(view)
 }
 
@@ -1655,6 +1673,9 @@ pub struct GroupsUpdate {
     pub revision: u64,
     #[serde(default)]
     pub enabled: Vec<GroupToggle>,
+    /// The group assistant ticks. Absent leaves every group as it was.
+    #[serde(default)]
+    pub assistant: Vec<GroupAssistant>,
     /// Optional panel rename; empty or missing leaves it alone, an empty
     /// string clears it back to `群 {local_id}`.
     pub name: Option<GroupNameUpdate>,
@@ -1664,6 +1685,12 @@ pub struct GroupsUpdate {
 pub struct GroupToggle {
     pub local_id: u32,
     pub enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct GroupAssistant {
+    pub local_id: u32,
+    pub assistant: bool,
 }
 
 #[derive(Deserialize)]
@@ -1696,6 +1723,11 @@ pub(crate) async fn update_notify_groups(
         .iter()
         .map(|toggle| (toggle.local_id, toggle.enabled))
         .collect();
+    let assistants: Vec<(u32, bool)> = body
+        .assistant
+        .iter()
+        .map(|toggle| (toggle.local_id, toggle.assistant))
+        .collect();
     let revision = body.revision;
     let rename = body.name.map(|name| {
         (
@@ -1709,8 +1741,11 @@ pub(crate) async fn update_notify_groups(
         notify::groups::save_changes(
             &save_store,
             revision,
-            &toggles,
-            rename,
+            notify::groups::RosterEdit {
+                enabled: &toggles,
+                assistant: &assistants,
+                rename,
+            },
             &save_node,
             crate::storage::now(),
         )
@@ -2421,6 +2456,57 @@ mod tests {
         assert_eq!(view["card_font"]["active"], json!([]));
         assert_eq!(view["card_font"]["emoji"]["id"], "openmoji");
         assert_eq!(view["card_font"]["emoji"]["active"], false);
+    }
+
+    #[test]
+    fn the_settings_view_carries_the_relay_flags_and_never_a_key_or_url() {
+        let (_root, store) = temp_store();
+        store::save_llm_providers(
+            &store,
+            vec![
+                notify::store::LlmProvider::new("https://relay.example.com/v1", "sk-marker-key"),
+                notify::store::LlmProvider::new("", ""),
+            ],
+            None,
+        )
+        .unwrap();
+        let view = settings_view_for_tests(&store).unwrap();
+        let text = view.to_string();
+        assert!(text.contains("\"llm\""), "面板要拿到 llm 视图");
+        assert!(!text.contains("sk-marker-key"), "Key 不能出现在任何响应里");
+        assert!(!text.contains("relay.example.com"), "URL 也不回显");
+        assert_eq!(
+            view["llm"]["providers"][0],
+            json!({"index": 0, "set": true})
+        );
+        assert_eq!(
+            view["llm"]["providers"][1],
+            json!({"index": 1, "set": false})
+        );
+        assert!(view["llm"]["memory"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_settings_view_labels_each_episode_with_its_group() {
+        let (_root, store) = temp_store();
+        notify::groups::discovered(&store, "SAMPLE0GROUP0OPENID0VALUE0", 100, "node-a").unwrap();
+        let roster = notify::groups::load(&store).unwrap();
+        let local_id = roster.groups[0].local_id;
+        notify::llm::memory::save_episodes(
+            &store,
+            &[notify::llm::memory::Episode {
+                local_id,
+                text: "某群\n聊过这个".to_string(),
+                at: 1_700_000_000,
+            }],
+        )
+        .unwrap();
+        let view = settings_view_for_tests(&store).unwrap();
+        let rows = view["llm"]["memory"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["local_id"], local_id);
+        assert_eq!(rows[0]["group"], format!("群 {local_id}"));
+        assert_eq!(rows[0]["at"], 1_700_000_000u64);
     }
 
     #[test]

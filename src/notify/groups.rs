@@ -53,6 +53,10 @@ pub struct GroupEntry {
     pub enabled: bool,
     #[serde(default = "default_active")]
     pub active: bool,
+    /// The group assistant's own tick, on top of `enabled`. Off by default: a
+    /// group that only wants notices never pays for a relay call.
+    #[serde(default)]
+    pub assistant: bool,
     /// `group_name` from the info endpoint or a panel rename. Never secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -68,6 +72,7 @@ impl std::fmt::Debug for GroupEntry {
             .field("present", &self.present)
             .field("enabled", &self.enabled)
             .field("active", &self.active)
+            .field("assistant", &self.assistant)
             .field("name", &self.name)
             .finish()
     }
@@ -94,6 +99,12 @@ impl GroupEntry {
     /// only gate live notices.
     fn queryable(&self) -> Option<(u32, &str)> {
         (self.present && !self.openid.is_empty()).then_some((self.local_id, self.openid.as_str()))
+    }
+
+    /// Where the assistant may answer: a group that asked for notices *and*
+    /// ticked the assistant, and is still reachable.
+    fn assistable(&self) -> Option<(u32, &str)> {
+        self.target().filter(|_| self.assistant)
     }
 }
 
@@ -171,6 +182,7 @@ impl Roster {
                     "enabled": entry.enabled,
                     "present": entry.present,
                     "active": entry.active,
+                    "assistant": entry.assistant,
                     "name": entry.name,
                 })
             })
@@ -204,6 +216,13 @@ impl Roster {
 
     pub fn target_ids(&self) -> Vec<u32> {
         self.targets().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// The group whose assistant may answer this @, if the operator ticked it.
+    pub fn assistant_target(&self, openid: &str) -> Option<(u32, &str)> {
+        self.groups
+            .iter()
+            .find_map(|entry| entry.assistable().filter(|(_, target)| *target == openid))
     }
 
     pub fn openid(&self, local_id: u32) -> Option<&str> {
@@ -292,6 +311,7 @@ pub fn discovered(store: &Store, openid: &str, at: u64, writer: &str) -> io::Res
                     present: true,
                     enabled: false,
                     active: true,
+                    assistant: false,
                     name: None,
                 });
                 id
@@ -471,19 +491,43 @@ pub fn save_enabled(
     writer: &str,
     at: u64,
 ) -> Result<Roster, SaveError> {
-    save_changes(store, revision, enabled, None, writer, at)
+    save_changes(
+        store,
+        revision,
+        RosterEdit {
+            enabled,
+            ..RosterEdit::default()
+        },
+        writer,
+        at,
+    )
+}
+
+/// One panel save: the notice ticks, the assistant ticks and an optional
+/// rename. Grouped in a struct because the two tick lists have the same type
+/// and are easy to swap at a call site.
+#[derive(Default)]
+pub struct RosterEdit<'a> {
+    pub enabled: &'a [(u32, bool)],
+    pub assistant: &'a [(u32, bool)],
+    pub rename: Option<(u32, Option<String>)>,
 }
 
 /// Ticks and an optional rename in one revision-checked transaction.
 pub fn save_changes(
     store: &Store,
     revision: u64,
-    enabled: &[(u32, bool)],
-    rename: Option<(u32, Option<String>)>,
+    edit: RosterEdit<'_>,
     writer: &str,
     at: u64,
 ) -> Result<Roster, SaveError> {
+    let RosterEdit {
+        enabled,
+        assistant,
+        rename,
+    } = edit;
     let enabled: HashMap<u32, bool> = enabled.iter().copied().collect();
+    let assistant: HashMap<u32, bool> = assistant.iter().copied().collect();
     let writer = writer.to_string();
     let saved = store.transaction(move |tx| {
         let mut roster = load_tx(tx)?;
@@ -492,11 +536,12 @@ pub fn save_changes(
                 current: roster.revision,
             }));
         }
-        if !enabled.is_empty()
-            && enabled
-                .iter()
-                .any(|(id, _)| !roster.groups.iter().any(|entry| entry.local_id == *id))
-        {
+        let unknown = |ticks: &HashMap<u32, bool>| {
+            ticks
+                .keys()
+                .any(|id| !roster.groups.iter().any(|entry| entry.local_id == *id))
+        };
+        if unknown(&enabled) || unknown(&assistant) {
             return Err(fail(SaveError::Invalid));
         }
         let mut changed = false;
@@ -504,6 +549,10 @@ pub fn save_changes(
             if let Some(value) = enabled.get(&entry.local_id) {
                 changed |= *value != entry.enabled;
                 entry.enabled = *value;
+            }
+            if let Some(value) = assistant.get(&entry.local_id) {
+                changed |= *value != entry.assistant;
+                entry.assistant = *value;
             }
         }
         if roster.groups.iter().filter(|entry| entry.enabled).count() > MAX_ENABLED_GROUPS {
@@ -585,12 +634,14 @@ pub(crate) fn accept_tx(tx: &mut Transaction<'_>, copy: &GroupCopy) -> io::Resul
             .find(|local| local.local_id == entry.local_id)
         {
             entry.enabled = local_entry.enabled;
+            entry.assistant = local_entry.assistant;
             if entry.name.is_none() {
                 entry.name = local_entry.name.clone();
             }
         } else {
             // New to this node: the group arrives unticked, like any new find.
             entry.enabled = false;
+            entry.assistant = false;
         }
         merged.push(entry);
     }

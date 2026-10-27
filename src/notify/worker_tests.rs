@@ -10,6 +10,9 @@ const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 #[path = "worker_completion_tests.rs"]
 mod completion;
 
+#[path = "worker_llm_tests.rs"]
+mod llm;
+
 struct Temp(std::path::PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -2830,6 +2833,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
             openid: GROUP.into(),
             msg_id: "g-query-1".into(),
             content: "<@!BOTID>/查询".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -2847,6 +2851,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
             openid: GROUP.into(),
             msg_id: "g-hi-1".into(),
             content: "hello".into(),
+            attachment: None,
             at: now + 10,
         })
         .await;
@@ -2884,15 +2889,33 @@ fn group_queries_accept_three_spellings_and_nothing_else() {
 
 #[test]
 fn each_group_gets_its_own_query_budget() {
-    let mut query = GroupQuery::default();
-    assert!(query.allow(1_000));
-    assert!(!query.allow(1_001), "3 s minimum spacing");
-    assert!(query.allow(1_003));
+    let mut query = Budget::default();
+    let allow =
+        |query: &mut Budget, now| query.allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR);
+    assert!(allow(&mut query, 1_000));
+    assert!(!allow(&mut query, 1_001), "3 s minimum spacing");
+    assert!(allow(&mut query, 1_003));
     for step in 1..=18 {
-        assert!(query.allow(1_003 + step * 3));
+        assert!(allow(&mut query, 1_003 + step * 3));
     }
     assert_eq!(query.count, 20);
-    assert!(!query.allow(1_100), "20 per hour");
+    assert!(!allow(&mut query, 1_100), "20 per hour");
     // A new window resets the count.
-    assert!(query.allow(1_003 + 18 * 3 + 3_600));
+    assert!(allow(&mut query, 1_003 + 18 * 3 + 3_600));
+}
+
+#[test]
+fn the_assistant_has_its_own_budget_so_chatter_cannot_eat_a_query() {
+    let mut query = Budget::default();
+    let mut chatter = Budget::default();
+    let at = |budget: &mut Budget, now| budget.allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR);
+    let ask =
+        |budget: &mut Budget, now| budget.allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR);
+    assert!(at(&mut chatter, 1_000));
+    assert!(
+        ask(&mut query, 1_001),
+        "an @ answered one second ago must not block 查询"
+    );
+    assert!(!at(&mut chatter, 1_001), "the assistant still waits 3 s");
+    assert!(at(&mut chatter, 1_003));
 }

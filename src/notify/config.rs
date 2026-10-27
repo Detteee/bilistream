@@ -55,6 +55,8 @@ pub struct NotifyConfig {
     /// 群开播通知关注列表（集群共用）。与 `watch` 独立，不受它约束。
     pub group_watch: WatchConfig,
     pub qq: QqNotifyConfig,
+    /// 群助手（第三方中转）。默认关，`enabled` 为 false 时整支不存在。
+    pub llm: LlmConfig,
 }
 
 impl Default for NotifyConfig {
@@ -77,6 +79,7 @@ impl Default for NotifyConfig {
             watch: WatchConfig::default(),
             group_watch: WatchConfig::default(),
             qq: QqNotifyConfig::default(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -141,6 +144,251 @@ impl QqNotifyConfig {
     }
 }
 
+/// 群助手 (design §llm). Every switch is here so one record decides what the
+/// helper may do; `enabled` is the master switch and defaults off.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    /// Distil finished turns into episodic memory in the background.
+    pub episodic: bool,
+    /// Keep a salted per-member key (never an openid) for recall.
+    pub members: bool,
+    /// Answer group chatter that does not @ the bot. Needs the group admin to
+    /// widen the bot's message range first; off by default.
+    pub auto: bool,
+    /// Answer the bound admin's private chatter.
+    pub direct: bool,
+    /// Inject the `knowledge.md` channel lines that matched.
+    pub knowledge: bool,
+    /// Let the model pick a sticker by name.
+    pub stickers: bool,
+    /// Selected model id. Empty means the first model of the first catalog.
+    pub model: String,
+    /// Operator-written pins, injected into every turn.
+    pub pins: Vec<String>,
+    /// One entry per relay, in the same order as the sealed providers.
+    pub catalogs: Vec<Catalog>,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            episodic: true,
+            members: true,
+            auto: false,
+            direct: true,
+            knowledge: true,
+            stickers: true,
+            model: String::new(),
+            pins: Vec::new(),
+            catalogs: Vec::new(),
+        }
+    }
+}
+
+impl LlmConfig {
+    /// The selected model, or the first one when the selection is stale.
+    /// `None` only when no catalog holds a model at all.
+    pub fn selected(&self) -> Option<(&Catalog, &LlmModel)> {
+        let mut first = None;
+        for catalog in &self.catalogs {
+            for model in &catalog.models {
+                if model.id == self.model {
+                    return Some((catalog, model));
+                }
+                first.get_or_insert((catalog, model));
+            }
+        }
+        first
+    }
+}
+
+/// One relay. `protocol` / `auth` / `thinking_format` describe how to talk to
+/// it; none of them is a secret, so all three are echoed to the panel.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Catalog {
+    pub display_name: String,
+    pub protocol: Protocol,
+    pub auth: Auth,
+    pub thinking_format: ThinkingFormat,
+    pub models: Vec<LlmModel>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LlmModel {
+    /// The id sent on the wire (`gpt-4o-mini`, `deepseek-flash`, ...).
+    pub id: String,
+    /// What the panel shows; falls back to `id`.
+    pub name: String,
+    pub vision: bool,
+    /// 0 = unknown; nothing enforces it, it only bounds what we send.
+    pub context_window: u32,
+    /// Sent as `max_tokens` / `max_output_tokens`.
+    pub max_tokens: u32,
+    /// Selected effort id; empty means the first one.
+    pub reasoning: String,
+    pub efforts: Vec<Effort>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct Effort {
+    pub id: String,
+    pub kind: EffortKind,
+}
+
+/// Three semantics, not one string: `off` sends no reasoning field, `level`
+/// sends a named effort, `budget` sends an Anthropic token budget. Struct
+/// variants keep the tag usable by serde's internally-tagged form.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EffortKind {
+    #[default]
+    Off,
+    Level {
+        value: String,
+    },
+    Budget {
+        value: u32,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+    AnthropicMessages,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Auth {
+    #[default]
+    Auto,
+    Bearer,
+    XApiKey,
+}
+
+/// Which dialect the relay speaks for the reasoning switch (see
+/// `research/deepseek-official.md`): the official API enables thinking by
+/// default and only honours `{"thinking":{"type":"disabled"}}`, while plain
+/// OpenAI relays know only `reasoning_effort`. `Auto` picks by protocol and
+/// host.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingFormat {
+    #[default]
+    Auto,
+    Openai,
+    Deepseek,
+    Anthropic,
+}
+
+impl ThinkingFormat {
+    /// The dialect actually used: `Auto` resolves to the one the endpoint
+    /// speaks, so `complete.rs` never branches on `Auto` itself.
+    pub fn resolved(self, protocol: Protocol, base_url: &str) -> Self {
+        match self {
+            Self::Auto => match protocol {
+                Protocol::AnthropicMessages => Self::Anthropic,
+                _ if is_deepseek(base_url) => Self::Deepseek,
+                _ => Self::Openai,
+            },
+            explicit => explicit,
+        }
+    }
+}
+
+fn is_deepseek(base_url: &str) -> bool {
+    reqwest::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        .is_some_and(|host| host == "api.deepseek.com")
+}
+
+/// Upper bounds the panel shares. Kept next to `validate` so one edit changes
+/// both the check and the message.
+pub const LLM_MAX_CATALOGS: usize = 3;
+pub const LLM_MAX_MODELS: usize = 8;
+pub const LLM_MAX_EFFORTS: usize = 8;
+pub const LLM_MAX_PINS: usize = 8;
+pub const LLM_MAX_PIN_BYTES: usize = 2048;
+
+fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    if llm.catalogs.len() > LLM_MAX_CATALOGS {
+        return Err(format!("最多 {LLM_MAX_CATALOGS} 条中转"));
+    }
+    if llm.pins.len() > LLM_MAX_PINS {
+        return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
+    }
+    let pins: usize = llm.pins.iter().map(|pin| pin.len()).sum();
+    if pins > LLM_MAX_PIN_BYTES {
+        return Err(format!("置顶合计不能超过 {LLM_MAX_PIN_BYTES} 字节"));
+    }
+    if llm.pins.iter().any(|pin| pin.trim().is_empty()) {
+        return Err("置顶不能是空行".to_string());
+    }
+    for (index, catalog) in llm.catalogs.iter().enumerate() {
+        let name = catalog.display_name.trim();
+        if name.chars().count() > 120 {
+            return Err(format!("第 {} 条中转的名称过长", index + 1));
+        }
+        if catalog.models.len() > LLM_MAX_MODELS {
+            return Err(format!(
+                "第 {} 条中转最多 {LLM_MAX_MODELS} 个模型",
+                index + 1
+            ));
+        }
+        for model in &catalog.models {
+            if model.id.trim().is_empty() || model.id.chars().count() > 120 {
+                return Err(format!("第 {} 条中转有模型 id 为空或过长", index + 1));
+            }
+            if model.name.chars().count() > 120 {
+                return Err(format!(
+                    "模型 {} 的名称过长",
+                    crate::logging::safe_text(&model.id, 40)
+                ));
+            }
+            if model.max_tokens == 0 || model.max_tokens > 1_000_000 {
+                return Err(format!(
+                    "模型 {} 的输出上限应为 1–1000000",
+                    crate::logging::safe_text(&model.id, 40)
+                ));
+            }
+            // 0 means "unknown"; a stated window must be plausible.
+            if model.context_window != 0 && !(1024..=2_000_000).contains(&model.context_window) {
+                return Err(format!(
+                    "模型 {} 的上下文窗口应为 1024–2000000",
+                    crate::logging::safe_text(&model.id, 40)
+                ));
+            }
+            if model.efforts.len() > LLM_MAX_EFFORTS {
+                return Err(format!(
+                    "模型 {} 最多 {LLM_MAX_EFFORTS} 个思考档",
+                    crate::logging::safe_text(&model.id, 40)
+                ));
+            }
+            for effort in &model.efforts {
+                if effort.id.trim().is_empty() || effort.id.chars().count() > 32 {
+                    return Err("思考档名称应为 1–32 字".to_string());
+                }
+                if let EffortKind::Level { value } = &effort.kind {
+                    if value.trim().is_empty() || value.chars().count() > 32 {
+                        return Err("思考档取值应为 1–32 字".to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Server-side validation; the ranges match the WebUI (frontend spec §10).
 pub fn validate(cfg: &NotifyConfig) -> Result<(), String> {
     let app_id = cfg.qq.app_id.trim();
@@ -196,6 +444,7 @@ pub fn validate(cfg: &NotifyConfig) -> Result<(), String> {
             ));
         }
     }
+    validate_llm(&cfg.llm)?;
     Ok(())
 }
 
@@ -234,9 +483,173 @@ pub fn endpoint_allowed(url: &str) -> bool {
     }
 }
 
+/// Third-party relays get the operator's own key, so the URL is checked
+/// separately from `endpoint_allowed` (which is QQ-only). https anywhere, plus
+/// plain http only to an exact loopback host for the test mocks. No userinfo:
+/// `https://user:pass@host` would put a second credential in the URL.
+pub fn llm_base_url_allowed(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    // A query or fragment is never meaningful for a base URL and could carry
+    // a key by accident.
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(host, "127.0.0.1" | "localhost" | "[::1]"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_base_urls_are_https_or_loopback_and_never_carry_userinfo() {
+        for good in [
+            "https://api.deepseek.com",
+            "https://relay.example.com/v1",
+            "https://relay.example.com/v1/chat/completions",
+            "http://127.0.0.1:8080",
+            "http://localhost:9/v1",
+        ] {
+            assert!(llm_base_url_allowed(good), "{good}");
+        }
+        for bad in [
+            "http://relay.example.com/v1",
+            "https://user:pass@relay.example.com",
+            "https://user@relay.example.com",
+            "https://relay.example.com/v1?key=sk-1",
+            "ftp://relay.example.com",
+            "relay.example.com/v1",
+            "",
+        ] {
+            assert!(!llm_base_url_allowed(bad), "{bad}");
+        }
+    }
+
+    fn catalog(id: &str, max_tokens: u32) -> Catalog {
+        Catalog {
+            display_name: "中转".into(),
+            models: vec![LlmModel {
+                id: id.into(),
+                max_tokens,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn llm_config_defaults_to_off_and_a_stale_selection_falls_back() {
+        assert!(!LlmConfig::default().enabled, "助手默认关");
+        assert!(LlmConfig::default().selected().is_none());
+
+        let mut llm = LlmConfig {
+            model: "gone".into(),
+            catalogs: vec![catalog("a", 4096), catalog("b", 8192)],
+            ..Default::default()
+        };
+        let (_, model) = llm.selected().expect("第一条被当成回落");
+        assert_eq!(model.id, "a");
+
+        llm.model = "b".into();
+        let (_, model) = llm.selected().unwrap();
+        assert_eq!(model.id, "b");
+
+        let cfg = NotifyConfig {
+            llm,
+            ..Default::default()
+        };
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn llm_validation_bounds_catalogs_models_and_pins() {
+        let too_many = LlmConfig {
+            catalogs: (0..4).map(|i| catalog(&format!("m{i}"), 4096)).collect(),
+            ..Default::default()
+        };
+        assert!(validate_llm(&too_many).is_err());
+
+        let mut cfg = NotifyConfig::default();
+        cfg.llm.catalogs = vec![Catalog {
+            display_name: "中转".into(),
+            models: (0..9)
+                .map(|i| LlmModel {
+                    id: format!("m{i}"),
+                    max_tokens: 4096,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }];
+        assert!(validate(&cfg).is_err(), "每条中转最多八个模型");
+
+        cfg.llm.catalogs = vec![catalog("m", 0)];
+        assert!(validate(&cfg).is_err(), "输出上限必须有值");
+
+        cfg.llm.catalogs = vec![catalog("m", 4096)];
+        cfg.llm.pins = vec!["规则".into()];
+        assert!(validate(&cfg).is_ok());
+        cfg.llm.pins = (0..9).map(|i| format!("规则{i}")).collect();
+        assert!(validate(&cfg).is_err(), "置顶最多八条");
+        cfg.llm.pins = vec!["  ".into()];
+        assert!(validate(&cfg).is_err(), "空置顶没有意义");
+    }
+
+    #[test]
+    fn thinking_format_auto_resolves_to_the_endpoint_dialect() {
+        use Protocol::*;
+        let cases = [
+            (
+                ChatCompletions,
+                "https://api.deepseek.com",
+                ThinkingFormat::Deepseek,
+            ),
+            (
+                ChatCompletions,
+                "https://relay.example.com/v1",
+                ThinkingFormat::Openai,
+            ),
+            (
+                Responses,
+                "https://api.deepseek.com",
+                ThinkingFormat::Deepseek,
+            ),
+            (
+                AnthropicMessages,
+                "https://api.deepseek.com/anthropic",
+                ThinkingFormat::Anthropic,
+            ),
+            (
+                AnthropicMessages,
+                "https://relay.example.com",
+                ThinkingFormat::Anthropic,
+            ),
+        ];
+        for (protocol, base, expected) in cases {
+            assert_eq!(
+                ThinkingFormat::Auto.resolved(protocol, base),
+                expected,
+                "{base}"
+            );
+        }
+        assert_eq!(
+            ThinkingFormat::Openai.resolved(ChatCompletions, "https://api.deepseek.com"),
+            ThinkingFormat::Openai,
+            "显式选择不被 host 覆盖"
+        );
+    }
 
     #[test]
     fn qq_config_debug_hides_the_appid_and_proxy_userinfo() {

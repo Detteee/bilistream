@@ -558,6 +558,11 @@ fn decorate_tail(lines: Vec<String>, markdown: bool) -> Vec<String> {
     }
 }
 
+/** Cut `text` to at most `max` characters, ending in `…` when it was longer. */
+pub(crate) fn clip(text: &str, max: usize) -> String {
+    truncate_chars(text, max)
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();

@@ -58,6 +58,7 @@ pub use cluster_membership::*;
 pub use config::*;
 pub use crop::*;
 pub use manage::*;
+pub(crate) use notify::llm_api::{delete_llm_memory, update_llm_relays};
 pub use notify::{get_notify, notify_status};
 pub(crate) use notify::{
     notify_bind, notify_cancel_bind, notify_test, notify_unbind, peer_credentials_save,
