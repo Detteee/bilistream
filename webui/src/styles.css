@@ -4968,6 +4968,78 @@ html.light-theme .analytics {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* 表情包图库：缩略图按名字分组；固定方块 + cover，避免不同尺寸把网格撑开。 */
+.notify-settings .notify-llm-sticker-groups {
+  display: grid;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-sticker-group {
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.notify-settings .notify-llm-sticker-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-sticker-group-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 72px);
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.notify-settings .notify-llm-sticker-tile {
+  position: relative;
+  flex: 0 0 auto;
+}
+.notify-settings .notify-llm-sticker-thumb {
+  display: block;
+  width: 72px;
+  height: 72px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  object-fit: cover;
+}
+.notify-settings .notify-llm-sticker-delete {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  padding: 0 4px;
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--surface-1) 88%, transparent);
+  color: var(--danger);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.notify-settings .notify-llm-sticker-upload {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-sticker-upload input[type="text"] {
+  flex: 0 1 12rem;
+  min-width: 0;
+}
+.notify-settings .notify-llm-sticker-upload input[type="file"] {
+  flex: 1 1 16rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .notify-settings .notify-llm-persona-default-row {
   display: flex;
   align-items: center;

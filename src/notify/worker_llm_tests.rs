@@ -1103,3 +1103,76 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
         "没有档案就不该有这一节：{sent}"
     );
 }
+
+/// 最小可用的 PNG 头：图库只嗅探格式，不解码像素。
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-synthetic";
+
+#[tokio::test]
+async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    // 第一次是上传（要 file_info），第二次才是发消息。
+    mock.script([
+        (200, json!({"file_info": "FI-STICKER"})),
+        (200, json!({"id": "msg-sticker"})),
+    ]);
+    let relay = Relay::start([(200, answer("今天也辛苦啦 [[sticker:开心]]"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    crate::notify::stickers::add(&store, "开心", PNG).unwrap();
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 说点什么", "g-sticker-1", now))
+        .await;
+    let messages = wait_messages(&mock, 2).await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages[0].1.get("file_info").is_none(),
+        "第一条应该是上传，不是消息：{:?}",
+        messages[0].1
+    );
+    assert_eq!(messages[1].1["msg_type"], 7, "表情包走 media 通道");
+    assert_eq!(
+        messages[1].1["content"], "今天也辛苦啦",
+        "标记要剥掉，caption 是剩下的正文"
+    );
+    assert_eq!(messages[1].1["msg_id"], "g-sticker-1");
+
+    // 提示词里要有名字，模型才知道能用。
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(body.contains("【可用表情】"), "{body}");
+    assert!(body.contains("开心"), "{body}");
+    // 记忆里存的是群里看到的那句话，不带标记。
+    assert_eq!(
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Group(1), now),
+        vec![("<@!BOTID> 说点什么".to_string(), "今天也辛苦啦".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_sticker_name_is_sent_as_plain_text() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("嗨 [[sticker:不存在]]"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    crate::notify::stickers::add(&store, "开心", PNG).unwrap();
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "g-sticker-2", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].1["msg_type"], 0);
+    assert_eq!(messages[0].1["content"], "嗨");
+}

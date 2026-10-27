@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::notify::config::LlmConfig;
 use crate::notify::group_send;
+use crate::notify::stickers;
 use crate::notify::store::LlmProvider;
 use crate::storage::Store;
 
@@ -360,6 +361,51 @@ pub(crate) struct Job {
     pub(crate) now: u64,
 }
 
+/// 去掉正文末尾的表情包标记，返回「要发的文本」与「要发的表情名」。
+///
+/// 标记是 `[[sticker:名字]]`，一条只认一个（取最后一个合法的）。其余写法不合法
+/// 的一律当普通文本：名字为空、太长、带换行或方括号、根本没闭合。模型写出不
+/// 存在的名字也走这条路 —— 名字只用来在清单里查，查不到就等于没写。
+pub(crate) fn split_sticker(raw: &str) -> (String, Option<String>) {
+    const OPEN: &str = "[[sticker:";
+    let mut text = raw.to_string();
+    let mut name: Option<String> = None;
+    while let Some(start) = text.rfind(OPEN) {
+        let tail = text[start + OPEN.len()..].to_string();
+        let Some(end) = tail.find("]]") else { break };
+        let candidate = tail[..end].trim().to_string();
+        let after = tail[end + 2..].to_string();
+        let usable = !candidate.is_empty()
+            && candidate.chars().count() <= crate::notify::stickers::MAX_NAME_CHARS
+            && !candidate.contains(['[', ']', '\n', '\r']);
+        if name.is_none() && usable {
+            name = Some(candidate);
+        }
+        text = format!("{}{}", &text[..start], after);
+    }
+    (text.trim().to_string(), name)
+}
+
+/// 发一条带表情的被动回复；标记找不到图或 QQ 拒收都返回 `None`，让调用方
+/// 退回纯文本。
+async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send::Outcome> {
+    if !job.stickers.iter().any(|offered| offered == name) {
+        return None;
+    }
+    let item = stickers::by_name(&job.store, name)?;
+    let (bytes, _) = stickers::read(&job.store, &item.file)?;
+    let outcome = group_send::reply_sticker(
+        &job.sender,
+        &job.openid,
+        &job.msg_id,
+        caption,
+        &item.file,
+        &bytes,
+    )
+    .await;
+    outcome.sent.then_some(outcome)
+}
+
 /// Answer one message, or say one short line and stop.
 ///
 /// Every step degrades to "less context" rather than "no reply": a dead
@@ -417,7 +463,17 @@ pub(crate) async fn run(job: Job) {
             return;
         }
     };
-    let outcome = send(&job, &text).await;
+    // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
+    let (text, sticker) = split_sticker(&text);
+    let outcome = match sticker.as_deref() {
+        Some(name) if matches!(scope, memory::Scope::Group(_)) => {
+            match send_sticker(&job, &text, name).await {
+                Some(outcome) => outcome,
+                None => send(&job, &text).await,
+            }
+        }
+        _ => send(&job, &text).await,
+    };
     if !outcome.sent {
         // The relay answered but QQ refused the message: the group never saw
         // this turn, so remembering it would teach the next reply from a reply
@@ -724,5 +780,46 @@ impl std::fmt::Debug for Image {
             .field("media_type", &self.media_type)
             .field("bytes", &(self.base64.len() * 3 / 4))
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod split_sticker_tests {
+    use super::split_sticker;
+
+    #[test]
+    fn a_trailing_marker_is_removed_and_returned() {
+        let (text, name) = split_sticker("今天下班啦 [[sticker:开心]]");
+        assert_eq!(text, "今天下班啦");
+        assert_eq!(name.as_deref(), Some("开心"));
+    }
+
+    #[test]
+    fn a_marker_that_never_closes_is_left_alone() {
+        let (text, name) = split_sticker("看这个 [[sticker:开心");
+        assert_eq!(text, "看这个 [[sticker:开心");
+        assert!(name.is_none());
+    }
+
+    #[test]
+    fn an_empty_or_oversized_name_is_not_a_sticker() {
+        assert!(split_sticker("好 [[sticker:]]").1.is_none());
+        let long = "一".repeat(crate::notify::stickers::MAX_NAME_CHARS + 1);
+        assert!(split_sticker(&format!("好 [[sticker:{long}]]")).1.is_none());
+        assert!(split_sticker("好 [[sticker:a\nb]]").1.is_none());
+    }
+
+    #[test]
+    fn only_one_marker_is_honoured_but_all_are_stripped() {
+        let (text, name) = split_sticker("[[sticker:开心]]正文[[sticker:无语]]");
+        assert_eq!(text, "正文");
+        assert_eq!(name.as_deref(), Some("无语"));
+    }
+
+    #[test]
+    fn plain_text_is_untouched() {
+        let (text, name) = split_sticker("  hi  ");
+        assert_eq!(text, "hi");
+        assert!(name.is_none());
     }
 }

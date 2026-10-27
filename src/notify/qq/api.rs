@@ -231,6 +231,38 @@ pub async fn send_group_image(
     .await
 }
 
+/// [`send_group_image`], plus the id QQ gave the message it accepted.
+pub async fn send_group_image_tracked(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    file_info: &str,
+    message: &GroupMessage<'_>,
+) -> (ApiResult, Option<String>) {
+    let reply = post_group_reply(
+        http,
+        api_base,
+        token,
+        group_openid,
+        &group_media_body(file_info, message),
+    )
+    .await;
+    let id = reply
+        .result
+        .ok
+        .then(|| {
+            reply
+                .body
+                .get("id")
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+    (reply.result, id)
+}
+
 async fn post_group(
     http: &reqwest::Client,
     api_base: &str,

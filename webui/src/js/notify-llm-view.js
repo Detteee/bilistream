@@ -37,9 +37,9 @@ export const THINKING_LABELS = {
 
 // 六个子开关，全部随 PUT /api/notify 的 config.llm 一起提交。
 //
-// `pending: true` 的开关本任务还没接线（对应 design 的后续步骤），渲染成
-// 只读并在说明里讲明，避免 admin 以为打开它就有效果。它们仍然带着 GET 读到的
-// 原值提交，因为 `config.llm` 是整块 merge-patch 的。
+// 标了 `pending: true` 的开关会渲染成只读，并在说明里讲明，避免 admin 以为
+// 打开它就有效果；它们仍然带着 GET 读到的原值提交，因为 `config.llm` 是整块
+// merge-patch 的。
 export const LLM_SWITCHES = [
   {
     key: 'episodic',
@@ -69,8 +69,7 @@ export const LLM_SWITCHES = [
   {
     key: 'stickers',
     label: '表情包',
-    pending: true,
-    help: '未实现（后续任务）。计划：允许机器人在回复里按名字发表情包。',
+    help: '图库为空时等于关；关了之后提示词里不出现名字，也不会发图。',
   },
 ];
 
@@ -203,6 +202,14 @@ export const IDS = {
   memberCount: 'notify-llm-member-count',
   memberEmpty: 'notify-llm-member-empty',
   memberError: 'notify-llm-member-error',
+  stickerGroups: 'notify-llm-sticker-groups',
+  stickerCount: 'notify-llm-sticker-count',
+  stickerEmpty: 'notify-llm-sticker-empty',
+  stickerUpload: 'notify-llm-sticker-upload',
+  stickerName: 'notify-llm-sticker-name',
+  stickerFile: 'notify-llm-sticker-file',
+  stickerAdd: 'notify-llm-sticker-add',
+  stickerError: 'notify-llm-sticker-error',
   personaDefault: 'notify-llm-persona-default',
   personaList: 'notify-llm-persona-list',
   personaCount: 'notify-llm-persona-count',
@@ -367,6 +374,7 @@ export function llmView(data) {
       providers: [],
       memory: [],
       memberProfiles: [],
+      stickerItems: [],
       model: '',
       pins: [],
       personas: normalizePersonas(null),
@@ -397,6 +405,7 @@ export function llmView(data) {
     providers,
     memory: normalizeMemory(root.llm?.memory),
     memberProfiles: normalizeMemberProfiles(root.llm?.members),
+    stickerItems: normalizeStickers(root.llm?.stickers),
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
@@ -665,6 +674,77 @@ export function memberGroups(members) {
 
 export function memberDeletePath(localId, key) {
   return `/api/notify/llm/members?local_id=${encodeURIComponent(localId)}&key=${encodeURIComponent(key)}`;
+}
+
+// ---------- 表情包：纯函数 ----------
+
+// GET 的 llm.stickers 形如 { items: [{ name, file, bytes, at }] }。
+// file 是不透明句柄，只用于拼预览 / 删除 URL；空名字或空句柄直接丢掉。
+function normalizeStickers(stickers) {
+  const items = Array.isArray(stickers)
+    ? stickers
+    : (Array.isArray(stickers?.items) ? stickers.items : []);
+  return items.flatMap(item => {
+    const raw = item && typeof item === 'object' ? item : {};
+    const name = String(raw.name ?? '').trim();
+    const file = String(raw.file ?? '').trim();
+    if (!name || !file) return [];
+    return [{
+      name,
+      file,
+      bytes: intOr(raw.bytes, 0),
+      at: intOr(raw.at, 0),
+    }];
+  });
+}
+
+// 同名多张合成一组；组间按名字第一次出现的顺序，重拉面板后位置不跳。
+export function stickerGroups(items) {
+  const groups = new Map();
+  for (const item of normalizeStickers(items)) {
+    if (!groups.has(item.name)) groups.set(item.name, []);
+    groups.get(item.name).push(item);
+  }
+  return [...groups.entries()].map(([name, list]) => ({ name, items: list }));
+}
+
+export function stickerUploadPath(name) {
+  return `/api/notify/llm/stickers?name=${encodeURIComponent(String(name ?? '').trim())}`;
+}
+
+export function stickerPreviewPath(file) {
+  return `/api/notify/llm/stickers/${encodeURIComponent(String(file ?? ''))}`;
+}
+
+// 预览与删除是同一个资源路径，只是方法不同。
+export function stickerDeletePath(file) {
+  return stickerPreviewPath(file);
+}
+
+const STICKER_ERROR_MESSAGES = {
+  unsupported_type: '只收 jpeg/png/gif/webp 图片。',
+  too_large: '单张不能超过 1 MiB。',
+  gallery_full: '图库最多 50 张，先删掉几张再传。',
+  gallery_total: '图库总量不能超过 20 MiB，先删掉几张再传。',
+  invalid_name: '名字要 1–12 个字，且不能带控制字符。',
+};
+
+export function stickerErrorMessage(error) {
+  const body = error?.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  const code = data.code || body.code || error?.code;
+  if (code && STICKER_ERROR_MESSAGES[code]) return STICKER_ERROR_MESSAGES[code];
+  const message = body.message || data.message || error?.message;
+  return message ? String(message) : '上传失败，请稍后重试。';
+}
+
+// 选文件后用文件名兜底：去掉最后一个扩展名、去掉控制字符、按字符截 12 个。
+export function stickerNameFromFile(fileName) {
+  const raw = String(fileName ?? '').trim();
+  const dot = raw.lastIndexOf('.');
+  const stem = dot > 0 ? raw.slice(0, dot) : raw;
+  const clean = stem.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  return Array.from(clean).slice(0, 12).join('');
 }
 
 // ---------- 人格卡：纯函数 ----------

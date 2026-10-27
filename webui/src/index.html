@@ -2845,6 +2845,22 @@
                 </div>
               </section>
 
+              <section class="notify-section" id="notify-llm-stickers" aria-labelledby="notify-llm-sticker-title">
+                <h3 class="subsection-title" id="notify-llm-sticker-title">
+                  <span>表情包</span>
+                  <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个名字 · 0 张</span>
+                </h3>
+                <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。模型只拿到名字，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>。</p>
+                <div class="notify-llm-sticker-groups" id="notify-llm-sticker-groups"></div>
+                <p class="settings-help-text notify-watch-empty" id="notify-llm-sticker-empty">还没有表情包。</p>
+                <div class="notify-llm-sticker-upload" id="notify-llm-sticker-upload">
+                  <input type="text" id="notify-llm-sticker-name" maxlength="12" placeholder="名字，≤12 字" autocomplete="off" spellcheck="false" aria-label="表情包名字">
+                  <input type="file" id="notify-llm-sticker-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情包图片">
+                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-sticker-add">上传</button>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-llm-sticker-error" role="alert" hidden></small>
+              </section>
+
               <div class="notify-llm-actions notify-llm-save">
                 <button type="button" class="btn-primary" id="notify-llm-save-config">保存群助手设置</button>
                 <p class="settings-help-text notify-dirty" id="notify-llm-config-dirty" hidden>有未保存的更改</p>

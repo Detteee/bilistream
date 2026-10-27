@@ -27,6 +27,7 @@ pub mod policy;
 pub mod qq;
 pub mod readiness;
 pub mod sink;
+pub mod stickers;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_support;

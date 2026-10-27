@@ -2014,7 +2014,7 @@ impl Worker {
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
-            stickers: Vec::new(),
+            stickers: self.sticker_names(),
             now,
         };
         tokio::spawn(super::llm::run(job));
@@ -2027,6 +2027,17 @@ impl Worker {
     /// thing and never reach this branch. Three gates stay here: the panel's
     /// `admin 私聊` switch, a ready relay, and a budget of its own, so a
     /// private conversation can never eat the window a group `@` needs.
+    /// The sticker names the model may use this turn. Empty when the switch is
+    /// off or the gallery is empty, which is also what keeps the prompt's
+    /// sticker section out of the text.
+    fn sticker_names(&self) -> Vec<String> {
+        if self.cfg.llm.stickers {
+            super::stickers::names(&self.store)
+        } else {
+            Vec::new()
+        }
+    }
+
     fn answer_private_chat(&mut self, openid: &str, msg_id: &str, content: &str, now: u64) {
         if !self.cfg.llm.direct {
             return;
@@ -2092,7 +2103,7 @@ impl Worker {
             // non-group scope, so this switch only saves the work.
             episodic: false,
             knowledge: self.cfg.llm.knowledge,
-            stickers: Vec::new(),
+            stickers: self.sticker_names(),
             now,
         };
         tokio::spawn(super::llm::run(job));

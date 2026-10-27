@@ -2,11 +2,11 @@
 // （配置走 PUT /api/notify，提供商与密钥走 PUT /api/notify/llm/providers，
 // 人格卡走 PUT /api/notify/llm/personas），而且 API 密钥是 write-only ——
 // 前端永不回填、永不显示、永不记录。
-import { deleteJson, putJson } from './api.js';
+import { deleteJson, fetchWithWebUiAuth, putJson, readJsonApiResponse } from './api.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
 // 公开面不变：纯函数仍从 notify-llm.js 导出，测试与其它模块不用改。
 export * from './notify-llm-view.js';
@@ -46,6 +46,18 @@ function setPersonaControls(disabled) {
   }
   if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
     for (const button of document.querySelectorAll('.notify-llm-persona-edit, .notify-llm-persona-default-action, .notify-llm-persona-delete')) {
+      button.disabled = disabled;
+    }
+  }
+}
+
+function setStickerControls(disabled) {
+  const els = elements();
+  for (const key of ['stickerName', 'stickerFile', 'stickerAdd']) {
+    if (els[key]) els[key].disabled = disabled;
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const button of document.querySelectorAll('.notify-llm-sticker-delete')) {
       button.disabled = disabled;
     }
   }
@@ -726,6 +738,64 @@ export function renderMembersInto(doc, els, members, disabled = false) {
   setText(els.memberCount, `${groups.length} 个群 · ${list.length} 人`);
 }
 
+// 表情包图库：GET 只带名字与不透明句柄，缩略图走同源 GET，不把字节塞进 JSON。
+// 同名多张归到一组；每一组的计数是「名字下有几张」，不是去重后的名字数。
+export function renderStickersInto(doc, els, items, disabled = false) {
+  if (!els?.stickerGroups) return;
+  const groups = stickerGroups(items);
+  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  els.stickerGroups.replaceChildren(...groups.map(group => {
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-sticker-group';
+    card.dataset.name = group.name;
+    card.setAttribute('data-name', group.name);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-sticker-head';
+    const title = doc.createElement('span');
+    title.className = 'notify-llm-sticker-group-title';
+    title.textContent = group.name;
+    const count = doc.createElement('span');
+    count.className = 'cluster-badge';
+    count.textContent = `${group.items.length} 张`;
+    head.append(title, count);
+
+    const grid = doc.createElement('div');
+    grid.className = 'notify-llm-sticker-grid';
+    grid.replaceChildren(...group.items.map(item => {
+      const tile = doc.createElement('div');
+      tile.className = 'notify-llm-sticker-tile';
+
+      const image = doc.createElement('img');
+      image.className = 'notify-llm-sticker-thumb';
+      image.src = stickerPreviewPath(item.file);
+      image.alt = item.name;
+      image.loading = 'lazy';
+      image.decoding = 'async';
+
+      const remove = doc.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-ghost compact-btn btn-danger notify-llm-sticker-delete';
+      remove.textContent = '删除';
+      remove.title = `删除表情包「${item.name}」`;
+      remove.disabled = disabled;
+      remove.setAttribute('data-file', item.file);
+      remove.setAttribute('aria-label', `删除表情包「${item.name}」`);
+      remove.addEventListener('click', () => deleteSticker(item.file, item.name));
+
+      tile.append(image, remove);
+      return tile;
+    }));
+    card.append(head, grid);
+    return card;
+  }));
+  setHidden(els.stickerEmpty, groups.length > 0);
+  setText(els.stickerCount, `${groups.length} 个名字 · ${total} 张`);
+  for (const key of ['stickerName', 'stickerFile', 'stickerAdd']) {
+    if (els[key]) els[key].disabled = disabled;
+  }
+}
+
 function personaEditorTitle(personas) {
   if (!personaEditor.open || !personaEditor.id) return '新建人格卡';
   const card = (personas?.cards || []).find(item => item.id === personaEditor.id);
@@ -864,6 +934,7 @@ export function renderLlmInto(doc, els, current, options = {}) {
   updatePinsCount(els);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
+  renderStickersInto(doc, els, current?.stickerItems || [], disabled);
   renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
   if (els.saveConfig) els.saveConfig.disabled = disabled || editingProvider !== null;
   if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
@@ -1071,6 +1142,7 @@ function setBusy(next) {
   if (els.saveConfig) els.saveConfig.disabled = next || !view?.ready || editingProvider !== null;
   if (els.providerAdd) els.providerAdd.disabled = next || !view?.ready || editingProvider !== null;
   setPersonaControls(next || !view?.ready);
+  setStickerControls(next || !view?.ready);
 }
 
 async function saveConfig() {
@@ -1254,6 +1326,72 @@ async function deleteMember(localId, key, label) {
   } catch (error) {
     setBusy(false);
     showError(els.memberError, memberDeleteErrorMessage(error));
+  }
+}
+
+// ---------- 表情包：交互 ----------
+
+// 上传不是 JSON：body 直接是图片字节，Content-Type 跟着文件类型走。
+// 失败时服务端会给稳定的 code，错误行优先翻成固定文案，避免只看到浏览器原文。
+async function uploadSticker() {
+  if (busy || !view?.ready) return;
+  const els = elements();
+  hideError(els.stickerError);
+  const name = String(els.stickerName?.value ?? '').trim();
+  const file = els.stickerFile?.files?.[0] || null;
+  if (!name) {
+    showError(els.stickerError, '先给表情包起个名字。');
+    els.stickerName?.focus?.();
+    return;
+  }
+  if (Array.from(name).length > 12) {
+    showError(els.stickerError, '名字最多 12 个字。');
+    return;
+  }
+  if (!file) {
+    showError(els.stickerError, '先选一张图片。');
+    return;
+  }
+  busy = true;
+  setBusy(true);
+  try {
+    const result = await fetchWithWebUiAuth(
+      stickerUploadPath(name),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
+      },
+      readJsonApiResponse,
+    );
+    if (!result?.data?.sticker?.file) throw new Error('服务器没有返回表情包信息。');
+    if (els.stickerName) els.stickerName.value = '';
+    if (els.stickerFile) els.stickerFile.value = '';
+    showNotification('表情包已上传', 'success');
+    setBusy(false);
+    await reloadPanel();
+  } catch (error) {
+    setBusy(false);
+    showError(els.stickerError, stickerErrorMessage(error));
+  }
+}
+
+async function deleteSticker(file, name) {
+  if (busy || !view?.ready) return;
+  const els = elements();
+  hideError(els.stickerError);
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(`删除表情包「${name || '未命名'}」？`)) return;
+  busy = true;
+  setBusy(true);
+  try {
+    await deleteJson(stickerDeletePath(file));
+    showNotification('表情包已删除', 'success');
+    setBusy(false);
+    await reloadPanel();
+  } catch (error) {
+    setBusy(false);
+    showError(els.stickerError, stickerErrorMessage(error));
   }
 }
 
@@ -1456,6 +1594,14 @@ function wire() {
   els.saveConfig?.addEventListener('click', saveConfig);
   els.providerAdd?.addEventListener('click', beginProviderAdd);
   els.memoryClear?.addEventListener('click', () => deleteMemory(null));
+  els.stickerFile?.addEventListener('change', () => {
+    const file = els.stickerFile.files?.[0];
+    if (!file) return;
+    hideError(els.stickerError);
+    if (String(els.stickerName?.value ?? '').trim()) return;
+    if (els.stickerName) els.stickerName.value = stickerNameFromFile(file.name);
+  });
+  els.stickerAdd?.addEventListener('click', uploadSticker);
   els.personaDefault?.addEventListener('change', () => {
     personaDraftDefault = els.personaDefault.value || '';
     refreshPersonaDirty();

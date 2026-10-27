@@ -766,6 +766,73 @@ pub(crate) async fn reply_passive_tracked(
     reply_group_text(sender, &token, group_openid, msg_id, &text).await
 }
 
+/// One passive message that carries a sticker instead of plain text.
+///
+/// The caption is the same sanitised body as any other reply (QQ refuses an
+/// empty `content` on a media message), and the sticker is already on disk:
+/// the name was resolved against the gallery manifest, so `file` here is a
+/// hash name this crate wrote itself. A refused upload or send reports
+/// `sent: false` and the caller falls back to plain text.
+pub(crate) async fn reply_sticker(
+    sender: &Sender,
+    group_openid: &str,
+    msg_id: &str,
+    raw: &str,
+    file: &str,
+    bytes: &[u8],
+) -> Outcome {
+    let Some(token) = token(sender).await else {
+        return Outcome {
+            sent: false,
+            id: None,
+        };
+    };
+    let Some(text) = passive_text(raw) else {
+        return Outcome {
+            sent: false,
+            id: None,
+        };
+    };
+    let upload =
+        api::upload_group_image(&sender.http, &sender.api_base, &token, group_openid, bytes).await;
+    let Some(file_info) = upload.file_info.as_deref() else {
+        tracing::warn!(
+            "QQ 群表情包上传失败，改发文本：（http {}, code {:?}）",
+            upload.result.http_status,
+            upload.result.code
+        );
+        return Outcome {
+            sent: false,
+            id: None,
+        };
+    };
+    let (result, id) = api::send_group_image_tracked(
+        &sender.http,
+        &sender.api_base,
+        &token,
+        group_openid,
+        file_info,
+        &GroupMessage {
+            content: &text,
+            msg_id: Some(msg_id),
+            msg_seq: 1,
+        },
+    )
+    .await;
+    if !result.ok {
+        tracing::warn!(
+            "QQ 群表情包未送达（{}）：（http {}, code {:?}）",
+            file,
+            result.http_status,
+            result.code
+        );
+    }
+    Outcome {
+        sent: result.ok,
+        id,
+    }
+}
+
 /// The sanitised body of a passive reply, or `None` when nothing is left to
 /// send. Split out so the contract is testable without a QQ round trip.
 fn passive_text(raw: &str) -> Option<String> {

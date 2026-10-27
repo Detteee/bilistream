@@ -33,15 +33,136 @@ use crate::notify::{
 };
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::{
-    extract::Query,
+    extract::{Path, Query},
     http::{HeaderMap, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
     Extension, Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use zeroize::Zeroize;
+
+/// The gallery as the panel sees it: one row per file, newest last.
+pub(crate) fn stickers_view(store: &crate::storage::Store) -> Value {
+    let items: Vec<Value> = crate::notify::stickers::items(store)
+        .into_iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "file": item.file,
+                "bytes": item.bytes,
+                "at": item.at,
+            })
+        })
+        .collect();
+    json!({ "items": items })
+}
+
+/// One uploaded file.
+#[derive(Deserialize)]
+pub(crate) struct StickerQuery {
+    #[serde(default)]
+    name: String,
+}
+
+/// `POST /api/notify/llm/stickers?name=xx` with the raw image as the body.
+///
+/// No multipart: one file per request keeps the parser (and its limits) out of
+/// the picture. The format is sniffed from the bytes, not trusted from the
+/// `Content-Type`, and the manifest write is the same one-line transaction the
+/// gallery module owns.
+pub(crate) async fn upload_llm_sticker(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Query(query): Query<StickerQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::stickers::add(&store, &query.name, &body) {
+        Ok(item) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "sticker": {
+                    "name": item.name,
+                    "file": item.file,
+                    "bytes": item.bytes,
+                    "at": item.at,
+                },
+            })),
+            "",
+        ),
+        Err(error) => match error {
+            crate::notify::stickers::Error::Io(error) => {
+                reply(io_status(&error), None, "表情包保存失败")
+            }
+            other => reply(
+                StatusCode::BAD_REQUEST,
+                Some(json!({"code": other.code(), "field": "sticker"})),
+                other.to_string(),
+            ),
+        },
+    }
+}
+
+/// `GET /api/notify/llm/stickers/{file}`: the preview. `{file}` must be a hash
+/// name from the manifest, so a traversal attempt is just a 404.
+pub(crate) async fn get_llm_sticker(Path(file): Path<String>, _headers: HeaderMap) -> Response {
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let Some((bytes, media_type)) = crate::notify::stickers::read(&store, &file) else {
+        return reply(StatusCode::NOT_FOUND, None, "没有这张表情包");
+    };
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, media_type),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// `DELETE /api/notify/llm/stickers/{file}`.
+pub(crate) async fn delete_llm_sticker(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::stickers::remove(&store, &file) {
+        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": file })), ""),
+        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
+        Err(crate::notify::stickers::Error::Io(error)) => {
+            reply(io_status(&error), None, "表情包删除失败")
+        }
+        Err(error) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code": error.code(), "field": "sticker"})),
+            error.to_string(),
+        ),
+    }
+}
 
 /// One provider as the panel submits it.
 ///
@@ -756,6 +877,28 @@ mod tests {
             RelayError::Invalid(field, message) => (field, message),
             other => panic!("要的是 400，拿到 {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_sticker_view_lists_files_but_never_paths_or_hashes() {
+        let store = TestStore::new("llm-api-stickers");
+        let png = b"\x89PNG\r\n\x1a\n-synthetic";
+        let item = crate::notify::stickers::add(&store.1, "开心", png).expect("存一张");
+        let view = stickers_view(&store.1);
+        let rows = view["items"].as_array().expect("items");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "开心");
+        assert_eq!(rows[0]["file"], item.file);
+        assert_eq!(rows[0]["bytes"], png.len() as u64);
+        assert!(
+            rows[0].get("sha256").is_none(),
+            "对外只给清单，不给哈希字段"
+        );
+        crate::notify::stickers::remove(&store.1, &item.file).expect("删一张");
+        assert_eq!(
+            stickers_view(&store.1)["items"].as_array().unwrap().len(),
+            0
+        );
     }
 
     #[test]

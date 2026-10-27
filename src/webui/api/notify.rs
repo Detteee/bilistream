@@ -181,6 +181,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "memory": llm_api::memory_view(store, &group_names),
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
+        "stickers": llm_api::stickers_view(store),
     });
     Ok(view)
 }
