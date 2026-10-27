@@ -1,0 +1,869 @@
+// 群助手面板的 DOM 构建层：只按传进来的数据画界面，自己不存东西。
+//
+// 「正在编辑哪张卡」「展开了哪些模型目录」这类状态由调用方放进 `state`，
+// 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
+// 可以拿假 document 单独渲染，也可以在测试里不传回调。
+import { formatUtc8 } from './notify-state.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+
+/// 渲染层需要的可变状态：面板持有一份，测试里每次渲染现造一份。
+export function createCardsState() {
+  return {
+    providerKeys: new Map(),
+    expandedModels: new Set(),
+    providerDraft: null,
+    editingProvider: null,
+    personaEditor: { open: false, id: '' },
+    personaDraftDefault: null,
+  };
+}
+
+/// 把渲染函数绑到一份状态与一组回调上。
+export function bindCards(state = createCardsState(), handlers = {}) {
+  const elements = () => llmElements();
+
+
+function setText(el, text) {
+  if (el) el.textContent = text;
+}
+
+function setHidden(el, hidden) {
+  if (el) el.hidden = hidden;
+}
+
+function selectOptions(doc, values, labels, current) {
+  return values.map(value => {
+    const option = doc.createElement('option');
+    option.value = value;
+    option.textContent = labels[value] || value;
+    option.selected = value === current;
+    return option;
+  });
+}
+
+function field(doc, labelFor, labelText, control, help, helpId) {
+  const group = doc.createElement('div');
+  group.className = 'control-group';
+  const label = doc.createElement('label');
+  label.setAttribute('for', labelFor);
+  label.textContent = labelText;
+  group.append(label, control);
+  if (help) {
+    const small = doc.createElement('small');
+    small.className = 'settings-help-text';
+    small.id = helpId;
+    small.textContent = help;
+    group.append(small);
+  }
+  return group;
+}
+
+function textInput(doc, id, className, value, placeholder) {
+  const input = doc.createElement('input');
+  input.type = 'text';
+  input.id = id;
+  input.className = className;
+  input.value = value;
+  if (placeholder) input.placeholder = placeholder;
+  input.spellcheck = false;
+  return input;
+}
+
+function numberInput(doc, id, className, value, min, max) {
+  const input = doc.createElement('input');
+  input.type = 'number';
+  input.id = id;
+  input.className = className;
+  input.value = String(value);
+  input.min = String(min);
+  input.max = String(max);
+  return input;
+}
+
+function selectInput(doc, id, className, values, labels, current) {
+  const select = doc.createElement('select');
+  select.id = id;
+  select.className = className;
+  select.append(...selectOptions(doc, values, labels, current));
+  select.value = values.includes(current) ? current : values[0];
+  return select;
+}
+
+function badge(doc, id, text, className = 'cluster-badge') {
+  const span = doc.createElement('span');
+  span.id = id;
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+
+function renderSwitches(doc, container, current, disabled) {
+  if (!container) return;
+  const switches = current?.switches || {};
+  container.replaceChildren(...LLM_SWITCHES.map(item => {
+    const row = doc.createElement('label');
+    row.className = 'notify-llm-switch-row';
+    const control = doc.createElement('span');
+    control.className = 'notify-llm-switch-control';
+    const input = doc.createElement('input');
+    input.type = 'checkbox';
+    input.id = `notify-llm-switch-${item.key}`;
+    input.checked = switches[item.key] === true;
+    input.disabled = disabled || item.pending === true;
+    const label = doc.createElement('span');
+    label.className = 'notify-llm-switch-label';
+    label.textContent = item.label;
+    control.append(input, label);
+    const help = doc.createElement('small');
+    help.className = 'settings-help-text notify-llm-switch-help';
+    help.id = `notify-llm-switch-help-${item.key}`;
+    help.textContent = item.help;
+    row.append(control, help);
+    return row;
+  }));
+}
+
+function compactField(doc, id, labelText, control, className = 'notify-llm-model-field') {
+  const wrap = doc.createElement('label');
+  wrap.className = className;
+  wrap.setAttribute('for', id);
+  const span = doc.createElement('span');
+  span.className = 'notify-llm-model-field-label';
+  span.textContent = labelText;
+  wrap.append(span, control);
+  return wrap;
+}
+
+function providerRows(doc, providers, options = {}) {
+  return providers.map(provider => {
+    const key = providerKey(provider);
+    const preset = providerPreset(provider);
+    const editingHere = options.editing === true && key === options.editingKey;
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-provider-card';
+    card.id = `notify-llm-provider-card-${key}`;
+    card.dataset.providerId = key;
+    card.setAttribute('data-provider-id', key);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-provider-head';
+
+    const info = doc.createElement('div');
+    info.className = 'notify-llm-provider-info';
+    const dot = doc.createElement('span');
+    dot.className = provider.set ? 'notify-llm-provider-dot is-set' : 'notify-llm-provider-dot';
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('title', provider.set ? '已配置密钥' : '未配置');
+    dot.setAttribute('aria-label', provider.set ? '已配置密钥' : '未配置');
+    const name = doc.createElement('strong');
+    name.className = 'notify-llm-provider-name';
+    name.textContent = providerLabel(provider);
+    const tag = doc.createElement('span');
+    tag.className = 'cluster-badge notify-llm-provider-tag';
+    tag.textContent = preset ? '预设' : '自定义';
+    info.append(dot, name, tag);
+
+    const actions = doc.createElement('div');
+    actions.className = 'notify-llm-provider-actions';
+    const edit = doc.createElement('button');
+    edit.type = 'button';
+    edit.id = `notify-llm-provider-edit-${key}`;
+    edit.className = 'btn-ghost compact-btn notify-llm-provider-edit';
+    edit.textContent = '编辑';
+    edit.disabled = options.disabled === true || options.editing === true;
+    edit.addEventListener('click', () => handlers.beginProviderEdit?.(key));
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.id = `notify-llm-provider-delete-${key}`;
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-provider-delete';
+    remove.textContent = '删除';
+    remove.disabled = options.disabled === true || options.editing === true;
+    remove.addEventListener('click', () => handlers.deleteProvider?.(key));
+    actions.append(edit, remove);
+    head.append(info, actions);
+    card.append(head);
+    if (editingHere) card.append(providerEditor(doc, provider, options));
+    return card;
+  });
+}
+
+function providerEditor(doc, provider, options = {}) {
+  const key = providerKey(provider);
+  const preset = providerPreset(provider);
+  const disabled = options.disabled === true;
+  const editor = doc.createElement('div');
+  editor.className = 'notify-llm-provider-editor';
+
+  const head = doc.createElement('div');
+  head.className = 'notify-llm-provider-editor-head';
+  const nameField = doc.createElement('div');
+  nameField.className = 'control-group notify-llm-provider-name-field';
+  const nameLabel = doc.createElement('label');
+  nameLabel.setAttribute('for', `notify-llm-provider-name-${key}`);
+  nameLabel.textContent = '名称';
+  const name = textInput(doc, `notify-llm-provider-name-${key}`, '', provider.name, '例如：DeepSeek 官方');
+  name.maxLength = 40;
+  name.disabled = disabled;
+  nameField.append(nameLabel, name);
+  const actions = doc.createElement('div');
+  actions.className = 'notify-llm-provider-editor-actions';
+  const cancel = doc.createElement('button');
+  cancel.type = 'button';
+  cancel.id = `notify-llm-provider-cancel-${key}`;
+  cancel.className = 'btn-ghost compact-btn notify-llm-provider-cancel';
+  cancel.textContent = '取消';
+  cancel.disabled = disabled;
+  cancel.addEventListener('click', () => handlers.cancelProviderEdit?.());
+  const save = doc.createElement('button');
+  save.type = 'button';
+  save.id = `notify-llm-provider-save-${key}`;
+  save.className = 'btn-primary compact-btn notify-llm-provider-save';
+  save.textContent = '保存';
+  save.disabled = disabled;
+  save.addEventListener('click', () => handlers.saveProviderEditor?.(key));
+  actions.append(cancel, save);
+  head.append(nameField, actions);
+  editor.append(head);
+
+  const keyField = doc.createElement('div');
+  keyField.className = 'control-group notify-llm-provider-key-field';
+  const keyLabel = doc.createElement('label');
+  keyLabel.setAttribute('for', `notify-llm-provider-key-${key}`);
+  keyLabel.textContent = 'API 密钥';
+  const keyInput = doc.createElement('input');
+  keyInput.type = 'password';
+  keyInput.id = `notify-llm-provider-key-${key}`;
+  keyInput.className = 'notify-llm-provider-key';
+  keyInput.value = '';
+  keyInput.placeholder = '留空使用已保存凭据';
+  keyInput.autocomplete = 'new-password';
+  keyInput.spellcheck = false;
+  keyInput.disabled = disabled;
+  keyInput.setAttribute('aria-describedby', `notify-llm-provider-key-hint-${key}`);
+  const keyHint = doc.createElement('small');
+  keyHint.className = 'settings-help-text notify-llm-provider-key-hint';
+  keyHint.id = `notify-llm-provider-key-hint-${key}`;
+  keyHint.textContent = state.providerKeys.get(key) === null
+    ? '保存后会清除已保存的密钥。'
+    : state.providerKeys.has(key)
+      ? '已输入新 Key（不会回显），保存后生效。'
+      : provider.set
+      ? '已配置：服务器只告诉你有没有存，不会回显。留空 = 保留；重新输入 = 替换。'
+      : '未配置：输入 API Key 后保存；服务器不会回显已保存的 Key。';
+  keyField.append(keyLabel, keyInput, keyHint);
+  if (provider.set || state.providerKeys.get(key) === null) {
+    const clear = doc.createElement('button');
+    clear.type = 'button';
+    clear.id = `notify-llm-provider-clear-key-${key}`;
+    clear.className = 'btn-ghost compact-btn btn-danger notify-llm-provider-clear-key';
+    clear.textContent = '清除已保存的密钥';
+    clear.disabled = disabled;
+    clear.addEventListener('click', () => {
+      state.providerKeys.set(key, null);
+      refreshProviderSection();
+    });
+    keyField.append(clear);
+  }
+  editor.append(keyField);
+
+  const details = doc.createElement('details');
+  details.className = 'notify-llm-provider-details';
+  details.open = true;
+  const summary = doc.createElement('summary');
+  summary.className = 'notify-llm-provider-summary';
+  summary.textContent = '自定义设置';
+  details.append(summary);
+
+  const fields = doc.createElement('div');
+  fields.className = 'cluster-settings-fields notify-llm-provider-fields';
+  const url = textInput(doc, `notify-llm-provider-url-${key}`, 'notify-mono', provider.base_url, preset?.base_url || 'https://api.example.com');
+  url.inputMode = 'url';
+  url.disabled = disabled;
+  url.setAttribute('aria-describedby', `notify-llm-provider-url-hint-${key}`);
+  const protocol = selectInput(doc, `notify-llm-provider-protocol-${key}`, '', LLM_PROTOCOLS, PROTOCOL_LABELS, provider.protocol);
+  const auth = selectInput(doc, `notify-llm-provider-auth-${key}`, '', LLM_AUTHS, AUTH_LABELS, provider.auth);
+  const thinking = selectInput(doc, `notify-llm-provider-thinking-${key}`, '', LLM_THINKING_FORMATS, THINKING_LABELS, provider.thinking_format);
+  for (const select of [protocol, auth, thinking]) select.disabled = disabled;
+  fields.append(
+    field(doc, url.id, 'API 地址', url, `请填写兼容「${PROTOCOL_LABELS[provider.protocol] || provider.protocol}」协议的地址；只接受 https（本机可以是 http）。`, `notify-llm-provider-url-hint-${key}`),
+    field(doc, protocol.id, 'API 协议', protocol),
+    field(doc, auth.id, '认证方式', auth),
+    field(doc, thinking.id, '思维链格式', thinking),
+  );
+  details.append(fields);
+  editor.append(details);
+
+  // 模型目录
+  const section = doc.createElement('div');
+  section.className = 'notify-llm-provider-models';
+  const board = doc.createElement('div');
+  board.className = 'notify-llm-provider-models-head';
+  const title = doc.createElement('h4');
+  title.className = 'notify-llm-provider-models-title';
+  title.textContent = '模型目录';
+  const meta = doc.createElement('span');
+  meta.className = 'notify-llm-provider-models-meta';
+  meta.id = `notify-llm-provider-meta-${key}`;
+  meta.textContent = modelsMeta(provider);
+  const tools = doc.createElement('div');
+  tools.className = 'notify-llm-provider-models-actions';
+  const restore = doc.createElement('button');
+  restore.type = 'button';
+  restore.id = `notify-llm-provider-restore-${key}`;
+  restore.className = 'btn-ghost compact-btn notify-llm-provider-restore';
+  restore.textContent = '恢复默认模型';
+  restore.disabled = disabled || !preset;
+  restore.addEventListener('click', () => handlers.restoreProviderModels?.(key));
+  tools.append(restore);
+  board.append(title, meta, tools);
+  section.append(board);
+
+  const list = doc.createElement('div');
+  list.className = 'notify-llm-model-list';
+  list.id = `notify-llm-provider-models-${key}`;
+  list.replaceChildren(...provider.models.map((model, index) => modelRow(doc, key, model, index, disabled, state.expandedModels.has(`${key}:${index}`))));
+  section.append(list);
+
+  if (!provider.models.length) {
+    const empty = doc.createElement('p');
+    empty.className = 'settings-help-text notify-llm-provider-models-empty';
+    empty.textContent = '还没有模型；目录外 ID 仍可直接发送。';
+    section.append(empty);
+  }
+
+  const addModel = doc.createElement('button');
+  addModel.type = 'button';
+  addModel.id = `notify-llm-provider-add-model-${key}`;
+  addModel.className = 'btn-ghost compact-btn notify-llm-provider-add-model';
+  addModel.textContent = '+ 添加模型';
+  addModel.disabled = disabled || provider.models.length >= LLM_MAX_MODELS;
+  addModel.addEventListener('click', () => handlers.addProviderModel?.(key));
+  section.append(addModel);
+  editor.append(section);
+  return editor;
+}
+
+function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
+  const row = doc.createElement('div');
+  row.className = 'notify-llm-effort-row';
+  row.dataset.effortIndex = String(effortIndex);
+  const kind = selectInput(doc, `notify-llm-effort-kind-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-kind',
+    ['off', 'level', 'budget'], EFFORT_KIND_LABELS, item.kind.kind);
+  const id = textInput(doc, `notify-llm-effort-id-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-id', item.id, 'low');
+  id.maxLength = 32;
+  const value = doc.createElement('input');
+  value.type = 'text';
+  value.id = `notify-llm-effort-value-${key}-${modelIndex}-${effortIndex}`;
+  value.className = 'notify-llm-effort-value';
+  value.value = item.kind.kind === 'off' ? '' : String(item.kind.value ?? '');
+  value.disabled = disabled || item.kind.kind === 'off';
+  value.placeholder = item.kind.kind === 'budget' ? '4096' : 'low';
+  if (item.kind.kind === 'budget') value.inputMode = 'numeric';
+  kind.disabled = disabled;
+  kind.addEventListener('change', () => {
+    value.disabled = disabled || kind.value === 'off';
+    value.placeholder = kind.value === 'budget' ? '4096' : 'low';
+  });
+  const remove = doc.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn-ghost compact-btn btn-danger notify-llm-effort-remove';
+  remove.textContent = '删除';
+  remove.disabled = disabled;
+  remove.addEventListener('click', () => handlers.removeProviderEffort?.(key, modelIndex, effortIndex));
+  row.append(compactField(doc, id.id, '档位 ID', id, 'notify-llm-effort-field'),
+    compactField(doc, kind.id, '类型', kind, 'notify-llm-effort-field'),
+    compactField(doc, value.id, '值', value, 'notify-llm-effort-field'),
+    remove);
+  return row;
+}
+
+function modelRow(doc, key, model, modelIndex, disabled, expanded) {
+  const row = doc.createElement('div');
+  row.className = 'notify-llm-model-row';
+  row.dataset.modelIndex = String(modelIndex);
+
+  const id = textInput(doc, `notify-llm-model-id-${key}-${modelIndex}`, 'notify-llm-model-id notify-mono', model.id, 'deepseek-flash');
+  id.maxLength = 120;
+  const name = textInput(doc, `notify-llm-model-name-${key}-${modelIndex}`, 'notify-llm-model-name', model.name, '留空用 ID');
+  name.maxLength = 120;
+  const visionInput = doc.createElement('input');
+  visionInput.type = 'checkbox';
+  visionInput.id = `notify-llm-model-vision-${key}-${modelIndex}`;
+  visionInput.className = 'notify-llm-model-vision';
+  visionInput.checked = model.vision === true;
+  const vision = doc.createElement('label');
+  vision.className = 'notify-llm-model-vision-field';
+  vision.setAttribute('for', visionInput.id);
+  const visionText = doc.createElement('span');
+  visionText.textContent = '探图';
+  vision.append(visionInput, visionText);
+  const context = numberInput(doc, `notify-llm-model-ctx-${key}-${modelIndex}`, 'notify-llm-model-ctx', model.context_window, 0, 2000000);
+  context.placeholder = '0';
+  const maxTokens = numberInput(doc, `notify-llm-model-max-${key}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
+  maxTokens.placeholder = '8192';
+  const reasoningValues = ['', ...model.efforts.map(item => item.id)];
+  const reasoning = selectInput(doc, `notify-llm-model-reasoning-${key}-${modelIndex}`, 'notify-llm-model-reasoning',
+    reasoningValues, { '': '默认' }, model.reasoning);
+  if (model.reasoning && !reasoningValues.includes(model.reasoning)) {
+    const option = doc.createElement('option');
+    option.value = model.reasoning;
+    option.textContent = model.reasoning;
+    option.selected = true;
+    reasoning.append(option);
+    reasoning.value = model.reasoning;
+  }
+  const effortButton = doc.createElement('button');
+  effortButton.type = 'button';
+  effortButton.id = `notify-llm-model-efforts-${key}-${modelIndex}`;
+  effortButton.className = 'btn-ghost compact-btn notify-llm-effort-toggle';
+  effortButton.textContent = `档位 ${model.efforts.length}`;
+  effortButton.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  effortButton.disabled = disabled;
+  effortButton.addEventListener('click', () => handlers.toggleProviderEfforts?.(key, modelIndex));
+  const remove = doc.createElement('button');
+  remove.type = 'button';
+  remove.id = `notify-llm-model-remove-${key}-${modelIndex}`;
+  remove.className = 'btn-ghost compact-btn btn-danger notify-llm-model-remove';
+  remove.textContent = '删除';
+  remove.disabled = disabled;
+  remove.addEventListener('click', () => handlers.removeProviderModel?.(key, modelIndex));
+
+  for (const control of [id, name, visionInput, context, maxTokens, reasoning]) control.disabled = disabled;
+
+  row.append(
+    compactField(doc, id.id, '模型 ID', id),
+    compactField(doc, name.id, '显示名', name),
+    vision,
+    compactField(doc, context.id, '上下文', context),
+    compactField(doc, maxTokens.id, '输出上限', maxTokens),
+    compactField(doc, reasoning.id, '推理', reasoning),
+    effortButton,
+    remove,
+  );
+  if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled));
+  return row;
+}
+
+function effortTable(doc, key, modelIndex, model, disabled) {
+  const table = doc.createElement('div');
+  table.className = 'notify-llm-effort-table';
+  table.id = `notify-llm-efforts-${key}-${modelIndex}`;
+  const head = doc.createElement('div');
+  head.className = 'notify-llm-effort-head';
+  const title = doc.createElement('span');
+  title.className = 'notify-llm-effort-title';
+  title.textContent = '思考档（off 不需要值；level 填档位名；budget 填 token 数）';
+  head.append(title);
+  table.append(head);
+  table.append(...model.efforts.map((item, index) => effortRow(doc, key, modelIndex, item, index, disabled)));
+  const add = doc.createElement('button');
+  add.type = 'button';
+  add.id = `notify-llm-effort-add-${key}-${modelIndex}`;
+  add.className = 'btn-ghost compact-btn notify-llm-effort-add';
+  add.textContent = '+ 添加档位';
+  add.disabled = disabled || model.efforts.length >= LLM_MAX_EFFORTS;
+  add.addEventListener('click', () => handlers.addProviderEffort?.(key, modelIndex));
+  table.append(add);
+  return table;
+}
+
+function renderProviders(doc, els, current, options = {}) {
+  if (!els?.providerList) return;
+  const disabled = options.disabled === true;
+  const editing = options.editing === true;
+  const providers = editing ? (state.providerDraft || []) : (current?.ready ? current.providers : []);
+  els.providerList.replaceChildren(...providerRows(doc, providers, {
+    disabled,
+    editing,
+    editingKey: state.editingProvider,
+  }));
+  setText(els.providerCount, `${providers.length} / ${LLM_MAX_PROVIDERS}`);
+  setHidden(els.providerEmpty, providers.length > 0 || editing);
+  if (els.providerAdd) els.providerAdd.disabled = disabled || editing || providers.length >= LLM_MAX_PROVIDERS;
+}
+
+function modelOptions(providers) {
+  const options = [{ value: '', label: '（第一个提供商的第一个模型）' }];
+  for (const provider of Array.isArray(providers) ? providers : []) {
+    for (const model of provider.models || []) {
+      if (model.id) options.push({ value: model.id, label: `${providerLabel(provider)} · ${model.name || model.id}` });
+    }
+  }
+  return options;
+}
+
+function renderModelSelect(doc, select, providers, selected, disabled) {
+  if (!select) return;
+  const options = modelOptions(providers);
+  if (selected && !options.some(option => option.value === selected)) {
+    options.push({ value: selected, label: `${selected}（已不在目录中）` });
+  }
+  select.replaceChildren(...options.map(item => {
+    const option = doc.createElement('option');
+    option.value = item.value;
+    option.textContent = item.label;
+    option.selected = item.value === selected;
+    return option;
+  }));
+  select.value = selected || '';
+  select.disabled = disabled;
+}
+
+function updatePinsCount(els) {
+  if (!els.pinsCount) return;
+  const stats = pinStats(parsePins(els.pins?.value));
+  const over = stats.count > LLM_MAX_PINS || stats.bytes > LLM_MAX_PIN_BYTES;
+  els.pinsCount.textContent = over
+    ? `超出上限：${stats.count} / ${LLM_MAX_PINS} 行 · ${stats.bytes} / ${LLM_MAX_PIN_BYTES} 字节`
+    : `${stats.count} / ${LLM_MAX_PINS} 行 · ${stats.bytes} / ${LLM_MAX_PIN_BYTES} 字节`;
+  els.pinsCount.dataset.tone = over ? 'warn' : '';
+}
+
+function renderMemoryInto(doc, els, memory, disabled = false) {
+  if (!els?.memoryGroups) return;
+  const groups = memoryGroups(memory);
+  els.memoryGroups.replaceChildren(...groups.map(group => {
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-memory-group';
+    card.dataset.localId = String(group.local_id);
+    card.setAttribute('data-local-id', String(group.local_id));
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-memory-head';
+    const title = doc.createElement('span');
+    title.className = 'notify-llm-memory-title';
+    title.textContent = group.label;
+    const count = doc.createElement('span');
+    count.className = 'cluster-badge';
+    count.textContent = `${group.items.length} 条`;
+    const clear = doc.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn-ghost compact-btn notify-llm-memory-clear-group';
+    clear.textContent = '删除本群';
+    clear.disabled = disabled;
+    clear.setAttribute('data-local-id', String(group.local_id));
+    clear.setAttribute('aria-label', `删除 ${group.label} 的情景记忆`);
+    clear.addEventListener('click', () => handlers.deleteMemory?.(group.local_id));
+    head.append(title, count, clear);
+
+    const list = doc.createElement('ul');
+    list.className = 'notify-llm-memory-list';
+    list.replaceChildren(...group.items.map(item => {
+      const row = doc.createElement('li');
+      row.className = 'notify-llm-memory-item';
+      const text = doc.createElement('span');
+      text.className = 'notify-llm-memory-text';
+      text.textContent = item.text;
+      const at = doc.createElement('time');
+      at.className = 'notify-llm-memory-time';
+      at.textContent = formatUtc8(item.at);
+      row.append(text, at);
+      return row;
+    }));
+
+    card.append(head, list);
+    return card;
+  }));
+  setHidden(els.memoryEmpty, groups.length > 0);
+  setText(els.memoryCount, `${groups.length} 个群 · ${Array.isArray(memory) ? memory.length : 0} 条`);
+  if (els.memoryClear) els.memoryClear.disabled = disabled || !Array.isArray(memory) || memory.length === 0;
+}
+
+function renderMembersInto(doc, els, members, disabled = false) {
+  if (!els?.memberGroups) return;
+  const list = normalizeMemberProfiles(members);
+  const groups = memberGroups(list);
+  els.memberGroups.replaceChildren(...groups.map(group => {
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-member-group';
+    card.dataset.localId = String(group.local_id);
+    card.setAttribute('data-local-id', String(group.local_id));
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-member-head';
+    const title = doc.createElement('span');
+    title.className = 'notify-llm-member-group-title';
+    title.textContent = group.label;
+    const count = doc.createElement('span');
+    count.className = 'cluster-badge';
+    count.textContent = `${group.items.length} 人`;
+    head.append(title, count);
+
+    const rows = doc.createElement('div');
+    rows.className = 'notify-llm-member-list';
+    rows.replaceChildren(...group.items.map(item => {
+      const row = doc.createElement('div');
+      row.className = 'notify-llm-member-row';
+      row.setAttribute('data-key', item.key);
+
+      const meta = doc.createElement('div');
+      meta.className = 'notify-llm-member-meta';
+      const label = doc.createElement('span');
+      label.className = 'notify-llm-member-label';
+      label.textContent = item.label || '群友';
+      const at = doc.createElement('time');
+      at.className = 'notify-llm-member-time';
+      at.textContent = formatUtc8(item.at);
+      const remove = doc.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-ghost compact-btn btn-danger notify-llm-member-delete';
+      remove.textContent = '删除';
+      remove.disabled = disabled;
+      remove.setAttribute('aria-label', `删除 ${item.label || '群友'} 的成员档案`);
+      remove.addEventListener('click', () => handlers.deleteMember?.(item.local_id, item.key, item.label || '群友'));
+      meta.append(label, at, remove);
+
+      const facts = doc.createElement('p');
+      facts.className = 'notify-llm-member-facts';
+      facts.textContent = item.facts;
+      if (!item.facts) facts.hidden = true;
+
+      row.append(meta, facts);
+      return row;
+    }));
+
+    card.append(head, rows);
+    return card;
+  }));
+  setHidden(els.memberEmpty, groups.length > 0);
+  setText(els.memberCount, `${groups.length} 个群 · ${list.length} 人`);
+}
+
+// 表情包图库：GET 只带名字与不透明句柄，缩略图走同源 GET，不把字节塞进 JSON。
+// 同名多张归到一组；每一组的计数是「名字下有几张」，不是去重后的名字数。
+function renderStickersInto(doc, els, items, disabled = false) {
+  if (!els?.stickerGroups) return;
+  const groups = stickerGroups(items);
+  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  els.stickerGroups.replaceChildren(...groups.map(group => {
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-sticker-group';
+    card.dataset.name = group.name;
+    card.setAttribute('data-name', group.name);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-sticker-head';
+    const title = doc.createElement('span');
+    title.className = 'notify-llm-sticker-group-title';
+    title.textContent = group.name;
+    const count = doc.createElement('span');
+    count.className = 'cluster-badge';
+    count.textContent = `${group.items.length} 张`;
+    head.append(title, count);
+
+    const grid = doc.createElement('div');
+    grid.className = 'notify-llm-sticker-grid';
+    grid.replaceChildren(...group.items.map(item => {
+      const tile = doc.createElement('div');
+      tile.className = 'notify-llm-sticker-tile';
+
+      const image = doc.createElement('img');
+      image.className = 'notify-llm-sticker-thumb';
+      image.src = stickerPreviewPath(item.file);
+      image.alt = item.name;
+      image.loading = 'lazy';
+      image.decoding = 'async';
+
+      const remove = doc.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-ghost compact-btn btn-danger notify-llm-sticker-delete';
+      remove.textContent = '删除';
+      remove.title = `删除表情包「${item.name}」`;
+      remove.disabled = disabled;
+      remove.setAttribute('data-file', item.file);
+      remove.setAttribute('aria-label', `删除表情包「${item.name}」`);
+      remove.addEventListener('click', () => handlers.deleteSticker?.(item.file, item.name));
+
+      tile.append(image, remove);
+      return tile;
+    }));
+    card.append(head, grid);
+    return card;
+  }));
+  setHidden(els.stickerEmpty, groups.length > 0);
+  setText(els.stickerCount, `${groups.length} 个名字 · ${total} 张`);
+  for (const key of ['stickerName', 'stickerFile', 'stickerAdd']) {
+    if (els[key]) els[key].disabled = disabled;
+  }
+}
+
+function personaEditorTitle(personas) {
+  if (!state.personaEditor.open || !state.personaEditor.id) return '新建人格卡';
+  const card = (personas?.cards || []).find(item => item.id === state.personaEditor.id);
+  return card ? `正在编辑：${card.name || '未命名'}` : '新建人格卡';
+}
+
+function personaDirtyFrom(els, personas) {
+  if (!els) return false;
+  const defaultId = personas?.default_id || '';
+  if ((els.personaDefault?.value || '') !== defaultId) return true;
+  if (!state.personaEditor.open) return false;
+  const name = els.personaName?.value ?? '';
+  const content = els.personaContent?.value ?? '';
+  if (state.personaEditor.id) {
+    const card = (personas?.cards || []).find(item => item.id === state.personaEditor.id);
+    if (!card) return true;
+    return name !== card.name || content !== card.content;
+  }
+  return name.trim() !== '' || content !== '';
+}
+
+function personaRow(doc, card, isDefault, disabled) {
+  const row = doc.createElement('div');
+  row.className = 'notify-llm-persona-row';
+  row.dataset.personaId = card.id;
+  row.setAttribute('data-persona-id', card.id);
+
+  const name = doc.createElement('strong');
+  name.className = 'notify-llm-persona-name';
+  name.textContent = card.name || '未命名';
+  row.append(name);
+
+  if (isDefault) {
+    const mark = doc.createElement('span');
+    mark.className = 'cluster-badge is-active notify-llm-persona-default-badge';
+    mark.textContent = '默认';
+    row.append(mark);
+  }
+  if (card.updated_at) {
+    const meta = doc.createElement('span');
+    meta.className = 'notify-llm-persona-meta';
+    meta.textContent = `更新于 ${formatUtc8(card.updated_at)}`;
+    row.append(meta);
+  }
+
+  const actions = doc.createElement('div');
+  actions.className = 'notify-llm-persona-actions';
+  const edit = doc.createElement('button');
+  edit.type = 'button';
+  edit.className = 'btn-ghost compact-btn notify-llm-persona-edit';
+  edit.textContent = '编辑';
+  edit.disabled = disabled;
+  edit.addEventListener('click', () => handlers.editPersona?.(card.id));
+  const setDefault = doc.createElement('button');
+  setDefault.type = 'button';
+  setDefault.className = 'btn-ghost compact-btn notify-llm-persona-default-action';
+  setDefault.textContent = '设为默认';
+  setDefault.disabled = disabled || isDefault;
+  setDefault.addEventListener('click', () => handlers.setDefaultPersona?.(card.id));
+  const remove = doc.createElement('button');
+  remove.type = 'button';
+  remove.className = 'btn-ghost compact-btn notify-llm-persona-delete';
+  remove.textContent = '删除';
+  remove.disabled = disabled;
+  remove.addEventListener('click', () => handlers.deletePersona?.(card.id));
+  actions.append(edit, setDefault, remove);
+  row.append(actions);
+  return row;
+}
+
+function renderPersonaInto(doc, els, personas, options = {}) {
+  if (!els?.personaDefault || !els?.personaList) return;
+  const current = normalizePersonas(personas);
+  const cards = current.cards;
+  const disabled = options.busy === true || options.ready === false;
+
+  let chosen = state.personaDraftDefault ?? current.default_id;
+  if (chosen && !cards.some(card => card.id === chosen)) {
+    state.personaDraftDefault = null;
+    chosen = current.default_id;
+  }
+  const values = ['', ...cards.map(card => card.id)];
+  const labels = { '': current.builtin.name };
+  for (const card of cards) labels[card.id] = card.name || '未命名';
+  els.personaDefault.replaceChildren(...selectOptions(doc, values, labels, chosen));
+  els.personaDefault.value = values.includes(chosen) ? chosen : '';
+  els.personaDefault.disabled = disabled;
+
+  setText(els.personaCount, `共 ${cards.length} 张`);
+  els.personaList.replaceChildren(...cards.map(card => personaRow(doc, card, card.id === current.default_id, disabled)));
+  setHidden(els.personaEmpty, cards.length > 0);
+  setText(els.personaEditorTitle, personaEditorTitle(current));
+  if (state.personaEditor.id && !cards.some(card => card.id === state.personaEditor.id)) {
+    state.personaEditor = { open: false, id: '' };
+    if (els.personaName) els.personaName.value = '';
+    if (els.personaContent) els.personaContent.value = '';
+    setText(els.personaEditorTitle, '新建人格卡');
+  }
+  setHidden(els.personaDirty, !personaDirtyFrom(els, current));
+
+  for (const el of [els.personaName, els.personaContent, els.personaSave, els.personaCancel,
+    els.personaNew, els.personaCopy, els.personaSaveDefault, els.personaReload]) {
+    if (el) el.disabled = disabled;
+  }
+}
+
+function renderLlmInto(doc, els, current, options = {}) {
+  if (!els?.panel) return;
+  const ready = current?.ready === true;
+  const disabled = options.busy === true || !ready;
+  if (els.panel?.dataset) els.panel.dataset.state = ready ? (current.enabled ? 'on' : 'off') : 'loading';
+  setText(els.badge, ready ? (current.enabled ? '已启用' : '已关闭') : '读取中');
+  if (els.badge) els.badge.className = current?.enabled ? 'cluster-badge is-active' : 'cluster-badge';
+  setText(els.summary, !ready
+    ? '正在读取群助手设置…'
+    : current.enabled
+      ? `群助手已启用：${current.providers.length} 个提供商 · ${current.providers.reduce((n, p) => n + p.models.length, 0)} 个模型 · ${memoryGroups(current.memory).length} 个群有情景记忆。`
+      : '群助手未启用。配好提供商与模型后打开总开关。');
+  if (els.enabled) {
+    els.enabled.checked = current?.enabled === true;
+    els.enabled.disabled = disabled;
+  }
+  renderSwitches(doc, els.switches, current, disabled);
+  renderProviders(doc, els, current, { disabled, editing: state.editingProvider !== null });
+  renderModelSelect(
+    doc,
+    els.model,
+    state.editingProvider !== null && state.providerDraft ? state.providerDraft : (ready ? current.providers : []),
+    ready ? current.model : '',
+    disabled || state.editingProvider !== null,
+  );
+  if (els.pins) {
+    els.pins.value = (current?.pins || []).join('\n');
+    els.pins.disabled = disabled;
+  }
+  updatePinsCount(els);
+  renderMemoryInto(doc, els, current?.memory || [], disabled);
+  renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
+  renderStickersInto(doc, els, current?.stickerItems || [], disabled);
+  renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
+  if (els.saveConfig) els.saveConfig.disabled = disabled || state.editingProvider !== null;
+  if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
+}
+
+  return {
+    renderLlmInto,
+    renderProviders,
+    providerEditor,
+    renderPersonaInto,
+    renderMemoryInto,
+    renderMembersInto,
+    renderStickersInto,
+    updatePinsCount,
+    setText,
+  };
+}
+
+/// 小工具：写一段文字（`null` 元素时什么都不做）。
+export function setText(el, text) {
+  if (el) el.textContent = text;
+}
+
+// 测试与其它模块的直接入口：每次调用现造一份状态，不共享任何东西。
+const once = (fn, options) => bindCards(options?.state, options?.handlers)[fn];
+
+export const renderLlmInto = (doc, els, current, options = {}) =>
+  once('renderLlmInto')(doc, els, current, options);
+export const renderProviders = (doc, els, current, options = {}) =>
+  once('renderProviders')(doc, els, current, options);
+export const renderPersonaInto = (doc, els, personas, options = {}) =>
+  once('renderPersonaInto')(doc, els, personas, options);
+export const renderMemoryInto = (doc, els, memory, disabled = false, options = {}) =>
+  once('renderMemoryInto')(doc, els, memory, disabled, options);
+export const renderMembersInto = (doc, els, members, disabled = false, options = {}) =>
+  once('renderMembersInto')(doc, els, members, disabled, options);
+export const renderStickersInto = (doc, els, items, disabled = false, options = {}) =>
+  once('renderStickersInto')(doc, els, items, disabled, options);
+export const providerEditor = (doc, provider, options = {}) =>
+  once('providerEditor')(doc, provider, options);
+export const updatePinsCount = (els) => once('updatePinsCount')(els);
