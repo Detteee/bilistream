@@ -7,10 +7,8 @@ use serde_json::json;
 
 const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 
-#[path = "worker_completion_tests.rs"]
 mod completion;
 
-#[path = "worker_llm_tests.rs"]
 mod llm;
 
 struct Temp(std::path::PathBuf);

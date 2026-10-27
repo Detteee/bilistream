@@ -1,0 +1,433 @@
+//! What a QQ event means for this worker: group rosters, the `@` path, the
+//! assistant's turn, and the admin's private chat.
+
+use super::*;
+
+impl Worker {
+    pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
+        Some(group_send::Sender {
+            http: self.http.clone(),
+            tokens: Arc::clone(&self.tokens),
+            app_id: self.cfg.qq.app_id.clone(),
+            secret: self.secret.clone()?,
+            api_base: self.cfg.qq.api_base.clone(),
+            token_url: self.cfg.qq.token_url.clone(),
+        })
+    }
+
+    /// A still-present group for this openid. 「查询」 is passive: the
+    /// panel tick and 主动发言 only gate live notices.
+    pub(super) fn roster_query_target(&self, openid: &str) -> Option<(u32, String)> {
+        self.roster
+            .query_target(openid)
+            .map(|(local_id, target)| (local_id, target.to_string()))
+    }
+
+    /// Record what the gateway just told us about a group. Roster writes are
+    /// small and this path is rare; failures only log.
+    pub(super) fn note_group(&mut self, openid: &str, now: u64, change: GroupChange) {
+        let result = match change {
+            GroupChange::Discovered => {
+                super::super::groups::discovered(&self.store, openid, now, &self.node_id)
+            }
+            GroupChange::Left => {
+                super::super::groups::left(&self.store, openid, now, &self.node_id)
+            }
+            GroupChange::Rejected => {
+                super::super::groups::rejected(&self.store, openid, now, &self.node_id)
+            }
+        };
+        match result.and_then(|_| super::super::groups::load(&self.store)) {
+            Ok(roster) => self.roster = roster,
+            Err(error) => tracing::debug!("QQ 群名册更新失败 ({:?})", error.kind()),
+        }
+        if matches!(change, GroupChange::Discovered) {
+            self.fetch_group_names(now);
+        }
+    }
+
+    /// One @ in a group: 「查询」 gets the picture, anything else may get one
+    /// assistant line. A query never reaches a relay, and an @ the assistant
+    /// cannot answer stays silent exactly as before.
+    ///
+    /// The checks run in this order on purpose. Nothing before step four
+    /// creates state, so a group with the assistant off never even grows a
+    /// budget entry, and the two paths cannot spend each other's allowance.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn answer_group_at(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        now: u64,
+    ) {
+        if !self.cfg.enabled || !self.gateway_owner {
+            return;
+        }
+        match super::super::routing::group(
+            content,
+            super::super::routing::Heard {
+                at: true,
+                ..super::super::routing::Heard::default()
+            },
+        ) {
+            super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
+            _ => self.answer_group_chat(openid, msg_id, content, attachment, author, now),
+        }
+    }
+
+    /// 「查询」 from a group the bot is in: one passive reply, rate limited
+    /// per group. The first @ after a find must answer; ticking is for 开播.
+    pub(super) fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
+        let Some((_local_id, target)) = self.roster_query_target(openid) else {
+            return;
+        };
+        if !self
+            .group_queries
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR)
+        {
+            tracing::debug!("QQ 群查询过于频繁，已忽略");
+            return;
+        }
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
+        let outbound::Reply::Passive(ticket) = reply else {
+            // A query answers the question that was asked; it is never pushed
+            // into a group that has stopped waiting.
+            return;
+        };
+        tokio::spawn(async move {
+            group_send::answer_query(&sender, &target, &ticket).await;
+        });
+    }
+
+    /// A non-query @ in a group that ticked the assistant: one relay reply, or
+    /// silence. Silence covers every "not our problem" case — unticked group,
+    /// no relay configured, over budget, two replies already running — because
+    /// a queue would answer a question the group has moved past.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn answer_group_chat(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        now: u64,
+    ) {
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        if !self
+            .llm_queries
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
+        {
+            tracing::debug!("QQ 群助手过于频繁，已忽略");
+            return;
+        }
+        let scope = super::super::llm::memory::Scope::Group(local_id);
+        let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let image_url = attachment
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| attachment.url.clone());
+        let routes =
+            super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, image_url.is_some());
+        if routes.is_empty() {
+            return;
+        }
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
+        // Remember the id before the job runs: the same message also arrives
+        // as a `GROUP_MESSAGE_CREATE`, and the auto path must not answer it a
+        // second time.
+        super::super::llm::memory::lock(&self.llm_memory).note_asked(scope, msg_id);
+        let job = super::super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            reply,
+            gate: Arc::clone(&self.gate),
+            user_text: content.to_string(),
+            trigger: super::super::llm::Trigger::Mention,
+            speaker: author.map(str::to_string),
+            members: self.cfg.llm.members,
+            image_url,
+            pins: self.cfg.llm.pins.clone(),
+            episodic: self.cfg.llm.episodic,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: self.sticker_names(),
+            now,
+        };
+        tokio::spawn(super::super::llm::run(job));
+    }
+
+    /// The assistant answering the admin in private chat.
+    ///
+    /// The caller has already checked that this is the bound admin
+    /// (`config.qq.admin_openid`) — QQ group owners and admins are a different
+    /// thing and never reach this branch. Three gates stay here: the panel's
+    /// `admin 私聊` switch, a ready relay, and a budget of its own, so a
+    /// private conversation can never eat the window a group `@` needs.
+    /// Remember that this inbound message can lend passive replies later.
+    pub(super) fn note_arrival(&mut self, chat: Chat, session: &str, msg_id: &str, now: u64) {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(now, chat, session, msg_id);
+    }
+
+    /// Ask the outbound gate what this reply is allowed to be.
+    ///
+    /// `None` means "not now": the caller returns without spawning a job. A
+    /// spent passive window is not the end for a group — an active push is
+    /// allowed as long as the daily cap holds — but it is the end in private
+    /// chat, where an unprompted message would be a different kind of thing.
+    pub(super) fn open_reply(
+        &mut self,
+        chat: Chat,
+        session: &str,
+        msg_id: &str,
+        now: u64,
+    ) -> Option<Reply> {
+        let mut gate = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match gate.admit_passive(now, chat, session, Some(msg_id)) {
+            Ok(ticket) => Some(Reply::Passive(ticket)),
+            Err(outbound::Denied::Cooldown { wait }) => {
+                tracing::debug!("QQ 出站冷却中（还有 {wait} 秒），本条不回复");
+                None
+            }
+            Err(denied) => {
+                if matches!(chat, Chat::Group) && gate.admit_active(now, session).is_ok() {
+                    tracing::info!("QQ 群被动回复已用尽（{denied:?}），改发主动消息");
+                    Some(Reply::Active)
+                } else {
+                    tracing::debug!("QQ 出站闸门拒绝（{denied:?}），本条不回复");
+                    None
+                }
+            }
+        }
+    }
+
+    /// The sticker names the model may use this turn. Empty when the switch is
+    /// off or the gallery is empty, which is also what keeps the prompt's
+    /// sticker section out of the text.
+    pub(super) fn sticker_names(&self) -> Vec<String> {
+        if self.cfg.llm.stickers {
+            super::super::stickers::names(&self.store)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(super) fn answer_private_chat(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        now: u64,
+    ) {
+        if !self.cfg.llm.direct {
+            return;
+        }
+        if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        if !self
+            .llm_direct
+            .allow(now, LLM_DIRECT_MIN_SECS, LLM_DIRECT_PER_HOUR)
+        {
+            tracing::debug!("QQ 助手私聊过于频繁，已忽略");
+            return;
+        }
+        let scope = super::super::llm::memory::Scope::Direct;
+        let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        // Direct chat has no group attachments: a picture the admin sends is
+        // not a group image and never becomes one.
+        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        if routes.is_empty() {
+            return;
+        }
+        // Claim the next sequence number *now*, not inside the spawned job:
+        // `deliver_live` may push a pending 开播 into this same passive window
+        // before the job gets to send, and two replies carrying `msg_seq: 1`
+        // means QQ drops one of them.
+        let msg_seq = self
+            .passive
+            .as_mut()
+            .map(|passive| {
+                passive.replies_used += 1;
+                passive.replies_used
+            })
+            .unwrap_or(1);
+        // Private chat keeps its own passive counter (`self.passive`): the
+        // notification sink and `deliver_live` spend from it too, and two
+        // counters over one platform budget would drift apart. The gate is
+        // still told what QQ answered, so a throttle pauses group replies.
+        let reply = Reply::Passive(outbound::Ticket {
+            msg_id: msg_id.to_string(),
+            seq: msg_seq,
+        });
+        let job = super::super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            reply,
+            gate: Arc::clone(&self.gate),
+            user_text: content.to_string(),
+            // Private chat is someone talking to the bot directly: as
+            // addressed as an `@`, so it keeps the full-length budget.
+            trigger: super::super::llm::Trigger::Mention,
+            // Member profiles are per group: the panel lists them by group, and
+            // one-to-one talk never becomes a group's profile.
+            speaker: None,
+            members: false,
+            image_url: None,
+            pins: self.cfg.llm.pins.clone(),
+            // Private chat builds no episodes; `run` also refuses to distil a
+            // non-group scope, so this switch only saves the work.
+            episodic: false,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: self.sticker_names(),
+            now,
+        };
+        tokio::spawn(super::super::llm::run(job));
+    }
+
+    /// A message in a group whose owner widened the message range.
+    ///
+    /// The bot was not addressed, so everything here is stricter than the `@`
+    /// path: silence is the default, and only two deterministic claims get
+    /// through — its name in the text, or a quote of something it said.
+    ///
+    /// Only text is used. A full message may carry pictures too, but nobody
+    /// addressed the bot, and fetching images for those would be the most
+    /// expensive way to be wrong.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn answer_group_message(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        author_bot: bool,
+        reply_id: Option<&str>,
+        author: Option<&str>,
+        now: u64,
+    ) {
+        if author_bot {
+            return;
+        }
+        // The switch first, before any matching: a busy group sends this event
+        // dozens of times a second and none of those lines should cost a scan.
+        if !self.cfg.llm.auto {
+            return;
+        }
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        let scope = super::super::llm::memory::Scope::Group(local_id);
+        let trigger = {
+            let memory = super::super::llm::memory::lock(&self.llm_memory);
+            let heard = super::super::routing::Heard {
+                at: false,
+                // The same message already arrived as an `@` and was answered
+                // there; answering twice is the one duplicate people notice.
+                answered: memory.was_asked(scope, msg_id),
+                replied_to_bot: reply_id.is_some_and(|id| memory.was_said(scope, id)),
+            };
+            match super::super::routing::group(content, heard) {
+                super::super::routing::Group::ReplyToBot => super::super::llm::Trigger::ReplyToBot,
+                super::super::routing::Group::NameHit => super::super::llm::Trigger::NameHit,
+                _ => return,
+            }
+        };
+        if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        // Its own budget: once every 45 s and ten an hour, so a group that did
+        // not address the bot hears from it rarely whatever the chatter.
+        if !self.llm_auto.entry(openid.to_string()).or_default().allow(
+            now,
+            LLM_AUTO_MIN_SECS,
+            LLM_AUTO_PER_HOUR,
+        ) {
+            tracing::debug!("QQ 群助手自动搭话过于频繁，已忽略");
+            return;
+        }
+        let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        if routes.is_empty() {
+            return;
+        }
+        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            return;
+        };
+        let job = super::super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            reply,
+            gate: Arc::clone(&self.gate),
+            user_text: content.to_string(),
+            trigger,
+            speaker: author.map(str::to_string),
+            members: self.cfg.llm.members,
+            image_url: None,
+            pins: self.cfg.llm.pins.clone(),
+            episodic: self.cfg.llm.episodic,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: Vec::new(),
+            now,
+        };
+        tokio::spawn(super::super::llm::run(job));
+    }
+}

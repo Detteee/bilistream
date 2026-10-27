@@ -28,6 +28,11 @@ fn sources() -> Vec<(PathBuf, String)> {
             if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
                 continue;
             }
+            // Test bodies live in `…/tests/` now; they are allowed to reach
+            // into whatever they are testing.
+            if path.components().any(|part| part.as_os_str() == "tests") {
+                continue;
+            }
             if let Ok(text) = fs::read_to_string(&path) {
                 out.push((path, text));
             }
@@ -198,7 +203,12 @@ fn reply_numbers_come_from_the_gate() {
     // Every path that answers an inbound message: the sequence has to come
     // from the gate, or two answers to one message collide on msg_seq 1 and
     // QQ keeps only the first.
-    let worker = find("worker.rs");
+    let worker = all
+        .iter()
+        .filter(|(path, _)| path.to_string_lossy().contains("/notify/worker/"))
+        .map(|(_, text)| code_only(text))
+        .collect::<Vec<_>>()
+        .join("\n");
     for entry in [
         "fn answer_group_at(",
         "fn answer_group_query(",
