@@ -8,6 +8,8 @@ import { readFile } from 'node:fs/promises';
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
 const {
+  LLM_EFFORT_BUDGET,
+  LLM_EFFORT_CUSTOM,
   LLM_MAX_EFFORTS,
   LLM_MAX_MODELS,
   LLM_MAX_PIN_BYTES,
@@ -15,7 +17,13 @@ const {
   LLM_MAX_PROVIDERS,
   LLM_PRESETS,
   NEW_PROVIDER_ID,
+  addModelEffort,
   assistantUpdate,
+  bindCards,
+  createCardsState,
+  effortChoices,
+  ensureReasoningEffort,
+  filterModelCatalog,
   llmPatch,
   llmPatchMatches,
   llmElements,
@@ -25,10 +33,13 @@ const {
   memberGroups,
   memoryDeletePath,
   memoryGroups,
+  mergeSelectedModels,
+  modelCatalogErrorMessage,
   modelsMeta,
   normalizeMemberProfiles,
   notifyLlmUpdate,
   normalizeProvider,
+  parseModelCatalog,
   parsePins,
   personaCopyDraft,
   personaErrorMessage,
@@ -44,9 +55,13 @@ const {
   providerLabel,
   providerPayload,
   providerPreset,
+  providerProbeBody,
   providersPayload,
   providerTableAfterDelete,
+  reasoningChoices,
+  removeModelEffort,
   renderLlmInto,
+  renderModelPicker,
   validateLlmPatch,
   validateProviders,
 } = await import('../src/js/notify-llm.js');
@@ -67,6 +82,10 @@ const IDS = [
   'notify-llm-persona-new', 'notify-llm-persona-copy', 'notify-llm-persona-save-default',
   'notify-llm-persona-reload', 'notify-llm-persona-dirty', 'notify-llm-persona-result',
   'notify-llm-persona-error',
+  'notify-llm-picker', 'notify-llm-picker-title', 'notify-llm-picker-summary',
+  'notify-llm-picker-search', 'notify-llm-picker-all', 'notify-llm-picker-count',
+  'notify-llm-picker-list', 'notify-llm-picker-error', 'notify-llm-picker-cancel',
+  'notify-llm-picker-add',
 ];
 
 class FakeElement {
@@ -435,9 +454,15 @@ test('客户端预校验：8 个提供商 / 8 个模型 / 8 个档位与 URL 规
 
   const emptyLevel = provider({
     id: 'p1', name: 'P', base_url: 'https://x.example',
-    models: [model({ efforts: [{ id: 'high', kind: 'level', value: '' }] })],
+    models: [model({ efforts: [{ id: '', kind: { kind: 'level', value: 'high' } }] })],
   });
-  assert.match(validateProviders([emptyLevel]).join('\n'), /level 档位需要一个名字/);
+  assert.match(validateProviders([emptyLevel]).join('\n'), /档位名不能为空/);
+
+  const emptyValue = provider({
+    id: 'p1', name: 'P', base_url: 'https://x.example',
+    models: [model({ efforts: [{ id: 'high', kind: { kind: 'level', value: '' } }] })],
+  });
+  assert.match(validateProviders([emptyValue]).join('\n'), /请填 API 参数值/);
 
   assert.match(validateProviders([provider({ id: 'p1', name: 'P', base_url: 'http://example.com' })]).join('\n'), /必须使用 https/);
   assert.deepEqual(validateProviders([provider({ id: 'p1', name: 'P', base_url: 'http://127.0.0.1:8080/v1' })]), []);
@@ -502,6 +527,178 @@ test('编辑器：密码框恒空、占位符与提示只来自 set，且显示 
   assert.match(freshEditor.textContent, /未配置：输入 API Key 后保存/);
   assert.equal(collect(freshEditor).some(node => node.id === 'notify-llm-provider-clear-key-p2'), false);
   assert.match(freshEditor.textContent, /还没有模型；目录外 ID 仍可直接发送/);
+});
+
+test('推理下拉：默认 + 已有档位 + 标准预设，off 说人话', () => {
+  const choices = reasoningChoices(model({
+    reasoning: 'minimal',
+    efforts: [
+      { id: 'minimal', kind: { kind: 'level', value: 'minimal' } },
+      { id: 'off', kind: { kind: 'off' } },
+    ],
+  }));
+  assert.deepEqual(choices.map(item => item.value), ['', 'minimal', 'off', 'low', 'medium', 'high', 'max']);
+  assert.equal(choices[0].label, '默认');
+  assert.equal(choices[2].label, '关闭思考');
+  assert.equal(choices[3].label, 'low');
+});
+
+test('选标准推理档位时补一条 effort，已存在的不重复，满 8 条拒绝', () => {
+  const high = ensureReasoningEffort(model(), 'high');
+  assert.equal(high.added, true);
+  assert.equal(high.model.reasoning, 'high');
+  assert.deepEqual(high.model.efforts, [{ id: 'high', kind: { kind: 'level', value: 'high' } }]);
+
+  const offEffort = ensureReasoningEffort(model(), 'off');
+  assert.deepEqual(offEffort.model.efforts, [{ id: 'off', kind: { kind: 'off' } }]);
+
+  const existing = model({ efforts: [{ id: 'high', kind: { kind: 'level', value: 'high' } }] });
+  const again = ensureReasoningEffort(existing, 'high');
+  assert.equal(again.added, false);
+  assert.equal(again.model.efforts.length, 1);
+
+  const full = model({ efforts: Array.from({ length: LLM_MAX_EFFORTS }, (_, index) => ({ id: `e${index}`, kind: { kind: 'off' } })) });
+  const rejected = ensureReasoningEffort(full, 'max');
+  assert.equal(rejected.rejected, true);
+  assert.equal(rejected.model.reasoning, '');
+  assert.equal(rejected.model.efforts.length, LLM_MAX_EFFORTS);
+});
+
+test('档位新增/删除只改副本，索引越界不动', () => {
+  const original = model({ efforts: [{ id: 'low', kind: { kind: 'level', value: 'low' } }] });
+  const added = addModelEffort(original);
+  assert.equal(added.added, true);
+  assert.equal(original.efforts.length, 1);
+  assert.equal(added.model.efforts.length, 2);
+  assert.equal(added.model.efforts[1].id, '');
+
+  const removed = removeModelEffort(added.model, 0);
+  assert.equal(removed.removed, true);
+  assert.deepEqual(removed.model.efforts.map(item => item.id), ['']);
+  assert.equal(removeModelEffort(added.model, 9).removed, false);
+  assert.equal(removeModelEffort(added.model, -1).removed, false);
+
+  const chosen = model({ reasoning: 'high', efforts: [{ id: 'low', kind: { kind: 'level', value: 'low' } }, { id: 'high', kind: { kind: 'level', value: 'high' } }] });
+  assert.equal(removeModelEffort(chosen, 1).model.reasoning, '');
+  assert.equal(removeModelEffort(chosen, 0).model.reasoning, 'high');
+
+  const full = model({ efforts: Array.from({ length: LLM_MAX_EFFORTS }, (_, index) => ({ id: `e${index}`, kind: { kind: 'off' } })) });
+  assert.equal(addModelEffort(full).added, false);
+});
+
+test('档位名下拉：预设/关闭/预算/自定义各自选中正确项', () => {
+  assert.equal(effortChoices({ id: 'high', kind: { kind: 'level', value: 'high' } }).selected, 'high');
+  assert.equal(effortChoices({ id: 'off', kind: { kind: 'off' } }).selected, 'off');
+  assert.equal(effortChoices({ id: 'long', kind: { kind: 'budget', value: 4096 } }).selected, LLM_EFFORT_BUDGET);
+  assert.equal(effortChoices({ id: 'minimal', kind: { kind: 'level', value: 'minimal' } }).selected, LLM_EFFORT_CUSTOM);
+  assert.ok(effortChoices({ id: 'x', kind: { kind: 'level', value: 'x' } }).values.includes(LLM_EFFORT_CUSTOM));
+});
+
+test('展开模型渲染档位行不再抛错，文案不再暴露内部类型', () => {
+  const doc = makeDocument();
+  const els = llmElements(doc);
+  const draft = [provider({
+    id: 'p1',
+    models: [model({ id: 'm-1', efforts: [{ id: 'low', kind: { kind: 'level', value: 'low' } }] })],
+  })];
+  const state = { ...createCardsState(), providerDraft: draft, editingProvider: 'p1' };
+  state.expandedModels.add('p1:0');
+  const screen = bindCards(state);
+  assert.doesNotThrow(() => screen.renderProviders(doc, els, { ready: true, providers: draft }, { editing: true }));
+  const list = els.providerList;
+  assert.equal(byId(list, 'notify-llm-effort-kind-p1-0-0').value, 'low');
+  assert.equal(byId(list, 'notify-llm-effort-value-p1-0-0').value, 'low');
+  assert.match(byId(list, 'notify-llm-effort-add-p1-0').textContent, /添加档位/);
+  assert.match(byId(list, 'notify-llm-model-efforts-p1-0').textContent, /思考档 1 档/);
+  assert.match(byId(list, 'notify-llm-efforts-p1-0').textContent, /API 参数值/);
+  assert.equal(byId(list, 'notify-llm-efforts-p1-0').textContent.includes('档位 ID'), false);
+});
+
+test('探测请求体：新提供商不带 id，已保存 Key 留空则不带 api_key', () => {
+  assert.deepEqual(providerProbeBody(provider({ id: 'p1' }), 'sk-1'), {
+    base_url: 'https://relay.example/v1',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    id: 'p1',
+    api_key: 'sk-1',
+  });
+  const savedOnly = providerProbeBody(provider({ id: 'p1' }), null);
+  assert.equal(Object.hasOwn(savedOnly, 'api_key'), false);
+  const fresh = providerProbeBody(provider({ id: '', base_url: 'https://new.example/v1' }), 'sk-2');
+  assert.equal(Object.hasOwn(fresh, 'id'), false);
+  assert.equal(fresh.api_key, 'sk-2');
+});
+
+test('模型目录解析：去重、保序、忽略空 id、最多 500 条', () => {
+  assert.deepEqual(parseModelCatalog({
+    data: { models: [{ id: 'b', name: 'B' }, { id: 'a' }, { id: 'b', name: 'B2' }, null, { id: '  ' }] },
+  }), [{ id: 'b', name: 'B' }, { id: 'a', name: 'a' }]);
+  assert.deepEqual(parseModelCatalog({}), []);
+  assert.equal(parseModelCatalog({ data: { models: Array.from({ length: 501 }, (_, index) => ({ id: `m${index}` })) } }).length, 500);
+});
+
+test('模型搜索：ID/名称都匹配，大小写不敏感，空查询返回全部', () => {
+  const catalog = [{ id: 'DeepSeek-V4', name: 'DeepSeek V4' }, { id: 'kimi-k2', name: 'Kimi K2' }];
+  assert.deepEqual(filterModelCatalog(catalog, 'deep').map(item => item.id), ['DeepSeek-V4']);
+  assert.deepEqual(filterModelCatalog(catalog, 'KIMI').map(item => item.id), ['kimi-k2']);
+  assert.equal(filterModelCatalog(catalog, '  ').length, 2);
+});
+
+test('添加所选：跳过已存在与重复项，超过 8 个停止', () => {
+  const result = mergeSelectedModels(
+    [model({ id: 'a', name: 'A' })],
+    [{ id: 'a' }, { id: 'b', name: 'B' }, { id: 'b', name: 'B2' }, { id: '' }],
+    2,
+  );
+  assert.equal(result.added, 1);
+  assert.equal(result.skipped, 3);
+  assert.equal(result.limited, 0);
+  assert.deepEqual(result.models.map(item => item.id), ['a', 'b']);
+
+  const limited = mergeSelectedModels([model({ id: 'a' }), model({ id: 'b' })], [{ id: 'c' }, { id: 'd' }], 3);
+  assert.equal(limited.added, 1);
+  assert.equal(limited.limited, 1);
+  assert.deepEqual(limited.models.map(item => item.id), ['a', 'b', 'c']);
+});
+
+test('获取模型错误翻译：Key 被拒/连不上/参数错误', () => {
+  assert.equal(modelCatalogErrorMessage({ status: 403, body: {} }), '这个 Key 被提供方拒绝了');
+  assert.equal(modelCatalogErrorMessage({ status: 502, body: { data: { code: 'models_unauthorized' } } }), '这个 Key 被提供方拒绝了');
+  assert.equal(modelCatalogErrorMessage({ status: 502, body: { data: { code: 'models_unreachable' } } }), '连不上这个地址');
+  assert.equal(modelCatalogErrorMessage({ status: 400, body: { data: { code: 'invalid_field', message: '先填地址。' } } }), '先填地址。');
+  assert.equal(modelCatalogErrorMessage(new Error('请求超时，请刷新确认操作结果后再重试')), '连不上这个地址');
+});
+
+test('获取模型弹窗：已有项禁用、勾选态、搜索过滤、错误与关闭', () => {
+  const doc = makeDocument();
+  const els = llmElements(doc);
+  const selected = new Set(['b']);
+  const picker = {
+    open: true, loading: false, error: '', query: '', providerLabel: '我的中转',
+    catalog: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }],
+    selected,
+    existing: new Set(['a']),
+  };
+  renderModelPicker(doc, els, picker);
+  assert.equal(els.picker.hidden, false);
+  assert.match(els.pickerSummary.textContent, /我的中转：3 个可用模型/);
+  const items = findByClass(els.pickerList, 'notify-llm-picker-item');
+  assert.equal(items.length, 3);
+  assert.equal(findByClass(items[0], 'notify-llm-picker-check')[0].disabled, true);
+  assert.equal(findByClass(items[1], 'notify-llm-picker-check')[0].checked, true);
+  assert.equal(els.pickerAdd.disabled, false);
+  assert.match(els.pickerAdd.textContent, /添加所选（1）/);
+
+  renderModelPicker(doc, els, { ...picker, query: 'C' });
+  assert.equal(findByClass(els.pickerList, 'notify-llm-picker-item').length, 1);
+  assert.equal(els.pickerSearch.value, 'C');
+
+  renderModelPicker(doc, els, { ...picker, open: false });
+  assert.equal(els.picker.hidden, true);
+
+  renderModelPicker(doc, els, { ...picker, error: '连不上这个地址', catalog: [], selected: new Set() });
+  assert.equal(els.pickerError.textContent, '连不上这个地址');
+  assert.equal(els.pickerAdd.disabled, true);
 });
 
 test('接话模型下拉按提供商展开，保留目录外的已选值', () => {

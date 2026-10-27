@@ -14,6 +14,7 @@ export const LLM_PERSONA_NAME_MAX = 40;
 export const LLM_PERSONA_CONTENT_MAX = 4096;
 export const PERSONA_BUILTIN_FALLBACK = { name: '内置卡：大肥鱼', content: '' };
 export const PERSONA_PATH = '/api/notify/llm/personas';
+export const LLM_PICKER_PATH = '/api/notify/llm/providers/models';
 
 // 值必须和 src/notify/config.rs 的 serde 表示一致，别按界面文案猜。
 export const LLM_PROTOCOLS = ['chat_completions', 'responses', 'anthropic_messages'];
@@ -188,6 +189,16 @@ export const IDS = {
   providerAdd: 'notify-llm-provider-add',
   providerResult: 'notify-llm-provider-result',
   providerError: 'notify-llm-provider-error',
+  picker: 'notify-llm-picker',
+  pickerTitle: 'notify-llm-picker-title',
+  pickerSummary: 'notify-llm-picker-summary',
+  pickerSearch: 'notify-llm-picker-search',
+  pickerAll: 'notify-llm-picker-all',
+  pickerCount: 'notify-llm-picker-count',
+  pickerList: 'notify-llm-picker-list',
+  pickerError: 'notify-llm-picker-error',
+  pickerCancel: 'notify-llm-picker-cancel',
+  pickerAdd: 'notify-llm-picker-add',
   model: 'notify-llm-model',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
@@ -277,6 +288,89 @@ export function normalizeModel(model = {}) {
     reasoning: String(raw.reasoning ?? ''),
     efforts: Array.isArray(raw.efforts) ? raw.efforts.slice(0, 8).map(normalizeEffort) : [],
   };
+}
+
+// 思考档在界面上的名字：off 说人话，其余直接用后端认的档位名。
+export const LLM_EFFORT_PRESETS = ['off', 'low', 'medium', 'high', 'max'];
+export const LLM_EFFORT_CUSTOM = '__custom__';
+export const LLM_EFFORT_BUDGET = '__budget__';
+export const LLM_EFFORT_LABELS = {
+  off: '关闭思考',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  max: 'max',
+  [LLM_EFFORT_CUSTOM]: '自定义…',
+  [LLM_EFFORT_BUDGET]: '预算 token',
+};
+
+// 推理下拉：默认（不发参数）→ 模型已有档位 → 标准预设。顺序固定，测试与
+// 后端都靠它；已有档位在前，用户配置过的名字不会被预设挤掉。
+export function reasoningChoices(model) {
+  const current = normalizeModel(model);
+  const values = [''];
+  for (const item of current.efforts) {
+    if (item.id && !values.includes(item.id)) values.push(item.id);
+  }
+  for (const preset of LLM_EFFORT_PRESETS) {
+    if (!values.includes(preset)) values.push(preset);
+  }
+  if (current.reasoning && !values.includes(current.reasoning)) values.push(current.reasoning);
+  return values.map(value => ({
+    value,
+    label: value === '' ? '默认' : (value === 'off' ? '关闭思考' : value),
+  }));
+}
+
+// 选中一个 efforts 里还没有的预设时，把它补成真正的档位；否则后端按 id
+// 找不到，等于什么都没发（界面写着 high、实际不思考）。
+export function ensureReasoningEffort(model, reasoning) {
+  const next = normalizeModel(model);
+  const id = String(reasoning ?? '').trim();
+  next.reasoning = id;
+  if (!id || next.efforts.some(item => item.id === id)) {
+    return { model: next, added: false, rejected: false };
+  }
+  if (next.efforts.length >= LLM_MAX_EFFORTS) {
+    next.reasoning = '';
+    return { model: next, added: false, rejected: true };
+  }
+  next.efforts = [...next.efforts, id === 'off' ? off() : effort(id, { kind: 'level', value: id })];
+  return { model: next, added: true, rejected: false };
+}
+
+export function addModelEffort(model) {
+  const next = normalizeModel(model);
+  if (next.efforts.length >= LLM_MAX_EFFORTS) return { model: next, added: false };
+  next.efforts = [...next.efforts, { id: '', kind: { kind: 'level', value: '' } }];
+  return { model: next, added: true };
+}
+
+export function removeModelEffort(model, index) {
+  const next = normalizeModel(model);
+  if (!Number.isInteger(index) || index < 0 || index >= next.efforts.length) {
+    return { model: next, removed: false };
+  }
+  const removed = next.efforts[index];
+  next.efforts = next.efforts.filter((_, itemIndex) => itemIndex !== index);
+  // 推理下拉存的是档位名；档位删了还留着名字，后端会当成没开思考。
+  if (next.reasoning && next.reasoning === removed.id) next.reasoning = '';
+  return { model: next, removed: true };
+}
+
+// 档位行的「档位名」下拉。预算档是旧数据，只在真遇到 budget 时多给一个选项，
+// 新行不暴露这个内部概念；其余就是 off / 五个预设 / 自定义。
+export function effortChoices(item) {
+  const raw = item && typeof item === 'object' ? item : {};
+  const kind = normalizeEffortKind(raw.kind, raw.value);
+  const values = [...LLM_EFFORT_PRESETS];
+  if (kind.kind === 'budget') values.push(LLM_EFFORT_BUDGET);
+  values.push(LLM_EFFORT_CUSTOM);
+  let selected = LLM_EFFORT_CUSTOM;
+  if (kind.kind === 'off') selected = 'off';
+  else if (kind.kind === 'budget') selected = LLM_EFFORT_BUDGET;
+  else if (LLM_EFFORT_PRESETS.includes(String(raw.id ?? ''))) selected = String(raw.id);
+  return { values, labels: LLM_EFFORT_LABELS, selected };
 }
 
 export const NEW_PROVIDER_ID = '__new__';
@@ -480,6 +574,88 @@ export function providerErrorMessage(error) {
   return body.message || data.message || error?.message || '保存失败，请稍后重试。';
 }
 
+// ---------- 获取可用模型（只读探测） ----------
+
+// 探测请求沿用已保存的 id / 地址 / Key 兜底规则：没有 id 才必须带齐地址和 Key。
+export function providerProbeBody(provider, key = null) {
+  const p = normalizeProvider(provider);
+  const body = {
+    base_url: p.base_url.trim(),
+    protocol: p.protocol,
+    auth: p.auth,
+  };
+  if (p.id) body.id = p.id;
+  const apiKey = String(key ?? '').trim();
+  if (apiKey) body.api_key = apiKey;
+  return body;
+}
+
+// 只取 {id,name}，按 id 去重、保序；服务端最多回 500 条，这里再兜一次底。
+export function parseModelCatalog(result) {
+  const root = result && typeof result === 'object' ? result : {};
+  const payload = root.data && typeof root.data === 'object' && !Array.isArray(root.data) ? root.data : root;
+  const list = Array.isArray(payload?.models) ? payload.models : [];
+  const seen = new Set();
+  const models = [];
+  for (const item of list) {
+    const raw = typeof item === 'string' ? { id: item, name: item } : item;
+    const id = String(raw?.id ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: String(raw?.name ?? '').trim() || id });
+    if (models.length >= 500) break;
+  }
+  return models;
+}
+
+export function filterModelCatalog(models, query) {
+  const list = Array.isArray(models) ? models : [];
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return list.slice();
+  return list.filter(model => model.id.toLowerCase().includes(needle) || model.name.toLowerCase().includes(needle));
+}
+
+// 把勾选的目录项追加到模型表：跳过空 id 与已存在的 id，最多 8 个。
+export function mergeSelectedModels(models, selected, limit = LLM_MAX_MODELS) {
+  const next = (Array.isArray(models) ? models : []).map(normalizeModel);
+  const ids = new Set(next.map(model => model.id).filter(Boolean));
+  let added = 0;
+  let skipped = 0;
+  let limited = 0;
+  for (const item of Array.isArray(selected) ? selected : []) {
+    const raw = typeof item === 'string' ? { id: item } : item;
+    const id = String(raw?.id ?? '').trim();
+    if (!id || ids.has(id)) {
+      skipped += 1;
+      continue;
+    }
+    if (next.length >= limit) {
+      limited += 1;
+      continue;
+    }
+    ids.add(id);
+    next.push(normalizeModel({ id, name: String(raw?.name ?? '').trim() || id }));
+    added += 1;
+  }
+  return { models: next, added, skipped, limited };
+}
+
+export function modelCatalogErrorMessage(error) {
+  const body = error && error.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  if (error?.status === 401 || error?.status === 403 || data.code === 'models_unauthorized') {
+    return '这个 Key 被提供方拒绝了';
+  }
+  if (data.code === 'models_unreachable' || error?.status === 502) {
+    return '连不上这个地址';
+  }
+  if (error?.status === 400) {
+    return data.message || body.message || '先填 API 地址与密钥，再获取可用模型。';
+  }
+  if (!error?.status) return '连不上这个地址';
+  return body.message || error?.message || '获取可用模型失败，请稍后重试。';
+}
+
 export function llmPatch(input) {
   const source = input && typeof input === 'object' ? input : {};
   const switches = source.switches && typeof source.switches === 'object' ? source.switches : {};
@@ -620,13 +796,13 @@ export function validateProviders(providers) {
       }
       if (model.efforts.length > LLM_MAX_EFFORTS) problems.push(`${modelSlot}：最多 ${LLM_MAX_EFFORTS} 个档位。`);
       model.efforts.forEach((item, effortIndex) => {
-        if (!item.id.trim()) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位 ID 不能为空。`);
-        else if (charLength(item.id) > 32) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位 ID 最多 32 个字符。`);
+        if (!item.id.trim()) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位名不能为空。`);
+        else if (charLength(item.id) > 32) problems.push(`${modelSlot} 档位 ${effortIndex + 1}：档位名最多 32 个字符。`);
         if (item.kind.kind === 'level' && !item.kind.value.trim()) {
-          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：level 档位需要一个名字。`);
+          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：请填 API 参数值。`);
         }
         if (item.kind.kind === 'budget' && (!Number.isInteger(item.kind.value) || item.kind.value <= 0)) {
-          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：预算必须是正整数。`);
+          problems.push(`${modelSlot} 档位 ${effortIndex + 1}：预算 token 必须是正整数。`);
         }
       });
     });

@@ -18,6 +18,7 @@
 
 pub(crate) mod complete;
 pub(crate) mod memory;
+pub(crate) mod models;
 pub(crate) mod picture;
 pub(crate) mod prompt;
 

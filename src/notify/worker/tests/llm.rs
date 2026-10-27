@@ -482,7 +482,7 @@ async fn the_relay_client_refuses_to_follow_a_redirect() {
 
     // The client that does the fetching is the assistant's own, not the QQ
     // one, and it reports the 302 instead of chasing it.
-    let hop = super::build_llm_http()
+    let hop = crate::notify::llm::complete::client()
         .get(format!("{}/redirect", relay.base()))
         .send()
         .await

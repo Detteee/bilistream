@@ -3,11 +3,12 @@
 // 状态全部活在 `createLlmPanel()` 的闭包里——模块级没有任何变量，面板只有一份
 // 实例，由 `initNotifyLlm` 建。这样「谁改了什么」只有一处可查，也不会出现两个
 // 页签各持一份模块状态的老问题。
-import { deleteJson, fetchWithWebUiAuth, putJson, readJsonApiResponse } from './api.js';
+import { deleteJson, fetchWithWebUiAuth, postJson, putJson, readJsonApiResponse } from './api.js';
+import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setText } from './notify-llm-cards.js';
 
@@ -52,7 +53,26 @@ export function showPersonaError(els, error) {
 }
 
 export function createLlmPanel({ onReload } = {}) {
-  const state = { ...createCardsState(), view: null, reload: null, busy: false, dirty: false };
+  const state = {
+    ...createCardsState(),
+    view: null,
+    reload: null,
+    busy: false,
+    dirty: false,
+    picker: {
+      open: false,
+      token: 0,
+      triggerId: '',
+      providerKey: '',
+      providerLabel: '',
+      loading: false,
+      error: '',
+      catalog: [],
+      query: '',
+      selected: new Set(),
+      existing: new Set(),
+    },
+  };
   state.reload = typeof onReload === 'function' ? onReload : null;
 
 function isConflict(error) {
@@ -124,7 +144,9 @@ function errorMessage(error) {
   const handlers = {
     beginProviderEdit, deleteProvider, cancelProviderEdit, saveProviderEditor,
     restoreProviderModels, addProviderModel, removeProviderModel, toggleProviderEfforts,
-    addProviderEffort, removeProviderEffort, deleteMemory, deleteMember, deleteSticker,
+    addProviderEffort, removeProviderEffort, changeProviderReasoning,
+    openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
+    addPickedModels, deleteMemory, deleteMember, deleteSticker,
     editPersona, setDefaultPersona, deletePersona,
   };
   const screen = bindCards(state, handlers);
@@ -164,7 +186,7 @@ function collectProviderDom(key) {
     const expanded = state.expandedModels.has(`${key}:${index}`);
     const contextRaw = Number.parseInt(providerInput(`notify-llm-model-ctx-${key}-${index}`)?.value ?? '', 10);
     const maxRaw = Number.parseInt(providerInput(`notify-llm-model-max-${key}-${index}`)?.value ?? '', 10);
-    models.push(normalizeModel({
+    const next = normalizeModel({
       id: idInput.value,
       name: providerInput(`notify-llm-model-name-${key}-${index}`)?.value ?? '',
       vision: providerInput(`notify-llm-model-vision-${key}-${index}`)?.checked === true,
@@ -172,7 +194,10 @@ function collectProviderDom(key) {
       max_tokens: Number.isInteger(maxRaw) ? maxRaw : 128,
       reasoning: providerInput(`notify-llm-model-reasoning-${key}-${index}`)?.value || '',
       efforts: expanded ? readEffortsFromDom(key, index) : (prior?.efforts || []),
-    }));
+    });
+    // 后端按档位名查找；找不到就不发思考参数，所以别让下拉显示一个不存在的档位。
+    if (next.reasoning && !next.efforts.some((item) => item.id === next.reasoning)) next.reasoning = '';
+    models.push(next);
   }
   provider.models = models;
   return provider;
@@ -185,13 +210,15 @@ function readEffortsFromDom(key, modelIndex) {
     if (!kindInput) break;
     const rawId = providerInput(`notify-llm-effort-id-${key}-${modelIndex}-${index}`)?.value.trim() || '';
     const rawValue = providerInput(`notify-llm-effort-value-${key}-${modelIndex}-${index}`)?.value ?? '';
-    if (kindInput.value === 'off') {
+    const kindValue = kindInput.value;
+    if (kindValue === 'off') {
       efforts.push({ id: rawId || 'off', kind: { kind: 'off' } });
-    } else if (kindInput.value === 'budget') {
+    } else if (kindValue === LLM_EFFORT_BUDGET) {
       const budget = Number.parseInt(rawValue, 10);
       efforts.push({ id: rawId || `budget-${index + 1}`, kind: { kind: 'budget', value: Number.isInteger(budget) ? budget : 0 } });
     } else {
-      efforts.push({ id: rawId || rawValue, kind: { kind: 'level', value: String(rawValue) } });
+      const value = kindValue === LLM_EFFORT_CUSTOM ? String(rawValue) : String(rawValue || kindValue);
+      efforts.push({ id: rawId || value, kind: { kind: 'level', value } });
     }
   }
   return efforts;
@@ -307,8 +334,10 @@ function addProviderEffort(key, modelIndex) {
   collectProviderDom(key);
   const provider = draftProvider(key);
   const model = provider?.models[modelIndex];
-  if (!model || model.efforts.length >= LLM_MAX_EFFORTS) return;
-  model.efforts.push({ id: '', kind: { kind: 'level', value: '' } });
+  if (!model) return;
+  const result = addModelEffort(model);
+  if (!result.added) return;
+  provider.models[modelIndex] = result.model;
   state.expandedModels.add(`${key}:${modelIndex}`);
   refreshProviderSection();
   markDirty();
@@ -317,12 +346,125 @@ function addProviderEffort(key, modelIndex) {
 function removeProviderEffort(key, modelIndex, effortIndex) {
   if (state.busy) return;
   collectProviderDom(key);
-  const model = draftProvider(key)?.models[modelIndex];
+  const provider = draftProvider(key);
+  const model = provider?.models[modelIndex];
   if (!model) return;
-  model.efforts.splice(effortIndex, 1);
+  const result = removeModelEffort(model, effortIndex);
+  if (!result.removed) return;
+  provider.models[modelIndex] = result.model;
   state.expandedModels.add(`${key}:${modelIndex}`);
   refreshProviderSection();
   markDirty();
+}
+
+// 选标准档位时顺手补一条 effort，否则后端按名字找不到就等于没开思考。
+function changeProviderReasoning(key, modelIndex, reasoning) {
+  if (state.busy) return;
+  collectProviderDom(key);
+  const provider = draftProvider(key);
+  const model = provider?.models[modelIndex];
+  if (!model) return;
+  hideError(elements().providerError);
+  const result = ensureReasoningEffort(model, reasoning);
+  provider.models[modelIndex] = result.model;
+  if (result.rejected) {
+    showError(elements().providerError, `一个模型最多 ${LLM_MAX_EFFORTS} 个思考档。`);
+  }
+  refreshProviderSection();
+  markDirty();
+}
+
+// ---------- 获取可用模型 ----------
+
+function renderPicker() {
+  screen.renderModelPicker(document, elements(), state.picker);
+}
+
+function openModelPicker(key) {
+  if (state.busy || state.editingProvider === null || state.picker.open) return;
+  const provider = collectProviderDom(key);
+  if (!provider) return;
+  const body = providerProbeBody(provider, providerInput(`notify-llm-provider-key-${key}`)?.value.trim() || null);
+  if (!body.base_url && !body.id) {
+    showError(elements().providerError, '先填 API 地址与密钥，再获取可用模型。');
+    return;
+  }
+  const picker = state.picker;
+  picker.open = true;
+  picker.token += 1;
+  picker.providerKey = key;
+  picker.providerLabel = providerLabel(provider);
+  picker.triggerId = `notify-llm-provider-fetch-models-${key}`;
+  picker.loading = true;
+  picker.error = '';
+  picker.catalog = [];
+  picker.query = '';
+  picker.selected = new Set();
+  picker.existing = new Set(provider.models.map(model => model.id).filter(Boolean));
+  hideError(elements().providerError);
+  renderPicker();
+
+  const token = picker.token;
+  postJson(LLM_PICKER_PATH, body).then(result => {
+    if (!picker.open || picker.token !== token) return;
+    picker.catalog = parseModelCatalog(result);
+    picker.loading = false;
+    renderPicker();
+  }).catch(error => {
+    if (!picker.open || picker.token !== token) return;
+    picker.loading = false;
+    picker.error = modelCatalogErrorMessage(error);
+    renderPicker();
+  });
+}
+
+function closeModelPicker() {
+  const picker = state.picker;
+  if (!picker.open) return;
+  const triggerId = picker.triggerId;
+  picker.open = false;
+  picker.token += 1;
+  picker.selected = new Set();
+  renderPicker();
+  document.getElementById(triggerId)?.focus?.();
+}
+
+function togglePickerModel(id, checked) {
+  if (!state.picker.open) return;
+  if (checked) state.picker.selected.add(id);
+  else state.picker.selected.delete(id);
+}
+
+function toggleAllPickerModels() {
+  const picker = state.picker;
+  if (!picker.open || picker.loading) return;
+  const visible = filterModelCatalog(picker.catalog, picker.query)
+    .filter(model => !picker.existing.has(model.id));
+  if (!visible.length) return;
+  const allSelected = visible.every(model => picker.selected.has(model.id));
+  for (const model of visible) {
+    if (allSelected) picker.selected.delete(model.id);
+    else picker.selected.add(model.id);
+  }
+  renderPicker();
+}
+
+function addPickedModels() {
+  const picker = state.picker;
+  if (!picker.open || picker.loading || picker.error || !picker.selected.size) return;
+  const provider = draftProvider(picker.providerKey);
+  if (!provider) return;
+  const picked = picker.catalog.filter(model => picker.selected.has(model.id));
+  const result = mergeSelectedModels(provider.models, picked);
+  provider.models = result.models;
+  refreshProviderSection();
+  closeModelPicker();
+  markDirty();
+  const parts = [];
+  if (result.added) parts.push(`已添加 ${result.added} 个模型。`);
+  if (result.limited) parts.push(`最多 ${LLM_MAX_MODELS} 个模型，还有 ${result.limited} 个没有添加。`);
+  if (result.skipped) parts.push(`${result.skipped} 个已在目录里，已跳过。`);
+  setText(elements().providerResult, parts.join('') || '没有可添加的模型。');
 }
 
 function setBusy(next) {
@@ -814,10 +956,29 @@ function wire() {
   els.personaCopy?.addEventListener('click', openCopyPersona);
   els.personaSaveDefault?.addEventListener('click', saveDefaultPersona);
   els.personaReload?.addEventListener('click', reloadPersonas);
+  if (els.picker) {
+    if (typeof MutationObserver === 'function') bindDialog(els.picker, closeModelPicker);
+    els.picker.addEventListener('click', event => {
+      if (event.target === els.picker) closeModelPicker();
+    });
+    els.pickerCancel?.addEventListener('click', closeModelPicker);
+    els.pickerAll?.addEventListener('click', toggleAllPickerModels);
+    els.pickerAdd?.addEventListener('click', addPickedModels);
+    els.pickerSearch?.addEventListener('input', () => {
+      state.picker.query = els.pickerSearch.value;
+      renderPicker();
+    });
+  }
 }
 
   function update(data) {
     if (!document.getElementById(IDS.panel)) return;
+    if (state.picker.open) {
+      state.picker.open = false;
+      state.picker.token += 1;
+      state.picker.selected = new Set();
+      renderPicker();
+    }
     state.view = llmView(data);
     state.dirty = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });

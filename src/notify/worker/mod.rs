@@ -671,22 +671,6 @@ fn build_http(cfg: &NotifyConfig) -> reqwest::Client {
     builder.build().unwrap_or_default()
 }
 
-/// The client the group assistant talks to relays with.
-///
-/// Separate from [`build_http`] on purpose: a relay that thinks for 20 s is
-/// normal, a QQ API call that thinks for 20 s is a bug, and one shared client
-/// cannot express both. Redirects are off because the only URL this client is
-/// given that we did not build ourselves is a QQ attachment, and following a
-/// hop would let a relay point us at the LAN.
-fn build_llm_http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(super::llm::complete::REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 #[path = "tests/supervisor.rs"]
 mod tests;

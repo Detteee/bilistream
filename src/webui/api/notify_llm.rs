@@ -416,6 +416,140 @@ pub(crate) async fn update_llm_providers(
     }
 }
 
+/// What the panel sends when it asks a provider for its model list.
+#[derive(serde::Deserialize)]
+pub(crate) struct ModelsProbe {
+    /// A saved card: its address and key stand in for the empty fields.
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    protocol: Protocol,
+    #[serde(default)]
+    auth: Auth,
+}
+
+/// `POST /api/notify/llm/providers/models`: 「获取可用模型」.
+///
+/// The key never leaves the server: a saved card is probed with its sealed
+/// key, so the panel can list models without asking for a secret it already
+/// has. Typed keys win over the saved one, which is what makes this usable
+/// while a new card is still being filled in.
+pub(crate) async fn list_llm_provider_models(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(mut probe): Json<ModelsProbe>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let saved = match store::load_llm_providers(&store) {
+        Ok((providers, _)) => providers,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let target = match probe_target(&mut probe, &saved) {
+        Ok(target) => target,
+        Err(RelayError::Invalid(field, message)) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                Some(json!({ "code": "invalid_field", "field": field })),
+                message,
+            )
+        }
+        Err(RelayError::Refused(refusal)) => return super::refused(refusal),
+        Err(RelayError::Status(status, message)) => return reply(status, None, message),
+    };
+    let http = crate::notify::llm::complete::client();
+    let ProbeTarget {
+        base_url,
+        api_key,
+        protocol,
+        auth,
+    } = target;
+    match crate::notify::llm::models::probe(&http, &base_url, protocol, auth, &api_key).await {
+        Ok(models) => reply(
+            StatusCode::OK,
+            Some(crate::notify::llm::models::view(models)),
+            "",
+        ),
+        Err(error) => reply(
+            StatusCode::BAD_GATEWAY,
+            Some(json!({ "code": error.code() })),
+            match error {
+                crate::notify::llm::models::ProbeError::Rejected => {
+                    "这个地址拒绝了密钥，检查 Key 是否正确。".to_string()
+                }
+                crate::notify::llm::models::ProbeError::Unreachable => {
+                    "连不上这个地址，或者它返回的不是模型列表。".to_string()
+                }
+            },
+        ),
+    }
+}
+
+/// A probe, resolved against what is already saved.
+struct ProbeTarget {
+    base_url: String,
+    api_key: String,
+    protocol: Protocol,
+    auth: Auth,
+}
+
+/// Which address, key and dialect to ask. Precedence is the same as saving: a
+/// field the operator typed wins, an empty field falls back to the saved card
+/// named by `id`. Both empty is a refusal, not a request to some default host.
+fn probe_target(
+    probe: &mut ModelsProbe,
+    saved: &[crate::notify::store::LlmProvider],
+) -> Result<ProbeTarget, RelayError> {
+    let saved_one = probe
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| saved.iter().find(|provider| provider.id == id));
+    let base_url = match probe.base_url.trim() {
+        "" => saved_one.map(|provider| provider.base_url.clone()),
+        base => Some(base.to_string()),
+    };
+    let typed = probe
+        .api_key
+        .take()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    let api_key = typed.or_else(|| {
+        saved_one
+            .map(|provider| provider.api_key.to_string())
+            .filter(|key| !key.is_empty())
+    });
+    let (Some(base_url), Some(api_key)) = (base_url, api_key) else {
+        return Err(RelayError::Invalid(
+            "llm.providers",
+            "先填 API 地址与密钥，再获取可用模型。".to_string(),
+        ));
+    };
+    if !llm_base_url_allowed(&base_url) {
+        return Err(RelayError::Invalid(
+            "llm.providers",
+            "API 地址必须是 https（本机可以用 http）。".to_string(),
+        ));
+    }
+    Ok(ProbeTarget {
+        base_url,
+        api_key,
+        protocol: probe.protocol,
+        auth: probe.auth,
+    })
+}
+
 /// The handler's body, minus the HTTP envelope: everything here takes the store
 /// so a test can drive it without the process-global database.
 fn apply_providers(
@@ -1595,5 +1729,70 @@ mod tests {
         let orphan = member_view(&store.1, &std::collections::HashMap::new());
         assert_eq!(orphan[0]["group"], "");
         assert_eq!(orphan[0]["key"], rows[0]["key"]);
+    }
+}
+
+/// 「获取可用模型」 decides which address and key to use before any network
+/// call; that decision is the part worth testing without a relay.
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::notify::store::LlmProvider;
+
+    fn probe(id: &str, base_url: &str, api_key: &str) -> ModelsProbe {
+        ModelsProbe {
+            id: (!id.is_empty()).then(|| id.to_string()),
+            base_url: base_url.to_string(),
+            api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
+            protocol: Protocol::ChatCompletions,
+            auth: Auth::Auto,
+        }
+    }
+
+    fn saved() -> Vec<LlmProvider> {
+        vec![LlmProvider::new(
+            "p1",
+            "https://saved.example/v1",
+            "sk-saved",
+        )]
+    }
+
+    #[test]
+    fn what_the_operator_typed_wins_over_the_saved_card() {
+        let mut ask = probe("p1", "https://typed.example", "sk-typed");
+        let target = probe_target(&mut ask, &saved()).expect("typed fields win");
+        assert_eq!(target.base_url, "https://typed.example");
+        assert_eq!(target.api_key, "sk-typed");
+    }
+
+    #[test]
+    fn an_empty_field_falls_back_to_the_saved_card() {
+        let mut ask = probe("p1", "", "");
+        let target = probe_target(&mut ask, &saved()).expect("saved card fills the gaps");
+        assert_eq!(target.base_url, "https://saved.example/v1");
+        assert_eq!(target.api_key, "sk-saved");
+    }
+
+    #[test]
+    fn a_new_card_has_to_bring_its_own_address_and_key() {
+        let mut ask = probe("", "", "");
+        assert!(matches!(
+            probe_target(&mut ask, &saved()),
+            Err(RelayError::Invalid("llm.providers", _))
+        ));
+        // A key without an address (or the reverse) is just as incomplete.
+        let mut only_key = probe("", "", "sk-typed");
+        assert!(probe_target(&mut only_key, &[]).is_err());
+    }
+
+    #[test]
+    fn plain_http_is_only_allowed_on_this_machine() {
+        let mut ask = probe("", "http://relay.example/v1", "sk-typed");
+        assert!(matches!(
+            probe_target(&mut ask, &[]),
+            Err(RelayError::Invalid("llm.providers", _))
+        ));
+        let mut local = probe("", "http://127.0.0.1:8080/v1", "sk-typed");
+        assert!(probe_target(&mut local, &[]).is_ok());
     }
 }

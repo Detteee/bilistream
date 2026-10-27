@@ -164,7 +164,7 @@ impl Worker {
         let mut worker = Self {
             store,
             http: reqwest::Client::new(),
-            llm_http: build_llm_http(),
+            llm_http: crate::notify::llm::complete::client(),
             tokens: Arc::new(TokenCache::default()),
             node_id,
             cfg: NotifyConfig::default(),

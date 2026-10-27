@@ -2981,6 +2981,28 @@
       </div>
     </div>
 
+    <div id="notify-llm-picker" class="area-modal hidden" role="dialog" aria-modal="true" aria-labelledby="notify-llm-picker-title">
+      <div class="area-modal-content notify-llm-picker-content">
+        <div class="area-dialog-handle" aria-hidden="true"></div>
+        <h3 class="area-modal-title" id="notify-llm-picker-title" tabindex="-1">获取可用模型</h3>
+        <p class="area-modal-message" id="notify-llm-picker-summary"></p>
+        <div class="control-group notify-llm-picker-search-field">
+          <label for="notify-llm-picker-search">搜索模型</label>
+          <input type="search" id="notify-llm-picker-search" placeholder="模型 ID 或名称" autocomplete="off">
+        </div>
+        <div class="notify-llm-picker-toolbar">
+          <button type="button" class="btn-ghost compact-btn" id="notify-llm-picker-all">全选</button>
+          <span class="settings-help-text" id="notify-llm-picker-count" role="status">已选 0 个</span>
+        </div>
+        <small class="settings-help-text is-invalid" id="notify-llm-picker-error" role="alert" hidden></small>
+        <div class="notify-llm-picker-list" id="notify-llm-picker-list"></div>
+        <div class="area-modal-actions">
+          <button type="button" class="area-modal-cancel-btn" id="notify-llm-picker-cancel">取消</button>
+          <button type="button" class="area-modal-confirm-btn" id="notify-llm-picker-add" disabled>添加所选</button>
+        </div>
+      </div>
+    </div>
+
     <div id="holodex-login-modal" class="holodex-login-modal" role="dialog" aria-modal="true"
       aria-labelledby="holodex-login-modal-title">
       <div class="holodex-login-dialog">

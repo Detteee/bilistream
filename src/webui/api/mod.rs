@@ -59,8 +59,8 @@ pub use config::*;
 pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::llm_api::{
-    delete_llm_member, delete_llm_memory, delete_llm_sticker, get_llm_sticker, update_llm_personas,
-    update_llm_providers, upload_llm_sticker,
+    delete_llm_member, delete_llm_memory, delete_llm_sticker, get_llm_sticker,
+    list_llm_provider_models, update_llm_personas, update_llm_providers, upload_llm_sticker,
 };
 pub use notify::{get_notify, notify_status};
 pub(crate) use notify::{

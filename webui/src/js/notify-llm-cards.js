@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
 /// 渲染层需要的可变状态：面板持有一份，测试里每次渲染现造一份。
 export function createCardsState() {
@@ -307,6 +307,13 @@ function providerEditor(doc, provider, options = {}) {
   meta.textContent = modelsMeta(provider);
   const tools = doc.createElement('div');
   tools.className = 'notify-llm-provider-models-actions';
+  const fetchModels = doc.createElement('button');
+  fetchModels.type = 'button';
+  fetchModels.id = `notify-llm-provider-fetch-models-${key}`;
+  fetchModels.className = 'btn-ghost compact-btn notify-llm-provider-fetch-models';
+  fetchModels.textContent = '获取可用模型';
+  fetchModels.disabled = disabled;
+  fetchModels.addEventListener('click', () => handlers.openModelPicker?.(key));
   const restore = doc.createElement('button');
   restore.type = 'button';
   restore.id = `notify-llm-provider-restore-${key}`;
@@ -314,7 +321,7 @@ function providerEditor(doc, provider, options = {}) {
   restore.textContent = '恢复默认模型';
   restore.disabled = disabled || !preset;
   restore.addEventListener('click', () => handlers.restoreProviderModels?.(key));
-  tools.append(restore);
+  tools.append(fetchModels, restore);
   board.append(title, meta, tools);
   section.append(board);
 
@@ -347,33 +354,62 @@ function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
   const row = doc.createElement('div');
   row.className = 'notify-llm-effort-row';
   row.dataset.effortIndex = String(effortIndex);
+  const choice = effortChoices(item);
   const kind = selectInput(doc, `notify-llm-effort-kind-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-kind',
-    ['off', 'level', 'budget'], EFFORT_KIND_LABELS, item.kind.kind);
-  const id = textInput(doc, `notify-llm-effort-id-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-id', item.id, 'low');
-  id.maxLength = 32;
+    choice.values, choice.labels, choice.selected);
+  kind.setAttribute('aria-label', '档位名');
+  kind.disabled = disabled;
+  const customId = textInput(doc, `notify-llm-effort-id-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-id', item.id, 'minimal');
+  customId.maxLength = 32;
+  const customField = compactField(doc, customId.id, '自定义档位名', customId, 'notify-llm-effort-field');
   const value = doc.createElement('input');
   value.type = 'text';
   value.id = `notify-llm-effort-value-${key}-${modelIndex}-${effortIndex}`;
   value.className = 'notify-llm-effort-value';
   value.value = item.kind.kind === 'off' ? '' : String(item.kind.value ?? '');
-  value.disabled = disabled || item.kind.kind === 'off';
-  value.placeholder = item.kind.kind === 'budget' ? '4096' : 'low';
-  if (item.kind.kind === 'budget') value.inputMode = 'numeric';
-  kind.disabled = disabled;
+  const valueField = compactField(doc, value.id, 'API 参数值', value, 'notify-llm-effort-field');
+  const offHint = doc.createElement('span');
+  offHint.className = 'notify-llm-effort-off-hint';
+  offHint.textContent = '关闭思考，不需要参数值';
+  const sync = () => {
+    const selection = kind.value;
+    const custom = selection === LLM_EFFORT_CUSTOM;
+    const budget = selection === LLM_EFFORT_BUDGET;
+    const offMode = selection === 'off';
+    customField.hidden = !custom;
+    customId.disabled = disabled || !custom;
+    if (!custom) customId.value = budget ? (item.id || 'budget') : selection;
+    valueField.hidden = offMode;
+    value.disabled = disabled || offMode;
+    value.placeholder = budget ? '4096' : 'low';
+    value.inputMode = budget ? 'numeric' : '';
+    offHint.hidden = !offMode;
+  };
+  let previous = choice.selected;
   kind.addEventListener('change', () => {
-    value.disabled = disabled || kind.value === 'off';
-    value.placeholder = kind.value === 'budget' ? '4096' : 'low';
+    const selection = kind.value;
+    if (selection !== previous) {
+      if (selection === 'off') value.value = '';
+      else if (selection === LLM_EFFORT_BUDGET) value.value = '';
+      else if (selection !== LLM_EFFORT_CUSTOM) value.value = selection;
+    }
+    previous = selection;
+    sync();
   });
+  sync();
   const remove = doc.createElement('button');
   remove.type = 'button';
   remove.className = 'btn-ghost compact-btn btn-danger notify-llm-effort-remove';
   remove.textContent = '删除';
   remove.disabled = disabled;
   remove.addEventListener('click', () => handlers.removeProviderEffort?.(key, modelIndex, effortIndex));
-  row.append(compactField(doc, id.id, '档位 ID', id, 'notify-llm-effort-field'),
-    compactField(doc, kind.id, '类型', kind, 'notify-llm-effort-field'),
-    compactField(doc, value.id, '值', value, 'notify-llm-effort-field'),
-    remove);
+  row.append(
+    compactField(doc, kind.id, '档位名', kind, 'notify-llm-effort-field'),
+    customField,
+    valueField,
+    offHint,
+    remove,
+  );
   return row;
 }
 
@@ -401,22 +437,15 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded) {
   context.placeholder = '0';
   const maxTokens = numberInput(doc, `notify-llm-model-max-${key}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
   maxTokens.placeholder = '8192';
-  const reasoningValues = ['', ...model.efforts.map(item => item.id)];
+  const choices = reasoningChoices(model);
   const reasoning = selectInput(doc, `notify-llm-model-reasoning-${key}-${modelIndex}`, 'notify-llm-model-reasoning',
-    reasoningValues, { '': '默认' }, model.reasoning);
-  if (model.reasoning && !reasoningValues.includes(model.reasoning)) {
-    const option = doc.createElement('option');
-    option.value = model.reasoning;
-    option.textContent = model.reasoning;
-    option.selected = true;
-    reasoning.append(option);
-    reasoning.value = model.reasoning;
-  }
+    choices.map(choice => choice.value), Object.fromEntries(choices.map(choice => [choice.value, choice.label])), model.reasoning);
+  reasoning.addEventListener('change', () => handlers.changeProviderReasoning?.(key, modelIndex, reasoning.value));
   const effortButton = doc.createElement('button');
   effortButton.type = 'button';
   effortButton.id = `notify-llm-model-efforts-${key}-${modelIndex}`;
   effortButton.className = 'btn-ghost compact-btn notify-llm-effort-toggle';
-  effortButton.textContent = `档位 ${model.efforts.length}`;
+  effortButton.textContent = `思考档 ${model.efforts.length} 档`;
   effortButton.setAttribute('aria-expanded', expanded ? 'true' : 'false');
   effortButton.disabled = disabled;
   effortButton.addEventListener('click', () => handlers.toggleProviderEfforts?.(key, modelIndex));
@@ -452,7 +481,7 @@ function effortTable(doc, key, modelIndex, model, disabled) {
   head.className = 'notify-llm-effort-head';
   const title = doc.createElement('span');
   title.className = 'notify-llm-effort-title';
-  title.textContent = '思考档（off 不需要值；level 填档位名；budget 填 token 数）';
+  title.textContent = '思考档：off 不需要参数值；普通档位填档位名与 API 参数值；预算档填 token 数。';
   head.append(title);
   table.append(head);
   table.append(...model.efforts.map((item, index) => effortRow(doc, key, modelIndex, item, index, disabled)));
@@ -465,6 +494,104 @@ function effortTable(doc, key, modelIndex, model, disabled) {
   add.addEventListener('click', () => handlers.addProviderEffort?.(key, modelIndex));
   table.append(add);
   return table;
+}
+
+function setModalOpen(el, open) {
+  if (!el) return;
+  el.hidden = !open;
+  el.classList?.toggle('hidden', !open);
+}
+
+function pickerItem(doc, model, selected, existing, onChange) {
+  const label = doc.createElement('label');
+  label.className = `notify-llm-picker-item${existing ? ' is-existing' : ''}`;
+  const box = doc.createElement('input');
+  box.type = 'checkbox';
+  box.className = 'notify-llm-picker-check';
+  box.value = model.id;
+  box.checked = selected;
+  box.disabled = existing;
+  box.addEventListener('change', () => {
+    handlers.togglePickerModel?.(model.id, box.checked);
+    onChange?.();
+  });
+  const text = doc.createElement('span');
+  text.className = 'notify-llm-picker-item-text';
+  const name = doc.createElement('span');
+  name.className = 'notify-llm-picker-name';
+  name.textContent = model.name || model.id;
+  text.append(name);
+  if (model.name && model.name !== model.id) {
+    const code = doc.createElement('span');
+    code.className = 'notify-llm-picker-id notify-mono';
+    code.textContent = model.id;
+    text.append(code);
+  }
+  if (existing) {
+    const tag = doc.createElement('span');
+    tag.className = 'cluster-badge notify-llm-picker-existing';
+    tag.textContent = '已在目录';
+    text.append(tag);
+  }
+  label.append(box, text);
+  return label;
+}
+
+function renderModelPicker(doc, els, picker) {
+  if (!els?.picker) return;
+  const open = picker?.open === true;
+  setModalOpen(els.picker, open);
+  if (!open) return;
+  const loading = picker.loading === true;
+  const existing = picker.existing instanceof Set ? picker.existing : new Set(picker.existing || []);
+  const selected = picker.selected instanceof Set ? picker.selected : new Set(picker.selected || []);
+  const catalog = Array.isArray(picker.catalog) ? picker.catalog : [];
+  const visible = filterModelCatalog(catalog, picker.query || '');
+  const selectable = visible.filter(model => !existing.has(model.id));
+
+  const refreshChrome = () => {
+    const allSelected = selectable.length > 0 && selectable.every(model => selected.has(model.id));
+    if (els.pickerAll) {
+      els.pickerAll.disabled = loading || selectable.length === 0;
+      els.pickerAll.textContent = allSelected ? '取消全选' : '全选';
+    }
+    setText(els.pickerCount, `已选 ${selected.size} 个；追加后最多 ${LLM_MAX_MODELS} 个模型`);
+    if (els.pickerAdd) {
+      els.pickerAdd.disabled = loading || selected.size === 0 || Boolean(picker.error);
+      els.pickerAdd.textContent = selected.size ? `添加所选（${selected.size}）` : '添加所选';
+    }
+  };
+
+  setText(els.pickerTitle, '获取可用模型');
+  setText(els.pickerSummary, loading
+    ? `正在向 ${picker.providerLabel || '这个地址'} 请求模型列表…`
+    : `${picker.providerLabel || '这个地址'}：${catalog.length} 个可用模型`);
+  if (els.pickerSearch && els.pickerSearch.value !== (picker.query || '')) {
+    els.pickerSearch.value = picker.query || '';
+  }
+  if (els.pickerSearch) els.pickerSearch.disabled = loading;
+  setText(els.pickerError, picker.error || '');
+  setHidden(els.pickerError, !picker.error);
+  refreshChrome();
+
+  const rows = [];
+  if (loading) {
+    rows.push(pickerMessage(doc, '正在获取模型列表…'));
+  } else if (picker.error) {
+    rows.push(pickerMessage(doc, picker.error));
+  } else if (!visible.length) {
+    rows.push(pickerMessage(doc, catalog.length ? '没有匹配的模型。' : '这个地址没有返回模型。'));
+  } else {
+    rows.push(...visible.map(model => pickerItem(doc, model, selected.has(model.id), existing.has(model.id), refreshChrome)));
+  }
+  els.pickerList?.replaceChildren(...rows);
+}
+
+function pickerMessage(doc, text) {
+  const p = doc.createElement('p');
+  p.className = 'settings-help-text notify-llm-picker-empty';
+  p.textContent = text;
+  return p;
 }
 
 function renderProviders(doc, els, current, options = {}) {
@@ -850,6 +977,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   return {
     renderLlmInto,
     renderProviders,
+    renderModelPicker,
     providerEditor,
     renderPersonaInto,
     renderMemoryInto,
@@ -873,6 +1001,8 @@ export const renderLlmInto = (doc, els, current, options = {}) =>
   once('renderLlmInto')(doc, els, current, options);
 export const renderProviders = (doc, els, current, options = {}) =>
   once('renderProviders')(doc, els, current, options);
+export const renderModelPicker = (doc, els, picker) =>
+  once('renderModelPicker')(doc, els, picker);
 export const renderPersonaInto = (doc, els, personas, options = {}) =>
   once('renderPersonaInto')(doc, els, personas, options);
 export const renderMemoryInto = (doc, els, memory, disabled = false, options = {}) =>

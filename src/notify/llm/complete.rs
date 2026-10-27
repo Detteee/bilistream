@@ -69,34 +69,55 @@ impl Route {
     }
 
     fn headers(&self) -> Option<HeaderMap> {
-        let key = self.provider.api_key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        let bearer = match self.auth {
-            Auth::Auto => self.protocol != Protocol::AnthropicMessages,
-            Auth::Bearer => true,
-            Auth::XApiKey => false,
-        };
-        let mut headers = HeaderMap::new();
-        // `from_str` rejects control characters, which is the only way an
-        // operator's key could split a header. Refuse the relay instead of
-        // sending an unauthenticated request that would look like a 401.
-        if bearer {
-            let value = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
-            headers.insert(AUTHORIZATION, value);
-        } else {
-            let value = HeaderValue::from_str(key).ok()?;
-            headers.insert(HeaderName::from_static("x-api-key"), value);
-        }
-        if self.protocol == Protocol::AnthropicMessages {
-            headers.insert(
-                HeaderName::from_static("anthropic-version"),
-                HeaderValue::from_static(ANTHROPIC_VERSION),
-            );
-        }
-        Some(headers)
+        auth_headers(self.protocol, self.auth, self.provider.api_key.trim())
     }
+}
+
+/// The client every relay call uses: a long per-request timeout (a model may
+/// think for 20 s) and no redirects — the only URL here we did not build is a
+/// QQ attachment, and following a hop would let a relay point us at the LAN.
+///
+/// Shared with the panel's 「获取可用模型」 probe and the background
+/// distillation, so "can this card reach its relay" has one answer.
+pub(crate) fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}
+
+/// How this relay wants its key. Shared with the models probe, so 「获取可用
+/// 模型」 authenticates exactly like a reply does — a panel that probed with
+/// different headers than the worker uses would lie about what works.
+pub(crate) fn auth_headers(protocol: Protocol, auth: Auth, key: &str) -> Option<HeaderMap> {
+    if key.is_empty() {
+        return None;
+    }
+    let bearer = match auth {
+        Auth::Auto => protocol != Protocol::AnthropicMessages,
+        Auth::Bearer => true,
+        Auth::XApiKey => false,
+    };
+    let mut headers = HeaderMap::new();
+    // `from_str` rejects control characters, which is the only way an
+    // operator's key could split a header. Refuse the relay instead of
+    // sending an unauthenticated request that would look like a 401.
+    if bearer {
+        let value = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        headers.insert(AUTHORIZATION, value);
+    } else {
+        let value = HeaderValue::from_str(key).ok()?;
+        headers.insert(HeaderName::from_static("x-api-key"), value);
+    }
+    if protocol == Protocol::AnthropicMessages {
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static(ANTHROPIC_VERSION),
+        );
+    }
+    Some(headers)
 }
 
 /// `{base}{path}`, unless the operator already pasted the full endpoint. No

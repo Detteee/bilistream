@@ -4843,6 +4843,83 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-provider-add-model {
   margin-top: var(--sp-2);
 }
+.notify-settings .notify-llm-effort-off-hint {
+  flex: 1 1 9rem;
+  align-self: end;
+  padding-bottom: 10px;
+  font-size: var(--fs-xs);
+  color: var(--text-mute);
+}
+.notify-llm-picker-content {
+  width: min(640px, 100%);
+}
+.notify-llm-picker-search-field {
+  margin: 0;
+}
+.notify-llm-picker-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.notify-llm-picker-toolbar .settings-help-text {
+  margin: 0;
+}
+.notify-llm-picker-list {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 2px;
+  max-height: min(46vh, 26rem);
+  overflow: auto;
+  padding: var(--sp-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.notify-llm-picker-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.notify-llm-picker-item:hover {
+  background: var(--surface-3);
+}
+.notify-llm-picker-item.is-existing {
+  opacity: 0.65;
+  cursor: default;
+}
+.notify-llm-picker-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+}
+.notify-llm-picker-item-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--sp-2);
+  min-width: 0;
+}
+.notify-llm-picker-name {
+  font-size: var(--fs-sm);
+}
+.notify-llm-picker-id {
+  font-size: var(--fs-xs);
+  color: var(--text-mute);
+  overflow-wrap: anywhere;
+}
+.notify-llm-picker-existing {
+  flex: none;
+}
+.notify-llm-picker-empty {
+  margin: var(--sp-2);
+}
 .notify-settings .notify-llm-actions {
   display: flex;
   align-items: center;
