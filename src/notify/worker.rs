@@ -76,10 +76,6 @@ const LLM_DIRECT_PER_HOUR: u32 = 60;
 /// a group that did not address the bot hears from it at most once a minute.
 const LLM_AUTO_MIN_SECS: u64 = 45;
 const LLM_AUTO_PER_HOUR: u32 = 10;
-/// What counts as calling the bot by name. Compared after whitespace is removed
-/// (so 「大 肥 鱼」 still matches) and ASCII is lowercased (for the day an alias
-/// grows letters).
-const BOT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -98,27 +94,6 @@ fn live_cover_url(batch: &[OutItem]) -> Option<&str> {
         .then(|| item.extra.live.as_ref()?.thumbnail.as_deref())
         .flatten()
         .filter(|url| format::is_public_image_url(url))
-}
-
-/// `查询` / `/查询` / `%查询`, whitespace and leftover `<@…>` tags ignored.
-fn is_group_query(content: &str) -> bool {
-    commands::parse_query(content)
-}
-
-/// Does this text call the bot by name?
-///
-/// Whitespace is removed before comparing so a spaced-out 「大 肥 鱼」 still
-/// counts; ASCII is lowercased for aliases that contain letters. The aliases
-/// are a constant, not a setting: a name an admin could edit into 「的」 would
-/// answer every message in every group.
-fn calls_bot(content: &str) -> bool {
-    let mut squeezed = String::with_capacity(content.len());
-    for ch in content.chars() {
-        if !ch.is_whitespace() {
-            squeezed.extend(ch.to_lowercase());
-        }
-    }
-    BOT_ALIASES.iter().any(|alias| squeezed.contains(alias))
 }
 
 /// 系统日志 pair for the private `X 开播了` notice. Group fan-out logs in
@@ -1920,11 +1895,16 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
-        if is_group_query(content) {
-            self.answer_group_query(openid, msg_id, now);
-            return;
+        match super::routing::group(
+            content,
+            super::routing::Heard {
+                at: true,
+                ..super::routing::Heard::default()
+            },
+        ) {
+            super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
+            _ => self.answer_group_chat(openid, msg_id, content, attachment, author, now),
         }
-        self.answer_group_chat(openid, msg_id, content, attachment, author, now);
     }
 
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
@@ -2203,17 +2183,17 @@ impl Worker {
         let scope = super::llm::memory::Scope::Group(local_id);
         let trigger = {
             let memory = super::llm::memory::lock(&self.llm_memory);
-            if memory.was_asked(scope, msg_id) {
+            let heard = super::routing::Heard {
+                at: false,
                 // The same message already arrived as an `@` and was answered
                 // there; answering twice is the one duplicate people notice.
-                return;
-            }
-            if reply_id.is_some_and(|id| memory.was_said(scope, id)) {
-                super::llm::Trigger::ReplyToBot
-            } else if calls_bot(content) {
-                super::llm::Trigger::NameHit
-            } else {
-                return;
+                answered: memory.was_asked(scope, msg_id),
+                replied_to_bot: reply_id.is_some_and(|id| memory.was_said(scope, id)),
+            };
+            match super::routing::group(content, heard) {
+                super::routing::Group::ReplyToBot => super::llm::Trigger::ReplyToBot,
+                super::routing::Group::NameHit => super::llm::Trigger::NameHit,
+                _ => return,
             }
         };
         if !super::llm::ready(&self.cfg.llm, &self.llm_providers) {
@@ -2575,12 +2555,14 @@ impl Worker {
                         self.ledger.record_admin_message(at);
                         self.dirty = true;
                         // Only a read-only command gets an answer.
-                        if let Some(cmd) = commands::parse(&content) {
-                            self.answer_command(cmd, now).await;
-                        } else if commands::parse_query(&content) {
-                            self.answer_private_query(now);
-                        } else {
-                            self.answer_private_chat(&openid, &msg_id, &content, now);
+                        match super::routing::private(&content) {
+                            super::routing::Private::Command(cmd) => {
+                                self.answer_command(cmd, now).await;
+                            }
+                            super::routing::Private::Query => self.answer_private_query(now),
+                            super::routing::Private::Chat => {
+                                self.answer_private_chat(&openid, &msg_id, &content, now);
+                            }
                         }
                         // A new passive window: pending 开播/下播 go out now.
                         self.deliver_live(now).await;

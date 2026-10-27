@@ -2861,35 +2861,6 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
 }
 
 #[test]
-fn group_queries_accept_three_spellings_and_nothing_else() {
-    for text in [
-        "查询",
-        "/查询",
-        "%查询",
-        " 查 询 ",
-        "/ 查询\n",
-        "／查询",
-        "<@!ABC>查询",
-        "<@ABC>/查询",
-    ] {
-        assert!(is_group_query(text), "{text:?}");
-    }
-    for text in [
-        "",
-        "查询吗",
-        "查询 1",
-        "查",
-        "？查询",
-        "%",
-        "/",
-        "check",
-        "<@!ABC>查询吗",
-    ] {
-        assert!(!is_group_query(text), "{text:?}");
-    }
-}
-
-#[test]
 fn each_group_gets_its_own_query_budget() {
     let mut query = Budget::default();
     let allow =

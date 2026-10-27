@@ -801,16 +801,6 @@ fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
     }
 }
 
-#[test]
-fn name_aliases_survive_the_spaces_people_type() {
-    assert!(calls_bot("大肥鱼 在播啥"));
-    assert!(calls_bot("大 肥 鱼 在吗"), "中间加空格也是叫它");
-    assert!(calls_bot("问问肥鱼"));
-    assert!(calls_bot("助手小助手 你好"));
-    assert!(!calls_bot("今天天气不错"));
-    assert!(!calls_bot(""));
-}
-
 #[tokio::test]
 async fn a_name_hit_gets_one_reply_without_an_at() {
     crate::install_crypto_provider();

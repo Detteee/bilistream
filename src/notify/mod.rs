@@ -29,6 +29,7 @@ pub(crate) mod outbound;
 pub mod policy;
 pub mod qq;
 pub mod readiness;
+pub(crate) mod routing;
 pub mod sink;
 pub mod stickers;
 pub mod store;
