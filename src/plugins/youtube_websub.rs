@@ -1115,7 +1115,18 @@ mod tests {
         assert!(worker.listener.is_none());
         assert!(!healthy());
         drop(occupied);
-        assert!(worker.reconcile_listener(port).await);
+        // The port just left a listener, and every test in this binary runs in
+        // the same process: another test can take that ephemeral port for its
+        // own ephemeral bind in between. Retry instead of flaking.
+        let mut bound = false;
+        for _ in 0..20 {
+            if worker.reconcile_listener(port).await {
+                bound = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(bound, "端口空出来之后应该能重新绑定");
         let listener = worker.listener.as_mut().unwrap();
         listener.task.abort();
         while !listener.task.is_finished() {

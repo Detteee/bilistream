@@ -562,3 +562,16 @@ fn blank_lines_never_become_a_chunk() {
     assert!(chunks.iter().all(|piece| !piece.trim().is_empty()));
     assert_eq!(chunks.len(), 2);
 }
+
+#[test]
+fn mention_markup_never_reaches_the_model() {
+    // QQ writes a mention as `<@!id>`; the id is not something the member
+    // typed and not something the model can do anything with.
+    assert_eq!(strip_mentions("<@!1234567890> 在吗"), " 在吗");
+    assert_eq!(strip_mentions("<@1234567890>/查询"), "/查询");
+    assert_eq!(strip_mentions("问<@!1>一下<@!2>"), "问一下");
+    // A lone `<` that is not a mention stays: it may be a comparison the member
+    // really wrote, and swallowing the rest of the line would lose it.
+    assert_eq!(strip_mentions("a < b > c"), "a < b > c");
+    assert_eq!(strip_mentions("<@!unterminated"), "");
+}

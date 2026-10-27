@@ -374,6 +374,25 @@ pub async fn upload_c2c_image(
     upload_image(http, api_base, token, "users", openid, png).await
 }
 
+/// QQ takes PNG and JPEG for `file_type: 1` and nothing else. The panel accepts
+/// whatever people upload, so the conversion happens here, once, at the boundary
+/// — a GIF or WebP sticker is decoded and its first frame re-encoded as PNG
+/// instead of failing with 850019 far away from the cause.
+fn as_qq_image(bytes: &[u8]) -> Option<(std::borrow::Cow<'_, [u8]>, &'static str)> {
+    use std::borrow::Cow;
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Png) => return Some((Cow::Borrowed(bytes), "sticker.png")),
+        Ok(image::ImageFormat::Jpeg) => return Some((Cow::Borrowed(bytes), "sticker.jpg")),
+        _ => {}
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some((Cow::Owned(png), "sticker.png"))
+}
+
 async fn upload_image(
     http: &reqwest::Client,
     api_base: &str,
@@ -382,6 +401,18 @@ async fn upload_image(
     openid: &str,
     png: &[u8],
 ) -> UploadedFile {
+    let Some((bytes, file_name)) = as_qq_image(png) else {
+        tracing::warn!("QQ 图片上传：这张图既不是 PNG/JPEG 也解不出来，已跳过");
+        return UploadedFile {
+            file_info: None,
+            result: ApiResult {
+                ok: false,
+                http_status: 0,
+                code: None,
+                trace_id: None,
+            },
+        };
+    };
     let url = format!(
         "{}/v2/{kind}/{}/files",
         api_base.trim_end_matches('/'),
@@ -390,7 +421,8 @@ async fn upload_image(
     let body = serde_json::json!({
         "file_type": 1,
         "srv_send_msg": false,
-        "file_data": base64(png),
+        "file_name": file_name,
+        "file_data": base64(&bytes),
     });
     let reply = post_api(http, url, token, &body, &[openid], None).await;
     let file_info = reply
@@ -632,6 +664,60 @@ pub(crate) async fn read_document<T: serde::de::DeserializeOwned + Default>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sticker_is_converted_to_something_qq_accepts() {
+        // PNG and JPEG go up untouched: re-encoding a JPEG would only lose
+        // quality and time.
+        let png = {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+            let mut bytes = Vec::new();
+            image
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            bytes
+        };
+        let (bytes, name) = as_qq_image(&png).expect("a png is already fine");
+        assert_eq!(bytes.as_ref(), png.as_slice());
+        assert_eq!(name, "sticker.png");
+
+        let mut jpeg = Vec::new();
+        let image = image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9]));
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let (bytes, name) = as_qq_image(&jpeg).expect("a jpeg is already fine");
+        assert_eq!(bytes.as_ref(), jpeg.as_slice());
+        assert_eq!(name, "sticker.jpg");
+
+        // A one-frame GIF is not PNG/JPEG, so it is decoded and re-encoded:
+        // that is the difference between a sticker that sends and 850019.
+        let mut gif = Vec::new();
+        {
+            use image::codecs::gif::GifEncoder;
+            let mut encoder = GifEncoder::new(&mut gif);
+            encoder
+                .encode(
+                    image::RgbaImage::from_pixel(2, 2, image::Rgba([7, 8, 9, 255])).as_raw(),
+                    2,
+                    2,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .unwrap();
+        }
+        let (bytes, name) = as_qq_image(&gif).expect("a gif is converted");
+        assert_eq!(name, "sticker.png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Garbage is refused here, with a log line, instead of at QQ.
+        assert!(as_qq_image(b"not an image").is_none());
+    }
 
     #[test]
     fn base64_pads_like_rfc4648() {

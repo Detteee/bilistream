@@ -389,12 +389,13 @@ test('协议、认证、思维链原值写入提供商 payload', () => {
   assert.equal(payload.api_key, 'sk-key');
 });
 
-test('配置补丁只含开关/模型/置顶，不再带 catalogs', () => {
+test('配置补丁只含开关/模型/置顶/名字，不再带 catalogs', () => {
   const patch = llmPatch({
     enabled: true,
     switches: { episodic: true, members: false, auto: true, direct: false, knowledge: true, stickers: true },
     model: 'm-1',
     pins: ['  第一条  ', ''],
+    aliases: ['  肥鱼  ', ''],
   });
   assert.deepEqual(patch, {
     enabled: true,
@@ -406,6 +407,7 @@ test('配置补丁只含开关/模型/置顶，不再带 catalogs', () => {
     stickers: true,
     model: 'm-1',
     pins: ['第一条'],
+    aliases: ['肥鱼'],
   });
   assert.equal(Object.hasOwn(patch, 'catalogs'), false);
   assert.equal(llmPatchMatches(patch, { ...patch }), true);
@@ -731,8 +733,34 @@ test('自动接话是已接线的开关，文案讲清触发与节奏', async ()
   const auto = LLM_SWITCHES.find(item => item.key === 'auto');
   assert.ok(auto, '必须有自动接话这一项');
   assert.equal(auto.pending, undefined, '后端接线完成后不该再置灰');
-  assert.match(auto.help, /大肥鱼/, '要写清按什么名字认它');
+  // 人格卡可以是任何人，名字必须可配，所以文案不能写死「大肥鱼」。
+  assert.match(auto.help, /它的名字/, '要指向可配置的名字');
+  assert.doesNotMatch(auto.help, /大肥鱼/, '名字跟人格卡走，不能写死');
   assert.match(auto.help, /引用/, '引用也是触发之一');
   assert.match(auto.help, /四十五秒/, '节奏要写出来');
   assert.match(auto.help, /消息范围/, '要提醒群里得先放开消息范围');
+});
+
+test('名字列表的上下限在客户端就能提示', async () => {
+  const { aliasesProblem, parseAliases, LLM_MAX_ALIASES, LLM_ALIAS_MAX_CHARS } = await import(
+    '../src/js/notify-llm.js'
+  );
+
+  assert.deepEqual(parseAliases(' 大肥鱼 \n\n 肥鱼 '), ['大肥鱼', '肥鱼']);
+  assert.equal(aliasesProblem(parseAliases('大肥鱼\n肥鱼')), '');
+  assert.match(
+    aliasesProblem(Array.from({ length: LLM_MAX_ALIASES + 1 }, (_, i) => `名${i}`)),
+    /最多/,
+  );
+  assert.match(aliasesProblem(['字'.repeat(LLM_ALIAS_MAX_CHARS + 1)]), /太长/);
+  // 空列表是合法的：面板清空 = 不按名字接话。
+  assert.equal(aliasesProblem([]), '');
+});
+
+test('面板有配名字的输入框，说明指向人格卡', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="notify-llm-aliases"/);
+  assert.match(html, /id="notify-llm-aliases-count"/);
+  assert.match(html, /人格卡换了记得改这里/);
 });

@@ -6,6 +6,8 @@ export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
 export const LLM_MAX_EFFORTS = 8;
 export const LLM_MAX_PINS = 8;
+export const LLM_MAX_ALIASES = 8;
+export const LLM_ALIAS_MAX_CHARS = 12;
 export const LLM_MAX_PIN_BYTES = 2048;
 export const LLM_MAX_PERSONAS = 20;
 export const LLM_PERSONA_NAME_MAX = 40;
@@ -54,7 +56,7 @@ export const LLM_SWITCHES = [
   {
     key: 'auto',
     label: '自动接话',
-    help: '不 @ 也能接一句：群里提到「大肥鱼 / 肥鱼 / 小助手」，或者有人引用机器人说过的话。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员在群设置里放开机器人可读的消息范围，否则收不到群消息，这个开关就等于没开。',
+    help: '不 @ 也能接一句：群里提到「它的名字」里配的任意一个名字，或者有人引用机器人说过的话。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员在群设置里放开机器人可读的消息范围，否则收不到群消息，这个开关就等于没开。',
   },
   {
     key: 'direct',
@@ -189,6 +191,8 @@ export const IDS = {
   model: 'notify-llm-model',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
+  aliases: 'notify-llm-aliases',
+  aliasesCount: 'notify-llm-aliases-count',
   configDirty: 'notify-llm-config-dirty',
   configResult: 'notify-llm-config-result',
   configError: 'notify-llm-config-error',
@@ -377,6 +381,7 @@ export function llmView(data) {
       stickerItems: [],
       model: '',
       pins: [],
+      aliases: [],
       personas: normalizePersonas(null),
       revision: 0,
       secretRevision: null,
@@ -408,6 +413,7 @@ export function llmView(data) {
     stickerItems: normalizeStickers(root.llm?.stickers),
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
+    aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
@@ -487,6 +493,7 @@ export function llmPatch(input) {
     stickers: switches.stickers !== false,
     model: String(source.model ?? ''),
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
+    aliases: Array.isArray(source.aliases) ? source.aliases.map(name => String(name).trim()).filter(Boolean) : [],
   };
 }
 
@@ -501,7 +508,9 @@ export function llmPatchMatches(patch, savedLlm) {
   if ((savedLlm.stickers !== false) !== patch.stickers) return false;
   if (String(savedLlm.model ?? '') !== patch.model) return false;
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
-  return JSON.stringify(pins) === JSON.stringify(patch.pins);
+  if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
+  const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
+  return JSON.stringify(aliases) === JSON.stringify(patch.aliases);
 }
 
 export function parsePins(text) {
@@ -520,6 +529,23 @@ export function pinStats(pins) {
   return { count: list.length, bytes };
 }
 
+export function parseAliases(text) {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+export function aliasesProblem(aliases) {
+  const list = Array.isArray(aliases) ? aliases : [];
+  if (list.length > LLM_MAX_ALIASES) {
+    return `名字最多 ${LLM_MAX_ALIASES} 个，当前 ${list.length} 个。`;
+  }
+  const tooLong = list.find(name => [...String(name)].length > LLM_ALIAS_MAX_CHARS);
+  if (tooLong) return `「${tooLong}」太长了，名字最多 ${LLM_ALIAS_MAX_CHARS} 个字。`;
+  return '';
+}
+
 export function pinsProblem(pins) {
   const { count, bytes } = pinStats(pins);
   if (count > LLM_MAX_PINS) return `置顶最多 ${LLM_MAX_PINS} 条，当前 ${count} 条。`;
@@ -536,6 +562,8 @@ export function validateLlmPatch(patch) {
   const problems = [];
   const pinIssue = pinsProblem(patch?.pins);
   if (pinIssue) problems.push(pinIssue);
+  const aliasIssue = aliasesProblem(patch?.aliases);
+  if (aliasIssue) problems.push(aliasIssue);
   return problems;
 }
 

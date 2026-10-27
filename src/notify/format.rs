@@ -183,6 +183,29 @@ pub fn delink(raw: &str) -> String {
     out
 }
 
+/// Remove `@` markup from a message body.
+///
+/// QQ writes a mention as `<@!123>` (or `<@123>`) inside `content`, and a group
+/// message that only mentions the bot is nothing but that tag. Leaving it in
+/// would feed the model an identifier it cannot interpret, and it would make
+/// 查询 and the name match read text the member never typed.
+pub(crate) fn strip_mentions(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '<' && chars.peek() == Some(&'@') {
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(character);
+    }
+    out
+}
+
 fn looks_like_host(token: &str) -> bool {
     let token = token.trim_end_matches('.');
     let labels: Vec<&str> = token.split('.').collect();

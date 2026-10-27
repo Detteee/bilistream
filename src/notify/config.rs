@@ -167,6 +167,13 @@ pub struct LlmConfig {
     pub model: String,
     /// Admin-written pins, injected into every turn.
     pub pins: Vec<String>,
+    /// Names that count as addressing the bot when nobody typed `@`.
+    ///
+    /// A setting, not a constant: the persona card is editable, so the bot may
+    /// not be called 大肥鱼 at all. Empty means no name counts, which is the
+    /// honest reading of "the admin removed every name".
+    #[serde(default = "default_aliases")]
+    pub aliases: Vec<String>,
     /// Every provider the operator added, in panel order: official endpoint or
     /// relay alike. The sealed record holds the address and key per `id`; a
     /// provider without a key simply does not answer.
@@ -186,6 +193,7 @@ impl Default for LlmConfig {
             stickers: true,
             model: String::new(),
             pins: Vec::new(),
+            aliases: default_aliases(),
             providers: Vec::new(),
         }
     }
@@ -330,9 +338,22 @@ pub const LLM_MAX_MODELS: usize = 8;
 pub const LLM_MAX_EFFORTS: usize = 8;
 pub const LLM_MAX_PINS: usize = 8;
 pub const LLM_MAX_PIN_BYTES: usize = 2048;
+pub const LLM_MAX_ALIASES: usize = 8;
+pub const LLM_ALIAS_MAX_CHARS: usize = 12;
 pub const LLM_MAX_CARDS: usize = 20;
 pub const LLM_CARD_NAME_MAX: usize = 40;
 pub const LLM_CARD_CONTENT_MAX: usize = 4096;
+
+/// The names the shipped persona answers to. Only a default: the panel owns
+/// the list, and an empty list is honoured as "no names at all".
+pub const DEFAULT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
+
+fn default_aliases() -> Vec<String> {
+    DEFAULT_ALIASES
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect()
+}
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if llm.providers.len() > LLM_MAX_PROVIDERS {
@@ -351,6 +372,18 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
                 return Err("提供商 id 重复".to_string());
             }
             seen.push(id);
+        }
+    }
+    if llm.aliases.len() > LLM_MAX_ALIASES {
+        return Err(format!("最多 {LLM_MAX_ALIASES} 个名字"));
+    }
+    for alias in &llm.aliases {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return Err("名字不能是空行".to_string());
+        }
+        if alias.chars().count() > LLM_ALIAS_MAX_CHARS {
+            return Err(format!("名字最多 {LLM_ALIAS_MAX_CHARS} 个字"));
         }
     }
     if llm.pins.len() > LLM_MAX_PINS {

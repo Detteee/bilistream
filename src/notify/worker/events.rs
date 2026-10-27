@@ -66,15 +66,17 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
+        let content = super::super::format::strip_mentions(content);
         match super::super::routing::group(
-            content,
+            &content,
             super::super::routing::Heard {
                 at: true,
                 ..super::super::routing::Heard::default()
             },
+            &self.cfg.llm.aliases,
         ) {
             super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
-            _ => self.answer_group_chat(openid, msg_id, content, attachment, author, now),
+            _ => self.answer_group_chat(openid, msg_id, &content, attachment, author, now),
         }
     }
 
@@ -334,13 +336,12 @@ impl Worker {
 
     /// A message in a group whose owner widened the message range.
     ///
-    /// The bot was not addressed, so everything here is stricter than the `@`
-    /// path: silence is the default, and only two deterministic claims get
-    /// through — its name in the text, or a quote of something it said.
-    ///
-    /// Only text is used. A full message may carry pictures too, but nobody
-    /// addressed the bot, and fetching images for those would be the most
-    /// expensive way to be wrong.
+    /// Two ways in. An `@` gets exactly the same gate as [`Self::answer_group_at`]
+    /// — 查询, pictures, voice and the assistant all work — because these groups
+    /// deliver the mention as markup in the body rather than as its own event.
+    /// Everything else stays strict: silence is the default, and only two
+    /// deterministic claims get through, its name in the text or a quote of
+    /// something it said.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn answer_group_message(
         &mut self,
@@ -349,14 +350,35 @@ impl Worker {
         content: &str,
         author_bot: bool,
         reply_id: Option<&str>,
+        attachment: Option<&gateway::Attachment>,
+        mentions_bot: bool,
         author: Option<&str>,
         now: u64,
     ) {
-        if author_bot {
+        if author_bot || !self.cfg.enabled || !self.gateway_owner {
             return;
         }
-        // The switch first, before any matching: a busy group sends this event
-        // dozens of times a second and none of those lines should cost a scan.
+        // The mention is judged on the raw body — the markup *is* the mention —
+        // and only then stripped, so 查询 and the name match read what the
+        // member typed instead of an id they never wrote.
+        let addressed =
+            mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
+        let content = super::super::format::strip_mentions(content);
+        if addressed {
+            let heard = super::super::voice::heard(&content, attachment);
+            let heard_at = super::super::routing::Heard {
+                at: true,
+                ..super::super::routing::Heard::default()
+            };
+            match super::super::routing::group(&heard, heard_at, &self.cfg.llm.aliases) {
+                super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
+                _ => self.answer_group_chat(openid, msg_id, &heard, attachment, author, now),
+            }
+            return;
+        }
+        // The switch comes next, before any matching: a busy group sends this
+        // event dozens of times a second and none of those lines should cost
+        // a scan.
         if !self.cfg.llm.auto {
             return;
         }
@@ -373,7 +395,7 @@ impl Worker {
                 answered: memory.was_asked(scope, msg_id),
                 replied_to_bot: reply_id.is_some_and(|id| memory.was_said(scope, id)),
             };
-            match super::super::routing::group(content, heard) {
+            match super::super::routing::group(&content, heard, &self.cfg.llm.aliases) {
                 super::super::routing::Group::ReplyToBot => super::super::llm::Trigger::ReplyToBot,
                 super::super::routing::Group::NameHit => super::super::llm::Trigger::NameHit,
                 _ => return,

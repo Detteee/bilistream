@@ -1,5 +1,13 @@
 use super::*;
 
+/// The default names, as the panel would hand them over.
+fn names() -> Vec<String> {
+    crate::notify::config::DEFAULT_ALIASES
+        .iter()
+        .map(|alias| alias.to_string())
+        .collect()
+}
+
 #[test]
 fn an_at_is_always_ours_and_a_query_wins() {
     assert_eq!(
@@ -8,7 +16,8 @@ fn an_at_is_always_ours_and_a_query_wins() {
             Heard {
                 at: true,
                 ..Heard::default()
-            }
+            },
+            &names(),
         ),
         Group::Query
     );
@@ -18,7 +27,8 @@ fn an_at_is_always_ours_and_a_query_wins() {
             Heard {
                 at: true,
                 ..Heard::default()
-            }
+            },
+            &names(),
         ),
         Group::Mention
     );
@@ -35,7 +45,8 @@ fn an_already_answered_message_is_skipped() {
                 at: false,
                 answered: true,
                 replied_to_bot: true,
-            }
+            },
+            &names(),
         ),
         Group::Skip
     );
@@ -50,7 +61,8 @@ fn a_reply_to_the_bot_beats_a_name_hit() {
                 at: false,
                 answered: false,
                 replied_to_bot: true,
-            }
+            },
+            &names(),
         ),
         Group::ReplyToBot
     );
@@ -66,7 +78,8 @@ fn near_misses_are_skipped() {
                 at: false,
                 answered: false,
                 replied_to_bot: false,
-            }
+            },
+            &names(),
         ),
         Group::Skip
     );
@@ -77,7 +90,8 @@ fn near_misses_are_skipped() {
                 at: false,
                 answered: false,
                 replied_to_bot: false,
-            }
+            },
+            &names(),
         ),
         Group::Skip
     );
@@ -90,9 +104,9 @@ fn a_name_counts_through_spaces() {
         answered: false,
         replied_to_bot: false,
     };
-    assert_eq!(group("大 肥 鱼 在吗", heard), Group::NameHit);
-    assert_eq!(group("小助手帮我看看", heard), Group::NameHit);
-    assert_eq!(group("请问肥鱼呢", heard), Group::NameHit);
+    assert_eq!(group("大 肥 鱼 在吗", heard, &names()), Group::NameHit);
+    assert_eq!(group("小助手帮我看看", heard, &names()), Group::NameHit);
+    assert_eq!(group("请问肥鱼呢", heard, &names()), Group::NameHit);
 }
 
 #[test]
@@ -113,10 +127,25 @@ fn private_commands_queries_and_chat_are_separate() {
 fn aliases_are_the_only_names() {
     // The list is a constant so this test can pin it: adding a name that
     // appears in ordinary chatter would answer every message.
-    for alias in BOT_ALIASES {
-        assert!(calls_bot(alias), "{alias} 应该能叫醒机器人");
+    for alias in names() {
+        assert!(calls_bot(&alias, &names()), "{alias} 应该能叫醒机器人");
         assert!(!alias.is_empty());
     }
-    assert!(!calls_bot("肥"));
-    assert!(!calls_bot("鱼的记忆"));
+    assert!(!calls_bot("肥", &names()));
+    assert!(!calls_bot("鱼的记忆", &names()));
+    // An empty list means no name matches at all: clearing the panel field must
+    // not turn every message into a hit.
+    assert!(!calls_bot("大肥鱼在吗", &[]));
+}
+
+#[test]
+fn a_mention_is_matched_by_app_id_not_by_shape() {
+    let app = "1234567890";
+    assert!(mentions("<@!1234567890> 在吗", app));
+    assert!(mentions("<@1234567890>/查询", app));
+    // Somebody else's mention is not ours, and a bare `@` tag without our id
+    // must not count either.
+    assert!(!mentions("<@!999> 在吗", app));
+    assert!(!mentions("@大肥鱼 在吗", app));
+    assert!(!mentions("<@!1234567890> 在吗", " "));
 }

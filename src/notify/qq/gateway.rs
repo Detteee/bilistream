@@ -151,6 +151,13 @@ pub enum GatewayEvent {
         /// `reply.id`, when this message quotes another one. A quote of our own
         /// message is the second way to get a reply without an `@`.
         reply_id: Option<String>,
+        /// `attachments[0]`: a picture or a voice note in a full message. Only
+        /// used once the message is known to address the bot.
+        attachment: Option<Attachment>,
+        /// `mentions[].is_you`: the server itself says this message mentions
+        /// the bot. Checked here because `content` may carry no alias text at
+        /// all — the member typed `@` and the name never left their client.
+        mentions_bot: bool,
         at: u64,
     },
 }
@@ -241,6 +248,8 @@ impl std::fmt::Debug for GatewayEvent {
                 content: _,
                 author_bot,
                 reply_id,
+                attachment,
+                mentions_bot,
                 at,
             } => f
                 .debug_struct("GroupMessage")
@@ -252,6 +261,8 @@ impl std::fmt::Debug for GatewayEvent {
                 // A quoted id is an id, not a secret: it is already logged
                 // beside the message that answered it.
                 .field("reply_id", reply_id)
+                .field("attachment", &attachment)
+                .field("mentions_bot", mentions_bot)
                 .field("at", at)
                 .finish(),
         }
@@ -293,6 +304,23 @@ fn member_of(data: &serde_json::Value) -> Option<String> {
         .and_then(|id| id.as_str())
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// Whether the server-marked mention list says one of the mentions is the bot.
+///
+/// QQ fills `mentions[].is_you` only on some payloads; when it does, it is the
+/// most reliable signal there is, and it costs no app id.
+fn mentions_bot(data: &serde_json::Value) -> bool {
+    data.get("mentions")
+        .and_then(|mentions| mentions.as_array())
+        .is_some_and(|mentions| {
+            mentions.iter().any(|mention| {
+                mention
+                    .get("is_you")
+                    .and_then(|you| you.as_bool())
+                    .unwrap_or(false)
+            })
+        })
 }
 
 /// Parse one dispatch (`op` 0) payload. Pure, for tests.
@@ -354,6 +382,8 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             openid: text(data, "group_openid")?,
             msg_id: text(data, "id")?,
             author: member_of(data),
+            attachment: Attachment::first(data),
+            mentions_bot: mentions_bot(data),
             content: content_of(data),
             author_bot: data
                 .get("author")

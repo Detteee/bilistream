@@ -309,6 +309,8 @@ impl Worker {
                 content,
                 author_bot,
                 reply_id,
+                attachment,
+                mentions_bot,
                 at,
             } => {
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
@@ -318,6 +320,8 @@ impl Worker {
                     &content,
                     author_bot,
                     reply_id.as_deref(),
+                    attachment.as_ref(),
+                    mentions_bot,
                     author.as_deref(),
                     at,
                 );

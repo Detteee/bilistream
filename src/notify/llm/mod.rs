@@ -631,7 +631,30 @@ async fn snapshot() -> Option<String> {
         .filter(|stream| !stream.is_placeholder && stream.status == "live")
         .map(|stream| (stream.channel_name.as_str(), Some(stream.title.as_str())))
         .collect();
-    prompt::brief(&items, owner.as_deref())
+    // 预告 是「今晚谁来」的答案，模型不知道就只会说没人在播。时间用同一套
+    // UTC+8 短格式，和通知里看到的一致。
+    let now = crate::storage::now();
+    let upcoming: Vec<(String, Option<String>, Option<String>)> = query
+        .streams
+        .iter()
+        .filter(|stream| !stream.is_placeholder && stream.status == "upcoming")
+        .map(|stream| {
+            (
+                stream.channel_name.clone(),
+                Some(stream.title.trim().to_string()).filter(|title| !title.is_empty()),
+                stream
+                    .start_scheduled
+                    .as_deref()
+                    .and_then(crate::notify::format::unix_secs_from_rfc3339)
+                    .map(|at| crate::notify::format::short_time(at, now)),
+            )
+        })
+        .collect();
+    let upcoming: Vec<(&str, Option<&str>, Option<&str>)> = upcoming
+        .iter()
+        .map(|(name, title, when)| (name.as_str(), title.as_deref(), when.as_deref()))
+        .collect();
+    prompt::brief(&items, &upcoming, owner.as_deref())
 }
 
 /// P: the operator's card, or the shipped one when they have not written one.

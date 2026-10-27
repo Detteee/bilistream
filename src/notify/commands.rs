@@ -51,7 +51,7 @@ pub fn parse(content: &str) -> Option<Cmd> {
 /// spacing tolerance, no other text. Group @ leftovers (`<@…>`) are stripped
 /// because a first-in-group send sometimes still carries the mention tag.
 pub fn parse_query(content: &str) -> bool {
-    let stripped = strip_at_tags(content);
+    let stripped = super::format::strip_mentions(content);
     let text: String = stripped
         .chars()
         .filter(|character| !character.is_whitespace())
@@ -62,24 +62,6 @@ pub fn parse_query(content: &str) -> bool {
         .or_else(|| text.strip_prefix('％'))
         .unwrap_or(&text)
         == "查询"
-}
-
-fn strip_at_tags(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut chars = content.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '<' && chars.peek() == Some(&'@') {
-            loop {
-                match chars.next() {
-                    Some('>') | None => break,
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        out.push(character);
-    }
-    out
 }
 
 /// Sliding-window limiter for answers.

@@ -269,7 +269,7 @@ async fn a_ticked_group_gets_one_passive_reply_from_the_relay() {
             .lock()
             .unwrap()
             .turns(memory::Scope::Group(1), now),
-        vec![("<@!BOTID> 在吗".to_string(), "在的".to_string())]
+        vec![("在吗".to_string(), "在的".to_string())]
     );
 }
 
@@ -299,6 +299,50 @@ async fn a_query_still_wins_and_never_reaches_the_relay() {
         0,
         "a query is drawn from the list, not the model"
     );
+}
+
+#[tokio::test]
+async fn an_at_that_arrives_as_markup_in_a_full_message_still_answers() {
+    // A group with the widened message range stops sending the `@` event: the
+    // mention survives only as `<@!id>` inside the body. Before this was read,
+    // 查询 and pictures posted that way were silently dropped.
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(full("<@!1234567890>/查询", "g-full-1", now, false))
+        .await;
+    settle().await;
+    assert_eq!(worker.group_queries.len(), 1, "查询 走了自己的预算");
+    assert_eq!(relay.calls(), 0, "查询 从来不走模型");
+}
+
+#[tokio::test]
+async fn a_server_marked_mention_is_enough_without_the_name() {
+    // `mentions[].is_you` is the server saying "this one addresses the bot".
+    // The alias never appears in the text, so name matching alone misses it.
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(full("在吗", "g-full-2", now, true))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(messages[0].1["content"], "在的");
+    assert_eq!(messages[0].1["msg_id"], "g-full-2");
 }
 
 #[tokio::test]
@@ -860,6 +904,21 @@ fn switch_auto(store: &Store) {
     store::save_config(store, &cfg, revision).unwrap();
 }
 
+/// A full message, with the server's own mention verdict.
+fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEvent {
+    GatewayEvent::GroupMessage {
+        openid: GROUP.into(),
+        msg_id: msg_id.into(),
+        author: None,
+        content: content.into(),
+        author_bot: false,
+        reply_id: None,
+        attachment: None,
+        mentions_bot,
+        at,
+    }
+}
+
 /// A routine message from the widened range: no `@` anywhere near it.
 fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
@@ -869,6 +928,8 @@ fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
         content: content.into(),
         author_bot: false,
         reply_id: None,
+        attachment: None,
+        mentions_bot: false,
         at,
     }
 }
@@ -938,6 +999,8 @@ async fn our_own_messages_never_trigger_a_reply() {
             content: "大肥鱼 今天播到几点".into(),
             author_bot: true,
             reply_id: None,
+            attachment: None,
+            mentions_bot: false,
             at: now,
         })
         .await;
@@ -997,6 +1060,8 @@ async fn a_quote_of_our_own_reply_is_a_second_way_in() {
             content: "这句是啥意思".into(),
             author_bot: false,
             reply_id: Some("msg-1".into()),
+            attachment: None,
+            mentions_bot: false,
             at: now + 1,
         })
         .await;
@@ -1026,6 +1091,8 @@ async fn a_quote_of_someone_else_stays_silent() {
             content: "同意楼上".into(),
             author_bot: false,
             reply_id: Some("someone-else".into()),
+            attachment: None,
+            mentions_bot: false,
             at: now,
         })
         .await;
@@ -1214,7 +1281,7 @@ async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
             .lock()
             .unwrap()
             .turns(memory::Scope::Group(1), now),
-        vec![("<@!BOTID> 说点什么".to_string(), "今天也辛苦啦".to_string())]
+        vec![("说点什么".to_string(), "今天也辛苦啦".to_string())]
     );
 }
 

@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
 /// 渲染层需要的可变状态：面板持有一份，测试里每次渲染现造一份。
 export function createCardsState() {
@@ -519,6 +519,17 @@ function updatePinsCount(els) {
   els.pinsCount.dataset.tone = over ? 'warn' : '';
 }
 
+function updateAliasesCount(els) {
+  if (!els.aliasesCount) return;
+  const names = parseAliases(els.aliases?.value);
+  const tooLong = names.filter(name => [...name].length > LLM_ALIAS_MAX_CHARS);
+  const over = names.length > LLM_MAX_ALIASES || tooLong.length > 0;
+  els.aliasesCount.textContent = over
+    ? `超出上限：${names.length} / ${LLM_MAX_ALIASES} 个${tooLong.length ? ` · ${tooLong.length} 个太长` : ''}`
+    : `${names.length} / ${LLM_MAX_ALIASES} 个`;
+  els.aliasesCount.dataset.tone = over ? 'warn' : '';
+}
+
 function renderMemoryInto(doc, els, memory, disabled = false) {
   if (!els?.memoryGroups) return;
   const groups = memoryGroups(memory);
@@ -822,7 +833,12 @@ function renderLlmInto(doc, els, current, options = {}) {
     els.pins.value = (current?.pins || []).join('\n');
     els.pins.disabled = disabled;
   }
+  if (els.aliases) {
+    els.aliases.value = (current?.aliases || []).join('\n');
+    els.aliases.disabled = disabled;
+  }
   updatePinsCount(els);
+  updateAliasesCount(els);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderStickersInto(doc, els, current?.stickerItems || [], disabled);
@@ -840,6 +856,7 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderMembersInto,
     renderStickersInto,
     updatePinsCount,
+    updateAliasesCount,
     setText,
   };
 }
@@ -867,3 +884,4 @@ export const renderStickersInto = (doc, els, items, disabled = false, options = 
 export const providerEditor = (doc, provider, options = {}) =>
   once('providerEditor')(doc, provider, options);
 export const updatePinsCount = (els) => once('updatePinsCount')(els);
+export const updateAliasesCount = (els) => once('updateAliasesCount')(els);

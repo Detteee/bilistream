@@ -10,12 +10,6 @@
 
 use super::commands::{self, Cmd};
 
-/// The bot's own names, as they appear in group chatter.
-///
-/// A constant, not a setting: a name an admin could edit into 「的」 would
-/// answer every message in every group.
-const BOT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
-
 /// What a group message asks of us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Group {
@@ -43,7 +37,10 @@ pub(crate) struct Heard {
 }
 
 /// The priority order for a group message.
-pub(crate) fn group(content: &str, heard: Heard) -> Group {
+///
+/// `aliases` is what the panel calls the bot; empty means nothing counts as a
+/// name — an empty list must never regress into "every message".
+pub(crate) fn group(content: &str, heard: Heard, aliases: &[String]) -> Group {
     if heard.at {
         return if is_query(content) {
             Group::Query
@@ -59,7 +56,7 @@ pub(crate) fn group(content: &str, heard: Heard) -> Group {
     if heard.replied_to_bot {
         return Group::ReplyToBot;
     }
-    if calls_bot(content) {
+    if calls_bot(content, aliases) {
         return Group::NameHit;
     }
     Group::Skip
@@ -95,14 +92,35 @@ pub(crate) fn is_query(content: &str) -> bool {
 ///
 /// Whitespace is removed before comparing so a spaced-out 「大 肥 鱼」 still
 /// counts; ASCII is lowercased for aliases that contain letters.
-pub(crate) fn calls_bot(content: &str) -> bool {
+pub(crate) fn calls_bot(content: &str, aliases: &[String]) -> bool {
     let mut squeezed = String::with_capacity(content.len());
     for ch in content.chars() {
         if !ch.is_whitespace() {
             squeezed.extend(ch.to_lowercase());
         }
     }
-    BOT_ALIASES.iter().any(|alias| squeezed.contains(alias))
+    aliases
+        .iter()
+        .map(|alias| alias.trim())
+        .filter(|alias| !alias.is_empty())
+        .any(|alias| squeezed.contains(&alias.to_lowercase()))
+}
+
+/// Does the raw body carry a mention of the bot itself?
+///
+/// `@` events are only delivered while the bot subscribes to them; a group whose
+/// owner widened the message range delivers every line through
+/// `GROUP_MESSAGE_CREATE` alone, and there the `@` survives only as markup in
+/// `content`. Matching the app id is what tells "someone mentioned us" from
+/// "someone mentioned somebody else".
+pub(crate) fn mentions(content: &str, app_id: &str) -> bool {
+    let app_id = app_id.trim();
+    if app_id.is_empty() {
+        return false;
+    }
+    let bang = format!("<@!{app_id}>");
+    let plain = format!("<@{app_id}>");
+    content.contains(&bang) || content.contains(&plain)
 }
 
 #[cfg(test)]

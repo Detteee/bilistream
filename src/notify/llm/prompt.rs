@@ -12,7 +12,7 @@
 //! before the message being answered, where it is still the freshest context
 //! but cannot invalidate the prefix.
 
-use super::{retain_ends, Message, Picture, Role};
+use super::{retain_ends, Message, Picture};
 use crate::notify::format::{clip, delink};
 
 /// The shipped card, compiled in so a fresh install needs no file on disk.
@@ -151,19 +151,22 @@ pub(crate) fn assemble(
     user: &str,
     ctx: &Context<'_>,
 ) -> Vec<Message> {
+    // One entry is one round: what the member said, and what we answered. Both
+    // halves go in as their own message. Replaying a round as one turn puts our
+    // words in the member's mouth — the model then reads its own last answer as
+    // something the group said, which is exactly how a bot starts arguing with
+    // itself about what it just claimed.
     let live: Vec<&(String, String)> = history
         .iter()
-        .filter(|(_, text)| !text.trim().is_empty())
+        .filter(|(user, assistant)| !user.trim().is_empty() && !assistant.trim().is_empty())
         .collect();
     let kept = live.len().saturating_sub(HISTORY_TURNS);
 
-    let mut messages = Vec::with_capacity(HISTORY_TURNS + 3);
+    let mut messages = Vec::with_capacity(HISTORY_TURNS * 2 + 3);
     messages.push(Message::system(head(card)));
-    for (role, text) in live.iter().skip(kept) {
-        messages.push(match history_role(role) {
-            Role::Assistant => Message::assistant(text.as_str()),
-            Role::System | Role::User => Message::user(text.as_str()),
-        });
+    for (user, assistant) in live.iter().skip(kept) {
+        messages.push(Message::user(user.as_str()));
+        messages.push(Message::assistant(assistant.as_str()));
     }
     messages.push(Message::system(reference_block(ctx)));
     messages.push(Message::user(user));
@@ -174,19 +177,6 @@ pub(crate) fn assemble(
 /// ordering that depends on the request.
 fn head(card: &str) -> String {
     format!("{}\n\n{OVERLAY}", card_or_default(card))
-}
-
-/// Our own store writes `user` and `assistant` and nothing else. Anything else
-/// is treated as the group's side of the exchange rather than dropped: a
-/// silently missing turn reads to the model as a conversation that never
-/// happened, which is worse than a mislabelled one.
-fn history_role(role: &str) -> Role {
-    let role = role.trim();
-    if role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("model") {
-        Role::Assistant
-    } else {
-        Role::User
-    }
 }
 
 /// The tail turn: what the model should know about this moment, and a reminder
@@ -269,14 +259,20 @@ fn push_list(out: &mut String, label: &str, items: &[String]) -> bool {
     line(out, label, &kept.join("；"))
 }
 
-/// What is on air, as one link-free paragraph.
+/// What is on air and what is still to come, as one link-free paragraph.
 ///
 /// Same snapshot as the `/query` picture, so the model and the user cannot
 /// disagree about who is live. `owner` is the operator's own channel: it is
 /// worth saying out loud whether *their* stream is up, because that is the
-/// question a channel owner actually asks.
-pub(crate) fn brief(items: &[(&str, Option<&str>)], owner: Option<&str>) -> Option<String> {
-    if items.is_empty() && owner.is_none() {
+/// question a channel owner actually asks. `upcoming` carries the panel's
+/// 预告 rows — a channel that has not started is the answer to 「今晚谁来」,
+/// and leaving it out made the assistant claim nobody was scheduled.
+pub(crate) fn brief(
+    items: &[(&str, Option<&str>)],
+    upcoming: &[(&str, Option<&str>, Option<&str>)],
+    owner: Option<&str>,
+) -> Option<String> {
+    if items.is_empty() && upcoming.is_empty() && owner.is_none() {
         return None;
     }
 
@@ -318,6 +314,23 @@ pub(crate) fn brief(items: &[(&str, Option<&str>)], owner: Option<&str>) -> Opti
             "当前在播："
         };
         lines.push(format!("{label}{}", others.join("、")));
+    }
+
+    if !upcoming.is_empty() {
+        let list: Vec<String> = upcoming
+            .iter()
+            .map(|(name, title, when)| {
+                let name = one_line(name);
+                let title = title.map(|title| clip(&one_line(title), TITLE_MAX_CHARS));
+                match (title, when) {
+                    (Some(title), Some(when)) => format!("{name}《{title}》{when}"),
+                    (Some(title), None) => format!("{name}《{title}》"),
+                    (None, Some(when)) => format!("{name}{when}"),
+                    (None, None) => name,
+                }
+            })
+            .collect();
+        lines.push(format!("预告：{}", list.join("、")));
     }
 
     Some(retain_ends(&lines.join("\n"), BRIEF_MAX_CHARS))
@@ -450,6 +463,7 @@ fn json_body(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notify::llm::Role;
 
     fn empty<'a>() -> Context<'a> {
         Context {
@@ -464,8 +478,8 @@ mod tests {
         }
     }
 
-    fn turn(role: &str, text: &str) -> (String, String) {
-        (role.to_string(), text.to_string())
+    fn round(user: &str, assistant: &str) -> (String, String) {
+        (user.to_string(), assistant.to_string())
     }
 
     fn systems(messages: &[Message]) -> Vec<&str> {
@@ -496,7 +510,7 @@ mod tests {
 
     #[test]
     fn the_first_system_turn_is_byte_identical_across_two_assemblies() {
-        let history = [turn("user", "在播啥"), turn("assistant", "小A在播")];
+        let history = [round("在播啥", "小A在播")];
         let lean = empty();
         let rich = Context {
             snapshot: Some("小A 在播《深夜杂谈》"),
@@ -590,12 +604,9 @@ mod tests {
     }
 
     #[test]
-    fn history_is_clipped_to_six_turns_and_never_carries_an_image() {
+    fn history_is_clipped_to_six_rounds_and_never_carries_an_image() {
         let history: Vec<(String, String)> = (0..10)
-            .map(|index| {
-                let role = if index % 2 == 0 { "user" } else { "assistant" };
-                turn(role, &format!("第{index}条"))
-            })
+            .map(|index| round(&format!("问{index}"), &format!("答{index}")))
             .collect();
         let ctx = Context {
             picture: Some(Picture::Still),
@@ -605,9 +616,15 @@ mod tests {
 
         let messages = assemble("", &history, "现在", &ctx);
 
-        assert_eq!(messages.len(), 1 + HISTORY_TURNS + 1 + 1);
-        assert!(!messages.iter().any(|m| m.content == "第0条"));
-        assert!(messages.iter().any(|m| m.content == "第9条"));
+        assert_eq!(messages.len(), 1 + HISTORY_TURNS * 2 + 1 + 1);
+        assert!(!messages.iter().any(|m| m.content == "问0"));
+        assert!(messages.iter().any(|m| m.content == "问9"));
+        assert!(messages.iter().any(|m| m.content == "答9"));
+        // Both halves of a round come back as their own turn: the member's
+        // line is not swallowed into ours.
+        let tail = &messages[messages.len() - HISTORY_TURNS * 2 - 2..];
+        assert_eq!(tail[0].role, Role::User);
+        assert_eq!(tail[1].role, Role::Assistant);
         assert_eq!(messages[1].role, Role::User);
         assert_eq!(messages[2].role, Role::Assistant);
         assert!(messages.iter().all(|message| message.image.is_none()));
@@ -616,14 +633,14 @@ mod tests {
     #[test]
     fn a_blank_history_turn_never_becomes_an_empty_message() {
         let history = [
-            turn("user", "  "),
-            turn("user", "在吗"),
-            turn("assistant", ""),
+            round("  ", "好的"),
+            round("在吗", "  "),
+            round("在吗", "在"),
         ];
 
         let messages = assemble("", &history, "现在", &empty());
 
-        assert_eq!(messages.len(), 4);
+        assert_eq!(messages.len(), 5);
         assert!(messages
             .iter()
             .all(|message| !message.content.trim().is_empty()));
@@ -655,7 +672,7 @@ mod tests {
 
     #[test]
     fn the_persona_never_mentions_the_relay_the_key_or_a_url() {
-        let history = [turn("user", "在播啥"), turn("assistant", "小A在播")];
+        let history = [round("在播啥", "小A在播")];
         let ctx = Context {
             snapshot: Some("小A 在播《深夜杂谈》"),
             pins: &["群规：别刷屏".to_string()],
@@ -706,7 +723,7 @@ mod tests {
 
     #[test]
     fn a_different_card_changes_only_the_first_system_turn() {
-        let history = [turn("user", "在播啥")];
+        let history = [round("在播啥", "小A在播")];
         let ctx = empty();
 
         let shipped = assemble("", &history, "现在呢", &ctx);
@@ -809,7 +826,7 @@ mod tests {
             ("小B", None),
         ];
 
-        let text = brief(&items, Some("小A")).expect("a live channel is a brief");
+        let text = brief(&items, &[], Some("小A")).expect("a live channel is a brief");
 
         assert!(text.contains("小A"));
         assert!(text.contains("小B"));
@@ -817,7 +834,22 @@ mod tests {
         assert!(!text.contains("http"));
         assert!(!text.contains("evil.example.com"));
         assert!(!text.contains('\n') || text.lines().count() <= 2);
-        assert!(brief(&[], None).is_none());
+        assert!(brief(&[], &[], None).is_none());
+    }
+
+    #[test]
+    fn a_brief_carries_the_schedule_as_well_as_the_live_row() {
+        let live = [("小A", Some("深夜杂谈"))];
+        let upcoming = [("小B", Some("周末歌回"), Some("10-29 20:00"))];
+
+        let text = brief(&live, &upcoming, Some("小A")).expect("a schedule is a brief");
+
+        assert!(text.contains("预告："), "{text}");
+        assert!(text.contains("小B"), "{text}");
+        assert!(text.contains("周末歌回"), "{text}");
+        assert!(text.contains("10-29 20:00"), "时间也在里面：{text}");
+        // 预告 alone is still worth saying even when nobody is live.
+        assert!(brief(&[], &upcoming, None).is_some_and(|text| text.contains("预告")));
     }
 
     #[test]
@@ -833,7 +865,7 @@ mod tests {
             })
             .collect();
 
-        let text = brief(&items, None).expect("channels are a brief");
+        let text = brief(&items, &[], None).expect("channels are a brief");
 
         assert!(text.contains('…'));
         assert!(text.contains("部分内容未注入"));
