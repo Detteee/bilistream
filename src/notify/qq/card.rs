@@ -100,9 +100,10 @@ pub fn render(data: &CardData) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// Whether `render` can produce a card (a usable CJK font was found).
+/// Whether `render` can probably produce a card (a usable CJK font is
+/// configured). Deliberately does not read the face — only paths are checked.
 pub fn available() -> bool {
-    font().is_some()
+    configured()
 }
 
 const CARD_WIDTH: u32 = 720;
@@ -761,11 +762,26 @@ static FONT: OnceLock<RwLock<FontCache>> = OnceLock::new();
 /// The panel may install several fonts; every card picks one at random so a
 /// mix of installed faces stays visibly in use. Emoji is a separate fallback
 /// face, never a member of that random pool.
+/// Where the activated faces live, not the faces themselves. A node that never
+/// renders a card must not keep a 16–26 MB CJK file resident just because the
+/// panel asked whether one is available, so only paths are kept and the bytes
+/// are read the first time a card actually needs them.
 #[derive(Default)]
 struct FontCache {
-    pool: Vec<Arc<FontArc>>,
-    fallback: Option<Arc<FontArc>>,
-    emoji: Option<Arc<FontArc>>,
+    /// Paths the panel activated, in order. Every card picks one at random so a
+    /// mix of installed faces stays visibly in use.
+    pool: Vec<PathBuf>,
+    /// The pool entry loaded last, so a burst of renders reads its file once.
+    loaded: Option<(usize, Arc<FontArc>)>,
+    /// System faces in preference order; used when no panel font is activated.
+    fallback: Vec<PathBuf>,
+    /// Whether that list was built; a probed-but-empty list means "no face".
+    fallback_probed: bool,
+    fallback_loaded: Option<Arc<FontArc>>,
+    /// Emoji is a separate fallback face, never a member of the random pool.
+    emoji: Option<PathBuf>,
+    emoji_probed: bool,
+    emoji_loaded: Option<Arc<FontArc>>,
 }
 
 struct Faces {
@@ -803,11 +819,9 @@ const FONT_FAMILIES: [&str; 11] = [
 ];
 
 fn empty_cache() -> FontCache {
-    FontCache {
-        pool: Vec::new(),
-        fallback: discover_font().map(Arc::new),
-        emoji: discover_emoji_font().map(Arc::new),
-    }
+    // Nothing is scanned here: walking the font directories costs more RSS than
+    // the panel's availability badge is worth on a node that never draws a card.
+    FontCache::default()
 }
 
 fn font_cache() -> &'static RwLock<FontCache> {
@@ -821,59 +835,167 @@ fn faces() -> Option<Faces> {
     })
 }
 
-fn font() -> Option<Arc<FontArc>> {
-    let cache = font_cache().read().ok()?;
-    if cache.pool.is_empty() {
-        return cache.fallback.clone();
+/// Whether a card can probably be drawn. Answered from paths alone: the panel
+/// polls this on every refresh, and reading the font here used to cost a CJK
+/// face's worth of RAM on nodes that never render one.
+fn configured() -> bool {
+    let Ok(cache) = font_cache().read() else {
+        return false;
+    };
+    if !cache.pool.is_empty() || !cache.fallback.is_empty() {
+        return true;
     }
+    !cache.fallback_probed && system_dirs_present()
+}
+
+fn system_dirs_present() -> bool {
+    font_dirs().iter().any(|dir| dir.is_dir())
+}
+
+fn pick_index(len: usize) -> usize {
     let tick = PICK.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.subsec_nanos() as u64)
         .unwrap_or(0);
-    let index = ((nanos / 1000).wrapping_add(tick) as usize) % cache.pool.len();
-    Some(cache.pool[index].clone())
+    ((nanos / 1000).wrapping_add(tick) as usize) % len
+}
+
+fn font() -> Option<Arc<FontArc>> {
+    let len = font_cache().read().ok()?.pool.len();
+    if len == 0 {
+        return fallback_face();
+    }
+    let index = pick_index(len);
+    if let Ok(cache) = font_cache().read() {
+        if let Some((loaded, face)) = &cache.loaded {
+            if *loaded == index {
+                return Some(face.clone());
+            }
+        }
+    }
+    let path = font_cache().read().ok()?.pool.get(index)?.clone();
+    match load_font(&path) {
+        Some(font) => {
+            let face = Arc::new(font);
+            if let Ok(mut cache) = font_cache().write() {
+                cache.loaded = Some((index, face.clone()));
+            }
+            Some(face)
+        }
+        None => {
+            tracing::warn!("面板启用的字体无法解析，已跳过：{}", path.display());
+            if let Ok(mut cache) = font_cache().write() {
+                cache.loaded = None;
+                cache.pool.retain(|candidate| candidate != &path);
+            }
+            None
+        }
+    }
+}
+
+/// The system face, read the first time a card needs it. Candidates keep their
+/// preference order, so a broken one falls through to the next.
+fn fallback_face() -> Option<Arc<FontArc>> {
+    if let Ok(cache) = font_cache().read() {
+        if let Some(face) = &cache.fallback_loaded {
+            return Some(face.clone());
+        }
+    }
+    let paths = system_font_paths()?;
+    for path in paths {
+        let Some(font) = load_font(&path) else {
+            continue;
+        };
+        tracing::debug!("QQ 状态卡字体：{}", path.display());
+        let face = Arc::new(font);
+        if let Ok(mut cache) = font_cache().write() {
+            cache.fallback_loaded = Some(face.clone());
+        }
+        return Some(face);
+    }
+    tracing::warn!("QQ 状态卡没有可用CJK字体，改发文字列表");
+    if let Ok(mut cache) = font_cache().write() {
+        cache.fallback.clear();
+    }
+    None
+}
+
+/// The candidate list, built the first time a card actually needs it.
+fn system_font_paths() -> Option<Vec<PathBuf>> {
+    let mut cache = font_cache().write().ok()?;
+    if !cache.fallback_probed {
+        cache.fallback = discover_font_paths();
+        cache.fallback_probed = true;
+    }
+    Some(cache.fallback.clone())
 }
 
 fn emoji_font() -> Option<Arc<FontArc>> {
-    font_cache().read().ok()?.emoji.clone()
+    if let Ok(cache) = font_cache().read() {
+        if let Some(face) = &cache.emoji_loaded {
+            return Some(face.clone());
+        }
+    }
+    let path = emoji_path()?;
+    let Some(font) = load_emoji_font(&path) else {
+        tracing::warn!("表情字体无法解析，已跳过：{}", path.display());
+        if let Ok(mut cache) = font_cache().write() {
+            cache.emoji = None;
+        }
+        return None;
+    };
+    let face = Arc::new(font);
+    if let Ok(mut cache) = font_cache().write() {
+        cache.emoji_loaded = Some(face.clone());
+    }
+    Some(face)
 }
 
-/// Whether an outline emoji face is loaded (panel install or system).
+/// Where the emoji face would come from, searched once.
+fn emoji_path() -> Option<PathBuf> {
+    let mut cache = font_cache().write().ok()?;
+    if !cache.emoji_probed {
+        cache.emoji = display_emoji_path();
+        cache.emoji_probed = true;
+    }
+    cache.emoji.clone()
+}
+
+/// Whether an outline emoji face is configured (panel install or system).
 pub(crate) fn emoji_available() -> bool {
-    emoji_font().is_some()
+    let Ok(cache) = font_cache().read() else {
+        return false;
+    };
+    if cache.emoji.is_some() {
+        return true;
+    }
+    !cache.emoji_probed && system_dirs_present()
 }
 
-/// Load the fonts the panel activated; an empty CJK list falls back to the
-/// system/env font. `emoji` is the independent title-symbol face.
+/// Point the card at the faces the panel activated; an empty CJK list falls
+/// back to the system font. `emoji` is the independent title-symbol face.
 pub(crate) fn set_font_pool(paths: Vec<PathBuf>, emoji: Option<PathBuf>) {
-    let pool: Vec<Arc<FontArc>> = paths
-        .iter()
-        .filter_map(|path| load_panel_font(path, load_font))
-        .map(Arc::new)
-        .collect();
-    let emoji = emoji
-        .as_ref()
-        .and_then(|path| load_panel_font(path, load_emoji_font))
-        .or_else(discover_emoji_font)
-        .map(Arc::new);
+    // Nothing is read here: the panel only installs fonts it already validated,
+    // and a file that turns out to be unusable is dropped on the render that
+    // finds out. Keeping the file resident just to learn it parses is what made
+    // a five-font install cost 80 MB.
+    let pool: Vec<PathBuf> = paths.into_iter().filter(|path| path.is_file()).collect();
+    let emoji = emoji.filter(|path| path.is_file());
     let mut cache = font_cache()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.pool = pool;
+    cache.loaded = None;
+    cache.emoji_probed = emoji.is_some();
     cache.emoji = emoji;
+    cache.emoji_loaded = None;
+    cache.fallback.clear();
+    cache.fallback_probed = false;
+    cache.fallback_loaded = None;
     if cache.pool.is_empty() {
-        cache.fallback = discover_font().map(Arc::new);
         tracing::debug!("没有启用的面板字体，查询卡改用系统字体");
     }
-}
-
-fn load_panel_font(path: &Path, load: fn(&Path) -> Option<FontArc>) -> Option<FontArc> {
-    let font = load(path);
-    if font.is_none() {
-        tracing::warn!("面板启用的字体无法解析，已跳过：{}", path.display());
-    }
-    font
 }
 
 /// Whether downloaded bytes are a font this card can draw every probe glyph
@@ -891,43 +1013,44 @@ pub(crate) fn validate_emoji_font_bytes(bytes: &[u8]) -> bool {
         .is_some_and(|font| covers_emoji(&font))
 }
 
-fn discover_font() -> Option<FontArc> {
+fn discover_font_paths() -> Vec<PathBuf> {
     // An explicit file wins, so a server can use any font by path without
     // relying on the file name matching the family list.
-    from_env("BILISTREAM_CARD_FONT", load_font)
-        .or_else(|| pick_discovered(font_rank, load_font))
-        .or_else(|| {
-            tracing::warn!("QQ 状态卡没有可用CJK字体，改发文字列表");
-            None
-        })
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(path) = env_path("BILISTREAM_CARD_FONT") {
+        paths.push(path);
+    }
+    paths.extend(discovered_paths(font_rank));
+    paths
 }
 
-fn discover_emoji_font() -> Option<FontArc> {
-    from_env("BILISTREAM_CARD_EMOJI_FONT", load_emoji_font)
-        .or_else(|| pick_discovered(emoji_font_rank, load_emoji_font))
+/// The panel's emoji choice when set, otherwise the first system candidate.
+fn display_emoji_path() -> Option<PathBuf> {
+    env_path("BILISTREAM_CARD_EMOJI_FONT").or_else(|| {
+        discovered_paths(emoji_font_rank)
+            .into_iter()
+            .find(|path| load_emoji_font(path).is_some())
+    })
 }
 
-fn from_env(var: &str, load: fn(&Path) -> Option<FontArc>) -> Option<FontArc> {
+/// `$VAR` when it names a readable file. The face is validated later, when a
+/// card actually needs its bytes.
+fn env_path(var: &str) -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os(var)?);
-    match load(&path) {
-        Some(font) => {
-            tracing::debug!("QQ 状态卡字体（{var}）：{}", path.display());
-            Some(font)
-        }
-        None => {
-            tracing::warn!(
-                "{var} 指向的字体不可用，改按系统字体查找：{}",
-                path.display()
-            );
-            None
-        }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        tracing::debug!("QQ 状态卡字体（{var}）：{}", path.display());
+        Some(path)
+    } else {
+        tracing::warn!(
+            "{var} 指向的字体不可用，改按系统字体查找：{}",
+            path.display()
+        );
+        None
     }
 }
 
-fn pick_discovered(
-    rank: fn(&Path) -> Option<(usize, usize, PathBuf)>,
-    load: fn(&Path) -> Option<FontArc>,
-) -> Option<FontArc> {
+/// Candidate files in preference order, collected without opening any of them.
+fn discovered_paths(rank: fn(&Path) -> Option<(usize, usize, PathBuf)>) -> Vec<PathBuf> {
     let mut candidates: Vec<(usize, usize, PathBuf)> = Vec::new();
     for dir in font_dirs() {
         collect_candidates(&dir, 0, &mut candidates, rank);
@@ -936,13 +1059,7 @@ fn pick_discovered(
         }
     }
     candidates.sort();
-    for (_, _, path) in candidates {
-        if let Some(font) = load(&path) {
-            tracing::debug!("QQ 状态卡字体：{}", path.display());
-            return Some(font);
-        }
-    }
-    None
+    candidates.into_iter().map(|(_, _, path)| path).collect()
 }
 
 fn font_dirs() -> Vec<PathBuf> {

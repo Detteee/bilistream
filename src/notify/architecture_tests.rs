@@ -231,3 +231,25 @@ fn reply_numbers_come_from_the_gate() {
         "只有 deliver_group 可以写死 msg_seq: 1：被动回复的序号从闸门拿"
     );
 }
+
+#[test]
+fn asking_whether_a_card_can_be_drawn_reads_no_font_file() {
+    let (_, text) = sources()
+        .into_iter()
+        .find(|(path, _)| path.ends_with("qq/card.rs"))
+        .expect("找不到 qq/card.rs");
+    let text = code_only(&text);
+    for header in [
+        "pub fn available() -> bool",
+        "pub(crate) fn emoji_available() -> bool",
+        "pub(crate) fn set_font_pool(",
+    ] {
+        let body = block(&text, header);
+        for forbidden in ["load_font(", "load_emoji_font(", "font()", "fallback_face("] {
+            assert!(
+                !body.contains(forbidden),
+                "{header} 会读字体：面板每次刷新都问一次，读进去就是一个 CJK 字体的常驻内存（CA 的五套字体曾因此占 80 MB）"
+            );
+        }
+    }
+}
