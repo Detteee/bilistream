@@ -165,7 +165,7 @@ pub struct LlmConfig {
     pub stickers: bool,
     /// Selected model id. Empty means the first model of the first catalog.
     pub model: String,
-    /// Operator-written pins, injected into every turn.
+    /// Admin-written pins, injected into every turn.
     pub pins: Vec<String>,
     /// Every provider the operator added, in panel order: official endpoint or
     /// relay alike. The sealed record holds the address and key per `id`; a

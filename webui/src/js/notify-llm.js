@@ -42,7 +42,7 @@ const THINKING_LABELS = {
 // 六个子开关，全部随 PUT /api/notify 的 config.llm 一起提交。
 //
 // `pending: true` 的开关本任务还没接线（对应 design 的后续步骤），渲染成
-// 只读并在说明里讲明，避免操作者以为打开它就有效果。它们仍然带着 GET 读到的
+// 只读并在说明里讲明，避免 admin 以为打开它就有效果。它们仍然带着 GET 读到的
 // 原值提交，因为 `config.llm` 是整块 merge-patch 的。
 export const LLM_SWITCHES = [
   {
@@ -64,9 +64,8 @@ export const LLM_SWITCHES = [
   },
   {
     key: 'direct',
-    label: '操作者私聊',
-    pending: true,
-    help: '未实现（后续任务）。含义是：只有「QQ 通知」里绑定的那个操作者 QQ 号私聊机器人才回；QQ 群里的群主/管理员不算，群内也不受影响。',
+    label: 'admin 私聊',
+    help: '只有「QQ 通知」里绑定的那个 admin QQ 号私聊机器人才回（五秒一条、每小时六十条）；QQ 群里的群主/管理员不算，群内也不受影响。私聊会记住上下文，但不写进任何群的情景记忆。',
   },
   {
     key: 'knowledge',

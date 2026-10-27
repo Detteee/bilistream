@@ -835,7 +835,7 @@ async fn reply_c2c_text(
     content: &str,
     context: &AttemptContext,
     now: u64,
-) {
+) -> bool {
     let result = api::send_c2c(
         &sender.http,
         sender.api_base.as_str(),
@@ -860,6 +860,40 @@ async fn reply_c2c_text(
             result.code
         );
     }
+    result.ok
+}
+
+/// One passive private reply, for the admin-chat branch of the assistant.
+///
+/// The same contract as [`reply_passive`] — fresh token, links removed, clipped,
+/// an empty body never sent — because it is the same promise, just to one
+/// person instead of a group. Returns whether QQ accepted it, which is what
+/// lets the caller decide if this turn is worth remembering.
+pub(crate) async fn reply_c2c_passive(
+    sender: &Sender,
+    openid: &str,
+    msg_id: &str,
+    msg_seq: u32,
+    raw: &str,
+) -> bool {
+    let Some(token) = token(sender).await else {
+        return false;
+    };
+    let Some(text) = passive_text(raw) else {
+        return false;
+    };
+    let context = AttemptContext::new("notify.llm", format!("notify.llm:{msg_id}"), "llm");
+    reply_c2c_text(
+        sender,
+        &token,
+        openid,
+        msg_id,
+        msg_seq,
+        &text,
+        &context,
+        now_secs(),
+    )
+    .await
 }
 
 fn text_list(live: &[&PublicStream], upcoming: &[&PublicStream], channels: &[Channel]) -> String {

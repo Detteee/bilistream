@@ -309,9 +309,14 @@ pub(crate) struct Job {
     pub(crate) lease: memory::Lease,
     /// The memory bucket this reply belongs to.
     pub(crate) scope: memory::Scope,
-    /// The group to answer in, and the message to answer to.
+    /// Who to answer and which of their messages opens the passive window:
+    /// a `group_openid` for a group, the admin's `openid` for private chat.
     pub(crate) openid: String,
     pub(crate) msg_id: String,
+    /// The private-reply sequence number. QQ counts replies inside one passive
+    /// window; group replies always send 1 from a fresh `@`, private chat has
+    /// already answered commands in the same window.
+    pub(crate) msg_seq: u32,
     pub(crate) user_text: String,
     /// QQ attachment URL. Fetched only when a vision model is planned, and
     /// never handed to the relay as a URL.
@@ -381,15 +386,31 @@ pub(crate) async fn run(job: Job) {
         return;
     }
     memory::lock(&job.memory).remember(scope, &job.user_text, &text, job.now);
-    if job.episodic {
+    // Private chat keeps the short-term ring and nothing more: what the admin
+    // says one-to-one is not material for a group's episodes, and a distilled
+    // fact could only ever surface in a group that never heard it.
+    if job.episodic && matches!(scope, memory::Scope::Group(_)) {
         distill(&job, &text);
     }
 }
 
 /// One passive text reply. The single exit for everything the assistant says,
 /// which is what makes the delink-and-clip contract hold for all of it.
+///
+/// The scope picks the door: a private bucket answers the admin in C2C, every
+/// other bucket answers in its group. Sending a `Direct` reply to a group (or
+/// the reverse) would look like a delivery in the logs and reach nobody, so the
+/// channel is derived from the scope rather than passed in beside it.
 async fn send(job: &Job, text: &str) -> bool {
-    group_send::reply_passive(&job.sender, &job.openid, &job.msg_id, text).await
+    match job.scope {
+        memory::Scope::Direct => {
+            group_send::reply_c2c_passive(&job.sender, &job.openid, &job.msg_id, job.msg_seq, text)
+                .await
+        }
+        memory::Scope::Group(_) => {
+            group_send::reply_passive(&job.sender, &job.openid, &job.msg_id, text).await
+        }
+    }
 }
 
 /// E: the episodes that match this message. A broken sealed record costs the

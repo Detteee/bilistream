@@ -65,6 +65,11 @@ const GROUP_QUERY_PER_HOUR: u32 = 20;
 /// a group that talks a lot must not spend more than it would on queries.
 const LLM_AT_MIN_SECS: u64 = 3;
 const LLM_AT_PER_HOUR: u32 = 20;
+/// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
+/// on purpose — a person typing to the bot directly deserves the headroom, and
+/// there is only one of them, so the hourly cap is the real guard.
+const LLM_DIRECT_MIN_SECS: u64 = 5;
+const LLM_DIRECT_PER_HOUR: u32 = 60;
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -364,6 +369,9 @@ pub struct Worker {
     /// The assistant's own budget, kept apart so chatter can never eat the
     /// 3 s window a 查询 needs.
     llm_queries: HashMap<String, Budget>,
+    /// Admin private chat, its own budget: talking to the bot in DMs must not
+    /// spend the rate limit of a group nor be spent by one.
+    llm_direct: Budget,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
@@ -641,6 +649,7 @@ impl Worker {
             roster: super::groups::Roster::default(),
             group_queries: HashMap::new(),
             llm_queries: HashMap::new(),
+            llm_direct: Budget::default(),
             llm_providers: Vec::new(),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::llm::memory::Memory::new(),
@@ -1958,10 +1967,82 @@ impl Worker {
             scope,
             openid: openid.to_string(),
             msg_id: msg_id.to_string(),
+            msg_seq: 1,
             user_text: content.to_string(),
             image_url,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: Vec::new(),
+            now,
+        };
+        tokio::spawn(super::llm::run(job));
+    }
+
+    /// The assistant answering the admin in private chat.
+    ///
+    /// The caller has already checked that this is the bound admin
+    /// (`config.qq.admin_openid`) — QQ group owners and admins are a different
+    /// thing and never reach this branch. Three gates stay here: the panel's
+    /// `admin 私聊` switch, a ready relay, and a budget of its own, so a
+    /// private conversation can never eat the window a group `@` needs.
+    fn answer_private_chat(&mut self, openid: &str, msg_id: &str, content: &str, now: u64) {
+        if !self.cfg.llm.direct {
+            return;
+        }
+        if !super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        if !self
+            .llm_direct
+            .allow(now, LLM_DIRECT_MIN_SECS, LLM_DIRECT_PER_HOUR)
+        {
+            tracing::debug!("QQ 助手私聊过于频繁，已忽略");
+            return;
+        }
+        let scope = super::llm::memory::Scope::Direct;
+        let Some(lease) = super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        // Direct chat has no group attachments: a picture the admin sends is
+        // not a group image and never becomes one.
+        let routes = super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        if routes.is_empty() {
+            return;
+        }
+        // Claim the next sequence number *now*, not inside the spawned job:
+        // `deliver_live` may push a pending 开播 into this same passive window
+        // before the job gets to send, and two replies carrying `msg_seq: 1`
+        // means QQ drops one of them.
+        let msg_seq = self
+            .passive
+            .as_mut()
+            .map(|passive| {
+                passive.replies_used += 1;
+                passive.replies_used
+            })
+            .unwrap_or(1);
+        let job = super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            msg_id: msg_id.to_string(),
+            msg_seq,
+            user_text: content.to_string(),
+            image_url: None,
+            pins: self.cfg.llm.pins.clone(),
+            // Private chat builds no episodes; `run` also refuses to distil a
+            // non-group scope, so this switch only saves the work.
+            episodic: false,
             knowledge: self.cfg.llm.knowledge,
             stickers: Vec::new(),
             now,
@@ -2279,6 +2360,8 @@ impl Worker {
                             self.answer_command(cmd, now).await;
                         } else if commands::parse_query(&content) {
                             self.answer_private_query(now);
+                        } else {
+                            self.answer_private_chat(&openid, &msg_id, &content, now);
                         }
                         // A new passive window: pending 开播/下播 go out now.
                         self.deliver_live(now).await;

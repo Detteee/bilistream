@@ -557,3 +557,13 @@ test('页面骨架与接线：提供商区块、保存入口、名册助手列',
   assert.match(notify, /notify-assistant-option/);
   assert.match(notify, /notifyLlmUpdate/);
 });
+
+test('admin 私聊是已接线的开关，不再假装待实现', async () => {
+  const { LLM_SWITCHES } = await import('../src/js/notify-llm.js');
+  const direct = LLM_SWITCHES.find(item => item.key === 'direct');
+  assert.ok(direct, '必须有 admin 私聊这一项');
+  assert.equal(direct.pending, undefined, '后端接线完成后不该再置灰');
+  assert.equal(direct.label, 'admin 私聊');
+  assert.match(direct.help, /admin/, '文案要说清是哪个 admin');
+  assert.match(direct.help, /群主\/管理员不算/, '不能把 QQ 群管理员混进来');
+});

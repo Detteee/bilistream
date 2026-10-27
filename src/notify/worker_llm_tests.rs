@@ -166,8 +166,10 @@ fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
     cfg.llm.model = "m-1".into();
     cfg.llm.providers = vec![catalog()];
     store::save_config(store, &cfg, revision).unwrap();
-    store::save_llm_providers(
+    store::save_providers(
         store,
+        &cfg,
+        None,
         vec![LlmProvider::new("p1", relay.base(), "test-key")],
         None,
     )
@@ -206,6 +208,16 @@ async fn wait_messages(mock: &MockQq, want: usize) -> Vec<(String, Value)> {
 /// Give a spawned job time to finish before asserting it stayed silent.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+/// A C2C message from the bound admin — the private-chat door into the worker.
+fn private(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
+    GatewayEvent::C2c {
+        openid: OPENID.into(),
+        msg_id: msg_id.into(),
+        content: content.into(),
+        at: now,
+    }
 }
 
 fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
@@ -553,4 +565,214 @@ async fn two_groups_never_see_each_others_memory() {
         memory.turns(memory::Scope::Group(1), now).is_empty(),
         "一号群什么都没发生，不能有轮次"
     );
+}
+
+/// The whole point of the private-chat branch: a DM from the bound admin gets
+/// an answer, on the C2C route, riding their own message — not the group's.
+#[tokio::test]
+async fn the_bound_admin_gets_an_answer_in_private_chat() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("在吗", "c-hi-1", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].0, OPENID, "私聊回复走 C2C，不落到群里");
+    assert_eq!(messages[0].1["content"], "在的");
+    assert_eq!(messages[0].1["msg_id"], "c-hi-1", "被动回复骑在来的那条上");
+    assert_eq!(messages[0].1["msg_seq"], 1);
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Direct, now),
+        vec![("在吗".to_string(), "在的".to_string())]
+    );
+}
+
+/// Only the bound admin is answered. A group owner or admin is a different
+/// thing entirely, and so is any stranger who finds the bot.
+#[tokio::test]
+async fn a_stranger_in_private_chat_is_ignored() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::C2c {
+            openid: "STRANGER0OPENID0NOT0ADMIN0000".into(),
+            msg_id: "c-x-1".into(),
+            content: "在吗".into(),
+            at: now,
+        })
+        .await;
+    settle().await;
+    assert!(mock.messages().is_empty(), "陌生人私聊不回复");
+    assert_eq!(relay.calls(), 0, "连中转都不碰");
+}
+
+/// The panel switch is the admin's, and it has to actually switch.
+#[tokio::test]
+async fn private_chat_is_silent_when_the_switch_is_off() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    cfg.llm.direct = false;
+    store::save_config(&store, &cfg, revision).unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("在吗", "c-off-1", now))
+        .await;
+    settle().await;
+    assert!(mock.messages().is_empty(), "admin 私聊关掉就不回");
+    assert_eq!(relay.calls(), 0);
+}
+
+/// Commands still win, and the chat reply continues the same passive window
+/// instead of spending sequence 1 twice.
+#[tokio::test]
+async fn a_command_in_private_chat_still_answers_alone() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("不该出现"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("status", "c-cmd-1", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].1["msg_seq"], 1, "指令走原路径");
+    assert_ne!(messages[0].1["content"], "不该出现", "指令不经过中转");
+    assert_eq!(relay.calls(), 0);
+}
+
+/// A direct conversation must never spend the group's rate limit, and the
+/// other way round: they are different audiences.
+#[tokio::test]
+async fn private_and_group_budgets_do_not_share_a_window() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("私聊答")), (200, answer("群里答"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("在吗", "c-1", now))
+        .await;
+    assert_eq!(wait_messages(&mock, 1).await.len(), 1);
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "g-1", now))
+        .await;
+    let messages = wait_messages(&mock, 2).await;
+    assert_eq!(
+        messages.len(),
+        2,
+        "私聊的 5 秒窗口不该吃掉群的 @：{messages:?}"
+    );
+    assert_eq!(relay.calls(), 2);
+}
+
+/// Private chat builds no episodes: what the admin says one-to-one is not
+/// material for a group's memory.
+#[tokio::test]
+async fn private_chat_never_distils_an_episode() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    // Distillation on: a group turn would make a second relay call from it.
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    cfg.llm.episodic = true;
+    store::save_config(&store, &cfg, revision).unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("在吗", "c-e-1", now))
+        .await;
+    assert_eq!(wait_messages(&mock, 1).await.len(), 1);
+    settle().await;
+    assert_eq!(relay.calls(), 1, "私聊不触发蒸馏");
+    assert!(
+        memory::load_episodes(&store).unwrap().is_empty(),
+        "私聊不写情景记忆"
+    );
+}
+
+/// The private-chat gate is five seconds. The handler's clock is the wall
+/// clock, so two events handled back to back land inside one window: the
+/// second must be dropped, not queued.
+#[tokio::test]
+async fn a_second_private_message_inside_five_seconds_is_dropped() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("答一")), (200, answer("答二"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("第一句", "c-1", now))
+        .await;
+    assert_eq!(wait_messages(&mock, 1).await.len(), 1);
+    worker
+        .handle_gateway_event(private("紧接着第二句", "c-2", now + 1))
+        .await;
+    settle().await;
+    let messages = mock.messages();
+    assert_eq!(messages.len(), 1, "五秒内的第二句被限流：{messages:?}");
+    assert_eq!(relay.calls(), 1, "被限流的消息不该花掉一次中转");
+}
+
+/// The reply claims its sequence number when it is planned, not when it sends:
+/// `deliver_live` can push a pending 开播 into the same passive window in
+/// between, and two messages with `msg_seq: 1` means QQ drops one.
+#[tokio::test]
+async fn a_private_reply_continues_the_passive_sequence() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // A notice already spent sequence 1 in this window.
+    worker.passive = Some(crate::notify::sink::PassiveTarget {
+        msg_id: "c-seq-1".into(),
+        received_at: now,
+        replies_used: 1,
+    });
+    worker.answer_private_chat(OPENID, "c-seq-1", "在吗", now);
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].1["msg_seq"], 2, "接着已用掉的那个号往后排");
 }
