@@ -216,6 +216,7 @@ fn private(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
         openid: OPENID.into(),
         msg_id: msg_id.into(),
         content: content.into(),
+        attachment: None,
         at: now,
     }
 }
@@ -475,6 +476,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
             attachment: Some(gateway::Attachment {
                 content_type: "image/png".into(),
                 url: "https://multimedia.nt.qq.com.cn/a.png?rkey=x".into(),
+                asr: None,
             }),
             at: now,
         })
@@ -487,6 +489,75 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
         !sent.contains("multimedia.nt.qq.com.cn") && !sent.contains("rkey"),
         "the QQ attachment URL never reaches the relay: {sent}"
     );
+}
+
+/// A voice message has no text of its own. QQ ships a transcript with the
+/// event; without it the model must be told, not handed an empty turn.
+#[tokio::test]
+async fn a_voice_message_reaches_the_relay_as_qqs_transcript() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-voice-1".into(),
+            author: None,
+            content: "".into(),
+            attachment: Some(gateway::Attachment {
+                content_type: "voice".into(),
+                url: "https://multimedia.nt.qq.com.cn/v.silk?rkey=x".into(),
+                asr: Some("今晚播什么".into()),
+            }),
+            at: now,
+        })
+        .await;
+
+    wait_messages(&mock, 1).await;
+    let seen = relay.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let sent = seen[0].1.to_string();
+    assert!(sent.contains("今晚播什么"), "{sent}");
+    assert!(!sent.contains("rkey"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_voice_message_without_a_transcript_says_it_cannot_hear() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("打字吧"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-voice-2".into(),
+            author: None,
+            content: "".into(),
+            attachment: Some(gateway::Attachment {
+                content_type: "voice".into(),
+                url: "https://multimedia.nt.qq.com.cn/v2.silk?rkey=y".into(),
+                asr: None,
+            }),
+            at: now,
+        })
+        .await;
+
+    wait_messages(&mock, 1).await;
+    let seen = relay.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    let sent = seen[0].1.to_string();
+    assert!(sent.contains("听不到"), "{sent}");
 }
 
 /// Two groups, two memories: the second group must never read the first's.
@@ -620,6 +691,7 @@ async fn a_stranger_in_private_chat_is_ignored() {
             openid: "STRANGER0OPENID0NOT0ADMIN0000".into(),
             msg_id: "c-x-1".into(),
             content: "在吗".into(),
+            attachment: None,
             at: now,
         })
         .await;

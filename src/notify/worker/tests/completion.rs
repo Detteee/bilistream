@@ -982,6 +982,7 @@ async fn refused_delivery_is_counted_and_the_next_success_reports_it_once() {
                 openid: OPENID.into(),
                 msg_id: "fresh-admin".into(),
                 content: "status".into(),
+                attachment: None,
                 at: now + 101,
             })
             .await;
@@ -990,6 +991,7 @@ async fn refused_delivery_is_counted_and_the_next_success_reports_it_once() {
                 openid: "STRANGER".into(),
                 msg_id: "stranger".into(),
                 content: "status".into(),
+                attachment: None,
                 at: now + 102,
             })
             .await;

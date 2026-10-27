@@ -234,6 +234,7 @@ impl Worker {
                 openid,
                 msg_id,
                 content,
+                attachment,
                 at,
             } => match self.binder.on_message(&openid, &content, at) {
                 BindDecision::Bind { openid, via } => {
@@ -252,14 +253,17 @@ impl Worker {
                         });
                         self.ledger.record_admin_message(at);
                         self.dirty = true;
-                        // Only a read-only command gets an answer.
-                        match super::super::routing::private(&content) {
+                        // Only a read-only command gets an answer. A voice
+                        // question arrives as an empty string: the transcript
+                        // (or the refusal to guess) stands in for it.
+                        let heard = super::super::voice::heard(&content, attachment.as_ref());
+                        match super::super::routing::private(&heard) {
                             super::super::routing::Private::Command(cmd) => {
                                 self.answer_command(cmd, now).await;
                             }
                             super::super::routing::Private::Query => self.answer_private_query(now),
                             super::super::routing::Private::Chat => {
-                                self.answer_private_chat(&openid, &msg_id, &content, now);
+                                self.answer_private_chat(&openid, &msg_id, &heard, now);
                             }
                         }
                         // A new passive window: pending 开播/下播 go out now.
@@ -288,10 +292,11 @@ impl Worker {
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                let heard = super::super::voice::heard(&content, attachment.as_ref());
                 self.answer_group_at(
                     &openid,
                     &msg_id,
-                    &content,
+                    &heard,
                     attachment.as_ref(),
                     author.as_deref(),
                     at,

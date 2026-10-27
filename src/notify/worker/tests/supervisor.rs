@@ -180,6 +180,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
             openid: OPENID.into(),
             msg_id: "m-0".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -192,6 +193,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
             openid: OPENID.into(),
             msg_id: "m-1".into(),
             content: format!("绑定 {code}"),
+            attachment: None,
             at: now + 1,
         })
         .await;
@@ -224,6 +226,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
             openid: "OTHER000000000000000000000000000".into(),
             msg_id: "m-2".into(),
             content: code,
+            attachment: None,
             at: now + 3,
         })
         .await;
@@ -308,6 +311,7 @@ async fn losing_the_writer_cancels_binding_during_gateway_hysteresis() {
                 openid: OPENID.into(),
                 msg_id: "late-message".into(),
                 content: "hi".into(),
+                attachment: None,
                 at: now + 1,
             }
         };
@@ -349,6 +353,7 @@ async fn a_binding_rechecks_the_real_handoff_before_the_next_worker_tick() {
             openid: OPENID.into(),
             msg_id: "handoff-message".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -377,6 +382,7 @@ async fn a_failed_binding_transaction_never_reports_bound_or_sends_an_acknowledg
             openid: OPENID.into(),
             msg_id: "failed-bind".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -395,6 +401,7 @@ async fn a_failed_binding_transaction_never_reports_bound_or_sends_an_acknowledg
             openid: OPENID.into(),
             msg_id: "successful-bind".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -493,6 +500,7 @@ async fn changing_credentials_retires_queued_and_inflight_events_from_the_old_ga
             openid: OPENID.into(),
             msg_id: "already-received".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .unwrap();
@@ -553,6 +561,7 @@ async fn changing_credentials_retires_queued_and_inflight_events_from_the_old_ga
             openid: OPENID.into(),
             msg_id: "new-bot-message".into(),
             content: "hi".into(),
+            attachment: None,
             at: now,
         })
         .unwrap();
@@ -578,6 +587,7 @@ async fn messages_outside_a_window_never_get_a_reply() {
                 openid: openid.into(),
                 msg_id: msg.into(),
                 content: "hi".into(),
+                attachment: None,
                 at: now,
             })
             .await;
@@ -930,6 +940,7 @@ async fn undeliverable_resolved_items_wait_and_ride_along() {
             openid: OPENID.into(),
             msg_id: "m-9".into(),
             content: "hi".into(),
+            attachment: None,
             at: now + 1,
         })
         .await;
@@ -973,6 +984,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
             openid: "STRANGER0000000000000000000000000".into(),
             msg_id: "s-1".into(),
             content: "status".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -982,6 +994,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
             openid: OPENID.into(),
             msg_id: "a-1".into(),
             content: "quota".into(),
+            attachment: None,
             at: now,
         })
         .await;
@@ -1000,6 +1013,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
                 openid: OPENID.into(),
                 msg_id: id.into(),
                 content: text.into(),
+                attachment: None,
                 at: now,
             })
             .await;
@@ -1021,6 +1035,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
             openid: OPENID.into(),
             msg_id: "a-4".into(),
             content: "status".into(),
+            attachment: None,
             at: now + 10,
         })
         .await;
@@ -2669,6 +2684,7 @@ async fn bind_on_a_then_failover_to_b_sends_without_a_rebind() {
         openid: OPENID.into(),
         msg_id: "m-1".into(),
         content: format!("绑定 {code}"),
+        attachment: None,
         at: now + 1,
     })
     .await;

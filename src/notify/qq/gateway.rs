@@ -27,6 +27,9 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub struct Attachment {
     pub content_type: String,
     pub url: String,
+    /// QQ's own transcription of a voice message (`asr_refer_text`). It is user
+    /// speech, so it never reaches a log: the manual `Debug` below leaves it out.
+    pub asr: Option<String>,
 }
 
 impl std::fmt::Debug for Attachment {
@@ -45,12 +48,20 @@ impl Attachment {
         Some(Self {
             content_type: text(entry, "content_type")?,
             url: text(entry, "url")?,
+            asr: text(entry, "asr_refer_text")
+                .map(|spoken| spoken.trim().to_string())
+                .filter(|spoken| !spoken.is_empty()),
         })
     }
 
     /// Whether this looks like an image we could hand to a vision model.
     pub fn is_image(&self) -> bool {
         self.content_type.starts_with("image/")
+    }
+
+    /// A voice message. QQ reports it as `voice`; some clients send `audio/*`.
+    pub fn is_voice(&self) -> bool {
+        self.content_type == "voice" || self.content_type.starts_with("audio/")
     }
 }
 
@@ -76,6 +87,8 @@ pub enum GatewayEvent {
         openid: String,
         msg_id: String,
         content: String,
+        /// `attachments[0]`, if any. The admin may answer by voice.
+        attachment: Option<Attachment>,
         at: u64,
     },
     FriendAdd {
@@ -161,6 +174,7 @@ impl std::fmt::Debug for GatewayEvent {
                 openid: _,
                 msg_id,
                 content: _,
+                attachment: _,
                 at,
             } => f
                 .debug_struct("C2c")
@@ -293,6 +307,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
                 openid,
                 msg_id: text(data, "id")?,
                 content: content_of(data),
+                attachment: Attachment::first(data),
                 at: now,
             })
         }
@@ -760,6 +775,7 @@ mod tests {
                 openid: OPENID.into(),
                 msg_id: "synthetic-msg".into(),
                 content: "synthetic-pairing-731942".into(),
+                attachment: None,
                 at: 1,
             },
             GatewayEvent::FriendAdd {
@@ -793,6 +809,7 @@ mod tests {
                 openid: "E4F0A1B2C3D4E5F60718293A4B5C6D7E".into(),
                 msg_id: "ROBOT1.0_msg".into(),
                 content: " 482913 ".into(),
+                attachment: None,
                 at: 100,
             })
         );
@@ -883,6 +900,49 @@ mod tests {
             "attachment Debug leaks the url: {debug}"
         );
         assert!(debug.contains("<set>"), "{debug}");
+    }
+
+    #[test]
+    fn a_voice_attachment_carries_qqs_own_transcript() {
+        let data = serde_json::json!({
+            "id": "g-msg-voice",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": "",
+            "attachments": [{
+                "content_type": "voice",
+                "url": "https://multimedia.nt.qq.com/v?rkey=SECRET",
+                "asr_refer_text": " 今晚播什么 ",
+                "voice_wav_url": "https://multimedia.nt.qq.com/v.wav",
+            }],
+        });
+        let Some(GatewayEvent::GroupAt { attachment, .. }) =
+            parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupAt");
+        };
+        let attachment = attachment.expect("the voice attachment is kept");
+        assert!(attachment.is_voice());
+        assert!(!attachment.is_image());
+        assert_eq!(attachment.asr.as_deref(), Some("今晚播什么"));
+        let debug = format!("{attachment:?}");
+        assert!(!debug.contains("今晚播什么"), "{debug}");
+        assert!(!debug.contains("rkey"), "{debug}");
+    }
+
+    #[test]
+    fn a_voice_attachment_without_a_transcript_keeps_none() {
+        let data = serde_json::json!({
+            "id": "g-msg-voice-2",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": "",
+            "attachments": [{"content_type": "voice", "url": "https://x/y", "asr_refer_text": "  "}],
+        });
+        let Some(GatewayEvent::GroupAt { attachment, .. }) =
+            parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupAt");
+        };
+        assert!(attachment.expect("kept").asr.is_none());
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub mod stickers;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub(crate) mod voice;
 pub mod watch_index;
 pub mod watch_sync;
 pub mod worker;
