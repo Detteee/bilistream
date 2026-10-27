@@ -342,6 +342,12 @@ pub(crate) struct Job {
     /// Why the bot is answering. Only shapes the prompt: whether to answer at
     /// all was already decided.
     pub(crate) trigger: Trigger,
+    /// `author.member_openid` of the person being answered, if the frame named
+    /// one. Hashed once and never logged: it is the input to a member profile,
+    /// not a field the record may carry.
+    pub(crate) speaker: Option<String>,
+    /// Whether member profiles may be read and written for this turn.
+    pub(crate) members: bool,
     /// QQ attachment URL. Fetched only when a vision model is planned, and
     /// never handed to the relay as a URL.
     pub(crate) image_url: Option<String>,
@@ -374,6 +380,13 @@ pub(crate) async fn run(job: Job) {
 
     let history = memory::lock(&job.memory).turns(scope, job.now);
     let recalled = recall(&job);
+    // Only the speaker's own profile, and only in the group it belongs to: the
+    // lookup is keyed by the salted hash of the openid, so "somebody else's
+    // dossier" is not a mistake this call can make.
+    let member = match job.speaker.as_deref() {
+        Some(openid) if job.members => memory::profile(&job.store, scope, openid),
+        _ => None,
+    };
     let knowledge = if job.knowledge {
         memory::lock(&job.memory).knowledge(&job.store, &job.user_text)
     } else {
@@ -384,7 +397,7 @@ pub(crate) async fn run(job: Job) {
         snapshot: snapshot.as_deref(),
         pins: &job.pins,
         recalled: &recalled,
-        member: None,
+        member: member.as_deref(),
         knowledge: &knowledge,
         stickers: &job.stickers,
         vision,
@@ -423,7 +436,7 @@ pub(crate) async fn run(job: Job) {
     // Private chat keeps the short-term ring and nothing more: what the admin
     // says one-to-one is not material for a group's episodes, and a distilled
     // fact could only ever surface in a group that never heard it.
-    if job.episodic && matches!(scope, memory::Scope::Group(_)) {
+    if (job.episodic || job.members) && matches!(scope, memory::Scope::Group(_)) {
         distill(&job, &text);
     }
 }
@@ -521,9 +534,17 @@ fn distill(job: &Job, text: &str) {
     let routes = job.routes.clone();
     let now = job.now;
     let scope = job.scope;
+    let speaker = job.speaker.clone();
+    let episodes = job.episodic;
+    let members = job.members;
     let messages = prompt::distill(&job.user_text, text);
     tokio::spawn(async move {
-        let ok = distil_once(&http, &routes, &store, local_id, &messages, now).await;
+        let outcome = Distil {
+            episodes,
+            members,
+            speaker: speaker.as_deref(),
+        };
+        let ok = distil_once(&http, &routes, &store, local_id, &outcome, &messages, now).await;
         let mut held = memory::lock(&memory);
         held.distill_done(scope, ok, now);
         if ok {
@@ -532,42 +553,82 @@ fn distill(job: &Job, text: &str) {
     });
 }
 
+/// What a distillation run is allowed to write. Both switches are independent:
+/// a group can keep episodes without profiling its members, and vice versa.
+struct Distil<'a> {
+    episodes: bool,
+    members: bool,
+    /// The speaker's openid, hashed before it touches the record.
+    speaker: Option<&'a str>,
+}
+
 /// One relay call, one JSON parse. Anything unreadable is a failure, because a
 /// reply nobody can parse taught us nothing.
+///
+/// Both writes are attempted even when one fails: a broken episode write must
+/// not also cost the profile, and a rejected profile must not lose the episode.
 async fn distil_once(
     http: &reqwest::Client,
     routes: &[Route],
     store: &Store,
     local_id: u32,
+    outcome: &Distil<'_>,
     messages: &[Message],
     now: u64,
 ) -> bool {
     let Ok(raw) = complete::chat(http, routes, messages).await else {
         return false;
     };
-    let Some((fresh, _member)) = prompt::parse_distill(&raw) else {
+    let Some((fresh, member)) = prompt::parse_distill(&raw) else {
         return false;
     };
-    if fresh.is_empty() {
-        // Nothing worth keeping is a success: retrying would spend a relay call
-        // to learn the same nothing.
-        return true;
-    }
-    let mut episodes = match memory::load_episodes(store) {
-        Ok(episodes) => episodes,
-        Err(_) => {
-            tracing::debug!("LLM 助手：情景记忆读取失败，跳过本次蒸馏");
-            return false;
+
+    // A write that refuses (empty, suspicious) is not a failure: the model was
+    // asked, it answered, and there was nothing worth keeping.
+    let mut wrote = false;
+    let mut failed = false;
+
+    if outcome.episodes && !fresh.is_empty() {
+        match memory::load_episodes(store) {
+            Ok(mut episodes) => {
+                memory::merge_episodes(&mut episodes, local_id, fresh, now);
+                match memory::save_episodes(store, &episodes) {
+                    Ok(_) => wrote = true,
+                    Err(error) => {
+                        tracing::debug!("LLM 助手：情景记忆写入失败 ({:?})", error.kind());
+                        failed = true;
+                    }
+                }
+            }
+            Err(_) => {
+                tracing::debug!("LLM 助手：情景记忆读取失败，跳过本次蒸馏");
+                failed = true;
+            }
         }
-    };
-    memory::merge_episodes(&mut episodes, local_id, fresh, now);
-    match memory::save_episodes(store, &episodes) {
-        Ok(_) => true,
-        Err(error) => {
-            tracing::debug!("LLM 助手：情景记忆写入失败 ({:?})", error.kind());
-            false
+    }
+
+    if outcome.members {
+        if let (Some(speaker), Some(profile)) = (outcome.speaker, member) {
+            match memory::save_member(
+                store,
+                local_id,
+                speaker,
+                &profile.label,
+                &profile.facts,
+                now,
+            ) {
+                Ok(_) => wrote = true,
+                Err(error) => {
+                    tracing::debug!("LLM 助手：成员档案写入失败 ({:?})", error.kind());
+                    failed = true;
+                }
+            }
         }
     }
+
+    // Nothing worth keeping is a success: retrying would spend a relay call to
+    // learn the same nothing.
+    wrote || !failed
 }
 
 /// One turn as a relay sees it. Text plus at most one attachment, because the

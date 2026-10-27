@@ -69,8 +69,13 @@ const MAX_EPISODES: usize = 4;
 /// The member profile is injected whole, so it has a hard ceiling.
 const MEMBER_MAX_CHARS: usize = 240;
 
+/// A label is how the group refers to someone, not a sentence about them.
+const MEMBER_LABEL_MAX_CHARS: usize = 12;
+
 const KEY_EPISODES: &str = "episodes";
 const KEY_MEMBER: &str = "member";
+const KEY_LABEL: &str = "label";
+const KEY_FACTS: &str = "facts";
 
 /// The card to use, borrowing rather than copying.
 ///
@@ -331,17 +336,25 @@ pub(crate) fn distill(user: &str, assistant: &str) -> Vec<Message> {
 
 const DISTILL_SYSTEM: &str = r#"你在替一个 QQ 群聊机器人整理长期记忆。只输出一个 JSON 对象，不要解释，不要代码块。
 
-格式：{"episodes": ["…"], "member": "…" 或 null}
+格式：{"episodes": ["…"], "member": {"label": "…", "facts": "…"} 或 null}
 
 episodes：这段对话里以后还用得上的情景，0~3 条，每条一句话、不超过 40 字，写成可复用的事实（谁喜欢什么、群里发生过什么、说定过什么）；没有就给空数组。
-member：只写「群友」这个人稳定的信息（身份、喜好、口头禅、忌讳），不超过 240 字；看不出来就写 null。
+member：只写「群友」这一个人稳定的信息。label 是群里怎么称呼他（没有就写空字符串，最多 12 字），facts 是身份、喜好、口头禅、忌讳，不超过 240 字；看不出来就整个 member 写 null。
 不要写网址、域名、账号、口令；不要复述原话；不要记录一次性的闲聊。"#;
+
+/// The member half of a distillation reply: how the group names this speaker,
+/// and what is worth remembering about them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemberFacts {
+    pub label: String,
+    pub facts: String,
+}
 
 /// Parse a distillation reply.
 ///
 /// `None` means "treat this as a failed run", never "nothing to remember": the
 /// caller must not overwrite memory with an empty result it cannot trust.
-pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<String>)> {
+pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<MemberFacts>)> {
     let value: serde_json::Value = serde_json::from_str(json_body(raw)?).ok()?;
     let object = value.as_object()?;
 
@@ -360,13 +373,20 @@ pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<String>)> 
 
     let member = match object.get(KEY_MEMBER) {
         None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(text)) => {
-            let text = one_line(text);
-            if text.is_empty() {
-                None
-            } else {
-                Some(clip(&text, MEMBER_MAX_CHARS))
-            }
+        // The older shape: the whole line is the facts, no label.
+        Some(serde_json::Value::String(text)) => member_facts("", text),
+        Some(serde_json::Value::Object(entry)) => {
+            let label = match entry.get(KEY_LABEL) {
+                None | Some(serde_json::Value::Null) => "",
+                Some(value) => value.as_str()?,
+            };
+            let facts = match entry.get(KEY_FACTS) {
+                // No facts is no profile, not a malformed reply: the model
+                // told us nothing and retrying would spend a call to hear it.
+                None | Some(serde_json::Value::Null) => "",
+                Some(value) => value.as_str()?,
+            };
+            member_facts(label, facts)
         }
         // A present key of the wrong type is a malformed reply, not an empty
         // one; guessing here would persist a fact the model never stated.
@@ -374,6 +394,19 @@ pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<String>)> 
     };
 
     Some((episodes, member))
+}
+
+/// One profile, clipped to what the prompt can carry. Missing facts mean the
+/// model said nothing, which is not a profile; a missing label is normal.
+fn member_facts(label: &str, facts: &str) -> Option<MemberFacts> {
+    let facts = one_line(facts);
+    if facts.is_empty() {
+        return None;
+    }
+    Some(MemberFacts {
+        label: clip(&one_line(label), MEMBER_LABEL_MAX_CHARS),
+        facts: clip(&facts, MEMBER_MAX_CHARS),
+    })
 }
 
 /// The JSON object inside a reply that may also contain a fence or a sentence.
@@ -662,12 +695,47 @@ mod tests {
         .expect("fenced json should parse");
 
         assert_eq!(episodes, vec!["他喜欢美式".to_string()]);
-        assert_eq!(member.as_deref(), Some("常来，爱吐槽"));
+        // 旧的一行式回答仍然读得懂：整段就是事实，没有称呼。
+        assert_eq!(
+            member,
+            Some(MemberFacts {
+                label: String::new(),
+                facts: "常来，爱吐槽".to_string(),
+            })
+        );
 
         let (episodes, member) = parse_distill("整理好了：{\"episodes\": []}")
             .expect("trailing sentence should not defeat the parser");
         assert!(episodes.is_empty());
         assert!(member.is_none());
+    }
+
+    #[test]
+    fn a_member_object_carries_its_label_and_facts() {
+        let (_, member) = parse_distill(
+            "{\"episodes\": [], \"member\": {\"label\": \"阿草\", \"facts\": \"常来，爱吐槽\"}}",
+        )
+        .expect("对象形式应当可解析");
+        assert_eq!(
+            member,
+            Some(MemberFacts {
+                label: "阿草".to_string(),
+                facts: "常来，爱吐槽".to_string(),
+            })
+        );
+
+        // facts 缺失就是没说话，不是空档案。
+        let (_, member) = parse_distill("{\"member\": {\"label\": \"阿草\"}}")
+            .expect("缺 facts 仍是一个可解析的对象");
+        assert!(member.is_none(), "没有事实就没有档案");
+
+        let (_, member) = parse_distill("{\"member\": {\"label\": \"\", \"facts\": \"常来\"}}")
+            .expect("空称呼可以");
+        assert_eq!(
+            member.as_ref().map(|m| m.facts.as_str()),
+            Some("常来"),
+            "称呼是可选的"
+        );
     }
 
     #[test]

@@ -2832,6 +2832,19 @@
                 </div>
               </section>
 
+              <section class="notify-section" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
+                <h3 class="subsection-title" id="notify-llm-member-title">
+                  <span>成员档案</span>
+                  <span class="cluster-badge" id="notify-llm-member-count" role="status">0 个群 · 0 人</span>
+                </h3>
+                <p class="settings-help-text"><strong>按群隔离</strong>：A 群的档案不会进 B 群的回复；只注入当前发言人的那一份。</p>
+                <div class="notify-llm-member-groups" id="notify-llm-member-groups"></div>
+                <p class="settings-help-text notify-watch-empty" id="notify-llm-member-empty">还没有成员档案。有人在群里说话、且群聊攒够一轮蒸馏之后才会出现。</p>
+                <div class="notify-llm-actions">
+                  <small class="settings-help-text is-invalid" id="notify-llm-member-error" role="alert" hidden></small>
+                </div>
+              </section>
+
               <div class="notify-llm-actions notify-llm-save">
                 <button type="button" class="btn-primary" id="notify-llm-save-config">保存群助手设置</button>
                 <p class="settings-help-text notify-dirty" id="notify-llm-config-dirty" hidden>有未保存的更改</p>

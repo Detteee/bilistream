@@ -20,9 +20,14 @@ const {
   llmPatchMatches,
   llmElements,
   llmView,
+  initNotifyLlm,
+  memberDeletePath,
+  memberGroups,
   memoryDeletePath,
   memoryGroups,
   modelsMeta,
+  normalizeMemberProfiles,
+  notifyLlmUpdate,
   normalizeProvider,
   parsePins,
   personaCopyDraft,
@@ -54,6 +59,8 @@ const IDS = [
   'notify-llm-config-dirty', 'notify-llm-config-result', 'notify-llm-config-error',
   'notify-llm-save-config', 'notify-llm-memory-groups', 'notify-llm-memory-count',
   'notify-llm-memory-empty', 'notify-llm-memory-clear', 'notify-llm-memory-error',
+  'notify-llm-member-groups', 'notify-llm-member-count', 'notify-llm-member-empty',
+  'notify-llm-member-error',
   'notify-llm-persona-default', 'notify-llm-persona-list', 'notify-llm-persona-count',
   'notify-llm-persona-empty', 'notify-llm-persona-editor-title', 'notify-llm-persona-name',
   'notify-llm-persona-content', 'notify-llm-persona-save', 'notify-llm-persona-cancel',
@@ -98,6 +105,15 @@ class FakeElement {
   replaceChildren(...nodes) {
     this.children = [];
     this.append(...nodes);
+  }
+
+  appendChild(node) {
+    this.append(node);
+    return node;
+  }
+
+  remove() {
+    this.removed = true;
   }
 
   setAttribute(name, value) { this.attributes.set(String(name), String(value)); }
@@ -185,7 +201,19 @@ function model(overrides = {}) {
   };
 }
 
-function notifyData({ providers = [], memory = [], selection = '', llm = {} } = {}) {
+function member(overrides = {}) {
+  return {
+    local_id: 1,
+    group: '甲群',
+    key: '0123456789abcdef',
+    label: '阿甲',
+    facts: '喜欢猫。',
+    at: 100,
+    ...overrides,
+  };
+}
+
+function notifyData({ providers = [], memory = [], profiles = [], selection = '', llm = {} } = {}) {
   return {
     revision: 11,
     secret_revision: 4,
@@ -204,7 +232,7 @@ function notifyData({ providers = [], memory = [], selection = '', llm = {} } = 
         ...llm,
       },
     },
-    llm: { memory, selection },
+    llm: { memory, members: profiles, selection },
   };
 }
 
@@ -506,6 +534,130 @@ test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
   assert.equal(cards[0].getAttribute('data-local-id'), '2');
 });
 
+test('成员档案按群分组，组内按时间倒序，两群四条都渲染', () => {
+  const profiles = [
+    member({ local_id: 1, group: '甲群', label: '老甲', facts: '旧档案', at: 30 }),
+    member({ local_id: 2, group: '乙群', label: '小乙', facts: '乙的档案', at: 40 }),
+    member({ local_id: 1, group: '甲群', label: '新甲', facts: '第一行\n第二行', at: 50 }),
+    member({ local_id: 2, group: '乙群', label: '阿乙', facts: '乙的旧档案', at: 20 }),
+  ];
+  const groups = memberGroups(profiles);
+  assert.deepEqual(groups.map(group => group.local_id), [1, 2]);
+  assert.deepEqual(groups[0].items.map(item => item.label), ['新甲', '老甲']);
+  assert.deepEqual(groups[1].items.map(item => item.label), ['小乙', '阿乙']);
+  assert.equal(groups[0].label, '甲群');
+
+  const { els } = render(notifyData({ profiles }));
+  const cards = findByClass(els.memberGroups, 'notify-llm-member-group');
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map(card => card.getAttribute('data-local-id')), ['1', '2']);
+  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-row').length, 4);
+  assert.equal(findByClass(cards[0], 'notify-llm-member-label').map(node => node.textContent).join(','), '新甲,老甲');
+  assert.equal(findByClass(cards[0], 'notify-llm-member-facts')[0].textContent, '第一行\n第二行');
+  assert.equal(els.memberCount.textContent, '2 个群 · 4 人');
+  assert.equal(els.memberEmpty.hidden, true);
+});
+
+test('成员档案的 group 与 label 为空时回落，空列表显示空态', () => {
+  const profiles = [member({ local_id: 7, group: '', label: '', facts: '记得他怕冷。', at: 5 })];
+  assert.deepEqual(normalizeMemberProfiles([{ local_id: 1 }, { local_id: 2, key: 'a' }]).map(item => item.local_id), [2]);
+  assert.equal(memberGroups(profiles)[0].label, '群 7');
+
+  const { els } = render(notifyData({ profiles }));
+  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-group-title')[0].textContent, '群 7');
+  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-label')[0].textContent, '群友');
+
+  const empty = render(notifyData({ profiles: [] })).els;
+  assert.equal(empty.memberEmpty.hidden, false);
+  assert.equal(empty.memberCount.textContent, '0 个群 · 0 人');
+});
+
+test('成员档案开关随 PUT /api/notify 提交', async () => {
+  const doc = makeDocument();
+  doc.body = new FakeElement('body');
+  const created = [];
+  const createElement = doc.createElement.bind(doc);
+  doc.createElement = tag => {
+    const element = createElement(tag);
+    created.push(element);
+    return element;
+  };
+  const getById = doc.getElementById.bind(doc);
+  doc.getElementById = id => created.findLast(element => element.id === id) || getById(id);
+  const previousDocument = globalThis.document;
+  const previousFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.document = doc;
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url: String(url), options });
+    if (String(url) === '/api/notify' && options.method === 'PUT') {
+      const body = JSON.parse(options.body);
+      return {
+        status: 200,
+        ok: true,
+        text: async () => JSON.stringify({ success: true, data: { revision: 12, config: { llm: body.config.llm } } }),
+      };
+    }
+    return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: {} }) };
+  };
+  try {
+    initNotifyLlm(async () => {});
+    notifyLlmUpdate(notifyData({ profiles: [] }));
+    const membersSwitch = doc.getElementById('notify-llm-switch-members');
+    assert.ok(membersSwitch, '缺少 members 开关');
+    assert.equal(membersSwitch.disabled, false, 'members 已接线，不该置灰');
+    membersSwitch.checked = false;
+    await doc.getElementById('notify-llm-save-config').listeners.get('click')();
+    const put = calls.find(call => call.options.method === 'PUT' && call.url === '/api/notify');
+    assert.ok(put, '没有走 PUT /api/notify');
+    const body = JSON.parse(put.options.body);
+    assert.equal(body.expected_revision, 11);
+    assert.equal(body.config.llm.members, false);
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async () => {
+  const doc = makeDocument();
+  doc.body = new FakeElement('body');
+  const previousDocument = globalThis.document;
+  const previousFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.document = doc;
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url: String(url), options });
+    return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: { revision: 12 } }) };
+  };
+  try {
+    initNotifyLlm(async () => {});
+    notifyLlmUpdate(notifyData({ profiles: [member({ local_id: 3, key: 'fedcba9876543210' })] }));
+    const rows = findByClass(llmElements(doc).memberGroups, 'notify-llm-member-row');
+    assert.equal(rows.length, 1);
+    const button = findByClass(rows[0], 'notify-llm-member-delete')[0];
+    assert.ok(button, '缺少单条删除按钮');
+    await button.listeners.get('click')();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].options.method, 'DELETE');
+    assert.equal(calls[0].url, '/api/notify/llm/members?local_id=3&key=fedcba9876543210');
+    assert.equal(memberDeletePath(3, 'fedcba9876543210'), '/api/notify/llm/members?local_id=3&key=fedcba9876543210');
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('成员档案是已接线的开关，说明写清只注入本人', async () => {
+  const { LLM_SWITCHES } = await import('../src/js/notify-llm.js');
+  const members = LLM_SWITCHES.find(item => item.key === 'members');
+  assert.equal(members.pending, undefined, '后端接线完成后不该再置灰');
+  assert.equal(members.label, '成员档案');
+  assert.match(members.help, /只注入他自己那一份/);
+  assert.match(members.help, /加盐哈希/);
+  assert.match(members.help, /看不到 openid/);
+});
+
 test('置顶行数与字节上限在客户端就能提示', () => {
   assert.equal(pinsProblem(Array.from({ length: LLM_MAX_PINS }, (_, index) => `第 ${index} 条`)), '');
   assert.match(pinsProblem(Array.from({ length: LLM_MAX_PINS + 1 }, () => 'x')), new RegExp(`最多 ${LLM_MAX_PINS} 条`));
@@ -544,10 +696,16 @@ test('人格卡纯函数：默认卡删除、复制内置卡、409 文案', () =
 
 test('页面骨架与接线：提供商区块、保存入口、名册助手列', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  for (const id of ['notify-llm', 'notify-llm-provider-list', 'notify-llm-provider-add', 'notify-llm-save-config']) {
+  for (const id of [
+    'notify-llm', 'notify-llm-provider-list', 'notify-llm-provider-add', 'notify-llm-save-config',
+    'notify-llm-members', 'notify-llm-member-groups', 'notify-llm-member-count',
+    'notify-llm-member-empty', 'notify-llm-member-error',
+  ]) {
     assert.match(html, new RegExp(`id="${id}"`));
   }
   assert.match(html, /提供商/);
+  assert.match(html, /还没有成员档案/);
+  assert.match(html, /只注入当前发言人的那一份/);
   assert.equal(html.includes('id="notify-llm-relays"'), false);
 
   const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');

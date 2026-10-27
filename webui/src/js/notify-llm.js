@@ -53,8 +53,7 @@ export const LLM_SWITCHES = [
   {
     key: 'members',
     label: '成员档案',
-    pending: true,
-    help: '未实现（后续任务）。计划：记录群成员的称呼与偏好，Key 加盐、不保存 openid。',
+    help: '蒸馏时顺手记下每个发言人的稳定信息（身份、喜好、忌讳）；这个人下次说话时只注入他自己那一份，别人的档案不出现。Key 是加盐哈希，面板与日志都看不到 openid。',
   },
   {
     key: 'auto',
@@ -204,6 +203,10 @@ const IDS = {
   memoryEmpty: 'notify-llm-memory-empty',
   memoryClear: 'notify-llm-memory-clear',
   memoryError: 'notify-llm-memory-error',
+  memberGroups: 'notify-llm-member-groups',
+  memberCount: 'notify-llm-member-count',
+  memberEmpty: 'notify-llm-member-empty',
+  memberError: 'notify-llm-member-error',
   personaDefault: 'notify-llm-persona-default',
   personaList: 'notify-llm-persona-list',
   personaCount: 'notify-llm-persona-count',
@@ -384,6 +387,7 @@ export function llmView(data) {
       switches: { episodic: true, knowledge: true, members: true, auto: false, direct: true, stickers: true },
       providers: [],
       memory: [],
+      memberProfiles: [],
       model: '',
       pins: [],
       personas: normalizePersonas(null),
@@ -413,6 +417,7 @@ export function llmView(data) {
     },
     providers,
     memory: normalizeMemory(root.llm?.memory),
+    memberProfiles: normalizeMemberProfiles(root.llm?.members),
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
@@ -641,6 +646,48 @@ export function memoryDeletePath(localId) {
   return `/api/notify/llm/memory?local_id=${encodeURIComponent(localId)}`;
 }
 
+// 成员档案：GET 的 llm.members 数组。key 是不透明句柄，只用于删除，不在界面上解释。
+export function normalizeMemberProfiles(members) {
+  if (!Array.isArray(members)) return [];
+  return members.flatMap(item => {
+    const raw = item && typeof item === 'object' ? item : {};
+    const localId = intOr(raw.local_id, null);
+    const key = String(raw.key ?? '');
+    if (localId === null || !key) return [];
+    return [{
+      local_id: localId,
+      group: String(raw.group ?? ''),
+      key,
+      label: String(raw.label ?? ''),
+      facts: String(raw.facts ?? ''),
+      at: intOr(raw.at, 0),
+    }];
+  });
+}
+
+// 成员档案同样按群隔离：先按 local_id 分组，组内 at 倒序；组间按最近一条倒序。
+export function memberGroups(members) {
+  const groups = new Map();
+  for (const item of normalizeMemberProfiles(members)) {
+    if (!groups.has(item.local_id)) groups.set(item.local_id, []);
+    groups.get(item.local_id).push(item);
+  }
+  return [...groups.entries()]
+    .map(([localId, items]) => {
+      items.sort((a, b) => b.at - a.at);
+      return {
+        local_id: localId,
+        label: items[0].group || `群 ${localId}`,
+        items,
+      };
+    })
+    .sort((a, b) => (b.items[0]?.at ?? 0) - (a.items[0]?.at ?? 0) || a.local_id - b.local_id);
+}
+
+export function memberDeletePath(localId, key) {
+  return `/api/notify/llm/members?local_id=${encodeURIComponent(localId)}&key=${encodeURIComponent(key)}`;
+}
+
 // ---------- 人格卡：纯函数 ----------
 
 export function normalizePersonaCard(card = {}) {
@@ -719,6 +766,55 @@ export function personaCopyDraft(personas) {
 
 function isConflict(error) {
   return error?.status === 409 || error?.body?.data?.code === 'revision_conflict';
+}
+
+function elements() {
+  return llmElements(document);
+}
+
+function setPersonaControls(disabled) {
+  const els = elements();
+  for (const key of ['personaDefault', 'personaName', 'personaContent', 'personaSave',
+    'personaCancel', 'personaNew', 'personaCopy', 'personaSaveDefault', 'personaReload']) {
+    if (els[key]) els[key].disabled = disabled;
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const button of document.querySelectorAll('.notify-llm-persona-edit, .notify-llm-persona-default-action, .notify-llm-persona-delete')) {
+      button.disabled = disabled;
+    }
+  }
+}
+
+async function reloadPanel() {
+  if (typeof reload === 'function') await reload();
+}
+
+function checkedSwitch(key) {
+  return document.getElementById(`notify-llm-switch-${key}`)?.checked === true;
+}
+
+function markDirty() {
+  dirty = true;
+  const marker = document.getElementById(IDS.configDirty);
+  if (marker) marker.hidden = false;
+}
+
+function hideError(el) {
+  if (!el) return;
+  el.hidden = true;
+  el.textContent = '';
+}
+
+function showError(el, message) {
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+}
+
+function errorMessage(error) {
+  const data = error?.body?.data || {};
+  const message = error?.body?.message || error?.message || '保存失败，请稍后重试。';
+  return data.field ? `${message}（${data.field}）` : message;
 }
 
 // 400 的 data.message 是可直接显示的中文整句，原样展示，不追加 field；
@@ -1303,6 +1399,66 @@ export function renderMemoryInto(doc, els, memory, disabled = false) {
   if (els.memoryClear) els.memoryClear.disabled = disabled || !Array.isArray(memory) || memory.length === 0;
 }
 
+export function renderMembersInto(doc, els, members, disabled = false) {
+  if (!els?.memberGroups) return;
+  const list = normalizeMemberProfiles(members);
+  const groups = memberGroups(list);
+  els.memberGroups.replaceChildren(...groups.map(group => {
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-member-group';
+    card.dataset.localId = String(group.local_id);
+    card.setAttribute('data-local-id', String(group.local_id));
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-member-head';
+    const title = doc.createElement('span');
+    title.className = 'notify-llm-member-group-title';
+    title.textContent = group.label;
+    const count = doc.createElement('span');
+    count.className = 'cluster-badge';
+    count.textContent = `${group.items.length} 人`;
+    head.append(title, count);
+
+    const rows = doc.createElement('div');
+    rows.className = 'notify-llm-member-list';
+    rows.replaceChildren(...group.items.map(item => {
+      const row = doc.createElement('div');
+      row.className = 'notify-llm-member-row';
+      row.setAttribute('data-key', item.key);
+
+      const meta = doc.createElement('div');
+      meta.className = 'notify-llm-member-meta';
+      const label = doc.createElement('span');
+      label.className = 'notify-llm-member-label';
+      label.textContent = item.label || '群友';
+      const at = doc.createElement('time');
+      at.className = 'notify-llm-member-time';
+      at.textContent = formatUtc8(item.at);
+      const remove = doc.createElement('button');
+      remove.type = 'button';
+      remove.className = 'btn-ghost compact-btn btn-danger notify-llm-member-delete';
+      remove.textContent = '删除';
+      remove.disabled = disabled;
+      remove.setAttribute('aria-label', `删除 ${item.label || '群友'} 的成员档案`);
+      remove.addEventListener('click', () => deleteMember(item.local_id, item.key, item.label || '群友'));
+      meta.append(label, at, remove);
+
+      const facts = doc.createElement('p');
+      facts.className = 'notify-llm-member-facts';
+      facts.textContent = item.facts;
+      if (!item.facts) facts.hidden = true;
+
+      row.append(meta, facts);
+      return row;
+    }));
+
+    card.append(head, rows);
+    return card;
+  }));
+  setHidden(els.memberEmpty, groups.length > 0);
+  setText(els.memberCount, `${groups.length} 个群 · ${list.length} 人`);
+}
+
 function personaEditorTitle(personas) {
   if (!personaEditor.open || !personaEditor.id) return '新建人格卡';
   const card = (personas?.cards || []).find(item => item.id === personaEditor.id);
@@ -1440,6 +1596,7 @@ export function renderLlmInto(doc, els, current, options = {}) {
   }
   updatePinsCount(els);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
+  renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
   if (els.saveConfig) els.saveConfig.disabled = disabled || editingProvider !== null;
   if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
@@ -1801,6 +1958,35 @@ async function deleteMemory(localId) {
   } catch (error) {
     setBusy(false);
     showError(els.memoryError, errorMessage(error));
+  }
+}
+
+function memberDeleteErrorMessage(error) {
+  const data = error?.body?.data || {};
+  if (data.code === 'invalid_field') {
+    return data.field === 'key'
+      ? '这条成员档案的标识已失效，请点「重新读取」后再试。'
+      : '这个群的编号无效，请点「重新读取」后再试。';
+  }
+  return errorMessage(error);
+}
+
+async function deleteMember(localId, key, label) {
+  if (busy || !view?.ready) return;
+  const els = elements();
+  hideError(els.memberError);
+  busy = true;
+  setBusy(true);
+  try {
+    const result = await deleteJson(memberDeletePath(localId, key));
+    const revision = intOr(result?.data?.revision, null);
+    if (revision !== null) view.revision = revision;
+    showNotification(`已删除「${label || '群友'}」的成员档案`, 'success');
+    setBusy(false);
+    await reloadPanel();
+  } catch (error) {
+    setBusy(false);
+    showError(els.memberError, memberDeleteErrorMessage(error));
   }
 }
 

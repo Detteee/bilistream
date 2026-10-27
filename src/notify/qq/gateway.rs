@@ -111,6 +111,10 @@ pub enum GatewayEvent {
     GroupAt {
         openid: String,
         msg_id: String,
+        /// `author.member_openid`: who spoke. Hashed into a member key before
+        /// it is stored or logged; `None` when the frame omits it, and then no
+        /// profile is read or written for this turn.
+        author: Option<String>,
         /// Raw text; matched against 查询 only, never logged above debug.
         content: String,
         /// `attachments[0]`, if any. Nothing else is kept: the URL is fetched
@@ -124,6 +128,8 @@ pub enum GatewayEvent {
     GroupMessage {
         openid: String,
         msg_id: String,
+        /// `author.member_openid`, same rule as [`GatewayEvent::GroupAt`].
+        author: Option<String>,
         /// Raw text, same rule as [`GatewayEvent::GroupAt`].
         content: String,
         /// `author.bot`: our own messages and other bots'. Dropped at the
@@ -201,6 +207,7 @@ impl std::fmt::Debug for GatewayEvent {
             Self::GroupAt {
                 openid: _,
                 msg_id,
+                author,
                 content: _,
                 attachment,
                 at,
@@ -208,6 +215,7 @@ impl std::fmt::Debug for GatewayEvent {
                 .debug_struct("GroupAt")
                 .field("group", &REDACTED)
                 .field("msg_id", msg_id)
+                .field("author", &author.as_ref().map(|_| REDACTED))
                 .field("content", &REDACTED)
                 .field("attachment", &attachment)
                 .field("at", at)
@@ -215,6 +223,7 @@ impl std::fmt::Debug for GatewayEvent {
             Self::GroupMessage {
                 openid: _,
                 msg_id,
+                author,
                 content: _,
                 author_bot,
                 reply_id,
@@ -223,6 +232,7 @@ impl std::fmt::Debug for GatewayEvent {
                 .debug_struct("GroupMessage")
                 .field("group", &REDACTED)
                 .field("msg_id", msg_id)
+                .field("author", &author.as_ref().map(|_| REDACTED))
                 .field("content", &REDACTED)
                 .field("author_bot", author_bot)
                 // A quoted id is an id, not a secret: it is already logged
@@ -255,6 +265,19 @@ fn text(value: &serde_json::Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(|v| v.as_str())
         .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+/// `author.member_openid`: who spoke in a group.
+///
+/// Kept as `Option` rather than defaulted to an empty string: an openid is the
+/// only thing a member profile is keyed by, and hashing a placeholder would
+/// give every anonymous message the same profile.
+fn member_of(data: &serde_json::Value) -> Option<String> {
+    data.get("author")
+        .and_then(|author| author.get("member_openid"))
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
         .map(str::to_string)
 }
 
@@ -305,6 +328,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
         "GROUP_AT_MESSAGE_CREATE" => Some(GatewayEvent::GroupAt {
             openid: text(data, "group_openid")?,
             msg_id: text(data, "id")?,
+            author: member_of(data),
             content: content_of(data),
             attachment: Attachment::first(data),
             at: now,
@@ -314,6 +338,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
         "GROUP_MESSAGE_CREATE" => Some(GatewayEvent::GroupMessage {
             openid: text(data, "group_openid")?,
             msg_id: text(data, "id")?,
+            author: member_of(data),
             content: content_of(data),
             author_bot: data
                 .get("author")

@@ -1902,12 +1902,14 @@ impl Worker {
     /// The checks run in this order on purpose. Nothing before step four
     /// creates state, so a group with the assistant off never even grows a
     /// budget entry, and the two paths cannot spend each other's allowance.
+    #[allow(clippy::too_many_arguments)]
     fn answer_group_at(
         &mut self,
         openid: &str,
         msg_id: &str,
         content: &str,
         attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
         now: u64,
     ) {
         if !self.cfg.enabled || !self.gateway_owner {
@@ -1917,7 +1919,7 @@ impl Worker {
             self.answer_group_query(openid, msg_id, now);
             return;
         }
-        self.answer_group_chat(openid, msg_id, content, attachment, now);
+        self.answer_group_chat(openid, msg_id, content, attachment, author, now);
     }
 
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
@@ -1948,12 +1950,14 @@ impl Worker {
     /// silence. Silence covers every "not our problem" case — unticked group,
     /// no relay configured, over budget, two replies already running — because
     /// a queue would answer a question the group has moved past.
+    #[allow(clippy::too_many_arguments)]
     fn answer_group_chat(
         &mut self,
         openid: &str,
         msg_id: &str,
         content: &str,
         attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
         now: u64,
     ) {
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
@@ -2004,6 +2008,8 @@ impl Worker {
             msg_seq: 1,
             user_text: content.to_string(),
             trigger: super::llm::Trigger::Mention,
+            speaker: author.map(str::to_string),
+            members: self.cfg.llm.members,
             image_url,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
@@ -2076,6 +2082,10 @@ impl Worker {
             // Private chat is someone talking to the bot directly: as
             // addressed as an `@`, so it keeps the full-length budget.
             trigger: super::llm::Trigger::Mention,
+            // Member profiles are per group: the panel lists them by group, and
+            // one-to-one talk never becomes a group's profile.
+            speaker: None,
+            members: false,
             image_url: None,
             pins: self.cfg.llm.pins.clone(),
             // Private chat builds no episodes; `run` also refuses to distil a
@@ -2097,6 +2107,7 @@ impl Worker {
     /// Only text is used. A full message may carry pictures too, but nobody
     /// addressed the bot, and fetching images for those would be the most
     /// expensive way to be wrong.
+    #[allow(clippy::too_many_arguments)]
     fn answer_group_message(
         &mut self,
         openid: &str,
@@ -2104,6 +2115,7 @@ impl Worker {
         content: &str,
         author_bot: bool,
         reply_id: Option<&str>,
+        author: Option<&str>,
         now: u64,
     ) {
         if author_bot {
@@ -2170,6 +2182,8 @@ impl Worker {
             msg_seq: 1,
             user_text: content.to_string(),
             trigger,
+            speaker: author.map(str::to_string),
+            members: self.cfg.llm.members,
             image_url: None,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
@@ -2512,16 +2526,25 @@ impl Worker {
             GatewayEvent::GroupAt {
                 openid,
                 msg_id,
+                author,
                 content,
                 attachment,
                 at,
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
-                self.answer_group_at(&openid, &msg_id, &content, attachment.as_ref(), at);
+                self.answer_group_at(
+                    &openid,
+                    &msg_id,
+                    &content,
+                    attachment.as_ref(),
+                    author.as_deref(),
+                    at,
+                );
             }
             GatewayEvent::GroupMessage {
                 openid,
                 msg_id,
+                author,
                 content,
                 author_bot,
                 reply_id,
@@ -2533,6 +2556,7 @@ impl Worker {
                     &content,
                     author_bot,
                     reply_id.as_deref(),
+                    author.as_deref(),
                     at,
                 );
             }

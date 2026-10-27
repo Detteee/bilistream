@@ -2832,6 +2832,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
         .handle_gateway_event(GatewayEvent::GroupAt {
             openid: GROUP.into(),
             msg_id: "g-query-1".into(),
+            author: None,
             content: "<@!BOTID>/查询".into(),
             attachment: None,
             at: now,
@@ -2850,6 +2851,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
         .handle_gateway_event(GatewayEvent::GroupAt {
             openid: GROUP.into(),
             msg_id: "g-hi-1".into(),
+            author: None,
             content: "hello".into(),
             attachment: None,
             at: now + 10,

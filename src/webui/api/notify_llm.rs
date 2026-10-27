@@ -215,6 +215,58 @@ pub(super) fn memory_view(
     }
 }
 
+/// The member profiles as the panel sees them: one row per person, named by the
+/// group they were distilled in. The key is the row's only identity — the openid
+/// it was derived from never leaves the sealed record.
+pub(super) fn member_view(
+    store: &crate::storage::Store,
+    names: &std::collections::HashMap<u32, String>,
+) -> Value {
+    match memory::load_members(store) {
+        Ok(members) => json!(members
+            .iter()
+            .map(|member| json!({
+                "local_id": member.local_id,
+                "group": names.get(&member.local_id).cloned().unwrap_or_default(),
+                "key": member.key,
+                "label": member.label,
+                "facts": member.facts,
+                "at": member.at,
+            }))
+            .collect::<Vec<Value>>()),
+        Err(error) => {
+            tracing::debug!("LLM 助手：成员档案读取失败：{error}");
+            json!([])
+        }
+    }
+}
+
+/// What the panel sends when it drops one profile row.
+#[derive(Deserialize)]
+pub(crate) struct MemberQuery {
+    local_id: u32,
+    key: String,
+}
+
+pub(crate) async fn delete_llm_member(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Query(query): Query<MemberQuery>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match memory::delete_member(&store, query.local_id, &query.key) {
+        Ok(revision) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
+        Err(error) => reply(io_status(&error), None, error.to_string()),
+    }
+}
+
 pub(crate) async fn update_llm_providers(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
@@ -1368,5 +1420,37 @@ mod tests {
         assert!(!landed(std::slice::from_ref(&a), &[other_id]));
         assert!(!landed(std::slice::from_ref(&a), &[missing]));
         assert!(!landed(&[a], &[]));
+    }
+
+    #[test]
+    fn the_member_view_names_the_group_and_never_the_openid() {
+        let store = TestStore::new("llm-api-members");
+        memory::save_member(
+            &store.1,
+            7,
+            "openid-of-someone",
+            "阿草",
+            "常来，爱吐槽",
+            100,
+        )
+        .expect("写入档案");
+        let names = std::collections::HashMap::from([(7u32, "落日飞车".to_string())]);
+
+        let view = member_view(&store.1, &names);
+        let rows = view.as_array().expect("数组");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["group"], "落日飞车");
+        assert_eq!(rows[0]["label"], "阿草");
+        assert_eq!(rows[0]["facts"], "常来，爱吐槽");
+        assert_eq!(rows[0]["local_id"], 7);
+        assert!(
+            !view.to_string().contains("openid-of-someone"),
+            "面板只认加盐后的键，openid 不出现在任何响应里"
+        );
+
+        // 群名丢了也要有一行，否则面板会把档案整片吞掉。
+        let orphan = member_view(&store.1, &std::collections::HashMap::new());
+        assert_eq!(orphan[0]["group"], "");
+        assert_eq!(orphan[0]["key"], rows[0]["key"]);
     }
 }

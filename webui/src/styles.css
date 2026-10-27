@@ -4910,6 +4910,64 @@ html.light-theme .analytics {
   flex: 0 0 auto;
   color: var(--text-mute);
 }
+
+.notify-settings .notify-llm-member-groups {
+  display: grid;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-member-group {
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.notify-settings .notify-llm-member-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-member-group-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-member-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.notify-settings .notify-llm-member-row {
+  min-width: 0;
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--line);
+}
+.notify-settings .notify-llm-member-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-member-label {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-member-time {
+  flex: 0 0 auto;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-member-delete {
+  margin-left: auto;
+}
+.notify-settings .notify-llm-member-facts {
+  margin: var(--sp-1) 0 0;
+  font-size: var(--fs-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .notify-settings .notify-llm-persona-default-row {
   display: flex;
   align-items: center;

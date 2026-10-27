@@ -224,6 +224,7 @@ fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
     GatewayEvent::GroupAt {
         openid: GROUP.into(),
         msg_id: msg_id.into(),
+        author: None,
         content: content.into(),
         attachment: None,
         at: now,
@@ -469,6 +470,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
         .handle_gateway_event(GatewayEvent::GroupAt {
             openid: GROUP.into(),
             msg_id: "g-img-1".into(),
+            author: None,
             content: "这图啥意思".into(),
             attachment: Some(gateway::Attachment {
                 content_type: "image/png".into(),
@@ -542,6 +544,7 @@ async fn two_groups_never_see_each_others_memory() {
         .handle_gateway_event(GatewayEvent::GroupAt {
             openid: OTHER.into(),
             msg_id: "g-two-1".into(),
+            author: None,
             content: "<@!BOTID> 落日飞车怎么样".into(),
             attachment: None,
             at: now,
@@ -790,6 +793,7 @@ fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
         openid: GROUP.into(),
         msg_id: msg_id.into(),
+        author: None,
         content: content.into(),
         author_bot: false,
         reply_id: None,
@@ -868,6 +872,7 @@ async fn our_own_messages_never_trigger_a_reply() {
         .handle_gateway_event(GatewayEvent::GroupMessage {
             openid: GROUP.into(),
             msg_id: "g-auto-3".into(),
+            author: None,
             content: "大肥鱼 今天播到几点".into(),
             author_bot: true,
             reply_id: None,
@@ -926,6 +931,7 @@ async fn a_quote_of_our_own_reply_is_a_second_way_in() {
         .handle_gateway_event(GatewayEvent::GroupMessage {
             openid: GROUP.into(),
             msg_id: "g-quote-2".into(),
+            author: None,
             content: "这句是啥意思".into(),
             author_bot: false,
             reply_id: Some("msg-1".into()),
@@ -954,6 +960,7 @@ async fn a_quote_of_someone_else_stays_silent() {
         .handle_gateway_event(GatewayEvent::GroupMessage {
             openid: GROUP.into(),
             msg_id: "g-quote-3".into(),
+            author: None,
             content: "同意楼上".into(),
             author_bot: false,
             reply_id: Some("someone-else".into()),
@@ -987,4 +994,112 @@ async fn unasked_replies_cool_down() {
     settle().await;
     assert_eq!(mock.messages().len(), 1, "四十五秒内的第二句被限流");
     assert_eq!(relay.calls(), 1);
+}
+
+/// Member profiles ride the same boundary as episodes: the row distilled in a
+/// group is the only one that group is offered, even for the same person.
+#[tokio::test]
+async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
+    crate::install_crypto_provider();
+    const OTHER: &str = "G2B3C4D5E6F708192A3B4C5D6E7F809";
+    const SPEAKER: &str = "0A1B2C3D4E5F60718293A4B5C6D7E8F9";
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("二号群在"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+
+    // Both groups are on the roster and ticked: the question is which profile
+    // the assistant is offered, not whether it answers.
+    crate::notify::groups::discovered(&store, GROUP, 10, "solo").unwrap();
+    crate::notify::groups::discovered(&store, OTHER, 11, "solo").unwrap();
+    let revision = crate::notify::groups::load(&store).unwrap().revision;
+    crate::notify::groups::save_changes(
+        &store,
+        revision,
+        crate::notify::groups::RosterEdit {
+            enabled: &[(1, true), (2, true)],
+            assistant: &[(1, true), (2, true)],
+            rename: None,
+        },
+        "solo",
+        20,
+    )
+    .unwrap();
+
+    // The same listener left a profile in both groups, at different times.
+    memory::save_member(&store, 1, SPEAKER, "阿草", "一号群的他", 100).unwrap();
+    memory::save_member(&store, 2, SPEAKER, "阿草", "二号群的他", 200).unwrap();
+
+    let (mut worker, now) = worker_with(&store).await;
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: OTHER.into(),
+            msg_id: "g-profile-1".into(),
+            author: Some(SPEAKER.into()),
+            content: "<@!BOTID> 在吗".into(),
+            attachment: None,
+            at: now,
+        })
+        .await;
+    wait_messages(&mock, 1).await;
+
+    let sent = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(sent.contains("二号群的他"), "本群的档案要注入：{sent}");
+    assert!(
+        !sent.contains("一号群的他"),
+        "同一个人的另一份档案也不能跨群：{sent}"
+    );
+    assert!(
+        sent.contains("【发言人】"),
+        "有档案就该有发言人小节：{sent}"
+    );
+    assert!(!sent.contains(SPEAKER), "openid 不进提示词：{sent}");
+}
+
+/// No profile for this speaker means no auditor line at all — the prompt must
+/// not grow an empty `【发言人】` section that the model has to read around.
+#[tokio::test]
+async fn a_speaker_without_a_profile_adds_no_member_section() {
+    crate::install_crypto_provider();
+    const OTHER: &str = "G2B3C4D5E6F708192A3B4C5D6E7F809";
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+
+    crate::notify::groups::discovered(&store, OTHER, 11, "solo").unwrap();
+    let revision = crate::notify::groups::load(&store).unwrap().revision;
+    crate::notify::groups::save_changes(
+        &store,
+        revision,
+        crate::notify::groups::RosterEdit {
+            enabled: &[(1, true)],
+            assistant: &[(1, true)],
+            rename: None,
+        },
+        "solo",
+        20,
+    )
+    .unwrap();
+
+    let (mut worker, now) = worker_with(&store).await;
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: OTHER.into(),
+            msg_id: "g-profile-2".into(),
+            author: Some("0A1B2C3D4E5F60718293A4B5C6D7E8F9".into()),
+            content: "<@!BOTID> 在吗".into(),
+            attachment: None,
+            at: now,
+        })
+        .await;
+    wait_messages(&mock, 1).await;
+
+    let sent = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(
+        !sent.contains("【发言人】"),
+        "没有档案就不该有这一节：{sent}"
+    );
 }

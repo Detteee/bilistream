@@ -19,6 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::Store;
@@ -61,6 +62,16 @@ const KNOWLEDGE_CHARS: usize = 240;
 const EPISODES_PER_GROUP: usize = 40;
 const EPISODES_TOTAL: usize = 200;
 
+/// Member-profile caps. One row per speaker is unbounded by nature — a busy
+/// group has hundreds of people — so the newest are kept and the rest age out.
+const MEMBERS_PER_GROUP: usize = 200;
+const MEMBERS_TOTAL: usize = 1000;
+
+/// What a member profile may carry into the prompt. The whole point is a short
+/// line about *this* speaker, not a dossier.
+const MEMBER_FACTS_CHARS: usize = 240;
+const MEMBER_LABEL_CHARS: usize = 24;
+
 /// How many `@` message ids are remembered per scope. The same message can also
 /// arrive as a `GROUP_MESSAGE_CREATE`, and answering it twice is the one
 /// duplicate a group would actually notice.
@@ -95,6 +106,23 @@ pub(crate) enum Scope {
 pub(crate) struct Episode {
     pub local_id: u32,
     pub text: String,
+    pub at: u64,
+}
+
+/// One person's distilled profile, keyed by a salted hash of their openid.
+///
+/// `key` is the only identifier that leaves this module: the panel lists rows by
+/// it and deletes by it, and no openid ever reaches the record, a log line, or
+/// the WebUI. `scope` is implied by `local_id` (member profiles are per group).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Member {
+    pub local_id: u32,
+    pub key: String,
+    /// What the group calls them, when distillation could tell. Optional on
+    /// purpose: most speakers never get named in a way worth remembering.
+    pub label: String,
+    pub facts: String,
     pub at: u64,
 }
 
@@ -580,6 +608,233 @@ pub(crate) fn clear_episodes(store: &Store) -> std::io::Result<u64> {
 }
 
 // ---------------------------------------------------------------------------
+// Member profiles
+
+/// The stable handle for one speaker: `hex(HMAC-SHA256(salt, scope ‖ 0x1f ‖
+/// openid))[..16]`.
+///
+/// One-way on purpose. The panel needs a key to delete a row by and nothing
+/// else, and the salt lives in the same sealed record as the rows, so copying
+/// the record to another node keeps the same person on the same key instead of
+/// splitting them in two.
+pub(crate) fn member_key(salt_hex: &str, scope: Scope, openid: &str) -> Option<String> {
+    let salt = unhex(salt_hex)?;
+    if salt.is_empty() || openid.is_empty() {
+        return None;
+    }
+    let mut message = scope_slug(scope).into_bytes();
+    message.push(0x1f);
+    message.extend_from_slice(openid.as_bytes());
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &salt);
+    Some(hex_of(hmac::sign(&key, &message).as_ref())[..16].to_owned())
+}
+
+/// The scope half of the key. A group's local id is stable across renames, which
+/// is the whole reason the roster is keyed by it too.
+fn scope_slug(scope: Scope) -> String {
+    match scope {
+        Scope::Group(local_id) => format!("g{local_id}"),
+        Scope::Direct => "direct".to_owned(),
+    }
+}
+
+/// The line this speaker's profile contributes to the tail, if there is one.
+///
+/// Read on every reply rather than cached: the record is small, the read is one
+/// row, and a stale profile would speak with last month's facts.
+pub(crate) fn profile(store: &Store, scope: Scope, openid: &str) -> Option<String> {
+    let Scope::Group(local_id) = scope else {
+        return None;
+    };
+    let record = read_record(store)?;
+    let key = member_key(&record.salt, scope, openid)?;
+    let member = record
+        .members
+        .iter()
+        .find(|member| member.local_id == local_id && member.key == key)?;
+    let line = member_line(member);
+    if line.is_empty() {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+/// Fold one distillation result into the speaker's profile and return the store
+/// revision it landed at (`0` when nothing was written).
+///
+/// Facts replace rather than append: a profile is what the model should believe
+/// *now*, and appending would turn one chatty regular into the whole tail.
+pub(crate) fn save_member(
+    store: &Store,
+    local_id: u32,
+    openid: &str,
+    label: &str,
+    facts: &str,
+    now: u64,
+) -> std::io::Result<u64> {
+    let facts = clip(facts.trim(), MEMBER_FACTS_CHARS);
+    if facts.is_empty() || is_rejected(&facts) {
+        if !facts.is_empty() {
+            tracing::debug!("LLM 助手：成员档案疑似含密钥或链接，已丢弃");
+        }
+        return Ok(0);
+    }
+    let label = clip(label.trim(), MEMBER_LABEL_CHARS);
+    let label = crate::notify::format::delink(&label);
+    let openid = openid.to_owned();
+    let scope = Scope::Group(local_id);
+    store.transaction(move |tx| {
+        let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
+            Some(document) => {
+                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
+            }
+            None => MemoryRecord::default(),
+        };
+        if record.salt.is_empty() {
+            record.salt = new_salt()?;
+        }
+        let Some(key) = member_key(&record.salt, scope, &openid) else {
+            return Ok(0);
+        };
+        record
+            .members
+            .retain(|member| !(member.local_id == local_id && member.key == key));
+        record.members.push(Member {
+            local_id,
+            key,
+            label,
+            facts,
+            at: now,
+        });
+        cap_members(&mut record.members);
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+        tx.write(MEMORY_RECORD, value)
+    })
+}
+
+/// Read every profile, for the panel. Ordered newest first so the UI does not
+/// have to sort what it just received.
+pub(crate) fn load_members(store: &Store) -> std::io::Result<Vec<Member>> {
+    let Some(document) = store.read(MEMORY_RECORD)? else {
+        return Ok(Vec::new());
+    };
+    let mut record: MemoryRecord =
+        serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+    record.members.sort_by(|a, b| b.at.cmp(&a.at));
+    Ok(record.members)
+}
+
+/// Drop one profile — the panel's per-row delete button.
+pub(crate) fn delete_member(store: &Store, local_id: u32, key: &str) -> std::io::Result<u64> {
+    let key = key.to_owned();
+    store.transaction(move |tx| {
+        let Some(document) = tx.read(MEMORY_RECORD)? else {
+            return Ok(0);
+        };
+        let mut record: MemoryRecord =
+            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+        let before = record.members.len();
+        record
+            .members
+            .retain(|member| !(member.local_id == local_id && member.key == key));
+        if record.members.len() == before {
+            return Ok(0);
+        }
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+        tx.write(MEMORY_RECORD, value)
+    })
+}
+
+/// The one injected line: `阿草：喜欢美式` when a label is known, the facts alone
+/// otherwise. Delinked and flattened so it cannot break the tail's line layout.
+fn member_line(member: &Member) -> String {
+    let facts = member
+        .facts
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let facts = clip(&facts, MEMBER_FACTS_CHARS);
+    let label = clip(member.label.trim(), MEMBER_LABEL_CHARS);
+    let line = if facts.is_empty() {
+        String::new()
+    } else if label.is_empty() {
+        facts
+    } else {
+        format!("{label}：{facts}")
+    };
+    crate::notify::format::delink(&line)
+}
+
+fn read_record(store: &Store) -> Option<MemoryRecord> {
+    match store.read(MEMORY_RECORD) {
+        Ok(Some(document)) => match serde_json::from_value(document.value) {
+            Ok(record) => Some(record),
+            Err(_) => {
+                tracing::debug!("LLM 助手：记忆记录格式无效，本次不注入档案");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!("LLM 助手：记忆记录读取失败：{error}");
+            None
+        }
+    }
+}
+
+/// Newest per group and overall wins; the rest age out. Applied on every write,
+/// which is also what keeps a long-lived record from growing without bound.
+fn cap_members(members: &mut Vec<Member>) {
+    members.sort_by(|a, b| b.at.cmp(&a.at));
+    let mut per_group: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    members.retain(|member| {
+        let seen = per_group.entry(member.local_id).or_default();
+        *seen += 1;
+        *seen <= MEMBERS_PER_GROUP
+    });
+    members.truncate(MEMBERS_TOTAL);
+}
+
+/// 32 random bytes, hex. Never logged and never leaves the sealed record: it is
+/// the one input that turns an openid into something a row can be stored under.
+fn new_salt() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| std::io::Error::other("无法生成成员档案盐值"))?;
+    Ok(hex_of(&bytes))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks(2) {
+        let byte = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(byte, 16).ok()?);
+    }
+    Some(out)
+}
+
+/// Clip to `cap` characters, ellipsis included, on a character boundary.
+fn clip(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(cap.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Internals
 
 /// Recover a poisoned lock instead of propagating the panic: a memory bucket is
@@ -715,6 +970,12 @@ struct MemoryRecord {
     revision: u64,
     updated_at: u64,
     episodes: Vec<Episode>,
+    /// Hex of the salt the member keys are derived from. Generated on the first
+    /// profile write and then travels with the record, so the same openid keeps
+    /// the same key across restarts, nodes, and sync copies. An old record has
+    /// none, and then nothing is looked up until a profile is written.
+    salt: String,
+    members: Vec<Member>,
 }
 
 /// Newest wins, then the two caps apply newest-first so the oldest are the ones
@@ -1333,6 +1594,177 @@ mod tests {
         assert_eq!(
             memory.knowledge(&store.1, "新新在哪"),
             vec!["新主播（别名：新新）".to_string()]
+        );
+    }
+
+    // --- member profiles -----------------------------------------------------
+
+    fn member_store(name: &str) -> crate::notify::test_support::TestStore {
+        crate::notify::test_support::TestStore::new(name)
+    }
+
+    #[test]
+    fn a_member_key_is_stable_and_scoped_to_the_group() {
+        let salt = new_salt().expect("盐值");
+        let first = member_key(&salt, Scope::Group(7), "openid-a").expect("算得出");
+        assert_eq!(
+            first,
+            member_key(&salt, Scope::Group(7), "openid-a").expect("同一个人才同一个键"),
+            "盐值和 scope 都不变时，同一个 openid 必须落回同一行"
+        );
+        assert_ne!(
+            first,
+            member_key(&salt, Scope::Group(8), "openid-a").expect("算得出"),
+            "换了群就是另一行：A 群的档案不能顺着 openid 漂到 B 群"
+        );
+        assert_ne!(
+            first,
+            member_key(&salt, Scope::Group(7), "openid-b").expect("算得出")
+        );
+        assert!(
+            member_key("zz", Scope::Group(7), "openid-a").is_none(),
+            "坏掉的盐值宁可没有档案，也不能拿空盐值算"
+        );
+        assert_eq!(first.len(), 16);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn the_salt_is_minted_once_and_then_travels_with_the_record() {
+        let store = member_store("llm-member-salt");
+        save_member(&store.1, 7, "openid-a", "阿草", "爱喝美式", 1).expect("第一次写入");
+        let salt = read_record(&store.1).expect("记录在").salt;
+        assert_eq!(salt.len(), 64, "32 字节十六进制");
+
+        save_member(&store.1, 7, "openid-a", "阿草", "改喝拿铁", 2).expect("第二次写入");
+        assert_eq!(
+            read_record(&store.1).expect("记录在").salt,
+            salt,
+            "换个句子不能换盐值，否则同一个人的键会漂"
+        );
+    }
+
+    #[test]
+    fn a_profile_is_injected_only_to_the_speaker_it_belongs_to() {
+        let store = member_store("llm-member-scope");
+        save_member(&store.1, 7, "openid-a", "阿草", "常来，爱吐槽", 100).expect("A 的档案");
+        save_member(&store.1, 7, "openid-b", "", "只在深夜出现", 101).expect("B 的档案");
+
+        assert_eq!(
+            profile(&store.1, Scope::Group(7), "openid-a").as_deref(),
+            Some("阿草：常来，爱吐槽")
+        );
+        assert_eq!(
+            profile(&store.1, Scope::Group(7), "openid-b").as_deref(),
+            Some("只在深夜出现"),
+            "没有称呼就只给事实，不要凭空造一个名字"
+        );
+        assert!(
+            profile(&store.1, Scope::Group(8), "openid-a").is_none(),
+            "别的群没有这个人的档案"
+        );
+        assert!(profile(&store.1, Scope::Group(7), "openid-c").is_none());
+        assert!(
+            profile(&store.1, Scope::Direct, "openid-a").is_none(),
+            "私聊不建档案"
+        );
+    }
+
+    #[test]
+    fn a_second_distillation_replaces_the_profile_instead_of_appending() {
+        let store = member_store("llm-member-replace");
+        save_member(&store.1, 7, "openid-a", "阿草", "爱喝美式", 100).expect("第一次");
+        save_member(&store.1, 7, "openid-a", "草草", "改喝拿铁了", 200).expect("第二次");
+
+        let members = load_members(&store.1).expect("读回");
+        assert_eq!(members.len(), 1, "一个人一行，不是一本流水账");
+        assert_eq!(members[0].label, "草草");
+        assert_eq!(members[0].facts, "改喝拿铁了");
+        assert_eq!(members[0].at, 200);
+    }
+
+    #[test]
+    fn a_profile_that_looks_like_a_secret_or_a_link_is_dropped() {
+        let store = member_store("llm-member-reject");
+        assert_eq!(
+            save_member(
+                &store.1,
+                7,
+                "openid-a",
+                "阿草",
+                "他的 key 是 sk-abc123",
+                100
+            )
+            .expect("不报错"),
+            0,
+            "疑似密钥的档案不落盘"
+        );
+        assert_eq!(
+            save_member(
+                &store.1,
+                7,
+                "openid-a",
+                "阿草",
+                "主页 https://example.com",
+                101
+            )
+            .expect("不报错"),
+            0
+        );
+        assert!(load_members(&store.1).expect("读回").is_empty());
+    }
+
+    #[test]
+    fn deleting_one_profile_leaves_the_others_in_place() {
+        let store = member_store("llm-member-delete");
+        save_member(&store.1, 7, "openid-a", "阿草", "常来", 100).expect("A");
+        save_member(&store.1, 7, "openid-b", "", "深夜出现", 101).expect("B");
+        let key = load_members(&store.1)
+            .expect("读回")
+            .into_iter()
+            .find(|member| member.facts == "常来")
+            .expect("A 的档案在")
+            .key;
+
+        assert!(delete_member(&store.1, 7, &key).expect("删除") > 0);
+        let left = load_members(&store.1).expect("读回");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].facts, "深夜出现");
+        delete_member(&store.1, 7, &key).expect("重复删除不报错");
+    }
+
+    #[test]
+    fn member_caps_keep_the_newest_rows_per_group_and_overall() {
+        let mut members: Vec<Member> = (0..(MEMBERS_PER_GROUP + 5))
+            .map(|id| Member {
+                local_id: 7,
+                key: format!("k{id}"),
+                label: String::new(),
+                facts: "x".to_string(),
+                at: id as u64,
+            })
+            .collect();
+        members.push(Member {
+            local_id: 8,
+            key: "other".to_string(),
+            label: String::new(),
+            facts: "y".to_string(),
+            at: 1,
+        });
+        cap_members(&mut members);
+
+        let group_seven = members.iter().filter(|m| m.local_id == 7).count();
+        assert_eq!(group_seven, MEMBERS_PER_GROUP, "每群留住最新的一批");
+        assert!(
+            members
+                .iter()
+                .filter(|m| m.local_id == 7)
+                .any(|m| m.at == (MEMBERS_PER_GROUP + 4) as u64),
+            "留下的是最新的，不是最早的"
+        );
+        assert!(
+            members.iter().any(|m| m.local_id == 8),
+            "别的群不受这一群的上限影响"
         );
     }
 }
