@@ -18,6 +18,7 @@
 
 pub(crate) mod complete;
 pub(crate) mod memory;
+pub(crate) mod picture;
 pub(crate) mod prompt;
 
 use std::sync::{Arc, Mutex};
@@ -431,7 +432,6 @@ pub(crate) async fn run(job: Job) {
         }
         _ => None,
     };
-    let vision = image.is_some();
 
     let history = memory::lock(&job.memory).turns(scope, job.now);
     let recalled = recall(&job);
@@ -455,7 +455,7 @@ pub(crate) async fn run(job: Job) {
         member: member.as_deref(),
         knowledge: &knowledge,
         stickers: &job.stickers,
-        vision,
+        picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),
     };
 
@@ -839,10 +839,23 @@ impl std::fmt::Debug for Role {
 /// One attachment, already reduced to what goes on the wire. `media_type` is
 /// sniffed from the bytes rather than trusted from a response header, and the
 /// base64 is computed once so a retry does not encode it again.
+/// What the model is told about the picture riding on this turn.
+///
+/// The pixels never reach the prompt layer: this only decides which line it
+/// reads, and whether it is warned that motion was reduced to a few frames.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Picture {
+    /// One still image, exactly as it was sent (or merely downscaled).
+    Still,
+    /// An animated image, sampled into one contact sheet.
+    Motion,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
     pub media_type: &'static str,
     pub base64: String,
+    pub picture: Picture,
 }
 
 impl Image {

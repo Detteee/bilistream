@@ -12,7 +12,7 @@
 //! before the message being answered, where it is still the freshest context
 //! but cannot invalidate the prefix.
 
-use super::{retain_ends, Message, Role};
+use super::{retain_ends, Message, Picture, Role};
 use crate::notify::format::{clip, delink};
 
 /// The shipped card, compiled in so a fresh install needs no file on disk.
@@ -90,6 +90,21 @@ pub(crate) fn card_or_default(card: &str) -> &str {
     }
 }
 
+impl Picture {
+    /// The line the model reads. Motion is stated plainly: what it got is a
+    /// sample, and a model that improvises the missing frames is worse than one
+    /// that admits it cannot tell.
+    fn line(self) -> &'static str {
+        match self {
+            Picture::Still => "对方发来一张图片，可以直接就图说两句。",
+            Picture::Motion => {
+                "对方发来的是一张动图：只截了几帧拼在一张图上，帧与帧之间的过程没有给你。\
+                 可以就看得见的画面说两句，不要补出中间发生了什么。"
+            }
+        }
+    }
+}
+
 /// Everything the tail system turn may mention.
 ///
 /// The caller picks and orders these; this layer only flattens and delinks
@@ -109,11 +124,11 @@ pub(crate) struct Context<'a> {
     pub knowledge: &'a [String],
     /// Sticker names the model is allowed to ask for.
     pub stickers: &'a [String],
-    /// Whether this turn carries a picture. Only the *flag* lives here: the
-    /// pixels stay with the caller, which attaches them after [`assemble`]
-    /// returns. That keeps base64 out of every path that only wants the text,
-    /// and keeps this function cheap to call in a test.
-    pub vision: bool,
+    /// What kind of picture this turn carries, if any. Only the *kind* lives
+    /// here: the pixels stay with the caller, which attaches them after
+    /// [`assemble`] returns. That keeps base64 out of every path that only
+    /// wants the text, and keeps this function cheap to call in a test.
+    pub picture: Option<Picture>,
     /// The bot was not `@`-ed: it is answering because its name came up or
     /// because the message quotes it. Those replies are shorter and must not
     /// read as if they had been addressed.
@@ -206,12 +221,8 @@ fn reference_block(ctx: &Context<'_>) -> String {
              最多 80 字；不要写成被人点名的口气，不要复述别人刚说的那句，也不要追问。",
         );
     }
-    if ctx.vision {
-        wrote |= line(
-            &mut out,
-            "【本轮】",
-            "对方发来一张图片，可以直接就图说两句。",
-        );
+    if let Some(picture) = ctx.picture {
+        wrote |= line(&mut out, "【本轮】", picture.line());
     }
     if !wrote {
         out.push_str("（这一轮没有额外的参考材料。）\n");
@@ -448,7 +459,7 @@ mod tests {
             member: None,
             knowledge: &[],
             stickers: &[],
-            vision: false,
+            picture: None,
             unasked: false,
         }
     }
@@ -494,7 +505,7 @@ mod tests {
             member: Some("阿草"),
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
-            vision: true,
+            picture: Some(Picture::Still),
             unasked: false,
         };
 
@@ -522,7 +533,7 @@ mod tests {
             member: Some("阿草"),
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
-            vision: false,
+            picture: None,
             unasked: false,
         };
         let messages = assemble("", &[], "现在呢", &ctx);
@@ -559,6 +570,26 @@ mod tests {
     }
 
     #[test]
+    fn a_motion_picture_is_announced_as_a_sample_not_a_sequence() {
+        let ctx = Context {
+            picture: Some(Picture::Motion),
+            ..empty()
+        };
+        let messages = assemble("", &[], "看这个", &ctx);
+        let joined = systems(&messages).join("\n");
+        assert!(joined.contains("动图"), "{joined}");
+        assert!(joined.contains("不要补出"), "{joined}");
+
+        let still = Context {
+            picture: Some(Picture::Still),
+            ..empty()
+        };
+        let joined = systems(&assemble("", &[], "看这个", &still)).join("\n");
+        assert!(joined.contains("一张图片"), "{joined}");
+        assert!(!joined.contains("不要补出"), "{joined}");
+    }
+
+    #[test]
     fn history_is_clipped_to_six_turns_and_never_carries_an_image() {
         let history: Vec<(String, String)> = (0..10)
             .map(|index| {
@@ -567,7 +598,7 @@ mod tests {
             })
             .collect();
         let ctx = Context {
-            vision: true,
+            picture: Some(Picture::Still),
             unasked: false,
             ..empty()
         };
@@ -607,7 +638,7 @@ mod tests {
             member: None,
             knowledge: &[],
             stickers: &[],
-            vision: false,
+            picture: None,
             unasked: true,
         };
         let messages = assemble("卡", &[], "大肥鱼 在吗", &unasked);
@@ -632,7 +663,7 @@ mod tests {
             member: Some("阿草"),
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
-            vision: true,
+            picture: Some(Picture::Still),
             unasked: false,
         };
 

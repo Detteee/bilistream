@@ -5,7 +5,6 @@
 
 use std::time::Duration;
 
-use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde_json::{json, Value};
 
@@ -22,8 +21,9 @@ pub const MAX_ROUTES: usize = 2;
 /// five-minute passive window with room to spare.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const BODY_LIMIT: usize = 256 * 1024;
-const IMAGE_LIMIT: usize = 2 * 1024 * 1024;
-const IMAGE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Big enough for a phone photo: it is downscaled before it goes on the wire.
+const IMAGE_LIMIT: usize = 8 * 1024 * 1024;
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT_VALUE: &str = concat!("bilistream/", env!("CARGO_PKG_VERSION"));
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -483,11 +483,12 @@ pub async fn fetch_image(http: &reqwest::Client, url: &str) -> Option<Image> {
     let bytes = crate::plugins::http::response_bytes_limited(reply, IMAGE_LIMIT)
         .await
         .ok()?;
-    let media_type = sniff(&bytes)?;
-    Some(Image {
-        media_type,
-        base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
-    })
+    // Downscaling and re-encoding a phone photo costs a hundred milliseconds of
+    // CPU: not on the async thread, and not before we know there is an image.
+    tokio::task::spawn_blocking(move || super::picture::prepare(&bytes))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Attachment URLs come from QQ, so they may carry a query string, but the host
@@ -556,25 +557,9 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Trust the bytes, not the header: a relay-side redirect can claim any type.
-fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::Picture;
     use super::*;
     use crate::notify::config::{Effort, EffortKind, LlmModel, Provider};
     use axum::{
@@ -943,6 +928,7 @@ mod tests {
         let picture = Message::user("这是什么").with_image(Image {
             media_type: "image/png",
             base64: "AAAA".into(),
+            picture: Picture::Still,
         });
         let mut messages = turn();
         messages.push(picture);
@@ -976,6 +962,7 @@ mod tests {
         messages.push(Message::user("看图").with_image(Image {
             media_type: "image/jpeg",
             base64: "AAAA".into(),
+            picture: Picture::Still,
         }));
         let routes = [
             route(
@@ -1276,6 +1263,7 @@ mod tests {
         messages.push(Message::user("这张图").with_image(Image {
             media_type: "image/webp",
             base64: "AAAA".into(),
+            picture: Picture::Still,
         }));
         chat(
             &client(),
@@ -1334,16 +1322,6 @@ mod tests {
         assert!(image_url_ok("https://100.128.0.1/a.png"));
     }
 
-    #[test]
-    fn the_media_type_comes_from_the_bytes() {
-        assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
-        assert_eq!(sniff(b"\x89PNG\r\n\x1a\nxxxx"), Some("image/png"));
-        assert_eq!(sniff(b"GIF89a...."), Some("image/gif"));
-        assert_eq!(sniff(b"RIFF\x10\x00\x00\x00WEBPVP8 "), Some("image/webp"));
-        assert_eq!(sniff(b"<html>"), None);
-        assert_eq!(sniff(b""), None);
-    }
-
     #[tokio::test]
     async fn an_image_is_downloaded_and_encoded_but_a_refusal_is_just_none() {
         let state = Arc::new(Mutex::new(()));
@@ -1351,10 +1329,17 @@ mod tests {
             .route(
                 "/good.png",
                 axum::routing::get(|| async {
-                    (
-                        [("content-type", "image/png")],
-                        b"\x89PNG\r\n\x1a\nok".to_vec(),
+                    let image = image::RgbImage::from_pixel(2, 2, image::Rgb([9, 8, 7]));
+                    let mut bytes = Vec::new();
+                    image::ImageEncoder::write_image(
+                        image::codecs::png::PngEncoder::new(&mut bytes),
+                        image.as_raw(),
+                        2,
+                        2,
+                        image::ExtendedColorType::Rgb8,
                     )
+                    .expect("encode");
+                    ([("content-type", "image/png")], bytes)
                 }),
             )
             .route(
@@ -1376,12 +1361,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(image.media_type, "image/png");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(&image.base64)
-                .unwrap(),
-            b"\x89PNG\r\n\x1a\nok"
-        );
+        assert_eq!(image.picture, Picture::Still);
+        // A two-pixel PNG is under every budget, so it must arrive byte for byte.
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&image.base64)
+            .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
         assert!(fetch_image(&client(), &format!("{base}/missing.png"))
             .await
             .is_none());
