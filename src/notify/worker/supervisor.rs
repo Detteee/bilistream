@@ -459,19 +459,25 @@ impl Worker {
         // The QQ gateway follows the sender authority (= the openid writer):
         // the owner, or the delegate while one sends for an owner without
         // the openid. One session per bot, on the node that can bind.
-        self.writer = authority::openid_writer(
+        let notify_node = digest.notify_node.as_str();
+        self.writer = authority::openid_writer_pinned(
             digest,
             membership_blocked,
             self.capable(),
             self.cred_meta.generation,
+            notify_node,
         )
         .map(|(node_id, is_local)| NodeRef { node_id, is_local });
         if !self.writer.as_ref().is_some_and(|writer| writer.is_local) && self.binder.waiting(now) {
             // Hysteresis may retain the old gateway, never its right to bind.
             self.binder.cancel();
         }
-        self.sender_block_reason =
-            authority::sender_block_reason(digest, membership_blocked, self.writer.is_some());
+        self.sender_block_reason = authority::sender_block_reason_pinned(
+            digest,
+            membership_blocked,
+            self.writer.is_some(),
+            notify_node,
+        );
         let primary =
             self.writer.as_ref().is_some_and(|writer| writer.is_local) && self.credentials_ready();
         if primary {
@@ -488,15 +494,18 @@ impl Worker {
         };
         self.gateway_blocker = authority::may_identify(digest).err();
         self.gateway_holder = self.gateway_owner_ref();
-        self.authority = authority::decide(&DecideInput {
-            digest,
-            membership_blocked,
-            capable: self.capable(),
-            local_generation: self.cred_meta.generation,
-            strict_single_sender: self.cfg.strict_single_sender,
-            no_quorum_grace_secs: self.cfg.no_quorum_grace_secs,
-            last_authority_seen: self.last_authority_seen,
-        });
+        self.authority = authority::decide_pinned(
+            &DecideInput {
+                digest,
+                membership_blocked,
+                capable: self.capable(),
+                local_generation: self.cred_meta.generation,
+                strict_single_sender: self.cfg.strict_single_sender,
+                no_quorum_grace_secs: self.cfg.no_quorum_grace_secs,
+                last_authority_seen: self.last_authority_seen,
+            },
+            notify_node,
+        );
         if matches!(self.authority, Authority::Primary | Authority::Delegate)
             || authority::peer_has_authority(digest, self.cred_meta.generation)
         {

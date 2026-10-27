@@ -114,6 +114,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             api::APPLY_PUBLIC_STATUS_ROUTE,
             post(api::cluster_apply_public_status),
         )
+        .route("/cluster/notify-node", post(api::cluster_set_notify_node))
         .route("/cluster/export-config", get(api::cluster_export_config))
         .route(crate::cluster::YT_INDEX_ROUTE, get(api::cluster_yt_index))
         .route(

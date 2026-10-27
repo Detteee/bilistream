@@ -119,12 +119,60 @@ pub fn openid_writer(
     local_capable: bool,
     local_generation: u64,
 ) -> Option<(String, bool)> {
+    openid_writer_pinned(
+        digest,
+        membership_blocked,
+        local_capable,
+        local_generation,
+        "",
+    )
+}
+
+/// `cluster.notify_node` names the node that carries QQ. Empty keeps QQ on
+/// the stream's fence owner, which is the only rule before the operator pins
+/// it; a pin moves the gateway, the sending right and the openid writer
+/// together so they can never disagree.
+pub fn pinned(digest: &ClusterDigest, notify_node: &str) -> Option<(String, bool)> {
+    let id = notify_node.trim();
+    if id.is_empty() || !digest.enabled {
+        return None;
+    }
+    Some((id.to_string(), id == digest.local))
+}
+
+/// A pinned node holds QQ only while it is a live, fully configured member. A
+/// pin to a node that cannot send keeps the gateway closed instead of letting
+/// it drift somewhere else the operator did not choose.
+fn pinned_ready(digest: &ClusterDigest, id: &str, local_ready: bool, latest: u64) -> bool {
+    if id == digest.local {
+        return local_ready && !digest.local_draining;
+    }
+    digest.node(id).is_some_and(|node| {
+        node.fresh
+            && !node.draining
+            && credentials_current(node, latest)
+            && (node.notify_capable || node.notify_authority)
+    })
+}
+
+pub fn openid_writer_pinned(
+    digest: &ClusterDigest,
+    membership_blocked: bool,
+    local_capable: bool,
+    local_generation: u64,
+    notify_node: &str,
+) -> Option<(String, bool)> {
     let local = || Some((digest.local.clone(), true));
     if !digest.enabled {
         return local();
     }
     if common_writer_block(digest, membership_blocked).is_some() {
         return None;
+    }
+    if let Some((id, is_local)) = pinned(digest, notify_node) {
+        let latest = latest_generation(digest, local_generation);
+        let local_ready = local_capable && local_generation >= latest;
+        return pinned_ready(digest, &id, local_ready, latest).then_some((id, is_local));
     }
     let owner_id = digest.owner.as_deref()?;
     let latest = latest_generation(digest, local_generation);
@@ -198,8 +246,26 @@ pub fn sender_block_reason(
     membership_blocked: bool,
     writer_exists: bool,
 ) -> Option<&'static str> {
+    sender_block_reason_pinned(digest, membership_blocked, writer_exists, "")
+}
+
+/// Same, but names a pin that leaves this node out (or a pin that cannot
+/// send), so the panel stops claiming the election is still running.
+pub fn sender_block_reason_pinned(
+    digest: &ClusterDigest,
+    membership_blocked: bool,
+    writer_exists: bool,
+    notify_node: &str,
+) -> Option<&'static str> {
     if writer_exists {
         return None;
+    }
+    if let Some((_, is_local)) = pinned(digest, notify_node) {
+        return Some(if is_local {
+            "notify_pinned_blocked"
+        } else {
+            "notify_pinned_elsewhere"
+        });
     }
     common_writer_block(digest, membership_blocked).or_else(|| {
         let owner_available = digest.owner.as_ref().is_some_and(|id| {
@@ -229,10 +295,28 @@ pub struct DecideInput<'a> {
 }
 
 pub fn decide(input: &DecideInput<'_>) -> Authority {
+    decide_pinned(input, "")
+}
+
+/// `cluster.notify_node` overrides the "sender = fence owner" rule: the
+/// pinned node sends and everyone else goes quiet, including the streaming
+/// owner. Empty keeps the original election untouched.
+pub fn decide_pinned(input: &DecideInput<'_>, notify_node: &str) -> Authority {
     let digest = input.digest;
     let latest = latest_generation(digest, input.local_generation);
     if !input.capable || input.local_generation < latest {
         return Authority::None;
+    }
+    if let Some((id, is_local)) = pinned(digest, notify_node) {
+        if input.membership_blocked || digest.handoff_pending || digest.local_draining {
+            return Authority::None;
+        }
+        let local_ready = input.capable && input.local_generation >= latest;
+        return if is_local && pinned_ready(digest, &id, local_ready, latest) {
+            Authority::Primary
+        } else {
+            Authority::None
+        };
     }
     if execution_primary(digest, input.membership_blocked) {
         return Authority::Primary;
@@ -350,6 +434,7 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
             enabled: false,
             now,
             local: cfg.cluster.node_id.clone(),
+            notify_node: cfg.cluster.notify_node.clone(),
             ..Default::default()
         };
     }
@@ -433,6 +518,7 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
             .collect(),
         live,
         nodes,
+        notify_node: cfg.cluster.notify_node.clone(),
     };
     drop(state);
     digest
@@ -814,6 +900,97 @@ mod tests {
                 last_authority_seen: d.now,
             }),
             Authority::None
+        );
+    }
+
+    fn run_pinned(d: &ClusterDigest, capable: bool, notify_node: &str) -> Authority {
+        decide_pinned(
+            &DecideInput {
+                digest: d,
+                membership_blocked: false,
+                capable,
+                local_generation: 0,
+                strict_single_sender: false,
+                no_quorum_grace_secs: 120,
+                last_authority_seen: d.now,
+            },
+            notify_node,
+        )
+    }
+
+    #[test]
+    fn a_pin_makes_a_standby_the_sender_and_silences_the_stream_owner() {
+        // owner is "a"; "b" streams nothing (its state is fenced).
+        let nodes = vec![node("a", true), node("b", true)];
+        let standby = digest("b", nodes.clone(), Some("standby"));
+        assert_eq!(run(&standby, standby.now, false, true), Authority::None);
+        assert_eq!(run_pinned(&standby, true, "b"), Authority::Primary);
+        // The streaming owner steps aside instead of double-sending.
+        let owner = digest("a", nodes, None);
+        assert_eq!(run(&owner, owner.now, false, true), Authority::Primary);
+        assert_eq!(run_pinned(&owner, true, "b"), Authority::None);
+    }
+
+    #[test]
+    fn a_pin_moves_the_gateway_and_openid_writer_with_the_sender() {
+        let nodes = vec![node("a", true), node("b", true)];
+        // a owns the stream and is configured, yet the pin is b.
+        let d = digest("a", nodes, None);
+        assert_eq!(
+            openid_writer(&d, false, true, 0),
+            Some(("a".to_string(), true))
+        );
+        assert_eq!(
+            openid_writer_pinned(&d, false, true, 0, "b"),
+            Some(("b".to_string(), false))
+        );
+        let local = digest("b", vec![node("a", true), node("b", true)], None);
+        assert_eq!(
+            openid_writer_pinned(&local, false, true, 0, "b"),
+            Some(("b".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn a_pin_to_a_stale_or_unknown_node_keeps_the_gateway_closed() {
+        let d = digest("b", vec![node("a", true), node("b", true)], None);
+        assert_eq!(openid_writer_pinned(&d, false, true, 0, "gone"), None);
+        assert_eq!(run_pinned(&d, true, "gone"), Authority::None);
+        // A stale remote pin keeps the gateway where it is, not on the pin.
+        let stale = digest("a", vec![node("a", true), node("b", false)], None);
+        assert_eq!(openid_writer_pinned(&stale, false, true, 0, "b"), None);
+        assert_eq!(run_pinned(&stale, true, "b"), Authority::None);
+        // A pin never opens the gateway for a node without credentials.
+        assert_eq!(openid_writer_pinned(&d, false, false, 0, "b"), None);
+        assert_eq!(run_pinned(&d, false, "b"), Authority::None);
+    }
+
+    #[test]
+    fn an_empty_pin_keeps_the_election_untouched() {
+        let d = digest("a", vec![node("a", true), node("b", true)], None);
+        assert_eq!(run_pinned(&d, true, ""), run(&d, d.now, false, true));
+        assert_eq!(run_pinned(&d, true, "   "), run(&d, d.now, false, true));
+        assert_eq!(
+            openid_writer_pinned(&d, false, true, 0, ""),
+            openid_writer(&d, false, true, 0)
+        );
+    }
+
+    #[test]
+    fn pin_block_reasons_name_the_operator_choice_not_the_election() {
+        let d = digest("b", vec![node("a", true), node("b", true)], None);
+        assert_eq!(
+            sender_block_reason_pinned(&d, false, false, "a"),
+            Some("notify_pinned_elsewhere")
+        );
+        assert_eq!(
+            sender_block_reason_pinned(&d, false, false, "b"),
+            Some("notify_pinned_blocked")
+        );
+        assert_eq!(sender_block_reason_pinned(&d, false, true, "a"), None);
+        assert_eq!(
+            sender_block_reason_pinned(&d, false, false, ""),
+            sender_block_reason(&d, false, false)
         );
     }
 }

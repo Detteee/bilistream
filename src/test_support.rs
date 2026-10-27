@@ -95,6 +95,7 @@ pub(crate) fn config(node_id: &str, priority: i32) -> Config {
             auto_failover: true,
             thresholds: ClusterHealthThresholds::default(),
             public_status: crate::config::PublicStatusConfig::default(),
+            notify_node: String::new(),
         },
         history: Default::default(),
     }

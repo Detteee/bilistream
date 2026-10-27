@@ -1585,6 +1585,9 @@ pub async fn notify_status() -> Response {
         if let Some(object) = status.as_object_mut() {
             object.insert("authority_node_id".into(), json!(authority_node));
             object.insert("nodes".into(), json!(nodes));
+            // Where the operator pinned QQ; empty follows the stream.
+            object.insert("notify_node".into(), json!(cfg.cluster.notify_node));
+            object.insert("cluster_enabled".into(), json!(cfg.cluster.enabled));
             // Addendum E rev 2: the current sender's copy at the top level.
             object.insert("active_push".into(), sender_push);
             object.remove("writer_openid_set");

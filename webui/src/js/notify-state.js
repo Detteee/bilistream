@@ -355,6 +355,9 @@ const SENDER_BLOCKS = {
   handoff: { badge: '切换中', reason: '发送节点切换中' },
   owner_unavailable: { badge: '等待活跃节点', reason: '活跃节点尚未就绪' },
   execution_blocked: { badge: '等待发送节点', reason: '发送条件尚未满足' },
+  // `cluster.notify_node`: the operator, not the stream, decides who sends.
+  notify_pinned_elsewhere: { badge: '运行在别处', reason: 'QQ 已指定由其它节点运行' },
+  notify_pinned_blocked: { badge: '等待运行节点', reason: '指定的运行节点尚未就绪' },
 };
 // These are explicit backend diagnostics, not an inference from authority or
 // peer count. An absent or unknown code keeps generic copy.

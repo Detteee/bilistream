@@ -325,6 +325,12 @@ pub struct ClusterConfig {
     pub thresholds: ClusterHealthThresholds,
     #[serde(default)]
     pub public_status: PublicStatusConfig,
+    /// Where the QQ bot runs. Empty follows the stream — the fence owner
+    /// sends and holds the gateway, as before. Naming a member pins the
+    /// gateway, the sending right and the openid writer to it, so a node
+    /// that streams nothing can carry QQ while another one streams.
+    #[serde(default)]
+    pub notify_node: String,
 }
 
 impl Default for ClusterConfig {
@@ -343,6 +349,7 @@ impl Default for ClusterConfig {
             auto_failover: default_cluster_auto_failover(),
             thresholds: ClusterHealthThresholds::default(),
             public_status: PublicStatusConfig::default(),
+            notify_node: String::new(),
         }
     }
 }

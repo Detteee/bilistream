@@ -439,6 +439,73 @@ pub async fn cluster_set_public_status(
     }))
 }
 
+/// Picks the node that carries QQ (`cluster.notify_node`). Empty keeps the
+/// bot on the streaming node, which is the only rule before an operator pins
+/// it; naming a member moves the gateway, the sending right and the openid
+/// writer there together, so a node that streams nothing can carry QQ.
+///
+/// The choice travels with the ordinary cluster settings, so every node keeps
+/// the same answer. It is not a membership operation: whoever the pin names
+/// still has to pass `may_identify`, so two nodes never open a session.
+pub async fn cluster_set_notify_node(
+    Json(payload): Json<crate::cluster::ClusterNotifyNodeRequest>,
+) -> Result<Json<ApiResponse<ClusterStatus>>, StatusCode> {
+    let mut cfg = load_config()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let node = payload.node_id.trim().to_string();
+    if node.len() > 64 {
+        return Ok(Json(ApiResponse {
+            success: false,
+            data: None,
+            message: Some("节点标识过长".to_string()),
+        }));
+    }
+    if !node.is_empty()
+        && node != cfg.cluster.node_id
+        && !cfg.cluster.peers.iter().any(|peer| peer.node_id == node)
+    {
+        return Ok(Json(ApiResponse {
+            success: false,
+            data: None,
+            message: Some("所选节点不在集群成员列表中".to_string()),
+        }));
+    }
+    let unchanged = cfg.cluster.notify_node == node;
+    cfg.cluster.notify_node = node.clone();
+    crate::config::save_config(&mut cfg)
+        .await
+        .map_err(config_save_status)?;
+
+    let mut sync_note = String::new();
+    if payload.propagate.unwrap_or(true) && cfg.cluster.enabled && !unchanged {
+        match crate::cluster::push_cluster_settings_to_peers(&cfg).await {
+            Ok(0) => {}
+            Ok(synced) => sync_note = format!("，已同步到 {} 个节点", synced),
+            Err(e) => {
+                let status = crate::cluster::get_cluster_status_for_config(&cfg).await;
+                return Ok(Json(ApiResponse {
+                    success: false,
+                    data: Some(without_heartbeat_only_fields(status)),
+                    message: Some(format!("本节点已保存，但同步失败：{}", e)),
+                }));
+            }
+        }
+    }
+
+    let status = crate::cluster::get_cluster_status_for_config(&cfg).await;
+    let message = if node.is_empty() {
+        format!("QQ 跟随转播节点运行{}", sync_note)
+    } else {
+        format!("QQ 由 {} 运行{}", node, sync_note)
+    };
+    Ok(Json(ApiResponse {
+        success: true,
+        data: Some(without_heartbeat_only_fields(status)),
+        message: Some(message),
+    }))
+}
+
 /// Ordinary non-topology settings from a current member.
 pub async fn cluster_apply_settings(
     Json(payload): Json<crate::cluster::ClusterSettings>,

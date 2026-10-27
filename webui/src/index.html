@@ -2491,6 +2491,19 @@
                 <small class="settings-help-text" id="notify-app-secret-help"></small>
               </section>
 
+              <section class="notify-section" aria-labelledby="notify-node-title">
+                <h3 class="subsection-title" id="notify-node-title">运行位置</h3>
+                <div class="field-row notify-node-row">
+                  <label for="notify-node-select">QQ 运行节点</label>
+                  <div class="field-control">
+                    <select id="notify-node-select" aria-describedby="notify-node-help notify-node-error"></select>
+                    <button type="button" id="notify-node-btn" class="btn-secondary compact-btn">更改运行位置</button>
+                  </div>
+                </div>
+                <small class="settings-help-text" id="notify-node-help">跟随转播节点：哪台在转播，QQ 就在哪台。</small>
+                <small class="settings-help-text is-invalid" id="notify-node-error" role="alert" hidden></small>
+              </section>
+
               <section class="notify-section" aria-labelledby="notify-status-title">
                 <h3 class="subsection-title" id="notify-status-title">发送状态</h3>
                 <div class="cluster-node-meta" id="notify-status" aria-labelledby="notify-status-title"></div>

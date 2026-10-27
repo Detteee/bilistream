@@ -260,6 +260,15 @@ pub struct ClusterPublicStatusRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClusterNotifyNodeRequest {
+    /// Empty means "follow the stream" (the fence owner carries QQ).
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub propagate: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterSyncConfigRequest {
     pub monitored_config: MonitoredConfig,
     pub config_version: String,

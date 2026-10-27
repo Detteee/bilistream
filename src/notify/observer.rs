@@ -57,6 +57,9 @@ pub struct ClusterDigest {
     pub members: Vec<String>,
     /// Watch-list candidates: channels fresh peers report live.
     pub live: Vec<super::live::LiveObservation>,
+    /// `cluster.notify_node`: the node the operator pinned QQ to. Empty keeps
+    /// QQ on the stream's fence owner.
+    pub notify_node: String,
 }
 
 impl ClusterDigest {

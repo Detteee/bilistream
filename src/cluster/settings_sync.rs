@@ -20,6 +20,10 @@ pub struct ClusterSettings {
     pub lease_ttl_secs: u64,
     pub thresholds: ClusterHealthThresholds,
     pub public_status: PublicStatusPresentation,
+    /// Where the QQ bot runs (`cluster.notify_node`): empty follows the
+    /// stream. Kept here so every node holds the same answer.
+    #[serde(default)]
+    pub notify_node: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +45,7 @@ impl ClusterSettings {
             failover_timeout_secs: cluster.failover_timeout_secs,
             lease_ttl_secs: cluster.lease_ttl_secs,
             thresholds: cluster.thresholds.clone(),
+            notify_node: cluster.notify_node.clone(),
             public_status: PublicStatusPresentation {
                 bind: public.bind.clone(),
                 port: public.port,
@@ -67,6 +72,7 @@ impl ClusterSettings {
         cluster.failover_timeout_secs = self.failover_timeout_secs.max(1);
         cluster.lease_ttl_secs = self.lease_ttl_secs.max(1);
         cluster.thresholds = self.thresholds;
+        cluster.notify_node = self.notify_node.trim().to_string();
         Ok(())
     }
 }
@@ -124,7 +130,10 @@ pub(crate) fn fence_cluster_edit(
         && current.node_name == requested.node_name
         && current.public_api_url == requested.public_api_url
         && current.priority == requested.priority
-        && current.public_status.node_id == requested.public_status.node_id;
+        && current.public_status.node_id == requested.public_status.node_id
+        // A pinned QQ node is a role like the public page: the dedicated
+        // endpoint saves and pushes it, an ordinary settings patch cannot.
+        && current.notify_node == requested.notify_node;
     // Standalone nodes keep their local label for the public page; they can
     // never enable clustering or edit a peer list here.
     let standalone_local_edit =
@@ -161,6 +170,7 @@ mod tests {
             |c: &mut ClusterConfig| c.node_id = "other".into(),
             |c: &mut ClusterConfig| c.priority += 1,
             |c: &mut ClusterConfig| c.public_status.node_id = "jp".into(),
+            |c: &mut ClusterConfig| c.notify_node = "jp".into(),
         ] {
             let mut changed = current.clone();
             edit(&mut changed);
@@ -194,5 +204,22 @@ mod tests {
         settings.apply(&mut receiver).unwrap();
         assert_eq!(receiver.public_status.node_id, "ca");
         assert_eq!(receiver.public_status.port, 24000);
+    }
+
+    #[test]
+    fn the_qq_pin_travels_with_the_ordinary_settings() {
+        let mut cluster = crate::test_support::config("ca", 7).cluster;
+        cluster.notify_node = "jp".into();
+        let payload = ClusterSettings::from_config(&cluster);
+        assert_eq!(payload.notify_node, "jp");
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["notify_node"], "jp");
+
+        let mut receiver = crate::test_support::config("jp", 7).cluster;
+        receiver.notify_node = String::new();
+        let mut incoming: ClusterSettings = serde_json::from_value(json).unwrap();
+        incoming.notify_node = "  jp  ".into();
+        incoming.apply(&mut receiver).unwrap();
+        assert_eq!(receiver.notify_node, "jp");
     }
 }

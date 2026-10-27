@@ -5,6 +5,7 @@ import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
 import { notifyLlmUpdate } from './notify-llm.js';
+import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
   WATCH_PLATFORMS, WATCH_MAX, filterCandidates, groupLabel, groupWatchVisible,
@@ -1014,11 +1015,20 @@ function renderBind() {
   }
 }
 
+let renderedNodeSignature = '';
+
 function render() {
   const panel = $('notify-settings');
   if (!panel) return;
   const st = selectState({ loading, loadError, settings, status });
   panel.dataset.state = st.key;
+  // The pinned-node select keeps the operator's pending choice: only rebuild
+  // it when the options or the committed value actually moved.
+  const nodeSignature = notifyNodeSignature(status);
+  if (nodeSignature !== renderedNodeSignature) {
+    renderedNodeSignature = nodeSignature;
+    renderNotifyNode(status);
+  }
   setBadge($('notify-state-badge'), st.badge, st.tone);
   const node = status?.node_id || '本节点';
   const senderBlock = senderBlockView(status);
