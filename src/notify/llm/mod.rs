@@ -372,8 +372,8 @@ async fn snapshot() -> Option<String> {
 /// P: the operator's card, or the shipped one when they have not written one.
 /// Read per reply from the store cache, so a panel save lands on the next turn.
 fn card(store: &Store) -> String {
-    match crate::notify::store::load_persona(store) {
-        Ok((card, _)) => card,
+    match crate::notify::store::default_card(store) {
+        Ok(card) => card,
         Err(_) => {
             tracing::debug!("LLM 助手：人格卡读取失败，本轮用内置卡");
             String::new()

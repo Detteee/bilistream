@@ -1,6 +1,6 @@
 //! `/api/notify/llm/*`: the relay credentials and the assistant's memory.
 //!
-//! Two writes the panel needs, and nothing else lives here. Relay keys sit in
+//! Three writes the panel needs, and nothing else lives here. Relay keys sit in
 //! the sealed `notify-secrets` record, so they are never part of the config
 //! merge-patch: a save takes the whole slot list, pairs it with
 //! `config.llm.catalogs` by index, and bumps the same `secret_revision` the
@@ -11,6 +11,11 @@
 //! its only caller: the module that owns the merge rules exposes
 //! [`crate::notify::llm::memory::delete_episodes`], and this layer owns the
 //! HTTP shape.
+//!
+//! The persona cards are a whole-record replace with a revision check, for the
+//! same reason the relays are: the panel edits a list, and merging two lists
+//! element-by-element has no obviously right answer when one tab deletes what
+//! the other renames.
 
 use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
@@ -136,6 +141,8 @@ pub(crate) async fn update_llm_relays(
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
         Err(RelayError::Refused(refusal)) => super::refused(refusal),
         Err(RelayError::Status(status, message)) => reply(status, None, message),
+        // `apply_relays` never names a field; a relay is the whole list.
+        Err(RelayError::Invalid(_, message)) => reply(StatusCode::BAD_REQUEST, None, message),
     }
 }
 
@@ -178,6 +185,8 @@ fn apply_relays(
 enum RelayError {
     Refused(Refusal),
     Status(StatusCode, String),
+    /// A 400 the panel can point at: `field` is the dotted path it must mark.
+    Invalid(&'static str, String),
 }
 
 /// Delete one group's episodes, or every group's when `local_id` is `None`.
@@ -272,8 +281,332 @@ fn landed(wanted: &[LlmProvider], got: &[LlmProvider]) -> bool {
             .all(|(want, got)| want.is_set() == got.is_set() && want.base_url == got.base_url)
 }
 
+/// The persona cards as the panel sees them, plus the shipped one it may copy
+/// but never edit.
+///
+/// The shipped card travels with the payload rather than being fetched when the
+/// operator presses 复制: it is the only reference to what "default" means, and
+/// a panel that shows an empty box next to a 复制 button would be lying about
+/// what it is about to copy.
+pub(super) fn personas_view(store: &crate::storage::Store) -> Value {
+    let (personas, revision) = match store::load_personas(store) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::debug!("LLM 助手：人格卡读取失败：{error}");
+            (store::Personas::default(), None)
+        }
+    };
+    json!({
+        "revision": revision.unwrap_or(0),
+        "default_id": personas.default_id.clone().unwrap_or_default(),
+        "cards": personas
+            .cards
+            .iter()
+            .map(|card| json!({
+                "id": card.id,
+                "name": card.name,
+                "content": card.content,
+                "updated_at": card.updated_at,
+            }))
+            .collect::<Vec<Value>>(),
+        "builtin": {
+            "name": BUILTIN_NAME,
+            "content": crate::notify::llm::prompt::DEFAULT_PERSONA,
+        },
+    })
+}
+
+/// What the shipped card is called in the panel. Not a translation of anything:
+/// the card itself is 大肥鱼, and 内置 says the operator cannot edit this copy.
+const BUILTIN_NAME: &str = "内置卡：大肥鱼";
+
+/// One card as submitted. `id` is empty for a card that does not exist yet;
+/// the store assigns those, see [`store::save_personas`].
+#[derive(Deserialize)]
+pub(crate) struct CardUpdate {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    content: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PersonasUpdate {
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    /// Empty means the shipped card.
+    #[serde(default)]
+    default_id: String,
+    #[serde(default)]
+    cards: Vec<CardUpdate>,
+}
+
+pub(crate) async fn update_llm_personas(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(update): Json<PersonasUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match apply_personas(&store, update) {
+        Ok(view) => reply(StatusCode::OK, Some(view), ""),
+        Err(RelayError::Refused(refusal)) => super::refused(refusal),
+        Err(RelayError::Status(status, message)) => reply(status, None, message),
+        Err(RelayError::Invalid(field, message)) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": field })),
+            message,
+        ),
+    }
+}
+
+/// The handler's body, minus the HTTP envelope.
+fn apply_personas(
+    store: &crate::storage::Store,
+    update: PersonasUpdate,
+) -> Result<Value, RelayError> {
+    use crate::notify::config::{LLM_CARD_CONTENT_MAX, LLM_CARD_NAME_MAX, LLM_MAX_CARDS};
+
+    if update.cards.len() > LLM_MAX_CARDS {
+        return Err(RelayError::Invalid(
+            "llm.personas.cards",
+            format!("人格卡最多 {LLM_MAX_CARDS} 张"),
+        ));
+    }
+    let mut cards = Vec::with_capacity(update.cards.len());
+    let mut seen: Vec<String> = Vec::new();
+    for (index, card) in update.cards.into_iter().enumerate() {
+        let name = card.name.trim().to_string();
+        if name.is_empty() {
+            return Err(RelayError::Invalid(
+                "llm.personas.cards",
+                format!("第 {} 张卡还没有名字", index + 1),
+            ));
+        }
+        if name.chars().count() > LLM_CARD_NAME_MAX {
+            return Err(RelayError::Invalid(
+                "llm.personas.cards",
+                format!("卡名最多 {LLM_CARD_NAME_MAX} 个字"),
+            ));
+        }
+        if card.content.chars().count() > LLM_CARD_CONTENT_MAX {
+            return Err(RelayError::Invalid(
+                "llm.personas.cards",
+                format!("「{name}」太长了，一张卡最多 {LLM_CARD_CONTENT_MAX} 字"),
+            ));
+        }
+        // An id that repeats is a client bug, and accepting it would make the
+        // panel's own handle ambiguous. Empty ids are fine: the store fills
+        // them in.
+        if !card.id.is_empty() {
+            if seen.contains(&card.id) {
+                return Err(RelayError::Invalid(
+                    "llm.personas.cards",
+                    "同一张卡出现了两次，请刷新后重试".to_string(),
+                ));
+            }
+            seen.push(card.id.clone());
+        }
+        cards.push(store::PersonaCard {
+            id: card.id,
+            name,
+            content: card.content,
+            updated_at: 0,
+        });
+    }
+    let default_id = update.default_id.trim().to_string();
+    if !default_id.is_empty() && !seen.contains(&default_id) {
+        return Err(RelayError::Invalid(
+            "llm.personas.default_id",
+            "默认卡不在列表里，请刷新后重新选择".to_string(),
+        ));
+    }
+    let personas = store::Personas {
+        default_id: (!default_id.is_empty()).then_some(default_id),
+        cards,
+    };
+    if let Err(error) = store::save_personas(
+        store,
+        &personas,
+        update.expected_revision,
+        "panel",
+        crate::storage::now(),
+    ) {
+        return Err(match store::revision_conflict(&error) {
+            Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
+            None => RelayError::Status(io_status(&error), error.to_string()),
+        });
+    }
+    // Read back rather than trusting the write: the panel adopts this view, and
+    // the ids the store just assigned are only knowable from here.
+    Ok(personas_view(store))
+}
+
 #[cfg(test)]
 mod tests {
+    fn card(id: &str, name: &str, content: &str) -> CardUpdate {
+        CardUpdate {
+            id: id.to_string(),
+            name: name.to_string(),
+            content: content.to_string(),
+        }
+    }
+
+    fn save(
+        store: &crate::storage::Store,
+        expected: Option<u64>,
+        default_id: &str,
+        cards: Vec<CardUpdate>,
+    ) -> Result<Value, RelayError> {
+        apply_personas(
+            store,
+            PersonasUpdate {
+                expected_revision: expected,
+                default_id: default_id.to_string(),
+                cards,
+            },
+        )
+    }
+
+    fn field(error: RelayError) -> (&'static str, String) {
+        match error {
+            RelayError::Invalid(field, message) => (field, message),
+            other => panic!("要的是 400，拿到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_card_is_given_an_id_and_the_view_reads_back_what_the_store_holds() {
+        let store = TestStore::new("llm-api-personas-new");
+        let view =
+            save(&store.1, None, "", vec![card("", "小鲸鱼", "你是小鲸鱼")]).expect("第一次保存");
+        assert_eq!(view["revision"], 1);
+        assert_eq!(view["cards"][0]["id"], "c1");
+        assert_eq!(view["cards"][0]["name"], "小鲸鱼");
+        assert_eq!(view["cards"][0]["content"], "你是小鲸鱼");
+        assert_eq!(view["default_id"], "");
+        // The shipped card travels with the payload so 复制 works offline of
+        // any other request, and it is never one of the operator's cards.
+        assert_eq!(view["builtin"]["name"], BUILTIN_NAME);
+        assert!(view["builtin"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("大肥鱼"));
+        assert_eq!(store::default_card(&store.1).unwrap(), "");
+    }
+
+    #[test]
+    fn the_chosen_card_is_what_the_reply_path_reads() {
+        let store = TestStore::new("llm-api-personas-default");
+        let view = save(&store.1, None, "", vec![card("", "甲", "第一张")]).unwrap();
+        let id = view["cards"][0]["id"].as_str().unwrap().to_string();
+        save(&store.1, None, &id, vec![card(&id, "甲", "第一张")]).unwrap();
+        assert_eq!(store::default_card(&store.1).unwrap(), "第一张");
+    }
+
+    #[test]
+    fn a_stale_revision_is_a_conflict_rather_than_a_silent_overwrite() {
+        let store = TestStore::new("llm-api-personas-conflict");
+        let view = save(&store.1, None, "", vec![card("", "甲", "第一张")]).unwrap();
+        let current = view["revision"].as_u64();
+        let error = save(
+            &store.1,
+            current.map(|_| 0),
+            "",
+            vec![card("", "乙", "第二张")],
+        )
+        .expect_err("旧版本号要拒绝");
+        match error {
+            RelayError::Refused(refusal) => {
+                assert_eq!(refusal.code(), "revision_conflict");
+                assert_eq!(refusal.data["current_revision"], 1);
+            }
+            other => panic!("要的是 409，拿到 {other:?}"),
+        }
+        // Nothing changed.
+        let (personas, _) = store::load_personas(&store.1).unwrap();
+        assert_eq!(personas.cards.len(), 1);
+        assert_eq!(personas.cards[0].name, "甲");
+    }
+
+    #[test]
+    fn a_nameless_card_is_refused_at_the_list_field() {
+        let store = TestStore::new("llm-api-personas-nameless");
+        let (path, message) = field(
+            save(&store.1, None, "", vec![card("", "   ", "内容")]).expect_err("空名字要拒绝"),
+        );
+        assert_eq!(path, "llm.personas.cards");
+        assert!(message.contains("名字"), "{message}");
+        // A refused save writes nothing at all.
+        assert_eq!(store::load_personas(&store.1).unwrap().0.cards.len(), 0);
+    }
+
+    #[test]
+    fn a_default_that_is_not_in_the_list_is_refused_at_its_own_field() {
+        let store = TestStore::new("llm-api-personas-default-field");
+        let (path, _) = field(
+            save(&store.1, None, "c9", vec![card("", "甲", "内容")])
+                .expect_err("不在列表里的默认卡"),
+        );
+        assert_eq!(path, "llm.personas.default_id");
+    }
+
+    #[test]
+    fn a_repeated_id_is_refused_instead_of_making_the_handle_ambiguous() {
+        let store = TestStore::new("llm-api-personas-dup");
+        let view = save(&store.1, None, "", vec![card("", "甲", "一")]).unwrap();
+        let id = view["cards"][0]["id"].as_str().unwrap().to_string();
+        let (path, _) = field(
+            save(
+                &store.1,
+                None,
+                "",
+                vec![card(&id, "甲", "一"), card(&id, "乙", "二")],
+            )
+            .expect_err("重复 id"),
+        );
+        assert_eq!(path, "llm.personas.cards");
+    }
+
+    #[test]
+    fn deleting_the_default_card_leaves_no_dangling_default() {
+        let store = TestStore::new("llm-api-personas-delete-default");
+        let view = save(&store.1, None, "", vec![card("", "甲", "第一张")]).unwrap();
+        let id = view["cards"][0]["id"].as_str().unwrap().to_string();
+        let view = save(&store.1, None, &id, vec![card(&id, "甲", "第一张")]).unwrap();
+        assert_eq!(view["default_id"], id);
+
+        // The panel deletes the card by simply not sending it again.
+        let view = save(&store.1, None, "", vec![]).unwrap();
+        assert_eq!(view["cards"].as_array().unwrap().len(), 0);
+        assert_eq!(view["default_id"], "");
+        assert_eq!(store::default_card(&store.1).unwrap(), "");
+    }
+
+    #[test]
+    fn a_card_too_long_or_too_numerous_is_refused_before_anything_is_written() {
+        let store = TestStore::new("llm-api-personas-limits");
+        let long = "字".repeat(crate::notify::config::LLM_CARD_CONTENT_MAX + 1);
+        let (path, _) =
+            field(save(&store.1, None, "", vec![card("", "甲", &long)]).expect_err("太长"));
+        assert_eq!(path, "llm.personas.cards");
+
+        let many: Vec<CardUpdate> = (0..=crate::notify::config::LLM_MAX_CARDS)
+            .map(|index| card("", &format!("卡{index}"), "内容"))
+            .collect();
+        let (path, _) = field(save(&store.1, None, "", many).expect_err("太多"));
+        assert_eq!(path, "llm.personas.cards");
+        assert_eq!(store::load_personas(&store.1).unwrap().0.cards.len(), 0);
+    }
+
     use super::*;
     use crate::notify::test_support::TestStore;
 
@@ -343,7 +676,9 @@ mod tests {
                 assert_eq!(refusal.code(), "revision_conflict");
                 assert_eq!(refusal.data["current_revision"], 1);
             }
-            RelayError::Status(..) => panic!("应当拒绝，而不是状态错误"),
+            RelayError::Status(..) | RelayError::Invalid(..) => {
+                panic!("应当拒绝，而不是状态错误")
+            }
         }
         let (stored, _) = store::load_llm_providers(&store.1).unwrap();
         assert_eq!(stored[0].base_url, "https://a.example.com");
@@ -378,7 +713,9 @@ mod tests {
                 assert_eq!(status, StatusCode::BAD_REQUEST);
                 assert!(message.contains("https"), "{message}");
             }
-            RelayError::Refused(_) => panic!("地址不合法应当是 400"),
+            RelayError::Refused(_) | RelayError::Invalid(_, _) => {
+                panic!("地址不合法应当是 400")
+            }
         }
         let (stored, _) = store::load_llm_providers(&store.1).unwrap();
         assert!(stored.is_empty());

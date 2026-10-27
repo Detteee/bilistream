@@ -2763,6 +2763,49 @@
                 </div>
               </section>
 
+              <section class="notify-section" aria-labelledby="notify-llm-persona-title">
+                <h3 class="subsection-title" id="notify-llm-persona-title">
+                  <span>人格卡</span>
+                  <span class="cluster-badge" id="notify-llm-persona-count" role="status">共 0 张</span>
+                </h3>
+                <p class="settings-help-text">人格卡决定 TA 怎么说话；不选就按内置的大肥鱼来。平台硬规则（一次 @ 只回一条、纯文本、不发链接）写在覆盖层里，卡里改不动它们。</p>
+
+                <div class="control-group">
+                  <label for="notify-llm-persona-default">默认人格卡</label>
+                  <div class="notify-llm-persona-default-row">
+                    <select id="notify-llm-persona-default" aria-describedby="notify-llm-persona-default-help"></select>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-save-default">保存默认卡</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-reload">重新读取</button>
+                  </div>
+                  <small class="settings-help-text" id="notify-llm-persona-default-help">选中只改本地草稿；点「保存默认卡」才提交。保存这张 / 设为默认 / 删除也会顺带提交当前选择。</small>
+                </div>
+
+                <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
+                <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自定义人格卡，默认用内置的大肥鱼。</p>
+
+                <div class="notify-llm-persona-editor">
+                  <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>
+                  <div class="control-group">
+                    <label for="notify-llm-persona-name">卡名</label>
+                    <input type="text" id="notify-llm-persona-name" placeholder="例如：群友 / 客服 / 捧哏" spellcheck="false">
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-llm-persona-content">人格说明</label>
+                    <textarea id="notify-llm-persona-content" rows="8" spellcheck="false" class="notify-mono" placeholder="用几句话说明 TA 的身份、语气和边界。" aria-describedby="notify-llm-persona-help"></textarea>
+                    <small class="settings-help-text" id="notify-llm-persona-help">最多 4096 个字符。平台硬规则不用写在这里，覆盖层会兜底。</small>
+                  </div>
+                  <div class="notify-llm-actions">
+                    <button type="button" class="btn-primary" id="notify-llm-persona-save">保存这张</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-cancel">取消编辑</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-new">新建人格卡</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-copy">复制内置卡</button>
+                    <p class="settings-help-text notify-llm-persona-dirty" id="notify-llm-persona-dirty" hidden>有未保存的改动</p>
+                  </div>
+                  <p class="settings-help-text" id="notify-llm-persona-result" role="status" aria-live="polite"></p>
+                  <small class="settings-help-text is-invalid" id="notify-llm-persona-error" role="alert" hidden></small>
+                </div>
+              </section>
+
               <section class="notify-section" aria-labelledby="notify-llm-pins-title">
                 <h3 class="subsection-title" id="notify-llm-pins-title">
                   <span>置顶</span>

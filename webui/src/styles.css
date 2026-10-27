@@ -4804,6 +4804,63 @@ html.light-theme .analytics {
   flex: 0 0 auto;
   color: var(--text-mute);
 }
+.notify-settings .notify-llm-persona-default-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-persona-default-row select {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+.notify-settings .notify-llm-persona-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-persona-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.notify-settings .notify-llm-persona-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-persona-meta {
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-persona-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+.notify-settings .notify-llm-persona-editor {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px dashed var(--line);
+}
+.notify-settings .notify-llm-persona-editor-title {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-sm);
+}
+.notify-settings .notify-llm-persona-editor textarea {
+  min-height: 8rem;
+  resize: vertical;
+}
+.notify-settings .notify-llm-persona-dirty {
+  margin: 0;
+  color: var(--warn);
+}
 .notify-settings .notify-group-row .notify-assistant-option {
   flex: 0 0 auto;
   width: auto;

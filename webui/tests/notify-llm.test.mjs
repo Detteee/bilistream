@@ -9,6 +9,7 @@ import test from 'node:test';
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
 const {
+  LLM_MAX_PERSONAS,
   LLM_MAX_PINS,
   LLM_PRESETS,
   LLM_SWITCHES,
@@ -22,10 +23,17 @@ const {
   memoryDeletePath,
   memoryGroups,
   parsePins,
+  personaCopyDraft,
+  personaErrorMessage,
+  personaTableAfterDelete,
+  personaViewFromResponse,
   pinStats,
   pinsProblem,
   relayPayload,
   renderLlmInto,
+  showPersonaError,
+  submitPersonaTable,
+  validatePersonaCards,
 } = await import('../src/js/notify-llm.js');
 
 class FakeElement {
@@ -126,6 +134,22 @@ function makeDocument() {
     memoryEmpty: 'notify-llm-memory-empty',
     memoryClear: 'notify-llm-memory-clear',
     memoryError: 'notify-llm-memory-error',
+    personaDefault: 'notify-llm-persona-default',
+    personaList: 'notify-llm-persona-list',
+    personaCount: 'notify-llm-persona-count',
+    personaEmpty: 'notify-llm-persona-empty',
+    personaEditorTitle: 'notify-llm-persona-editor-title',
+    personaName: 'notify-llm-persona-name',
+    personaContent: 'notify-llm-persona-content',
+    personaSave: 'notify-llm-persona-save',
+    personaCancel: 'notify-llm-persona-cancel',
+    personaNew: 'notify-llm-persona-new',
+    personaCopy: 'notify-llm-persona-copy',
+    personaSaveDefault: 'notify-llm-persona-save-default',
+    personaReload: 'notify-llm-persona-reload',
+    personaDirty: 'notify-llm-persona-dirty',
+    personaResult: 'notify-llm-persona-result',
+    personaError: 'notify-llm-persona-error',
   })) {
     doc.register(id);
   }
@@ -462,4 +486,210 @@ test('目录 payload 只保留后端认识的字段（不透传 base_url）', ()
   });
   assert.deepEqual(Object.keys(payload).sort(), ['auth', 'display_name', 'models', 'protocol', 'thinking_format']);
   assert.equal(JSON.stringify(payload).includes('secret.example'), false);
+});
+
+// ---------- 人格卡 ----------
+
+const PERSONAS = {
+  revision: 4,
+  default_id: '',
+  builtin: { name: '内置卡：大肥鱼', content: '内置人格正文' },
+  cards: [
+    { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
+    { id: 'c2', name: '客服', content: '简短、准确', updated_at: 0 },
+  ],
+};
+
+function personaData(personas = PERSONAS) {
+  return notifyData({ llm: { personas } });
+}
+
+test('内置卡恒为下拉首项；default_id 为空时选中它，命中时显示「默认」徽标', () => {
+  const empty = render(personaData({ ...PERSONAS, default_id: '' })).els;
+  const options = empty.personaDefault.children;
+  assert.equal(options.length, 3);
+  assert.equal(options[0].value, '');
+  assert.equal(options[0].textContent, '内置卡：大肥鱼');
+  assert.equal(options[0].selected, true);
+  assert.equal(empty.personaDefault.value, '');
+  assert.equal(empty.personaCount.textContent, '共 2 张');
+  assert.equal(empty.personaList.children.length, 2);
+
+  const picked = render(personaData({ ...PERSONAS, default_id: 'c1' })).els;
+  assert.equal(picked.personaDefault.value, 'c1');
+  assert.equal(picked.personaDefault.children[1].selected, true);
+  const first = picked.personaList.children[0];
+  const second = picked.personaList.children[1];
+  assert.equal(first.getAttribute('data-persona-id'), 'c1');
+  assert.ok(first.children.some(child => child.className.includes('notify-llm-persona-default-badge')));
+  assert.equal(second.children.some(child => child.className.includes('notify-llm-persona-default-badge')), false);
+  const actions = first.children[first.children.length - 1];
+  assert.deepEqual(actions.children.map(button => button.textContent), ['编辑', '设为默认', '删除']);
+});
+
+test('GET 还没有 personas 时回退内置卡，不崩也不显示空白下拉', () => {
+  const { els } = render(notifyData({ llm: {} }));
+  assert.equal(els.personaDefault.children.length, 1);
+  assert.equal(els.personaDefault.children[0].value, '');
+  assert.equal(els.personaDefault.children[0].textContent, '内置卡：大肥鱼');
+  assert.equal(els.personaCount.textContent, '共 0 张');
+  assert.equal(els.personaEmpty.hidden, false);
+});
+
+test('新建卡提交 id 为空串，已有卡 id 原样回传', async () => {
+  const calls = [];
+  const send = async (path, body) => {
+    calls.push({ path, body });
+    return {
+      success: true,
+      data: {
+        revision: 5,
+        default_id: '',
+        builtin: PERSONAS.builtin,
+        cards: [
+          { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
+          { id: 'c3', name: '新卡', content: '新正文', updated_at: 1700000001 },
+        ],
+      },
+    };
+  };
+  const saved = await submitPersonaTable(
+    { revision: 4, default_id: '', cards: PERSONAS.cards },
+    [
+      { id: 'c1', name: '群友', content: '像群友一样说话', updated_at: 1700000000 },
+      { id: '', name: ' 新卡 ', content: '新正文' },
+    ],
+    '',
+    send,
+  );
+  assert.equal(calls[0].path, '/api/notify/llm/personas');
+  assert.deepEqual(calls[0].body, {
+    expected_revision: 4,
+    default_id: '',
+    cards: [
+      { id: 'c1', name: '群友', content: '像群友一样说话' },
+      { id: '', name: '新卡', content: '新正文' },
+    ],
+  });
+  // 新卡 id 采用服务端回读值，而不是本地补一个。
+  assert.equal(saved.cards[1].id, 'c3');
+});
+
+test('删除默认卡时 body.default_id 变空，其余卡保持原顺序', async () => {
+  const personas = { revision: 2, default_id: 'c1', cards: PERSONAS.cards };
+  const next = personaTableAfterDelete(personas, 'c1');
+  assert.equal(next.default_id, '');
+  assert.deepEqual(next.cards.map(card => card.id), ['c2']);
+  // 删非默认卡时保留当前默认。
+  assert.equal(personaTableAfterDelete({ ...personas, default_id: 'c2' }, 'c1').default_id, 'c2');
+
+  const calls = [];
+  const send = async (path, body) => {
+    calls.push({ path, body });
+    return {
+      data: {
+        revision: 3,
+        default_id: '',
+        builtin: PERSONAS.builtin,
+        cards: [{ id: 'c2', name: '客服', content: '简短、准确' }],
+      },
+    };
+  };
+  await submitPersonaTable(personas, next.cards, next.default_id, send);
+  assert.equal(calls[0].body.default_id, '');
+  assert.equal(calls[0].body.cards.length, 1);
+  assert.equal(calls[0].body.cards[0].id, 'c2');
+});
+
+test('409 提示「另一个页签」，且不改本地 revision', async () => {
+  const personas = { revision: 7, default_id: '', cards: [] };
+  const conflict = { status: 409, body: { data: { code: 'revision_conflict', current_revision: 9 } } };
+  let caught;
+  try {
+    await submitPersonaTable(personas, [{ id: '', name: 'x', content: '' }], '', async () => { throw conflict; });
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(caught, conflict);
+  assert.equal(personas.revision, 7);
+  assert.match(personaErrorMessage(conflict), /另一个页签/);
+  assert.match(personaErrorMessage(conflict), /服务器版本 9/);
+
+  const { els } = render(personaData(personas));
+  showPersonaError(els, conflict);
+  assert.equal(els.personaError.hidden, false);
+  assert.match(els.personaError.textContent, /另一个页签/);
+});
+
+test('400 的 data.message 原样显示，不追加 data.field', () => {
+  const { els } = render(personaData());
+  const bad = {
+    status: 400,
+    body: {
+      success: false,
+      data: { code: 'invalid_field', field: 'llm.personas.cards' },
+      message: '人格卡最多 20 张',
+    },
+  };
+  showPersonaError(els, bad);
+  assert.equal(els.personaError.textContent, '人格卡最多 20 张');
+  assert.equal(els.personaError.hidden, false);
+  assert.equal(els.personaResult.textContent, '');
+  // 需求写的是 data.message；后端 reply() 把文案放在顶层 message，两条都兼容。
+  showPersonaError(els, {
+    status: 400,
+    body: { data: { field: 'llm.personas.default_id', message: '默认卡不在列表里' } },
+  });
+  assert.equal(els.personaError.textContent, '默认卡不在列表里');
+});
+
+test('复制内置卡只生成新卡草稿，不发起保存', () => {
+  assert.deepEqual(personaCopyDraft(PERSONAS), {
+    id: '',
+    name: '大肥鱼（副本）',
+    content: '内置人格正文',
+  });
+});
+
+test('人格卡客户端校验：张数、卡名、内容长度与默认卡归属', () => {
+  assert.deepEqual(validatePersonaCards([{ id: 'c1', name: '群友', content: '' }], 'c1'), []);
+  assert.match(validatePersonaCards([{ id: '', name: '  ', content: '' }], '')[0], /卡名不能为空/);
+  assert.match(validatePersonaCards([{ id: '', name: 'x'.repeat(41), content: '' }], '')[0], /40/);
+  assert.match(validatePersonaCards([{ id: '', name: 'x', content: 'y'.repeat(4097) }], '')[0], /4096/);
+  assert.match(validatePersonaCards([], 'c1').join(''), /默认卡不在列表里/);
+  const many = Array.from({ length: LLM_MAX_PERSONAS + 1 }, (_, i) => ({ id: `c${i}`, name: 'x', content: '' }));
+  assert.match(validatePersonaCards(many, '').join(''), /最多 20 张/);
+});
+
+test('人格卡响应兼容裸视图与 { data } 两种包法', () => {
+  const view = { revision: 1, default_id: 'c1', builtin: PERSONAS.builtin, cards: [PERSONAS.cards[0]] };
+  assert.equal(personaViewFromResponse(view).cards[0].id, 'c1');
+  assert.equal(personaViewFromResponse({ success: true, data: view }).cards[0].id, 'c1');
+  assert.equal(personaViewFromResponse({ success: true }), null);
+});
+
+test('index.html 有人格卡骨架与文案；删除/设为默认前会检查未保存改动', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  for (const id of [
+    'notify-llm-persona-default',
+    'notify-llm-persona-list',
+    'notify-llm-persona-count',
+    'notify-llm-persona-name',
+    'notify-llm-persona-content',
+    'notify-llm-persona-save',
+    'notify-llm-persona-cancel',
+    'notify-llm-persona-new',
+    'notify-llm-persona-copy',
+    'notify-llm-persona-error',
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `${id} 必须存在`);
+  }
+  assert.match(html, /人格卡决定 TA 怎么说话/);
+  assert.match(html, /官方硬规则|平台硬规则/);
+  assert.match(html, /覆盖层/);
+
+  const source = await readFile(new URL('../src/js/notify-llm.js', import.meta.url), 'utf8');
+  assert.match(source, /async function deletePersona[\s\S]{0,300}confirmPersonaDiscard\(\)/);
+  assert.match(source, /async function setDefaultPersona[\s\S]{0,300}confirmPersonaDiscard\(\)/);
+  assert.match(source, /submitPersonaTable\(view\.personas, cards, defaultId\)/);
 });

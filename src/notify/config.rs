@@ -319,6 +319,9 @@ pub const LLM_MAX_MODELS: usize = 8;
 pub const LLM_MAX_EFFORTS: usize = 8;
 pub const LLM_MAX_PINS: usize = 8;
 pub const LLM_MAX_PIN_BYTES: usize = 2048;
+pub const LLM_MAX_CARDS: usize = 20;
+pub const LLM_CARD_NAME_MAX: usize = 40;
+pub const LLM_CARD_CONTENT_MAX: usize = 4096;
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if llm.catalogs.len() > LLM_MAX_CATALOGS {

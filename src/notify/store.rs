@@ -1131,57 +1131,157 @@ pub fn save_state(store: &Store, state: &PersistedState) -> io::Result<u64> {
     store.write(STATE_RECORD, value)
 }
 
-/// The operator's own persona card. Plain text on purpose: it is not a secret,
+/// The operator's persona cards. Plain text on purpose: it is not a secret,
 /// and the panel has to echo it back for editing.
 pub const PERSONA_RECORD: &str = "notify-llm-persona";
 
-/// One card. An empty `card` means "use the one shipped with the binary", so
-/// clearing never has to write a copy of the default that would then drift.
+/// One card the operator wrote.
+///
+/// `id` is the handle the panel quotes back: it survives renames, so a save can
+/// tell "the card I edited" from "a different card that happens to be second
+/// in the list". New cards arrive without one and [`save_personas`] assigns it,
+/// because two tabs inventing ids independently would otherwise collide.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
-pub struct PersonaDoc {
-    pub revision: u64,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub updated_by: String,
+pub struct PersonaCard {
+    pub id: String,
+    pub name: String,
+    pub content: String,
+    /// When this card's text last changed. Bumped only on a real edit, so a
+    /// save that only reorders or renames does not make every card look new.
     pub updated_at: u64,
-    pub card: String,
 }
 
-/// The card to assemble with, plus the revision a save has to quote back.
+/// What a read returns and a save carries. `default_id: None` means the card
+/// shipped with the binary, which is why clearing never writes a copy of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Personas {
+    pub default_id: Option<String>,
+    pub cards: Vec<PersonaCard>,
+}
+
+/// The stored shape. Separate from [`Personas`] so the revision and the audit
+/// fields never have to be threaded through validation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+struct PersonaDoc {
+    revision: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    updated_by: String,
+    updated_at: u64,
+    /// `""` (or a card that no longer exists) reads back as "use the shipped
+    /// card", so deleting the default card needs no repair pass.
+    default_id: String,
+    cards: Vec<PersonaCard>,
+}
+
+impl PersonaDoc {
+    fn into_personas(self) -> Personas {
+        let present = |id: &str| self.cards.iter().any(|card| card.id == id);
+        let default_id =
+            (!self.default_id.is_empty() && present(&self.default_id)).then_some(self.default_id);
+        Personas {
+            default_id,
+            cards: self.cards,
+        }
+    }
+}
+
+/// The cards to assemble with, plus the revision a save has to quote back.
 /// `None` revision means the record has never existed.
-pub fn load_persona(store: &Store) -> io::Result<(String, Option<u64>)> {
+pub fn load_personas(store: &Store) -> io::Result<(Personas, Option<u64>)> {
     let Some(doc) = store.read(PERSONA_RECORD)? else {
-        return Ok((String::new(), None));
+        return Ok((Personas::default(), None));
     };
     let revision = doc.revision;
     let parsed: PersonaDoc = serde_json::from_value(doc.value)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?;
-    Ok((parsed.card, Some(revision)))
+    Ok((parsed.into_personas(), Some(revision)))
 }
 
-/// Replace the card. `expected` is the revision the panel loaded; a mismatch
-/// fails with `WouldBlock` so a second tab cannot silently win.
-pub fn save_persona(
+/// The text the next reply is assembled with, or `""` for "use the shipped
+/// card". Read on the reply path, so it must never fail the reply: the caller
+/// turns an error into the shipped card rather than silence.
+pub fn default_card(store: &Store) -> io::Result<String> {
+    let (personas, _) = load_personas(store)?;
+    let Some(id) = personas.default_id else {
+        return Ok(String::new());
+    };
+    Ok(personas
+        .cards
+        .into_iter()
+        .find(|card| card.id == id)
+        .map(|card| card.content)
+        .unwrap_or_default())
+}
+
+/// Replace the whole set. `expected` is the revision the panel loaded; a
+/// mismatch fails with `WouldBlock` so a second tab cannot silently win.
+pub fn save_personas(
     store: &Store,
-    card: &str,
+    personas: &Personas,
     expected: Option<u64>,
     writer: &str,
     at: u64,
 ) -> io::Result<u64> {
-    let card = card.to_string();
+    let mut cards = personas.cards.clone();
+    let default_id = personas.default_id.clone().unwrap_or_default();
     let writer = writer.to_string();
     store.transaction(move |tx| {
-        let current = tx.read(PERSONA_RECORD)?.map(|doc| doc.revision);
+        let previous = tx.read(PERSONA_RECORD)?;
+        let current = previous.as_ref().map(|doc| doc.revision);
         if let (Some(expected), Some(current)) = (expected, current) {
             if expected != current {
                 return Err(conflict("persona", current));
+            }
+        }
+        let before: Vec<PersonaCard> = previous
+            .map(|doc| serde_json::from_value::<PersonaDoc>(doc.value))
+            .transpose()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?
+            .map(|doc| doc.cards)
+            .unwrap_or_default();
+        // Hand out the ids first, against a snapshot of the ones already
+        // spoken for: `c1`, `c2`, … with the lowest free number, so a delete
+        // followed by a create reuses the hole instead of running away.
+        let mut taken: Vec<String> = cards
+            .iter()
+            .map(|card| card.id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        for card in cards.iter_mut() {
+            if !card.id.is_empty() {
+                continue;
+            }
+            let mut n = 1usize;
+            let id = loop {
+                let candidate = format!("c{n}");
+                if !taken.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            };
+            taken.push(id.clone());
+            card.id = id;
+            card.updated_at = at;
+        }
+        for card in cards.iter_mut() {
+            if card.updated_at == at {
+                continue;
+            }
+            match before.iter().find(|old| old.id == card.id) {
+                Some(old) if old.name == card.name && old.content == card.content => {
+                    card.updated_at = old.updated_at;
+                }
+                _ => card.updated_at = at,
             }
         }
         let doc = PersonaDoc {
             revision: current.unwrap_or(0).saturating_add(1),
             updated_by: writer,
             updated_at: at,
-            card,
+            default_id,
+            cards,
         };
         let value =
             serde_json::to_value(&doc).map_err(|_| io::Error::other("群助人人格卡无法保存"))?;
@@ -1538,24 +1638,64 @@ mod tests {
     }
 
     #[test]
-    fn a_persona_card_round_trips_and_an_empty_one_means_the_shipped_default() {
+    fn persona_cards_round_trip_and_an_absent_default_means_the_shipped_card() {
         let store = TempStore::new();
         let store = &store.1;
-        assert_eq!(load_persona(store).unwrap(), (String::new(), None));
+        assert_eq!(load_personas(store).unwrap(), (Personas::default(), None));
 
-        let revision = save_persona(store, "你是小鲸鱼", None, "node-a", 10).unwrap();
-        assert_eq!(
-            load_persona(store).unwrap(),
-            ("你是小鲸鱼".to_string(), Some(revision))
-        );
+        let personas = Personas {
+            default_id: None,
+            cards: vec![PersonaCard {
+                id: String::new(),
+                name: "小鲸鱼".to_string(),
+                content: "你是小鲸鱼".to_string(),
+                updated_at: 0,
+            }],
+        };
+        let revision = save_personas(store, &personas, None, "node-a", 10).unwrap();
+        // What the panel does next is adopt the read-back: the store owns the
+        // id, so the caller never has to invent one.
+        let (mut personas, read) = load_personas(store).unwrap();
+        assert_eq!(read, Some(revision));
+        assert_eq!(personas.cards[0].id, "c1");
+        assert_eq!(personas.cards[0].updated_at, 10);
+        // An unnamed default is the shipped card, not a copy of it.
+        assert_eq!(personas.default_id, None);
+        assert_eq!(default_card(store).unwrap(), "");
 
-        // Clearing writes an empty card rather than a copy of the default, so
-        // a later default-card edit still reaches this operator.
-        let cleared = save_persona(store, "", Some(revision), "node-a", 20).unwrap();
-        assert_eq!(load_persona(store).unwrap(), (String::new(), Some(cleared)));
+        personas.default_id = Some("c1".to_string());
+        let revision = save_personas(store, &personas, Some(revision), "node-a", 20).unwrap();
+        assert_eq!(default_card(store).unwrap(), "你是小鲸鱼");
+
+        // A rename touches the card; re-saving it unchanged does not.
+        let mut renamed = personas.clone();
+        renamed.cards[0].name = "小鲸鱼二号".to_string();
+        let revision = save_personas(store, &renamed, Some(revision), "node-a", 30).unwrap();
+        assert_eq!(load_personas(store).unwrap().0.cards[0].updated_at, 30);
+        let revision = save_personas(store, &renamed, Some(revision), "node-a", 35).unwrap();
+        assert_eq!(load_personas(store).unwrap().0.cards[0].updated_at, 30);
 
         // A stale revision is a conflict, not a silent overwrite.
-        let error = save_persona(store, "x", Some(revision), "node-b", 30).unwrap_err();
+        let error = save_personas(store, &renamed, Some(0), "node-b", 40).unwrap_err();
         assert_eq!(revision_conflict(&error).map(|c| c.record), Some("persona"));
+
+        // Deleting the default card falls back to the shipped one without a
+        // repair pass, and the freed id is reused by the next new card.
+        let mut pruned = renamed.clone();
+        pruned.cards.clear();
+        save_personas(store, &pruned, Some(revision), "node-a", 50).unwrap();
+        let (after, _) = load_personas(store).unwrap();
+        assert_eq!(after.default_id, None);
+        assert_eq!(default_card(store).unwrap(), "");
+
+        let mut fresh = after.clone();
+        fresh.cards.push(PersonaCard {
+            id: String::new(),
+            name: "新的".to_string(),
+            content: "你是刺猬".to_string(),
+            updated_at: 0,
+        });
+        save_personas(store, &fresh, None, "node-a", 60).unwrap();
+        assert_eq!(load_personas(store).unwrap().0.cards[0].id, "c1");
     }
 }

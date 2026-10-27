@@ -175,6 +175,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     view["llm"] = json!({
         "providers": llm_api::providers_view(&settings.llm_providers),
         "memory": llm_api::memory_view(store, &group_names),
+        "personas": llm_api::personas_view(store),
     });
     Ok(view)
 }
@@ -2484,6 +2485,14 @@ mod tests {
             json!({"index": 1, "set": false})
         );
         assert!(view["llm"]["memory"].as_array().unwrap().is_empty());
+        // The persona block is always present, even with no cards: the panel
+        // needs the shipped card it may copy and the revision it must quote.
+        assert_eq!(view["llm"]["personas"]["revision"], 0);
+        assert_eq!(view["llm"]["personas"]["cards"], json!([]));
+        assert!(view["llm"]["personas"]["builtin"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("大肥鱼"));
     }
 
     #[test]
