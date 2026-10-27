@@ -38,6 +38,11 @@ const FALLBACK_SIDE: u32 = 1024;
 const FALLBACK_QUALITY: u8 = 75;
 /// Decoding a 100-megapixel PNG is how a reply turns into an OOM.
 const MAX_PIXEL_SIDE: u32 = 16_384;
+/// The area that actually matters: a 16000×16000 picture is inside the side
+/// limit and still 1 GiB as RGBA. `Limits::max_alloc` does not cover the
+/// decoder's output buffer (image-rs#1052), so the only cheap guard is the
+/// pixel count from the header. 32 MP is 128 MB — one reply's whole budget.
+const MAX_PIXELS: u64 = 32_000_000;
 const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// Contact-sheet geometry: four frames in a 2×2 grid, white gutters.
 const THUMB: u32 = 256;
@@ -104,18 +109,27 @@ fn sniff(bytes: &[u8]) -> Option<Format> {
 /// download, or something too large to decode. The reply is text, as before.
 pub fn prepare(bytes: &[u8]) -> Option<Image> {
     let format = sniff(bytes)?;
+    // Header-only, before any decoder allocates: an animation frame is as big
+    // as the canvas, so this guard covers both paths.
+    let (width, height) = dimensions(bytes, format)?;
+    if too_large(width, height) {
+        return None;
+    }
     if format.animated() {
         if let Some(picture) = motion(bytes, format) {
             return Some(picture);
         }
     }
-    still(bytes, format)
+    still(bytes, format, width, height)
+}
+
+fn too_large(width: u32, height: u32) -> bool {
+    u64::from(width).saturating_mul(u64::from(height)) > MAX_PIXELS
 }
 
 /// One still image: passed through when already small, otherwise fitted and
 /// re-encoded until it fits the budget.
-fn still(bytes: &[u8], format: Format) -> Option<Image> {
-    let (width, height) = dimensions(bytes, format)?;
+fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image> {
     if width <= MAX_SIDE && height <= MAX_SIDE && bytes.len() <= PASS_BYTES {
         // A truncated download still has a valid header, and sending the
         // fragment would reach the model as a corrupt image. Decoding an image
@@ -449,6 +463,33 @@ mod tests {
         chunk.extend_from_slice(&crc.to_be_bytes());
         bytes.extend_from_slice(&chunk);
         assert!(prepare(&bytes).is_none());
+    }
+
+    #[test]
+    fn a_picture_inside_the_side_limit_is_still_refused_by_area() {
+        // 16000×16000 passes the 16 384 px side limit and would decode to a
+        // gigabyte; the area guard is what stops it.
+        assert!(too_large(MAX_PIXEL_SIDE, MAX_PIXEL_SIDE));
+        assert!(too_large(16_000, 16_000));
+        assert!(too_large(8_000, 5_000));
+        assert!(!too_large(8_000, 4_000));
+        assert!(!too_large(4_000, 3_000));
+        assert!(prepare(&png_with_size(16_000, 16_000)).is_none());
+    }
+
+    /// PNG signature plus an IHDR claiming `width`×`height`, nothing else.
+    fn png_with_size(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&13u32.to_be_bytes());
+        chunk.extend_from_slice(b"IHDR");
+        chunk.extend_from_slice(&width.to_be_bytes());
+        chunk.extend_from_slice(&height.to_be_bytes());
+        chunk.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        bytes.extend_from_slice(&chunk);
+        bytes
     }
 
     fn crc32(bytes: &[u8]) -> u32 {

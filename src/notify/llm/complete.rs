@@ -505,11 +505,24 @@ pub async fn fetch_image(http: &reqwest::Client, url: &str) -> Option<Image> {
         .await
         .ok()?;
     // Downscaling and re-encoding a phone photo costs a hundred milliseconds of
-    // CPU: not on the async thread, and not before we know there is an image.
-    tokio::task::spawn_blocking(move || super::picture::prepare(&bytes))
-        .await
-        .ok()
-        .flatten()
+    // CPU and, at the 32 MP ceiling, 128 MB of RGBA. Two replies arriving at
+    // once would double that, so the decode path is serialised across the
+    // process — it is the only place that allocates hundreds of megabytes.
+    let permit = pictures().acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let prepared = super::picture::prepare(&bytes);
+        drop(permit);
+        prepared
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// One decoding slot for the whole process, created on first use.
+fn pictures() -> &'static tokio::sync::Semaphore {
+    static SLOT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| tokio::sync::Semaphore::new(1))
 }
 
 /// Attachment URLs come from QQ, so they may carry a query string, but the host
