@@ -118,6 +118,22 @@ pub enum GatewayEvent {
         attachment: Option<Attachment>,
         at: u64,
     },
+    /// GROUP_MESSAGE_CREATE: any message in a group whose owner widened the
+    /// range (see the panel's 自动搭话 switch). Parsed, never answered here:
+    /// whether it is worth a reply is the orchestrator's decision.
+    GroupMessage {
+        openid: String,
+        msg_id: String,
+        /// Raw text, same rule as [`GatewayEvent::GroupAt`].
+        content: String,
+        /// `author.bot`: our own messages and other bots'. Dropped at the
+        /// worker's door, before any matching.
+        author_bot: bool,
+        /// `reply.id`, when this message quotes another one. A quote of our own
+        /// message is the second way to get a reply without an `@`.
+        reply_id: Option<String>,
+        at: u64,
+    },
 }
 
 impl std::fmt::Debug for GatewayEvent {
@@ -194,6 +210,24 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("msg_id", msg_id)
                 .field("content", &REDACTED)
                 .field("attachment", &attachment)
+                .field("at", at)
+                .finish(),
+            Self::GroupMessage {
+                openid: _,
+                msg_id,
+                content: _,
+                author_bot,
+                reply_id,
+                at,
+            } => f
+                .debug_struct("GroupMessage")
+                .field("group", &REDACTED)
+                .field("msg_id", msg_id)
+                .field("content", &REDACTED)
+                .field("author_bot", author_bot)
+                // A quoted id is an id, not a secret: it is already logged
+                // beside the message that answered it.
+                .field("reply_id", reply_id)
                 .field("at", at)
                 .finish(),
         }
@@ -273,6 +307,25 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             msg_id: text(data, "id")?,
             content: content_of(data),
             attachment: Attachment::first(data),
+            at: now,
+        }),
+        // Only delivered once the group's owner widens the message range. The
+        // parse is deliberately dumb: two flags, the text, and the quote.
+        "GROUP_MESSAGE_CREATE" => Some(GatewayEvent::GroupMessage {
+            openid: text(data, "group_openid")?,
+            msg_id: text(data, "id")?,
+            content: content_of(data),
+            author_bot: data
+                .get("author")
+                .and_then(|author| author.get("bot"))
+                .and_then(|bot| bot.as_bool())
+                .unwrap_or(false),
+            reply_id: data
+                .get("reply")
+                .and_then(|reply| reply.get("id"))
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
             at: now,
         }),
         _ => None,
@@ -821,6 +874,55 @@ mod tests {
             panic!("expected one GroupAt");
         };
         assert!(attachment.is_none());
+    }
+
+    #[test]
+    fn a_full_group_message_carries_its_flags_and_quote() {
+        let data = serde_json::json!({
+            "id": "g-msg-3",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": " 大肥鱼 在吗 ",
+            "author": {"id": "a1", "member_openid": "M1", "bot": false},
+            "reply": {"id": "bot-msg-7"},
+        });
+        let Some(GatewayEvent::GroupMessage {
+            openid,
+            msg_id,
+            content,
+            author_bot,
+            reply_id,
+            ..
+        }) = parse_dispatch("GROUP_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupMessage");
+        };
+        assert_eq!(openid, "G1A2B3C4D5E6F708192A3B4C5D6E7F80");
+        assert_eq!(msg_id, "g-msg-3");
+        assert_eq!(content, " 大肥鱼 在吗 ");
+        assert!(!author_bot);
+        assert_eq!(reply_id.as_deref(), Some("bot-msg-7"));
+    }
+
+    #[test]
+    fn a_full_group_message_without_author_or_reply_is_still_one() {
+        let data = serde_json::json!({
+            "id": "g-msg-4",
+            "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
+            "content": "hello",
+        });
+        let Some(GatewayEvent::GroupMessage {
+            author_bot,
+            reply_id,
+            ..
+        }) = parse_dispatch("GROUP_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupMessage");
+        };
+        assert!(
+            !author_bot,
+            "没有 author.bot 字段时按真人处理：缺一个标志不该连带把消息丢掉"
+        );
+        assert!(reply_id.is_none());
     }
 
     #[test]

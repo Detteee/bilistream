@@ -776,3 +776,215 @@ async fn a_private_reply_continues_the_passive_sequence() {
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0].1["msg_seq"], 2, "接着已用掉的那个号往后排");
 }
+
+/// Turn 自动搭话 on. Must run before the worker is built: the worker copies the
+/// config it was constructed with.
+fn switch_auto(store: &Store) {
+    let (mut cfg, revision) = store::load_config(store).unwrap();
+    cfg.llm.auto = true;
+    store::save_config(store, &cfg, revision).unwrap();
+}
+
+/// A routine message from the widened range: no `@` anywhere near it.
+fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
+    GatewayEvent::GroupMessage {
+        openid: GROUP.into(),
+        msg_id: msg_id.into(),
+        content: content.into(),
+        author_bot: false,
+        reply_id: None,
+        at,
+    }
+}
+
+#[test]
+fn name_aliases_survive_the_spaces_people_type() {
+    assert!(calls_bot("大肥鱼 在播啥"));
+    assert!(calls_bot("大 肥 鱼 在吗"), "中间加空格也是叫它");
+    assert!(calls_bot("问问肥鱼"));
+    assert!(calls_bot("助手小助手 你好"));
+    assert!(!calls_bot("今天天气不错"));
+    assert!(!calls_bot(""));
+}
+
+#[tokio::test]
+async fn a_name_hit_gets_one_reply_without_an_at() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("到十一点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(chat("大肥鱼 今天播到几点", "g-auto-1", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].0, GROUP);
+    assert_eq!(messages[0].1["content"], "到十一点");
+    assert_eq!(
+        messages[0].1["msg_id"], "g-auto-1",
+        "被动回复骑在触发它的那条消息上"
+    );
+    assert_eq!(relay.calls(), 1);
+}
+
+#[tokio::test]
+async fn the_auto_switch_is_off_by_default() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("到十一点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(chat("大肥鱼 今天播到几点", "g-auto-2", now))
+        .await;
+    settle().await;
+    assert!(mock.messages().is_empty(), "开关没开，群里不该出现任何字");
+    assert_eq!(relay.calls(), 0);
+}
+
+#[tokio::test]
+async fn our_own_messages_never_trigger_a_reply() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("到十一点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "g-auto-3".into(),
+            content: "大肥鱼 今天播到几点".into(),
+            author_bot: true,
+            reply_id: None,
+            at: now,
+        })
+        .await;
+    settle().await;
+    assert!(mock.messages().is_empty(), "自己说的话不能逗自己接话");
+    assert_eq!(relay.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_message_already_answered_as_an_at_is_not_answered_twice() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的")), (200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 大肥鱼 在吗", "g-dup-1", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    // The same message also arrives on the full stream.
+    worker
+        .handle_gateway_event(chat("大肥鱼 在吗", "g-dup-1", now + 1))
+        .await;
+    settle().await;
+    assert_eq!(mock.messages().len(), 1, "同一条消息只回一次");
+    assert_eq!(relay.calls(), 1);
+}
+
+#[tokio::test]
+async fn a_quote_of_our_own_reply_is_a_second_way_in() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的")), (200, answer("这个是片头曲"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("在吗", "g-quote-1", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    // The mock stamps every accepted send with id `msg-1`; a message quoting it
+    // is a reply to us without an `@`.
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "g-quote-2".into(),
+            content: "这句是啥意思".into(),
+            author_bot: false,
+            reply_id: Some("msg-1".into()),
+            at: now + 1,
+        })
+        .await;
+    let messages = wait_messages(&mock, 2).await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[1].1["msg_id"], "g-quote-2");
+    assert_eq!(relay.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_quote_of_someone_else_stays_silent() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupMessage {
+            openid: GROUP.into(),
+            msg_id: "g-quote-3".into(),
+            content: "同意楼上".into(),
+            author_bot: false,
+            reply_id: Some("someone-else".into()),
+            at: now,
+        })
+        .await;
+    settle().await;
+    assert!(mock.messages().is_empty());
+    assert_eq!(relay.calls(), 0);
+}
+
+#[tokio::test]
+async fn unasked_replies_cool_down() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的")), (200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(chat("大肥鱼 在吗", "g-cool-1", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    worker
+        .handle_gateway_event(chat("肥鱼 还在吗", "g-cool-2", now + 10))
+        .await;
+    settle().await;
+    assert_eq!(mock.messages().len(), 1, "四十五秒内的第二句被限流");
+    assert_eq!(relay.calls(), 1);
+}

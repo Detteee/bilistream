@@ -61,6 +61,17 @@ const KNOWLEDGE_CHARS: usize = 240;
 const EPISODES_PER_GROUP: usize = 40;
 const EPISODES_TOTAL: usize = 200;
 
+/// How many `@` message ids are remembered per scope. The same message can also
+/// arrive as a `GROUP_MESSAGE_CREATE`, and answering it twice is the one
+/// duplicate a group would actually notice.
+const ASKED_IDS: usize = 16;
+
+/// How many of our own group message ids are remembered per scope, so a later
+/// message that quotes one can be recognised as a reply to us. Eight is about
+/// one screenful of chat — further back the quote is no longer about this
+/// conversation.
+const BOT_IDS: usize = 8;
+
 /// Which conversation a turn belongs to. Groups are keyed by their local id so
 /// a group rename cannot split or merge a bucket; private chat is one bucket.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -116,6 +127,10 @@ pub(crate) struct Memory {
     running: u32,
     distill: HashMap<Scope, Clock>,
     channels: ChannelIndex,
+    /// Message ids already answered as an `@`, oldest first.
+    asked: HashMap<Scope, VecDeque<String>>,
+    /// Ids of our own group messages, oldest first.
+    said: HashMap<Scope, VecDeque<String>>,
 }
 
 impl Memory {
@@ -197,6 +212,26 @@ impl Memory {
             .iter()
             .map(|turn| (turn.user.clone(), turn.assistant.clone()))
             .collect()
+    }
+
+    /// Remember that `msg_id` was already answered as an `@`.
+    pub(crate) fn note_asked(&mut self, scope: Scope, msg_id: &str) {
+        push_id(&mut self.asked, scope, msg_id, ASKED_IDS);
+    }
+
+    /// Whether this message was already answered as an `@`.
+    pub(crate) fn was_asked(&self, scope: Scope, msg_id: &str) -> bool {
+        has_id(&self.asked, scope, msg_id)
+    }
+
+    /// Remember an id QQ gave one of our own group messages.
+    pub(crate) fn note_said(&mut self, scope: Scope, msg_id: &str) {
+        push_id(&mut self.said, scope, msg_id, BOT_IDS);
+    }
+
+    /// Whether `msg_id` is one of our own recent messages in this scope.
+    pub(crate) fn was_said(&self, scope: Scope, msg_id: &str) -> bool {
+        has_id(&self.said, scope, msg_id)
     }
 
     /// Keyword recall over the distilled episodes **of one conversation**.
@@ -565,6 +600,27 @@ pub(crate) fn lock(memory: &Mutex<Memory>) -> MutexGuard<'_, Memory> {
 
 fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+/// Append one message id to a per-scope ring, dropping the oldest past `cap`.
+/// An empty id is never stored: a missing id would then match every other
+/// missing id.
+fn push_id(rings: &mut HashMap<Scope, VecDeque<String>>, scope: Scope, id: &str, cap: usize) {
+    if id.is_empty() {
+        return;
+    }
+    let ring = rings.entry(scope).or_default();
+    ring.push_back(id.to_owned());
+    while ring.len() > cap {
+        ring.pop_front();
+    }
+}
+
+fn has_id(rings: &HashMap<Scope, VecDeque<String>>, scope: Scope, id: &str) -> bool {
+    !id.is_empty()
+        && rings
+            .get(&scope)
+            .is_some_and(|ring| ring.iter().any(|held| held == id))
 }
 
 struct Turn {

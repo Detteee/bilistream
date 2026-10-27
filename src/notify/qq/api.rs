@@ -177,6 +177,42 @@ pub async fn send_group_text(
     .await
 }
 
+/// [`send_group_text`], plus the id QQ gave the message it accepted.
+///
+/// The id is what a later message can quote, so it is the only handle that
+/// proves a reply was to us. `None` means QQ took the message but answered
+/// without an id: the reply still happened, the quote simply cannot be
+/// recognised.
+pub async fn send_group_text_tracked(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    message: &GroupMessage<'_>,
+) -> (ApiResult, Option<String>) {
+    let reply = post_group_reply(
+        http,
+        api_base,
+        token,
+        group_openid,
+        &group_text_body(message),
+    )
+    .await;
+    let id = reply
+        .result
+        .ok
+        .then(|| {
+            reply
+                .body
+                .get("id")
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten();
+    (reply.result, id)
+}
+
 pub async fn send_group_image(
     http: &reqwest::Client,
     api_base: &str,
@@ -202,14 +238,24 @@ async fn post_group(
     group_openid: &str,
     body: &serde_json::Value,
 ) -> ApiResult {
+    post_group_reply(http, api_base, token, group_openid, body)
+        .await
+        .result
+}
+
+async fn post_group_reply(
+    http: &reqwest::Client,
+    api_base: &str,
+    token: &AccessToken,
+    group_openid: &str,
+    body: &serde_json::Value,
+) -> ApiReply {
     let url = format!(
         "{}/v2/groups/{}/messages",
         api_base.trim_end_matches('/'),
         safe_segment(group_openid)
     );
-    post_api(http, url, token, body, &[group_openid], None)
-        .await
-        .result
+    post_api(http, url, token, body, &[group_openid], None).await
 }
 
 /// What `GET /v2/groups/{id}/info` reported. Only the name is used here;

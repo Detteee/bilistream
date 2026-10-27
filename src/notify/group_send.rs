@@ -730,11 +730,38 @@ pub(crate) async fn reply_passive(
     msg_id: &str,
     raw: &str,
 ) -> bool {
+    reply_passive_tracked(sender, group_openid, msg_id, raw)
+        .await
+        .sent
+}
+
+/// What one passive reply produced.
+pub(crate) struct Outcome {
+    /// QQ accepted the message.
+    pub sent: bool,
+    /// The id QQ gave it, when the response carried one. This is the only
+    /// handle that lets a later message be recognised as a quote of us.
+    pub id: Option<String>,
+}
+
+/// [`reply_passive`], plus the id QQ gave the message it accepted.
+pub(crate) async fn reply_passive_tracked(
+    sender: &Sender,
+    group_openid: &str,
+    msg_id: &str,
+    raw: &str,
+) -> Outcome {
     let Some(token) = token(sender).await else {
-        return false;
+        return Outcome {
+            sent: false,
+            id: None,
+        };
     };
     let Some(text) = passive_text(raw) else {
-        return false;
+        return Outcome {
+            sent: false,
+            id: None,
+        };
     };
     reply_group_text(sender, &token, group_openid, msg_id, &text).await
 }
@@ -752,8 +779,8 @@ async fn reply_group_text(
     group_openid: &str,
     msg_id: &str,
     content: &str,
-) -> bool {
-    let result = api::send_group_text(
+) -> Outcome {
+    let (result, id) = api::send_group_text_tracked(
         &sender.http,
         &sender.api_base,
         token,
@@ -773,7 +800,7 @@ async fn reply_group_text(
             result.code
         );
     }
-    ok
+    Outcome { sent: ok, id }
 }
 
 #[allow(clippy::too_many_arguments)]

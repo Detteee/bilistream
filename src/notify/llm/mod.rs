@@ -291,6 +291,27 @@ mod tests {
     }
 }
 
+/// Which way this reply got started. Decided by the worker before the model
+/// sees anything, so it is a fact about the event, not a hint the model may
+/// reinterpret.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Trigger {
+    /// Someone `@`-ed the bot: the only trigger QQ's passive API needs.
+    Mention,
+    /// The message quotes one of our own recent messages.
+    ReplyToBot,
+    /// The text contains one of [`super::worker::BOT_ALIASES`].
+    NameHit,
+}
+
+impl Trigger {
+    /// Whether this turn is the bot joining a conversation it was not addressed
+    /// in. Those replies get a tighter budget: the group did not ask for them.
+    pub(crate) fn unasked(self) -> bool {
+        !matches!(self, Self::Mention)
+    }
+}
+
 /// Everything one reply needs, resolved by the worker before it spawns.
 ///
 /// The worker owns every decision that reads shared state (roster tick, ready,
@@ -318,6 +339,9 @@ pub(crate) struct Job {
     /// already answered commands in the same window.
     pub(crate) msg_seq: u32,
     pub(crate) user_text: String,
+    /// Why the bot is answering. Only shapes the prompt: whether to answer at
+    /// all was already decided.
+    pub(crate) trigger: Trigger,
     /// QQ attachment URL. Fetched only when a vision model is planned, and
     /// never handed to the relay as a URL.
     pub(crate) image_url: Option<String>,
@@ -364,6 +388,7 @@ pub(crate) async fn run(job: Job) {
         knowledge: &knowledge,
         stickers: &job.stickers,
         vision,
+        unasked: job.trigger.unasked(),
     };
 
     let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
@@ -379,13 +404,22 @@ pub(crate) async fn run(job: Job) {
             return;
         }
     };
-    if !send(&job, &text).await {
+    let outcome = send(&job, &text).await;
+    if !outcome.sent {
         // The relay answered but QQ refused the message: the group never saw
         // this turn, so remembering it would teach the next reply from a reply
         // that never happened.
         return;
     }
-    memory::lock(&job.memory).remember(scope, &job.user_text, &text, job.now);
+    {
+        let mut memory = memory::lock(&job.memory);
+        memory.remember(scope, &job.user_text, &text, job.now);
+        // Keep the id QQ gave us so a later message quoting it can be answered
+        // without an `@`. A missing id costs only that trigger.
+        if let (Some(id), memory::Scope::Group(_)) = (outcome.id.as_deref(), scope) {
+            memory.note_said(scope, id);
+        }
+    }
     // Private chat keeps the short-term ring and nothing more: what the admin
     // says one-to-one is not material for a group's episodes, and a distilled
     // fact could only ever surface in a group that never heard it.
@@ -401,14 +435,21 @@ pub(crate) async fn run(job: Job) {
 /// other bucket answers in its group. Sending a `Direct` reply to a group (or
 /// the reverse) would look like a delivery in the logs and reach nobody, so the
 /// channel is derived from the scope rather than passed in beside it.
-async fn send(job: &Job, text: &str) -> bool {
+async fn send(job: &Job, text: &str) -> group_send::Outcome {
     match job.scope {
-        memory::Scope::Direct => {
-            group_send::reply_c2c_passive(&job.sender, &job.openid, &job.msg_id, job.msg_seq, text)
-                .await
-        }
+        memory::Scope::Direct => group_send::Outcome {
+            sent: group_send::reply_c2c_passive(
+                &job.sender,
+                &job.openid,
+                &job.msg_id,
+                job.msg_seq,
+                text,
+            )
+            .await,
+            id: None,
+        },
         memory::Scope::Group(_) => {
-            group_send::reply_passive(&job.sender, &job.openid, &job.msg_id, text).await
+            group_send::reply_passive_tracked(&job.sender, &job.openid, &job.msg_id, text).await
         }
     }
 }

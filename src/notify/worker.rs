@@ -70,6 +70,15 @@ const LLM_AT_PER_HOUR: u32 = 20;
 /// there is only one of them, so the hourly cap is the real guard.
 const LLM_DIRECT_MIN_SECS: u64 = 5;
 const LLM_DIRECT_PER_HOUR: u32 = 60;
+/// Unasked replies (the bot's name came up, or someone quoted it): one per 45 s
+/// and at most 10 an hour per group. Deliberately the tightest of the three —
+/// a group that did not address the bot hears from it at most once a minute.
+const LLM_AUTO_MIN_SECS: u64 = 45;
+const LLM_AUTO_PER_HOUR: u32 = 10;
+/// What counts as calling the bot by name. Compared after whitespace is removed
+/// (so 「大 肥 鱼」 still matches) and ASCII is lowercased (for the day an alias
+/// grows letters).
+const BOT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -93,6 +102,22 @@ fn live_cover_url(batch: &[OutItem]) -> Option<&str> {
 /// `查询` / `/查询` / `%查询`, whitespace and leftover `<@…>` tags ignored.
 fn is_group_query(content: &str) -> bool {
     commands::parse_query(content)
+}
+
+/// Does this text call the bot by name?
+///
+/// Whitespace is removed before comparing so a spaced-out 「大 肥 鱼」 still
+/// counts; ASCII is lowercased for aliases that contain letters. The aliases
+/// are a constant, not a setting: a name an admin could edit into 「的」 would
+/// answer every message in every group.
+fn calls_bot(content: &str) -> bool {
+    let mut squeezed = String::with_capacity(content.len());
+    for ch in content.chars() {
+        if !ch.is_whitespace() {
+            squeezed.extend(ch.to_lowercase());
+        }
+    }
+    BOT_ALIASES.iter().any(|alias| squeezed.contains(alias))
 }
 
 /// 系统日志 pair for the private `X 开播了` notice. Group fan-out logs in
@@ -372,6 +397,10 @@ pub struct Worker {
     /// Admin private chat, its own budget: talking to the bot in DMs must not
     /// spend the rate limit of a group nor be spent by one.
     llm_direct: Budget,
+    /// Unasked replies, per group and on their own budget: the full-message
+    /// stream can be busy, so a slow group must not be starved by a chatty one
+    /// and one chatty group must not starve itself.
+    llm_auto: HashMap<String, Budget>,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
@@ -650,6 +679,7 @@ impl Worker {
             group_queries: HashMap::new(),
             llm_queries: HashMap::new(),
             llm_direct: Budget::default(),
+            llm_auto: HashMap::new(),
             llm_providers: Vec::new(),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::llm::memory::Memory::new(),
@@ -1957,6 +1987,10 @@ impl Worker {
         if routes.is_empty() {
             return;
         }
+        // Remember the id before the job runs: the same message also arrives
+        // as a `GROUP_MESSAGE_CREATE`, and the auto path must not answer it a
+        // second time.
+        super::llm::memory::lock(&self.llm_memory).note_asked(scope, msg_id);
         let job = super::llm::Job {
             sender,
             http: self.llm_http.clone(),
@@ -1969,6 +2003,7 @@ impl Worker {
             msg_id: msg_id.to_string(),
             msg_seq: 1,
             user_text: content.to_string(),
+            trigger: super::llm::Trigger::Mention,
             image_url,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
@@ -2038,11 +2073,106 @@ impl Worker {
             msg_id: msg_id.to_string(),
             msg_seq,
             user_text: content.to_string(),
+            // Private chat is someone talking to the bot directly: as
+            // addressed as an `@`, so it keeps the full-length budget.
+            trigger: super::llm::Trigger::Mention,
             image_url: None,
             pins: self.cfg.llm.pins.clone(),
             // Private chat builds no episodes; `run` also refuses to distil a
             // non-group scope, so this switch only saves the work.
             episodic: false,
+            knowledge: self.cfg.llm.knowledge,
+            stickers: Vec::new(),
+            now,
+        };
+        tokio::spawn(super::llm::run(job));
+    }
+
+    /// A message in a group whose owner widened the message range.
+    ///
+    /// The bot was not addressed, so everything here is stricter than the `@`
+    /// path: silence is the default, and only two deterministic claims get
+    /// through — its name in the text, or a quote of something it said.
+    ///
+    /// Only text is used. A full message may carry pictures too, but nobody
+    /// addressed the bot, and fetching images for those would be the most
+    /// expensive way to be wrong.
+    fn answer_group_message(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        author_bot: bool,
+        reply_id: Option<&str>,
+        now: u64,
+    ) {
+        if author_bot {
+            return;
+        }
+        // The switch first, before any matching: a busy group sends this event
+        // dozens of times a second and none of those lines should cost a scan.
+        if !self.cfg.llm.auto {
+            return;
+        }
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        let scope = super::llm::memory::Scope::Group(local_id);
+        let trigger = {
+            let memory = super::llm::memory::lock(&self.llm_memory);
+            if memory.was_asked(scope, msg_id) {
+                // The same message already arrived as an `@` and was answered
+                // there; answering twice is the one duplicate people notice.
+                return;
+            }
+            if reply_id.is_some_and(|id| memory.was_said(scope, id)) {
+                super::llm::Trigger::ReplyToBot
+            } else if calls_bot(content) {
+                super::llm::Trigger::NameHit
+            } else {
+                return;
+            }
+        };
+        if !super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            return;
+        }
+        // Its own budget: once every 45 s and ten an hour, so a group that did
+        // not address the bot hears from it rarely whatever the chatter.
+        if !self.llm_auto.entry(openid.to_string()).or_default().allow(
+            now,
+            LLM_AUTO_MIN_SECS,
+            LLM_AUTO_PER_HOUR,
+        ) {
+            tracing::debug!("QQ 群助手自动搭话过于频繁，已忽略");
+            return;
+        }
+        let Some(lease) = super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
+            return;
+        };
+        let Some(sender) = self.group_sender() else {
+            return;
+        };
+        let routes = super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        if routes.is_empty() {
+            return;
+        }
+        let job = super::llm::Job {
+            sender,
+            http: self.llm_http.clone(),
+            routes,
+            store: Arc::clone(&self.store),
+            memory: Arc::clone(&self.llm_memory),
+            lease,
+            scope,
+            openid: openid.to_string(),
+            msg_id: msg_id.to_string(),
+            msg_seq: 1,
+            user_text: content.to_string(),
+            trigger,
+            image_url: None,
+            pins: self.cfg.llm.pins.clone(),
+            episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
             stickers: Vec::new(),
             now,
@@ -2388,6 +2518,23 @@ impl Worker {
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
                 self.answer_group_at(&openid, &msg_id, &content, attachment.as_ref(), at);
+            }
+            GatewayEvent::GroupMessage {
+                openid,
+                msg_id,
+                content,
+                author_bot,
+                reply_id,
+                at,
+            } => {
+                self.answer_group_message(
+                    &openid,
+                    &msg_id,
+                    &content,
+                    author_bot,
+                    reply_id.as_deref(),
+                    at,
+                );
             }
             GatewayEvent::FriendAdd {
                 openid,

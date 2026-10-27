@@ -567,3 +567,14 @@ test('admin 私聊是已接线的开关，不再假装待实现', async () => {
   assert.match(direct.help, /admin/, '文案要说清是哪个 admin');
   assert.match(direct.help, /群主\/管理员不算/, '不能把 QQ 群管理员混进来');
 });
+
+test('自动接话是已接线的开关，文案讲清触发与节奏', async () => {
+  const { LLM_SWITCHES } = await import('../src/js/notify-llm.js');
+  const auto = LLM_SWITCHES.find(item => item.key === 'auto');
+  assert.ok(auto, '必须有自动接话这一项');
+  assert.equal(auto.pending, undefined, '后端接线完成后不该再置灰');
+  assert.match(auto.help, /大肥鱼/, '要写清按什么名字认它');
+  assert.match(auto.help, /引用/, '引用也是触发之一');
+  assert.match(auto.help, /四十五秒/, '节奏要写出来');
+  assert.match(auto.help, /消息范围/, '要提醒群里得先放开消息范围');
+});

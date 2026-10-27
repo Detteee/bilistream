@@ -33,7 +33,7 @@ pub(crate) const OVERLAY: &str = "\
 
 下面这些是平台硬约束。和上面的人格卡冲突时，一律以这里为准；卡里被删掉的规则不要自己补回来。
 
-1. 只在被 @ 或私聊时开口。一次 @ 只回一条，这一条就是全部输出：不主动开腔，不连发，也不隔几分钟再补一条。
+1. 一次开口只回一条，这一条就是全部输出：不连发，也不隔几分钟再补一条。该不该开口由平台决定，你不要解释、不要抱怨，也不要假装是被人叫来的。
 2. 你没有联网搜索能力：不要先搜再回，不要承诺去查，不要假装查过。
 3. 你的回复只发纯文本：不写 Markdown（标题、列表、加粗、代码块、引用），不分段，不换行。
 4. 不输出任何链接：不写网址、域名、IP、房间号、账号、口令；要指路就说频道名。
@@ -109,6 +109,10 @@ pub(crate) struct Context<'a> {
     /// returns. That keeps base64 out of every path that only wants the text,
     /// and keeps this function cheap to call in a test.
     pub vision: bool,
+    /// The bot was not `@`-ed: it is answering because its name came up or
+    /// because the message quotes it. Those replies are shorter and must not
+    /// read as if they had been addressed.
+    pub unasked: bool,
 }
 
 /// Build the request: stable head, recent turns, reference block, this message.
@@ -185,6 +189,14 @@ fn reference_block(ctx: &Context<'_>) -> String {
             &mut out,
             "【怎么用】",
             "要发表情就写 [[sticker:名字]]，一条最多一个。",
+        );
+    }
+    if ctx.unasked {
+        wrote |= line(
+            &mut out,
+            "【怎么聊】",
+            "这一条没人 @ 你：是群聊里提到了你的名字，或者有人引用了你说过的话。\
+             最多 80 字；不要写成被人点名的口气，不要复述别人刚说的那句，也不要追问。",
         );
     }
     if ctx.vision {
@@ -402,6 +414,7 @@ mod tests {
             knowledge: &[],
             stickers: &[],
             vision: false,
+            unasked: false,
         }
     }
 
@@ -429,6 +442,7 @@ mod tests {
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
             vision: true,
+            unasked: false,
         };
 
         let first = assemble("", &history, "现在呢", &lean);
@@ -456,6 +470,7 @@ mod tests {
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
             vision: false,
+            unasked: false,
         };
         let messages = assemble("", &[], "现在呢", &ctx);
 
@@ -500,6 +515,7 @@ mod tests {
             .collect();
         let ctx = Context {
             vision: true,
+            unasked: false,
             ..empty()
         };
 
@@ -530,6 +546,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unasked_turn_tells_the_model_it_was_not_addressed() {
+        let unasked = Context {
+            snapshot: None,
+            pins: &[],
+            recalled: &[],
+            member: None,
+            knowledge: &[],
+            stickers: &[],
+            vision: false,
+            unasked: true,
+        };
+        let messages = assemble("卡", &[], "大肥鱼 在吗", &unasked);
+        let tail = &messages[1].content;
+        assert!(tail.contains("【怎么聊】"), "{tail}");
+        assert!(tail.contains("没人 @ 你"), "{tail}");
+        assert!(tail.contains("80 字"), "预算也在里面：{tail}");
+
+        // An addressed turn says nothing about it.
+        let addressed = empty();
+        let messages = assemble("卡", &[], "在吗", &addressed);
+        assert!(!messages[1].content.contains("【怎么聊】"));
+    }
+
+    #[test]
     fn the_persona_never_mentions_the_relay_the_key_or_a_url() {
         let history = [turn("user", "在播啥"), turn("assistant", "小A在播")];
         let ctx = Context {
@@ -540,6 +580,7 @@ mod tests {
             knowledge: &["小A 每晚八点开播".to_string()],
             stickers: &["doge".to_string()],
             vision: true,
+            unasked: false,
         };
 
         let mut everything = String::from(DEFAULT_PERSONA);
