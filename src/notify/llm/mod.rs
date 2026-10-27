@@ -23,6 +23,7 @@ pub(crate) mod prompt;
 use std::sync::{Arc, Mutex};
 
 use crate::notify::config::LlmConfig;
+use crate::notify::format;
 use crate::notify::group_send;
 use crate::notify::outbound;
 use crate::notify::stickers;
@@ -513,9 +514,52 @@ pub(crate) async fn run(job: Job) {
 /// the reverse) would look like a delivery in the logs and reach nobody, so the
 /// channel is derived from the scope rather than passed in beside it.
 async fn send(job: &Job, text: &str) -> group_send::Outcome {
-    let outcome = match (job.scope, &job.reply) {
+    // Long answers go out in pieces, one reply each: a single passive message
+    // carries far less than a model can write, and truncating it loses the
+    // point of the answer. `reply_for` stops at the window's budget.
+    let parts = format::chunk(text, format::CHUNK_CHARS);
+    let mut outcome = group_send::Outcome::refused(None, 0);
+    for (index, part) in parts.iter().enumerate() {
+        let Some(reply) = reply_for(job, index) else {
+            break;
+        };
+        let step = send_one(job, &reply, part).await;
+        if !step.sent {
+            job.observe(&step);
+            return step;
+        }
+        outcome = step;
+    }
+    outcome
+}
+
+/// The reply a chunk goes out on. Every chunk needs its own number: QQ counts
+/// each one against the same inbound message, and the window lends four.
+fn reply_for(job: &Job, index: usize) -> Option<outbound::Reply> {
+    if index == 0 {
+        return Some(job.reply.clone());
+    }
+    let outbound::Reply::Passive(ticket) = &job.reply else {
+        return Some(outbound::Reply::Active);
+    };
+    let chat = match job.scope {
+        memory::Scope::Direct => outbound::Chat::C2c,
+        memory::Scope::Group(_) => outbound::Chat::Group,
+    };
+    let mut gate = job
+        .gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gate.admit_passive(job.now, chat, &job.openid, Some(&ticket.msg_id))
+        .ok()
+        .map(outbound::Reply::Passive)
+}
+
+async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send::Outcome {
+    const LIMIT: usize = format::CHUNK_CHARS;
+    match (job.scope, reply) {
         (_, outbound::Reply::Active) => {
-            group_send::reply_active(&job.sender, &job.openid, text).await
+            group_send::reply_active(&job.sender, &job.openid, LIMIT, text).await
         }
         (memory::Scope::Direct, outbound::Reply::Passive(ticket)) => group_send::Outcome::bare(
             group_send::reply_c2c_passive(
@@ -523,6 +567,7 @@ async fn send(job: &Job, text: &str) -> group_send::Outcome {
                 &job.openid,
                 &ticket.msg_id,
                 ticket.seq,
+                LIMIT,
                 text,
             )
             .await,
@@ -533,13 +578,12 @@ async fn send(job: &Job, text: &str) -> group_send::Outcome {
                 &job.openid,
                 &ticket.msg_id,
                 ticket.seq,
+                LIMIT,
                 text,
             )
             .await
         }
-    };
-    job.observe(&outcome);
-    outcome
+    }
 }
 
 impl Job {

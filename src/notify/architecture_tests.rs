@@ -138,6 +138,7 @@ fn every_platform_number_has_one_home() {
         ("outbound.rs", "TARGET_CACHE"),
         ("outbound.rs", "ACTIVE_DAILY_MAX"),
         ("group_send.rs", "GROUP_SEND_GAP_SECS"),
+        ("format.rs", "CHUNK_CHARS"),
     ];
     let all = sources();
     for (home, name) in homes {

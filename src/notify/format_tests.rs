@@ -463,3 +463,102 @@ fn delinking_does_not_hide_stream_or_proxy_credentials_from_redaction() {
         assert_eq!(text.lines().count(), 1);
     }
 }
+
+// ---- chunk: splitting an answer over several passive replies ----
+
+fn body(lines: usize, per_line: usize) -> String {
+    (0..lines)
+        .map(|index| format!("第 {index} 行 {}", "话".repeat(per_line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn no_chunk_exceeds_the_limit() {
+    let text = body(30, 60);
+    let chunks = chunk(&text, 500);
+    assert!(chunks.len() > 1, "长文应该被切开");
+    for piece in &chunks {
+        assert!(
+            piece.chars().count() <= 500,
+            "有一段 {} 字，超过了上限",
+            piece.chars().count()
+        );
+    }
+}
+
+#[test]
+fn every_line_survives_in_order() {
+    let text = body(20, 40);
+    let chunks = chunk(&text, 300);
+    let before: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let after: Vec<&str> = chunks
+        .iter()
+        .flat_map(|piece| piece.lines())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(before, after, "切块不能丢行也不能换序");
+}
+
+#[test]
+fn a_code_block_is_never_cut_open() {
+    let text = format!(
+        "说明\n```js\n{}\n```\n结尾",
+        format!("{}\n", "x();").repeat(40)
+    );
+    let chunks = chunk(&text, 400);
+    for piece in &chunks {
+        assert_eq!(
+            piece.matches("```").count() % 2,
+            0,
+            "代码围栏在段内没有配对：{}",
+            piece.lines().next().unwrap_or("")
+        );
+    }
+}
+
+#[test]
+fn a_table_run_stays_together() {
+    let rows: Vec<String> = (0..12).map(|index| format!("| {index} | 值 |")).collect();
+    let text = format!("前\n{}\n后", rows.join("\n"));
+    let chunks = chunk(&text, 200);
+    assert!(
+        chunks.iter().any(|piece| piece.matches('|').count() >= 2),
+        "表格被切没了"
+    );
+    let holder = chunks
+        .iter()
+        .find(|piece| piece.contains("| 0 | 值 |"))
+        .expect("表格没落在任何一块里");
+    for index in 0..12 {
+        assert!(
+            holder.contains(&format!("| {index} | 值 |")),
+            "第 {index} 行表格被切到别的块了"
+        );
+    }
+    let split: Vec<&String> = chunks
+        .iter()
+        .filter(|piece| piece.contains("| 值 |") && !std::ptr::eq(*piece, holder))
+        .collect();
+    assert!(split.is_empty(), "表格被切成了两块：{split:?}");
+}
+
+#[test]
+fn a_single_long_line_is_hard_split() {
+    let text = "话".repeat(2_500);
+    let chunks = chunk(&text, 1_000);
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks.iter().all(|piece| piece.chars().count() <= 1_000));
+    assert_eq!(chunks.concat(), text);
+}
+
+#[test]
+fn blank_lines_never_become_a_chunk() {
+    let text = format!("{}\n\n\n{}", "甲".repeat(900), "乙".repeat(900));
+    let chunks = chunk(&text, 1_000);
+    assert!(chunks.iter().all(|piece| !piece.trim().is_empty()));
+    assert_eq!(chunks.len(), 2);
+}

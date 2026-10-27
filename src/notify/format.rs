@@ -559,6 +559,142 @@ fn decorate_tail(lines: Vec<String>, markdown: bool) -> Vec<String> {
 }
 
 /** Cut `text` to at most `max` characters, ending in `…` when it was longer. */
+/// How much of one answer a single passive reply carries.
+///
+/// A message lends at most four replies (`outbound::PASSIVE_MAX`), so this is
+/// a quarter of the longest answer worth sending. It also stays under what QQ
+/// accepts in one group message with room for its own escaping.
+pub const CHUNK_CHARS: usize = 1200;
+
+/// Split an answer into pieces that each fit `limit` characters.
+///
+/// Boundaries are line boundaries, and two things are never cut: a fenced code
+/// block and a run of table rows. Only a single line longer than `limit` is
+/// split mid-line, because that is the one case with no boundary to use.
+pub fn chunk(text: &str, limit: usize) -> Vec<String> {
+    let limit = limit.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for block in blocks(text) {
+        if block.trim().is_empty() {
+            // A blank line is the preferred break: remember it, and let the
+            // next block decide whether it still fits.
+            if !current.is_empty() && !current.ends_with('\n') {
+                current.push('\n');
+            }
+            continue;
+        }
+        let block = block.trim_end_matches(['\n', ' ']);
+        let width = block.chars().count();
+        let joined = if current.trim().is_empty() {
+            width
+        } else {
+            current.chars().count() + 1 + width
+        };
+        if joined > limit && !current.trim().is_empty() {
+            flush(&mut current, &mut chunks);
+        }
+        if width > limit {
+            for piece in split_line(block, limit) {
+                flush(&mut current, &mut chunks);
+                chunks.push(piece);
+            }
+            continue;
+        }
+        if !current.trim().is_empty() {
+            current.push('\n');
+        }
+        current.push_str(block);
+    }
+    flush(&mut current, &mut chunks);
+    chunks
+}
+
+fn flush(current: &mut String, chunks: &mut Vec<String>) {
+    let text = current.trim_end_matches(['\n', ' ', '\t']);
+    if !text.trim().is_empty() {
+        chunks.push(text.to_string());
+    }
+    current.clear();
+}
+
+fn split_line(line: &str, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut piece = String::new();
+    for ch in line.chars() {
+        if piece.chars().count() == limit {
+            out.push(piece);
+            piece = String::new();
+        }
+        piece.push(ch);
+    }
+    if !piece.is_empty() {
+        out.push(piece);
+    }
+    out
+}
+
+/// Groups of lines that must not be separated: a fenced code block, a run of
+/// table rows, or a single line.
+fn blocks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open_fence: Option<&str> = None;
+    let mut block = String::new();
+    let mut table = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let marker = if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        let in_table = trimmed.starts_with('|') || trimmed.starts_with("| ");
+        match open_fence {
+            Some(fence) => {
+                push_line(&mut block, line);
+                if marker == Some(fence) {
+                    open_fence = None;
+                    out.push(std::mem::take(&mut block));
+                }
+                continue;
+            }
+            None => {
+                if let Some(fence) = marker {
+                    out.push(std::mem::take(&mut block));
+                    table = false;
+                    push_line(&mut block, line);
+                    open_fence = Some(fence);
+                    continue;
+                }
+            }
+        }
+        if in_table {
+            push_line(&mut block, line);
+            table = true;
+            continue;
+        }
+        if table && !block.is_empty() {
+            out.push(std::mem::take(&mut block));
+            table = false;
+        }
+        out.push(std::mem::take(&mut block));
+        out.push(line.to_string());
+    }
+    if !block.is_empty() {
+        out.push(block);
+    }
+    out
+}
+
+fn push_line(block: &mut String, line: &str) {
+    if !block.is_empty() {
+        block.push('\n');
+    }
+    block.push_str(line);
+}
+
 pub(crate) fn clip(text: &str, max: usize) -> String {
     truncate_chars(text, max)
 }

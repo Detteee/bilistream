@@ -736,7 +736,7 @@ pub(crate) async fn reply_passive(
     seq: u32,
     raw: &str,
 ) -> bool {
-    reply_passive_tracked(sender, group_openid, msg_id, seq, raw)
+    reply_passive_tracked(sender, group_openid, msg_id, seq, format::MAX_CHARS, raw)
         .await
         .sent
 }
@@ -782,12 +782,13 @@ pub(crate) async fn reply_passive_tracked(
     group_openid: &str,
     msg_id: &str,
     seq: u32,
+    limit: usize,
     raw: &str,
 ) -> Outcome {
     let Some(token) = token(sender).await else {
         return Outcome::refused(None, 0);
     };
-    let Some(text) = passive_text(raw) else {
+    let Some(text) = passive_text(raw, limit) else {
         return Outcome::refused(None, 0);
     };
     reply_group_text(sender, &token, group_openid, Some(msg_id), seq, &text).await
@@ -795,11 +796,16 @@ pub(crate) async fn reply_passive_tracked(
 
 /// One active push: no inbound message to answer, so no passive window is
 /// spent. The outbound gate decides when this is the only way left.
-pub(crate) async fn reply_active(sender: &Sender, group_openid: &str, raw: &str) -> Outcome {
+pub(crate) async fn reply_active(
+    sender: &Sender,
+    group_openid: &str,
+    limit: usize,
+    raw: &str,
+) -> Outcome {
     let Some(token) = token(sender).await else {
         return Outcome::refused(None, 0);
     };
-    let Some(text) = passive_text(raw) else {
+    let Some(text) = passive_text(raw, limit) else {
         return Outcome::refused(None, 0);
     };
     reply_group_text(sender, &token, group_openid, None, 0, &text).await
@@ -824,7 +830,7 @@ pub(crate) async fn reply_sticker(
     let Some(token) = token(sender).await else {
         return Outcome::refused(None, 0);
     };
-    let Some(text) = passive_text(raw) else {
+    let Some(text) = passive_text(raw, format::MAX_CHARS) else {
         return Outcome::refused(None, 0);
     };
     let upload =
@@ -868,8 +874,8 @@ pub(crate) async fn reply_sticker(
 
 /// The sanitised body of a passive reply, or `None` when nothing is left to
 /// send. Split out so the contract is testable without a QQ round trip.
-fn passive_text(raw: &str) -> Option<String> {
-    let text = format::clip(&delink(raw), format::MAX_CHARS);
+fn passive_text(raw: &str, limit: usize) -> Option<String> {
+    let text = format::clip(&delink(raw), limit);
     (!text.trim().is_empty()).then_some(text)
 }
 
@@ -1007,12 +1013,13 @@ pub(crate) async fn reply_c2c_passive(
     openid: &str,
     msg_id: &str,
     msg_seq: u32,
+    limit: usize,
     raw: &str,
 ) -> bool {
     let Some(token) = token(sender).await else {
         return false;
     };
-    let Some(text) = passive_text(raw) else {
+    let Some(text) = passive_text(raw, limit) else {
         return false;
     };
     let context = AttemptContext::new("notify.llm", format!("notify.llm:{msg_id}"), "llm");
@@ -1173,13 +1180,16 @@ mod tests {
 
     #[test]
     fn passive_text_delinks_clips_and_refuses_empty() {
-        assert_eq!(passive_text("普通一句话").as_deref(), Some("普通一句话"));
-        let linked = passive_text("看 https://example.com/abc 这个").unwrap();
+        assert_eq!(
+            passive_text("普通一句话", format::MAX_CHARS).as_deref(),
+            Some("普通一句话")
+        );
+        let linked = passive_text("看 https://example.com/abc 这个", format::MAX_CHARS).unwrap();
         assert!(!linked.contains("://"), "{linked}");
         assert!(!linked.contains("example.com"), "{linked}");
-        assert_eq!(passive_text("").as_deref(), None);
-        assert_eq!(passive_text("   ").as_deref(), None);
-        let long = passive_text(&"鱼".repeat(900)).unwrap();
+        assert_eq!(passive_text("", format::MAX_CHARS).as_deref(), None);
+        assert_eq!(passive_text("   ", format::MAX_CHARS).as_deref(), None);
+        let long = passive_text(&"鱼".repeat(900), format::MAX_CHARS).unwrap();
         assert_eq!(long.chars().count(), format::MAX_CHARS);
         assert!(long.ends_with('…'));
     }
