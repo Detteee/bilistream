@@ -762,26 +762,22 @@ static FONT: OnceLock<RwLock<FontCache>> = OnceLock::new();
 /// The panel may install several fonts; every card picks one at random so a
 /// mix of installed faces stays visibly in use. Emoji is a separate fallback
 /// face, never a member of that random pool.
-/// Where the activated faces live, not the faces themselves. A node that never
-/// renders a card must not keep a 16–26 MB CJK file resident just because the
-/// panel asked whether one is available, so only paths are kept and the bytes
-/// are read the first time a card actually needs them.
+/// Where the faces live, not the faces themselves. A card reads the one face it
+/// picked, uses it, and lets it go, so asking "is a font available?" costs no
+/// memory and a node that never draws a card keeps none. Holding all activated
+/// faces was 80 MB on a five-font install.
 #[derive(Default)]
 struct FontCache {
     /// Paths the panel activated, in order. Every card picks one at random so a
     /// mix of installed faces stays visibly in use.
     pool: Vec<PathBuf>,
-    /// The pool entry loaded last, so a burst of renders reads its file once.
-    loaded: Option<(usize, Arc<FontArc>)>,
     /// System faces in preference order; used when no panel font is activated.
     fallback: Vec<PathBuf>,
     /// Whether that list was built; a probed-but-empty list means "no face".
     fallback_probed: bool,
-    fallback_loaded: Option<Arc<FontArc>>,
     /// Emoji is a separate fallback face, never a member of the random pool.
     emoji: Option<PathBuf>,
     emoji_probed: bool,
-    emoji_loaded: Option<Arc<FontArc>>,
 }
 
 struct Faces {
@@ -866,27 +862,12 @@ fn font() -> Option<Arc<FontArc>> {
     if len == 0 {
         return fallback_face();
     }
-    let index = pick_index(len);
-    if let Ok(cache) = font_cache().read() {
-        if let Some((loaded, face)) = &cache.loaded {
-            if *loaded == index {
-                return Some(face.clone());
-            }
-        }
-    }
-    let path = font_cache().read().ok()?.pool.get(index)?.clone();
+    let path = font_cache().read().ok()?.pool.get(pick_index(len))?.clone();
     match load_font(&path) {
-        Some(font) => {
-            let face = Arc::new(font);
-            if let Ok(mut cache) = font_cache().write() {
-                cache.loaded = Some((index, face.clone()));
-            }
-            Some(face)
-        }
+        Some(font) => Some(Arc::new(font)),
         None => {
             tracing::warn!("面板启用的字体无法解析，已跳过：{}", path.display());
             if let Ok(mut cache) = font_cache().write() {
-                cache.loaded = None;
                 cache.pool.retain(|candidate| candidate != &path);
             }
             None
@@ -897,22 +878,13 @@ fn font() -> Option<Arc<FontArc>> {
 /// The system face, read the first time a card needs it. Candidates keep their
 /// preference order, so a broken one falls through to the next.
 fn fallback_face() -> Option<Arc<FontArc>> {
-    if let Ok(cache) = font_cache().read() {
-        if let Some(face) = &cache.fallback_loaded {
-            return Some(face.clone());
-        }
-    }
     let paths = system_font_paths()?;
     for path in paths {
         let Some(font) = load_font(&path) else {
             continue;
         };
         tracing::debug!("QQ 状态卡字体：{}", path.display());
-        let face = Arc::new(font);
-        if let Ok(mut cache) = font_cache().write() {
-            cache.fallback_loaded = Some(face.clone());
-        }
-        return Some(face);
+        return Some(Arc::new(font));
     }
     tracing::warn!("QQ 状态卡没有可用CJK字体，改发文字列表");
     if let Ok(mut cache) = font_cache().write() {
@@ -932,24 +904,17 @@ fn system_font_paths() -> Option<Vec<PathBuf>> {
 }
 
 fn emoji_font() -> Option<Arc<FontArc>> {
-    if let Ok(cache) = font_cache().read() {
-        if let Some(face) = &cache.emoji_loaded {
-            return Some(face.clone());
-        }
-    }
     let path = emoji_path()?;
-    let Some(font) = load_emoji_font(&path) else {
-        tracing::warn!("表情字体无法解析，已跳过：{}", path.display());
-        if let Ok(mut cache) = font_cache().write() {
-            cache.emoji = None;
+    match load_emoji_font(&path) {
+        Some(font) => Some(Arc::new(font)),
+        None => {
+            tracing::warn!("表情字体无法解析，已跳过：{}", path.display());
+            if let Ok(mut cache) = font_cache().write() {
+                cache.emoji = None;
+            }
+            None
         }
-        return None;
-    };
-    let face = Arc::new(font);
-    if let Ok(mut cache) = font_cache().write() {
-        cache.emoji_loaded = Some(face.clone());
     }
-    Some(face)
 }
 
 /// Where the emoji face would come from, searched once.
@@ -986,13 +951,10 @@ pub(crate) fn set_font_pool(paths: Vec<PathBuf>, emoji: Option<PathBuf>) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     cache.pool = pool;
-    cache.loaded = None;
     cache.emoji_probed = emoji.is_some();
     cache.emoji = emoji;
-    cache.emoji_loaded = None;
     cache.fallback.clear();
     cache.fallback_probed = false;
-    cache.fallback_loaded = None;
     if cache.pool.is_empty() {
         tracing::debug!("没有启用的面板字体，查询卡改用系统字体");
     }
