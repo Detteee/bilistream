@@ -263,7 +263,13 @@ impl Worker {
                             }
                             super::super::routing::Private::Query => self.answer_private_query(now),
                             super::super::routing::Private::Chat => {
-                                self.answer_private_chat(&openid, &msg_id, &heard, now);
+                                self.answer_private_chat(
+                                    &openid,
+                                    &msg_id,
+                                    &heard,
+                                    attachment.as_ref(),
+                                    now,
+                                );
                             }
                         }
                         // A new passive window: pending 开播/下播 go out now.

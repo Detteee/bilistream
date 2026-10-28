@@ -18,7 +18,17 @@ impl Worker {
             return None;
         }
         let live = item.extra.live.as_ref()?;
-        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        // A cover makes the line better, not possible: without a vision model
+        // the same call runs text-only rather than skipping the caption.
+        let wants_cover = live.thumbnail.is_some();
+        let mut routes =
+            super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, wants_cover);
+        let cover = if routes.is_empty() && wants_cover {
+            routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+            None
+        } else {
+            live.thumbnail.as_deref()
+        };
         if routes.is_empty() {
             return None;
         }
@@ -44,6 +54,8 @@ impl Worker {
             title: live.title.as_deref(),
             platforms: &live.platforms,
             recent: &recent,
+            start: live.start_actual.as_deref(),
+            cover,
         };
         super::super::llm::comment::live(
             &self.llm_http,
@@ -379,6 +391,11 @@ impl Worker {
             .await
             .ok()
             .flatten();
+            if line.is_none() {
+                // The switch is on, so silence here is a bug report: either no
+                // relay answered or the model took longer than the cap.
+                tracing::info!("开播通知的评论没生成（模型没答或超时），这条照常发出");
+            }
             if let Some(line) = line {
                 rendered.text.push_str("\n\n");
                 rendered.text.push_str(&line);

@@ -148,11 +148,10 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
-        let image_url = attachment
+        let mut image_url = attachment
             .filter(|attachment| attachment.is_image())
             .map(|attachment| attachment.url.clone());
-        let routes =
-            super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, image_url.is_some());
+        let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
             return;
         }
@@ -242,6 +241,40 @@ impl Worker {
     /// The sticker names the model may use this turn. Empty when the switch is
     /// off or the gallery is empty, which is also what keeps the prompt's
     /// sticker section out of the text.
+    /// The routes for this turn, with the picture only when some relay can
+    /// actually look at it. Falling back to text is not a downgrade the user
+    /// should have to ask for: a model without vision would otherwise leave the
+    /// message unanswered, which reads like the bot is broken.
+    fn routes_for(
+        &self,
+        image_url: &mut Option<String>,
+    ) -> Vec<super::super::llm::complete::Route> {
+        if image_url.is_some() {
+            let vision = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, true);
+            if !vision.is_empty() {
+                return vision;
+            }
+            tracing::info!("这条带图，但没有配能看图的模型，按文字回答");
+            *image_url = None;
+        }
+        super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false)
+    }
+
+    /// Say out loud when a message carried something we cannot hand over: a
+    /// sticker type we do not recognise is a bug report waiting for a log line,
+    /// and it is invisible from the panel otherwise.
+    pub(super) fn note_attachment(attachment: Option<&gateway::Attachment>) {
+        let Some(attachment) = attachment else {
+            return;
+        };
+        if !attachment.is_image() && !attachment.is_voice() {
+            tracing::info!(
+                "QQ 消息带的附件类型没认出来：{}（这条不会送给模型）",
+                attachment.content_type
+            );
+        }
+    }
+
     pub(super) fn sticker_names(&self) -> Vec<String> {
         if self.cfg.llm.stickers {
             super::super::stickers::names(&self.store)
@@ -255,8 +288,10 @@ impl Worker {
         openid: &str,
         msg_id: &str,
         content: &str,
+        attachment: Option<&gateway::Attachment>,
         now: u64,
     ) {
+        Self::note_attachment(attachment);
         if !self.cfg.llm.direct {
             return;
         }
@@ -278,9 +313,12 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
-        // Direct chat has no group attachments: a picture the admin sends is
-        // not a group image and never becomes one.
-        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        // A picture in private chat is the same picture: it reaches the model
+        // exactly as a group image does.
+        let mut image_url = attachment
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| attachment.url.clone());
+        let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
             return;
         }
@@ -324,7 +362,7 @@ impl Worker {
             // one-to-one talk never becomes a group's profile.
             speaker: None,
             members: false,
-            image_url: None,
+            image_url,
             pins: self.cfg.llm.pins.clone(),
             // Private chat builds no episodes; `run` also refuses to distil a
             // non-group scope, so this switch only saves the work.
@@ -423,7 +461,12 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
-        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        // An unasked answer may still be about a picture: the group sent one
+        // and the message mentioned us by name.
+        let mut image_url = attachment
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| attachment.url.clone());
+        let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
             return;
         }
@@ -446,7 +489,7 @@ impl Worker {
             trigger,
             speaker: author.map(str::to_string),
             members: self.cfg.llm.members,
-            image_url: None,
+            image_url,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,

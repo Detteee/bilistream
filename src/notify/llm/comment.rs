@@ -31,6 +31,12 @@ pub(crate) struct Brief<'a> {
     /// Titles this channel went live with before, newest first. Empty for a
     /// channel this node has never announced.
     pub recent: &'a [String],
+    /// When the stream actually started, as the platform reported it. `None`
+    /// when the platform only flipped a schedule to live.
+    pub start: Option<&'a str>,
+    /// The cover the platform published. Shown to a vision model when one is
+    /// configured; the caption must still make sense without it.
+    pub cover: Option<&'a str>,
 }
 
 /// The line to append, or `None` when the relay, the sanitizer or the clock
@@ -45,9 +51,17 @@ pub(crate) async fn live(
     if routes.is_empty() || brief.name.trim().is_empty() {
         return None;
     }
+    let picture = match brief.cover {
+        Some(url) => complete::fetch_image(http, url).await,
+        None => None,
+    };
+    let question = Message::user(ask(brief, picture.is_some()));
     let messages = vec![
         Message::system(prompt::voice(card, search.is_some())),
-        Message::user(ask(brief)),
+        match picture {
+            Some(image) => question.with_image(image),
+            None => question,
+        },
     ];
     let reply = tokio::time::timeout(TIMEOUT, complete::chat(http, routes, &messages, search))
         .await
@@ -58,7 +72,7 @@ pub(crate) async fn live(
 
 /// The request, phrased as one message rather than a rule sheet: the model is
 /// being asked for a caption, not for a summary of the notice.
-fn ask(brief: &Brief<'_>) -> String {
+fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
     let mut out = String::from("这是要发到群里的开播通知：\n");
     out.push_str(&format!("{} 开播了", brief.name.trim()));
     if let Some(title) = brief.title.map(str::trim).filter(|t| !t.is_empty()) {
@@ -66,6 +80,12 @@ fn ask(brief: &Brief<'_>) -> String {
     }
     if !brief.platforms.is_empty() {
         out.push_str(&format!("（在 {} 上）", brief.platforms.join("、")));
+    }
+    if let Some(start) = brief.start.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("，{start} 开的"));
+    }
+    if has_cover {
+        out.push_str("\n封面在消息里一起给你了，可以看一眼画面再写。");
     }
     if !brief.recent.is_empty() {
         out.push_str("\n他最近播过：");
@@ -140,19 +160,27 @@ mod tests {
             title: Some("周末歌回"),
             platforms: &platforms,
             recent: &recent,
+            start: Some("22:23"),
+            cover: Some("https://example.com/cover.jpg"),
         };
-        let text = ask(&brief);
+        let text = ask(&brief, true);
         assert!(text.contains("小A 开播了"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
         assert!(text.contains("他最近播过：第一次歌回；杂谈"), "{text}");
+        assert!(text.contains("22:23 开的"), "{text}");
+        assert!(text.contains("封面在消息里"), "{text}");
         // Nothing to say about an unknown channel: no empty heading either.
         let bare = Brief {
             name: "小B",
             title: None,
             platforms: &[],
             recent: &[],
+            start: None,
+            cover: None,
         };
-        assert!(!ask(&bare).contains("最近播过"));
+        let bare_text = ask(&bare, false);
+        assert!(!bare_text.contains("最近播过"));
+        assert!(!bare_text.contains("封面"));
     }
 
     #[test]

@@ -890,7 +890,7 @@ async fn a_private_reply_continues_the_passive_sequence() {
         received_at: now,
         replies_used: 1,
     });
-    worker.answer_private_chat(OPENID, "c-seq-1", "在吗", now);
+    worker.answer_private_chat(OPENID, "c-seq-1", "在吗", None, now);
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0].1["msg_seq"], 2, "接着已用掉的那个号往后排");
