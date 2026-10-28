@@ -388,6 +388,7 @@ impl Worker {
         if self.cfg.llm.comment_live {
             // The comment is a caption, not the notice itself: when it is slow
             // the notice ships without it rather than late.
+            let started = std::time::Instant::now();
             let line = tokio::time::timeout(
                 std::time::Duration::from_secs(COMMENT_CAP_SECS),
                 self.live_comment(&batch),
@@ -395,6 +396,11 @@ impl Worker {
             .await
             .ok()
             .flatten();
+            tracing::info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                generated = line.is_some(),
+                "开播评论"
+            );
             if line.is_none() {
                 // The switch is on, so silence here is a bug report. Say which
                 // of the two it was: nothing to describe, or the model never
