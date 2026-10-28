@@ -251,6 +251,7 @@ impl Worker {
             next_send_at: 0,
             retry_secs: RETRY_MIN_SECS,
             bad_credentials: false,
+            sticker_streak: HashMap::new(),
             gateway: None,
             gateway_state: ("off", now, None),
             gateway_tx,

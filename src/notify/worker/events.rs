@@ -76,6 +76,9 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
+        // An `@` is someone asking this one directly, so a streak of stickers
+        // ends here instead of suppressing the answer.
+        self.sticker_streak.remove(openid);
         let content = super::super::format::plain_text(content);
         match super::super::routing::group(
             &content,
@@ -426,6 +429,9 @@ impl Worker {
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
         if addressed {
+            // An `@` is a person asking for this one, so a streak of stickers
+            // ends here instead of suppressing the answer.
+            self.sticker_streak.remove(openid);
             let heard = super::super::voice::heard(&content, attachment);
             let heard_at = super::super::routing::Heard {
                 at: true,
@@ -435,6 +441,25 @@ impl Worker {
                 super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
                 _ => self.answer_group_chat(openid, msg_id, &heard, attachment, author, now),
             }
+            return;
+        }
+        // Five stickers in a row is one joke, not five turns. Answer the first
+        // one and stay quiet for the rest of the streak; a word from anyone
+        // ends the streak.
+        let sticker = super::super::format::emoji_only(&content)
+            || (content.trim().is_empty()
+                && attachment.is_some_and(gateway::Attachment::is_sticker));
+        let streak = {
+            let count = self.sticker_streak.entry(openid.to_string()).or_insert(0);
+            if sticker {
+                *count += 1;
+            } else {
+                *count = 0;
+            }
+            *count
+        };
+        if sticker && streak > 1 {
+            tracing::info!("[notify] 群里连着发表情包（第 {streak} 个），这次不接");
             return;
         }
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {

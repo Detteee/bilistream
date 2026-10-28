@@ -597,3 +597,14 @@ fn only_faces_counts_as_a_sticker() {
     assert!(!emoji_only(""));
     assert!(!emoji_only("[表情包]"));
 }
+
+#[test]
+fn a_named_face_keeps_its_name() {
+    // QQ ships the display name inside the tag; keeping it turns `[表情]` into
+    // something the model can actually react to.
+    let tag =
+        "<faceType=1,faceId=178,ext=\"eyJ0ZXh0IjogIltcdTZlZTFcdTVlMDNcdTk1ZWVcdTUzZjddIn0=\">";
+    assert_eq!(plain_text(tag), "[表情:满布问号]");
+    assert!(emoji_only("[表情:满布问号]"));
+    assert!(!emoji_only("[表情包]"));
+}

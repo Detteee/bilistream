@@ -217,12 +217,14 @@ pub(crate) fn plain_text(raw: &str) -> String {
     let mut chars = mentions.chars().peekable();
     while let Some(character) = chars.next() {
         if character == '<' && starts_with(&chars, "faceType") {
+            let mut tag = String::from("faceType");
             for next in chars.by_ref() {
                 if next == '>' {
                     break;
                 }
+                tag.push(next);
             }
-            out.push_str(EMOJI_MARKER);
+            out.push_str(&face_label(&tag));
             continue;
         }
         out.push(character);
@@ -230,8 +232,43 @@ pub(crate) fn plain_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
-/// The marker `plain_text` writes for one QQ face.
+/// What a face is called, when the platform bothered to say.
+pub(crate) const EMOJI_PREFIX: &str = "[表情";
+
+/// The marker `plain_text` writes when a face carries no name.
 pub(crate) const EMOJI_MARKER: &str = "[表情]";
+
+/// One face, named when possible.
+///
+/// QQ ships the display name inside the tag, base64 of `{"text":"[满布问号]"}`.
+/// Keeping it is free and tells the model *which* face arrived instead of only
+/// that one did: `[表情:满布问号]` is a joke, `[表情]` is noise.
+fn face_label(tag: &str) -> String {
+    let name = tag
+        .split_once("ext=\"")
+        .map(|(_, rest)| rest.split('"').next().unwrap_or_default())
+        .and_then(|encoded| {
+            let bytes =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
+            let text = serde_json::from_slice::<serde_json::Value>(&bytes).ok()?;
+            let text = text.get("text")?.as_str()?.trim().to_string();
+            Some(text)
+        })
+        .map(|text| {
+            text.trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string()
+        })
+        .filter(|name| !name.is_empty() && name.chars().count() <= FACE_NAME_MAX_CHARS);
+    match name {
+        Some(name) => format!("{EMOJI_PREFIX}:{name}]"),
+        None => EMOJI_MARKER.to_string(),
+    }
+}
+
+/// A face name longer than this is not a name; it is something else wearing a
+/// `text` key.
+const FACE_NAME_MAX_CHARS: usize = 12;
 
 /// Whether a line is nothing but faces and whitespace.
 ///
@@ -242,8 +279,17 @@ pub(crate) fn emoji_only(text: &str) -> bool {
     if rest.is_empty() {
         return false;
     }
-    while let Some(tail) = rest.strip_prefix(EMOJI_MARKER) {
-        rest = tail.trim_start();
+    while let Some(tail) = rest.strip_prefix(EMOJI_PREFIX) {
+        // The prefix is also the head of `[表情包]`, which is a different thing:
+        // a face is either bare (`[表情]`) or named (`[表情:名]`).
+        match tail.chars().next() {
+            Some(']') => rest = tail[1..].trim_start(),
+            Some(':') => match tail.find(']') {
+                Some(end) => rest = tail[end + 1..].trim_start(),
+                None => return false,
+            },
+            _ => return false,
+        }
     }
     rest.is_empty()
 }

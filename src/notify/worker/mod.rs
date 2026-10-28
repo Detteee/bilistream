@@ -305,6 +305,10 @@ pub struct Worker {
     next_send_at: u64,
     retry_secs: u64,
     bad_credentials: bool,
+    /// Consecutive sticker-only messages per group. People paste five stickers
+    /// in a row; answering every one of them is the fastest way to look like a
+    /// machine.
+    pub(super) sticker_streak: HashMap<String, u32>,
     gateway: Option<GatewayTask>,
     gateway_state: (&'static str, u64, Option<String>),
     gateway_tx: mpsc::Sender<GatewayEvent>,

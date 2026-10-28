@@ -1391,3 +1391,81 @@ async fn a_judged_line_with_no_relay_key_stays_silent_and_spends_nothing() {
     settle().await;
     assert!(mock.messages().is_empty(), "no key, no relay, no reply");
 }
+
+/// A sticker: the platform sends gif/webp so it needs no caption.
+fn sticker(msg_id: &str, at: u64) -> GatewayEvent {
+    GatewayEvent::GroupMessage {
+        openid: GROUP.into(),
+        msg_id: msg_id.into(),
+        author: None,
+        content: "[表情]".into(),
+        author_bot: false,
+        reply_id: None,
+        attachment: Some(crate::notify::qq::gateway::Attachment {
+            content_type: "image/gif".into(),
+            url: "https://example.invalid/sticker.gif".into(),
+            asr: None,
+        }),
+        mentions_bot: false,
+        at,
+    }
+}
+
+#[tokio::test]
+async fn a_run_of_stickers_gets_one_answer_not_three() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在")), (200, answer("这猫有点离谱"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // The `@` opens the window; the stickers that follow are continuations, so
+    // they would each be answered without the streak guard.
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "s-0", now))
+        .await;
+    settle().await;
+    worker.handle_gateway_event(sticker("s-1", now + 10)).await;
+    settle().await;
+    worker.handle_gateway_event(sticker("s-2", now + 20)).await;
+    settle().await;
+
+    assert_eq!(
+        relay.calls(),
+        2,
+        "the @ and the first sticker answer; the second sticker is the same joke"
+    );
+}
+
+#[tokio::test]
+async fn a_spoken_line_ends_the_sticker_streak() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在")), (200, answer("这猫有点离谱"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "w-0", now))
+        .await;
+    settle().await;
+    worker.handle_gateway_event(sticker("w-1", now + 10)).await;
+    settle().await;
+    // Somebody typed a word: the streak is over, so the next sticker is a new
+    // joke and deserves its own turn.
+    worker
+        .handle_gateway_event(chat("哈哈", "w-2", now + 20))
+        .await;
+    worker.handle_gateway_event(sticker("w-3", now + 30)).await;
+    settle().await;
+
+    // The `@`, the first sticker, and the sticker that follows the spoken line:
+    // the word in between is what makes the third one a new joke.
+    assert_eq!(relay.calls(), 3, "the word between them resets the count");
+}

@@ -44,7 +44,14 @@ impl std::fmt::Debug for Attachment {
 impl Attachment {
     /// Only the first entry matters: one image per turn is the contract.
     fn first(data: &serde_json::Value) -> Option<Self> {
-        let entry = data.get("attachments")?.as_array()?.first()?;
+        let all = data.get("attachments")?.as_array()?;
+        // One attachment is all a turn can carry, so say so when the platform
+        // sent more: a silently dropped second image looks like the bot being
+        // blind to it.
+        if all.len() > 1 {
+            tracing::info!("[notify] 一条消息带了 {} 个附件，只处理第一个", all.len());
+        }
+        let entry = all.first()?;
         Some(Self {
             content_type: text(entry, "content_type")?,
             url: text(entry, "url")?,
@@ -52,6 +59,15 @@ impl Attachment {
                 .map(|spoken| spoken.trim().to_string())
                 .filter(|spoken| !spoken.is_empty()),
         })
+    }
+
+    /// Whether this is one of the two formats people save stickers in.
+    ///
+    /// The platform carries no "this is a sticker" flag, so the format is the
+    /// only signal there is: a phone camera never produces gif or webp.
+    pub fn is_sticker(&self) -> bool {
+        let kind = self.content_type.to_ascii_lowercase();
+        kind == "image/gif" || kind == "image/webp"
     }
 
     /// Whether this looks like an image we could hand to a vision model.
