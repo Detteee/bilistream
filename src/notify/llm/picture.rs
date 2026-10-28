@@ -138,7 +138,7 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
         return Some(Image {
             media_type: format.media_type(),
             base64: encode(bytes),
-            picture: Picture::Still,
+            picture: kind(format),
         });
     }
     let decoded = decode(bytes, format)?;
@@ -147,7 +147,7 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
         return Some(Image {
             media_type: "image/jpeg",
             base64: encode(&jpeg),
-            picture: Picture::Still,
+            picture: kind(format),
         });
     }
     let smaller = fit(fitted, FALLBACK_SIDE);
@@ -155,8 +155,17 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
     Some(Image {
         media_type: "image/jpeg",
         base64: encode(&jpeg),
-        picture: Picture::Still,
+        picture: kind(format),
     })
+}
+
+/// Gif and webp are sticker formats; png and jpeg are what cameras and
+/// screenshots produce.
+fn kind(format: Format) -> Picture {
+    match format {
+        Format::Gif | Format::Webp => Picture::Sticker,
+        _ => Picture::Still,
+    }
 }
 
 /// An animation: up to [`PICKS`] frames on their own timeline, tiled.
@@ -170,7 +179,7 @@ fn motion(bytes: &[u8], format: Format) -> Option<Image> {
     Some(Image {
         media_type: "image/jpeg",
         base64: encode(&jpeg),
-        picture: Picture::Motion,
+        picture: Picture::Sticker,
     })
 }
 
@@ -427,17 +436,20 @@ mod tests {
         let bytes = gif(6);
         let image = prepare(&bytes).expect("prepared");
         assert_eq!(image.media_type, "image/jpeg");
-        assert_eq!(image.picture, Picture::Motion);
+        assert_eq!(image.picture, Picture::Sticker);
         let picture = decoded(&image);
         assert_eq!(picture.width(), 2 * THUMB + 3 * GAP);
         assert_eq!(picture.height(), 2 * THUMB + 3 * GAP);
     }
 
     #[test]
-    fn a_one_frame_gif_is_just_a_still() {
+    fn a_one_frame_gif_is_still_a_sticker() {
+        // The platform never says "sticker", but gif does: a single-frame gif
+        // is still something saved from a sticker gallery, and the model should
+        // answer the mood rather than describe the frame.
         let bytes = gif(1);
         let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.picture, Picture::Still);
+        assert_eq!(image.picture, Picture::Sticker);
     }
 
     #[test]

@@ -997,8 +997,11 @@ impl std::fmt::Debug for Role {
 pub enum Picture {
     /// One still image, exactly as it was sent (or merely downscaled).
     Still,
-    /// An animated image, sampled into one contact sheet.
-    Motion,
+    /// A sticker: a gif or webp. Those two formats are what people save from
+    /// sticker galleries; a phone camera never produces them. The platform
+    /// carries no "this is a sticker" flag, so the format is the only signal
+    /// there is — and it is a good one.
+    Sticker,
 }
 
 #[derive(Clone, PartialEq, Eq)]

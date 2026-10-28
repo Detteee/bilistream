@@ -155,9 +155,11 @@ impl Picture {
                  表情包、梗图、贴纸按它传达的情绪接，不要描述画面，也不要说「你发了个表情包」。\
                  这一轮的图是刚发来的那一张：历史里你描述过的图都已经过去了，别拿它们当这一轮的内容。"
             }
-            Picture::Motion => {
-                "对方发来的是一张动图，只给了几帧拼图，帧与帧之间的过程没有给你：\
-                 用它理解这条消息就行，不要逐帧讲解，也不要补出中间发生了什么。"
+            Picture::Sticker => {
+                "对方发来的是表情包/贴纸（gif 或 webp 格式，大概率是从表情包里存下来的；\
+                 动图只给了几帧拼图）。按它传达的情绪接一句，或者也回一个表情：\
+                 不要描述画面、不要解说它想表达什么道理、不要逐字念图上的字，\
+                 也不要说「你发了个表情包」。这一轮的是新的一张，历史里描述过的都过去了。"
             }
         }
     }
@@ -675,8 +677,9 @@ mod tests {
         let still = Picture::Still.line(false);
         assert!(still.contains("不要报画面清单"), "{still}");
         assert!(still.contains("你发了个表情包"), "{still}");
-        let motion = Picture::Motion.line(false);
-        assert!(motion.contains("不要逐帧讲解"), "{motion}");
+        let sticker = Picture::Sticker.line(false);
+        assert!(sticker.contains("表情包"), "{sticker}");
+        assert!(sticker.contains("按它传达的情绪接"), "{sticker}");
     }
 
     #[test]
@@ -816,15 +819,15 @@ mod tests {
     }
 
     #[test]
-    fn a_motion_picture_is_announced_as_a_sample_not_a_sequence() {
+    fn a_sticker_is_announced_as_a_sticker_not_a_sequence() {
         let ctx = Context {
-            picture: Some(Picture::Motion),
+            picture: Some(Picture::Sticker),
             ..empty()
         };
         let messages = assemble("", &[], "看这个", &ctx);
         let joined = systems(&messages).join("\n");
-        assert!(joined.contains("动图"), "{joined}");
-        assert!(joined.contains("不要补出"), "{joined}");
+        assert!(joined.contains("表情包"), "{joined}");
+        assert!(joined.contains("几帧拼图"), "{joined}");
 
         let still = Context {
             picture: Some(Picture::Still),
