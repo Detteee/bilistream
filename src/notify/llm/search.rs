@@ -77,6 +77,17 @@ impl Backend {
         }
     }
 
+    /// The keyless stand-in used when this one answers with nothing. DuckDuckGo
+    /// hands datacenter IPs a 202 challenge page and Bing's RSS is plain XML, so
+    /// between the two a box usually has one of them working.
+    pub fn fallback(self) -> Option<Self> {
+        match self {
+            Self::DuckDuckGo => Some(Self::Bing),
+            Self::Bing => Some(Self::DuckDuckGo),
+            _ => None,
+        }
+    }
+
     fn endpoint(self) -> &'static str {
         match self {
             Self::Bing => "https://www.bing.com/search",
@@ -222,13 +233,48 @@ impl Search {
         if let Some(hits) = cached(&key, Instant::now()) {
             return Ok(hits);
         }
-        let body = match self.backend {
+        let mut hits = self
+            .lookup(http, self.backend, &self.endpoint, query)
+            .await?;
+        if hits.is_empty() {
+            if let Some(other) = self.backend.fallback() {
+                if let Ok(more) = self.lookup(http, other, other.endpoint(), query).await {
+                    if !more.is_empty() {
+                        tracing::info!(
+                            query,
+                            primary = self.backend.label(),
+                            fallback = other.label(),
+                            hits = more.len(),
+                            "主搜索没有结果，换备用源"
+                        );
+                        hits = more;
+                    }
+                }
+            }
+        }
+        if hits.is_empty() {
+            tracing::info!(query, backend = self.backend.label(), "搜索没有结果");
+        }
+        let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
+        // An empty answer is cached too: "nothing found" is an answer, and the
+        // group asking again a minute later should not pay twice.
+        remember(&key, &hits, Instant::now());
+        Ok(hits)
+    }
+
+    /// One request against one backend, parsed into hits. Shared by the primary
+    /// and the fallback so both go through the same timeout, UA and error map.
+    async fn lookup(
+        &self,
+        http: &reqwest::Client,
+        backend: Backend,
+        endpoint: &str,
+        query: &str,
+    ) -> Result<Vec<Hit>, Error> {
+        let body = match backend {
             Backend::Off => return Ok(Vec::new()),
             Backend::Bing => {
-                let url = with_query(
-                    &self.endpoint,
-                    &[("q", query), ("format", "rss"), ("count", "8")],
-                );
+                let url = with_query(endpoint, &[("q", query), ("format", "rss"), ("count", "8")]);
                 let reply = http
                     .get(&url)
                     .timeout(SEARCH_TIMEOUT)
@@ -239,7 +285,7 @@ impl Search {
                 fetch(reply).await?
             }
             Backend::DuckDuckGo => {
-                let url = with_query(&self.endpoint, &[("q", query)]);
+                let url = with_query(endpoint, &[("q", query)]);
                 let reply = http
                     .get(&url)
                     .timeout(SEARCH_TIMEOUT)
@@ -250,7 +296,7 @@ impl Search {
                 fetch(reply).await?
             }
             Backend::Brave => {
-                let url = with_query(&self.endpoint, &[("q", query), ("count", "8")]);
+                let url = with_query(endpoint, &[("q", query), ("count", "8")]);
                 let reply = http
                     .get(&url)
                     .timeout(SEARCH_TIMEOUT)
@@ -263,7 +309,7 @@ impl Search {
                 fetch(reply).await?
             }
             Backend::Tavily => {
-                let url = self.endpoint.clone();
+                let url = endpoint.to_string();
                 let reply = http
                     .post(&url)
                     .timeout(SEARCH_TIMEOUT)
@@ -280,7 +326,7 @@ impl Search {
                 fetch(reply).await?
             }
             Backend::Bocha => {
-                let url = self.endpoint.clone();
+                let url = endpoint.to_string();
                 let reply = http
                     .post(&url)
                     .timeout(SEARCH_TIMEOUT)
@@ -296,7 +342,7 @@ impl Search {
                 fetch(reply).await?
             }
         };
-        let hits = match self.backend {
+        let hits = match backend {
             Backend::Bing => parse_bing_rss(&body),
             Backend::DuckDuckGo => parse_duckduckgo(&body),
             Backend::Tavily => {
@@ -318,10 +364,6 @@ impl Search {
             ),
             Backend::Off => Vec::new(),
         };
-        let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
-        // An empty answer is cached too: "nothing found" is an answer, and the
-        // group asking again a minute later should not pay twice.
-        remember(&key, &hits, Instant::now());
         Ok(hits)
     }
 }
@@ -357,7 +399,10 @@ async fn fetch(reply: reqwest::Response) -> Result<String, Error> {
     let bytes = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT)
         .await
         .map_err(|_| Error::Unreachable)?;
-    if !(200..300).contains(&status) {
+    // Only a plain 200 is an answer. DuckDuckGo's 202 is its anti-bot challenge:
+    // treating it as success would parse a captcha page into zero hits and report
+    // "nothing found" for a question the fallback source could have answered.
+    if status != 200 {
         return Err(Error::Refused);
     }
     Ok(String::from_utf8_lossy(&bytes).to_string())
@@ -587,6 +632,21 @@ pub(crate) fn clip(text: String, limit: usize) -> String {
     let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn the_two_keyless_backends_stand_in_for_each_other() {
+        assert_eq!(Backend::DuckDuckGo.fallback(), Some(Backend::Bing));
+        assert_eq!(Backend::Bing.fallback(), Some(Backend::DuckDuckGo));
+        // A keyed backend has no free stand-in: borrowing someone else's
+        // endpoint silently would be worse than saying nothing.
+        assert_eq!(Backend::Tavily.fallback(), None);
+        assert_eq!(Backend::Off.fallback(), None);
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,12 @@ export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
 export const LLM_DECIDE_PATH = '/api/notify/llm/decide';
+export const LLM_DECIDE_TEST_PATH = '/api/notify/llm/decide/test';
+/** §the judge speaks either TypeSafe's typed object or plain chat completions. */
+export const LLM_DECIDE_STYLES = [
+  { id: 'chat', label: 'OpenAI 兼容（/chat/completions）' },
+  { id: 'typesafe', label: 'TypeSafe / Jev（类型化判定）' },
+];
 export const LLM_DECIDE_DEFAULT_MODEL = 'jev-latest';
 export const LLM_DECIDE_DEFAULT_CONFIDENCE = 700;
 export const LLM_DECIDE_DEFAULT_PER_HOUR = 60;
@@ -260,6 +266,9 @@ export const IDS = {
   decideKeyState: 'notify-llm-decide-key-state',
   decideSave: 'notify-llm-decide-save',
   decideResult: 'notify-llm-decide-result',
+  decideStyle: 'notify-llm-decide-style',
+  decideTest: 'notify-llm-decide-test',
+  decideTestResult: 'notify-llm-decide-test-result',
   decideError: 'notify-llm-decide-error',
   commentLive: 'notify-llm-comment-live',
   configDirty: 'notify-llm-config-dirty',
@@ -687,6 +696,7 @@ export function normalizeDecide(raw) {
     model: source.model === undefined ? LLM_DECIDE_DEFAULT_MODEL : String(source.model).trim(),
     confidence_permille: clampDecideConfidence(source.confidence_permille),
     per_hour: clampDecidePerHour(source.per_hour),
+    style: decideStyle(source.style),
     key_set: source.key_set === true,
   };
 }
@@ -721,6 +731,11 @@ export function decidePermille(percent, fallback = LLM_DECIDE_DEFAULT_CONFIDENCE
 }
 
 // 表单字段可以只给一部分：保存路径总是给全，纯函数调用则从已保存值回落。
+/** Only the two known shapes; anything else (older records, typos) is chat. */
+export function decideStyle(value) {
+  return value === 'typesafe' ? 'typesafe' : 'chat';
+}
+
 function decideFormValues(form = {}, saved = undefined) {
   const base = normalizeDecide(saved);
   const confidence = form.confidencePermille !== undefined
@@ -732,6 +747,7 @@ function decideFormValues(form = {}, saved = undefined) {
     model: form.model === undefined ? base.model : String(form.model).trim(),
     confidence_permille: confidence,
     per_hour: clampDecidePerHour(form.perHour, base.per_hour),
+    style: form.style === undefined ? base.style : decideStyle(form.style),
   };
 }
 
@@ -760,6 +776,7 @@ export function decideDirty(saved, form = {}, keyTouched = false) {
     || values.model !== base.model
     || decidePercent(values.confidence_permille) !== decidePercent(base.confidence_permille)
     || values.per_hour !== base.per_hour
+    || values.style !== base.style
     || keyTouched
     || form.apiKey !== undefined
     || form.clearKey === true;

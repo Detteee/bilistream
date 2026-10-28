@@ -3,12 +3,12 @@
 // 状态全部活在 `createLlmPanel()` 的闭包里——模块级没有任何变量，面板只有一份
 // 实例，由 `initNotifyLlm` 建。这样「谁改了什么」只有一处可查，也不会出现两个
 // 页签各持一份模块状态的老问题。
-import { deleteJson, fetchWithWebUiAuth, postJson, putJson, readJsonApiResponse } from './api.js';
+import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
 import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
@@ -569,6 +569,7 @@ function readDecideForm() {
   const els = elements();
   const form = {};
   if (els.decideEnabled) form.enabled = els.decideEnabled.checked === true;
+  if (els.decideStyle) form.style = els.decideStyle.value;
   if (els.decideEndpoint) form.endpoint = els.decideEndpoint.value;
   if (els.decideModel) form.model = els.decideModel.value;
   // 滑杆只有 0–100 的精度；没碰过就不送，避免把 83.5% 这样的旧值抹成 84%。
@@ -584,6 +585,48 @@ function refreshDecideDirty() {
   screen.renderDecideThreshold(els);
   screen.renderDecideDirty(els, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
   hideError(els.decideError);
+}
+
+/// Ask the judge one canned question with whatever is on screen. A judge that
+/// is misconfigured fails silently by design, so without this button a broken
+/// address and a model that simply said no look the same from the panel.
+async function testDecide() {
+  if (state.decideBusy || !state.view?.ready) return;
+  hideError(els.decideError);
+  const form = readDecideForm();
+  const body = {
+    style: form.style,
+    endpoint: form.endpoint,
+    model: form.model,
+    confidence_permille: form.confidencePermille,
+  };
+  if (state.decideKeyTouched) body.api_key = String(els.decideKey?.value ?? '').trim();
+  state.decideBusy = true;
+  setText(els.decideTestResult, '正在问判定服务…');
+  if (els.decideTestResult) els.decideTestResult.hidden = false;
+  try {
+    const result = await postJsonApi(LLM_DECIDE_TEST_PATH, body);
+    const data = result?.data && typeof result.data === 'object' ? result.data : result;
+    const percent = Math.round(Number(data?.probability ?? 0) / 10);
+    const intent = String(data?.intent ?? 'other');
+    setText(
+      els.decideTestResult,
+      `判定服务可用：${data?.spoke === true ? '接' : '不接'}（概率 ${percent}%，${intent}，${Number(data?.elapsed_ms ?? 0)}ms）`,
+    );
+  } catch (error) {
+    const code = error?.body?.data?.code ?? error?.body?.code ?? '';
+    const hint = code === 'judge_busy'
+      ? '判定服务说密钥这一分钟用满了'
+      : code === 'judge_unreachable'
+        ? '连不上判定服务：地址写错、证书问题或被墙'
+        : code === 'judge_rejected'
+          ? '判定服务有回应，但不是我们约定的 JSON 形状（检查接口类型选对没有）'
+          : String(error?.body?.message ?? error?.message ?? '');
+    setText(els.decideTestResult, '');
+    showError(els.decideError, `判定不可用：${hint}`);
+  } finally {
+    state.decideBusy = false;
+  }
 }
 
 async function saveDecide() {
@@ -1171,6 +1214,7 @@ function wire() {
     refreshDecideDirty();
   });
   els.decideSave?.addEventListener('click', saveDecide);
+  els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
   els.providerAdd?.addEventListener('click', beginProviderAdd);
   els.memoryClear?.addEventListener('click', () => deleteMemory(null));

@@ -2908,11 +2908,11 @@
               </section>
 
               <section class="notify-section" aria-labelledby="notify-llm-model-title">
-                <h3 class="subsection-title" id="notify-llm-model-title"><span>接话模型</span></h3>
+                <h3 class="subsection-title" id="notify-llm-model-title"><span>回话模型</span></h3>
                 <div class="control-group">
                   <label for="notify-llm-model">默认模型</label>
                   <select id="notify-llm-model"></select>
-                  <small class="settings-help-text">留空表示用第一个提供商的第一个模型。</small>
+                  <small class="settings-help-text">真正写回复的那个模型。留空表示用第一个提供商的第一个模型。</small>
                 </div>
               </section>
 
@@ -2992,14 +2992,19 @@
                 </label>
                 <div class="notify-llm-decide-grid">
                   <div class="control-group notify-llm-decide-wide">
+                    <label for="notify-llm-decide-style">接口类型</label>
+                    <select id="notify-llm-decide-style"></select>
+                    <small class="settings-help-text">填 OpenAI 兼容中转（如 <code>https://api.example.com/v1</code>）就选第一项，地址后面会自动补 <code>/chat/completions</code>；用 TypeSafe 的 Jev 选第二项。</small>
+                  </div>
+                  <div class="control-group notify-llm-decide-wide">
                     <label for="notify-llm-decide-endpoint">判定服务地址</label>
-                    <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.typesafe.ai/v1/systemone" autocomplete="off" spellcheck="false">
-                    <small class="settings-help-text">留空用默认地址；自建或代理填这里，必须是 https。</small>
+                    <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+                    <small class="settings-help-text">OpenAI 兼容填到 <code>/v1</code> 即可；TypeSafe 填到 <code>/v1/systemone</code>。必须是 https。</small>
                   </div>
                   <div class="control-group">
                     <label for="notify-llm-decide-model">判定模型</label>
                     <input type="text" id="notify-llm-decide-model" value="jev-latest" autocomplete="off" spellcheck="false">
-                    <small class="settings-help-text">留空按 jev-latest 处理，最多 64 字。</small>
+                    <small class="settings-help-text">判定用的小模型。OpenAI 兼容填中转上的模型名（如 <code>gpt-4o-mini</code>）；TypeSafe 填 <code>jev-latest</code>。</small>
                   </div>
                   <div class="control-group">
                     <label for="notify-llm-decide-per-hour">每小时最多问几次</label>
@@ -3025,7 +3030,9 @@
                 </div>
                 <div class="notify-llm-actions">
                   <button type="button" class="btn-primary compact-btn" id="notify-llm-decide-save">保存判定设置</button>
+                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-decide-test">测试判定</button>
                   <p class="settings-help-text" id="notify-llm-decide-result" role="status" aria-live="polite"></p>
+                  <p class="settings-help-text" id="notify-llm-decide-test-result" role="status" aria-live="polite" hidden></p>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-llm-decide-error" role="alert" hidden></small>
               </section>

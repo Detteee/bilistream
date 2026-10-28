@@ -654,8 +654,27 @@ pub(super) fn decide_view(cfg: &LlmDecide, key: &str) -> Value {
         "model": cfg.model,
         "confidence_permille": cfg.confidence().mul_add(1_000.0, 0.0).round() as u16,
         "per_hour": cfg.hourly(),
+        "style": cfg.style,
         "key_set": !key.trim().is_empty(),
     })
+}
+
+/// What the panel sends when the operator presses 「测试判定」: whatever is on
+/// screen, so a typo in the address can be caught before it is saved.
+#[derive(Debug, Deserialize)]
+pub(crate) struct DecideProbe {
+    #[serde(default)]
+    pub(crate) endpoint: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) api_key: Option<String>,
+    #[serde(default)]
+    pub(crate) confidence_permille: Option<u16>,
+    #[serde(default)]
+    pub(crate) line: Option<String>,
+    #[serde(default)]
+    pub(crate) style: Option<crate::notify::config::DecideStyle>,
 }
 
 #[derive(Deserialize)]
@@ -676,6 +695,9 @@ pub(crate) struct DecideUpdate {
     pub(crate) per_hour: u32,
     #[serde(default)]
     pub(crate) api_key: Option<String>,
+    /// Which wire shape the endpoint speaks; both are one POST.
+    #[serde(default)]
+    pub(crate) style: crate::notify::config::DecideStyle,
 }
 
 impl DecideUpdate {
@@ -684,6 +706,108 @@ impl DecideUpdate {
         if let Some(key) = self.api_key.as_mut() {
             key.clear();
         }
+    }
+}
+
+/// The sample the 「测试判定」 button judges: a two-turn room and one line, so a
+/// verdict from it means "the address and key work and the model answers in the
+/// shape we read", nothing about any real group.
+const DECIDE_SAMPLE_LINE: &str = "你说句话呗";
+
+/// `POST /api/notify/llm/decide/test`.
+///
+/// Ask the judge one canned question and hand the verdict back with how long it
+/// took. The panel needs this because a judge that is misconfigured fails
+/// silently by design — every error becomes "stay quiet" — so without a button
+/// the operator cannot tell a broken endpoint from a model that simply said no.
+pub(crate) async fn test_llm_decide(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(probe): Json<DecideProbe>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let (cfg, _) = match store::load_config(&store) {
+        Ok(loaded) => loaded,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let mut saved = cfg.llm.decide.clone();
+    if let Some(endpoint) = probe.endpoint.as_deref() {
+        let endpoint = endpoint.trim();
+        if !endpoint.is_empty() {
+            saved.endpoint = endpoint.to_string();
+        }
+    }
+    if let Some(model) = probe.model.as_deref() {
+        let model = model.trim();
+        if !model.is_empty() {
+            saved.model = model.to_string();
+        }
+    }
+    if let Some(confidence) = probe.confidence_permille {
+        saved.confidence_permille = confidence.min(1_000);
+    }
+    if let Some(style) = probe.style {
+        saved.style = style;
+    }
+    let stored_key = match store::load_llm_decide_key(&store) {
+        Ok((key, _)) => key,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let typed = probe.api_key.unwrap_or_default();
+    let key = if typed.trim().is_empty() {
+        stored_key.as_str().to_string()
+    } else {
+        typed
+    };
+    let Some(judge) = crate::notify::llm::decide::Judge::probe(&saved, &key) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": "llm.decide" })),
+            "还没有保存判定服务密钥，先填上再测",
+        );
+    };
+    let situation = crate::notify::llm::decide::Situation {
+        recent: vec![
+            ("群友".to_string(), "今天谁在播".to_string()),
+            (
+                "助理".to_string(),
+                "小A 在播，League of Legends 排位".to_string(),
+            ),
+        ],
+        ours: Some("小A 在播，League of Legends 排位".to_string()),
+        line: probe
+            .line
+            .as_deref()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or(DECIDE_SAMPLE_LINE)
+            .to_string(),
+    };
+    let started = std::time::Instant::now();
+    match judge.ask(&situation).await {
+        Ok(verdict) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "spoke": verdict.speak,
+                "probability": verdict.probability,
+                "intent": verdict.intent,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "line": situation.line,
+            })),
+            "",
+        ),
+        Err(error) => reply(
+            StatusCode::BAD_GATEWAY,
+            Some(json!({ "code": error.code() })),
+            format!("判定服务没有答出可用的结果（{}）", error.code()),
+        ),
     }
 }
 
@@ -738,6 +862,7 @@ fn apply_decide(
         model: update.model.trim().to_string(),
         confidence_permille: update.confidence_permille,
         per_hour: update.per_hour,
+        style: update.style,
     };
     if let Err(message) = crate::notify::config::validate(&cfg) {
         update.wipe();

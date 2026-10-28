@@ -286,6 +286,23 @@ pub struct LlmDecide {
     pub confidence_permille: u16,
     /// Ceiling per group per hour: every judged line is one request.
     pub per_hour: u32,
+    /// How the endpoint wants to be asked. TypeSafe answers with a typed
+    /// object at the address itself; every relay in the world speaks
+    /// `/chat/completions` instead. Two shapes, one switch.
+    #[serde(default)]
+    pub style: DecideStyle,
+}
+
+/// The wire shape of the judge endpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecideStyle {
+    /// TypeSafe System One: POST the address itself, read `answers.*`.
+    Typesafe,
+    /// OpenAI-compatible chat completions, asked to answer in JSON. The
+    /// default because nearly every endpoint an operator has is one of these.
+    #[default]
+    Chat,
 }
 
 impl Default for LlmDecide {
@@ -296,6 +313,7 @@ impl Default for LlmDecide {
             model: "jev-latest".to_string(),
             confidence_permille: DEFAULT_DECIDE_CONFIDENCE,
             per_hour: DEFAULT_DECIDE_PER_HOUR,
+            style: DecideStyle::default(),
         }
     }
 }

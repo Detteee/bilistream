@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::complete;
-use crate::notify::config::{LlmDecide, MAX_DECIDE_PER_HOUR};
+use crate::notify::config::{DecideStyle, LlmDecide, MAX_DECIDE_PER_HOUR};
 
 /// Judging is on the critical path of "somebody said something"; four seconds
 /// is generous for a classifier and short enough to still feel like a chat.
@@ -80,20 +80,35 @@ pub(crate) struct Judge {
     key: Zeroizing<String>,
     model: String,
     confidence: u16,
+    style: DecideStyle,
 }
 
 impl Judge {
     /// `None` when the switch is off or the key was never saved: a judge with
     /// no credential cannot answer, and asking anyway would only log noise.
     pub(crate) fn new(cfg: &LlmDecide, key: &str) -> Option<Self> {
-        if !cfg.enabled || key.trim().is_empty() {
+        if !cfg.enabled {
+            return None;
+        }
+        Self::probe(cfg, key)
+    }
+
+    /// The same judge with the switch ignored: the panel's「测试」button has to
+    /// work before the operator turns the feature on, otherwise the only way to
+    /// find out whether the address and key are right is to enable it and wait.
+    pub(crate) fn probe(cfg: &LlmDecide, key: &str) -> Option<Self> {
+        if key.trim().is_empty() {
             return None;
         }
         let endpoint = cfg.endpoint.trim();
-        let endpoint = if endpoint.is_empty() {
+        let endpoint = if !endpoint.is_empty() {
+            endpoint.to_string()
+        } else if cfg.style == DecideStyle::Typesafe {
             DEFAULT_ENDPOINT.to_string()
         } else {
-            endpoint.to_string()
+            // A chat endpoint has no vendor default: guessing one would send the
+            // operator's key to somebody else's server.
+            return None;
         };
         let model = cfg.model.trim();
         Some(Self {
@@ -106,6 +121,7 @@ impl Judge {
                 model.to_string()
             },
             confidence: cfg.confidence_permille.min(1_000),
+            style: cfg.style,
         })
     }
 
@@ -118,12 +134,19 @@ impl Judge {
     /// code rather than the body: the body is a probability about somebody's
     /// sentence.
     pub(crate) async fn ask(&self, situation: &Situation) -> Result<Verdict, Error> {
+        let (url, body) = match self.style {
+            DecideStyle::Typesafe => (self.endpoint.clone(), request(&self.model, situation)),
+            DecideStyle::Chat => (
+                chat_url(&self.endpoint),
+                chat_request(&self.model, situation),
+            ),
+        };
         let reply = self
             .http
-            .post(&self.endpoint)
+            .post(&url)
             .bearer_auth(self.key.as_str())
             .timeout(JUDGE_TIMEOUT)
-            .json(&request(&self.model, situation))
+            .json(&body)
             .send()
             .await
             .map_err(|_| Error::Unreachable)?;
@@ -134,7 +157,11 @@ impl Judge {
             return Err(Error::Rejected);
         }
         let body: Value = reply.json().await.map_err(|_| Error::Rejected)?;
-        read(&body, self.confidence).ok_or(Error::Rejected)
+        let verdict = match self.style {
+            DecideStyle::Typesafe => read(&body, self.confidence),
+            DecideStyle::Chat => read_chat(&body, self.confidence),
+        };
+        verdict.ok_or(Error::Rejected)
     }
 }
 
@@ -144,21 +171,9 @@ impl Judge {
 /// instructions literally and is much weaker in Chinese — while the state stays
 /// in whatever language the group actually wrote.
 pub(crate) fn request(model: &str, situation: &Situation) -> Value {
-    let recent: Vec<Value> = situation
-        .recent
-        .iter()
-        .rev()
-        .take(RECENT_TURNS)
-        .rev()
-        .map(|(who, what)| json!({ "who": who, "said": what }))
-        .collect();
-    let state = json!({
-        "room": { "recent": recent, "assistant_last": situation.ours },
-        "candidate": situation.line,
-    });
     json!({
         "model": model,
-        "state": state,
+        "state": state(situation),
         "questions": {
             "should_reply": {
                 "type": "noul",
@@ -180,6 +195,76 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
     })
 }
 
+/// Where a chat-completions endpoint lives. Operators paste the base (`…/v1`)
+/// far more often than the full path, and some paste the full path anyway.
+fn chat_url(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    }
+}
+
+/// The instructions for a chat-shaped judge. It has to answer in JSON; relays
+/// that ignore `response_format` still usually follow this because the contract
+/// is spelled out in the system line.
+const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nshould_reply is the chance the candidate line is addressed to the assistant bot or invites it to answer. People talking among themselves about something unrelated must score low.";
+
+/// The same question in chat-completions clothes.
+pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
+    json!({
+        "model": model,
+        "temperature": 0,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": CHAT_SYSTEM },
+            { "role": "user", "content": state(situation).to_string() },
+        ],
+    })
+}
+
+/// Read the chat answer: the content is JSON, sometimes wrapped in a fence.
+pub(crate) fn read_chat(body: &Value, confidence: u16) -> Option<Verdict> {
+    let content = body
+        .get("choices")?
+        .get(0)?
+        .get("message")?
+        .get("content")?
+        .as_str()?;
+    let trimmed = content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```");
+    let end = trimmed.rfind('}')? + 1;
+    let parsed: Value = serde_json::from_str(&trimmed[..end]).ok()?;
+    let raw = parsed.get("should_reply").and_then(Value::as_f64)?;
+    // `0.83` is the contract; `83` is what a model sometimes means by it.
+    let scaled = if raw <= 1.0 { raw * 1_000.0 } else { raw };
+    let intent = parsed
+        .get("intent")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    Some(grade(scaled, intent, confidence))
+}
+
+/// What the judge is shown, as data: the last few turns, the bot's last line,
+/// and the line under judgement. Shared by both wire shapes.
+pub(crate) fn state(situation: &Situation) -> Value {
+    let recent: Vec<Value> = situation
+        .recent
+        .iter()
+        .rev()
+        .take(RECENT_TURNS)
+        .rev()
+        .map(|(who, what)| json!({ "who": who, "said": what }))
+        .collect();
+    json!({
+        "room": { "recent": recent, "assistant_last": situation.ours },
+        "candidate": situation.line,
+    })
+}
+
 /// Read the answer. `None` when the shape is not the one we asked for.
 pub(crate) fn read(body: &Value, confidence: u16) -> Option<Verdict> {
     let answers = body.get("answers")?;
@@ -191,18 +276,24 @@ pub(crate) fn read(body: &Value, confidence: u16) -> Option<Verdict> {
         .and_then(Value::as_str)
         .unwrap_or("other")
         .to_string();
+    Some(grade(probability as f64, &intent, confidence))
+}
+
+/// The one place the bar is applied, so both wire shapes agree.
+fn grade(probability: f64, intent: &str, confidence: u16) -> Verdict {
+    let probability = probability.clamp(0.0, 1_000.0).round() as i64;
     // A line the judge reads as plain chatter has to clear a higher bar than a
     // line it reads as aimed at the bot: the same 0.7 means different things.
-    let bar = match intent.as_str() {
+    let bar = match intent {
         "asking_the_bot" => i64::from(confidence).saturating_sub(100),
         "other" => i64::from(confidence).saturating_add(100),
         _ => i64::from(confidence),
     };
-    Some(Verdict {
+    Verdict {
         speak: probability >= bar,
         probability: probability.clamp(0, 1_000) as u16,
-        intent,
-    })
+        intent: intent.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -287,12 +378,72 @@ mod tests {
         assert!(Judge::new(&cfg, "k").is_none(), "开关默认关");
         let on = LlmDecide {
             enabled: true,
+            endpoint: "https://judge.example/v1".into(),
             ..LlmDecide::default()
         };
         assert!(Judge::new(&on, "  ").is_none(), "没 key 判不了");
         let judge = Judge::new(&on, " k ").expect("有开关有 key");
-        assert_eq!(judge.endpoint, DEFAULT_ENDPOINT);
+        assert_eq!(judge.endpoint, "https://judge.example/v1");
         assert_eq!(judge.model, "jev-latest");
         assert_eq!(judge.confidence, 700);
+        assert_eq!(judge.style, DecideStyle::Chat, "默认按 OpenAI 兼容");
+    }
+
+    #[test]
+    fn a_chat_judge_without_an_address_is_never_built() {
+        crate::install_crypto_provider();
+        let on = LlmDecide {
+            enabled: true,
+            ..LlmDecide::default()
+        };
+        assert!(Judge::probe(&on, "k").is_none(), "聊天型没有厂商默认地址");
+        let typesafe = LlmDecide {
+            style: DecideStyle::Typesafe,
+            ..on
+        };
+        let judge = Judge::probe(&typesafe, "k").expect("类型化有默认地址");
+        assert_eq!(judge.endpoint, DEFAULT_ENDPOINT);
+        assert_eq!(judge.style, DecideStyle::Typesafe);
+    }
+
+    #[test]
+    fn the_panel_button_can_test_judging_before_the_switch_is_on() {
+        crate::install_crypto_provider();
+        let off = LlmDecide {
+            endpoint: "https://judge.example/v1".into(),
+            ..LlmDecide::default()
+        };
+        assert!(Judge::new(&off, "k").is_none(), "总开关关着时不建");
+        let probe = Judge::probe(&off, "k").expect("测试按钮不受开关限制");
+        assert_eq!(probe.confidence, 700);
+        assert!(Judge::probe(&off, "   ").is_none(), "没有 key 就测不了");
+    }
+
+    #[test]
+    fn the_chat_shape_appends_the_completions_path_once() {
+        assert_eq!(
+            chat_url("https://relay.example/v1"),
+            "https://relay.example/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url(" https://relay.example/v1/chat/completions/ "),
+            "https://relay.example/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn a_chat_answer_is_read_from_json_and_sometimes_from_a_fence() {
+        let plain = json!({
+            "choices": [{ "message": { "content": "{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\"}" } }]
+        });
+        let verdict = read_chat(&plain, 700).expect("严格 JSON");
+        assert!(verdict.speak);
+        assert_eq!(verdict.probability, 900);
+        let fenced = json!({
+            "choices": [{ "message": { "content": "```json\n{\"should_reply\": 30, \"intent\": \"smalltalk\"}\n```" } }]
+        });
+        let verdict = read_chat(&fenced, 700).expect("围栏 + 百分数");
+        assert!(!verdict.speak);
+        assert_eq!(verdict.probability, 30);
     }
 }

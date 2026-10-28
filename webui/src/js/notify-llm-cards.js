@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -1037,9 +1037,23 @@ function renderDecideThreshold(els) {
 function renderDecideControls(els, current, options = {}) {
   if (!els?.decideEnabled) return;
   const disabled = options.busy === true || current?.ready !== true;
-  for (const key of ['decideEnabled', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideKey', 'decideSave']) {
+  for (const key of ['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideKey', 'decideSave', 'decideTest']) {
     if (els[key]) els[key].disabled = disabled;
   }
+}
+
+function renderDecideStyle(doc, els, style) {
+  const select = els.decideStyle;
+  if (!select) return;
+  if (!select.options || select.options.length === 0) {
+    for (const item of LLM_DECIDE_STYLES) {
+      const option = doc.createElement('option');
+      option.value = item.id;
+      option.textContent = item.label;
+      select.appendChild(option);
+    }
+  }
+  select.value = style;
 }
 
 function renderDecideDirty(els, dirty) {
@@ -1051,6 +1065,7 @@ function renderDecideInto(doc, els, current, options = {}) {
   if (!els?.decideEnabled) return;
   const decide = normalizeDecide(current?.decide);
   els.decideEnabled.checked = decide.enabled;
+  renderDecideStyle(doc, els, decide.style);
   if (els.decideEndpoint) els.decideEndpoint.value = decide.endpoint;
   if (els.decideModel) els.decideModel.value = decide.model;
   if (els.decideThreshold) els.decideThreshold.value = String(decidePercent(decide.confidence_permille));

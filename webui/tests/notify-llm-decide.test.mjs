@@ -117,6 +117,7 @@ const DECIDE = {
   model: 'judge-1',
   confidence_permille: 835,
   per_hour: 42,
+      style: 'chat',
   key_set: true,
 };
 
@@ -183,6 +184,7 @@ test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () =>
     model: 'jev-latest',
     confidence_permille: 700,
     per_hour: 60,
+      style: 'chat',
     key_set: false,
   });
   assert.deepEqual(normalizeDecide({
@@ -191,6 +193,7 @@ test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () =>
     model: '  ',
     confidence_permille: 1234,
     per_hour: 0,
+      style: 'chat',
     key_set: 1,
   }), {
     enabled: false,
@@ -198,6 +201,7 @@ test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () =>
     model: '',
     confidence_permille: 1000,
     per_hour: 1,
+      style: 'chat',
     key_set: false,
   });
   assert.equal(clampDecideConfidence(''), 700);
@@ -260,6 +264,7 @@ test('decidePatch：revision、阈值边界与密钥三态', () => {
     model: 'judge-1',
     confidence_permille: 0,
     per_hour: 600,
+      style: 'chat',
   }, '阈值 0 与频率上限都要夹住');
 
   assert.equal(decidePatch(view, { threshold: '100' }).confidence_permille, 1000);
@@ -380,6 +385,7 @@ test('保存：改动标脏，滑杆实时更新，PUT body 带齐字段并回�
       model: 'judge-1',
       confidence_permille: 900,
       per_hour: 42,
+      style: 'chat',
       api_key: 'sk-1',
     });
 
@@ -448,6 +454,7 @@ test('接话判定区块位置、id、默认值与关键文案齐全', async () 
     'notify-llm-decide-model', 'notify-llm-decide-threshold', 'notify-llm-decide-threshold-value',
     'notify-llm-decide-per-hour', 'notify-llm-decide-key', 'notify-llm-decide-key-state',
     'notify-llm-decide-save', 'notify-llm-decide-result', 'notify-llm-decide-error',
+    'notify-llm-decide-test', 'notify-llm-decide-test-result', 'notify-llm-decide-style',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
   }
@@ -457,7 +464,8 @@ test('接话判定区块位置、id、默认值与关键文案齐全', async () 
   assert.match(html, /关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。/);
   assert.match(html, /把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。/);
   assert.match(html, /每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。/);
-  assert.match(html, /placeholder="https:\/\/api\.typesafe\.ai\/v1\/systemone"/);
+  assert.match(html, /placeholder="https:\/\/api\.example\.com\/v1"/);
+  assert.match(html, /id="notify-llm-decide-style"/);
   assert.match(html, /placeholder="留空使用已保存凭据"/);
   assert.match(html, /id="notify-llm-decide-threshold"[^>]*min="0"[^>]*max="100"[^>]*step="1"/);
   assert.match(html, /id="notify-llm-decide-per-hour"[^>]*min="1"[^>]*max="600"/);

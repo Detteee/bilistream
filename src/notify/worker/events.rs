@@ -553,7 +553,7 @@ impl Worker {
     /// hardest thing to debug from the outside, so this line is `info`.
     pub(super) fn log_assistant_readiness(&self) {
         let llm = &self.cfg.llm;
-        let providers = super::super::llm::plan_routes(&llm, &self.llm_providers, false).len();
+        let providers = super::super::llm::plan_routes(llm, &self.llm_providers, false).len();
         let groups = self.roster.assistant_count();
         let decide_key = !self.llm_decide_key.is_empty();
         let reason = if !self.cfg.enabled {
