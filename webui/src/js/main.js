@@ -1,3 +1,7 @@
+// 面板版本：页头注入的快照号，吐出到控制台，一眼能看出页面是不是这一版的。
+const assetVersion = document.querySelector('meta[name="asset-version"]')?.content || '';
+if (assetVersion) console.info('[bilistream] 面板版本', assetVersion);
+
 // main.js — view router, login gate, SSE wakeup, and timers.
 
 import { isDashboardVisible, showNotification } from './dom.js';

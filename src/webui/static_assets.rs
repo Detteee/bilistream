@@ -118,6 +118,13 @@ impl StaticAssets {
                 }
             }
         }
+        // Stamp the snapshot into the page itself: "my panel is stale" and
+        // "the feature was never built" look identical from the outside, and
+        // this is the one number that tells them apart.
+        index = index.replace(
+            "</head>",
+            &format!("<meta name=\"asset-version\" content=\"{version}\"></head>"),
+        );
         files.insert("index.html".into(), index.into_bytes());
         Self {
             version,
