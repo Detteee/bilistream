@@ -688,12 +688,16 @@ impl Worker {
             return;
         }
         // Unasked answers pass one more gate: a group that just heard from us
-        // is not owed a fourth line, whatever opened the door. A direct call
-        // (`@`, the name, a reply to us) is someone asking, so it skips the dice
-        // and only pays the hourly budget.
+        // is not owed a fourth line, whatever opened the door — the dice, a
+        // keyword, or the judge saying yes. A direct call (`@`, the name, a
+        // reply to us) is someone asking, so it skips the dice and only pays
+        // the hourly budget. A follow-up to our own line is the tail of a
+        // conversation the group already started with us, so it skips it too.
         if matches!(
             trigger,
-            super::super::llm::Trigger::TopicHit | super::super::llm::Trigger::Chance
+            super::super::llm::Trigger::TopicHit
+                | super::super::llm::Trigger::Chance
+                | super::super::llm::Trigger::Judged
         ) {
             let willing = self
                 .density

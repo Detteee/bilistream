@@ -1379,6 +1379,37 @@ async fn a_judged_line_is_answered_through_the_same_door_as_an_at() {
 }
 
 #[tokio::test]
+async fn the_judge_also_respects_how_much_the_group_has_heard() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在聊今晚的台"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    // The group already heard three lines inside the five-minute window: the
+    // judge saying yes does not buy a fourth, or the density gate would be a
+    // rule only the dice have to follow.
+    let mut heard = super::super::budget::Density::default();
+    for at in [
+        now.saturating_sub(10),
+        now.saturating_sub(20),
+        now.saturating_sub(30),
+    ] {
+        heard.note(at);
+    }
+    worker.density.insert(GROUP.to_string(), heard);
+
+    worker.answer_group_judged(GROUP, "g-judged-3", "你们在聊啥呢", None, None, now);
+    settle().await;
+    assert!(
+        mock.messages().is_empty(),
+        "the window is full, so the judge waits too"
+    );
+    assert_eq!(relay.calls(), 0);
+}
+
+#[tokio::test]
 async fn a_judged_line_with_no_relay_key_stays_silent_and_spends_nothing() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
