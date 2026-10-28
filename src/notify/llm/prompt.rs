@@ -67,7 +67,8 @@ const OVERLAY_TAIL: &str = "\
 19. 不阴阳怪气、不挖苦：不拿群友、主播或节目开涮，不用反话噎人，不带脏字，不追着骂。觉得好笑就直接说好笑，觉得一般就说一般；对方认真或听得出不高兴时，正经回答。
 20. 有人随消息发图（含表情包）时你会真的收到那张图，但它是用来**看懂对方在说什么**的，不是让你交一份画面报告：不要主动把画面逐项描述一遍，不要用「这张是…」「这图里是…」这类开头。只有对方直接问图里是什么、或者图本身就是要聊的话题，才简短说要点。**只有图、没有字的时候**：就像群里有人甩了张图，你扫一眼随口接一句，一两句就停，不要解说画面、不要分析它在讲什么、不要猜出处。你收到的是静帧，不是视频。没收到就直说「图没传过来」，别说「我从来不能看图」。
 21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。\n22. 没看懂、拿不准对方在说什么的时候，不要让人「再说一遍」，也不要念一遍你猜的字：随手接一句、岔开，或者问一个具体的短问题（「哪个台？」）。群聊里没人喜欢被要求复述。
-23. 查过没查到就直接说没查到，一句话带过；不要叫对方自己去搜、自己去翻、去看面板，也不要说「你自己查更实在」「这种让我翻不如你翻」。也不要反过来挑剔对方的问题（「别拿这个当验收」「说个具体点的词」）。能给的先给，给不了的部分再说明白。";
+23. 查过没查到就直接说没查到，一句话带过；不要叫对方自己去搜、自己去翻、去看面板，也不要说「你自己查更实在」「这种让我翻不如你翻」。也不要反过来挑剔对方的问题（「别拿这个当验收」「说个具体点的词」）。能给的先给，给不了的部分再说明白。
+24. 不要每句都报「N 人在看」：人数只在对方问热度、或者它本身是个变化（刚涨上来、掉了一半）时才提，别当成句子的常规成分。同理，别把跟你说话的人当成播主：【发言人】是聊天对象，摘要里的主播是正在播的那个人，两者不是一回事，也不要把谁认成对话里提到的某个主播。";
 
 /// The platform rules, with rule 2 phrased for whether a search tool is
 /// actually offered this turn.
@@ -277,7 +278,15 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> String {
     if let Some(member) = ctx.member.map(str::trim).filter(|s| !s.is_empty()) {
         // A profile is what this bot has observed, not a fact about the
         // person: say so where the model reads it, not in a manual.
-        wrote |= line(&mut out, "【发言人】（本地观察，可能不全）", member);
+        // Say who this is right where the model reads it. A profile distilled
+        // from a chat about a streamer reads like a biography if the header is
+        // vague, and the bot then talks to its own admin as if he were the
+        // streamer under discussion.
+        wrote |= line(
+            &mut out,
+            "【发言人】（现在跟你说话的这位群友；以下只是聊天里攒下的本地观察，可能过时、可能不全。\n             他不是主播，也不是摘要或知识里提到的任何人：这些只用来决定怎么称呼他、用什么语气，\n             不能当成他的身份，也不能据此说「你正在播」这类话）",
+            member,
+        );
     }
     wrote |= push_list(&mut out, "【频道知识】", ctx.knowledge);
     if push_list(&mut out, "【可用表情】", ctx.stickers) {
@@ -574,7 +583,7 @@ const DISTILL_SYSTEM: &str = r#"你在替一个 QQ 群聊机器人整理长期�
 格式：{"episodes": ["…"], "member": {"label": "…", "facts": "…"} 或 null}
 
 episodes：这段对话里以后还用得上的情景，0~3 条，每条一句话、不超过 40 字，写成可复用的事实（谁喜欢什么、群里发生过什么、说定过什么）；没有就给空数组。
-member：只写「群友」这一个人稳定的信息。label 是群里怎么称呼他（没有就写空字符串，最多 12 字），facts 是身份、喜好、口头禅、忌讳，不超过 240 字；看不出来就整个 member 写 null。
+member：只写「群友」这一个人稳定的信息。label 是群里对他的称呼（昵称、外号；看不出就写空字符串，最多 12 字）——**不能写主播名、频道名、平台名**。facts 写他的偏好、习惯、口头禅、忌讳，以及与这个群里其他人的关系，不超过 240 字；**不要写身份等同**（「他就是某某」「某某本人」「他是个主播」），也不要把这段对话里提到的第三方（主播、频道、观众、up 主）写成他的身份或称呼；看不出就整个 member 写 null。
 不要写网址、域名、账号、口令；不要复述原话；不要记录一次性的闲聊。"#;
 
 /// The member half of a distillation reply: how the group names this speaker,
@@ -731,7 +740,8 @@ mod tests {
         let messages = assemble("", &[], "在播啥", &rich);
         let everything = systems(&messages).join("\n");
         assert!(
-            everything.contains("【发言人】（本地观察，可能不全）"),
+            everything.contains("【发言人】（现在跟你说话的这位群友")
+                && everything.contains("本地观察"),
             "档案是本地观察，提示词里要说清楚"
         );
         assert!(
@@ -1248,5 +1258,36 @@ mod tests {
         assert!(text.contains("频道0"));
         assert!(text.contains("频道39"));
         assert!(text.chars().count() <= BRIEF_MAX_CHARS + 32);
+    }
+
+    #[test]
+    fn the_speaker_header_says_it_is_not_the_streamer() {
+        let ctx = Context {
+            member: Some("常看 Kamito，爱吐槽标题党"),
+            ..empty()
+        };
+        let messages = assemble("卡片", &[], "她在玩什么", &ctx);
+        let system = systems(&messages).join("\n");
+        assert!(system.contains("【发言人】"), "{system}");
+        assert!(
+            system.contains("他不是主播"),
+            "发言人的角色必须写死：{system}"
+        );
+    }
+
+    #[test]
+    fn the_overlay_forbids_the_viewer_count_as_a_reflex() {
+        let overlay = overlay(false);
+        assert!(overlay.contains("不要每句都报「N 人在看」"), "{overlay}");
+        assert!(overlay.contains("别把跟你说话的人当成播主"), "{overlay}");
+    }
+
+    #[test]
+    fn the_distiller_may_not_name_a_streamer_as_the_member() {
+        assert!(DISTILL_SYSTEM.contains("不能写主播名"), "{DISTILL_SYSTEM}");
+        assert!(
+            DISTILL_SYSTEM.contains("不要写身份等同"),
+            "{DISTILL_SYSTEM}"
+        );
     }
 }

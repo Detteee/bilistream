@@ -1228,7 +1228,7 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
 
     let sent = relay.seen.lock().unwrap()[0].1.to_string();
     assert!(
-        !sent.contains("【发言人】"),
+        !sent.contains("【发言人】（现在跟你说话的这位群友"),
         "没有档案就不该有这一节：{sent}"
     );
 }
