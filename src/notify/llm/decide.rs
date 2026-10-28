@@ -22,8 +22,9 @@ use crate::notify::config::{DecideStyle, LlmDecide, MAX_DECIDE_PER_HOUR};
 /// is generous for a classifier and short enough to still feel like a chat.
 pub(crate) const JUDGE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How many turns of the room the judge gets. Enough to see who is talking to
-/// whom, short enough to stay cheap.
+/// How many turns of the room the judge gets. A turn is one line each way, so
+/// the window is twice this many entries: enough to see who is talking to whom,
+/// short enough to stay cheap.
 pub(crate) const RECENT_TURNS: usize = 6;
 
 /// The vendor's own address when the operator left the field empty.
@@ -341,12 +342,22 @@ pub(crate) fn read_chat(body: &Value, confidence: u16) -> Option<Verdict> {
 /// What the judge is shown, as data: the last few turns, the bot's last line,
 /// and the line under judgement. Shared by both wire shapes.
 pub(crate) fn state(situation: &Situation) -> Value {
-    let recent: Vec<Value> = situation
+    // Entries alternate 群友/助理, so six turns is twelve entries. Cutting at
+    // six showed three exchanges and always started mid-turn.
+    let window: Vec<(String, String)> = situation
         .recent
         .iter()
         .rev()
-        .take(RECENT_TURNS)
+        .take(RECENT_TURNS * 2)
         .rev()
+        .cloned()
+        .collect();
+    let window = match window.first() {
+        Some((who, _)) if who == "助理" => window.into_iter().skip(1).collect(),
+        _ => window,
+    };
+    let recent: Vec<Value> = window
+        .iter()
         .map(|(who, what)| json!({ "who": who, "said": what }))
         .collect();
     let mut room = json!({ "recent": recent, "assistant_last": situation.ours });
@@ -426,8 +437,8 @@ mod tests {
             .collect();
         let body = request("jev-latest", &s);
         let recent = body["state"]["room"]["recent"].as_array().unwrap();
-        assert_eq!(recent.len(), RECENT_TURNS);
-        assert_eq!(recent[RECENT_TURNS - 1]["said"], "第19句");
+        assert_eq!(recent.len(), RECENT_TURNS * 2, "六轮十二条");
+        assert_eq!(recent[RECENT_TURNS * 2 - 1]["said"], "第19句");
     }
 
     #[test]
@@ -574,5 +585,55 @@ mod tests {
         let verdict = read_chat(&fenced, 700).expect("围栏 + 百分数");
         assert!(!verdict.speak);
         assert_eq!(verdict.probability, 30);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn room(entries: &[(&str, &str)]) -> Situation {
+        Situation {
+            recent: entries
+                .iter()
+                .map(|(who, what)| ((*who).to_string(), (*what).to_string()))
+                .collect(),
+            ours: None,
+            line: "再发".to_string(),
+            ours_age_secs: None,
+            burst: 0,
+        }
+    }
+
+    #[test]
+    fn the_window_is_six_whole_turns_not_six_entries() {
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            entries.push(("群友", format!("问{i}")));
+            entries.push(("助理", format!("答{i}")));
+        }
+        let situation = Situation {
+            recent: entries
+                .iter()
+                .map(|(who, what)| ((*who).to_string(), what.clone()))
+                .collect(),
+            ours: None,
+            line: "再发".to_string(),
+            ours_age_secs: None,
+            burst: 0,
+        };
+        let state = state(&situation);
+        let recent = state["room"]["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 12, "六轮就是十二条");
+        assert_eq!(recent[0]["said"], "问4");
+        assert_eq!(recent[11]["said"], "答9");
+    }
+
+    #[test]
+    fn a_window_never_starts_with_the_assistant_on_its_own() {
+        let situation = room(&[("助理", "答上一轮"), ("群友", "你刚才说啥"), ("助理", "答")]);
+        let state = state(&situation);
+        let recent = state["room"]["recent"].as_array().unwrap();
+        assert_eq!(recent[0]["who"], "群友");
     }
 }
