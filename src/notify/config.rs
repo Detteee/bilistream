@@ -269,6 +269,11 @@ pub enum SearchBackend {
     /// `bing.com/search?format=rss`: no key, and the RSS shape is stable.
     Bing,
     /// The HTML result page. No key; occasionally refuses a datacenter IP.
+    ///
+    /// The panel has always spelled this `duckduckgo`; the derived
+    /// `snake_case` spelling would be `duck_duck_go`, so both are accepted and
+    /// the compact one is what we write back.
+    #[serde(rename = "duckduckgo", alias = "duck_duck_go", alias = "ddg")]
     DuckDuckGo,
     /// Needs a key, returns clean JSON.
     Tavily,
@@ -646,6 +651,18 @@ pub fn llm_base_url_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_spelling_of_duckduckgo_is_accepted() {
+        // The panel sends `duckduckgo`; the derived snake_case name would be
+        // `duck_duck_go`. Both must load, and the compact one is what we write
+        // back, or the panel would show a value it does not offer.
+        let compact: SearchBackend = serde_json::from_str("\"duckduckgo\"").unwrap();
+        assert_eq!(compact, SearchBackend::DuckDuckGo);
+        let derived: SearchBackend = serde_json::from_str("\"duck_duck_go\"").unwrap();
+        assert_eq!(derived, SearchBackend::DuckDuckGo);
+        assert_eq!(serde_json::to_string(&compact).unwrap(), "\"duckduckgo\"");
+    }
 
     #[test]
     fn llm_base_urls_are_https_or_loopback_and_never_carry_userinfo() {

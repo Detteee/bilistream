@@ -375,6 +375,11 @@ pub(crate) struct Job {
 /// Built per reply from the live settings rather than cached on the worker: the
 /// switch has to be able to follow a panel save without a restart.
 pub(crate) fn search_of(cfg: &LlmConfig, key: &str) -> Option<Arc<search::Search>> {
+    // The switch and the backend are two separate fields; turning the switch
+    // off must win, or the panel's "关闭" would still send lookups.
+    if !cfg.search.enabled {
+        return None;
+    }
     search::Search::new(&cfg.search, key).map(Arc::new)
 }
 
@@ -403,6 +408,17 @@ pub(crate) fn split_sticker(raw: &str) -> (String, Option<String>) {
     (text.trim().to_string(), name)
 }
 
+/// 表情包发不出去时拿来顶替的一句话。空消息会被 QQ 拒收，群里就静默了；
+/// 这比没有回应更糟，所以宁可用一句实话占位。
+const STICKER_FALLBACK: &str = "表情包这边没发出去，等会儿再试。";
+
+/// 模型只回了空白（或只回了一个没用的标记）时的兜底。同样是为了不留静默。
+const EMPTY_FALLBACK: &str = "这句我没接上，你再说一遍？";
+
+/// 只写标记、不写正文时给图配的一句。QQ 的被动消息正文不能是空的，而
+/// 「发个表情包」这种情形本来也不需要正文。
+const STICKER_CAPTION: &str = "看这个";
+
 /// 发一条带表情的被动回复；标记找不到图或 QQ 拒收都返回 `None`，让调用方
 /// 退回纯文本。
 async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send::Outcome> {
@@ -413,6 +429,11 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     // is nothing left to answer.
     let outbound::Reply::Passive(ticket) = &job.reply else {
         return None;
+    };
+    let caption = if caption.trim().is_empty() {
+        STICKER_CAPTION
+    } else {
+        caption
     };
     let item = stickers::by_name(&job.store, name)?;
     let (bytes, _) = stickers::read(&job.store, &item.file)?;
@@ -489,15 +510,27 @@ pub(crate) async fn run(job: Job) {
         }
     };
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
-    let (text, sticker) = split_sticker(&text);
+    let (mut text, sticker) = split_sticker(&text);
     let outcome = match sticker.as_deref() {
         Some(name) if matches!(scope, memory::Scope::Group(_)) => {
             match send_sticker(&job, &text, name).await {
                 Some(outcome) => outcome,
-                None => send(&job, &text).await,
+                None => {
+                    // 只写了标记、没写正文时，标记被吃掉就是一条空消息：QQ 拒收，
+                    // 群里什么都不出现。宁可说一句，也不要静默。
+                    if text.trim().is_empty() {
+                        text = STICKER_FALLBACK.to_string();
+                    }
+                    send(&job, &text).await
+                }
             }
         }
-        _ => send(&job, &text).await,
+        _ => {
+            if text.trim().is_empty() {
+                text = EMPTY_FALLBACK.to_string();
+            }
+            send(&job, &text).await
+        }
     };
     if !outcome.sent {
         // The relay answered but QQ refused the message: the group never saw
@@ -530,6 +563,12 @@ pub(crate) async fn run(job: Job) {
 /// the reverse) would look like a delivery in the logs and reach nobody, so the
 /// channel is derived from the scope rather than passed in beside it.
 async fn send(job: &Job, text: &str) -> group_send::Outcome {
+    if text.trim().is_empty() {
+        // A blank passive message is refused by QQ: refuse it here instead, so
+        // the log says why nothing reached the group.
+        tracing::warn!("LLM 助手：正文为空，不发空消息");
+        return group_send::Outcome::refused(None, 0);
+    }
     // Long answers go out in pieces, one reply each: a single passive message
     // carries far less than a model can write, and truncating it loses the
     // point of the answer. `reply_for` stops at the window's budget.
@@ -648,6 +687,7 @@ async fn snapshot() -> Option<String> {
         .map(|stream| prompt::Live {
             name: stream.channel_name.as_str(),
             title: Some(stream.title.as_str()),
+            topic: stream.topic.as_deref(),
             area: stream.suggested_area_name.as_deref(),
             viewers: stream.live_viewers,
         })

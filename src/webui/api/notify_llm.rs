@@ -651,8 +651,22 @@ pub(crate) async fn update_llm_search(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
-    Json(mut update): Json<SearchUpdate>,
+    body: axum::body::Bytes,
 ) -> Response {
+    // Parse by hand: the derived extractor answers with axum's English
+    // "unknown variant" text, which the panel would show verbatim. A panel bug
+    // (it once sent `duckduckgo` for `duck_duck_go`) should read like a field
+    // problem, not like a deserializer.
+    let mut update: SearchUpdate = match serde_json::from_slice(&body) {
+        Ok(update) => update,
+        Err(_) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                Some(json!({ "code": "invalid_field", "field": "llm.search" })),
+                "搜索设置里有不认识的值",
+            )
+        }
+    };
     if !mutation_allowed(&auth, &headers, generation) {
         update.wipe();
         return forbidden_origin();
@@ -1335,10 +1349,12 @@ mod tests {
 
         let view = save_builtin(&store.1, None, "", Vec::new(), None, true).expect("恢复默认");
         assert_eq!(view["builtin"]["overridden"], false);
+        // The shipped card is prose and gets rewritten; assert on what it is
+        // about, not on a phrase that a rewrite may drop.
         assert!(view["builtin"]["content"]
             .as_str()
             .unwrap()
-            .contains("直播助手"));
+            .contains("B 站直播转发服务"));
         assert_eq!(store::default_card(&store.1).unwrap(), "");
     }
 
