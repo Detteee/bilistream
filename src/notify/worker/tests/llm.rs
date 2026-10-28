@@ -1274,14 +1274,18 @@ async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
     let body = relay.seen.lock().unwrap()[0].1.to_string();
     assert!(body.contains("【可用表情】"), "{body}");
     assert!(body.contains("开心"), "{body}");
-    // 记忆里存的是群里看到的那句话，不带标记。
+    // 记忆里留下的是群里看到的那两样：一句话加一张表情包。标记要留，不然
+    // 下一轮模型会把自己发的图当成普通句子，转头去解释它。
     assert_eq!(
         worker
             .llm_memory
             .lock()
             .unwrap()
             .turns(memory::Scope::Group(1), now),
-        vec![("说点什么".to_string(), "今天也辛苦啦".to_string())]
+        vec![(
+            "说点什么".to_string(),
+            "今天也辛苦啦\n[[sticker:开心]]".to_string()
+        )]
     );
 }
 

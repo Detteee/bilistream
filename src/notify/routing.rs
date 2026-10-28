@@ -91,6 +91,20 @@ pub(crate) fn unprompted(content: &str, rules: Unprompted<'_>, roll: u16) -> Gro
     Group::Skip
 }
 
+/// What the probability door costs this message.
+///
+/// A picture with no words is how people drop a sticker: it punctuates the
+/// conversation instead of starting one, and a bot that answers every one of
+/// them reads as a parrot. So the door charges double for those, and only when
+/// the operator turned the door on at all.
+pub(crate) fn priced(permille: u16, bare_picture: bool) -> u16 {
+    if bare_picture {
+        permille / 2
+    } else {
+        permille
+    }
+}
+
 /// Whether the message is about streams without naming the bot. Only the words
 /// the operator listed count: guessing by topic would fire on every sentence
 /// that happens to contain 「播」.

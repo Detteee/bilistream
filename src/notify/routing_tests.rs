@@ -202,3 +202,12 @@ fn a_topic_hit_is_worth_more_than_a_lucky_roll() {
     };
     assert_eq!(unprompted("在看什么直播", rules, 0), Group::TopicHit);
 }
+
+#[test]
+fn a_picture_with_no_words_costs_double_at_the_probability_door() {
+    assert_eq!(super::priced(120, false), 120);
+    assert_eq!(super::priced(120, true), 60);
+    // A door the operator shut stays shut whatever the picture looks like.
+    assert_eq!(super::priced(0, true), 0);
+    assert_eq!(super::priced(1, true), 0);
+}

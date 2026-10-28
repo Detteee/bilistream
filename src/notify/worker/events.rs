@@ -447,6 +447,12 @@ impl Worker {
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        // A picture with no words is the shape of a sticker: people drop them as
+        // punctuation rather than as a way to start a conversation. Answering
+        // every one of those reads as a parrot, so the probability door charges
+        // double for them. A direct call is still taken at face value.
+        let bare_picture =
+            content.trim().is_empty() && attachment.is_some_and(|attachment| attachment.is_image());
         let wake = &self.cfg.llm.wake;
         let trigger = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
@@ -470,7 +476,7 @@ impl Worker {
                         super::super::routing::Unprompted {
                             topic: wake.topic,
                             keywords: &wake.keywords,
-                            permille: wake.permille,
+                            permille: super::super::routing::priced(wake.permille, bare_picture),
                         },
                         wake_roll(),
                     )

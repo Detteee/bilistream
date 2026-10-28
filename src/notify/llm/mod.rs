@@ -546,10 +546,14 @@ pub(crate) async fn run(job: Job) {
     };
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
     let (mut text, sticker) = split_sticker(&text);
+    let mut sticker_sent: Option<String> = None;
     let outcome = match sticker.as_deref() {
         Some(name) if matches!(scope, memory::Scope::Group(_)) => {
             match send_sticker(&job, &text, name).await {
-                Some(outcome) => outcome,
+                Some(outcome) => {
+                    sticker_sent = Some(name.to_string());
+                    outcome
+                }
                 None => {
                     // 只写了标记、没写正文时，标记被吃掉就是一条空消息：QQ 拒收，
                     // 群里什么都不出现。宁可说一句，也不要静默。
@@ -574,8 +578,15 @@ pub(crate) async fn run(job: Job) {
         return;
     }
     {
+        // What the group saw stays in the history as what it saw: a caption plus
+        // a sticker. Without the marker the next turn reads its own sticker as a
+        // plain sentence and starts explaining the picture it just sent.
+        let remembered = match sticker_sent.as_deref() {
+            Some(name) => format!("{text}\n[[sticker:{name}]]"),
+            None => text.clone(),
+        };
         let mut memory = memory::lock(&job.memory);
-        memory.remember(scope, &job.user_text, &text, job.now);
+        memory.remember(scope, &job.user_text, &remembered, job.now);
         // Keep the id QQ gave us so a later message quoting it can be answered
         // without an `@`. A missing id costs only that trigger.
         if let (Some(id), memory::Scope::Group(_)) = (outcome.id.as_deref(), scope) {
