@@ -32,11 +32,18 @@ pub(crate) fn missing_asset_count(directory: &Path) -> usize {
         .count()
 }
 
+/// Bring the on-disk panel up to the bundled one.
+///
+/// The bundled copy has to match the running binary — a new binary serving last
+/// release's `index.html` is a panel with yesterday's buttons missing, which
+/// looks exactly like a feature that was never built. So a file that differs is
+/// replaced, not just a file that is missing. Build outputs are the only thing
+/// this touches; nothing the operator wrote lives under `webui/`.
 pub(crate) fn install_missing_assets(directory: &Path) -> std::io::Result<usize> {
     let mut installed = 0;
     for (relative, bytes) in BUNDLED_ASSETS {
         let path = directory.join(relative);
-        if path.is_file() {
+        if std::fs::read(&path).ok().as_deref() == Some(*bytes) {
             continue;
         }
         if let Some(parent) = path.parent() {
@@ -53,16 +60,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repairs_partial_installation_without_overwriting_existing_assets() {
+    fn an_upgrade_replaces_a_stale_panel_and_installs_the_missing_files() {
         let directory =
             std::env::temp_dir().join(format!("bilistream-assets-{}", std::process::id()));
         std::fs::create_dir_all(directory.join("webui/dist")).unwrap();
         let index = directory.join("webui/dist/index.html");
-        std::fs::write(&index, b"existing installation").unwrap();
+        std::fs::write(&index, b"last release's panel").unwrap();
         install_missing_assets(&directory).unwrap();
-        assert_eq!(std::fs::read(&index).unwrap(), b"existing installation");
+        assert_ne!(
+            std::fs::read(&index).unwrap(),
+            b"last release's panel",
+            "旧面板必须被新二进制里的替换掉，否则新增的按钮永远不出现"
+        );
         assert_eq!(missing_asset_count(&directory), 0);
-        assert_eq!(install_missing_assets(&directory).unwrap(), 0);
+        assert_eq!(
+            install_missing_assets(&directory).unwrap(),
+            0,
+            "第二次没有变化"
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
