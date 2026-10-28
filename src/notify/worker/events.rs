@@ -548,6 +548,50 @@ impl Worker {
         self.answer_group_line(openid, msg_id, &content, attachment, author, trigger, now);
     }
 
+    /// Say once, when the gateway comes up, whether the assistant can actually
+    /// speak — and if not, which switch is keeping it quiet. Silence is the
+    /// hardest thing to debug from the outside, so this line is `info`.
+    pub(super) fn log_assistant_readiness(&self) {
+        let llm = &self.cfg.llm;
+        let providers = super::super::llm::plan_routes(&llm, &self.llm_providers, false).len();
+        let groups = self.roster.assistant_count();
+        let decide_key = !self.llm_decide_key.is_empty();
+        let reason = if !self.cfg.enabled {
+            "通知总开关关着"
+        } else if !llm.enabled {
+            "群助手总开关关着"
+        } else if providers == 0 {
+            "没有可用的提供商（地址、密钥、模型三样都要有）"
+        } else if groups == 0 {
+            "没有任何群勾了「群助手」"
+        } else if !llm.auto && !llm.decide.enabled {
+            "自动搭话和接话判定都关着，只会回 @ 与查询"
+        } else if llm.decide.enabled && !decide_key {
+            "接话判定开着但没有保存判定服务密钥，判定不会跑"
+        } else {
+            ""
+        };
+        if reason.is_empty() {
+            tracing::info!(
+                providers,
+                groups,
+                auto = llm.auto,
+                decide = llm.decide.enabled,
+                decide_key,
+                "QQ 群助手就绪"
+            );
+        } else {
+            tracing::info!(
+                providers,
+                groups,
+                auto = llm.auto,
+                decide = llm.decide.enabled,
+                decide_key,
+                "QQ 群助手可能不说话：{reason}"
+            );
+        }
+    }
+
     /// Ask the decision model about one unaddressed line, off the event loop.
     ///
     /// Only the lines every cheap door refused get here. The judgement runs in
@@ -566,17 +610,21 @@ impl Worker {
     ) {
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
+            tracing::debug!("接话判定没跑：判定开关关着");
             return;
         }
         // A picture with no words is a sticker, and a one-character reply is
         // usually a laugh: neither is worth a paid lookup.
         if content.trim().chars().count() < 2 {
+            tracing::debug!("接话判定没跑：消息太短，不值得花一次请求");
             return;
         }
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            tracing::info!("接话判定没跑：这个群没有勾「群助手」");
             return;
         };
         let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
+            tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
         };
         let hourly = super::super::llm::decide::Judge::hourly(cfg);
@@ -586,7 +634,7 @@ impl Worker {
             .or_default()
             .allow(now, JUDGE_MIN_SECS, hourly)
         {
-            tracing::debug!("QQ 群这一小时的接话判定额度已用完");
+            tracing::info!("接话判定没跑：这一小时的判定额度已用完");
             return;
         }
         let scope = super::super::llm::memory::Scope::Group(local_id);
@@ -612,7 +660,7 @@ impl Worker {
         tokio::spawn(async move {
             match judge.ask(&situation).await {
                 Ok(verdict) if verdict.speak => {
-                    tracing::debug!(
+                    tracing::info!(
                         probability = verdict.probability,
                         intent = %verdict.intent,
                         "接话判定：接"
@@ -628,14 +676,14 @@ impl Worker {
                         })
                         .await;
                 }
-                Ok(verdict) => tracing::debug!(
+                Ok(verdict) => tracing::info!(
                     probability = verdict.probability,
                     intent = %verdict.intent,
                     "接话判定：不接"
                 ),
                 // Fail closed: a judge that cannot answer must not make the
                 // bot chattier than it was before the judge existed.
-                Err(error) => tracing::debug!(code = error.code(), "接话判定失败，按不接处理"),
+                Err(error) => tracing::warn!(code = error.code(), "接话判定失败，按不接处理"),
             }
         });
     }

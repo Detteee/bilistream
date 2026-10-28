@@ -214,6 +214,15 @@ impl Roster {
             .find_map(|entry| entry.queryable().filter(|(_, target)| *target == openid))
     }
 
+    /// How many groups the operator ticked for the assistant. Used only by the
+    /// one startup line that explains silence.
+    pub fn assistant_count(&self) -> usize {
+        self.groups
+            .iter()
+            .filter(|entry| entry.assistable().is_some())
+            .count()
+    }
+
     pub fn target_ids(&self) -> Vec<u32> {
         self.targets().into_iter().map(|(id, _)| id).collect()
     }

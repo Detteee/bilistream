@@ -198,6 +198,7 @@ impl Worker {
             GatewayEvent::Ready => {
                 self.gateway_state = ("online", now, None);
                 self.bad_credentials = false;
+                self.log_assistant_readiness();
             }
             GatewayEvent::Closed {
                 reason,
