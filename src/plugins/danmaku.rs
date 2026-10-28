@@ -127,6 +127,23 @@ fn load_channels() -> Result<ChannelsConfig, Box<dyn std::error::Error>> {
     Ok(config)
 }
 
+/// Every channel's group aliases, keyed by the name the panel shows.
+///
+/// The assistant has to answer with the name the group uses ("kamito"), not the
+/// official channel title, so the alias list has to reach the prompt. This goes
+/// through the same cache as the rest of the plugin: no extra file reads.
+pub fn channel_aliases() -> std::collections::HashMap<String, Vec<String>> {
+    let Ok(config) = load_channels() else {
+        return std::collections::HashMap::new();
+    };
+    config
+        .channels
+        .into_iter()
+        .filter(|channel| !channel.aliases.is_empty())
+        .map(|channel| (channel.name, channel.aliases))
+        .collect()
+}
+
 pub fn get_channel_id(
     platform: &str,
     channel_name: &str,

@@ -68,7 +68,8 @@ const OVERLAY_TAIL: &str = "\
 20. 有人随消息发图（含表情包）时你会真的收到那张图，但它是用来**看懂对方在说什么**的，不是让你交一份画面报告：不要主动把画面逐项描述一遍，不要用「这张是…」「这图里是…」这类开头。只有对方直接问图里是什么、或者图本身就是要聊的话题，才简短说要点。**只有图、没有字的时候**：就像群里有人甩了张图，你扫一眼随口接一句，一两句就停，不要解说画面、不要分析它在讲什么、不要猜出处。你收到的是静帧，不是视频。没收到就直说「图没传过来」，别说「我从来不能看图」。
 21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。\n22. 没看懂、拿不准对方在说什么的时候，不要让人「再说一遍」，也不要念一遍你猜的字：随手接一句、岔开，或者问一个具体的短问题（「哪个台？」）。群聊里没人喜欢被要求复述。
 23. 查过没查到就直接说没查到，一句话带过；不要叫对方自己去搜、自己去翻、去看面板，也不要说「你自己查更实在」「这种让我翻不如你翻」。也不要反过来挑剔对方的问题（「别拿这个当验收」「说个具体点的词」）。能给的先给，给不了的部分再说明白。
-24. 不要每句都报「N 人在看」：人数只在对方问热度、或者它本身是个变化（刚涨上来、掉了一半）时才提，别当成句子的常规成分。同理，别把跟你说话的人当成播主：【发言人】是聊天对象，摘要里的主播是正在播的那个人，两者不是一回事，也不要把谁认成对话里提到的某个主播。";
+24. 不要每句都报「N 人在看」：人数只在对方问热度、或者它本身是个变化（刚涨上来、掉了一半）时才提，别当成句子的常规成分。同理，别把跟你说话的人当成播主：【发言人】是聊天对象，摘要里的主播是正在播的那个人，两者不是一回事，也不要把谁认成对话里提到的某个主播。
+25. 说主播用群里正在叫的名字：摘要里写着「（群里叫 X）」的，X 就是大家平时的叫法，对方这么叫你也就这么叫；不要自己换成频道全称、译名，也不要加「老师」「さん」这类后缀。第一次需要指认时可以连全称一起说一次，之后跟着对方叫。";
 
 /// The platform rules, with rule 2 phrased for whether a search tool is
 /// actually offered this turn.
@@ -372,6 +373,10 @@ fn push_list(out: &mut String, label: &str, items: &[String]) -> bool {
 /// One channel that is on air right now.
 pub(crate) struct Live<'a> {
     pub name: &'a str,
+    /// The names this group actually calls the channel ("kamito、かみと").
+    /// Rendered beside the official name so the assistant answers with the
+    /// word the group is using instead of reading out the full title.
+    pub aka: Option<&'a str>,
     /// The stream's own title — the best hint at what is actually being played.
     pub title: Option<&'a str>,
     /// The platform's own category (`talk`, `singing`, a game name). Better than
@@ -388,6 +393,7 @@ pub(crate) struct Live<'a> {
 /// One channel that is scheduled but has not started.
 pub(crate) struct Upcoming<'a> {
     pub name: &'a str,
+    pub aka: Option<&'a str>,
     pub title: Option<&'a str>,
     pub area: Option<&'a str>,
     /// Already formatted for the reader ("今晚 20:00"), not a timestamp.
@@ -420,7 +426,10 @@ pub(crate) fn brief(
         let owner_line = match live.iter().find(|entry| entry.name == owner) {
             Some(entry) => {
                 let (title, extras) = live_row(entry);
-                format!("本频道「{}」正在播：{title}{extras}", one_line(owner))
+                format!(
+                    "本频道「{}」正在播：{title}{extras}",
+                    named(owner, entry.aka)
+                )
             }
             None => format!("本频道「{}」当前没开播", one_line(owner)),
         };
@@ -433,7 +442,11 @@ pub(crate) fn brief(
             continue;
         }
         let (title, extras) = live_row(entry);
-        others.push(format!("{}《{}》{extras}", one_line(entry.name), title));
+        others.push(format!(
+            "{}《{}》{extras}",
+            named(entry.name, entry.aka),
+            title
+        ));
     }
 
     if others.is_empty() {
@@ -525,9 +538,18 @@ fn live_row(entry: &Live<'_>) -> (String, String) {
     (title, extras)
 }
 
+/// The official name plus the group's own name for it, when the panel knows one.
+fn named(name: &str, aka: Option<&str>) -> String {
+    let name = one_line(name);
+    match aka.map(one_line).filter(|aka| !aka.is_empty()) {
+        Some(aka) => format!("{name}（群里叫 {aka}）"),
+        None => name,
+    }
+}
+
 /// `名字《标题》时间（像分区）`.
 fn upcoming_line(entry: &Upcoming<'_>) -> String {
-    let name = one_line(entry.name);
+    let name = named(entry.name, entry.aka);
     let title = entry.title.map(one_line).filter(|title| !title.is_empty());
     let when = entry.when.map(one_line).filter(|when| !when.is_empty());
     let area = entry
@@ -1078,6 +1100,7 @@ mod tests {
     fn brief_names_the_channels_and_drops_every_link() {
         let live = [
             Live {
+                aka: None,
                 name: "小A",
                 title: Some("深夜 https://evil.example.com/x 杂谈"),
                 topic: None,
@@ -1085,6 +1108,7 @@ mod tests {
                 viewers: None,
             },
             Live {
+                aka: None,
                 name: "小B",
                 title: None,
                 topic: None,
@@ -1108,6 +1132,7 @@ mod tests {
     fn a_live_row_carries_the_title_the_category_and_the_crowd() {
         let live = [
             Live {
+                aka: None,
                 name: "小A",
                 title: Some("杂谈营业"),
                 topic: None,
@@ -1115,6 +1140,7 @@ mod tests {
                 viewers: Some(1234),
             },
             Live {
+                aka: None,
                 name: "小B",
                 title: Some("深夜杂谈"),
                 topic: None,
@@ -1139,6 +1165,7 @@ mod tests {
     #[test]
     fn a_brief_carries_the_schedule_as_well_as_the_live_row() {
         let live = [Live {
+            aka: None,
             name: "小A",
             title: Some("深夜杂谈"),
             topic: None,
@@ -1146,6 +1173,7 @@ mod tests {
             viewers: None,
         }];
         let upcoming = [Upcoming {
+            aka: None,
             name: "小B",
             title: Some("周末歌回"),
             area: Some("虚拟主播"),
@@ -1165,6 +1193,7 @@ mod tests {
     #[test]
     fn a_platform_category_is_stated_as_fact_instead_of_a_guess() {
         let live = [Live {
+            aka: None,
             name: "一ノ瀬うるは",
             title: Some("消えろぶっ飛ばされんうちにな"),
             topic: Some("talk"),
@@ -1215,6 +1244,7 @@ mod tests {
     #[test]
     fn a_cut_title_keeps_the_end_where_it_says_what_is_happening() {
         let live = [Live {
+            aka: None,
             name: "龍巻ちせ",
             title: Some(
                 "◤ League of Legends ◢　#LTK Season: Finale CC Masters 応援WPするぞ！ ◤ぶいすぽっ！ #龍巻ちせ ◢",
@@ -1243,6 +1273,7 @@ mod tests {
         let items: Vec<Live<'_>> = names
             .iter()
             .map(|name| Live {
+                aka: None,
                 name: name.as_str(),
                 title: Some("一个相当长的直播间标题，用来把摘要撑爆"),
                 topic: None,
@@ -1289,5 +1320,24 @@ mod tests {
             DISTILL_SYSTEM.contains("不要写身份等同"),
             "{DISTILL_SYSTEM}"
         );
+    }
+    #[test]
+    fn a_row_falls_back_to_the_name_the_group_uses() {
+        let live = [Live {
+            aka: Some("kamito、かみと"),
+            name: "紡木こかげ",
+            title: Some("雑談"),
+            topic: None,
+            area: None,
+            viewers: Some(12),
+        }];
+        let text = brief(&live, &[], None).expect("brief");
+        assert!(text.contains("（群里叫 kamito、かみと）"), "{text}");
+    }
+
+    #[test]
+    fn the_overlay_asks_for_the_groups_own_name() {
+        let overlay = overlay(false);
+        assert!(overlay.contains("说主播用群里正在叫的名字"), "{overlay}");
     }
 }
