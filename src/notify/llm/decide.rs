@@ -39,6 +39,9 @@ pub(crate) enum Error {
     Rejected,
     /// DNS, timeout, TLS, connection reset.
     Unreachable,
+    /// The relay answered 5xx: the model it mapped is not served over the path
+    /// we called (a Jev-only channel asked for `chat/completions`, say).
+    Upstream,
     /// A wall in front of the endpoint answered instead: a Cloudflare
     /// challenge, a captive portal, a proxy login page. The verdict cannot be
     /// read out of HTML, and retrying the same way will not change that.
@@ -52,6 +55,7 @@ impl Error {
             Error::Rejected => "judge_rejected",
             Error::Unreachable => "judge_unreachable",
             Error::Blocked => "judge_blocked",
+            Error::Upstream => "judge_upstream",
         }
     }
 }
@@ -68,6 +72,9 @@ impl Error {
             Error::Unreachable => "连不上判定服务：检查地址、证书与出网",
             Error::Blocked => {
                 "判定地址前面有防护墙（Cloudflare 人机验证之类），回的是网页不是 JSON：换一个没被拦的地址，或让对方放行服务器 IP"
+            }
+            Error::Upstream => {
+                "中转回了 500「not implemented」：这个模型不吃这条路径。要么把接口类型换成 TypeSafe（地址填到 /v1，会自动补 /systemone），要么换一个支持 chat/completions 的模型名"
             }
         }
     }
@@ -157,7 +164,10 @@ impl Judge {
     /// sentence.
     pub(crate) async fn ask(&self, situation: &Situation) -> Result<Verdict, Error> {
         let (url, body) = match self.style {
-            DecideStyle::Typesafe => (self.endpoint.clone(), request(&self.model, situation)),
+            DecideStyle::Typesafe => (
+                typesafe_url(&self.endpoint),
+                request(&self.model, situation),
+            ),
             DecideStyle::Chat => (
                 chat_url(&self.endpoint),
                 chat_request(&self.model, situation),
@@ -196,6 +206,9 @@ impl Judge {
         );
         if html {
             return Err(Error::Blocked);
+        }
+        if reply.status().is_server_error() {
+            return Err(Error::Upstream);
         }
         if !reply.status().is_success() {
             return Err(Error::Rejected);
@@ -253,6 +266,18 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
 
 /// Where a chat-completions endpoint lives. Operators paste the base (`…/v1`)
 /// far more often than the full path, and some paste the full path anyway.
+/// Where a relay keeps the System One endpoint. `/v1/systemone` is what the
+/// new-api style gateways expose, and operators paste `…/v1` far more often
+/// than the full path; the vendor's own URL already ends with it.
+fn typesafe_url(endpoint: &str) -> String {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.ends_with("/systemone") || base.ends_with("/v1/systemone") {
+        base.to_string()
+    } else {
+        format!("{base}/systemone")
+    }
+}
+
 fn chat_url(endpoint: &str) -> String {
     let base = endpoint.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
@@ -425,6 +450,30 @@ mod tests {
         assert!(read(&json!({ "answers": {} }), 700).is_none());
         assert!(read(&json!({ "text": "接" }), 700).is_none());
         assert!(read(&json!({}), 700).is_none());
+    }
+
+    #[test]
+    fn the_paths_are_filled_in_from_whatever_the_operator_pasted() {
+        assert_eq!(
+            typesafe_url("https://r.example/v1"),
+            "https://r.example/v1/systemone"
+        );
+        assert_eq!(
+            typesafe_url("https://api.typesafe.ai/v1/systemone"),
+            "https://api.typesafe.ai/v1/systemone"
+        );
+        assert_eq!(
+            typesafe_url("https://r.example/v1/"),
+            "https://r.example/v1/systemone"
+        );
+        assert_eq!(
+            chat_url("https://r.example/v1"),
+            "https://r.example/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_url("https://r.example/v1/chat/completions"),
+            "https://r.example/v1/chat/completions"
+        );
     }
 
     #[test]
