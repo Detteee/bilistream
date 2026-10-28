@@ -626,23 +626,30 @@ async fn snapshot() -> Option<String> {
         .ok()
         .map(|cfg| cfg.priority_channel.channel_name)
         .filter(|name| !name.trim().is_empty());
-    let items: Vec<(&str, Option<&str>)> = query
+    let live: Vec<prompt::Live<'_>> = query
         .streams
         .iter()
         .filter(|stream| !stream.is_placeholder && stream.status == "live")
-        .map(|stream| (stream.channel_name.as_str(), Some(stream.title.as_str())))
+        .map(|stream| prompt::Live {
+            name: stream.channel_name.as_str(),
+            title: Some(stream.title.as_str()),
+            area: stream.suggested_area_name.as_deref(),
+            viewers: stream.live_viewers,
+        })
         .collect();
     // 预告 是「今晚谁来」的答案，模型不知道就只会说没人在播。时间用同一套
     // UTC+8 短格式，和通知里看到的一致。
     let now = crate::storage::now();
-    let upcoming: Vec<(String, Option<String>, Option<String>)> = query
+    // Owned first so the formatted time outlives the borrow the structs need.
+    let upcoming_owned: Vec<(String, String, Option<String>, Option<String>)> = query
         .streams
         .iter()
         .filter(|stream| !stream.is_placeholder && stream.status == "upcoming")
         .map(|stream| {
             (
                 stream.channel_name.clone(),
-                Some(stream.title.trim().to_string()).filter(|title| !title.is_empty()),
+                stream.title.trim().to_string(),
+                stream.suggested_area_name.clone(),
                 stream
                     .start_scheduled
                     .as_deref()
@@ -651,11 +658,16 @@ async fn snapshot() -> Option<String> {
             )
         })
         .collect();
-    let upcoming: Vec<(&str, Option<&str>, Option<&str>)> = upcoming
+    let upcoming: Vec<prompt::Upcoming<'_>> = upcoming_owned
         .iter()
-        .map(|(name, title, when)| (name.as_str(), title.as_deref(), when.as_deref()))
+        .map(|(name, title, area, when)| prompt::Upcoming {
+            name: name.as_str(),
+            title: Some(title.as_str()).filter(|title| !title.is_empty()),
+            area: area.as_deref(),
+            when: when.as_deref(),
+        })
         .collect();
-    prompt::brief(&items, &upcoming, owner.as_deref())
+    prompt::brief(&live, &upcoming, owner.as_deref())
 }
 
 /// P: the operator's card, or the shipped one when they have not written one.
