@@ -80,7 +80,26 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     const has = Boolean(String(app_id ?? '').trim());
     return { ...config, qq: { ...rest, appid_set: has, app_id_hint: has ? String(app_id).slice(-4) : null } };
   };
-  const settings = () => ({ pending_live_events: pending(), revision, config: shownConfig(), secret_revision: 1, openid_revision: 1, credentials_generation: 7, watch_revision: 1, appsecret_set: true, openid_set: true, openid_bound_at: now() - 86400, ...budget(), ...watchFields() });
+  // Card-font fixture: installed WenKai/Yozai plus three optional catalog
+  // entries, so the screenshot harness can exercise the new picker without a
+  // real /api/notify/fonts route.
+  const cardFont = () => ({
+    available: true,
+    emoji_available: true,
+    managed: true,
+    active: ['wenkai', 'yozai'],
+    installed_bytes: 25_928_940 + 15_605_374 + 1_475_052,
+    fonts: [
+      { id: 'marker_gothic', label: '霞鹜漫黑（MarkerGothic）', size: 3_082_908, installed: false, active: false, installed_bytes: null },
+      { id: 'wenkai', label: '霞鹜文楷（WenKai）', size: 25_928_940, installed: true, active: true, installed_bytes: 25_928_940 },
+      { id: 'yuan975', label: '975 圆体（975Yuan）', size: 14_525_950, installed: false, active: false, installed_bytes: null },
+      { id: 'yozai', label: '悠哉字体（Yozai）', size: 15_605_374, installed: true, active: true, installed_bytes: 15_605_374 },
+      { id: 'kose', label: '小赖字体（Kose/Xiaolai）', size: 22_220_806, installed: false, active: false, installed_bytes: null },
+      { id: 'custom', label: '自定义字体 URL', size: 0, installed: false, active: false, installed_bytes: null },
+    ],
+    emoji: { id: 'openmoji', label: 'OpenMoji（标题符号）', size: 1_475_052, installed: true, active: true, installed_bytes: 1_475_052 },
+  });
+  const settings = () => ({ pending_live_events: pending(), revision, card_font: cardFont(), config: shownConfig(), secret_revision: 1, openid_revision: 1, credentials_generation: 7, watch_revision: 1, appsecret_set: true, openid_set: true, openid_bound_at: now() - 86400, ...budget(), ...watchFields() });
   const status = () => {
     const t = now();
     const last = mode === 'low' ? { ok: false, status: 'skipped_quota', at: t - 600 }

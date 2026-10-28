@@ -645,7 +645,7 @@ export async function unbindFlow({ settings, remove, reload }) {
 }
 
 // ---------------------------------------------------------------------------
-// §17 本直播间开播/下播 (Addendum A rev 2)
+// §17 B站直播间开播/换台/下播 (Addendum A rev 2)
 
 // `skipped_quota` is a held notice, not a failure (§17.4): it never turns the
 // badge red, never feeds 错误 / Trace ID and never counts as `ok === false`.
@@ -699,7 +699,7 @@ export function wakeupBudgetView(budget, { available = true, push = undefined } 
     { sep: ' · ' },
     { text: `保留 ${reserve} 用于故障通知` },
   ];
-  if (low) segments.push({ sep: '，' }, { text: '开播/下播只用被动回复', suffix: true });
+  if (low) segments.push({ sep: '，' }, { text: '开播/下播/换台只用被动回复', suffix: true });
   return {
     main: segments.map(seg => seg.sep ?? seg.text).join(''),
     segments,
@@ -825,7 +825,7 @@ export function withLiveEvents(form, checked) {
 export function liveEventsFieldError(error) {
   const data = error?.body?.data;
   return data?.code === 'invalid_field' && data.field === 'live_events_enabled'
-    ? '开播/下播开关的值无效，请刷新后重试。' : '';
+    ? '开播/下播/换台开关的值无效，请刷新后重试。' : '';
 }
 
 // ---------------------------------------------------------------------------

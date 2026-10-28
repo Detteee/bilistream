@@ -440,9 +440,20 @@ test('watch and font lists fill columns from the panel width, not the viewport',
   assert.match(html, /id="notify-group-watch-select-all"/, 'group watch list has select-all');
   assert.match(html, /id="notify-card-font-select-all"/, 'query-card fonts have select-all');
   assert.match(html, /id="notify-card-emoji-font"/, 'emoji fallback is a separate roster');
-  assert.match(html, /勾选的CJK字体会下载到服务器/, 'CJK pool copy names CJK, not 中文');
+  assert.match(html, /可选的开源 CJK 字体，勾选后会下载到服务器/, 'optional catalog copy stays neutral');
+  assert.match(html, /<div class="notify-font-panel" id="notify-card-font-panel" hidden>/,
+    'font library starts collapsed behind the summary row');
+  assert.match(html, /id="notify-card-font-disclosure"[^>]*aria-controls="notify-card-font-panel"/,
+    'font library opens from an explicit disclosure button');
+  assert.match(html, /id="notify-card-font-available-list"/, 'optional fonts live in their own list');
+  assert.match(html, /id="notify-card-font-custom-list"/, 'custom URL font has its own list');
   assert.match(html, /标题 emoji 用这项，不参与随机/, 'emoji help stays off the CJK random pool');
-  assert.doesNotMatch(html, /notify-watch-picker/, 'watch lists are an always-visible roster, not a closed fold');
+  assert.match(html, /id="notify-watch-disclosure"[^>]*aria-controls="notify-watch-body"/,
+    'private watch roster opens from a disclosure button');
+  assert.match(html, /<div class="notify-watch-body" id="notify-watch-body" hidden>/,
+    'private watch roster starts collapsed');
+  assert.match(html, /id="notify-group-watch-disclosure"[^>]*aria-controls="notify-group-watch-body"/,
+    'group watch roster has its own disclosure button');
   assert.match(html, /class="settings-help-text notify-font-status"/,
     'apply-row status is a flex item, not the default block help text');
 });

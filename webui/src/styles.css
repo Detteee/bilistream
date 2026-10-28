@@ -5519,9 +5519,37 @@ html.light-theme .analytics {
   }
 }
 
-/* 关注列表：说明紧跟开关，花名册占满整张卡，宽窗口能排更多频道。 */
-#view-notify .notify-rules-body > .notify-watch > .notify-toggle-row {
+/* 关注列表：开关旁边是展开按钮，说明紧跟其后，花名册占满整张卡。 */
+#view-notify .notify-rules-body > .notify-watch > .notify-watch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
   margin-top: var(--sp-1);
+}
+
+#view-notify .notify-rules-body > .notify-watch > .notify-watch-head > .notify-toggle-row {
+  flex: 1 1 18rem;
+  min-width: 0;
+  margin-top: 0;
+}
+
+#view-notify .notify-watch-disclosure {
+  flex: 0 0 auto;
+}
+
+#view-notify .notify-watch-disclosure-icon {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 15px;
+  fill: none;
+  stroke: currentColor;
+  transition: transform var(--dur) var(--ease);
+}
+
+#view-notify .notify-watch-disclosure[aria-expanded="true"] .notify-watch-disclosure-icon {
+  transform: rotate(180deg);
 }
 
 #view-notify .notify-rules-body > .notify-watch > .settings-help-text:not(.is-invalid) {
@@ -5851,4 +5879,275 @@ html.light-theme .analytics {
 
 #view-logs .log-panel + .log-panel .panel__title > svg {
   color: var(--brand-2);
+}
+
+/* --------------------------------------------------------------------------
+   查询图字体：先给一行摘要与「选择字体」，字体库按需展开。
+   已安装和可下载分开，避免把五套字体摊成一整面推广墙。
+   -------------------------------------------------------------------------- */
+
+#view-notify #notify-card-font {
+  align-self: start;
+}
+
+#view-notify .notify-font-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  margin-top: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  min-width: 0;
+}
+
+#view-notify .notify-font-mark {
+  flex: 0 0 38px;
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--brand) 9%, var(--surface-1));
+  color: var(--brand);
+  font-size: var(--fs-lg);
+  font-weight: 650;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+#view-notify .notify-font-summary-text {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+#view-notify .notify-font-summary-text > strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#view-notify .notify-font-summary-text > small {
+  overflow: hidden;
+  margin: 0;
+  max-width: none;
+  color: var(--text-mute);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#view-notify .notify-font-disclosure {
+  flex: 0 0 auto;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+#view-notify .notify-font-disclosure-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  transition: transform var(--dur) var(--ease);
+}
+
+#view-notify .notify-font-disclosure[aria-expanded="true"] .notify-font-disclosure-icon {
+  transform: rotate(180deg);
+}
+
+#view-notify .notify-font-panel {
+  display: block;
+  margin-top: var(--sp-3);
+  padding: var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+  min-width: 0;
+}
+
+#view-notify .notify-font-panel > * + * {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--line);
+}
+
+#view-notify .notify-font-group {
+  min-width: 0;
+}
+
+#view-notify .notify-font-group-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+  min-width: 0;
+}
+
+#view-notify .notify-font-group-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 650;
+}
+
+#view-notify .notify-font-bulk {
+  gap: var(--sp-1);
+  margin-left: auto;
+}
+
+#view-notify .notify-font-bulk .btn-ghost {
+  min-height: 32px;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+#view-notify .notify-font-list {
+  margin-top: var(--sp-2);
+}
+
+#view-notify .notify-font-custom-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#view-notify .notify-font-empty {
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-3);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+  color: var(--text-mute);
+  text-align: center;
+  max-width: none;
+}
+
+#view-notify .notify-font-more {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-1);
+}
+
+#view-notify .notify-font-more > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  list-style: none;
+}
+
+#view-notify .notify-font-more > summary::-webkit-details-marker {
+  display: none;
+}
+
+#view-notify .notify-font-more > summary::after {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  transform: rotate(45deg);
+  transition: transform var(--dur) var(--ease);
+}
+
+#view-notify .notify-font-more-count {
+  margin-left: auto;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+
+#view-notify .notify-font-more[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+#view-notify .notify-font-more > p {
+  margin: var(--sp-2) 0 0;
+  max-width: 68ch;
+}
+
+#view-notify .notify-font-custom {
+  max-width: 42rem;
+  margin-top: var(--sp-2);
+}
+
+#view-notify .notify-font-custom input {
+  min-height: 40px;
+}
+
+#view-notify .notify-font-panel > .notify-font-actions {
+  margin-top: 0;
+}
+
+#view-notify .notify-font-panel > .notify-font-actions .notify-font-status {
+  flex: 1 1 18rem;
+}
+
+@media (max-width: 700px) {
+  #view-notify .notify-font-disclosure {
+    width: 100%;
+    justify-content: center;
+  }
+
+  #view-notify .notify-font-group-head .notify-font-bulk {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  #view-notify .notify-font-panel {
+    padding: var(--sp-3);
+  }
+}
+
+@media (max-width: 560px) {
+  #view-notify .notify-font-picker {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    padding: var(--sp-3);
+  }
+
+  #view-notify .notify-font-mark {
+    grid-column: 1;
+    grid-row: 1;
+    flex-basis: 34px;
+    width: 34px;
+    height: 34px;
+    font-size: var(--fs-md);
+  }
+
+  #view-notify .notify-font-summary-text {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  #view-notify .notify-font-disclosure {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin-left: 0;
+  }
+
+  #view-notify .notify-font-panel > * + * {
+    margin-top: var(--sp-3);
+    padding-top: var(--sp-3);
+  }
+}
+
+/* 字体库展开时占满整行；收起时与 QQ 群并排，避免把群卡片拉出空白。 */
+#view-notify .notify-rules-body > #notify-groups {
+  align-self: start;
+}
+
+#view-notify .notify-rules-body:has(#notify-card-font .notify-font-panel:not([hidden])) > #notify-groups,
+#view-notify .notify-rules-body:has(#notify-card-font .notify-font-panel:not([hidden])) > #notify-card-font {
+  grid-column: 1 / -1;
 }

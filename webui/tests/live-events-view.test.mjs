@@ -61,11 +61,11 @@ test('B1: a blocked /status falls back to — after 90 s, driven by failed polls
 
 test('B2: the invalid_field error is described, marks the switch invalid, and clears', async () => {
   const e = els();
-  setLiveEventsError(e, '开播/下播开关的值无效，请刷新后重试。');
+  setLiveEventsError(e, '开播/下播/换台开关的值无效，请刷新后重试。');
   assert.equal(e.error.hidden, false);
   assert.equal(e.input.getAttribute('aria-describedby'), 'notify-live-events-help notify-wakeup-budget notify-live-events-error');
   assert.equal(e.input.getAttribute('aria-invalid'), 'true');
-  setLiveEventsError(e, '开播/下播开关的值无效，请刷新后重试。');
+  setLiveEventsError(e, '开播/下播/换台开关的值无效，请刷新后重试。');
   assert.equal(e.input.getAttribute('aria-describedby').split(' ').filter(x => x === 'notify-live-events-error').length, 1, 'no duplicates');
   setLiveEventsError(e, '');
   assert.equal(e.error.hidden, true);
@@ -77,7 +77,7 @@ test('B2: the invalid_field error is described, marks the switch invalid, and cl
 
 test('B3: budget phrases are separate nowrap spans; breaks only at · and ，', async () => {
   const low = budgetSegments(wakeupBudgetView({ wakeup_remaining: 2, wakeup_reserve: 2 }));
-  assert.deepEqual(low, [{ text: '唤醒推送 2/4' }, { sep: ' · ' }, { text: '保留 2 用于故障通知' }, { sep: '，' }, { text: '开播/下播只用被动回复', suffix: true }]);
+  assert.deepEqual(low, [{ text: '唤醒推送 2/4' }, { sep: ' · ' }, { text: '保留 2 用于故障通知' }, { sep: '，' }, { text: '开播/下播/换台只用被动回复', suffix: true }]);
   assert.deepEqual(budgetSegments(wakeupBudgetView({}, { available: false })), [{ text: '唤醒推送 —' }]);
   const e = els();
   renderLiveEventsInto(doc, e, { status: { quota: { wakeup_remaining: 1, wakeup_reserve: 2, wakeup_next_close_at: 1_790_000_000 } }, statusAt: 0, now: 0 });

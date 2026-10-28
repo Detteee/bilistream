@@ -2578,7 +2578,7 @@
                     <input type="checkbox" id="notify-live-events" aria-describedby="notify-live-events-help notify-wakeup-budget" checked disabled>
                     <span class="toggle-slider"></span>
                   </span>
-                  <span>本直播间开播/下播</span>
+                  <span>B站直播间开播/下播/换台</span>
                 </label>
                 <small class="settings-help-text" id="notify-live-events-help">占用 QQ 发送额度，故障通知优先；唤醒推送即 QQ 互动召回，30 天内最多 4 条</small>
                 <small class="settings-help-text is-invalid" id="notify-live-events-error" role="alert" hidden></small>
@@ -2586,7 +2586,7 @@
                 <p class="settings-help-text notify-budget" id="notify-wakeup-budget" data-tone="muted" aria-live="off">
                   <span class="notify-budget-main" id="notify-wakeup-main"><span class="notify-budget-seg">唤醒推送 —</span></span><span class="notify-budget-next" id="notify-wakeup-next" hidden></span>
                 </p>
-                <small class="settings-help-text notify-passive-hint" id="notify-passive-hint" hidden>当前可直接回复：开播/下播不占用唤醒推送额度</small>
+                <small class="settings-help-text notify-passive-hint" id="notify-passive-hint" hidden>当前可直接回复：开播/下播/换台不占用唤醒推送额度</small>
               </section>
 
               <section class="notify-section notify-noise" aria-labelledby="notify-noise-title">
@@ -2624,15 +2624,22 @@
                   <span>私聊开播通知关注列表</span>
                   <span class="cluster-badge" id="notify-watch-count" role="status">已关注 0 / 50</span>
                 </h3>
-                <label class="notify-toggle-row toggle-label">
-                  <span class="toggle-switch">
-                    <input type="checkbox" id="notify-watch-enabled" aria-describedby="notify-watch-help" disabled>
-                    <span class="toggle-slider"></span>
-                  </span>
-                  <span>关注的频道开播时发送 QQ 私信</span>
-                </label>
+                <div class="notify-watch-head">
+                  <label class="notify-toggle-row toggle-label">
+                    <span class="toggle-switch">
+                      <input type="checkbox" id="notify-watch-enabled" aria-describedby="notify-watch-help" disabled>
+                      <span class="toggle-slider"></span>
+                    </span>
+                    <span>关注的频道开播时发送 QQ 私信</span>
+                  </label>
+                  <button type="button" class="btn-secondary compact-btn notify-watch-disclosure" id="notify-watch-disclosure"
+                    aria-expanded="false" aria-controls="notify-watch-body" disabled>
+                    <svg class="notify-watch-disclosure-icon" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="notify-watch-disclosure-label">选择频道</span>
+                  </button>
+                </div>
                 <small class="settings-help-text" id="notify-watch-help">按频道关注，自动涵盖已关联的平台。同一场直播只通知一次，不占用唤醒推送额度。保存后同步到所有节点。</small>
-                <div class="notify-watch-body" id="notify-watch-body">
+                <div class="notify-watch-body" id="notify-watch-body" hidden>
                   <div class="notify-watch-roster" id="notify-watch-roster">
                     <div class="notify-watch-toolbar">
                       <div class="notify-watch-search-row">
@@ -2642,8 +2649,8 @@
                         <button type="button" class="btn-ghost" id="notify-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
                       </div>
                       <div class="notify-watch-bulk">
-                        <button type="button" class="btn-ghost" id="notify-watch-select-all">全选可见</button>
-                        <button type="button" class="btn-ghost" id="notify-watch-clear">清除可见</button>
+                        <button type="button" class="btn-ghost" id="notify-watch-select-all">全选</button>
+                        <button type="button" class="btn-ghost" id="notify-watch-clear">清除</button>
                       </div>
                     </div>
                     <small class="settings-help-text" id="notify-watch-results-count" role="status"></small>
@@ -2652,7 +2659,7 @@
                     <ul class="notify-watch-results" id="notify-watch-results" aria-label="频道列表"></ul>
                     <p class="settings-help-text notify-watch-no-results" id="notify-watch-no-results" hidden></p>
                   </div>
-                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
+                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选与清除只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-watch-error" role="alert" hidden></small>
               </section>
@@ -2673,24 +2680,62 @@
                   <span>查询图字体</span>
                   <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
                 </h3>
-                <p class="settings-help-text">勾选的CJK字体会下载到服务器，查询图随机用其中一个。未勾选时用服务器CJK字体。</p>
-                <div class="notify-font-roster">
-                  <div class="notify-watch-toolbar">
-                    <div class="notify-watch-bulk">
-                      <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
-                      <button type="button" class="btn-ghost" id="notify-card-font-clear">全不选</button>
+                <p class="settings-help-text">已安装的字体会继续可用；查询图会从已启用的字体中随机选一个。</p>
+                <div class="notify-font-picker">
+                  <span class="notify-font-mark" aria-hidden="true">Aa</span>
+                  <span class="notify-font-summary-text">
+                    <strong id="notify-card-font-summary">读取中…</strong>
+                    <small class="settings-help-text" id="notify-card-font-summary-meta">正在读取字体状态。</small>
+                  </span>
+                  <button type="button" class="btn-secondary compact-btn notify-font-disclosure" id="notify-card-font-disclosure"
+                    aria-expanded="false" aria-controls="notify-card-font-panel" disabled>
+                    <svg class="notify-font-disclosure-icon" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="notify-font-disclosure-label">选择字体</span>
+                  </button>
+                </div>
+                <div class="notify-font-panel" id="notify-card-font-panel" hidden>
+                  <section class="notify-font-group" aria-labelledby="notify-card-font-installed-title">
+                    <div class="notify-font-group-head">
+                      <h4 class="notify-font-group-title" id="notify-card-font-installed-title">已安装</h4>
+                      <span class="cluster-badge" id="notify-card-font-installed-count" role="status">0 个</span>
+                      <div class="notify-watch-bulk notify-font-bulk">
+                        <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
+                        <button type="button" class="btn-ghost" id="notify-card-font-clear">清除</button>
+                      </div>
                     </div>
+                    <p class="settings-help-text notify-font-empty" id="notify-card-font-installed-empty">还没有安装可选字体；查询图会使用服务器自带的 CJK 字体。</p>
+                    <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-installed-title"></ul>
+                  </section>
+                  <details class="notify-font-more" id="notify-card-font-more">
+                    <summary>
+                      <span>添加更多字体</span>
+                      <span class="notify-font-more-count" id="notify-card-font-available-count">0 个可选</span>
+                    </summary>
+                    <p class="settings-help-text">可选的开源 CJK 字体，勾选后会下载到服务器；不需要可以跳过。</p>
+                    <ul class="notify-font-list" id="notify-card-font-available-list" aria-label="可选字体"></ul>
+                  </details>
+                  <section class="notify-font-group" aria-labelledby="notify-card-font-custom-title">
+                    <div class="notify-font-group-head">
+                      <h4 class="notify-font-group-title" id="notify-card-font-custom-title">自定义字体</h4>
+                      <span class="cluster-badge" id="notify-card-font-custom-state" role="status">未安装</span>
+                    </div>
+                    <p class="settings-help-text">已经装好的直链可以继续使用；填写新直链会下载替换。</p>
+                    <ul class="notify-font-list notify-font-custom-list" id="notify-card-font-custom-list" aria-labelledby="notify-card-font-custom-title"></ul>
+                    <div class="notify-font-custom" id="notify-card-font-custom" hidden>
+                      <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
+                    </div>
+                  </section>
+                  <section class="notify-font-group" aria-labelledby="notify-card-emoji-title">
+                    <div class="notify-font-group-head">
+                      <h4 class="notify-font-group-title" id="notify-card-emoji-title">标题符号</h4>
+                    </div>
+                    <p class="settings-help-text" id="notify-card-emoji-help">标题 emoji 用这项，不参与随机。单色轮廓，和标题同色。</p>
+                    <ul class="notify-font-list notify-font-emoji" id="notify-card-emoji-font" aria-labelledby="notify-card-emoji-title"></ul>
+                  </section>
+                  <div class="notify-font-actions">
+                    <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
+                    <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
                   </div>
-                  <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
-                  <p class="settings-help-text" id="notify-card-emoji-help">标题 emoji 用这项，不参与随机。单色轮廓，和标题同色。</p>
-                  <ul class="notify-font-list notify-font-emoji" id="notify-card-emoji-font" aria-labelledby="notify-card-emoji-help"></ul>
-                </div>
-                <div class="notify-font-custom" id="notify-card-font-custom" hidden>
-                  <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
-                </div>
-                <div class="notify-font-actions">
-                  <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
-                  <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-card-font-error" role="alert" hidden></small>
               </section>
@@ -2700,15 +2745,22 @@
                   <span>群开播通知关注列表</span>
                   <span class="cluster-badge" id="notify-group-watch-count" role="status">已关注 0 / 50</span>
                 </h3>
-                <label class="notify-toggle-row toggle-label">
-                  <span class="toggle-switch">
-                    <input type="checkbox" id="notify-group-watch-enabled" aria-describedby="notify-group-watch-help" disabled>
-                    <span class="toggle-slider"></span>
-                  </span>
-                  <span>关注的频道开播时发送到勾选的 QQ 群</span>
-                </label>
+                <div class="notify-watch-head">
+                  <label class="notify-toggle-row toggle-label">
+                    <span class="toggle-switch">
+                      <input type="checkbox" id="notify-group-watch-enabled" aria-describedby="notify-group-watch-help" disabled>
+                      <span class="toggle-slider"></span>
+                    </span>
+                    <span>关注的频道开播时发送到勾选的 QQ 群</span>
+                  </label>
+                  <button type="button" class="btn-secondary compact-btn notify-watch-disclosure" id="notify-group-watch-disclosure"
+                    aria-expanded="false" aria-controls="notify-group-watch-body" disabled>
+                    <svg class="notify-watch-disclosure-icon" aria-hidden="true"><use href="#i-chevron" /></svg>
+                    <span class="notify-watch-disclosure-label">选择频道</span>
+                  </button>
+                </div>
                 <small class="settings-help-text" id="notify-group-watch-help">与私聊关注互相独立。同一场直播只向每个勾选群发送一次；群消息不含链接。保存后同步到所有节点。</small>
-                <div class="notify-watch-body" id="notify-group-watch-body">
+                <div class="notify-watch-body" id="notify-group-watch-body" hidden>
                   <div class="notify-watch-roster" id="notify-group-watch-roster">
                     <div class="notify-watch-toolbar">
                       <div class="notify-watch-search-row">
@@ -2718,8 +2770,8 @@
                         <button type="button" class="btn-ghost" id="notify-group-watch-search-clear" aria-label="清空频道搜索" hidden>清空</button>
                       </div>
                       <div class="notify-watch-bulk">
-                        <button type="button" class="btn-ghost" id="notify-group-watch-select-all">全选可见</button>
-                        <button type="button" class="btn-ghost" id="notify-group-watch-clear">清除可见</button>
+                        <button type="button" class="btn-ghost" id="notify-group-watch-select-all">全选</button>
+                        <button type="button" class="btn-ghost" id="notify-group-watch-clear">清除</button>
                       </div>
                     </div>
                     <small class="settings-help-text" id="notify-group-watch-results-count" role="status"></small>
@@ -2728,7 +2780,7 @@
                     <ul class="notify-watch-results" id="notify-group-watch-results" aria-label="频道列表"></ul>
                     <p class="settings-help-text notify-watch-no-results" id="notify-group-watch-no-results" hidden></p>
                   </div>
-                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
+                  <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选与清除只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-group-watch-error" role="alert" hidden></small>
               </section>

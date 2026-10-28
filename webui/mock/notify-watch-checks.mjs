@@ -25,10 +25,17 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     await ready();
   };
   const expand = async () => {
-    if (await evaluate(`${el('notify-watch-body')}.hidden`)) {
+    if (!(await evaluate(`${el('notify-watch-enabled')}.checked`))) {
       await evaluate(`${el('notify-watch-enabled')}.click()`);
+      await waitFor(`${el('notify-watch-enabled')}.checked`);
+    }
+    if (await evaluate(`${el('notify-watch-body')}.hidden`)) {
+      assert.equal(await evaluate(`${el('notify-watch-disclosure')}.getAttribute('aria-expanded')`), 'false',
+        'enabled watch list still starts collapsed');
+      await evaluate(`${el('notify-watch-disclosure')}.click()`);
       await waitFor(`!${el('notify-watch-body')}.hidden`);
     }
+    assert.equal(await evaluate(`${el('notify-watch-disclosure')}.getAttribute('aria-expanded')`), 'true');
   };
   const save = async () => {
     await evaluate(`${el('notify-save-btn')}.click()`);
@@ -51,8 +58,11 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
       'group watch list stays hidden until a QQ group is ticked');
     assert.equal(await evaluate(`${el('notify-watch-enabled')}.checked`), false);
     assert.equal(await evaluate(`${el('notify-watch-body')}.hidden`), true);
+    assert.equal(await evaluate(`${el('notify-watch-disclosure')}.disabled`), true,
+      'disclosure is disabled while the watch switch is off');
     assert.equal(await onlyConfiguredControls(), true);
     await expand();
+    assert.equal(await evaluate(`${el('notify-watch-disclosure')}.textContent.trim()`), '收起频道');
     assert.equal(await evaluate(`${options}.length`), 24, 'all channels browseable without typing');
     assert.equal(await evaluate(`${options}[0].checked`), true);
     assert.equal(await evaluate(`${held}.length`), 1);
@@ -167,7 +177,7 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
         await shot(`qq-watch-roster-${theme}-${width}.png`);
       }
     }
-    console.log('QQ watch browser checks passed: always-visible roster, select-all/clear, browse all 24 names, checkbox/Space, stable draft/focus, optional search, grouped save/reload, unavailable historical retention/removal, empty/unresolved, 320/375/768/1280 dark/light.');
+    console.log('QQ watch browser checks passed: collapsible roster, select-all/clear, browse all 24 names, checkbox/Space, stable draft/focus, optional search, grouped save/reload, unavailable historical retention/removal, empty/unresolved, 320/375/768/1280 dark/light.');
     console.log(JSON.stringify(measures));
   } finally {
     await fetch(`${base}/mock/notify-mode?mode=ok`);

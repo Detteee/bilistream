@@ -47,7 +47,7 @@ test('wakeup budget line: ok, warn at reserve, unknown when missing or stale', (
   for (const remaining of [2, 1, 0]) {
     const warn = wakeupBudgetView({ wakeup_remaining: remaining, wakeup_reserve: 2 });
     assert.equal(warn.tone, 'warn');
-    assert.equal(warn.main, `唤醒推送 ${remaining}/4 · 保留 2 用于故障通知，开播/下播只用被动回复`);
+    assert.equal(warn.main, `唤醒推送 ${remaining}/4 · 保留 2 用于故障通知，开播/下播/换台只用被动回复`);
   }
   assert.equal(wakeupBudgetView({ wakeup_remaining: 3, wakeup_reserve: 2, wakeup_next_close_at: null }).next, null, 'null hides the segment');
   assert.equal(wakeupBudgetView({ wakeup_remaining: 3, wakeup_reserve: 1 }).main.includes('保留 1'), true, 'reserve is never hard-coded');
