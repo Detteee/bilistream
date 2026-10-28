@@ -953,6 +953,9 @@ export function stickerNameFromFile(fileName) {
 
 // ---------- 人格卡：纯函数 ----------
 
+// 内置卡不住在 `cards` 里，它有自己的 id 和字段；`cards` 永远不含它。
+export const PERSONA_BUILTIN_ID = 'builtin';
+
 export function normalizePersonaCard(card = {}) {
   const raw = card && typeof card === 'object' ? card : {};
   return {
@@ -971,18 +974,103 @@ export function normalizePersonas(personas) {
   const builtin = raw.builtin && typeof raw.builtin === 'object' ? raw.builtin : {};
   return {
     revision: intOr(raw.revision, 0),
-    default_id: defaultId && ids.has(defaultId) ? defaultId : '',
+    // "" 和 "builtin" 都指向内置卡；空串原样留着，用户没动过下拉就不改它。
+    default_id: defaultId === PERSONA_BUILTIN_ID || ids.has(defaultId) ? defaultId : '',
     cards,
     builtin: {
+      id: PERSONA_BUILTIN_ID,
       name: String(builtin.name ?? '').trim() || PERSONA_BUILTIN_FALLBACK.name,
       content: String(builtin.content ?? ''),
+      overridden: builtin.overridden === true,
+      updated_at: intOr(builtin.updated_at, 0),
     },
   };
 }
 
-// 整表替换：已有卡必须原样回传 id，新卡的 id 传空串，让服务端分配。
-export function personaSaveBody(personas, cards, defaultId) {
-  return {
+// "" 与 "builtin" 在界面上是一件事（用内置卡），但提交时要保真：
+// 没动过下拉就回传服务端的原值，动过才发选中的那个。
+export function personaDefaultSemantic(value) {
+  return String(value ?? '') === '' ? PERSONA_BUILTIN_ID : String(value);
+}
+
+export function personaDefaultSelected(personas, draft) {
+  return personaDefaultSemantic(draft == null ? personas?.default_id : draft);
+}
+
+export function personaDefaultSubmit(personas, draft) {
+  if (draft !== null && draft !== undefined) return String(draft);
+  return String(personas?.default_id ?? '');
+}
+
+// 列表行也做成纯数据：内置卡永远第一张，副标题和可用按钮由这里定。
+export function personaRows(personas) {
+  const current = normalizePersonas(personas);
+  const builtinIsDefault = personaDefaultSemantic(current.default_id) === PERSONA_BUILTIN_ID;
+  const rows = [{
+    kind: 'builtin',
+    id: PERSONA_BUILTIN_ID,
+    name: current.builtin.name,
+    subtitle: current.builtin.overridden ? '已覆盖' : '出厂',
+    isDefault: builtinIsDefault,
+    // 没覆盖过就没有可恢复的东西，不画「恢复默认」。
+    actions: current.builtin.overridden ? ['edit', 'saveAs', 'restore'] : ['edit', 'saveAs'],
+  }];
+  for (const card of current.cards) {
+    rows.push({
+      kind: 'card',
+      id: card.id,
+      name: card.name,
+      updatedAt: card.updated_at,
+      isDefault: card.id === current.default_id,
+      actions: ['edit', 'default', 'delete'],
+    });
+  }
+  return rows;
+}
+
+// 编辑器有三种来路：自己的卡、改内置卡、把内置卡另存为新卡。
+export function personaEditorHeading(editor, personas) {
+  if (!editor?.open) return '新建人格卡';
+  if (editor.mode === 'builtin') return '编辑内置卡';
+  if (editor.mode === 'copy') return `另存为：${personas?.builtin?.name || PERSONA_BUILTIN_FALLBACK.name}`;
+  const card = (personas?.cards || []).find(item => item.id === editor.id);
+  return card ? `正在编辑：${card.name || '未命名'}` : '新建人格卡';
+}
+
+export function personaSaveLabel(editor) {
+  if (!editor?.open) return '保存这张';
+  if (editor.mode === 'builtin') return '保存覆盖';
+  if (editor.mode === 'copy') return '另存为';
+  return '保存这张';
+}
+
+export function personaEditorDirty(editor, personas, name, content) {
+  if (!editor?.open) return false;
+  if (editor.mode === 'builtin' || editor.mode === 'copy') {
+    const builtin = personas?.builtin || PERSONA_BUILTIN_FALLBACK;
+    return name !== builtin.name || content !== builtin.content;
+  }
+  if (editor.id) {
+    const card = (personas?.cards || []).find(item => item.id === editor.id);
+    if (!card) return true;
+    return name !== card.name || content !== card.content;
+  }
+  return name.trim() !== '' || content !== '';
+}
+
+/// 有未保存的改动吗：下拉选择算草稿，编辑器里的输入也算。
+export function personaDraftDirty(personas, editor, draftDefault, name, content) {
+  if (draftDefault !== null && draftDefault !== undefined
+    && personaDefaultSemantic(draftDefault) !== personaDefaultSemantic(personas?.default_id)) {
+    return true;
+  }
+  return personaEditorDirty(editor, personas, name, content);
+}
+
+// 整表替换：已有卡原样回传 id，新卡 id 传空串让服务端分配。
+// `builtin` / `clear_builtin` 都可选：都不带 = 保留服务端当前的覆盖。
+export function personaSaveBody(personas, cards, defaultId, options = {}) {
+  const body = {
     expected_revision: intOr(personas?.revision, 0),
     default_id: String(defaultId ?? ''),
     cards: (Array.isArray(cards) ? cards : []).map(card => ({
@@ -991,6 +1079,27 @@ export function personaSaveBody(personas, cards, defaultId) {
       content: String(card?.content ?? ''),
     })),
   };
+  if (options.builtin && typeof options.builtin === 'object') {
+    body.builtin = {
+      name: String(options.builtin.name ?? '').trim(),
+      content: String(options.builtin.content ?? ''),
+    };
+  } else if (options.clearBuiltin === true) {
+    body.clear_builtin = true;
+  }
+  return body;
+}
+
+// 卡名与正文的通用校验：自己的卡和内置卡用同一套上限。
+function personaTextProblems(name, content, slot) {
+  const problems = [];
+  const trimmed = String(name ?? '').trim();
+  if (!trimmed) problems.push(`${slot}：卡名不能为空。`);
+  else if (charLength(trimmed) > LLM_PERSONA_NAME_MAX) problems.push(`${slot}：卡名最多 ${LLM_PERSONA_NAME_MAX} 个字符。`);
+  if (charLength(content ?? '') > LLM_PERSONA_CONTENT_MAX) {
+    problems.push(`${slot}：人格说明最多 ${LLM_PERSONA_CONTENT_MAX} 个字符。`);
+  }
+  return problems;
 }
 
 export function validatePersonaCards(cards, defaultId = '') {
@@ -998,16 +1107,17 @@ export function validatePersonaCards(cards, defaultId = '') {
   const problems = [];
   if (list.length > LLM_MAX_PERSONAS) problems.push(`人格卡最多 ${LLM_MAX_PERSONAS} 张。`);
   list.forEach((card, index) => {
-    const slot = `第 ${index + 1} 张`;
-    const name = String(card?.name ?? '').trim();
-    if (!name) problems.push(`${slot}：卡名不能为空。`);
-    else if (charLength(name) > LLM_PERSONA_NAME_MAX) problems.push(`${slot}：卡名最多 ${LLM_PERSONA_NAME_MAX} 个字符。`);
-    if (charLength(card?.content ?? '') > LLM_PERSONA_CONTENT_MAX) {
-      problems.push(`${slot}：人格说明最多 ${LLM_PERSONA_CONTENT_MAX} 个字符。`);
-    }
+    problems.push(...personaTextProblems(card?.name, card?.content, `第 ${index + 1} 张`));
   });
-  if (defaultId && !list.some(card => card.id === defaultId)) problems.push('默认卡不在列表里。');
+  const target = String(defaultId ?? '');
+  if (target && target !== PERSONA_BUILTIN_ID && !list.some(card => card.id === target)) {
+    problems.push('默认卡不在列表里。');
+  }
   return problems;
+}
+
+export function validatePersonaBuiltin(builtin) {
+  return personaTextProblems(builtin?.name, builtin?.content, '内置卡');
 }
 
 // 删除没有单独路由：从整表里去掉这张；删掉默认卡时把 default_id 交给服务端清空。
@@ -1024,6 +1134,13 @@ export function personaTableAfterDelete(personas, id, selectedDefault) {
 
 export function personaCopyDraft(personas) {
   const builtin = personas?.builtin || PERSONA_BUILTIN_FALLBACK;
-  return { id: '', name: '大肥鱼（副本）', content: String(builtin.content ?? '') };
+  const suffix = '（副本）';
+  const base = String(builtin.name ?? '').trim() || PERSONA_BUILTIN_FALLBACK.name;
+  const room = Math.max(1, LLM_PERSONA_NAME_MAX - charLength(suffix));
+  return {
+    id: '',
+    name: `${Array.from(base).slice(0, room).join('')}${suffix}`,
+    content: String(builtin.content ?? ''),
+  };
 }
 

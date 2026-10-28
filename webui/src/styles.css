@@ -5142,6 +5142,12 @@ html.light-theme .analytics {
   border-radius: var(--r-md);
   background: var(--surface-1);
 }
+.notify-settings .notify-llm-persona-row-builtin {
+  border-style: dashed;
+}
+.notify-settings .notify-llm-persona-builtin-badge {
+  flex: 0 0 auto;
+}
 .notify-settings .notify-llm-persona-name {
   min-width: 0;
   overflow-wrap: anywhere;

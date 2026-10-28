@@ -1245,6 +1245,19 @@ impl PersonaDoc {
     }
 }
 
+impl Personas {
+    /// The card under `id`, if the operator has one. The shipped card's override
+    /// lives under a reserved id, so callers use this instead of scanning.
+    pub fn card(&self, id: &str) -> Option<&PersonaCard> {
+        self.cards.iter().find(|card| card.id == id)
+    }
+}
+
+/// The reserved id of the shipped persona card. A card stored under it is the
+/// operator's override of the compiled-in text, and it is what an empty
+/// `default_id` means: "the shipped card", overridden or not.
+pub const BUILTIN_CARD_ID: &str = "builtin";
+
 /// The cards to assemble with, plus the revision a save has to quote back.
 /// `None` revision means the record has never existed.
 pub fn load_personas(store: &Store) -> io::Result<(Personas, Option<u64>)> {
@@ -1262,9 +1275,12 @@ pub fn load_personas(store: &Store) -> io::Result<(Personas, Option<u64>)> {
 /// turns an error into the shipped card rather than silence.
 pub fn default_card(store: &Store) -> io::Result<String> {
     let (personas, _) = load_personas(store)?;
-    let Some(id) = personas.default_id else {
-        return Ok(String::new());
-    };
+    // Empty means the shipped card, and the operator's override of that shipped
+    // card is stored under the reserved id, so both cases read the same row.
+    let id = personas
+        .default_id
+        .clone()
+        .unwrap_or_else(|| BUILTIN_CARD_ID.to_string());
     Ok(personas
         .cards
         .into_iter()

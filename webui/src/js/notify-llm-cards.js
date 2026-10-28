@@ -4,7 +4,12 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders } from './notify-llm-view.js';
+
+/// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
+export function setHidden(el, hidden) {
+  if (el) el.hidden = hidden;
+}
 
 /// 渲染层需要的可变状态：面板持有一份，测试里每次渲染现造一份。
 export function createCardsState() {
@@ -13,7 +18,7 @@ export function createCardsState() {
     expandedModels: new Set(),
     providerDraft: null,
     editingProvider: null,
-    personaEditor: { open: false, id: '' },
+    personaEditor: { open: false, mode: 'card', id: '' },
     personaDraftDefault: null,
   };
 }
@@ -25,10 +30,6 @@ export function bindCards(state = createCardsState(), handlers = {}) {
 
 function setText(el, text) {
   if (el) el.textContent = text;
-}
-
-function setHidden(el, hidden) {
-  if (el) el.hidden = hidden;
 }
 
 function selectOptions(doc, values, labels, current) {
@@ -825,74 +826,82 @@ function renderStickersInto(doc, els, items, disabled = false) {
   }
 }
 
-function personaEditorTitle(personas) {
-  if (!state.personaEditor.open || !state.personaEditor.id) return '新建人格卡';
-  const card = (personas?.cards || []).find(item => item.id === state.personaEditor.id);
-  return card ? `正在编辑：${card.name || '未命名'}` : '新建人格卡';
-}
+// 内置卡和普通卡共用一套按钮外观，动作不同：内置卡没有删除，多了另存为与恢复默认。
+const PERSONA_ACTION_BUTTONS = {
+  edit: { className: 'notify-llm-persona-edit', label: '编辑' },
+  saveAs: { className: 'notify-llm-persona-save-as', label: '另存为' },
+  restore: { className: 'notify-llm-persona-restore', label: '恢复默认' },
+  default: { className: 'notify-llm-persona-default-action', label: '设为默认' },
+  delete: { className: 'notify-llm-persona-delete', label: '删除' },
+};
 
-function personaDirtyFrom(els, personas) {
-  if (!els) return false;
-  const defaultId = personas?.default_id || '';
-  if ((els.personaDefault?.value || '') !== defaultId) return true;
-  if (!state.personaEditor.open) return false;
-  const name = els.personaName?.value ?? '';
-  const content = els.personaContent?.value ?? '';
-  if (state.personaEditor.id) {
-    const card = (personas?.cards || []).find(item => item.id === state.personaEditor.id);
-    if (!card) return true;
-    return name !== card.name || content !== card.content;
+function personaActionHandler(action, row) {
+  switch (action) {
+    case 'edit':
+      return row.kind === 'builtin'
+        ? () => handlers.editBuiltinPersona?.()
+        : () => handlers.editPersona?.(row.id);
+    case 'saveAs': return () => handlers.copyBuiltinPersona?.();
+    case 'restore': return () => handlers.restoreBuiltinPersona?.();
+    case 'default': return () => handlers.setDefaultPersona?.(row.id);
+    case 'delete': return () => handlers.deletePersona?.(row.id);
+    default: return null;
   }
-  return name.trim() !== '' || content !== '';
 }
 
-function personaRow(doc, card, isDefault, disabled) {
-  const row = doc.createElement('div');
-  row.className = 'notify-llm-persona-row';
-  row.dataset.personaId = card.id;
-  row.setAttribute('data-persona-id', card.id);
+function personaRow(doc, row, disabled) {
+  const wrapper = doc.createElement('div');
+  wrapper.className = row.kind === 'builtin'
+    ? 'notify-llm-persona-row notify-llm-persona-row-builtin'
+    : 'notify-llm-persona-row';
+  wrapper.dataset.personaId = row.id;
+  wrapper.dataset.personaKind = row.kind;
+  wrapper.setAttribute('data-persona-id', row.id);
+  wrapper.setAttribute('data-persona-kind', row.kind);
 
   const name = doc.createElement('strong');
   name.className = 'notify-llm-persona-name';
-  name.textContent = card.name || '未命名';
-  row.append(name);
+  name.textContent = row.name || '未命名';
+  wrapper.append(name);
 
-  if (isDefault) {
+  if (row.kind === 'builtin') {
+    const tag = doc.createElement('span');
+    tag.className = 'cluster-badge notify-llm-persona-builtin-badge';
+    tag.textContent = '内置';
+    wrapper.append(tag);
+  }
+  if (row.isDefault) {
     const mark = doc.createElement('span');
     mark.className = 'cluster-badge is-active notify-llm-persona-default-badge';
     mark.textContent = '默认';
-    row.append(mark);
+    wrapper.append(mark);
   }
-  if (card.updated_at) {
+  const metaText = row.subtitle || (row.updatedAt ? `更新于 ${formatUtc8(row.updatedAt)}` : '');
+  if (metaText) {
     const meta = doc.createElement('span');
-    meta.className = 'notify-llm-persona-meta';
-    meta.textContent = `更新于 ${formatUtc8(card.updated_at)}`;
-    row.append(meta);
+    meta.className = row.subtitle
+      ? 'notify-llm-persona-meta notify-llm-persona-subtitle'
+      : 'notify-llm-persona-meta';
+    meta.textContent = metaText;
+    wrapper.append(meta);
   }
 
   const actions = doc.createElement('div');
   actions.className = 'notify-llm-persona-actions';
-  const edit = doc.createElement('button');
-  edit.type = 'button';
-  edit.className = 'btn-ghost compact-btn notify-llm-persona-edit';
-  edit.textContent = '编辑';
-  edit.disabled = disabled;
-  edit.addEventListener('click', () => handlers.editPersona?.(card.id));
-  const setDefault = doc.createElement('button');
-  setDefault.type = 'button';
-  setDefault.className = 'btn-ghost compact-btn notify-llm-persona-default-action';
-  setDefault.textContent = '设为默认';
-  setDefault.disabled = disabled || isDefault;
-  setDefault.addEventListener('click', () => handlers.setDefaultPersona?.(card.id));
-  const remove = doc.createElement('button');
-  remove.type = 'button';
-  remove.className = 'btn-ghost compact-btn notify-llm-persona-delete';
-  remove.textContent = '删除';
-  remove.disabled = disabled;
-  remove.addEventListener('click', () => handlers.deletePersona?.(card.id));
-  actions.append(edit, setDefault, remove);
-  row.append(actions);
-  return row;
+  for (const action of row.actions || []) {
+    const spec = PERSONA_ACTION_BUTTONS[action];
+    const listener = personaActionHandler(action, row);
+    if (!spec || !listener) continue;
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.className = `btn-ghost compact-btn ${spec.className}`;
+    button.textContent = spec.label;
+    button.disabled = disabled || (action === 'default' && row.isDefault === true);
+    button.addEventListener('click', listener);
+    actions.append(button);
+  }
+  wrapper.append(actions);
+  return wrapper;
 }
 
 function renderPersonaInto(doc, els, personas, options = {}) {
@@ -900,30 +909,35 @@ function renderPersonaInto(doc, els, personas, options = {}) {
   const current = normalizePersonas(personas);
   const cards = current.cards;
   const disabled = options.busy === true || options.ready === false;
-
-  let chosen = state.personaDraftDefault ?? current.default_id;
-  if (chosen && !cards.some(card => card.id === chosen)) {
+  const values = [PERSONA_BUILTIN_ID, ...cards.map(card => card.id)];
+  let selected = personaDefaultSelected(current, state.personaDraftDefault);
+  if (!values.includes(selected)) {
+    // 选中的卡被别处删了：丢掉草稿，回到服务端的默认值。
     state.personaDraftDefault = null;
-    chosen = current.default_id;
+    selected = personaDefaultSelected(current, null);
   }
-  const values = ['', ...cards.map(card => card.id)];
-  const labels = { '': current.builtin.name };
+  const labels = { [PERSONA_BUILTIN_ID]: `内置卡：${current.builtin.name}` };
   for (const card of cards) labels[card.id] = card.name || '未命名';
-  els.personaDefault.replaceChildren(...selectOptions(doc, values, labels, chosen));
-  els.personaDefault.value = values.includes(chosen) ? chosen : '';
+  els.personaDefault.replaceChildren(...selectOptions(doc, values, labels, selected));
+  els.personaDefault.value = selected;
   els.personaDefault.disabled = disabled;
 
-  setText(els.personaCount, `共 ${cards.length} 张`);
-  els.personaList.replaceChildren(...cards.map(card => personaRow(doc, card, card.id === current.default_id, disabled)));
+  setText(els.personaCount, `共 ${cards.length + 1} 张`);
+  els.personaList.replaceChildren(...personaRows(current).map(row => personaRow(doc, row, disabled)));
   setHidden(els.personaEmpty, cards.length > 0);
-  setText(els.personaEditorTitle, personaEditorTitle(current));
-  if (state.personaEditor.id && !cards.some(card => card.id === state.personaEditor.id)) {
-    state.personaEditor = { open: false, id: '' };
+  setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, current));
+  setText(els.personaSave, personaSaveLabel(state.personaEditor));
+  // 编辑中的卡被删掉后回到新建态；内置卡与「另存为」不靠 id 定位，不动。
+  if (state.personaEditor.mode === 'card' && state.personaEditor.id
+    && !cards.some(card => card.id === state.personaEditor.id)) {
+    state.personaEditor = { open: false, mode: 'card', id: '' };
     if (els.personaName) els.personaName.value = '';
     if (els.personaContent) els.personaContent.value = '';
-    setText(els.personaEditorTitle, '新建人格卡');
+    setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, current));
+    setText(els.personaSave, personaSaveLabel(state.personaEditor));
   }
-  setHidden(els.personaDirty, !personaDirtyFrom(els, current));
+  setHidden(els.personaDirty, !personaDraftDirty(current, state.personaEditor, state.personaDraftDefault,
+    els.personaName?.value ?? '', els.personaContent?.value ?? ''));
 
   for (const el of [els.personaName, els.personaContent, els.personaSave, els.personaCancel,
     els.personaNew, els.personaCopy, els.personaSaveDefault, els.personaReload]) {

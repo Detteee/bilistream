@@ -8,9 +8,9 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaSaveBody, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
-import { bindCards, createCardsState, setText } from './notify-llm-cards.js';
+import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -37,8 +37,8 @@ export function personaViewFromResponse(result) {
   return view ? normalizePersonas(view) : null;
 }
 
-export async function submitPersonaTable(personas, cards, defaultId, send = putJson) {
-  const body = personaSaveBody(personas, cards, defaultId);
+export async function submitPersonaTable(personas, cards, defaultId, extra = {}, send = putJson) {
+  const body = personaSaveBody(personas, cards, defaultId, extra);
   const result = await send(PERSONA_PATH, body);
   const saved = personaViewFromResponse(result);
   if (!saved) throw new Error('服务器没有返回人格卡数据。');
@@ -90,7 +90,7 @@ function setPersonaControls(disabled) {
     if (els[key]) els[key].disabled = disabled;
   }
   if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    for (const button of document.querySelectorAll('.notify-llm-persona-edit, .notify-llm-persona-default-action, .notify-llm-persona-delete')) {
+    for (const button of document.querySelectorAll('.notify-llm-persona-edit, .notify-llm-persona-save-as, .notify-llm-persona-restore, .notify-llm-persona-default-action, .notify-llm-persona-delete')) {
       button.disabled = disabled;
     }
   }
@@ -147,7 +147,8 @@ function errorMessage(error) {
     addProviderEffort, removeProviderEffort, changeProviderReasoning,
     openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
     addPickedModels, deleteMemory, deleteMember, deleteSticker,
-    editPersona, setDefaultPersona, deletePersona,
+    editPersona, editBuiltinPersona, copyBuiltinPersona, restoreBuiltinPersona,
+    setDefaultPersona, deletePersona,
   };
   const screen = bindCards(state, handlers);
 
@@ -729,27 +730,33 @@ async function deleteSticker(file, name) {
 
 // ---------- 人格卡：交互 ----------
 
-function personaDirtyNow() {
-  return personaDirtyFrom(elements(), state.view?.personas);
+function builtinPersona() {
+  return state.view?.personas?.builtin || null;
+}
+
+function personaDirtyNow({ includeDefault = true } = {}) {
+  const els = elements();
+  return personaDraftDirty(state.view?.personas, state.personaEditor,
+    includeDefault ? state.personaDraftDefault : null,
+    els.personaName?.value ?? '', els.personaContent?.value ?? '');
 }
 
 function refreshPersonaDirty() {
   const els = elements();
   if (!els) return;
   setHidden(els.personaDirty, !personaDirtyNow());
-  if (state.personaEditor.open) {
-    setText(els.personaEditorTitle, state.personaEditor.id
-      ? `正在编辑：${els.personaName?.value.trim() || '未命名'}`
-      : '新建人格卡');
-  }
+  setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, state.view?.personas));
+  setText(els.personaSave, personaSaveLabel(state.personaEditor));
 }
 
 function personaLocalError(message) {
   return { body: { data: { message } } };
 }
 
-function confirmPersonaDiscard() {
-  if (!personaDirtyNow()) return true;
+// 丢草稿前的确认：下拉选择只是本地草稿，换张卡编辑、保存默认卡都不该丢它，
+// 所以默认只拦编辑器里的输入；只有「重新读取」会把下拉选择一起清掉。
+function confirmPersonaDiscard({ includeDefault = false } = {}) {
+  if (!personaDirtyNow({ includeDefault })) return true;
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
     return window.confirm('人格卡还有未保存的改动，继续会丢失它们。');
   }
@@ -762,16 +769,18 @@ function confirmPersona(message) {
 }
 
 function clearPersonaEditor() {
-  state.personaEditor = { open: false, id: '' };
+  state.personaEditor = { open: false, mode: 'card', id: '' };
   const els = elements();
   if (els.personaName) els.personaName.value = '';
   if (els.personaContent) els.personaContent.value = '';
-  setText(els.personaEditorTitle, '新建人格卡');
+  setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor));
+  setText(els.personaSave, personaSaveLabel(state.personaEditor));
   setHidden(els.personaDirty, true);
 }
 
-function beginPersonaEdit(id, name, content) {
-  state.personaEditor = { open: true, id };
+// 自己的卡、改内置卡、把内置卡另存出去，都走同一个编辑器；mode 决定提交到哪。
+function beginPersonaEdit({ mode = 'card', id = '', name = '', content = '' } = {}) {
+  state.personaEditor = { open: true, mode, id };
   const els = elements();
   if (els.personaName) els.personaName.value = name;
   if (els.personaContent) els.personaContent.value = content;
@@ -786,20 +795,36 @@ function editPersona(id) {
   const card = (state.view.personas?.cards || []).find(item => item.id === id);
   if (!card) return;
   if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit(card.id, card.name, card.content);
+  beginPersonaEdit({ id: card.id, name: card.name, content: card.content });
+}
+
+function editBuiltinPersona() {
+  if (state.busy || !state.view?.ready) return;
+  const builtin = builtinPersona();
+  if (!builtin) return;
+  if (!confirmPersonaDiscard()) return;
+  beginPersonaEdit({ mode: 'builtin', name: builtin.name, content: builtin.content });
+}
+
+function copyBuiltinPersona() {
+  if (state.busy || !state.view?.ready) return;
+  const builtin = builtinPersona();
+  if (!builtin) return;
+  if (!confirmPersonaDiscard()) return;
+  beginPersonaEdit({ mode: 'copy', name: builtin.name, content: builtin.content });
 }
 
 function openNewPersona() {
   if (state.busy || !state.view?.ready) return;
   if (!confirmPersonaDiscard()) return;
-  beginPersonaEdit('', '', '');
+  beginPersonaEdit();
 }
 
 function openCopyPersona() {
   if (state.busy || !state.view?.ready) return;
   if (!confirmPersonaDiscard()) return;
   const draft = personaCopyDraft(state.view.personas);
-  beginPersonaEdit('', draft.name, draft.content);
+  beginPersonaEdit({ name: draft.name, content: draft.content });
 }
 
 function cancelPersonaEdit() {
@@ -811,11 +836,20 @@ function cancelPersonaEdit() {
   setText(els.personaResult, '已取消编辑。');
 }
 
-async function runPersonaSave(cards, defaultId, successText) {
+function personaRoomForNewCard(els, cards) {
+  if (cards.length < LLM_MAX_PERSONAS) return true;
+  showPersonaError(els, personaLocalError(`人格卡最多 ${LLM_MAX_PERSONAS} 张。`));
+  return false;
+}
+
+async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin = false }, successText) {
   if (state.busy || !state.view?.ready) return false;
   const els = elements();
   hideError(els.personaError);
-  const problems = validatePersonaCards(cards, defaultId);
+  const problems = [
+    ...validatePersonaCards(cards, defaultId),
+    ...(builtin ? validatePersonaBuiltin(builtin) : []),
+  ];
   if (problems.length) {
     showPersonaError(els, personaLocalError(problems[0]));
     return false;
@@ -824,7 +858,7 @@ async function runPersonaSave(cards, defaultId, successText) {
   setBusy(true);
   setText(els.personaResult, '正在保存人格卡…');
   try {
-    const saved = await submitPersonaTable(state.view.personas, cards, defaultId);
+    const saved = await submitPersonaTable(state.view.personas, cards, defaultId, { builtin, clearBuiltin });
     // 直接采用服务端回读的真值：新卡的 id 由这里变成 c2 之类。
     state.view.personas = saved;
     state.personaDraftDefault = null;
@@ -856,39 +890,59 @@ async function savePersonaEditor() {
   const els = elements();
   const name = els.personaName?.value.trim() || '';
   const content = els.personaContent?.value ?? '';
-  const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  let successText = '人格卡已新建';
-  if (state.personaEditor.id) {
-    const index = cards.findIndex(card => card.id === state.personaEditor.id);
+  const current = state.view.personas;
+  const cards = (current?.cards || []).map(card => ({ ...card }));
+  const defaultId = personaDefaultSubmit(current, state.personaDraftDefault);
+  const editor = state.personaEditor;
+
+  if (editor.mode === 'builtin') {
+    await runPersonaSave({ cards, defaultId, builtin: { name, content } }, '内置卡已保存');
+    return;
+  }
+  if (editor.mode === 'copy') {
+    if (!personaRoomForNewCard(els, cards)) return;
+    cards.push({ id: '', name, content, updated_at: 0 });
+    await runPersonaSave({ cards, defaultId }, `已另存为「${name}」`);
+    return;
+  }
+  if (editor.id) {
+    const index = cards.findIndex(card => card.id === editor.id);
     if (index === -1) {
       showPersonaError(els, personaLocalError('这张人格卡已被删除，请重新读取。'));
       return;
     }
     cards[index] = { ...cards[index], name, content };
-    successText = '人格卡已保存';
-  } else {
-    if (cards.length >= LLM_MAX_PERSONAS) {
-      showPersonaError(els, personaLocalError(`人格卡最多 ${LLM_MAX_PERSONAS} 张。`));
-      return;
-    }
-    cards.push({ id: '', name, content, updated_at: 0 });
+    await runPersonaSave({ cards, defaultId }, '人格卡已保存');
+    return;
   }
-  await runPersonaSave(cards, els.personaDefault?.value || '', successText);
+  if (!personaRoomForNewCard(els, cards)) return;
+  cards.push({ id: '', name, content, updated_at: 0 });
+  await runPersonaSave({ cards, defaultId }, '人格卡已新建');
+}
+
+async function restoreBuiltinPersona() {
+  if (state.busy || !state.view?.ready) return;
+  const builtin = builtinPersona();
+  if (!builtin?.overridden) return;
+  if (!confirmPersona('恢复内置卡的出厂文本？当前覆盖会删掉。')) return;
+  const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
+  const defaultId = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
+  await runPersonaSave({ cards, defaultId, clearBuiltin: true }, '已恢复出厂');
 }
 
 async function saveDefaultPersona() {
   if (state.busy || !state.view?.ready) return;
   if (!confirmPersonaDiscard()) return;
-  const els = elements();
   const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  await runPersonaSave(cards, els.personaDefault?.value || '', '默认人格卡已保存');
+  const defaultId = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
+  await runPersonaSave({ cards, defaultId }, '默认人格卡已保存');
 }
 
 async function setDefaultPersona(id) {
   if (state.busy || !state.view?.ready) return;
   if (!confirmPersonaDiscard()) return;
   const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  await runPersonaSave(cards, id, '默认人格卡已切换');
+  await runPersonaSave({ cards, defaultId: id }, '默认人格卡已切换');
 }
 
 async function deletePersona(id) {
@@ -897,15 +951,14 @@ async function deletePersona(id) {
   if (!card) return;
   if (!confirmPersonaDiscard()) return;
   if (!confirmPersona(`删除人格卡「${card.name || '未命名'}」？`)) return;
-  const els = elements();
-  const selected = els.personaDefault?.value || '';
+  const selected = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
   const next = personaTableAfterDelete(state.view.personas, id, selected);
-  await runPersonaSave(next.cards, next.default_id, '人格卡已删除');
+  await runPersonaSave({ cards: next.cards, defaultId: next.default_id }, '人格卡已删除');
 }
 
 async function reloadPersonas() {
   if (state.busy) return;
-  if (!confirmPersonaDiscard()) return;
+  if (!confirmPersonaDiscard({ includeDefault: true })) return;
   clearPersonaEditor();
   state.personaDraftDefault = null;
   const els = elements();

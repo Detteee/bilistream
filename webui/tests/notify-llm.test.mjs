@@ -884,7 +884,7 @@ test('人格卡纯函数：默认卡删除、复制内置卡、409 文案', () =
   assert.equal(next.default_id, '');
   assert.deepEqual(next.cards.map(card => card.id), ['c2']);
   assert.equal(personaTableAfterDelete({ ...personas, default_id: 'c2' }, 'c1').default_id, 'c2');
-  assert.deepEqual(personaCopyDraft(personas), { id: '', name: '大肥鱼（副本）', content: '正文' });
+  assert.deepEqual(personaCopyDraft(personas), { id: '', name: '内置卡：大肥鱼（副本）', content: '正文' });
   assert.match(personaErrorMessage({ status: 409, body: { data: { code: 'revision_conflict', current_revision: 7 } } }), /另一个页签.*7/);
   const body = personaSaveBody(personas, [{ id: '', name: '新', content: '正文' }], '');
   assert.equal(body.expected_revision, 3);

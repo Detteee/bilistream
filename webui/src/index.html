@@ -2888,7 +2888,7 @@
                   <span>人格卡</span>
                   <span class="cluster-badge" id="notify-llm-persona-count" role="status">共 0 张</span>
                 </h3>
-                <p class="settings-help-text">人格卡决定 TA 怎么说话；不选就按内置的大肥鱼来。平台硬规则（一次 @ 只回一条、纯文本、不发链接）写在覆盖层里，卡里改不动它们。</p>
+                <p class="settings-help-text">人格卡决定 TA 怎么说话；不选就用内置的大肥鱼。内置卡也能直接改：保存覆盖只动内置卡，另存为会复制成你自己的卡，恢复默认回到出厂文本。平台硬规则（一次 @ 只回一条、纯文本、不发链接）写在覆盖层里，卡里改不动它们。</p>
 
                 <div class="control-group">
                   <label for="notify-llm-persona-default">默认人格卡</label>
@@ -2897,11 +2897,11 @@
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-save-default">保存默认卡</button>
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-reload">重新读取</button>
                   </div>
-                  <small class="settings-help-text" id="notify-llm-persona-default-help">选中只改本地草稿；点「保存默认卡」才提交。保存这张 / 设为默认 / 删除也会顺带提交当前选择。</small>
+                  <small class="settings-help-text" id="notify-llm-persona-default-help">内置卡和空选择是一回事。选中只改本地草稿；点「保存默认卡」才提交。保存这张 / 设为默认 / 删除也会顺带提交当前选择。</small>
                 </div>
 
                 <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自定义人格卡，默认用内置的大肥鱼。</p>
+                <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自己的人格卡；内置卡可以直接编辑，也可以「另存为」一张。</p>
 
                 <div class="notify-llm-persona-editor">
                   <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>

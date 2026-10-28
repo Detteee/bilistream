@@ -826,12 +826,14 @@ pub(super) fn personas_view(store: &crate::storage::Store) -> Value {
             (store::Personas::default(), None)
         }
     };
+    let override_card = personas.card(BUILTIN_ID);
     json!({
         "revision": revision.unwrap_or(0),
         "default_id": personas.default_id.clone().unwrap_or_default(),
         "cards": personas
             .cards
             .iter()
+            .filter(|card| card.id != BUILTIN_ID)
             .map(|card| json!({
                 "id": card.id,
                 "name": card.name,
@@ -840,15 +842,22 @@ pub(super) fn personas_view(store: &crate::storage::Store) -> Value {
             }))
             .collect::<Vec<Value>>(),
         "builtin": {
-            "name": BUILTIN_NAME,
-            "content": crate::notify::llm::prompt::DEFAULT_PERSONA,
+            "id": BUILTIN_ID,
+            "name": override_card.map(|card| card.name.clone()).unwrap_or_else(|| BUILTIN_NAME.to_string()),
+            "content": override_card
+                .map(|card| card.content.clone())
+                .unwrap_or_else(|| crate::notify::llm::prompt::DEFAULT_PERSONA.to_string()),
+            "overridden": override_card.is_some(),
+            "updated_at": override_card.map(|card| card.updated_at).unwrap_or(0),
         },
     })
 }
 
-/// What the shipped card is called in the panel. Not a translation of anything:
-/// the card itself is 大肥鱼, and 内置 says the operator cannot edit this copy.
-const BUILTIN_NAME: &str = "内置卡：大肥鱼";
+/// What the shipped card is called until the operator renames their copy.
+const BUILTIN_NAME: &str = "大肥鱼";
+
+/// The reserved id of the shipped card, shared with the reply path.
+pub(crate) const BUILTIN_ID: &str = store::BUILTIN_CARD_ID;
 
 /// One card as submitted. `id` is empty for a card that does not exist yet;
 /// the store assigns those, see [`store::save_personas`].
@@ -871,6 +880,12 @@ pub(crate) struct PersonasUpdate {
     default_id: String,
     #[serde(default)]
     cards: Vec<CardUpdate>,
+    /// Overwrite the shipped card. Absent leaves the current override alone;
+    /// `clear_builtin` deletes it and brings the compiled-in text back.
+    #[serde(default)]
+    builtin: Option<CardUpdate>,
+    #[serde(default)]
+    clear_builtin: bool,
 }
 
 pub(crate) async fn update_llm_personas(
@@ -905,20 +920,12 @@ fn apply_personas(
 ) -> Result<Value, RelayError> {
     use crate::notify::config::{LLM_CARD_CONTENT_MAX, LLM_CARD_NAME_MAX, LLM_MAX_CARDS};
 
-    if update.cards.len() > LLM_MAX_CARDS {
-        return Err(RelayError::Invalid(
-            "llm.personas.cards",
-            format!("人格卡最多 {LLM_MAX_CARDS} 张"),
-        ));
-    }
-    let mut cards = Vec::with_capacity(update.cards.len());
-    let mut seen: Vec<String> = Vec::new();
-    for (index, card) in update.cards.into_iter().enumerate() {
+    let checked = |card: &CardUpdate| -> Result<(String, String), RelayError> {
         let name = card.name.trim().to_string();
         if name.is_empty() {
             return Err(RelayError::Invalid(
                 "llm.personas.cards",
-                format!("第 {} 张卡还没有名字", index + 1),
+                "这张卡还没有名字".to_string(),
             ));
         }
         if name.chars().count() > LLM_CARD_NAME_MAX {
@@ -933,6 +940,36 @@ fn apply_personas(
                 format!("「{name}」太长了，一张卡最多 {LLM_CARD_CONTENT_MAX} 字"),
             ));
         }
+        Ok((name, card.content.clone()))
+    };
+
+    if update.cards.len() > LLM_MAX_CARDS {
+        return Err(RelayError::Invalid(
+            "llm.personas.cards",
+            format!("人格卡最多 {LLM_MAX_CARDS} 张"),
+        ));
+    }
+    let before = match store::load_personas(store) {
+        Ok((personas, _)) => personas,
+        Err(error) => return Err(RelayError::Status(io_status(&error), error.to_string())),
+    };
+    let mut cards = Vec::with_capacity(update.cards.len());
+    let mut seen: Vec<String> = Vec::new();
+    // A card carrying the reserved id is the shipped card's override, whether it
+    // arrives in `cards` (an older panel) or in `builtin`.
+    let mut override_card: Option<(String, String)> = None;
+    for (index, card) in update.cards.into_iter().enumerate() {
+        if card.id == BUILTIN_ID {
+            let (name, content) = checked(&card)?;
+            override_card = Some((name, content));
+            continue;
+        }
+        let (name, content) = checked(&card).map_err(|error| match error {
+            RelayError::Invalid(field, message) => {
+                RelayError::Invalid(field, format!("第 {} 张卡{message}", index + 1))
+            }
+            other => other,
+        })?;
         // An id that repeats is a client bug, and accepting it would make the
         // panel's own handle ambiguous. Empty ids are fine: the store fills
         // them in.
@@ -948,16 +985,32 @@ fn apply_personas(
         cards.push(store::PersonaCard {
             id: card.id,
             name,
-            content: card.content,
+            content,
             updated_at: 0,
         });
     }
+    if let Some(card) = update.builtin {
+        override_card = Some(checked(&card)?);
+    }
+    if !update.clear_builtin && override_card.is_none() {
+        if let Some(card) = before.card(BUILTIN_ID) {
+            override_card = Some((card.name.clone(), card.content.clone()));
+        }
+    }
     let default_id = update.default_id.trim().to_string();
-    if !default_id.is_empty() && !seen.contains(&default_id) {
+    if !default_id.is_empty() && default_id != BUILTIN_ID && !seen.contains(&default_id) {
         return Err(RelayError::Invalid(
             "llm.personas.default_id",
             "默认卡不在列表里，请刷新后重新选择".to_string(),
         ));
+    }
+    if let Some((name, content)) = override_card {
+        cards.push(store::PersonaCard {
+            id: BUILTIN_ID.to_string(),
+            name,
+            content,
+            updated_at: 0,
+        });
     }
     let personas = store::Personas {
         default_id: (!default_id.is_empty()).then_some(default_id),
@@ -999,6 +1052,8 @@ mod tests {
         apply_personas(
             store,
             PersonasUpdate {
+                builtin: None,
+                clear_builtin: false,
                 expected_revision: expected,
                 default_id: default_id.to_string(),
                 cards,
@@ -1109,6 +1164,92 @@ mod tests {
                 .expect_err("不在列表里的默认卡"),
         );
         assert_eq!(path, "llm.personas.default_id");
+    }
+
+    fn save_builtin(
+        store: &crate::storage::Store,
+        expected: Option<u64>,
+        default_id: &str,
+        cards: Vec<CardUpdate>,
+        builtin: Option<(&str, &str)>,
+        clear: bool,
+    ) -> Result<Value, RelayError> {
+        apply_personas(
+            store,
+            PersonasUpdate {
+                builtin: builtin.map(|(name, content)| card(BUILTIN_ID, name, content)),
+                clear_builtin: clear,
+                expected_revision: expected,
+                default_id: default_id.to_string(),
+                cards,
+            },
+        )
+    }
+
+    #[test]
+    fn the_shipped_card_can_be_overwritten_and_cleared_again() {
+        let store = TestStore::new("llm-api-personas-override");
+        let view = save_builtin(
+            &store.1,
+            None,
+            "",
+            Vec::new(),
+            Some(("大肥鱼", "你是这个群的直播助手")),
+            false,
+        )
+        .expect("保存覆盖");
+        // The override travels in `builtin` and never shows up as a card: the
+        // panel's list is the operator's own cards, not the shipped one.
+        assert_eq!(view["builtin"]["overridden"], true);
+        assert_eq!(view["builtin"]["content"], "你是这个群的直播助手");
+        assert_eq!(view["cards"].as_array().map(Vec::len), Some(0));
+        // An empty default means the shipped card, so the override is what the
+        // reply path reads without the operator introducing it.
+        assert_eq!(
+            store::default_card(&store.1).unwrap(),
+            "你是这个群的直播助手"
+        );
+
+        let view = save_builtin(&store.1, None, "", Vec::new(), None, true).expect("恢复默认");
+        assert_eq!(view["builtin"]["overridden"], false);
+        assert!(view["builtin"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("直播助手"));
+        assert_eq!(store::default_card(&store.1).unwrap(), "");
+    }
+
+    #[test]
+    fn saving_the_cards_alone_keeps_the_override() {
+        let store = TestStore::new("llm-api-personas-override-kept");
+        save_builtin(&store.1, None, "", Vec::new(), Some(("甲", "覆盖版")), false).unwrap();
+        let view = save(&store.1, None, "", vec![card("", "乙", "自己的卡")]).expect("只存卡");
+        assert_eq!(view["builtin"]["overridden"], true);
+        assert_eq!(view["builtin"]["content"], "覆盖版");
+        assert_eq!(view["cards"][0]["name"], "乙");
+    }
+
+    #[test]
+    fn the_shipped_card_can_be_the_chosen_default() {
+        let store = TestStore::new("llm-api-personas-builtin-default");
+        save_builtin(&store.1, None, "", Vec::new(), Some(("甲", "覆盖版")), false).unwrap();
+        let view = save(&store.1, None, "builtin", Vec::new()).expect("默认用内置卡");
+        assert_eq!(view["default_id"], "builtin");
+        assert_eq!(store::default_card(&store.1).unwrap(), "覆盖版");
+        // And with no override at all it still reads as "ship it".
+        let empty = TestStore::new("llm-api-personas-builtin-default-empty");
+        save(&empty.1, None, "builtin", Vec::new()).expect("没有覆盖也能选内置卡");
+        assert_eq!(store::default_card(&empty.1).unwrap(), "");
+    }
+
+    #[test]
+    fn a_panel_that_sends_the_shipped_card_among_the_cards_still_overrides_it() {
+        let store = TestStore::new("llm-api-personas-override-in-cards");
+        let view = save(&store.1, None, "", vec![card(BUILTIN_ID, "甲", "覆盖版")])
+            .expect("旧面板把内置卡塞进 cards");
+        assert_eq!(view["builtin"]["overridden"], true);
+        assert_eq!(view["builtin"]["content"], "覆盖版");
+        assert_eq!(view["cards"].as_array().map(Vec::len), Some(0));
     }
 
     #[test]
