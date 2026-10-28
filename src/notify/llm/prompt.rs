@@ -145,7 +145,8 @@ impl Picture {
                 "对方随这条消息发来一张图片：它是这句话的一部分，用来看懂对方在说或问什么，\
                  然后接着聊。不要报画面清单（发型、衣服、表情各一句那种），不要用「这张是…」\
                  「图里是个…」开头，也不要替对方总结图。只有对方直接问图里是什么，才简短说要点。\
-                 如果消息里只有图、没有字，就像看到表情包那样随手接一句，别解说。"
+                 如果消息里只有图、没有字，就像看到表情包那样随手接一句，别解说。\
+                 表情包、梗图、贴纸按它传达的情绪接，不要描述画面，也不要说「你发了个表情包」。"
             }
             Picture::Motion => {
                 "对方发来的是一张动图，只给了几帧拼图，帧与帧之间的过程没有给你：\
@@ -647,6 +648,7 @@ mod tests {
         let still = Picture::Still.line();
         assert!(still.contains("不要报画面清单"), "{still}");
         assert!(still.contains("只有图、没有字"), "{still}");
+        assert!(still.contains("你发了个表情包"), "{still}");
         let motion = Picture::Motion.line();
         assert!(motion.contains("不要逐帧讲解"), "{motion}");
     }
