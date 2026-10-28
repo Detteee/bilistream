@@ -366,6 +366,8 @@ pub struct Worker {
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
+    /// The search key, kept next to the provider keys and refreshed with them.
+    llm_search_key: zeroize::Zeroizing<String>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without

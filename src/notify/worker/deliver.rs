@@ -222,6 +222,7 @@ impl Worker {
             llm_direct: Budget::default(),
             llm_auto: HashMap::new(),
             llm_providers: Vec::new(),
+            llm_search_key: zeroize::Zeroizing::new(String::new()),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::super::llm::memory::Memory::new(),
             )),

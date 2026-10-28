@@ -21,6 +21,7 @@ pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod picture;
 pub(crate) mod prompt;
+pub(crate) mod search;
 
 use std::sync::{Arc, Mutex};
 
@@ -362,7 +363,18 @@ pub(crate) struct Job {
     pub(crate) episodic: bool,
     pub(crate) knowledge: bool,
     pub(crate) stickers: Vec<String>,
+    /// The lookup tool, when the operator turned it on and its key (if any) is
+    /// present. `None` means the model is told nothing about searching.
+    pub(crate) search: Option<Arc<search::Search>>,
     pub(crate) now: u64,
+}
+
+/// The lookup tool this reply may use, if the operator turned it on.
+///
+/// Built per reply from the live settings rather than cached on the worker: the
+/// switch has to be able to follow a panel save without a restart.
+pub(crate) fn search_of(cfg: &LlmConfig, key: &str) -> Option<Arc<search::Search>> {
+    search::Search::new(&cfg.search, key).map(Arc::new)
 }
 
 /// 去掉正文末尾的表情包标记，返回「要发的文本」与「要发的表情名」。
@@ -458,6 +470,7 @@ pub(crate) async fn run(job: Job) {
         stickers: &job.stickers,
         picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),
+        search: job.search.is_some(),
     };
 
     let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
@@ -465,7 +478,8 @@ pub(crate) async fn run(job: Job) {
         turn.image = Some(image);
     }
 
-    let text = match complete::chat(&job.http, &job.routes, &messages).await {
+    let text = match complete::chat(&job.http, &job.routes, &messages, job.search.as_deref()).await
+    {
         Ok(text) => text,
         Err(fail) => {
             tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
@@ -745,7 +759,7 @@ async fn distil_once(
     messages: &[Message],
     now: u64,
 ) -> bool {
-    let Ok(raw) = complete::chat(http, routes, messages).await else {
+    let Ok(raw) = complete::chat(http, routes, messages, None).await else {
         return false;
     };
     let Some((fresh, member)) = prompt::parse_distill(&raw) else {

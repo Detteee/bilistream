@@ -102,6 +102,7 @@ impl Worker {
         // Same record revision as the secret, so a save cannot pair a new
         // AppSecret with a stale relay list.
         self.llm_providers = snapshot.llm_providers;
+        self.llm_search_key = snapshot.llm_search_key;
         let mut openid = snapshot.openid;
         // Any save of the settings or the secret clears `bad_credentials`
         // (contract: "clears on the next successful READY or on a save").

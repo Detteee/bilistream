@@ -24,8 +24,8 @@
 use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
     config::{
-        llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmModel, Protocol,
-        ThinkingFormat, LLM_MAX_PROVIDERS,
+        llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmModel, LlmSearch, Protocol,
+        SearchBackend, ThinkingFormat, LLM_MAX_PROVIDERS,
     },
     llm::memory,
     store::{self, LlmProvider},
@@ -599,6 +599,129 @@ fn apply_providers(
         "revision": saved.config.unwrap_or(0),
         "secret_revision": saved.secret.unwrap_or(0),
         "providers": providers_view(&landed_cfg.llm, &landed_secrets),
+    }))
+}
+
+/// What the panel sends for the search tool.
+///
+/// `api_key` is three-state, exactly like a provider's key: absent keeps the
+/// sealed one, `""` clears it, a value replaces it. The backend and the address
+/// are not secret, so they live in the settings record.
+#[derive(Deserialize)]
+pub(crate) struct SearchUpdate {
+    #[serde(default)]
+    pub(crate) expected_revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) expected_secret_revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) backend: SearchBackend,
+    #[serde(default)]
+    pub(crate) endpoint: String,
+    #[serde(default)]
+    pub(crate) max_uses: u8,
+    #[serde(default)]
+    pub(crate) api_key: Option<String>,
+}
+
+impl SearchUpdate {
+    /// Drop the typed key as soon as it is no longer needed, whatever happens
+    /// next: a refusal must not leave it in a live struct.
+    pub(crate) fn wipe(&mut self) {
+        if let Some(key) = self.api_key.as_mut() {
+            key.clear();
+        }
+    }
+}
+
+/// The search switch as the panel sees it. `key_set`, never the key.
+pub(super) fn search_view(cfg: &LlmSearch, key: &str) -> Value {
+    json!({
+        "enabled": cfg.enabled,
+        "backend": cfg.backend,
+        "endpoint": cfg.endpoint,
+        "max_uses": cfg.uses(),
+        "key_set": !key.trim().is_empty(),
+    })
+}
+
+/// `PUT /api/notify/llm/search`.
+pub(crate) async fn update_llm_search(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(mut update): Json<SearchUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        update.wipe();
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => {
+            update.wipe();
+            return reply(io_status(&error), None, error.to_string());
+        }
+    };
+    match apply_search(&store, &mut update) {
+        Ok(view) => reply(StatusCode::OK, Some(view), ""),
+        Err(RelayError::Refused(refusal)) => super::refused(refusal),
+        Err(RelayError::Status(status, message)) => reply(status, None, message),
+        Err(RelayError::Invalid(field, message)) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": field })),
+            message,
+        ),
+    }
+}
+
+fn apply_search(
+    store: &crate::storage::Store,
+    update: &mut SearchUpdate,
+) -> Result<Value, RelayError> {
+    let mut cfg = load_config(store)?;
+    cfg.llm.search = LlmSearch {
+        enabled: update.enabled,
+        backend: update.backend,
+        endpoint: update.endpoint.trim().to_string(),
+        max_uses: update.max_uses,
+    };
+    if let Err(message) = crate::notify::config::validate(&cfg) {
+        update.wipe();
+        return Err(RelayError::Invalid("llm.search", message));
+    }
+    let key = update.api_key.take();
+    update.wipe();
+    let saved = store::save_llm_search(
+        store,
+        &cfg,
+        update.expected_revision,
+        key.as_deref(),
+        update.expected_secret_revision,
+    );
+    drop(key);
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            return Err(match store::revision_conflict(&error) {
+                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
+                None => RelayError::Status(io_status(&error), error.to_string()),
+            })
+        }
+    };
+    let landed = load_config(store)?;
+    let (landed_key, _) = store::load_llm_search_key(store)
+        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
+    if landed.llm.search != cfg.llm.search {
+        return Err(RelayError::Refused(Refusal::revision_conflict(
+            saved.config.unwrap_or(0),
+        )));
+    }
+    Ok(json!({
+        "revision": saved.config.unwrap_or(0),
+        "secret_revision": saved.secret.unwrap_or(0),
+        "search": search_view(&landed.llm.search, &landed_key),
     }))
 }
 
@@ -1222,7 +1345,15 @@ mod tests {
     #[test]
     fn saving_the_cards_alone_keeps_the_override() {
         let store = TestStore::new("llm-api-personas-override-kept");
-        save_builtin(&store.1, None, "", Vec::new(), Some(("甲", "覆盖版")), false).unwrap();
+        save_builtin(
+            &store.1,
+            None,
+            "",
+            Vec::new(),
+            Some(("甲", "覆盖版")),
+            false,
+        )
+        .unwrap();
         let view = save(&store.1, None, "", vec![card("", "乙", "自己的卡")]).expect("只存卡");
         assert_eq!(view["builtin"]["overridden"], true);
         assert_eq!(view["builtin"]["content"], "覆盖版");
@@ -1232,7 +1363,15 @@ mod tests {
     #[test]
     fn the_shipped_card_can_be_the_chosen_default() {
         let store = TestStore::new("llm-api-personas-builtin-default");
-        save_builtin(&store.1, None, "", Vec::new(), Some(("甲", "覆盖版")), false).unwrap();
+        save_builtin(
+            &store.1,
+            None,
+            "",
+            Vec::new(),
+            Some(("甲", "覆盖版")),
+            false,
+        )
+        .unwrap();
         let view = save(&store.1, None, "builtin", Vec::new()).expect("默认用内置卡");
         assert_eq!(view["default_id"], "builtin");
         assert_eq!(store::default_card(&store.1).unwrap(), "覆盖版");

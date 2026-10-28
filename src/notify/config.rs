@@ -179,6 +179,10 @@ pub struct LlmConfig {
     /// provider without a key simply does not answer.
     #[serde(default, alias = "catalogs")]
     pub providers: Vec<Provider>,
+    /// Whether the model may look something up mid-reply. Off by default: a
+    /// group's chatter leaving the machine is the operator's call, not ours.
+    #[serde(default)]
+    pub search: LlmSearch,
 }
 
 impl Default for LlmConfig {
@@ -195,6 +199,7 @@ impl Default for LlmConfig {
             pins: Vec::new(),
             aliases: default_aliases(),
             providers: Vec::new(),
+            search: LlmSearch::default(),
         }
     }
 }
@@ -214,6 +219,58 @@ impl LlmConfig {
         }
         first
     }
+}
+
+/// Whether the assistant may search, and with which service.
+///
+/// Nothing secret lives here: the key sits in the sealed record next to the
+/// provider keys. The switch exists because searching sends the group's question
+/// to a third party, which is a decision the operator has to make on purpose.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LlmSearch {
+    pub enabled: bool,
+    pub backend: SearchBackend,
+    /// Empty means the backend's own address. A proxy or a self-hosted mirror
+    /// goes here; it still has to be https (or a loopback http address).
+    pub endpoint: String,
+    /// How many lookups one reply may spend. Zero is a misconfiguration and is
+    /// read as the default rather than as "no limit".
+    pub max_uses: u8,
+}
+
+impl LlmSearch {
+    /// The number of searches a single reply may run.
+    pub fn uses(&self) -> u8 {
+        match self.max_uses {
+            0 => DEFAULT_SEARCH_USES,
+            other => other.min(MAX_SEARCH_USES),
+        }
+    }
+}
+
+/// One search opens one extra round trip, so the ceiling is about latency and
+/// cost, not about politeness.
+pub const MAX_SEARCH_USES: u8 = 3;
+pub const DEFAULT_SEARCH_USES: u8 = 2;
+
+/// Which service answers a lookup. All but `Off` are real APIs or the public
+/// no-key result pages; none of them is a crawler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchBackend {
+    #[default]
+    Off,
+    /// `bing.com/search?format=rss`: no key, and the RSS shape is stable.
+    Bing,
+    /// The HTML result page. No key; occasionally refuses a datacenter IP.
+    DuckDuckGo,
+    /// Needs a key, returns clean JSON.
+    Tavily,
+    /// Needs a key, returns clean JSON.
+    Brave,
+    /// Needs a key; the only one here that is strong on Chinese pages.
+    Bocha,
 }
 
 /// One relay the assistant may call. Everything here is non-secret and is
@@ -340,6 +397,7 @@ pub const LLM_MAX_PINS: usize = 8;
 pub const LLM_MAX_PIN_BYTES: usize = 2048;
 pub const LLM_MAX_ALIASES: usize = 8;
 pub const LLM_ALIAS_MAX_CHARS: usize = 12;
+pub const LLM_SEARCH_ENDPOINT_MAX: usize = 200;
 pub const LLM_MAX_CARDS: usize = 20;
 pub const LLM_CARD_NAME_MAX: usize = 40;
 pub const LLM_CARD_CONTENT_MAX: usize = 4096;
@@ -385,6 +443,15 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
         if alias.chars().count() > LLM_ALIAS_MAX_CHARS {
             return Err(format!("名字最多 {LLM_ALIAS_MAX_CHARS} 个字"));
         }
+    }
+    // A search endpoint that is not https would send the group's question over
+    // cleartext; loopback http stays legal for a local mirror.
+    let endpoint = llm.search.endpoint.trim();
+    if endpoint.chars().count() > LLM_SEARCH_ENDPOINT_MAX {
+        return Err(format!("搜索地址最多 {LLM_SEARCH_ENDPOINT_MAX} 个字符"));
+    }
+    if !endpoint.is_empty() && !llm_base_url_allowed(endpoint) {
+        return Err("搜索地址必须是 https（本机可用 http）".to_string());
     }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));

@@ -8,6 +8,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde_json::{json, Value};
 
+use super::search::{self, Search};
 use super::{Image, Message, Role};
 use crate::notify::config::{
     Auth, Effort, EffortKind, LlmModel, Protocol, Provider, ThinkingFormat,
@@ -165,10 +166,14 @@ pub fn failover(fail: Fail) -> bool {
 /// carrying an image gets the same body once more without it, because "cannot
 /// read this image" and "cannot read this request" look identical from here.
 /// After that the picture stays off for the remaining relays.
+///
+/// `search` turns on the one tool the assistant may call. It is `None` for the
+/// distillation pass, which must stay a single cheap request.
 pub async fn chat(
     http: &reqwest::Client,
     routes: &[Route],
     messages: &[Message],
+    search: Option<&Search>,
 ) -> Result<String, Fail> {
     let mut image = messages.iter().any(|message| message.image.is_some());
     let mut last = Fail::NoRoute;
@@ -176,13 +181,13 @@ pub async fn chat(
         let Some((url, headers)) = route.wire() else {
             continue;
         };
-        match send(http, &url, &headers, route, messages, image).await {
+        match talk(http, &url, &headers, route, messages, image, search).await {
             Ok(text) => return Ok(text),
             // Only the picture can be blamed here, so ask this relay once
             // more without it. From now on no relay gets a picture.
             Err(Fail::BadRequest) if image => {
                 image = false;
-                match send(http, &url, &headers, route, messages, false).await {
+                match talk(http, &url, &headers, route, messages, false, search).await {
                     Ok(text) => return Ok(text),
                     Err(fail) => last = fail,
                 }
@@ -196,17 +201,93 @@ pub async fn chat(
     Err(last)
 }
 
-async fn send(
+/// One relay, including the lookups it asks for in between.
+///
+/// The loop is bounded twice: by `Search::uses` (how many lookups one reply may
+/// spend) and by the same counter guarding the extra request each lookup costs.
+/// When the budget is gone the next call is made without the tool, so the model
+/// has to answer from what it has instead of asking again.
+async fn talk(
     http: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
     route: &Route,
     messages: &[Message],
     image: bool,
+    search: Option<&Search>,
 ) -> Result<String, Fail> {
-    let body = route
-        .protocol
-        .request(&route.model, messages, image, route.thinking);
+    let budget = search.map(|search| search.uses).unwrap_or(0);
+    let mut spent = 0u8;
+    let mut extra: Vec<Value> = Vec::new();
+    loop {
+        let offer = search.is_some() && spent < budget;
+        let round = Round {
+            messages,
+            image,
+            extra: &extra,
+            tools: offer,
+        };
+        match send(http, url, headers, route, &round).await? {
+            Reply::Text(text) => return Ok(text),
+            Reply::Tools(calls) => {
+                let Some(search) = search else {
+                    return Err(Fail::Body);
+                };
+                let mut asked = false;
+                for call in calls {
+                    if spent >= budget {
+                        break;
+                    }
+                    spent += 1;
+                    asked = true;
+                    let text = match search.run(http, &call.query).await {
+                        Ok(hits) => search::render(&hits),
+                        Err(error) => format!("{}（{}）", error.message(), error.code()),
+                    };
+                    route.protocol.push_tool(&mut extra, &call, &text);
+                }
+                // Tool calls we could not afford, or none at all: the turn
+                // cannot make progress by asking again.
+                if !asked {
+                    return Err(Fail::Body);
+                }
+            }
+        }
+    }
+}
+
+/// What one relay call produced.
+enum Reply {
+    Text(String),
+    /// The model wants something looked up before it answers.
+    Tools(Vec<search::Call>),
+}
+
+/// What changes between the first call and a follow-up: the picture stays off
+/// once one relay refused it, the tool result grows, and the tool is withdrawn
+/// on the last round so the model has to answer.
+struct Round<'a> {
+    messages: &'a [Message],
+    image: bool,
+    extra: &'a [Value],
+    tools: bool,
+}
+
+async fn send(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &HeaderMap,
+    route: &Route,
+    round: &Round<'_>,
+) -> Result<Reply, Fail> {
+    let body = route.protocol.request(
+        &route.model,
+        round.messages,
+        round.image,
+        route.thinking,
+        round.extra,
+        round.tools,
+    );
     let reply = http
         .post(url)
         .timeout(REQUEST_TIMEOUT)
@@ -237,7 +318,7 @@ async fn send(
     let bytes = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT)
         .await
         .map_err(|_| Fail::Body)?;
-    route.protocol.parse(&bytes)
+    route.protocol.parse_reply(&bytes)
 }
 
 impl Protocol {
@@ -257,9 +338,11 @@ impl Protocol {
         messages: &[Message],
         image: bool,
         thinking: ThinkingFormat,
+        extra: &[Value],
+        tools: bool,
     ) -> Value {
         let effort = effort_of(model);
-        match self {
+        let mut body = match self {
             Self::ChatCompletions => {
                 let mut body = json!({
                     "model": model.id,
@@ -347,12 +430,119 @@ impl Protocol {
                 }
                 body
             }
+        };
+        if tools {
+            body["tools"] = self.tools();
+        }
+        if !extra.is_empty() {
+            // Each dialect keeps its conversation under a different key, and
+            // the extra turns are already in the dialect's own shape.
+            let key = if self == Self::Responses {
+                "input"
+            } else {
+                "messages"
+            };
+            if let Some(array) = body[key].as_array_mut() {
+                array.extend(extra.iter().cloned());
+            }
+        }
+        body
+    }
+
+    /// The one tool, wrapped the way this dialect wants it declared.
+    fn tools(self) -> Value {
+        let core = Search::tool();
+        match self {
+            Self::ChatCompletions => json!([{
+                "type": "function",
+                "function": {
+                    "name": core["name"],
+                    "description": core["description"],
+                    "parameters": core["parameters"],
+                }
+            }]),
+            Self::Responses => json!([{
+                "type": "function",
+                "name": core["name"],
+                "description": core["description"],
+                "parameters": core["parameters"],
+            }]),
+            Self::AnthropicMessages => json!([{
+                "name": core["name"],
+                "description": core["description"],
+                "input_schema": core["parameters"],
+            }]),
         }
     }
 
-    /// Just the reply text: reasoning and thinking blocks are dropped.
-    fn parse(self, body: &[u8]) -> Result<String, Fail> {
+    /// Append the model's request and our answer as native turns, so the next
+    /// call sees a conversation the relay recognises.
+    fn push_tool(self, extra: &mut Vec<Value>, call: &search::Call, text: &str) {
+        let arguments = json!({ "query": call.query }).to_string();
+        match self {
+            Self::ChatCompletions => {
+                extra.push(json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": call.id,
+                        "type": "function",
+                        "function": { "name": "web_search", "arguments": arguments },
+                    }],
+                }));
+                extra.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": text,
+                }));
+            }
+            Self::Responses => {
+                extra.push(json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": "web_search",
+                    "arguments": arguments,
+                }));
+                extra.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call.id,
+                    "output": text,
+                }));
+            }
+            Self::AnthropicMessages => {
+                extra.push(json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": "web_search",
+                        "input": { "query": call.query },
+                    }],
+                }));
+                extra.push(json!({
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": text,
+                    }],
+                }));
+            }
+        }
+    }
+
+    /// The reply, either as text or as a request to look something up.
+    /// Reasoning blocks are dropped either way.
+    fn parse_reply(self, body: &[u8]) -> Result<Reply, Fail> {
         let value: Value = serde_json::from_slice(body).map_err(|_| Fail::Body)?;
+        let calls = match self {
+            Self::ChatCompletions => chat_calls(&value),
+            Self::Responses => responses_calls(&value),
+            Self::AnthropicMessages => anthropic_calls(&value),
+        };
+        if !calls.is_empty() {
+            return Ok(Reply::Tools(calls));
+        }
         let text = match self {
             Self::ChatCompletions => chat_text(&value),
             Self::Responses => responses_text(&value),
@@ -363,8 +553,54 @@ impl Protocol {
         if text.is_empty() {
             return Err(Fail::Body);
         }
-        Ok(text.to_string())
+        Ok(Reply::Text(text.to_string()))
     }
+}
+
+fn chat_calls(value: &Value) -> Vec<search::Call> {
+    let mut out = Vec::new();
+    for call in value["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if call["function"]["name"].as_str() != Some("web_search") {
+            continue;
+        }
+        let id = call["id"].as_str().unwrap_or_default();
+        if let Some(parsed) = search::Call::new(id, &call["function"]["arguments"]) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+fn responses_calls(value: &Value) -> Vec<search::Call> {
+    let mut out = Vec::new();
+    for item in value["output"].as_array().into_iter().flatten() {
+        if item["type"] != "function_call" || item["name"].as_str() != Some("web_search") {
+            continue;
+        }
+        let id = item["call_id"].as_str().unwrap_or_default();
+        if let Some(parsed) = search::Call::new(id, &item["arguments"]) {
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+fn anthropic_calls(value: &Value) -> Vec<search::Call> {
+    let mut out = Vec::new();
+    for block in value["content"].as_array().into_iter().flatten() {
+        if block["type"] != "tool_use" || block["name"].as_str() != Some("web_search") {
+            continue;
+        }
+        let id = block["id"].as_str().unwrap_or_default();
+        if let Some(parsed) = search::Call::new(id, &block["input"]) {
+            out.push(parsed);
+        }
+    }
+    out
 }
 
 /// The selected effort, falling back to the first one: a stale selection is a
@@ -600,7 +836,7 @@ mod tests {
         extract::State,
         http::{HeaderMap as AxumHeaders, StatusCode},
         response::{IntoResponse, Response},
-        routing::post,
+        routing::{get, post},
         Router,
     };
     use serde_json::json;
@@ -662,6 +898,7 @@ mod tests {
                 .route("/chat/completions", post(any))
                 .route("/responses", post(any))
                 .route("/messages", post(any))
+                .route("/search", get(search_page))
                 .with_state(state);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -711,6 +948,29 @@ mod tests {
             axum::Json(reply.body),
         )
             .into_response()
+    }
+
+    /// A result page the loop can read without a network: the RSS shape the
+    /// keyless backend parses.
+    const RSS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+<item><title>大肥鱼 直播时间</title><link>https://example.test/fish</link>
+<description>晚上八点开播，常打单机。</description></item>
+</channel></rss>"#;
+
+    /// The search endpoint answers out of band: it is a GET, and a result page
+    /// is not part of the relay's script.
+    async fn search_page() -> Response {
+        (StatusCode::OK, RSS).into_response()
+    }
+
+    fn search_at(base: &str) -> super::search::Search {
+        super::search::Search {
+            backend: crate::notify::config::SearchBackend::Bing,
+            endpoint: format!("{base}/search"),
+            key: zeroize::Zeroizing::new(String::new()),
+            uses: 2,
+        }
     }
 
     fn client() -> reqwest::Client {
@@ -800,7 +1060,7 @@ mod tests {
                 ThinkingFormat::Openai,
                 model(&[("off", EffortKind::Off)]),
             );
-            let text = chat(&client(), &[route], &turn()).await.unwrap();
+            let text = chat(&client(), &[route], &turn(), None).await.unwrap();
             assert_eq!(text, expected, "{protocol:?}");
             let seen = relay.seen();
             assert_eq!(seen.len(), 1, "{protocol:?}");
@@ -828,7 +1088,7 @@ mod tests {
                 ThinkingFormat::Openai,
                 model(&[]),
             );
-            chat(&client(), &[route], &turn()).await.unwrap();
+            chat(&client(), &[route], &turn(), None).await.unwrap();
             let headers: std::collections::HashMap<_, _> =
                 relay.seen().remove(0).headers.into_iter().collect();
             if wants_bearer {
@@ -867,7 +1127,7 @@ mod tests {
             ThinkingFormat::Openai,
             model(&[]),
         );
-        chat(&client(), &[route], &turn()).await.unwrap();
+        chat(&client(), &[route], &turn(), None).await.unwrap();
         let headers: std::collections::HashMap<_, _> =
             relay.seen().remove(0).headers.into_iter().collect();
         assert_eq!(
@@ -915,7 +1175,7 @@ mod tests {
                 model(&[]),
             ),
         ];
-        let text = chat(&client(), &routes, &turn()).await.unwrap();
+        let text = chat(&client(), &routes, &turn(), None).await.unwrap();
         assert_eq!(text, "第二条");
         assert_eq!(dead.seen().len(), 1);
         assert_eq!(alive.seen().len(), 1);
@@ -945,7 +1205,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            chat(&client(), &routes, &turn()).await,
+            chat(&client(), &routes, &turn(), None).await,
             Err(Fail::BadRequest)
         );
         assert_eq!(first.seen().len(), 1);
@@ -973,7 +1233,7 @@ mod tests {
             ThinkingFormat::Openai,
             model(&[]),
         );
-        let text = chat(&client(), &[route], &messages).await.unwrap();
+        let text = chat(&client(), &[route], &messages, None).await.unwrap();
         assert_eq!(text, "只看文字");
         let seen = relay.seen();
         assert_eq!(seen.len(), 2);
@@ -1015,7 +1275,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            chat(&client(), &routes, &messages).await,
+            chat(&client(), &routes, &messages, None).await,
             Ok("换路了".into())
         );
         assert_eq!(first.seen().len(), 2);
@@ -1044,7 +1304,7 @@ mod tests {
                 )
             })
             .collect();
-        assert!(chat(&client(), &routes, &turn()).await.is_err());
+        assert!(chat(&client(), &routes, &turn(), None).await.is_err());
         assert_eq!(relays[0].seen().len(), 1);
         assert_eq!(relays[1].seen().len(), 1);
         assert!(relays[2].seen().is_empty());
@@ -1063,7 +1323,10 @@ mod tests {
             ThinkingFormat::Openai,
             model(&[]),
         );
-        assert_eq!(chat(&client(), &[route], &turn()).await, Err(Fail::Body));
+        assert_eq!(
+            chat(&client(), &[route], &turn(), None).await,
+            Err(Fail::Body)
+        );
     }
 
     #[tokio::test]
@@ -1091,7 +1354,10 @@ mod tests {
                 model(&[]),
             ),
         ];
-        assert_eq!(chat(&client(), &routes, &turn()).await, Ok("还在".into()));
+        assert_eq!(
+            chat(&client(), &routes, &turn(), None).await,
+            Ok("还在".into())
+        );
         assert_eq!(alive.seen().len(), 1);
     }
 
@@ -1144,6 +1410,7 @@ mod tests {
                 model(&[("off", EffortKind::Off)]),
             )],
             &turn(),
+            None,
         )
         .await
         .unwrap();
@@ -1164,6 +1431,7 @@ mod tests {
                 model(&[("off", EffortKind::Off)]),
             )],
             &turn(),
+            None,
         )
         .await
         .unwrap();
@@ -1194,6 +1462,7 @@ mod tests {
                     model(&[("fast", level("low"))]),
                 )],
                 &turn(),
+                None,
             )
             .await
             .unwrap();
@@ -1219,6 +1488,7 @@ mod tests {
                 model(&[("fast", level("low"))]),
             )],
             &turn(),
+            None,
         )
         .await
         .unwrap();
@@ -1246,6 +1516,7 @@ mod tests {
                 chosen,
             )],
             &turn(),
+            None,
         )
         .await
         .unwrap();
@@ -1273,6 +1544,7 @@ mod tests {
                 model(&[]),
             )],
             &turn(),
+            None,
         )
         .await
         .unwrap();
@@ -1309,6 +1581,7 @@ mod tests {
                 model(&[]),
             )],
             &messages,
+            None,
         )
         .await
         .unwrap();
@@ -1424,5 +1697,100 @@ mod tests {
         assert_eq!(effort_of(&chosen).unwrap().id, "b");
         chosen.efforts.clear();
         assert!(effort_of(&chosen).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_buys_one_lookup_and_the_answer_comes_after_it() {
+        let relay = Relay::start([
+            Reply::ok(
+                json!({"choices": [{"message": {"content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "web_search", "arguments": "{\"query\": \"大肥鱼\"}"}}
+                ]}}]}),
+            ),
+            Reply::ok(json!({"choices": [{"message": {"content": "查到了：晚上八点开播"}}]})),
+        ])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        let search = search_at(relay.base());
+
+        let text = chat(&client(), &[route], &turn(), Some(&search))
+            .await
+            .unwrap();
+
+        assert_eq!(text, "查到了：晚上八点开播");
+        let seen = relay.seen();
+        // The first call offers the tool; the second one carries its result.
+        assert_eq!(seen.len(), 2, "工具调用不该多出一次请求");
+        assert!(seen[0].body["tools"].is_array());
+        let tool = seen[1].body["messages"]
+            .as_array()
+            .and_then(|messages| messages.iter().find(|message| message["role"] == "tool"))
+            .expect("第二次请求要带一条 role=tool 的结果");
+        assert_eq!(tool["tool_call_id"], "call_1");
+        // The snippet, not the whole page, and no link for the model to parrot.
+        assert!(tool["content"].as_str().unwrap().contains("晚上八点开播"));
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_tool_use_round_trip_comes_back_as_a_user_block() {
+        let relay = Relay::start([
+            Reply::ok(json!({"content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "web_search", "input": {"query": "大肥鱼"}}
+            ]})),
+            Reply::ok(json!({"content": [{"type": "text", "text": "查到了"}]})),
+        ])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::AnthropicMessages,
+            Auth::Auto,
+            ThinkingFormat::Anthropic,
+            model(&[]),
+        );
+        let search = search_at(relay.base());
+
+        let text = chat(&client(), &[route], &turn(), Some(&search))
+            .await
+            .unwrap();
+
+        assert_eq!(text, "查到了");
+        let seen = relay.seen();
+        assert!(seen[0].body["tools"].is_array());
+        let last = seen[1].body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["role"], "user");
+        assert_eq!(last["content"][0]["type"], "tool_result");
+        assert_eq!(last["content"][0]["tool_use_id"], "toolu_1");
+    }
+
+    #[tokio::test]
+    async fn without_a_search_switch_no_tool_is_offered_and_a_tool_call_is_a_failure() {
+        let relay = Relay::start([
+            Reply::ok(json!({"choices": [{"message": {"content": null, "tool_calls": [
+                {"id": "call_1", "function": {"name": "web_search", "arguments": "{\"query\": \"x\"}"}}
+            ]}}]})),
+            Reply::ok(json!({"choices": [{"message": {"content": "不该到这里"}}]})),
+        ])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+
+        // No tool was on the wire, so a tool call is the relay misbehaving: the
+        // reply fails rather than being answered from a lookup nobody allowed.
+        assert!(chat(&client(), &[route], &turn(), None).await.is_err());
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 1, "没有工具就不该有第二次请求");
+        assert!(seen[0].body["tools"].is_null());
     }
 }
