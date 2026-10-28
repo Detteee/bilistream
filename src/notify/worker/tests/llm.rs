@@ -1500,3 +1500,32 @@ async fn a_spoken_line_ends_the_sticker_streak() {
     // the word in between is what makes the third one a new joke.
     assert_eq!(relay.calls(), 3, "the word between them resets the count");
 }
+
+#[tokio::test]
+async fn a_judged_line_stops_being_answered_after_two_in_a_row() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // Two yeses in a row are a conversation; the third line with nobody
+    // calling it by name is the loop this ceiling exists to stop.
+    assert!(worker.judged_burst_allows(OPENID, now));
+    worker.note_judged(OPENID, now);
+    assert!(worker.judged_burst_allows(OPENID, now + 10));
+    worker.note_judged(OPENID, now + 10);
+    assert!(
+        !worker.judged_burst_allows(OPENID, now + 20),
+        "第三次不能再接，否则一次判定成功就会一直接下去"
+    );
+
+    // A direct call clears it: someone is talking to it again.
+    worker.judged_burst.remove(OPENID);
+    assert!(worker.judged_burst_allows(OPENID, now + 30));
+
+    // And the window itself expires the burst even without a call.
+    worker.note_judged(OPENID, now + 10);
+    worker.note_judged(OPENID, now + 20);
+    assert!(worker.judged_burst_allows(OPENID, now + 400));
+}

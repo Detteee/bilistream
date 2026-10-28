@@ -89,6 +89,13 @@ pub(crate) struct Situation {
     pub ours: Option<String>,
     /// The line being judged.
     pub line: String,
+    /// How long ago the assistant last spoke in this group, if it ever did.
+    /// A judge that does not know the bot just answered reads the same room as
+    /// "the bot is part of this conversation" and keeps saying yes.
+    pub ours_age_secs: Option<u64>,
+    /// How many lines the judge already approved in this burst. The second
+    /// yes in a row is worth less than the first.
+    pub burst: u32,
 }
 
 /// The judge's answer, already reduced to what the worker needs.
@@ -248,7 +255,9 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
                 "type": "noul",
                 "instructions": "Is the candidate message addressed to the assistant bot, \
                                  or does it invite the bot to answer? People talking among \
-                                 themselves about something unrelated must be false.",
+                                 themselves about something unrelated must be false. If the \
+                                 assistant spoke seconds ago and the candidate is not \
+                                 addressed to it, this is ordinary chatter: false.",
             },
             "intent": {
                 "type": "choice",
@@ -290,7 +299,7 @@ fn chat_url(endpoint: &str) -> String {
 /// The instructions for a chat-shaped judge. It has to answer in JSON; relays
 /// that ignore `response_format` still usually follow this because the contract
 /// is spelled out in the system line.
-const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nshould_reply is the chance the candidate line is addressed to the assistant bot or invites it to answer. People talking among themselves about something unrelated must score low.";
+const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nshould_reply is the chance the candidate line is addressed to the assistant bot or invites it to answer. People talking among themselves about something unrelated must score low. If room.assistant_last_seconds_ago is small and the candidate does not address the assistant, score it low.";
 
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
@@ -340,10 +349,14 @@ pub(crate) fn state(situation: &Situation) -> Value {
         .rev()
         .map(|(who, what)| json!({ "who": who, "said": what }))
         .collect();
-    json!({
-        "room": { "recent": recent, "assistant_last": situation.ours },
-        "candidate": situation.line,
-    })
+    let mut room = json!({ "recent": recent, "assistant_last": situation.ours });
+    if let Some(age) = situation.ours_age_secs {
+        room["assistant_last_seconds_ago"] = json!(age);
+    }
+    if situation.burst > 0 {
+        room["assistant_replies_in_a_row"] = json!(situation.burst);
+    }
+    json!({ "room": room, "candidate": situation.line })
 }
 
 /// Read the answer. `None` when the shape is not the one we asked for.
@@ -389,6 +402,8 @@ mod tests {
             ],
             ours: Some("看这个".to_string()),
             line: "再发".to_string(),
+            ours_age_secs: Some(45),
+            burst: 1,
         }
     }
 

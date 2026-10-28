@@ -79,6 +79,9 @@ impl Worker {
         // An `@` is someone asking this one directly, so a streak of stickers
         // ends here instead of suppressing the answer.
         self.sticker_streak.remove(openid);
+        // Someone called it by name: the conversation is live again, so the
+        // judged-line ceiling starts from zero.
+        self.judged_burst.remove(openid);
         let content = super::super::format::plain_text(content);
         match super::super::routing::group(
             &content,
@@ -432,6 +435,7 @@ impl Worker {
             // An `@` is a person asking for this one, so a streak of stickers
             // ends here instead of suppressing the answer.
             self.sticker_streak.remove(openid);
+            self.judged_burst.remove(openid);
             let heard = super::super::voice::heard(&content, attachment);
             let heard_at = super::super::routing::Heard {
                 at: true,
@@ -644,6 +648,14 @@ impl Worker {
             return;
         }
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        // What the judge needs to know about our own last line: how long ago it
+        // was, and how many yeses it already gave in a row.
+        let (ours_age, burst) = match self.judged_burst.get(openid) {
+            Some((at, count)) if now.saturating_sub(*at) <= JUDGE_BURST_WINDOW => {
+                (Some(now.saturating_sub(*at)), *count)
+            }
+            _ => (None, 0),
+        };
         let situation = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
             let turns = memory.turns(scope, now);
@@ -656,6 +668,8 @@ impl Worker {
                 ours: turns.last().map(|(_, assistant)| assistant.clone()),
                 recent,
                 line: content.to_string(),
+                ours_age_secs: ours_age,
+                burst,
             }
         };
         let tx = self.gateway_tx.clone();
@@ -694,6 +708,37 @@ impl Worker {
         });
     }
 
+    /// How many judged lines may be answered back-to-back with no direct call
+    /// in between, and the window that counts as "back-to-back". One yes makes
+    /// the next line look like the same conversation, so the ceiling is what
+    /// stops a chatty loop rather than a smarter question.
+    pub(super) fn judged_burst_allows(&mut self, openid: &str, now: u64) -> bool {
+        match self.judged_burst.get(openid) {
+            Some((at, count))
+                if now.saturating_sub(*at) <= JUDGE_BURST_WINDOW && *count >= JUDGE_BURST_MAX =>
+            {
+                tracing::info!("接话判定连着接了 {count} 次，先歇一会儿，等有人叫它再说");
+                false
+            }
+            _ => true,
+        }
+    }
+
+    /// Record one accepted judged line, resetting the burst when the last yes
+    /// is older than the window.
+    pub(super) fn note_judged(&mut self, openid: &str, now: u64) {
+        let entry = self
+            .judged_burst
+            .entry(openid.to_string())
+            .or_insert((now, 0));
+        if now.saturating_sub(entry.0) > JUDGE_BURST_WINDOW {
+            *entry = (now, 1);
+        } else {
+            entry.0 = now;
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
     /// A line the judge approved. It enters the same tail as every other door,
     /// so budgets and the reply slot are paid exactly once.
     pub(super) fn answer_group_judged(
@@ -708,6 +753,10 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
+        if !self.judged_burst_allows(openid, now) {
+            return;
+        }
+        self.note_judged(openid, now);
         self.answer_group_line(
             openid,
             msg_id,
@@ -767,10 +816,11 @@ impl Worker {
         // already started with us, so it pays the answered-reply budget rather
         // than the unasked one. Everything else stays on the rare diet: once
         // every 45 s and ten an hour.
-        let allowed = if matches!(
-            trigger,
-            super::super::llm::Trigger::Continue | super::super::llm::Trigger::Judged
-        ) {
+        // Only a follow-up to our own line counts as "someone is talking to
+        // us". A judged line is a guess, so it stays on the rare diet: the
+        // judge saying yes twice in a row must not turn into two answers
+        // three seconds apart.
+        let allowed = if matches!(trigger, super::super::llm::Trigger::Continue) {
             self.llm_queries
                 .entry(openid.to_string())
                 .or_default()

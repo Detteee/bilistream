@@ -83,6 +83,10 @@ const LLM_AT_MIN_SECS: u64 = 3;
 /// Two judgements of the same group within five seconds is one conversation,
 /// not two questions: the second would only spend quota.
 const JUDGE_MIN_SECS: u64 = 5;
+/// Two judged lines back-to-back is a conversation; a third within five minutes
+/// without anyone calling it by name is a loop.
+const JUDGE_BURST_WINDOW: u64 = 300;
+const JUDGE_BURST_MAX: u32 = 2;
 const LLM_AT_PER_HOUR: u32 = 20;
 /// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
 /// on purpose — a person typing to the bot directly deserves the headroom, and
@@ -313,6 +317,10 @@ pub struct Worker {
     /// in a row; answering every one of them is the fastest way to look like a
     /// machine.
     pub(super) sticker_streak: HashMap<String, u32>,
+    /// When the judge last approved a line and how many it has approved in a
+    /// row. Without a ceiling, one "yes" makes the next line look like more of
+    /// the same conversation, and the bot answers three times in a row.
+    pub(super) judged_burst: HashMap<String, (u64, u32)>,
     gateway: Option<GatewayTask>,
     gateway_state: (&'static str, u64, Option<String>),
     gateway_tx: mpsc::Sender<GatewayEvent>,

@@ -789,6 +789,9 @@ pub(crate) async fn test_llm_decide(
             .filter(|line| !line.is_empty())
             .unwrap_or(DECIDE_SAMPLE_LINE)
             .to_string(),
+        // The sample is a first exchange: nobody spoke yet, nothing is a row.
+        ours_age_secs: Some(30),
+        burst: 0,
     };
     let started = std::time::Instant::now();
     match judge.ask(&situation).await {
