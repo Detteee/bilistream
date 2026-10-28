@@ -193,6 +193,9 @@ pub(crate) struct Context<'a> {
     /// because the message quotes it. Those replies are shorter and must not
     /// read as if they had been addressed.
     pub unasked: bool,
+    /// The line arrives right after ours with nobody in between: it is the
+    /// other half of the same exchange, not a new topic.
+    pub continuing: bool,
 }
 
 /// Build the request: stable head, recent turns, reference block, this message.
@@ -279,7 +282,13 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> String {
             "要发表情就写 [[sticker:名字]]，一条最多一个。",
         );
     }
-    if ctx.unasked {
+    if ctx.continuing {
+        wrote |= line(
+            &mut out,
+            "【怎么聊】",
+            "上一句是你说的，这条是接着你的话来的（没人再 @ 你，别人也没插话）。             直接接住往下聊，别当成新话题，也别问「你是在跟我说话吗」。",
+        );
+    } else if ctx.unasked {
         wrote |= line(
             &mut out,
             "【怎么聊】",
@@ -680,6 +689,7 @@ mod tests {
             stickers: &[],
             picture: None,
             unasked: false,
+            continuing: false,
             search: false,
         }
     }
@@ -727,6 +737,7 @@ mod tests {
             stickers: &["doge".to_string()],
             picture: Some(Picture::Still),
             unasked: false,
+            continuing: false,
             search: false,
         };
 
@@ -756,6 +767,7 @@ mod tests {
             stickers: &["doge".to_string()],
             picture: None,
             unasked: false,
+            continuing: false,
             search: false,
         };
         let messages = assemble("", &[], "现在呢", &ctx);
@@ -819,6 +831,7 @@ mod tests {
         let ctx = Context {
             picture: Some(Picture::Still),
             unasked: false,
+            continuing: false,
             search: false,
             ..empty()
         };
@@ -866,6 +879,7 @@ mod tests {
             stickers: &[],
             picture: None,
             unasked: true,
+            continuing: false,
             search: false,
         };
         let messages = assemble("卡", &[], "大肥鱼 在吗", &unasked);
@@ -895,6 +909,7 @@ mod tests {
             stickers: &["doge".to_string()],
             picture: Some(Picture::Still),
             unasked: false,
+            continuing: false,
             search: false,
         };
 

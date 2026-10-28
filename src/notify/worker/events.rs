@@ -437,16 +437,30 @@ impl Worker {
             }
             return;
         }
-        // The switch comes next, before any matching: a busy group sends this
-        // event dozens of times a second and none of those lines should cost
-        // a scan.
-        if !self.cfg.llm.auto {
-            return;
-        }
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        // Every message a group sends updates the exchange record, whether or
+        // not this one is answered: somebody else speaking is what ends our
+        // turn. Read the answer first, then record the message.
+        let continuing = {
+            let mut memory = super::super::llm::memory::lock(&self.llm_memory);
+            let continuing = !content.trim().is_empty()
+                && memory.continuing(
+                    scope,
+                    now,
+                    super::super::llm::memory::Memory::short_line(&content),
+                );
+            memory.note_heard(scope);
+            continuing
+        };
+        // The switch comes next, before any matching: a busy group sends this
+        // event dozens of times a second and none of those lines should cost
+        // a scan. A follow-up to our own line is not one of those lines.
+        if !self.cfg.llm.auto && !continuing {
+            return;
+        }
         // A picture with no words is the shape of a sticker: people drop them as
         // punctuation rather than as a way to start a conversation. Answering
         // every one of those reads as a parrot, so the probability door charges
@@ -488,6 +502,9 @@ impl Worker {
                 super::super::routing::Group::NameHit => super::super::llm::Trigger::NameHit,
                 super::super::routing::Group::TopicHit => super::super::llm::Trigger::TopicHit,
                 super::super::routing::Group::Chance => super::super::llm::Trigger::Chance,
+                super::super::routing::Group::Skip if continuing => {
+                    super::super::llm::Trigger::Continue
+                }
                 _ => return,
             }
         };
@@ -512,13 +529,23 @@ impl Worker {
                 return;
             }
         }
-        // Its own budget: once every 45 s and ten an hour, so a group that did
-        // not address the bot hears from it rarely whatever the chatter.
-        if !self.llm_auto.entry(openid.to_string()).or_default().allow(
-            now,
-            LLM_AUTO_MIN_SECS,
-            LLM_AUTO_PER_HOUR,
-        ) {
+        // A follow-up to our own line is the tail of a conversation the group
+        // already started with us, so it pays the answered-reply budget rather
+        // than the unasked one. Everything else stays on the rare diet: once
+        // every 45 s and ten an hour.
+        let allowed = if matches!(trigger, super::super::llm::Trigger::Continue) {
+            self.llm_queries
+                .entry(openid.to_string())
+                .or_default()
+                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
+        } else {
+            self.llm_auto.entry(openid.to_string()).or_default().allow(
+                now,
+                LLM_AUTO_MIN_SECS,
+                LLM_AUTO_PER_HOUR,
+            )
+        };
+        if !allowed {
             tracing::debug!("QQ 群助手自动搭话过于频繁，已忽略");
             return;
         }

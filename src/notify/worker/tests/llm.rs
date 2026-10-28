@@ -1309,3 +1309,33 @@ async fn an_unknown_sticker_name_is_sent_as_plain_text() {
     assert_eq!(messages[0].1["msg_type"], 0);
     assert_eq!(messages[0].1["content"], "嗨");
 }
+
+#[tokio::test]
+async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("到十一点")), (200, answer("给了"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 今天播到几点", "g-cont-1", now))
+        .await;
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(relay.calls(), 1);
+
+    // 十秒后一句「再发」：没有 @、没有名字、也没有话题词。它是接着我们那句
+    // 说的，自动搭话开关关着也要接住——这正是群里「可爱」「再发」被无视的那次。
+    worker
+        .handle_gateway_event(chat("再发", "g-cont-2", now + 10))
+        .await;
+    let messages = wait_messages(&mock, 2).await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[1].0, GROUP);
+    assert_eq!(messages[1].1["msg_id"], "g-cont-2");
+    assert_eq!(relay.calls(), 2, "接续的话要真的走一次模型");
+}

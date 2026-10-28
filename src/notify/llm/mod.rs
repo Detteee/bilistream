@@ -327,6 +327,9 @@ pub(crate) enum Trigger {
     TopicHit,
     /// Nothing asked for it; the dice did.
     Chance,
+    /// It lands right after our own line with nobody else in between, so it is
+    /// plainly the other half of the same exchange (`可爱`, `再发`).
+    Continue,
 }
 
 impl Trigger {
@@ -527,6 +530,7 @@ pub(crate) async fn run(job: Job) {
         stickers: &job.stickers,
         picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),
+        continuing: matches!(job.trigger, Trigger::Continue),
         search: job.search.is_some(),
     };
 
