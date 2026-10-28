@@ -53,6 +53,16 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
     // Check what needs to be downloaded
     let exe_dir = current_exe_dir()?;
 
+    // The panel is served from disk, so a new binary has to land its own
+    // `webui/dist` before anything looks at it — otherwise last release's page
+    // keeps running and every new button looks like it was never built. This
+    // runs on every boot, not only when something is missing.
+    match crate::webui::assets::install_missing_assets(&exe_dir) {
+        Ok(0) => {}
+        Ok(refreshed) => tracing::info!("界面文件已更新（{refreshed} 个）"),
+        Err(error) => tracing::warn!("界面文件更新失败：{error}"),
+    }
+
     if !crate::storage::contains("areas.json").unwrap_or(false) {
         total_items += 1;
     }
@@ -103,10 +113,6 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
 /// Ensure required data files (areas.json, channels.json, webui)
 async fn ensure_required_files() -> Result<(), Box<dyn Error>> {
     let exe_dir = current_exe_dir()?;
-
-    // Make the UI available before any remote data/dependency download.
-    let installed = crate::webui::assets::install_missing_assets(&exe_dir)?;
-    DOWNLOAD_PROGRESS.fetch_add(installed, Ordering::Relaxed);
 
     let initialized = initialize_user_data(&exe_dir).await?;
     DOWNLOAD_PROGRESS.fetch_add(initialized, Ordering::Relaxed);
