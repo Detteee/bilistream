@@ -5427,18 +5427,68 @@ html.light-theme .analytics {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-4);
-  align-items: start;
+  align-items: stretch;
 }
 
 #view-notify .notify-rules-body > section {
   grid-column: 1 / -1;
 }
 
-#view-notify .notify-rules-body > :is(.notify-types, .notify-noise, #notify-groups, #notify-card-font) {
+#view-notify .notify-rules-body > :is(#notify-groups, #notify-card-font) {
   grid-column: auto / span 1;
 }
 
-#view-notify .notify-rules-body > #notify-types[hidden] + .notify-noise {
+#view-notify .notify-rules-body > .notify-types,
+#view-notify .notify-rules-body > .notify-noise {
+  grid-column: 1 / -1;
+}
+
+/* 通知类型是规则的总开关，单独占一行；右侧放唤醒推送额度。 */
+#view-notify .notify-types {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  column-gap: var(--sp-5);
+  row-gap: var(--sp-2);
+  align-items: start;
+}
+
+#view-notify .notify-types > .subsection-title {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-types > .notify-toggle-row {
+  grid-column: 1;
+  grid-row: 2;
+  margin-top: 0;
+}
+
+#view-notify .notify-types > #notify-live-events-help {
+  grid-column: 1;
+  grid-row: 3;
+  margin-top: 0;
+}
+
+#view-notify .notify-types > #notify-wakeup-budget {
+  grid-column: 2;
+  grid-row: 2;
+  align-self: start;
+  margin: 0;
+  padding: var(--sp-3);
+  border: 1px solid color-mix(in srgb, var(--brand) 18%, var(--line));
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--brand) 5%, var(--surface-3));
+}
+
+#view-notify .notify-types > #notify-passive-hint {
+  grid-column: 2;
+  grid-row: 3;
+  align-self: start;
+  margin-top: 0;
+}
+
+#view-notify .notify-types > #notify-live-events-owner,
+#view-notify .notify-types > #notify-live-events-error {
   grid-column: 1 / -1;
 }
 
@@ -5447,53 +5497,44 @@ html.light-theme .analytics {
   gap: var(--sp-3) var(--sp-4);
 }
 
-@media (min-width: 1121px) {
-  #view-notify #notify-types[hidden] + .notify-noise .notify-noise-fields {
+@media (min-width: 901px) {
+  #view-notify .notify-noise .notify-noise-fields {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
-/* 关注列表：左边开关和说明，右边频道花名册，少占约一半高度。 */
-#view-notify .notify-rules-body > .notify-watch {
-  display: grid;
-  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.6fr);
-  column-gap: var(--sp-5);
-  row-gap: var(--sp-2);
-  align-items: start;
+@media (max-width: 900px) {
+  #view-notify .notify-types {
+    display: block;
+  }
+
+  #view-notify .notify-types > #notify-wakeup-budget {
+    margin-top: var(--sp-3);
+  }
 }
 
-#view-notify .notify-rules-body > .notify-watch > .subsection-title {
-  grid-column: 1 / -1;
+@media (max-width: 560px) {
+  #view-notify .notify-noise .notify-noise-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
+/* 关注列表：说明紧跟开关，花名册占满整张卡，宽窗口能排更多频道。 */
 #view-notify .notify-rules-body > .notify-watch > .notify-toggle-row {
-  grid-column: 1;
-  grid-row: 2;
-  align-self: start;
+  margin-top: var(--sp-1);
 }
 
 #view-notify .notify-rules-body > .notify-watch > .settings-help-text:not(.is-invalid) {
-  grid-column: 1;
-  grid-row: 3;
-  margin-top: 0;
+  margin-top: var(--sp-1);
+  max-width: 68ch;
 }
 
 #view-notify .notify-rules-body > .notify-watch > .notify-watch-body {
-  grid-column: 2;
-  grid-row: 2 / span 2;
-  margin-top: 0;
-  min-width: 0;
+  margin-top: var(--sp-3);
 }
 
 #view-notify .notify-rules-body > .notify-watch > .settings-help-text.is-invalid {
-  grid-column: 1 / -1;
-  grid-row: 4;
   margin-top: var(--sp-2);
-}
-
-/* 关注功能关着时右侧 roster 是 hidden 的，别再留一格空的第二列。 */
-#view-notify .notify-rules-body > .notify-watch:not(:has(> .notify-watch-body:not([hidden]))) {
-  display: block;
 }
 
 #view-notify .notify-watch-body .notify-watch-roster {
@@ -5734,20 +5775,6 @@ html.light-theme .analytics {
 
   #view-notify .notify-llm-switches {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 980px) {
-  #view-notify .notify-rules-body > .notify-watch {
-    display: block;
-  }
-
-  #view-notify .notify-rules-body > .notify-watch > .notify-watch-body {
-    margin-top: var(--sp-3);
-  }
-
-  #view-notify .notify-rules-body > .notify-watch > .settings-help-text {
-    margin-top: var(--sp-1);
   }
 }
 

@@ -2668,6 +2668,33 @@
                 <small class="settings-help-text is-invalid" id="notify-groups-error" role="alert" hidden></small>
               </section>
 
+              <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">
+                <h3 class="subsection-title" id="notify-card-font-title">
+                  <span>查询图字体</span>
+                  <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
+                </h3>
+                <p class="settings-help-text">勾选的CJK字体会下载到服务器，查询图随机用其中一个。未勾选时用服务器CJK字体。</p>
+                <div class="notify-font-roster">
+                  <div class="notify-watch-toolbar">
+                    <div class="notify-watch-bulk">
+                      <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
+                      <button type="button" class="btn-ghost" id="notify-card-font-clear">全不选</button>
+                    </div>
+                  </div>
+                  <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
+                  <p class="settings-help-text" id="notify-card-emoji-help">标题 emoji 用这项，不参与随机。单色轮廓，和标题同色。</p>
+                  <ul class="notify-font-list notify-font-emoji" id="notify-card-emoji-font" aria-labelledby="notify-card-emoji-help"></ul>
+                </div>
+                <div class="notify-font-custom" id="notify-card-font-custom" hidden>
+                  <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
+                </div>
+                <div class="notify-font-actions">
+                  <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
+                  <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-card-font-error" role="alert" hidden></small>
+              </section>
+
               <section class="notify-section notify-watch" id="notify-group-watch" aria-labelledby="notify-group-watch-title" hidden>
                 <h3 class="subsection-title" id="notify-group-watch-title">
                   <span>群开播通知关注列表</span>
@@ -2704,33 +2731,6 @@
                   <small class="settings-help-text notify-watch-draft-help">勾选后点「保存通知设置」生效。全选可见只作用于当前筛选结果，最多 50 个。</small>
                 </div>
                 <small class="settings-help-text is-invalid" id="notify-group-watch-error" role="alert" hidden></small>
-              </section>
-
-              <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">
-                <h3 class="subsection-title" id="notify-card-font-title">
-                  <span>查询图字体</span>
-                  <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
-                </h3>
-                <p class="settings-help-text">勾选的CJK字体会下载到服务器，查询图随机用其中一个。未勾选时用服务器CJK字体。</p>
-                <div class="notify-font-roster">
-                  <div class="notify-watch-toolbar">
-                    <div class="notify-watch-bulk">
-                      <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
-                      <button type="button" class="btn-ghost" id="notify-card-font-clear">全不选</button>
-                    </div>
-                  </div>
-                  <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-title"></ul>
-                  <p class="settings-help-text" id="notify-card-emoji-help">标题 emoji 用这项，不参与随机。单色轮廓，和标题同色。</p>
-                  <ul class="notify-font-list notify-font-emoji" id="notify-card-emoji-font" aria-labelledby="notify-card-emoji-help"></ul>
-                </div>
-                <div class="notify-font-custom" id="notify-card-font-custom" hidden>
-                  <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
-                </div>
-                <div class="notify-font-actions">
-                  <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
-                  <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
-                </div>
-                <small class="settings-help-text is-invalid" id="notify-card-font-error" role="alert" hidden></small>
               </section>
 
             </div>
