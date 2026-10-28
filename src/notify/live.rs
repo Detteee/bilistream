@@ -93,12 +93,15 @@ fn looks_like_youtube_channel_id(value: &str) -> bool {
 pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
     let mut out = Vec::new();
     if let Some(tw) = status.twitch.as_ref().filter(|s| s.is_live) {
+        // Twitch hands out a grey placeholder card until the encoder has been
+        // up for a while, and the notice goes out before that: a placeholder
+        // cover is worse than no cover, so this platform never carries one.
         out.push((
             "twitch",
             tw.channel_id.clone(),
             tw.channel_name.clone(),
             tw.title.clone(),
-            tw.thumbnail.clone(),
+            None,
         ));
     }
     if let Some(nico) = status.niconico.as_ref().filter(|s| s.is_live) {
@@ -121,6 +124,44 @@ pub fn observations(status: &StatusData) -> Vec<LiveObservation> {
             start_actual: None,
             is_premiere: false,
         })
+        .collect()
+}
+
+/// Titles a channel was last seen going live with, newest first.
+///
+/// Context for the one-line caption on a go-live notice: "他上次播的是 X"
+/// is knowledge the model cannot get from this turn alone, and asking YouTube
+/// for a channel's uploads would cost a quota unit per notice. Bounded and
+/// process-local on purpose — losing it on restart only costs one blander line.
+const RECENT_TITLES_MAX: usize = 200;
+const RECENT_TITLES_TTL: u64 = 7 * 24 * 60 * 60;
+static RECENT_TITLES: std::sync::Mutex<Vec<(String, String, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Remember what this channel went live with. A repeat of the same title is
+/// not a second observation.
+pub fn remember_title(key: &str, title: &str, now: u64) {
+    let title = title.trim();
+    if key.trim().is_empty() || title.is_empty() {
+        return;
+    }
+    let mut guard = RECENT_TITLES.lock().unwrap_or_else(|e| e.into_inner());
+    let titles = &mut *guard;
+    titles.retain(|(_, _, at)| now.saturating_sub(*at) <= RECENT_TITLES_TTL);
+    titles.retain(|(seen_key, seen, _)| !(seen_key == key && seen == title));
+    titles.insert(0, (key.to_string(), title.to_string(), now));
+    titles.truncate(RECENT_TITLES_MAX);
+}
+
+/// Up to `limit` earlier titles for this channel, newest first. The current
+/// notice's own title is already in the prompt, so the caller drops it.
+pub fn recent_titles(key: &str, limit: usize) -> Vec<String> {
+    let guard = RECENT_TITLES.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .filter(|(seen_key, _, _)| seen_key == key)
+        .map(|(_, title, _)| title.clone())
+        .take(limit)
         .collect()
 }
 
@@ -494,6 +535,58 @@ mod tests {
                 is_premiere: false,
             },
         ]
+    }
+
+    #[test]
+    fn a_twitch_row_never_carries_a_thumbnail() {
+        // The placeholder card is grey until the encoder has run for a while,
+        // and the notice leaves before that.
+        let status = StatusData {
+            twitch: Some(crate::webui::state::TwStatus {
+                is_live: true,
+                enable_monitor: false,
+                warning_held: false,
+                title: Some("夜の配信".into()),
+                game: None,
+                thumbnail: Some("https://example.test/placeholder.jpg".into()),
+                channel_name: "夢野あかり".into(),
+                channel_id: "somelogin".into(),
+                quality: "best".into(),
+                area_id: 0,
+                area_name: String::new(),
+                crop_enabled: false,
+                ffmpeg_cache_enabled: false,
+                ffmpeg_cache_latency_secs: 0,
+            }),
+            ..Default::default()
+        };
+        let rows = observations(&status);
+        let twitch = rows.iter().find(|row| row.platform == "twitch").unwrap();
+        assert_eq!(twitch.thumbnail, None);
+    }
+
+    #[test]
+    fn a_channel_remembers_what_it_last_went_live_with() {
+        let key = "stream.live:test-recent-titles";
+        remember_title(key, "第一场", 1_000);
+        remember_title(key, "第二场", 2_000);
+        assert_eq!(
+            recent_titles(key, 3),
+            vec!["第二场".to_string(), "第一场".to_string()]
+        );
+        // The same title twice is one observation, and it moves to the front.
+        remember_title(key, "第一场", 3_000);
+        assert_eq!(
+            recent_titles(key, 3),
+            vec!["第一场".to_string(), "第二场".to_string()]
+        );
+        // A different channel is a different list.
+        assert!(recent_titles("stream.live:someone-else", 3).is_empty());
+        // Old titles fall out instead of piling up forever.
+        remember_title(key, "很久以前", 1_000);
+        let _ = recent_titles(key, 8);
+        remember_title(key, "新鲜", 1_000 + RECENT_TITLES_TTL + 1);
+        assert!(recent_titles(key, 8).contains(&"新鲜".to_string()));
     }
 
     #[test]

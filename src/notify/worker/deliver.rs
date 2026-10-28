@@ -4,6 +4,57 @@
 use super::*;
 
 impl Worker {
+    /// The assistant's one line for a go-live notice, or `None` when this batch
+    /// is not a single go-live, no relay is usable, or the model took too long.
+    ///
+    /// Deliberately outside the `Job` path: this reply has no conversation, no
+    /// history and no scope, so it must not spend a memory lease or a per-group
+    /// budget that belongs to the chat.
+    async fn live_comment(&self, batch: &[super::super::policy::OutItem]) -> Option<String> {
+        let [item] = batch else {
+            return None;
+        };
+        if item.kind != EventKind::StreamLive {
+            return None;
+        }
+        let live = item.extra.live.as_ref()?;
+        let routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
+        if routes.is_empty() {
+            return None;
+        }
+        let search = super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key);
+        // What this streamer has been doing lately. Holodex answers from its
+        // own index (no YouTube quota); the titles this node remembered are the
+        // fallback when Holodex is not configured or does not know the channel.
+        let mut recent: Vec<String> = match item.key.strip_prefix("stream.live:youtube:") {
+            Some(channel) => crate::plugins::holodex::recent_videos(channel, 3)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if recent.is_empty() {
+            recent = super::super::live::recent_titles(&item.key, 4)
+                .into_iter()
+                .filter(|title| Some(title.as_str()) != live.title.as_deref())
+                .take(3)
+                .collect();
+        }
+        let brief = super::super::llm::comment::Brief {
+            name: &live.name,
+            title: live.title.as_deref(),
+            platforms: &live.platforms,
+            recent: &recent,
+        };
+        super::super::llm::comment::live(
+            &self.llm_http,
+            &super::super::llm::persona(&self.store),
+            &routes,
+            search.as_deref(),
+            &brief,
+        )
+        .await
+    }
+
     /// A new gateway holder takes the next term; losing it drops the term.
     pub(super) fn update_live_term(&mut self) {
         if self.gateway_owner {
@@ -301,6 +352,42 @@ impl Worker {
             _ => None,
         };
         let mut rendered = self.render(&batch, now, digest.owner.clone(), label);
+        // Keep the title for the next notice's caption before this one ships.
+        for item in &batch {
+            if item.kind != EventKind::StreamLive {
+                continue;
+            }
+            if let Some(title) = item
+                .extra
+                .live
+                .as_ref()
+                .and_then(|live| live.title.as_deref())
+            {
+                super::super::live::remember_title(&item.key, title, now);
+            }
+        }
+        // One line, produced once here and then carried unchanged to the admin
+        // and to every group: the notice is a single message with several
+        // destinations, not one message per destination.
+        if self.cfg.llm.comment_live {
+            // The comment is a caption, not the notice itself: when it is slow
+            // the notice ships without it rather than late.
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(COMMENT_CAP_SECS),
+                self.live_comment(&batch),
+            )
+            .await
+            .ok()
+            .flatten();
+            if let Some(line) = line {
+                rendered.text.push_str("\n\n");
+                rendered.text.push_str(&line);
+                if let Some(markdown) = rendered.markdown.as_mut() {
+                    markdown.push_str("\n\n");
+                    markdown.push_str(&line);
+                }
+            }
+        }
         let outcome = match tokio::time::timeout(Duration::from_secs(SEND_CAP_SECS), async {
             rendered.cover =
                 group_send::fetch_image(&self.http, live_cover_url(&batch), group_send::COVER_MAX)

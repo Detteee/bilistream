@@ -4656,6 +4656,60 @@ html.light-theme .analytics {
   min-height: 0;
   margin: 0;
 }
+/* 搜索/开播通知的内联开关，以及搜索表单的两列密度。 */
+.notify-settings .notify-llm-search-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-search-grid > .notify-llm-search-wide {
+  grid-column: 1 / -1;
+}
+.notify-settings .notify-llm-check-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-weight: 650;
+  color: var(--text);
+}
+.notify-settings .notify-llm-check-row > input {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+}
+.notify-settings .notify-llm-search-optional {
+  margin-left: var(--sp-1);
+  font-size: 0.85em;
+  font-weight: 500;
+  color: var(--text-dim);
+}
+.notify-settings .notify-llm-search-key-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-search-key-row > input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.notify-settings .notify-llm-search-clear {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+  font-size: 0.9rem;
+  color: var(--text-dim);
+}
+.notify-settings .notify-llm-search-clear > input {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  margin: 0;
+}
 .notify-settings .notify-llm-switch-help[data-tone="warn"],
 .notify-settings #notify-llm-pins-count[data-tone="warn"] {
   color: var(--warn);
@@ -5823,6 +5877,14 @@ html.light-theme .analytics {
 
   #view-notify .notify-llm-switches {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-search-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-search-key-row {
+    flex-wrap: wrap;
   }
 }
 

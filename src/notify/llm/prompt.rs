@@ -212,6 +212,13 @@ pub(crate) fn assemble(
     messages
 }
 
+/// The card plus the platform rules: the voice a one-off line should borrow
+/// when there is no conversation to keep. Same bytes as `assemble` produces for
+/// a real turn, so the comment cannot sound like a different bot.
+pub(crate) fn voice(card: &str, search: bool) -> String {
+    head(card, search)
+}
+
 /// The stable prefix. Same card in, same bytes out — no clock, no counter, no
 /// ordering that depends on the request.
 fn head(card: &str, search: bool) -> String {

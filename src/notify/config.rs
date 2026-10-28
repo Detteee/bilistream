@@ -163,6 +163,10 @@ pub struct LlmConfig {
     pub knowledge: bool,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
+    /// Add one assistant-written line to a go-live notice. One call per notice,
+    /// and the same line goes to the admin and to every group: a notice that
+    /// said different things per chat would be a different notice.
+    pub comment_live: bool,
     /// Selected model id. Empty means the first model of the first catalog.
     pub model: String,
     /// Admin-written pins, injected into every turn.
@@ -195,6 +199,7 @@ impl Default for LlmConfig {
             direct: true,
             knowledge: true,
             stickers: true,
+            comment_live: false,
             model: String::new(),
             pins: Vec::new(),
             aliases: default_aliases(),

@@ -16,6 +16,7 @@
 //! [`crate::notify::config::llm_base_url_allowed`]: one guard for the panel and
 //! the wire alike.
 
+pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod memory;
 pub(crate) mod models;
@@ -686,6 +687,11 @@ async fn snapshot() -> Option<String> {
 
 /// P: the operator's card, or the shipped one when they have not written one.
 /// Read per reply from the store cache, so a panel save lands on the next turn.
+/// The card as the compose path reads it, for callers outside `run`.
+pub(crate) fn persona(store: &Store) -> String {
+    card(store)
+}
+
 fn card(store: &Store) -> String {
     match crate::notify::store::default_card(store) {
         Ok(card) => card,

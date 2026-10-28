@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
@@ -59,6 +59,7 @@ export function createLlmPanel({ onReload } = {}) {
     reload: null,
     busy: false,
     dirty: false,
+    searchBusy: false,
     picker: {
       open: false,
       token: 0,
@@ -477,12 +478,69 @@ function setBusy(next) {
   setStickerControls(next || !state.view?.ready);
 }
 
+// ---------- 联网搜索 ----------
+
+function readSearchForm() {
+  const els = elements();
+  return {
+    enabled: els.searchEnabled?.checked === true,
+    backend: els.searchBackend?.value || 'off',
+    endpoint: els.searchEndpoint?.value ?? '',
+    maxUses: els.searchUses?.value ?? '',
+    apiKey: els.searchKey?.value ?? '',
+    clearKey: els.searchClear?.checked === true,
+  };
+}
+
+function refreshSearchDirty() {
+  const els = elements();
+  const form = readSearchForm();
+  screen.renderSearchControls(els, state.view, { busy: state.searchBusy, backend: form.backend });
+  screen.renderSearchDirty(els, searchDirty(state.view?.search, form));
+}
+
+async function saveSearch() {
+  if (state.searchBusy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.searchError);
+  state.searchBusy = true;
+  screen.renderSearchControls(els, state.view, { busy: true });
+  try {
+    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, readSearchForm())));
+    if (saved?.search) {
+      state.view = {
+        ...state.view,
+        search: saved.search,
+        revision: saved.revision ?? state.view.revision,
+        secretRevision: saved.secretRevision ?? state.view.secretRevision,
+      };
+    }
+    state.searchBusy = false;
+    const next = elements();
+    screen.renderSearchInto(document, next, state.view, { busy: false, dirty: false });
+    // renderSearchInto 会清空 result，先重画再写「已保存」。
+    setText(next.searchResult, '已保存');
+    showNotification('搜索设置已保存', 'success');
+  } catch (error) {
+    // 409 时先刷新到服务器的新版本，「重试」才有意义；重画会清掉错误提示，
+    // 所以错误消息最后再写。
+    if (isConflict(error)) await reloadPanel();
+    state.searchBusy = false;
+    const next = elements();
+    screen.renderSearchControls(next, state.view, { busy: false });
+    showError(next.searchError, searchErrorMessage(error));
+    refreshSearchDirty();
+  }
+}
+
 async function saveConfig() {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
   hideError(els.configError);
   const patch = llmPatch({
     enabled: document.getElementById(IDS.enabled)?.checked === true,
+    // 开播通知的一句话与其它 llm 开关共用同一条 patch 保存路径。
+    commentLive: document.getElementById(IDS.commentLive)?.checked === true,
     switches: {
       episodic: checkedSwitch('episodic'),
       members: checkedSwitch('members'),
@@ -971,6 +1029,7 @@ function wire() {
   const els = elements();
   if (!els.panel) return;
   els.enabled?.addEventListener('change', markDirty);
+  els.commentLive?.addEventListener('change', markDirty);
   els.pins?.addEventListener('input', () => {
     screen.updatePinsCount(els);
     markDirty();
@@ -980,6 +1039,14 @@ function wire() {
     markDirty();
   });
   els.model?.addEventListener('change', markDirty);
+  // 搜索设置单独保存：只要有改动就提示，保存按钮不看 backend 是否为关闭。
+  els.searchEnabled?.addEventListener('change', refreshSearchDirty);
+  els.searchBackend?.addEventListener('change', refreshSearchDirty);
+  els.searchEndpoint?.addEventListener('input', refreshSearchDirty);
+  els.searchUses?.addEventListener('input', refreshSearchDirty);
+  els.searchKey?.addEventListener('input', refreshSearchDirty);
+  els.searchClear?.addEventListener('change', refreshSearchDirty);
+  els.searchSave?.addEventListener('click', saveSearch);
   els.saveConfig?.addEventListener('click', saveConfig);
   els.providerAdd?.addEventListener('click', beginProviderAdd);
   els.memoryClear?.addEventListener('click', () => deleteMemory(null));
@@ -1034,6 +1101,7 @@ function wire() {
     }
     state.view = llmView(data);
     state.dirty = false;
+    state.searchBusy = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
     const marker = document.getElementById(IDS.configDirty);
     if (marker) marker.hidden = true;

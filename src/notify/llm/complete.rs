@@ -219,6 +219,9 @@ async fn talk(
     let budget = search.map(|search| search.uses).unwrap_or(0);
     let mut spent = 0u8;
     let mut extra: Vec<Value> = Vec::new();
+    // A model that asks the same thing twice is looping, not learning: the
+    // answer is already in the context, so say so instead of paying again.
+    let mut asked_before: Vec<String> = Vec::new();
     loop {
         let offer = search.is_some() && spent < budget;
         let round = Round {
@@ -237,6 +240,19 @@ async fn talk(
                 for call in calls {
                     if spent >= budget {
                         break;
+                    }
+                    let key = call.query.trim().to_lowercase();
+                    if !key.is_empty() && asked_before.contains(&key) {
+                        route.protocol.push_tool(
+                            &mut extra,
+                            &call,
+                            "这条刚刚查过了，结果就在上面，别重复查。",
+                        );
+                        asked = true;
+                        continue;
+                    }
+                    if !key.is_empty() {
+                        asked_before.push(key);
                     }
                     spent += 1;
                     asked = true;
@@ -1736,6 +1752,55 @@ mod tests {
         assert_eq!(tool["tool_call_id"], "call_1");
         // The snippet, not the whole page, and no link for the model to parrot.
         assert!(tool["content"].as_str().unwrap().contains("晚上八点开播"));
+    }
+
+    #[tokio::test]
+    async fn asking_the_same_question_twice_is_told_off_instead_of_looked_up_again() {
+        let call = |id: &str| {
+            Reply::ok(
+                json!({"choices": [{"message": {"content": null, "tool_calls": [
+                    {"id": id, "type": "function",
+                     "function": {"name": "web_search", "arguments": "{\"query\": \"大肥鱼\"}"}}
+                ]}}]}),
+            )
+        };
+        let relay = Relay::start([
+            call("call_1"),
+            call("call_2"),
+            Reply::ok(json!({"choices": [{"message": {"content": "晚上八点开播"}}]})),
+        ])
+        .await;
+        let route = route(
+            relay.base(),
+            Protocol::ChatCompletions,
+            Auth::Auto,
+            ThinkingFormat::Openai,
+            model(&[]),
+        );
+        let search = search_at(relay.base());
+
+        let text = chat(&client(), &[route], &turn(), Some(&search))
+            .await
+            .unwrap();
+
+        assert_eq!(text, "晚上八点开播");
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 3);
+        let tool = |round: usize, id: &str| {
+            seen[round].body["messages"]
+                .as_array()
+                .and_then(|messages| {
+                    messages
+                        .iter()
+                        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+                })
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        };
+        assert!(tool(2, "call_2")["content"]
+            .as_str()
+            .unwrap()
+            .contains("刚刚查过"));
     }
 
     #[tokio::test]

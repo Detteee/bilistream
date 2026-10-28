@@ -57,6 +57,8 @@ const GATEWAY_EVENTS: usize = 32;
 /// The whole send ladder (token, passive, active, wakeup) must finish in
 /// this long, so commands and gateway events never wait behind it.
 const SEND_CAP_SECS: u64 = 25;
+/// A go-live caption is optional: the notice must not wait on it.
+const COMMENT_CAP_SECS: u64 = 12;
 /// Keep the gateway this long after losing execution authority, so a
 /// momentary sender-status flap does not reconnect the session.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;

@@ -15,6 +15,21 @@ export const LLM_PERSONA_CONTENT_MAX = 4096;
 export const PERSONA_BUILTIN_FALLBACK = { name: '内置卡：大肥鱼', content: '' };
 export const PERSONA_PATH = '/api/notify/llm/personas';
 export const LLM_PICKER_PATH = '/api/notify/llm/providers/models';
+export const LLM_SEARCH_PATH = '/api/notify/llm/search';
+export const LLM_SEARCH_MAX_USES = 3;
+export const LLM_SEARCH_MIN_USES = 1;
+export const LLM_SEARCH_DEFAULT_USES = 2;
+
+// 值必须和 src/notify/config.rs 的 SearchBackend serde 表示一致。
+export const LLM_SEARCH_BACKENDS = ['off', 'bing', 'duckduckgo', 'tavily', 'brave', 'bocha'];
+export const LLM_SEARCH_BACKEND_LABELS = {
+  off: '关闭',
+  bing: '必应（免 Key）',
+  duckduckgo: 'DuckDuckGo（免 Key）',
+  tavily: 'Tavily（需 Key）',
+  brave: 'Brave（需 Key）',
+  bocha: '博查（需 Key）',
+};
 
 // 值必须和 src/notify/config.rs 的 serde 表示一致，别按界面文案猜。
 export const LLM_PROTOCOLS = ['chat_completions', 'responses', 'anthropic_messages'];
@@ -204,6 +219,18 @@ export const IDS = {
   pinsCount: 'notify-llm-pins-count',
   aliases: 'notify-llm-aliases',
   aliasesCount: 'notify-llm-aliases-count',
+  searchEnabled: 'notify-llm-search-enabled',
+  searchBackend: 'notify-llm-search-backend',
+  searchEndpoint: 'notify-llm-search-endpoint',
+  searchKey: 'notify-llm-search-key',
+  searchKeyStatus: 'notify-llm-search-key-status',
+  searchClear: 'notify-llm-search-clear',
+  searchClearWrap: 'notify-llm-search-clear-wrap',
+  searchUses: 'notify-llm-search-uses',
+  searchSave: 'notify-llm-search-save',
+  searchResult: 'notify-llm-search-result',
+  searchError: 'notify-llm-search-error',
+  commentLive: 'notify-llm-comment-live',
   configDirty: 'notify-llm-config-dirty',
   configResult: 'notify-llm-config-result',
   configError: 'notify-llm-config-error',
@@ -462,6 +489,28 @@ export function normalizeMemory(memory) {
   });
 }
 
+export function normalizeSearch(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const uses = intOr(source.max_uses, LLM_SEARCH_DEFAULT_USES);
+  return {
+    enabled: source.enabled === true,
+    backend: LLM_SEARCH_BACKENDS.includes(source.backend) ? source.backend : 'off',
+    endpoint: String(source.endpoint ?? ''),
+    max_uses: clampSearchUses(uses),
+    key_set: source.key_set === true,
+  };
+}
+
+function clampSearchUses(uses) {
+  return Math.min(LLM_SEARCH_MAX_USES, Math.max(LLM_SEARCH_MIN_USES, uses));
+}
+
+// 数字输入框清空时 Number('') 是 0，不能当成用户想填 1。
+function searchUses(value, fallback) {
+  const raw = typeof value === 'string' && value.trim() === '' ? NaN : Number(value);
+  return clampSearchUses(Number.isInteger(raw) ? raw : fallback);
+}
+
 export function llmView(data) {
   const root = data && typeof data === 'object' ? data : null;
   if (!root || !root.config || typeof root.config !== 'object') {
@@ -476,6 +525,8 @@ export function llmView(data) {
       model: '',
       pins: [],
       aliases: [],
+      search: normalizeSearch(null),
+      commentLive: false,
       personas: normalizePersonas(null),
       revision: 0,
       secretRevision: null,
@@ -508,10 +559,71 @@ export function llmView(data) {
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
+    // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
+    search: normalizeSearch(root.llm?.search ?? llm.search),
+    // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
+    commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
   };
+}
+
+// ---------- 纯函数：联网搜索 ----------
+
+// 表单 → PUT /api/notify/llm/search 的请求体。api_key 是三态：有输入就替换；
+// 勾了「清除」就送空串；否则字段完全不出现，保留服务器上已存的密钥。
+export function searchPatch(view, form = {}) {
+  const saved = normalizeSearch(view?.search);
+  const patch = {
+    expected_revision: intOr(view?.revision, 0),
+    enabled: form.enabled === true,
+    backend: LLM_SEARCH_BACKENDS.includes(form.backend) ? form.backend : saved.backend,
+    endpoint: String(form.endpoint ?? '').trim(),
+    max_uses: searchUses(form.maxUses, saved.max_uses),
+  };
+  // 没有 secret_revision 的旧视图不发这个字段；Number(null) 是 0，不能直接 intOr。
+  if (Number.isSafeInteger(view?.secretRevision)) patch.expected_secret_revision = view.secretRevision;
+  const apiKey = String(form.apiKey ?? '').trim();
+  if (apiKey) patch.api_key = apiKey;
+  else if (form.clearKey === true) patch.api_key = '';
+  return patch;
+}
+
+// 表单是否偏离服务器上的搜索设置。输入的密钥本身也算改动，因为它还没保存。
+export function searchDirty(saved, form = {}) {
+  const base = normalizeSearch(saved);
+  const backend = LLM_SEARCH_BACKENDS.includes(form.backend) ? form.backend : 'off';
+  return (form.enabled === true) !== base.enabled
+    || backend !== base.backend
+    || String(form.endpoint ?? '').trim() !== base.endpoint.trim()
+    || searchUses(form.maxUses, base.max_uses) !== base.max_uses
+    || String(form.apiKey ?? '').trim() !== ''
+    || form.clearKey === true;
+}
+
+// PUT 的回包已经带回 search 与两个 revision，直接采纳，不再额外 GET。
+export function searchFromResponse(result) {
+  const root = result && typeof result === 'object' ? result : null;
+  const payload = root && root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+    ? root.data
+    : root;
+  if (!payload || !payload.search || typeof payload.search !== 'object') return null;
+  return {
+    search: normalizeSearch(payload.search),
+    revision: intOr(payload.revision, null),
+    secretRevision: intOr(payload.secret_revision, null),
+  };
+}
+
+export function searchErrorMessage(error) {
+  const data = error?.body?.data || {};
+  if (error?.status === 409 || data.code === 'revision_conflict') {
+    return '设置已被其他窗口改动，请重试';
+  }
+  const message = error?.body?.message || data.message || error?.message || '保存失败，请稍后重试。';
+  if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
+  return message;
 }
 
 // 保存时只送三态字段：新增行必须带 id:'' 由服务端发号；已有行带原 id。
@@ -661,6 +773,7 @@ export function llmPatch(input) {
   const switches = source.switches && typeof source.switches === 'object' ? source.switches : {};
   return {
     enabled: source.enabled === true,
+    comment_live: source.commentLive === true,
     episodic: switches.episodic !== false,
     members: switches.members !== false,
     auto: switches.auto === true,
@@ -676,6 +789,7 @@ export function llmPatch(input) {
 export function llmPatchMatches(patch, savedLlm) {
   if (!savedLlm || typeof savedLlm !== 'object') return false;
   if (Boolean(savedLlm.enabled) !== patch.enabled) return false;
+  if ((savedLlm.comment_live === true) !== patch.comment_live) return false;
   if ((savedLlm.episodic !== false) !== patch.episodic) return false;
   if ((savedLlm.members !== false) !== patch.members) return false;
   if ((savedLlm.auto === true) !== patch.auto) return false;

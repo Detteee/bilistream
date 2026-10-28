@@ -183,6 +183,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
         "search": llm_api::search_view(&llm_config.search, &search_key),
+        "comment_live": llm_config.comment_live,
         "stickers": llm_api::stickers_view(store),
     });
     Ok(view)

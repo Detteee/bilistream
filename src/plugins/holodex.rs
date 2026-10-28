@@ -308,6 +308,63 @@ pub async fn sync_holodex_jwt_if_needed(
     }
 }
 
+/// Recent videos of one channel, newest first, titles only.
+///
+/// Holodex answers from its own index, so this costs no YouTube quota — which
+/// makes it the cheap way to give a go-live caption something to say about a
+/// streamer whose titles this install has never seen.
+pub async fn recent_videos(channel_id: &str, limit: usize) -> Result<Vec<String>, Box<dyn Error>> {
+    let cfg = load_config().await?;
+    let api_key = match cfg.holodex_api_key {
+        Some(key) if !key.is_empty() => key,
+        _ => return Err("尚未配置 Holodex API Key".into()),
+    };
+    if channel_id.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let client = pooled_client(None)?;
+    let url = format!("https://holodex.net/api/v2/channels/{channel_id}?lang=all");
+    let response = client
+        .get(&url)
+        .timeout(Duration::from_secs(10))
+        .header("X-APIKEY", api_key)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!("Holodex API error: {}", response.status()).into());
+    }
+    let body: serde_json::Value = response_json_limited(response).await?;
+    Ok(recent_titles(&body, limit))
+}
+
+/// Titles out of a `/channels/{id}` body. Placeholders are schedules, not
+/// things that happened, so they say nothing about what the streamer is like.
+fn recent_titles(body: &serde_json::Value, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for video in body["videos"].as_array().into_iter().flatten() {
+        if video["type"].as_str() == Some("placeholder") {
+            continue;
+        }
+        let Some(title) = video["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let title = if title.chars().count() > 60 {
+            title.chars().take(60).collect()
+        } else {
+            title.to_string()
+        };
+        out.push(title);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 pub async fn get_holodex_live_title(
     api_key: &str,
     channel_id: &str,
@@ -354,6 +411,24 @@ pub async fn get_holodex_live_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_titles_skip_schedule_placeholders_and_keep_the_newest() {
+        let body = serde_json::json!({
+            "videos": [
+                {"title": "第一次歌回", "type": "stream"},
+                {"title": "配信予定", "type": "placeholder"},
+                {"title": "  ", "type": "stream"},
+                {"title": "杂谈", "type": "stream"},
+                {"title": "第三次", "type": "stream"}
+            ]
+        });
+        assert_eq!(
+            recent_titles(&body, 2),
+            vec!["第一次歌回".to_string(), "杂谈".to_string()]
+        );
+        assert!(recent_titles(&serde_json::json!({}), 3).is_empty());
+    }
 
     #[tokio::test]
     async fn favorite_roster_includes_offline_channels_and_reports_provider_failures() {

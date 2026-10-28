@@ -10,7 +10,8 @@
 
 use crate::notify::config::{LlmSearch, SearchBackend as Backend};
 use serde_json::json;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// A search that takes longer than this is not worth the reply it delays.
@@ -21,6 +22,41 @@ pub(crate) const MAX_HITS: usize = 5;
 const TITLE_CHARS: usize = 120;
 const SNIPPET_CHARS: usize = 300;
 const RENDER_CHARS: usize = 1800;
+/// A group asks the same question across several turns; one answer per ten
+/// minutes is plenty, and it keeps an idle chat from re-billing the provider.
+const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CACHE_MAX: usize = 32;
+
+/// Answers already fetched, newest last. Process-wide on purpose: two groups
+/// asking the same thing at the same time should cost one request.
+type Cached = Vec<(String, Instant, Vec<Hit>)>;
+
+static CACHE: OnceLock<Mutex<Cached>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<Cached> {
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// A cached answer, fresh enough to reuse.
+fn cached(key: &str, now: Instant) -> Option<Vec<Hit>> {
+    let mut entries = cache().lock().ok()?;
+    entries.retain(|(_, at, _)| now.duration_since(*at) < CACHE_TTL);
+    entries
+        .iter()
+        .find(|(stored, _, _)| stored == key)
+        .map(|(_, _, hits)| hits.clone())
+}
+
+fn remember(key: &str, hits: &[Hit], now: Instant) {
+    let Ok(mut entries) = cache().lock() else {
+        return;
+    };
+    entries.retain(|(stored, _, _)| stored != key);
+    entries.push((key.to_string(), now, hits.to_vec()));
+    if entries.len() > CACHE_MAX {
+        entries.remove(0);
+    }
+}
 
 /// Which service answers. `Off` is the honest default: no endpoint, no key, no
 /// traffic to a third party from a group the operator has not thought about.
@@ -177,6 +213,15 @@ impl Search {
         if query.is_empty() {
             return Ok(Vec::new());
         }
+        let key = format!(
+            "{:?}|{}|{}",
+            self.backend,
+            self.endpoint,
+            query.to_lowercase()
+        );
+        if let Some(hits) = cached(&key, Instant::now()) {
+            return Ok(hits);
+        }
         let body = match self.backend {
             Backend::Off => return Ok(Vec::new()),
             Backend::Bing => {
@@ -273,7 +318,11 @@ impl Search {
             ),
             Backend::Off => Vec::new(),
         };
-        Ok(hits.into_iter().take(MAX_HITS).collect())
+        let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
+        // An empty answer is cached too: "nothing found" is an answer, and the
+        // group asking again a minute later should not pay twice.
+        remember(&key, &hits, Instant::now());
+        Ok(hits)
     }
 }
 

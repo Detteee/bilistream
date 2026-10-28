@@ -408,7 +408,7 @@ test('协议、认证、思维链原值写入提供商 payload', () => {
   assert.equal(payload.api_key, 'sk-key');
 });
 
-test('配置补丁只含开关/模型/置顶/名字，不再带 catalogs', () => {
+test('配置补丁只含开关/开播通知/模型/置顶/名字，不再带 catalogs', () => {
   const patch = llmPatch({
     enabled: true,
     switches: { episodic: true, members: false, auto: true, direct: false, knowledge: true, stickers: true },
@@ -418,6 +418,7 @@ test('配置补丁只含开关/模型/置顶/名字，不再带 catalogs', () =>
   });
   assert.deepEqual(patch, {
     enabled: true,
+    comment_live: false,
     episodic: true,
     members: false,
     auto: true,

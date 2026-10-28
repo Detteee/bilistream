@@ -2950,6 +2950,58 @@
                 </div>
               </section>
 
+              <section class="notify-section" aria-labelledby="notify-llm-search-title">
+                <h3 class="subsection-title" id="notify-llm-search-title"><span>联网搜索</span></h3>
+                <p class="settings-help-text">开启后，助手把拿不准的名字（频道、主播、梗）的<strong>问题本身</strong>发给搜索服务；免 Key 的服务偶尔会拒绝机房 IP，失败时它会照常回答，只是查不到。</p>
+                <div class="notify-llm-search-grid">
+                  <label class="notify-llm-check-row notify-llm-search-wide" for="notify-llm-search-enabled">
+                    <input type="checkbox" id="notify-llm-search-enabled">
+                    <span>允许助手在拿不准时查一次</span>
+                  </label>
+                  <div class="control-group">
+                    <label for="notify-llm-search-backend">搜索服务</label>
+                    <select id="notify-llm-search-backend"></select>
+                    <small class="settings-help-text">免 Key 的服务可能拒绝机房 IP，失败不影响正常回答。</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-llm-search-uses">每次回答最多查几次</label>
+                    <input type="number" id="notify-llm-search-uses" min="1" max="3" step="1" value="2">
+                    <small class="settings-help-text">1–3 次，留空按 2 次。</small>
+                  </div>
+                  <div class="control-group notify-llm-search-wide">
+                    <label for="notify-llm-search-endpoint">搜索地址 <span class="notify-llm-search-optional">可选</span></label>
+                    <input type="text" id="notify-llm-search-endpoint" placeholder="留空用默认地址" autocomplete="off" spellcheck="false">
+                    <small class="settings-help-text">代理或自建镜像填这里，必须是 https</small>
+                  </div>
+                  <div class="control-group notify-llm-search-wide">
+                    <label for="notify-llm-search-key">服务密钥</label>
+                    <div class="notify-llm-search-key-row">
+                      <input type="password" id="notify-llm-search-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
+                      <span class="cluster-badge" id="notify-llm-search-key-status" role="status">未配置</span>
+                    </div>
+                    <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。</small>
+                    <label class="notify-llm-search-clear" id="notify-llm-search-clear-wrap" for="notify-llm-search-clear" hidden>
+                      <input type="checkbox" id="notify-llm-search-clear">
+                      <span>清除已保存的密钥</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="notify-llm-actions">
+                  <button type="button" class="btn-primary compact-btn" id="notify-llm-search-save">保存搜索设置</button>
+                  <p class="settings-help-text" id="notify-llm-search-result" role="status" aria-live="polite"></p>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-llm-search-error" role="alert" hidden></small>
+              </section>
+
+              <section class="notify-section" aria-labelledby="notify-llm-comment-live-title">
+                <h3 class="subsection-title" id="notify-llm-comment-live-title"><span>开播通知</span></h3>
+                <label class="notify-llm-check-row" for="notify-llm-comment-live">
+                  <input type="checkbox" id="notify-llm-comment-live">
+                  <span>开播通知后面加一句助手写的话</span>
+                </label>
+                <p class="settings-help-text">同一个群里、私聊里看到的是同一句：这句话只为一条通知生成一次。它可能会为此查一次网。关掉就只发通知本身。</p>
+              </section>
+
               <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
                 <h3 class="subsection-title" id="notify-llm-memory-title">
                   <span>情景记忆</span>

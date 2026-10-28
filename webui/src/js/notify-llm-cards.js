@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -945,6 +945,55 @@ function renderPersonaInto(doc, els, personas, options = {}) {
   }
 }
 
+// ---------- 联网搜索 ----------
+
+// 搜索设置走单独的保存接口：这里只管控件可用性。后端选「关闭」时仍保留
+// 控件（用户要能看见自己关了什么），只是把密钥与次数置灰。下拉还没保存时，
+// options.backend 可以让置灰状态跟着用户的选择走。
+function renderSearchControls(els, current, options = {}) {
+  if (!els?.searchBackend) return;
+  const search = normalizeSearch(current?.search);
+  const disabled = options.busy === true || current?.ready !== true;
+  const off = (options.backend ?? search.backend) === 'off';
+  if (els.searchEnabled) els.searchEnabled.disabled = disabled;
+  if (els.searchBackend) els.searchBackend.disabled = disabled;
+  if (els.searchEndpoint) els.searchEndpoint.disabled = disabled;
+  if (els.searchUses) els.searchUses.disabled = disabled || off;
+  if (els.searchKey) els.searchKey.disabled = disabled || off;
+  // 「清除已保存的密钥」与后端无关：关掉搜索也可能想删掉之前存的 Key，
+  // 所以不随 off 置灰，否则勾上之后切到关闭就没法取消了。
+  if (els.searchClear) els.searchClear.disabled = disabled;
+  setHidden(els.searchClearWrap, !search.key_set);
+  // 保存按钮不受 backend=off 影响：先关搜索、再保存也是合法操作。
+  if (els.searchSave) els.searchSave.disabled = disabled;
+}
+
+function renderSearchDirty(els, dirty) {
+  if (!els?.searchResult) return;
+  setText(els.searchResult, dirty === true ? '有未保存的改动' : '');
+}
+
+function renderSearchInto(doc, els, current, options = {}) {
+  if (!els?.searchBackend) return;
+  const search = normalizeSearch(current?.search);
+  els.searchBackend.replaceChildren(...selectOptions(doc, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, search.backend));
+  els.searchBackend.value = search.backend;
+  if (els.searchEnabled) els.searchEnabled.checked = search.enabled;
+  if (els.searchEndpoint) els.searchEndpoint.value = search.endpoint;
+  if (els.searchUses) els.searchUses.value = String(search.max_uses);
+  // 密钥从不回显；每次重画都清空输入框，状态只看 key_set。
+  if (els.searchKey) els.searchKey.value = '';
+  if (els.searchClear) els.searchClear.checked = false;
+  setText(els.searchKeyStatus, search.key_set ? '已配置' : '未配置');
+  if (els.searchKeyStatus) els.searchKeyStatus.className = search.key_set ? 'cluster-badge is-active' : 'cluster-badge';
+  if (els.searchError) {
+    els.searchError.hidden = true;
+    els.searchError.textContent = '';
+  }
+  renderSearchControls(els, current, options);
+  renderSearchDirty(els, options.dirty === true);
+}
+
 function renderLlmInto(doc, els, current, options = {}) {
   if (!els?.panel) return;
   const ready = current?.ready === true;
@@ -960,6 +1009,10 @@ function renderLlmInto(doc, els, current, options = {}) {
   if (els.enabled) {
     els.enabled.checked = current?.enabled === true;
     els.enabled.disabled = disabled;
+  }
+  if (els.commentLive) {
+    els.commentLive.checked = current?.commentLive === true;
+    els.commentLive.disabled = disabled;
   }
   renderSwitches(doc, els.switches, current, disabled);
   renderProviders(doc, els, current, { disabled, editing: state.editingProvider !== null });
@@ -980,6 +1033,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   }
   updatePinsCount(els);
   updateAliasesCount(els);
+  renderSearchInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderStickersInto(doc, els, current?.stickerItems || [], disabled);
@@ -999,6 +1053,9 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderStickersInto,
     updatePinsCount,
     updateAliasesCount,
+    renderSearchInto,
+    renderSearchControls,
+    renderSearchDirty,
     setText,
   };
 }
@@ -1029,3 +1086,8 @@ export const providerEditor = (doc, provider, options = {}) =>
   once('providerEditor')(doc, provider, options);
 export const updatePinsCount = (els) => once('updatePinsCount')(els);
 export const updateAliasesCount = (els) => once('updateAliasesCount')(els);
+export const renderSearchInto = (doc, els, current, options = {}) =>
+  once('renderSearchInto')(doc, els, current, options);
+export const renderSearchControls = (els, current, options = {}) =>
+  once('renderSearchControls')(els, current, options);
+export const renderSearchDirty = (els, dirty) => once('renderSearchDirty')(els, dirty);
