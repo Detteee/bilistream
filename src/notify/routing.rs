@@ -21,6 +21,10 @@ pub(crate) enum Group {
     ReplyToBot,
     /// The text calls the bot by name.
     NameHit,
+    /// The text is about a stream but does not name the bot.
+    TopicHit,
+    /// Nothing asked for the bot; it decided to join anyway.
+    Chance,
     /// Not addressed to us.
     Skip,
 }
@@ -62,6 +66,54 @@ pub(crate) fn group(content: &str, heard: Heard, aliases: &[String]) -> Group {
     Group::Skip
 }
 
+/// What the operator allowed when nobody addressed the bot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Unprompted<'a> {
+    /// Talk about streams counts as being called over.
+    pub(crate) topic: bool,
+    /// What counts as talking about a stream.
+    pub(crate) keywords: &'a [String],
+    /// Chance per thousand to join any message.
+    pub(crate) permille: u16,
+}
+
+/// The second door: reached only when `group` said `Skip`.
+///
+/// `roll` is 0..1000 and comes from the caller, so this stays a pure decision
+/// and a test can hold the dice still.
+pub(crate) fn unprompted(content: &str, rules: Unprompted<'_>, roll: u16) -> Group {
+    if rules.topic && asks_about_stream(content, rules.keywords) {
+        return Group::TopicHit;
+    }
+    if rules.permille > 0 && roll < rules.permille.min(1000) {
+        return Group::Chance;
+    }
+    Group::Skip
+}
+
+/// Whether the message is about streams without naming the bot. Only the words
+/// the operator listed count: guessing by topic would fire on every sentence
+/// that happens to contain 「播」.
+fn asks_about_stream(content: &str, keywords: &[String]) -> bool {
+    let squeezed = squeeze(content);
+    keywords.iter().any(|keyword| {
+        let keyword = squeeze(keyword);
+        !keyword.is_empty() && squeezed.contains(&keyword)
+    })
+}
+
+/// Lower-case, whitespace-free text: the same shape [`calls_bot`] compares in,
+/// so a name and a topic word read the same way.
+fn squeeze(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
 /// What the admin's private message asks of us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Private {
@@ -93,12 +145,7 @@ pub(crate) fn is_query(content: &str) -> bool {
 /// Whitespace is removed before comparing so a spaced-out 「大 肥 鱼」 still
 /// counts; ASCII is lowercased for aliases that contain letters.
 pub(crate) fn calls_bot(content: &str, aliases: &[String]) -> bool {
-    let mut squeezed = String::with_capacity(content.len());
-    for ch in content.chars() {
-        if !ch.is_whitespace() {
-            squeezed.extend(ch.to_lowercase());
-        }
-    }
+    let squeezed = squeeze(content);
     aliases
         .iter()
         .map(|alias| alias.trim())

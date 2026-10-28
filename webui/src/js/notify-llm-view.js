@@ -19,6 +19,11 @@ export const LLM_SEARCH_PATH = '/api/notify/llm/search';
 export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
+export const WAKE_MAX_KEYWORDS = 12;
+export const WAKE_KEYWORD_MAX_CHARS = 16;
+export const WAKE_MAX_PERMILLE = 200;
+export const WAKE_DEFAULT_KEYWORDS = Object.freeze(['直播', '开播', '下播', '播什么', '几点开', '在看什么']);
+export const WAKE_DEFAULT = Object.freeze({ name: true, topic: false, permille: 0, keywords: WAKE_DEFAULT_KEYWORDS });
 
 // 值必须和 src/notify/config.rs 的 SearchBackend serde 表示一致。
 export const LLM_SEARCH_BACKENDS = ['off', 'bing', 'duckduckgo', 'tavily', 'brave', 'bocha'];
@@ -198,6 +203,13 @@ export const IDS = {
   summary: 'notify-llm-summary',
   enabled: 'notify-llm-enabled',
   switches: 'notify-llm-switches',
+  wakeName: 'notify-llm-wake-name',
+  wakeTopic: 'notify-llm-wake-topic',
+  wakeKeywordCount: 'notify-llm-wake-keyword-count',
+  wakeKeywords: 'notify-llm-wake-keywords',
+  wakeChance: 'notify-llm-wake-chance',
+  wakeError: 'notify-llm-wake-error',
+  wakeNote: 'notify-llm-wake-note',
   providerList: 'notify-llm-provider-list',
   providerCount: 'notify-llm-provider-count',
   providerEmpty: 'notify-llm-provider-empty',
@@ -525,6 +537,7 @@ export function llmView(data) {
       model: '',
       pins: [],
       aliases: [],
+      wake: normalizeWake(null),
       search: normalizeSearch(null),
       commentLive: false,
       personas: normalizePersonas(null),
@@ -559,6 +572,7 @@ export function llmView(data) {
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
+    wake: wakeFromView(root),
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
@@ -771,7 +785,7 @@ export function modelCatalogErrorMessage(error) {
 export function llmPatch(input) {
   const source = input && typeof input === 'object' ? input : {};
   const switches = source.switches && typeof source.switches === 'object' ? source.switches : {};
-  return {
+  const patch = {
     enabled: source.enabled === true,
     comment_live: source.commentLive === true,
     episodic: switches.episodic !== false,
@@ -784,6 +798,9 @@ export function llmPatch(input) {
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
     aliases: Array.isArray(source.aliases) ? source.aliases.map(name => String(name).trim()).filter(Boolean) : [],
   };
+  // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
+  if (source.wake && typeof source.wake === 'object') patch.wake = normalizeWake(source.wake);
+  return patch;
 }
 
 export function llmPatchMatches(patch, savedLlm) {
@@ -800,8 +817,93 @@ export function llmPatchMatches(patch, savedLlm) {
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
   if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
   const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
-  return JSON.stringify(aliases) === JSON.stringify(patch.aliases);
+  if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
+  return patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake);
 }
+
+// ---------- 纯函数：什么时候能插话（wake） ----------
+
+// 默认值与 src/notify/config.rs 里的 Wake::default() 保持一致。
+export function normalizeWake(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const keywords = Array.isArray(source.keywords)
+    ? source.keywords.map(word => String(word ?? '').trim()).filter(Boolean)
+    : [...WAKE_DEFAULT_KEYWORDS];
+  return {
+    name: source.name !== false,
+    topic: source.topic === true,
+    permille: clampWakePermille(source.permille ?? WAKE_DEFAULT.permille, WAKE_DEFAULT.permille),
+    keywords,
+  };
+}
+
+export function wakeFromView(root) {
+  const wake = root?.config?.llm?.wake;
+  return normalizeWake(wake);
+}
+
+// 数字输入框清空时 Number('') 是 0，不能当成用户想调到 0；先回落到原值再夹取。
+export function clampWakePermille(value, fallback = 0) {
+  const raw = typeof value === 'string' && value.trim() === '' ? NaN : Number(value);
+  if (!Number.isFinite(raw)) return Math.min(WAKE_MAX_PERMILLE, Math.max(0, Math.round(fallback)));
+  return Math.min(WAKE_MAX_PERMILLE, Math.max(0, Math.round(raw)));
+}
+
+export function parseWakeKeywords(text) {
+  return String(text ?? '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+export function wakeKeywordsText(keywords) {
+  return (Array.isArray(keywords) ? keywords : []).map(word => String(word ?? '')).join('\n');
+}
+
+// 表单 → config.llm.wake。form 里缺的字段沿用已保存值，这样老 DOM（或老测试）
+// 只改别的设置时不会把 wake 顺手覆盖成默认值。
+export function wakePatch(form = {}, saved = undefined) {
+  const base = normalizeWake(saved);
+  const source = form && typeof form === 'object' ? form : {};
+  const words = source.keywords === undefined
+    ? base.keywords
+    : (Array.isArray(source.keywords) ? source.keywords : parseWakeKeywords(source.keywords));
+  return {
+    name: typeof source.name === 'boolean' ? source.name : base.name,
+    topic: typeof source.topic === 'boolean' ? source.topic : base.topic,
+    permille: source.permille === undefined
+      ? base.permille
+      : clampWakePermille(source.permille, base.permille),
+    keywords: words.map(word => String(word ?? '').trim()).filter(Boolean),
+  };
+}
+
+// 本地预校验，文案尽量贴后端；合法时返回空串。
+export function validateWake(wake) {
+  const source = wake && typeof wake === 'object' ? wake : {};
+  const keywords = Array.isArray(source.keywords) ? source.keywords : [];
+  if (keywords.length > WAKE_MAX_KEYWORDS) {
+    return `话题词最多 ${WAKE_MAX_KEYWORDS} 个，当前 ${keywords.length} 个。`;
+  }
+  if (keywords.some(word => String(word ?? '').trim() === '')) {
+    return '话题词不能是空行。';
+  }
+  const tooLong = keywords.find(word => [...String(word).trim()].length > WAKE_KEYWORD_MAX_CHARS);
+  if (tooLong !== undefined) {
+    return `「${String(tooLong).trim()}」太长了，话题词最多 ${WAKE_KEYWORD_MAX_CHARS} 个字。`;
+  }
+  return '';
+}
+
+export function wakeMatches(left, right) {
+  const a = normalizeWake(left);
+  const b = normalizeWake(right);
+  return a.name === b.name
+    && a.topic === b.topic
+    && a.permille === b.permille
+    && JSON.stringify(a.keywords) === JSON.stringify(b.keywords);
+}
+
 
 export function parsePins(text) {
   return String(text ?? '')
@@ -854,6 +956,8 @@ export function validateLlmPatch(patch) {
   if (pinIssue) problems.push(pinIssue);
   const aliasIssue = aliasesProblem(patch?.aliases);
   if (aliasIssue) problems.push(aliasIssue);
+  const wakeIssue = validateWake(patch?.wake);
+  if (wakeIssue) problems.push(wakeIssue);
   return problems;
 }
 

@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// A number in `0..1000` for the "join anyway" dice. A generator failure reads
+/// as 1000, which can never be below a permitted chance: no dice, no talking.
+fn wake_roll() -> u16 {
+    let mut bytes = [0u8; 2];
+    match getrandom::fill(&mut bytes) {
+        Ok(()) => u16::from_le_bytes(bytes) % 1000,
+        Err(_) => 1000,
+    }
+}
+
 impl Worker {
     pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
         Some(group_send::Sender {
@@ -426,6 +436,7 @@ impl Worker {
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        let wake = &self.cfg.llm.wake;
         let trigger = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
             let heard = super::super::routing::Heard {
@@ -435,9 +446,31 @@ impl Worker {
                 answered: memory.was_asked(scope, msg_id),
                 replied_to_bot: reply_id.is_some_and(|id| memory.was_said(scope, id)),
             };
-            match super::super::routing::group(&content, heard, &self.cfg.llm.aliases) {
+            let decided = super::super::routing::group(&content, heard, &self.cfg.llm.aliases);
+            // The name door can be shut by the operator; the other two are the
+            // wider doors and only get consulted when nothing else matched.
+            let decided = match decided {
+                super::super::routing::Group::NameHit if !wake.name => {
+                    super::super::routing::Group::Skip
+                }
+                super::super::routing::Group::Skip if wake.expands() => {
+                    super::super::routing::unprompted(
+                        &content,
+                        super::super::routing::Unprompted {
+                            topic: wake.topic,
+                            keywords: &wake.keywords,
+                            permille: wake.permille,
+                        },
+                        wake_roll(),
+                    )
+                }
+                other => other,
+            };
+            match decided {
                 super::super::routing::Group::ReplyToBot => super::super::llm::Trigger::ReplyToBot,
                 super::super::routing::Group::NameHit => super::super::llm::Trigger::NameHit,
+                super::super::routing::Group::TopicHit => super::super::llm::Trigger::TopicHit,
+                super::super::routing::Group::Chance => super::super::llm::Trigger::Chance,
                 _ => return,
             }
         };

@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -658,6 +658,39 @@ function updateAliasesCount(els) {
   els.aliasesCount.dataset.tone = over ? 'warn' : '';
 }
 
+function updateWakeKeywordCount(els) {
+  if (!els?.wakeKeywordCount) return;
+  const words = parseWakeKeywords(els.wakeKeywords?.value);
+  const tooLong = words.some(word => [...word].length > WAKE_KEYWORD_MAX_CHARS);
+  const over = words.length > WAKE_MAX_KEYWORDS || tooLong;
+  els.wakeKeywordCount.textContent = `${words.length}/${WAKE_MAX_KEYWORDS}`;
+  els.wakeKeywordCount.dataset.tone = over ? 'warn' : '';
+}
+
+function renderWakeInto(doc, els, wake, disabled = false) {
+  if (!els?.wakeName) return;
+  const value = normalizeWake(wake);
+  els.wakeName.checked = value.name;
+  els.wakeName.disabled = disabled;
+  if (els.wakeTopic) {
+    els.wakeTopic.checked = value.topic;
+    els.wakeTopic.disabled = disabled;
+  }
+  if (els.wakeKeywords) {
+    els.wakeKeywords.value = wakeKeywordsText(value.keywords);
+    els.wakeKeywords.disabled = disabled;
+  }
+  if (els.wakeChance) {
+    els.wakeChance.value = String(value.permille);
+    els.wakeChance.disabled = disabled;
+  }
+  updateWakeKeywordCount(els);
+  if (els.wakeError) {
+    els.wakeError.hidden = true;
+    els.wakeError.textContent = '';
+  }
+}
+
 function renderMemoryInto(doc, els, memory, disabled = false) {
   if (!els?.memoryGroups) return;
   const groups = memoryGroups(memory);
@@ -1034,6 +1067,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   updatePinsCount(els);
   updateAliasesCount(els);
   renderSearchInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
+  renderWakeInto(doc, els, current?.wake, disabled);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderStickersInto(doc, els, current?.stickerItems || [], disabled);
@@ -1055,6 +1089,8 @@ function renderLlmInto(doc, els, current, options = {}) {
     updateAliasesCount,
     renderSearchInto,
     renderSearchControls,
+    renderWakeInto,
+    updateWakeKeywordCount,
     renderSearchDirty,
     setText,
   };
@@ -1091,3 +1127,6 @@ export const renderSearchInto = (doc, els, current, options = {}) =>
 export const renderSearchControls = (els, current, options = {}) =>
   once('renderSearchControls')(els, current, options);
 export const renderSearchDirty = (els, dirty) => once('renderSearchDirty')(els, dirty);
+export const renderWakeInto = (doc, els, wake, disabled = false) =>
+  once('renderWakeInto')(doc, els, wake, disabled);
+export const updateWakeKeywordCount = (els) => once('updateWakeKeywordCount')(els);

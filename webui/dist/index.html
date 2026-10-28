@@ -2857,6 +2857,39 @@
                   </span>
                 </label>
                 <div class="notify-llm-switches" id="notify-llm-switches"></div>
+                <div class="notify-llm-wake">
+                  <h4 class="notify-llm-wake-title">什么时候能插话</h4>
+                  <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">这三项只在「自动接话」开着时生效。</p>
+                  <div class="notify-llm-wake-grid">
+                    <div class="control-group">
+                      <label class="notify-llm-check-row" for="notify-llm-wake-name">
+                        <input type="checkbox" id="notify-llm-wake-name" aria-describedby="notify-llm-wake-name-help">
+                        <span>名字命中</span>
+                      </label>
+                      <small class="settings-help-text" id="notify-llm-wake-name-help">文本里出现「它的名字」里任一个，就算在叫它。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-wake-chance">随机插话</label>
+                      <div class="notify-llm-wake-chance">
+                        <input type="number" id="notify-llm-wake-chance" min="0" max="200" step="10" inputmode="numeric">
+                        <span class="notify-llm-wake-unit" aria-hidden="true">‰</span>
+                      </div>
+                      <small class="settings-help-text">每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。</small>
+                    </div>
+                    <div class="control-group notify-llm-wake-wide">
+                      <div class="notify-llm-wake-topic-head">
+                        <label class="notify-llm-check-row" for="notify-llm-wake-topic">
+                          <input type="checkbox" id="notify-llm-wake-topic" aria-describedby="notify-llm-wake-topic-help">
+                          <span>话题命中</span>
+                        </label>
+                        <span class="cluster-badge" id="notify-llm-wake-keyword-count" role="status">6/12</span>
+                      </div>
+                      <textarea id="notify-llm-wake-keywords" rows="4" spellcheck="false" aria-label="话题词" aria-describedby="notify-llm-wake-topic-help" placeholder="直播&#10;开播&#10;下播&#10;播什么&#10;几点开&#10;在看什么"></textarea>
+                      <small class="settings-help-text" id="notify-llm-wake-topic-help">消息里出现这些词也算在叫它；关掉就不看词表。</small>
+                    </div>
+                  </div>
+                  <small class="settings-help-text is-invalid" id="notify-llm-wake-error" role="alert" hidden></small>
+                </div>
               </section>
 
               <section class="notify-section" aria-labelledby="notify-llm-provider-title">

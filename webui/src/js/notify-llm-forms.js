@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
@@ -478,6 +478,19 @@ function setBusy(next) {
   setStickerControls(next || !state.view?.ready);
 }
 
+// ---------- 什么时候能插话 ----------
+
+// 元素不在（老测试的假 DOM）时留 undefined，交给 wakePatch 回落到已保存值。
+function readWakeForm() {
+  const els = elements();
+  const form = {};
+  if (els.wakeName) form.name = els.wakeName.checked === true;
+  if (els.wakeTopic) form.topic = els.wakeTopic.checked === true;
+  if (els.wakeChance) form.permille = els.wakeChance.value;
+  if (els.wakeKeywords) form.keywords = parseWakeKeywords(els.wakeKeywords.value);
+  return form;
+}
+
 // ---------- 联网搜索 ----------
 
 function readSearchForm() {
@@ -537,6 +550,8 @@ async function saveConfig() {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
   hideError(els.configError);
+  hideError(els.wakeError);
+  const wake = wakePatch(readWakeForm(), state.view.wake);
   const patch = llmPatch({
     enabled: document.getElementById(IDS.enabled)?.checked === true,
     // 开播通知的一句话与其它 llm 开关共用同一条 patch 保存路径。
@@ -552,7 +567,13 @@ async function saveConfig() {
     model: els.model?.value || '',
     pins: parsePins(els.pins?.value),
     aliases: parseAliases(els.aliases?.value),
+    wake,
   });
+  const wakeIssue = validateWake(wake);
+  if (wakeIssue) {
+    showError(els.wakeError, wakeIssue);
+    return;
+  }
   const problems = validateLlmPatch(patch);
   if (problems.length) {
     showError(els.configError, problems[0]);
@@ -584,6 +605,8 @@ async function saveConfig() {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       showNotification('群助手设置冲突，已重新读取', 'warning');
       await reloadPanel();
+    } else if (String(error?.body?.data?.field || '').includes('wake')) {
+      showError(els.wakeError, errorMessage(error));
     } else {
       showError(els.configError, errorMessage(error));
     }
@@ -1030,6 +1053,17 @@ function wire() {
   if (!els.panel) return;
   els.enabled?.addEventListener('change', markDirty);
   els.commentLive?.addEventListener('change', markDirty);
+  const wakeChanged = () => {
+    hideError(els.wakeError);
+    markDirty();
+  };
+  els.wakeName?.addEventListener('change', wakeChanged);
+  els.wakeTopic?.addEventListener('change', wakeChanged);
+  els.wakeChance?.addEventListener('input', wakeChanged);
+  els.wakeKeywords?.addEventListener('input', () => {
+    screen.updateWakeKeywordCount(els);
+    wakeChanged();
+  });
   els.pins?.addEventListener('input', () => {
     screen.updatePinsCount(els);
     markDirty();

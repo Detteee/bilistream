@@ -149,3 +149,56 @@ fn a_mention_is_matched_by_app_id_not_by_shape() {
     assert!(!mentions("@大肥鱼 在吗", app));
     assert!(!mentions("<@!1234567890> 在吗", " "));
 }
+
+fn wake_keywords() -> Vec<String> {
+    vec!["直播".to_string(), "几点开".to_string()]
+}
+
+#[test]
+fn a_topic_word_only_counts_when_the_operator_turned_it_on() {
+    let off = Unprompted {
+        topic: false,
+        keywords: &wake_keywords(),
+        permille: 0,
+    };
+    assert_eq!(unprompted("今天有直播吗", off, 0), Group::Skip);
+    let on = Unprompted { topic: true, ..off };
+    assert_eq!(unprompted("今天有直播吗", on, 0), Group::TopicHit);
+    assert_eq!(unprompted("几点开啊", on, 0), Group::TopicHit);
+    // Sharing one character with a keyword must not fire.
+    assert_eq!(unprompted("主播很菜", on, 0), Group::Skip);
+}
+
+#[test]
+fn the_dice_never_beats_the_door_being_shut() {
+    let rules = Unprompted {
+        topic: false,
+        keywords: &[],
+        permille: 0,
+    };
+    for roll in [0, 1, 999] {
+        assert_eq!(unprompted("随便说句话", rules, roll), Group::Skip);
+    }
+}
+
+#[test]
+fn a_permitted_chance_rolls_under_its_own_number() {
+    let rules = Unprompted {
+        topic: false,
+        keywords: &[],
+        permille: 30,
+    };
+    assert_eq!(unprompted("随便说句话", rules, 29), Group::Chance);
+    assert_eq!(unprompted("随便说句话", rules, 30), Group::Skip);
+    assert_eq!(unprompted("随便说句话", rules, 999), Group::Skip);
+}
+
+#[test]
+fn a_topic_hit_is_worth_more_than_a_lucky_roll() {
+    let rules = Unprompted {
+        topic: true,
+        keywords: &wake_keywords(),
+        permille: 500,
+    };
+    assert_eq!(unprompted("在看什么直播", rules, 0), Group::TopicHit);
+}

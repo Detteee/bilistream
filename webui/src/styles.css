@@ -5793,6 +5793,71 @@ html.light-theme .analytics {
   line-height: 1.45;
 }
 
+/* 什么时候能插话：接在六个行为开关下面，窄屏收成一列。 */
+#view-notify .notify-llm-wake {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-4);
+  border-top: 1px dashed var(--line);
+}
+
+#view-notify .notify-llm-wake-title {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--fs-md);
+  font-weight: 700;
+}
+
+#view-notify .notify-llm-wake-note {
+  margin: var(--sp-1) 0 0;
+}
+
+#view-notify .notify-llm-wake-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  margin-top: var(--sp-3);
+}
+
+#view-notify .notify-llm-wake-wide {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-llm-wake-topic-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-llm-wake-chance {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-llm-wake-chance input {
+  max-width: 8rem;
+}
+
+#view-notify .notify-llm-wake-unit {
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+#view-notify #notify-llm-wake-keyword-count[data-tone="warn"] {
+  color: var(--warn);
+}
+
+@media (max-width: 700px) {
+  #view-notify .notify-llm-wake-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-wake-wide {
+    grid-column: auto;
+  }
+}
+
 /* 群助手内部已有的小卡片稍微换底，和白色 section 卡分层。 */
 #view-notify .notify-llm-provider-card,
 #view-notify .notify-llm-memory-group,

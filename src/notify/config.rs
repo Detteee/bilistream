@@ -187,6 +187,13 @@ pub struct LlmConfig {
     /// group's chatter leaving the machine is the operator's call, not ours.
     #[serde(default)]
     pub search: LlmSearch,
+    /// When the bot may speak in a group nobody addressed it in.
+    ///
+    /// The old rule was hard-coded: name hit only. A group where the bot is a
+    /// member rather than a help desk wants a wider or a narrower door, and
+    /// the operator is the one who knows which.
+    #[serde(default)]
+    pub wake: Wake,
 }
 
 impl Default for LlmConfig {
@@ -205,6 +212,7 @@ impl Default for LlmConfig {
             aliases: default_aliases(),
             providers: Vec::new(),
             search: LlmSearch::default(),
+            wake: Wake::default(),
         }
     }
 }
@@ -258,6 +266,54 @@ impl LlmSearch {
 /// cost, not about politeness.
 pub const MAX_SEARCH_USES: u8 = 3;
 pub const DEFAULT_SEARCH_USES: u8 = 2;
+pub const MAX_WAKE_PERMILLE: u16 = 200;
+pub const MAX_WAKE_KEYWORDS: usize = 12;
+pub const WAKE_KEYWORD_MAX_CHARS: usize = 16;
+
+/// When the assistant may answer a group message that was not addressed to it.
+///
+/// Three doors, widest last. All shut by default except the name: an upgrade
+/// must not turn a quiet bot into one that talks over people.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Wake {
+    /// Answer when the text calls the bot by one of [`LlmConfig::aliases`].
+    pub name: bool,
+    /// Answer when the message is about a stream, even unnamed.
+    pub topic: bool,
+    /// Chance per thousand to join any group message at all. Capped low: a
+    /// bot that speaks because a die said so is charming once and tiresome
+    /// by the third time.
+    pub permille: u16,
+    /// What counts as talking about a stream when `topic` is on.
+    pub keywords: Vec<String>,
+}
+
+pub fn default_wake_keywords() -> Vec<String> {
+    ["直播", "开播", "下播", "播什么", "几点开", "在看什么"]
+        .iter()
+        .map(|word| (*word).to_string())
+        .collect()
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self {
+            name: true,
+            topic: false,
+            permille: 0,
+            keywords: default_wake_keywords(),
+        }
+    }
+}
+
+impl Wake {
+    /// Whether any door other than the name is open. The name alone needs no
+    /// new plumbing: it is what the bot already did.
+    pub fn expands(&self) -> bool {
+        self.topic || self.permille > 0
+    }
+}
 
 /// Which service answers a lookup. All but `Off` are real APIs or the public
 /// no-key result pages; none of them is a crawler.
@@ -452,6 +508,21 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
         }
         if alias.chars().count() > LLM_ALIAS_MAX_CHARS {
             return Err(format!("名字最多 {LLM_ALIAS_MAX_CHARS} 个字"));
+        }
+    }
+    if llm.wake.permille > MAX_WAKE_PERMILLE {
+        return Err(format!("随机接话最多 {MAX_WAKE_PERMILLE}‰"));
+    }
+    if llm.wake.keywords.len() > MAX_WAKE_KEYWORDS {
+        return Err(format!("话题词最多 {MAX_WAKE_KEYWORDS} 个"));
+    }
+    for keyword in &llm.wake.keywords {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Err("话题词不能是空行".to_string());
+        }
+        if keyword.chars().count() > WAKE_KEYWORD_MAX_CHARS {
+            return Err(format!("话题词最多 {WAKE_KEYWORD_MAX_CHARS} 个字"));
         }
     }
     // A search endpoint that is not https would send the group's question over
@@ -651,6 +722,31 @@ pub fn llm_base_url_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_defaults_keep_the_bot_quiet() {
+        let wake = Wake::default();
+        assert!(wake.name, "名字命中是原来的行为，默认要留着");
+        assert!(!wake.topic, "话题命中默认关，不然升级就会变吵");
+        assert_eq!(wake.permille, 0);
+        assert!(!wake.expands());
+        assert!(!wake.keywords.is_empty());
+    }
+
+    #[test]
+    fn wake_limits_are_enforced() {
+        let mut cfg = NotifyConfig::default();
+        cfg.llm.wake.permille = MAX_WAKE_PERMILLE + 1;
+        assert!(validate(&cfg).is_err());
+        cfg.llm.wake.permille = MAX_WAKE_PERMILLE;
+        assert!(validate(&cfg).is_ok(), "上限本身要允许");
+        cfg.llm.wake.keywords = vec!["直播".to_string(); MAX_WAKE_KEYWORDS + 1];
+        assert!(validate(&cfg).is_err());
+        cfg.llm.wake.keywords = vec!["  ".to_string()];
+        assert!(validate(&cfg).is_err(), "空行不收");
+        cfg.llm.wake.keywords = vec!["直".repeat(WAKE_KEYWORD_MAX_CHARS + 1)];
+        assert!(validate(&cfg).is_err());
+    }
 
     #[test]
     fn the_panel_spelling_of_duckduckgo_is_accepted() {

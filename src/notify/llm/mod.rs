@@ -309,6 +309,11 @@ pub(crate) enum Trigger {
     ReplyToBot,
     /// The text contains one of [`super::worker::BOT_ALIASES`].
     NameHit,
+    /// The text talks about streams without naming the bot (an operator-chosen
+    /// word list, not a guess).
+    TopicHit,
+    /// Nothing asked for it; the dice did.
+    Chance,
 }
 
 impl Trigger {
