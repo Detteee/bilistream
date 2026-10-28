@@ -85,7 +85,10 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         out.push_str(&format!("，{start} 开的"));
     }
     if has_cover {
-        out.push_str("\n封面在消息里一起给你了，可以看一眼画面再写。");
+        out.push_str(
+            "\n封面也一起给你了：用它看懂他在玩什么、是什么气氛，再写你那句话。\
+             不要在通知里描述封面（不说画面里有什么、什么配色、谁在上面），除非那件事正好值得提一句。",
+        );
     }
     if !brief.recent.is_empty() {
         out.push_str("\n他最近播过：");
@@ -99,8 +102,8 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
     out.push_str(
         "\n\n在通知后面加一句你自己的话，就当是跟群里的人顺口说一声。\
          知道这个主播就提一句他平时播什么，拿不准是谁可以先查一次再写；\
-         什么都不确定就只说一句你也在看。不要复述标题，不要加链接，不要写 Markdown，\
-         不要用引号和括号把整句包起来。只回那一句。",
+         什么都不确定就只说一句你也在看。不要复述标题，不要加链接，\
+         不要写 Markdown，不要用引号和括号把整句包起来。只回那一句。",
     );
     out
 }
@@ -168,7 +171,8 @@ mod tests {
         assert!(text.contains("《周末歌回》"), "{text}");
         assert!(text.contains("他最近播过：第一次歌回；杂谈"), "{text}");
         assert!(text.contains("22:23 开的"), "{text}");
-        assert!(text.contains("封面在消息里"), "{text}");
+        assert!(text.contains("不要"), "{text}");
+        assert!(text.contains("描述封面"), "{text}");
         // Nothing to say about an unknown channel: no empty heading either.
         let bare = Brief {
             name: "小B",
