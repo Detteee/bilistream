@@ -1,14 +1,14 @@
-// notify-logs.js — the QQ half of the log stream, shown on the 通知 page.
+// notify-logs.js — the QQ half of the log stream, shown under 系统日志 on 日志.
 //
 // `scope=notify` is the server's split by emitting module (`logging::scope`),
 // not a text search: a QQ failure and a stream failure often read the same, and
-// only the module tag tells them apart. Keeping it here means 系统日志 stays the
-// stream/runtime half and this panel is everything the bot did.
+// only the module tag tells them apart. Both tables live on the same page now,
+// one after the other, so a bot failure can be read next to the runtime around it.
 
 import { createLogView } from './log-view.js';
 
 const notifyView = createLogView({
-  view: 'notify',
+  view: 'logs',
   scope: 'notify',
   ids: {
     output: 'notify-log-output',

@@ -5188,3 +5188,640 @@ html.light-theme .analytics {
 .notify-settings .notify-assistant-option .notify-watch-selected {
   flex: 0 0 auto;
 }
+
+/* ==========================================================================
+   通知页布局改版（#view-notify）
+   --------------------------------------------------------------------------
+   页面仍是四个 panel，但把每个 panel 的内部从「一列很长的表单」改成
+   「一块主操作区 + 一组小卡片」：
+   - 渠道：启用条 → 凭据 / 运行位置 / 发送状态（后两者收进侧栏）
+   - 规则：通知类型 + 去重参数同一行，关注列表独占一行，群与字体并排
+   - 高级：指令与低频服务地址并排
+   - 群助手：全宽段 + 两两成对的短段
+   所有尺寸、色值继续走 shared.css 的 token，只增加布局和层次。
+   ========================================================================== */
+
+#view-notify .notify-settings {
+  gap: var(--sp-6);
+}
+
+/* panel head: 图标块 + 标题 / 副标题两行，操作区靠右。 */
+#view-notify .notify-settings > .panel > .panel__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    "title actions"
+    "sub actions";
+  align-items: center;
+  gap: var(--sp-1) var(--sp-5);
+  padding: var(--sp-5) var(--sp-6);
+  border-bottom-color: color-mix(in srgb, var(--line) 70%, transparent);
+  border-radius: var(--r-lg) var(--r-lg) 0 0;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--brand) 6%, var(--surface-2)),
+    var(--surface-2) 72%
+  );
+}
+
+#view-notify .notify-settings > .panel > .panel__head > .panel__title {
+  grid-area: title;
+  align-self: end;
+  letter-spacing: -0.01em;
+}
+
+#view-notify .notify-settings > .panel > .panel__head .panel__title > svg {
+  box-sizing: border-box;
+  flex: 0 0 34px;
+  width: 34px;
+  height: 34px;
+  padding: 7px;
+  color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 11%, var(--surface-1));
+  border: 1px solid color-mix(in srgb, var(--brand) 20%, var(--line));
+  border-radius: var(--r-md);
+}
+
+#view-notify .notify-settings > .panel > .panel__head > .panel__sub {
+  grid-area: sub;
+  align-self: start;
+  margin: 0;
+  padding-left: calc(34px + var(--sp-3));
+  max-width: 76ch;
+  line-height: 1.45;
+}
+
+#view-notify .notify-settings > .panel > .panel__head > .panel__actions {
+  grid-area: actions;
+  align-self: center;
+  justify-self: end;
+  margin-left: 0;
+}
+
+#view-notify .notify-settings > .panel > .panel__body {
+  padding: var(--sp-5) var(--sp-6) var(--sp-6);
+}
+
+/* --------------------------------------------------------------------------
+   渠道：启用条 + 左侧凭据 / 右侧运行位置与发送状态
+   -------------------------------------------------------------------------- */
+
+#view-notify .notify-channel-body {
+  display: grid;
+  gap: var(--sp-4);
+}
+
+#view-notify .notify-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-3) var(--sp-5);
+  margin: 0;
+  padding: var(--sp-4) var(--sp-5);
+  border: 1px solid color-mix(in srgb, var(--brand) 18%, var(--line));
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-md);
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--brand) 8%, var(--surface-1)),
+    var(--surface-1) 64%
+  );
+}
+
+#view-notify .notify-head > .toggle-label {
+  flex: 0 0 auto;
+}
+
+#view-notify .notify-head > .toggle-label > span:last-child {
+  font-size: var(--fs-md);
+  font-weight: 650;
+  color: var(--text);
+}
+
+#view-notify .notify-head > p {
+  flex: 1 1 18rem;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-dim);
+}
+
+#view-notify .notify-alert {
+  margin-bottom: 0;
+}
+
+#view-notify .notify-channel-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-items: start;
+}
+
+#view-notify .notify-channel-side {
+  display: grid;
+  gap: var(--sp-4);
+  align-content: start;
+}
+
+/* 卡片底座：渠道侧栏、规则、高级、群助手里的 section 用同一套卡片。 */
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) {
+  min-width: 0;
+  margin-top: 0;
+  padding: var(--sp-5);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  box-shadow: var(--sh-1);
+}
+
+/* 卡片标题：小色条 + 下划线，计数徽标自动靠右。 */
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
+  padding: 0 0 var(--sp-3);
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+  font-size: var(--fs-md);
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title::before {
+  content: "";
+  flex: 0 0 3px;
+  width: 3px;
+  height: 15px;
+  border-radius: var(--r-pill);
+  background: linear-gradient(180deg, var(--brand), var(--brand-2));
+}
+
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title > .cluster-badge {
+  margin-left: auto;
+}
+
+/* 凭据：AppID / AppSecret 并排，openid 独占一行。 */
+#view-notify .notify-credentials .cluster-settings-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+#view-notify .notify-credentials .cluster-settings-fields > .control-group {
+  grid-column: auto;
+}
+
+#view-notify .notify-credentials .cluster-settings-fields > .control-group:nth-child(3) {
+  grid-column: 1 / -1;
+}
+
+/* 运行位置：select + 按钮在窄侧栏里自然上下排。 */
+#view-notify .notify-channel-side .field-row {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-channel-side .field-row > label {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+#view-notify .notify-channel-side .field-control {
+  display: grid;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-channel-side #notify-node-btn {
+  justify-self: start;
+}
+
+/* 发送状态：行之间用细虚线分隔，读起来像一张状态表。 */
+#view-notify #notify-status {
+  gap: 0;
+}
+
+#view-notify #notify-status .cluster-node-meta-row {
+  padding: var(--sp-2) 0;
+  border-bottom: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
+}
+
+#view-notify #notify-status .cluster-node-meta-row:first-child {
+  padding-top: 0;
+}
+
+#view-notify #notify-status .cluster-node-meta-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+/* 说明文字统一限制阅读宽度，避免 1200px 长行。 */
+#view-notify .notify-settings .settings-help-text {
+  max-width: 68ch;
+}
+
+/* --------------------------------------------------------------------------
+   规则：两列卡片。类型 + 去重同一行；关注列表整行；群与字体并排。
+   -------------------------------------------------------------------------- */
+
+#view-notify .notify-rules-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+  align-items: start;
+}
+
+#view-notify .notify-rules-body > section {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-rules-body > :is(.notify-types, .notify-noise, #notify-groups, #notify-card-font) {
+  grid-column: auto / span 1;
+}
+
+#view-notify .notify-rules-body > #notify-types[hidden] + .notify-noise {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-noise .notify-noise-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+}
+
+@media (min-width: 1121px) {
+  #view-notify #notify-types[hidden] + .notify-noise .notify-noise-fields {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* 关注列表：左边开关和说明，右边频道花名册，少占约一半高度。 */
+#view-notify .notify-rules-body > .notify-watch {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.6fr);
+  column-gap: var(--sp-5);
+  row-gap: var(--sp-2);
+  align-items: start;
+}
+
+#view-notify .notify-rules-body > .notify-watch > .subsection-title {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-rules-body > .notify-watch > .notify-toggle-row {
+  grid-column: 1;
+  grid-row: 2;
+  align-self: start;
+}
+
+#view-notify .notify-rules-body > .notify-watch > .settings-help-text:not(.is-invalid) {
+  grid-column: 1;
+  grid-row: 3;
+  margin-top: 0;
+}
+
+#view-notify .notify-rules-body > .notify-watch > .notify-watch-body {
+  grid-column: 2;
+  grid-row: 2 / span 2;
+  margin-top: 0;
+  min-width: 0;
+}
+
+#view-notify .notify-rules-body > .notify-watch > .settings-help-text.is-invalid {
+  grid-column: 1 / -1;
+  grid-row: 4;
+  margin-top: var(--sp-2);
+}
+
+/* 关注功能关着时右侧 roster 是 hidden 的，别再留一格空的第二列。 */
+#view-notify .notify-rules-body > .notify-watch:not(:has(> .notify-watch-body:not([hidden]))) {
+  display: block;
+}
+
+#view-notify .notify-watch-body .notify-watch-roster {
+  margin-top: 0;
+}
+
+#view-notify .notify-watch-empty,
+#view-notify .notify-watch-no-results {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: none;
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-4);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+  color: var(--text-mute);
+  text-align: center;
+}
+
+#view-notify .notify-settings .notify-watch-empty {
+  max-width: none;
+}
+
+#view-notify .notify-groups-list:empty {
+  display: none;
+}
+
+/* 群列表和字体列表各自占一列，卡片顶部对齐。 */
+#view-notify .notify-rules-body > #notify-groups,
+#view-notify .notify-rules-body > #notify-card-font {
+  align-content: start;
+}
+
+/* --------------------------------------------------------------------------
+   高级：指令与低频服务地址并排，详情用卡片承载。
+   -------------------------------------------------------------------------- */
+
+#view-notify .notify-advanced-body {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: var(--sp-4);
+  align-items: start;
+}
+
+#view-notify .notify-advanced-body > .notify-advanced {
+  margin: 0;
+}
+
+#view-notify .notify-advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  list-style: none;
+  font-size: var(--fs-md);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#view-notify .notify-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+#view-notify .notify-advanced > summary::before {
+  content: "";
+  flex: 0 0 3px;
+  width: 3px;
+  height: 1em;
+  border-radius: var(--r-pill);
+  background: var(--brand);
+}
+
+#view-notify .notify-advanced > summary::after {
+  content: "";
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 1.5px solid var(--text-mute);
+  border-bottom: 1.5px solid var(--text-mute);
+  transform: rotate(45deg);
+  transition: transform var(--dur) var(--ease);
+}
+
+#view-notify .notify-advanced[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+#view-notify .notify-advanced[open] > summary {
+  margin-bottom: var(--sp-3);
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--line);
+}
+
+#view-notify .notify-advanced .notify-advanced-fields {
+  margin-top: 0;
+}
+
+/* --------------------------------------------------------------------------
+   群助手：两列网格；置顶/名字与记忆/成员两两成对。
+   -------------------------------------------------------------------------- */
+
+#view-notify .notify-llm-body {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+  align-items: start;
+}
+
+/* 群助手段落多，卡片内边距比其它 panel 再紧一档，避免页面被撑得过长。 */
+#view-notify .notify-llm-body > section {
+  padding: var(--sp-4);
+}
+
+#view-notify .notify-llm-body > * {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-llm-body > .notify-llm-half {
+  grid-column: auto / span 1;
+}
+
+#view-notify #notify-llm-summary {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-4);
+  max-width: none;
+  border: 1px solid color-mix(in srgb, var(--brand) 16%, var(--line));
+  border-left: 3px solid var(--brand);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--brand) 5%, var(--surface-1));
+  font-size: var(--fs-base);
+  color: var(--text-dim);
+  line-height: 1.6;
+}
+
+#view-notify #notify-llm-summary:empty {
+  display: none;
+}
+
+/* 六个行为开关做成小卡片，三列两行，比一行六个更好扫。 */
+#view-notify .notify-llm-switches {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-top: var(--sp-4);
+}
+
+#view-notify .notify-llm-switch-row {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-1);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+}
+
+#view-notify .notify-llm-switch-control {
+  align-items: flex-start;
+}
+
+#view-notify .notify-llm-switch-label {
+  font-weight: 650;
+  color: var(--text);
+}
+
+#view-notify .notify-llm-switch-help {
+  line-height: 1.45;
+}
+
+/* 群助手内部已有的小卡片稍微换底，和白色 section 卡分层。 */
+#view-notify .notify-llm-provider-card,
+#view-notify .notify-llm-memory-group,
+#view-notify .notify-llm-member-group,
+#view-notify .notify-llm-sticker-group {
+  background: var(--surface-3);
+}
+
+#view-notify .notify-llm-body > .notify-llm-save {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-3);
+}
+
+#view-notify .notify-llm-save .notify-dirty {
+  margin: 0 0 0 auto;
+}
+
+/* 页面底部保存条：白色浮岛，而不是又一行裸按钮。 */
+#view-notify .notify-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  margin: 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+  box-shadow: var(--sh-1);
+}
+
+#view-notify .notify-actions .notify-dirty {
+  margin: 0 0 0 auto;
+}
+
+#view-notify #notify-action-result {
+  margin: 0;
+}
+
+#view-notify #notify-action-result:empty {
+  display: none;
+}
+
+/* --------------------------------------------------------------------------
+   响应式：先收两列，再收卡片内部的两列，最后按 560 的既有移动端规则。
+   -------------------------------------------------------------------------- */
+
+@media (max-width: 1120px) {
+  #view-notify .notify-channel-grid,
+  #view-notify .notify-rules-body,
+  #view-notify .notify-advanced-body,
+  #view-notify .notify-llm-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-rules-body > section,
+  #view-notify .notify-llm-body > *,
+  #view-notify .notify-llm-body > .notify-llm-half {
+    grid-column: 1 / -1;
+  }
+
+  #view-notify .notify-llm-switches {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 980px) {
+  #view-notify .notify-rules-body > .notify-watch {
+    display: block;
+  }
+
+  #view-notify .notify-rules-body > .notify-watch > .notify-watch-body {
+    margin-top: var(--sp-3);
+  }
+
+  #view-notify .notify-rules-body > .notify-watch > .settings-help-text {
+    margin-top: var(--sp-1);
+  }
+}
+
+@media (max-width: 700px) {
+  #view-notify .notify-credentials .cluster-settings-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-credentials .cluster-settings-fields > .control-group:nth-child(3) {
+    grid-column: auto;
+  }
+
+  #view-notify .notify-llm-switches {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  #view-notify .notify-settings {
+    gap: var(--sp-5);
+  }
+
+  #view-notify .notify-settings > .panel > .panel__head {
+    padding: var(--sp-4);
+    gap: var(--sp-1) var(--sp-3);
+  }
+
+  #view-notify .notify-settings > .panel > .panel__head .panel__title > svg {
+    flex-basis: 30px;
+    width: 30px;
+    height: 30px;
+    padding: 6px;
+  }
+
+  #view-notify .notify-settings > .panel > .panel__head > .panel__sub {
+    padding-left: 0;
+  }
+
+  #view-notify .notify-settings > .panel > .panel__body {
+    padding: var(--sp-4);
+  }
+
+  #view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) {
+    padding: var(--sp-4);
+  }
+
+  #view-notify .notify-head {
+    padding: var(--sp-3) var(--sp-4);
+  }
+
+  #view-notify .notify-llm-switch-row {
+    padding: var(--sp-3);
+  }
+
+  #view-notify .notify-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  #view-notify .notify-actions .notify-dirty {
+    margin: 0;
+    order: -1;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   日志页：系统日志 + QQ 日志上下排列，两张表共用同一高度。
+   -------------------------------------------------------------------------- */
+
+#view-logs .log-scroll {
+  min-height: 200px;
+  max-height: clamp(200px, 26vh, 320px);
+}
+
+#view-logs .log-panel + .log-panel .panel__title > svg {
+  color: var(--brand-2);
+}

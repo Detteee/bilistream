@@ -1,9 +1,9 @@
 // logs.js — the 系统日志 page.
 //
-// The table is shared with the QQ log panel on 通知 (see `log-view.js`); this
+// The table is shared with the QQ log panel below it (see `log-view.js`); this
 // module is only this page's wiring plus the parsers the tests import. Records
-// emitted by the notify module are asked for by `scope=notify` on that page, so
-// this one is `scope=system` and the two tables never show the same line.
+// emitted by the notify module are asked for by `scope=notify` by the sibling
+// panel, so this one is `scope=system` and the two tables never show the same line.
 
 import { createLogView, parseLogLine, logLineLevel } from './log-view.js';
 

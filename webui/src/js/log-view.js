@@ -1,6 +1,6 @@
-// log-view.js — one log table, shared by two pages.
+// log-view.js — one log table, shared by two panels.
 //
-// The 系统日志 page and the QQ log panel on 通知 differ only in the scope they
+// 系统日志 and the QQ log panel below it on 日志 differ only in the scope they
 // ask for and the ids they bind to, so parsing, rendering and copy live here
 // once, and `createLogView` owns the state instead of module globals: two
 // instances must not share a row cache or a filter.

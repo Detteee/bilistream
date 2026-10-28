@@ -79,12 +79,12 @@ function loadViewData(name) {
       // QQ 通知 has its own endpoint and save contract, so it owns its own
       // view and its own first-load fetch instead of riding on 系统设置.
       loadNotifySettings();
-      // The QQ log table belongs to this page (系统日志 keeps the rest), so it
-      // loads with the page rather than on the shared log timer alone.
-      refreshNotifyLogs();
       break;
     case 'logs':
+      // 系统日志 and QQ 日志 are two halves of one stream; both live here now,
+      // so opening the page loads both tables instead of waiting for the timer.
       refreshLogs();
+      refreshNotifyLogs();
       break;
     case 'analytics':
       analytics.mount();
@@ -261,8 +261,6 @@ function boot() {
       startStreamListDurationTicker();
       if (isViewActive('logs')) {
         refreshLogs();
-      }
-      if (isViewActive('notify')) {
         refreshNotifyLogs();
       }
       if (isViewActive('analytics')) analytics.refreshIfVisible();

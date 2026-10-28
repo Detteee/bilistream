@@ -2189,7 +2189,7 @@
               <svg aria-hidden="true"><use href="#i-terminal" /></svg>
               系统日志
             </h2>
-            <span class="panel__sub">Bilistream 自身与平台插件的记录；QQ 通知与群助手的记录在「通知」页。</span>
+            <span class="panel__sub">Bilistream 自身与平台插件的记录；QQ 通知与群助手的记录见下方。</span>
           </div>
           <div class="panel__body" id="log-container">
             <div id="log-scroll" class="log-scroll">
@@ -2219,6 +2219,51 @@
               <button id="clear-logs-btn" class="btn-secondary compact-btn" type="button">清空日志</button>
               <label class="log-auto-scroll">
                 <input type="checkbox" id="auto-scroll-checkbox" checked>
+                <span>自动滚动</span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- QQ 侧日志：与「系统日志」同一张表、同一条数据流，只按 scope 分开。
+             放在系统日志下方，排查机器人时可以对照它周围的运行时记录。 -->
+        <section class="panel log-panel" aria-labelledby="notify-log-title">
+          <div class="panel__head">
+            <h2 class="panel__title" id="notify-log-title">
+              <svg aria-hidden="true"><use href="#i-bell" /></svg>
+              QQ 日志
+            </h2>
+            <span class="panel__sub">QQ 通知与群助手的收发记录，不含直播与平台日志。</span>
+          </div>
+          <div class="panel__body" id="notify-log-container">
+            <div id="notify-log-scroll" class="log-scroll">
+              <table class="log-table">
+                <thead>
+                  <tr>
+                    <th class="log-cell--time" scope="col">时间</th>
+                    <th class="log-cell--level" scope="col">级别</th>
+                    <th class="log-cell--component" scope="col">组件</th>
+                    <th class="log-cell--platform" scope="col">平台</th>
+                    <th class="log-cell--message" scope="col">内容</th>
+                  </tr>
+                </thead>
+                <tbody id="notify-log-output"><tr class="log-row log-row--empty"><td colspan="5">等待日志…</td></tr></tbody>
+              </table>
+            </div>
+            <div class="log-actions">
+              <label class="log-filter">
+                <svg class="log-filter-icon" aria-hidden="true"><use href="#i-search" /></svg>
+                <input id="notify-log-filter-input" type="search" placeholder="筛选日志" autocomplete="off" spellcheck="false"
+                  aria-label="筛选 QQ 日志">
+              </label>
+              <button id="notify-log-refresh-btn" class="btn-primary compact-btn icon-text-btn" type="button">
+                <svg class="btn-icon" aria-hidden="true"><use href="#i-refresh" /></svg>
+                <span>刷新日志</span>
+              </button>
+              <button id="notify-log-copy-btn" class="btn-secondary compact-btn" type="button">复制</button>
+              <button id="notify-log-clear-btn" class="btn-secondary compact-btn" type="button">清空日志</button>
+              <label class="log-auto-scroll">
+                <input type="checkbox" id="notify-log-auto-scroll" checked>
                 <span>自动滚动</span>
               </label>
             </div>
@@ -2388,8 +2433,9 @@
       <section class="view" id="view-notify" role="tabpanel" aria-labelledby="tab-notify" tabindex="-1">
         <!-- #notify-settings and .notify-settings are load-bearing: notify.js
              queries the id, and styles.css scopes every notify rule under the
-             class. Both stay exactly as they were. .stack is the shared 20px
-             grid, so the three panels and the save row need no new CSS. -->
+             class. Both stay exactly as they were. .stack gives the four panels
+             and the save row a 20px rhythm; the card layout is added at the end
+             of styles.css so the existing scoped rules stay untouched. -->
         <div class="notify-settings stack" id="notify-settings" data-state="loading">
 
           <!-- 渠道: credentials + send status. Was one of six .cluster-settings-panel
@@ -2409,7 +2455,7 @@
                 </button>
               </div>
             </div>
-            <div class="panel__body">
+            <div class="panel__body notify-channel-body">
               <div class="notify-head">
                 <label class="toggle-label">
                   <span class="toggle-switch">
@@ -2423,7 +2469,8 @@
 
               <div class="hint notify-alert" id="notify-alert" data-tone="danger" role="alert" hidden></div>
 
-              <section aria-labelledby="notify-credentials-title">
+              <div class="notify-channel-grid">
+              <section class="notify-credentials" aria-labelledby="notify-credentials-title">
                 <h3 class="subsection-title" id="notify-credentials-title">机器人凭据</h3>
                 <div class="cluster-settings-fields">
                   <div class="control-group cluster-settings-field-wide">
@@ -2491,6 +2538,7 @@
                 <small class="settings-help-text" id="notify-app-secret-help"></small>
               </section>
 
+              <div class="notify-channel-side">
               <section class="notify-section" aria-labelledby="notify-node-title">
                 <h3 class="subsection-title" id="notify-node-title">运行位置</h3>
                 <div class="field-row notify-node-row">
@@ -2508,6 +2556,8 @@
                 <h3 class="subsection-title" id="notify-status-title">发送状态</h3>
                 <div class="cluster-node-meta" id="notify-status" aria-labelledby="notify-status-title"></div>
               </section>
+              </div>
+              </div>
             </div>
           </section>
 
@@ -2518,8 +2568,9 @@
                 <svg aria-hidden="true"><use href="#i-bell" /></svg>
                 规则
               </h2>
+              <span class="panel__sub">哪些事件发出去、发给谁。</span>
             </div>
-            <div class="panel__body">
+            <div class="panel__body notify-rules-body">
               <section class="notify-types" aria-labelledby="notify-types-title" id="notify-types" hidden>
                 <h3 class="subsection-title" id="notify-types-title">通知类型</h3>
                 <label class="notify-toggle-row toggle-label">
@@ -2536,6 +2587,36 @@
                   <span class="notify-budget-main" id="notify-wakeup-main"><span class="notify-budget-seg">唤醒推送 —</span></span><span class="notify-budget-next" id="notify-wakeup-next" hidden></span>
                 </p>
                 <small class="settings-help-text notify-passive-hint" id="notify-passive-hint" hidden>当前可直接回复：开播/下播不占用唤醒推送额度</small>
+              </section>
+
+              <section class="notify-section notify-noise" aria-labelledby="notify-noise-title">
+                <h3 class="subsection-title" id="notify-noise-title">减少重复通知</h3>
+                <div class="cluster-settings-fields notify-noise-fields">
+                  <div class="control-group">
+                    <label for="notify-confirm-secs">故障确认（秒）</label>
+                    <input type="number" id="notify-confirm-secs" min="0" max="600" step="1" placeholder="60"
+                      aria-describedby="notify-confirm-help">
+                    <small class="settings-help-text" id="notify-confirm-help" data-help="异常持续达到该时长后才发送">异常持续达到该时长后才发送</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-recovery-secs">恢复确认（秒）</label>
+                    <input type="number" id="notify-recovery-secs" min="0" max="1800" step="1" placeholder="30"
+                      aria-describedby="notify-recovery-help">
+                    <small class="settings-help-text" id="notify-recovery-help" data-help="恢复正常达到该时长后才发送「已恢复」">恢复正常达到该时长后才发送「已恢复」</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-cooldown-mins">重复通知冷却（分钟）</label>
+                    <input type="number" id="notify-cooldown-mins" min="1" max="1440" step="1" placeholder="30"
+                      aria-describedby="notify-cooldown-help">
+                    <small class="settings-help-text" id="notify-cooldown-help" data-help="同一节点同一问题的最短间隔">同一节点同一问题的最短间隔</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-critical-cooldown-mins">严重事件冷却（分钟）</label>
+                    <input type="number" id="notify-critical-cooldown-mins" min="1" max="1440" step="1" placeholder="10"
+                      aria-describedby="notify-critical-cooldown-help">
+                    <small class="settings-help-text" id="notify-critical-cooldown-help" data-help="节点故障、故障转移等">节点故障、故障转移等</small>
+                  </div>
+                </div>
               </section>
 
               <section class="notify-section notify-watch" id="notify-watch" aria-labelledby="notify-watch-title">
@@ -2652,35 +2733,6 @@
                 <small class="settings-help-text is-invalid" id="notify-card-font-error" role="alert" hidden></small>
               </section>
 
-              <section class="notify-section" aria-labelledby="notify-noise-title">
-                <h3 class="subsection-title" id="notify-noise-title">减少重复通知</h3>
-                <div class="cluster-settings-fields notify-noise-fields">
-                  <div class="control-group">
-                    <label for="notify-confirm-secs">故障确认（秒）</label>
-                    <input type="number" id="notify-confirm-secs" min="0" max="600" step="1" placeholder="60"
-                      aria-describedby="notify-confirm-help">
-                    <small class="settings-help-text" id="notify-confirm-help" data-help="异常持续达到该时长后才发送">异常持续达到该时长后才发送</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-recovery-secs">恢复确认（秒）</label>
-                    <input type="number" id="notify-recovery-secs" min="0" max="1800" step="1" placeholder="30"
-                      aria-describedby="notify-recovery-help">
-                    <small class="settings-help-text" id="notify-recovery-help" data-help="恢复正常达到该时长后才发送「已恢复」">恢复正常达到该时长后才发送「已恢复」</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-cooldown-mins">重复通知冷却（分钟）</label>
-                    <input type="number" id="notify-cooldown-mins" min="1" max="1440" step="1" placeholder="30"
-                      aria-describedby="notify-cooldown-help">
-                    <small class="settings-help-text" id="notify-cooldown-help" data-help="同一节点同一问题的最短间隔">同一节点同一问题的最短间隔</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-critical-cooldown-mins">严重事件冷却（分钟）</label>
-                    <input type="number" id="notify-critical-cooldown-mins" min="1" max="1440" step="1" placeholder="10"
-                      aria-describedby="notify-critical-cooldown-help">
-                    <small class="settings-help-text" id="notify-critical-cooldown-help" data-help="节点故障、故障转移等">节点故障、故障转移等</small>
-                  </div>
-                </div>
-              </section>
             </div>
           </section>
 
@@ -2693,7 +2745,7 @@
               </h2>
               <span class="panel__sub">指令、宿主覆盖等低频项。</span>
             </div>
-            <div class="panel__body">
+            <div class="panel__body notify-advanced-body">
               <section class="notify-commands-section" aria-labelledby="notify-commands-title">
                 <h3 class="subsection-title" id="notify-commands-title">QQ 指令</h3>
                 <label class="notify-toggle-row toggle-label">
@@ -2728,13 +2780,16 @@
 
           <section class="panel notify-llm" id="notify-llm" aria-labelledby="notify-llm-title" data-state="loading">
             <div class="panel__head">
-              <h2 class="panel__title" id="notify-llm-title">群助手</h2>
+              <h2 class="panel__title" id="notify-llm-title">
+                <svg aria-hidden="true"><use href="#i-channel" /></svg>
+                群助手
+              </h2>
               <p class="panel__sub">让机器人在群里接话：提供商、模型与按群隔离的情景记忆。</p>
               <div class="panel__actions">
                 <span class="cluster-badge" id="notify-llm-state-badge" role="status">读取中</span>
               </div>
             </div>
-            <div class="panel__body">
+            <div class="panel__body notify-llm-body">
               <small class="settings-help-text" id="notify-llm-summary" role="status"></small>
 
               <section class="notify-section" aria-labelledby="notify-llm-switches-title">
@@ -2819,7 +2874,7 @@
                 </div>
               </section>
 
-              <section class="notify-section" aria-labelledby="notify-llm-pins-title">
+              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-pins-title">
                 <h3 class="subsection-title" id="notify-llm-pins-title">
                   <span>置顶</span>
                   <span class="cluster-badge" id="notify-llm-pins-count" role="status">0 / 8 行</span>
@@ -2831,7 +2886,7 @@
                 </div>
               </section>
 
-              <section class="notify-section" aria-labelledby="notify-llm-aliases-title">
+              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-aliases-title">
                 <h3 class="subsection-title" id="notify-llm-aliases-title">
                   <span>它的名字</span>
                   <span class="cluster-badge" id="notify-llm-aliases-count" role="status">0 / 8 个</span>
@@ -2843,7 +2898,7 @@
                 </div>
               </section>
 
-              <section class="notify-section" aria-labelledby="notify-llm-memory-title">
+              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
                 <h3 class="subsection-title" id="notify-llm-memory-title">
                   <span>情景记忆</span>
                   <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 个群 · 0 条</span>
@@ -2857,7 +2912,7 @@
                 </div>
               </section>
 
-              <section class="notify-section" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
+              <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
                 <h3 class="subsection-title" id="notify-llm-member-title">
                   <span>成员档案</span>
                   <span class="cluster-badge" id="notify-llm-member-count" role="status">0 个群 · 0 人</span>
@@ -2903,51 +2958,6 @@
           </div>
           <p id="notify-action-result" class="settings-help-text" role="status" aria-live="polite"></p>
         </div>
-
-        <!-- QQ 侧日志：与「系统日志」同一张表、同一条数据流，只按 scope 分开，
-             免得看群助手时要在几千行直播记录里找。 -->
-        <section class="panel log-panel" aria-labelledby="notify-log-title">
-          <div class="panel__head">
-            <h2 class="panel__title" id="notify-log-title">
-              <svg aria-hidden="true"><use href="#i-terminal" /></svg>
-              QQ 日志
-            </h2>
-            <span class="panel__sub">QQ 通知与群助手的收发记录，不含直播与平台日志。</span>
-          </div>
-          <div class="panel__body" id="notify-log-container">
-            <div id="notify-log-scroll" class="log-scroll">
-              <table class="log-table">
-                <thead>
-                  <tr>
-                    <th class="log-cell--time" scope="col">时间</th>
-                    <th class="log-cell--level" scope="col">级别</th>
-                    <th class="log-cell--component" scope="col">组件</th>
-                    <th class="log-cell--platform" scope="col">平台</th>
-                    <th class="log-cell--message" scope="col">内容</th>
-                  </tr>
-                </thead>
-                <tbody id="notify-log-output"><tr class="log-row log-row--empty"><td colspan="5">等待日志…</td></tr></tbody>
-              </table>
-            </div>
-            <div class="log-actions">
-              <label class="log-filter">
-                <svg class="log-filter-icon" aria-hidden="true"><use href="#i-search" /></svg>
-                <input id="notify-log-filter-input" type="search" placeholder="筛选日志" autocomplete="off" spellcheck="false"
-                  aria-label="筛选 QQ 日志">
-              </label>
-              <button id="notify-log-refresh-btn" class="btn-primary compact-btn icon-text-btn" type="button">
-                <svg class="btn-icon" aria-hidden="true"><use href="#i-refresh" /></svg>
-                <span>刷新日志</span>
-              </button>
-              <button id="notify-log-copy-btn" class="btn-secondary compact-btn" type="button">复制</button>
-              <button id="notify-log-clear-btn" class="btn-secondary compact-btn" type="button">清空日志</button>
-              <label class="log-auto-scroll">
-                <input type="checkbox" id="notify-log-auto-scroll" checked>
-                <span>自动滚动</span>
-              </label>
-            </div>
-          </div>
-        </section>
       </section>
     </main>
 
