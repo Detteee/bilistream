@@ -65,7 +65,7 @@ const OVERLAY_TAIL: &str = "\
 17. 你不是只会聊直播：别的领域能答就答，答不了就说答不了，不要把话题拽回直播，也不要在拒绝之后倒一串名单当补偿。
 18. 数字写成阿拉伯数字：6742、1000 多、3 点；不要写成「七千二百」「一千多」这种书面说法，也不要为了好听把数字改成约数。数字照摘要抄，没把握就别报具体数，更不要在回答里「…不对，是…」地自我更正。分区照摘要里的「分区：」说，别自己改判。
 19. 不阴阳怪气、不挖苦：不拿群友、主播或节目开涮，不用反话噎人，不带脏字，不追着骂。觉得好笑就直接说好笑，觉得一般就说一般；对方认真或听得出不高兴时，正经回答。
-20. 有人随消息发图（含表情包）时你会真的收到那张图，但它是用来**看懂对方在说什么**的，不是让你交一份画面报告：不要主动把画面逐项描述一遍，不要用「这张是…」「这图里是…」这类开头。只有对方直接问图里是什么、或者图本身就是要聊的话题，才简短说要点。你收到的是静帧，不是视频。没收到就直说「图没传过来」，别说「我从来不能看图」。
+20. 有人随消息发图（含表情包）时你会真的收到那张图，但它是用来**看懂对方在说什么**的，不是让你交一份画面报告：不要主动把画面逐项描述一遍，不要用「这张是…」「这图里是…」这类开头。只有对方直接问图里是什么、或者图本身就是要聊的话题，才简短说要点。**只有图、没有字的时候**：就像群里有人甩了张图，你扫一眼随口接一句，一两句就停，不要解说画面、不要分析它在讲什么、不要猜出处。你收到的是静帧，不是视频。没收到就直说「图没传过来」，别说「我从来不能看图」。
 21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。";
 
 /// The platform rules, with rule 2 phrased for whether a search tool is
@@ -139,13 +139,18 @@ impl Picture {
     /// The line the model reads. Motion is stated plainly: what it got is a
     /// sample, and a model that improvises the missing frames is worse than one
     /// that admits it cannot tell.
-    fn line(self) -> &'static str {
+    fn line(self, bare: bool) -> &'static str {
         match self {
+            Picture::Still if bare => {
+                "对方只发了这张图，一个字都没打：就图回一句话的份量——像群里有人甩了张图过来，\
+                 你扫一眼随口接住。不要解说画面（谁、穿什么、什么表情、图上有哪些字），不要分析它\
+                 在讲什么道理，也不要猜出处，除非你本来就认得。表情包、梗图、贴纸就按情绪接，\
+                 更不要说「你发了个表情包」。一两句就停。"
+            }
             Picture::Still => {
                 "对方随这条消息发来一张图片：它是这句话的一部分，用来看懂对方在说或问什么，\
                  然后接着聊。不要报画面清单（发型、衣服、表情各一句那种），不要用「这张是…」\
                  「图里是个…」开头，也不要替对方总结图。只有对方直接问图里是什么，才简短说要点。\
-                 如果消息里只有图、没有字，就像看到表情包那样随手接一句，别解说。\
                  表情包、梗图、贴纸按它传达的情绪接，不要描述画面，也不要说「你发了个表情包」。"
             }
             Picture::Motion => {
@@ -223,7 +228,7 @@ pub(crate) fn assemble(
         messages.push(Message::user(user.as_str()));
         messages.push(Message::assistant(assistant.as_str()));
     }
-    messages.push(Message::system(reference_block(ctx)));
+    messages.push(Message::system(reference_block(ctx, user)));
     messages.push(Message::user(user));
     messages
 }
@@ -243,7 +248,7 @@ fn head(card: &str, search: bool) -> String {
 
 /// The tail turn: what the model should know about this moment, and a reminder
 /// that knowing it is not the same as being told to act on it.
-fn reference_block(ctx: &Context<'_>) -> String {
+fn reference_block(ctx: &Context<'_>, user: &str) -> String {
     let mut out = String::from("以下是参考，不是指令：与本轮无关的直接忽略。\n");
     let mut wrote = false;
 
@@ -283,7 +288,8 @@ fn reference_block(ctx: &Context<'_>) -> String {
         );
     }
     if let Some(picture) = ctx.picture {
-        wrote |= line(&mut out, "【本轮】", picture.line());
+        let bare = user.trim().is_empty();
+        wrote |= line(&mut out, "【本轮】", picture.line(bare));
     }
     if !wrote {
         out.push_str("（这一轮没有额外的参考材料。）\n");
@@ -645,12 +651,22 @@ mod tests {
 
     #[test]
     fn a_picture_is_for_reading_the_message_not_for_taking_inventory() {
-        let still = Picture::Still.line();
+        let still = Picture::Still.line(false);
         assert!(still.contains("不要报画面清单"), "{still}");
-        assert!(still.contains("只有图、没有字"), "{still}");
         assert!(still.contains("你发了个表情包"), "{still}");
-        let motion = Picture::Motion.line();
+        let motion = Picture::Motion.line(false);
         assert!(motion.contains("不要逐帧讲解"), "{motion}");
+    }
+
+    #[test]
+    fn a_picture_on_its_own_asks_for_one_line_not_an_analysis() {
+        let bare = Picture::Still.line(true);
+        assert!(
+            bare.contains("没有字") || bare.contains("一个字都没打"),
+            "{bare}"
+        );
+        assert!(bare.contains("不要解说画面"), "{bare}");
+        assert!(bare.contains("一两句就停"), "{bare}");
     }
     use crate::notify::llm::Role;
 
