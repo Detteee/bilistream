@@ -445,6 +445,13 @@ test('保存：400 显示后端中文提示，409 显示冲突并触发重新读
   });
 });
 
+test('联网搜索区有测试按钮和结果行', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  for (const id of ['notify-llm-search-save', 'notify-llm-search-test', 'notify-llm-search-test-result']) {
+    assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
+  }
+});
+
 // ---------- 页面骨架 ----------
 
 test('接话判定区块位置、id、默认值与关键文案齐全', async () => {

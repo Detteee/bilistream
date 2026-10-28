@@ -198,6 +198,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/search", put(api::update_llm_search))
         .route("/notify/llm/decide", put(api::update_llm_decide))
         .route("/notify/llm/decide/test", post(api::test_llm_decide))
+        .route("/notify/llm/search/test", post(api::test_llm_search))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route("/notify/llm/personas", put(api::update_llm_personas))

@@ -60,8 +60,8 @@ pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::llm_api::{
     delete_llm_member, delete_llm_memory, delete_llm_sticker, get_llm_sticker,
-    list_llm_provider_models, test_llm_decide, update_llm_decide, update_llm_personas,
-    update_llm_providers, update_llm_search, upload_llm_sticker,
+    list_llm_provider_models, test_llm_decide, test_llm_search, update_llm_decide,
+    update_llm_personas, update_llm_providers, update_llm_search, upload_llm_sticker,
 };
 pub use notify::{get_notify, notify_status};
 pub(crate) use notify::{

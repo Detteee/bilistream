@@ -811,6 +811,106 @@ pub(crate) async fn test_llm_decide(
     }
 }
 
+/// What 「测试搜索」 sends: the form as it stands, plus the word to look up.
+///
+/// The point is to separate "the backend answered and found nothing" from "we
+/// never reached it" — the model reports both as 没查到, so without this button
+/// a broken key and an empty result look identical from the outside.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct SearchProbe {
+    #[serde(default)]
+    pub(crate) backend: Option<crate::notify::config::SearchBackend>,
+    #[serde(default)]
+    pub(crate) endpoint: Option<String>,
+    #[serde(default)]
+    pub(crate) api_key: Option<String>,
+    #[serde(default)]
+    pub(crate) query: Option<String>,
+}
+
+const SEARCH_SAMPLE_QUERY: &str = "bilistream";
+
+/// `POST /api/notify/llm/search/test`.
+pub(crate) async fn test_llm_search(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(probe): Json<SearchProbe>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let (cfg, _) = match store::load_config(&store) {
+        Ok(loaded) => loaded,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let mut saved = cfg.llm.search.clone();
+    if let Some(backend) = probe.backend {
+        saved.backend = backend;
+    }
+    if let Some(endpoint) = probe.endpoint.as_deref() {
+        let endpoint = endpoint.trim();
+        if !endpoint.is_empty() {
+            saved.endpoint = endpoint.to_string();
+        }
+    }
+    // A test is a test: the feature switch being off says nothing about whether
+    // the backend and the key work, and that is the only question here.
+    saved.enabled = true;
+    let stored_key = match store::load_llm_search_key(&store) {
+        Ok((key, _)) => key,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let typed = probe.api_key.unwrap_or_default();
+    let key = if typed.trim().is_empty() {
+        stored_key.as_str().to_string()
+    } else {
+        typed
+    };
+    let Some(search) = crate::notify::llm::search::Search::new(&saved, &key) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": "llm.search" })),
+            "这个搜索服务要密钥，先把 Key 填上再测",
+        );
+    };
+    let query = probe
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .unwrap_or(SEARCH_SAMPLE_QUERY);
+    let started = std::time::Instant::now();
+    match search
+        .run(&crate::notify::llm::complete::client(), query)
+        .await
+    {
+        Ok(hits) => {
+            let titles: Vec<&str> = hits.iter().take(3).map(|hit| hit.title.as_str()).collect();
+            reply(
+                StatusCode::OK,
+                Some(json!({
+                    "backend": search.backend.label(),
+                    "query": query,
+                    "hits": hits.len(),
+                    "titles": titles,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                })),
+                "",
+            )
+        }
+        Err(error) => reply(
+            StatusCode::BAD_GATEWAY,
+            Some(json!({ "code": error.code() })),
+            error.message().to_string(),
+        ),
+    }
+}
+
 /// `PUT /api/notify/llm/decide`.
 pub(crate) async fn update_llm_decide(
     Extension(auth): Extension<Arc<AuthState>>,

@@ -16,6 +16,7 @@ export const PERSONA_BUILTIN_FALLBACK = { name: '内置卡：大肥鱼', content
 export const PERSONA_PATH = '/api/notify/llm/personas';
 export const LLM_PICKER_PATH = '/api/notify/llm/providers/models';
 export const LLM_SEARCH_PATH = '/api/notify/llm/search';
+export const LLM_SEARCH_TEST_PATH = '/api/notify/llm/search/test';
 export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
@@ -255,6 +256,8 @@ export const IDS = {
   searchUses: 'notify-llm-search-uses',
   searchSave: 'notify-llm-search-save',
   searchResult: 'notify-llm-search-result',
+  searchTest: 'notify-llm-search-test',
+  searchTestResult: 'notify-llm-search-test-result',
   searchError: 'notify-llm-search-error',
   decideEnabled: 'notify-llm-decide-enabled',
   decideEndpoint: 'notify-llm-decide-endpoint',

@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
@@ -531,6 +531,39 @@ function refreshSearchDirty() {
   screen.renderSearchDirty(els, searchDirty(state.view?.search, form));
 }
 
+async function testSearch() {
+  const els = elements();
+  if (state.searchBusy || !state.view?.ready) return;
+  hideError(els.searchError);
+  setHidden(els.searchTestResult, true);
+  state.searchBusy = true;
+  screen.renderSearchControls(els, state.view, { busy: true });
+  const form = readSearchForm();
+  try {
+    const body = { backend: form.backend };
+    if (form.endpoint) body.endpoint = form.endpoint;
+    if (form.apiKey) body.api_key = form.apiKey;
+    const result = await postJsonApi(LLM_SEARCH_TEST_PATH, body);
+    const data = result?.data || {};
+    const titles = Array.isArray(data.titles) ? data.titles.filter(Boolean) : [];
+    const head = `让 ${data.backend || form.backend} 查「${data.query || ''}」：`;
+    const line = data.hits
+      ? `${head}${data.hits} 条${titles.length ? `，第一条「${titles[0]}」` : ''}（${data.elapsed_ms ?? 0}ms）`
+      : `${head}0 条。后端通了，但这次没结果。`;
+    setText(els.searchTestResult, line);
+    setHidden(els.searchTestResult, false);
+  } catch (error) {
+    const message = searchErrorMessage(error);
+    setText(els.searchTestResult, message);
+    setHidden(els.searchTestResult, false);
+    setText(els.searchError, message);
+    setHidden(els.searchError, false);
+  } finally {
+    state.searchBusy = false;
+    screen.renderSearchControls(elements(), state.view, { busy: false, backend: form.backend });
+  }
+}
+
 async function saveSearch() {
   if (state.searchBusy || !state.view?.ready) return;
   const els = elements();
@@ -591,6 +624,7 @@ function refreshDecideDirty() {
 /// is misconfigured fails silently by design, so without this button a broken
 /// address and a model that simply said no look the same from the panel.
 async function testDecide() {
+  const els = elements();
   if (state.decideBusy || !state.view?.ready) return;
   hideError(els.decideError);
   const form = readDecideForm();
@@ -1200,6 +1234,7 @@ function wire() {
   els.searchKey?.addEventListener('input', refreshSearchDirty);
   els.searchClear?.addEventListener('change', refreshSearchDirty);
   els.searchSave?.addEventListener('click', saveSearch);
+  els.searchTest?.addEventListener('click', testSearch);
   // 判定设置单独保存；滑杆 input 时同步百分比，密钥输入才算碰过。
   els.decideEnabled?.addEventListener('change', refreshDecideDirty);
   els.decideEndpoint?.addEventListener('input', refreshDecideDirty);
