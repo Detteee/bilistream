@@ -396,9 +396,18 @@ impl Worker {
             .ok()
             .flatten();
             if line.is_none() {
-                // The switch is on, so silence here is a bug report: either no
-                // relay answered or the model took longer than the cap.
-                tracing::info!("开播通知的评论没生成（模型没答或超时），这条照常发出");
+                // The switch is on, so silence here is a bug report. Say which
+                // of the two it was: nothing to describe, or the model never
+                // answered. Without that, "no comment" and "no switch" look
+                // the same from the outside.
+                let described = batch
+                    .iter()
+                    .any(|item| item.kind == EventKind::StreamLive && item.extra.live.is_some());
+                if described {
+                    tracing::info!("开播通知的评论没生成（模型没答或超时），这条照常发出");
+                } else {
+                    tracing::info!("开播通知拿不到直播详情（标题/封面/开播时间），评论跳过");
+                }
             }
             if let Some(line) = line {
                 rendered.text.push_str("\n\n");

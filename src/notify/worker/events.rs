@@ -556,6 +556,7 @@ impl Worker {
         let providers = super::super::llm::plan_routes(llm, &self.llm_providers, false).len();
         let groups = self.roster.assistant_count();
         let decide_key = !self.llm_decide_key.is_empty();
+        let comment = llm.comment_live;
         let search = super::super::llm::search_of(llm, &self.llm_search_key)
             .map(|search| search.backend.label())
             .unwrap_or("关闭");
@@ -581,6 +582,7 @@ impl Worker {
                 auto = llm.auto,
                 decide = llm.decide.enabled,
                 decide_key,
+                comment,
                 search,
                 "QQ 群助手就绪"
             );
