@@ -457,19 +457,35 @@ function toggleAllPickerModels() {
 function addPickedModels() {
   const picker = state.picker;
   if (!picker.open || picker.loading || picker.error || !picker.selected.size) return;
-  const provider = draftProvider(picker.providerKey);
-  if (!provider) return;
+  const key = picker.providerKey;
+  // 先把弹窗收起来：添加成功与否都要立刻有反应，不然按下去像没生效。
+  closeModelPicker();
+  // 草稿有可能因为重新渲染被换掉，缺了就按 DOM 现读一份，别静默什么都不做。
+  const provider = draftProvider(key) || collectProviderDom(key);
+  if (!provider) {
+    showNotification('服务商编辑器已收起，请重新点「编辑」再试', 'warning');
+    return;
+  }
   const picked = picker.catalog.filter(model => picker.selected.has(model.id));
   const result = mergeSelectedModels(provider.models, picked);
+  if (!result.added) {
+    setText(elements().providerResult, result.skipped
+      ? `${result.skipped} 个已在目录里，没有新模型。`
+      : '没有可添加的模型。');
+    return;
+  }
   provider.models = result.models;
+  // 加完把模型目录展开，让人当场看见新行；否则还得多点一次才看到。
+  state.expandedModels = state.expandedModels || new Set();
+  state.expandedModels.add(key);
   refreshProviderSection();
-  closeModelPicker();
   markDirty();
-  const parts = [];
-  if (result.added) parts.push(`已添加 ${result.added} 个模型。`);
+  const parts = [`已添加 ${result.added} 个模型。`];
   if (result.limited) parts.push(`最多 ${LLM_MAX_MODELS} 个模型，还有 ${result.limited} 个没有添加。`);
   if (result.skipped) parts.push(`${result.skipped} 个已在目录里，已跳过。`);
-  setText(elements().providerResult, parts.join('') || '没有可添加的模型。');
+  parts.push('记得点卡片底部的「保存」才会写进配置。');
+  setText(elements().providerResult, parts.join(''));
+  showNotification(`已添加 ${result.added} 个模型，记得保存`, result.limited ? 'warning' : 'success');
 }
 
 function setBusy(next) {
@@ -1192,6 +1208,13 @@ function wire() {
     els.pickerCancel?.addEventListener('click', closeModelPicker);
     els.pickerAll?.addEventListener('click', toggleAllPickerModels);
     els.pickerAdd?.addEventListener('click', addPickedModels);
+    els.picker.addEventListener('click', event => {
+      const target = event.target;
+      if (target === els.pickerAdd || target?.closest?.(`#${IDS.pickerAdd}`) === els.pickerAdd) {
+        event.preventDefault();
+        addPickedModels();
+      }
+    });
     els.pickerSearch?.addEventListener('input', () => {
       state.picker.query = els.pickerSearch.value;
       renderPicker();
