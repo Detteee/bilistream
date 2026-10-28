@@ -284,6 +284,7 @@ impl Worker {
             gate: Arc::new(std::sync::Mutex::new(Gate::new())),
             llm_direct: Budget::default(),
             llm_auto: HashMap::new(),
+            density: HashMap::new(),
             llm_providers: Vec::new(),
             llm_search_key: zeroize::Zeroizing::new(String::new()),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(

@@ -230,7 +230,7 @@ impl Worker {
             .gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match gate.admit_passive(now, chat, session, Some(msg_id)) {
+        let reply = match gate.admit_passive(now, chat, session, Some(msg_id)) {
             Ok(ticket) => Some(Reply::Passive(ticket)),
             Err(outbound::Denied::Cooldown { wait }) => {
                 tracing::debug!("QQ 出站冷却中（还有 {wait} 秒），本条不回复");
@@ -245,7 +245,18 @@ impl Worker {
                     None
                 }
             }
+        };
+        drop(gate);
+        // Everything we let through counts, whichever door asked: the window is
+        // about how much the group has heard, not about which rule opened the
+        // gate.
+        if reply.is_some() && matches!(chat, Chat::Group) {
+            self.density
+                .entry(session.to_string())
+                .or_default()
+                .note(now);
         }
+        reply
     }
 
     /// The sticker names the model may use this turn. Empty when the switch is
@@ -476,6 +487,24 @@ impl Worker {
         };
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
+        }
+        // Unasked answers pass one more gate: a group that just heard from us
+        // is not owed a fourth line, whatever opened the door. A direct call
+        // (`@`, the name, a reply to us) is someone asking, so it skips the dice
+        // and only pays the hourly budget.
+        if matches!(
+            trigger,
+            super::super::llm::Trigger::TopicHit | super::super::llm::Trigger::Chance
+        ) {
+            let willing = self
+                .density
+                .entry(openid.to_string())
+                .or_default()
+                .permille(now);
+            if wake_roll() >= willing {
+                tracing::debug!("QQ 群近五分钟已经听过回复，这次不再搭话");
+                return;
+            }
         }
         // Its own budget: once every 45 s and ten an hour, so a group that did
         // not address the bot hears from it rarely whatever the chatter.

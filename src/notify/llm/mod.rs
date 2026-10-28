@@ -136,6 +136,19 @@ fn pick_model<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_carries_the_speaker_so_rounds_are_not_one_person() {
+        let rounds = vec![("在播啥".to_string(), "小A在播".to_string())];
+        assert_eq!(
+            replay(rounds.clone(), memory::Scope::Group(3)),
+            vec![("群友：在播啥".to_string(), "小A在播".to_string())]
+        );
+        assert_eq!(
+            replay(rounds, memory::Scope::Direct),
+            vec![("对方：在播啥".to_string(), "小A在播".to_string())]
+        );
+    }
     use crate::notify::config::{LlmModel, Protocol, Provider};
 
     fn model(id: &str, vision: bool) -> LlmModel {
@@ -456,6 +469,23 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     outcome.sent.then_some(outcome)
 }
 
+/// Replay earlier rounds with the speaker tagged.
+///
+/// In a group every earlier line came from a different person, and a model that
+/// reads them as one conversation starts attributing its own answers to
+/// "somebody" and then arguing with them. Private chat is the one place where
+/// it really is the same person every time, so it gets its own tag.
+fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, String)> {
+    let speaker = match scope {
+        memory::Scope::Group(_) => "群友",
+        memory::Scope::Direct => "对方",
+    };
+    history
+        .into_iter()
+        .map(|(user, assistant)| (format!("{speaker}：{user}"), assistant))
+        .collect()
+}
+
 /// Answer one message, or say one short line and stop.
 ///
 /// Every step degrades to "less context" rather than "no reply": a dead
@@ -473,7 +503,7 @@ pub(crate) async fn run(job: Job) {
         _ => None,
     };
 
-    let history = memory::lock(&job.memory).turns(scope, job.now);
+    let history = replay(memory::lock(&job.memory).turns(scope, job.now), scope);
     let recalled = recall(&job);
     // Only the speaker's own profile, and only in the group it belongs to: the
     // lookup is keyed by the salted hash of the openid, so "somebody else's

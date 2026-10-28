@@ -43,7 +43,7 @@ mod events;
 
 mod supervisor;
 
-use budget::Budget;
+use budget::{Budget, Density};
 
 /// Wake at least this often even when nothing happens (fallback tick).
 const IDLE_TICK_SECS: u64 = 15;
@@ -365,6 +365,10 @@ pub struct Worker {
     /// stream can be busy, so a slow group must not be starved by a chatty one
     /// and one chatty group must not starve itself.
     llm_auto: HashMap<String, Budget>,
+    /// What each group heard from us in the last five minutes, whichever door
+    /// asked. Unasked replies pass this before the dice, so a group in the
+    /// middle of a conversation decays our willingness instead of stacking.
+    density: HashMap<String, Density>,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
