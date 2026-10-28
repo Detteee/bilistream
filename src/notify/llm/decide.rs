@@ -39,6 +39,10 @@ pub(crate) enum Error {
     Rejected,
     /// DNS, timeout, TLS, connection reset.
     Unreachable,
+    /// A wall in front of the endpoint answered instead: a Cloudflare
+    /// challenge, a captive portal, a proxy login page. The verdict cannot be
+    /// read out of HTML, and retrying the same way will not change that.
+    Blocked,
 }
 
 impl Error {
@@ -47,6 +51,24 @@ impl Error {
             Error::Busy => "judge_busy",
             Error::Rejected => "judge_rejected",
             Error::Unreachable => "judge_unreachable",
+            Error::Blocked => "judge_blocked",
+        }
+    }
+}
+
+impl Error {
+    /// The sentence a person reads in the panel. The code is for logs; the
+    /// person needs to know which of the four things to change.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Error::Busy => "判定服务的这一分钟配额用完了，等一分钟再测",
+            Error::Rejected => {
+                "判定服务答了，但不是我们约定的格式：中转请把接口类型选成 OpenAI 兼容，模型名填中转上真实存在的那个"
+            }
+            Error::Unreachable => "连不上判定服务：检查地址、证书与出网",
+            Error::Blocked => {
+                "判定地址前面有防护墙（Cloudflare 人机验证之类），回的是网页不是 JSON：换一个没被拦的地址，或让对方放行服务器 IP"
+            }
         }
     }
 }
@@ -145,6 +167,16 @@ impl Judge {
             .http
             .post(&url)
             .bearer_auth(self.key.as_str())
+            // Relays sit behind CDNs that challenge anything looking scripted.
+            // These two headers are what a browser sends with a fetch(); with
+            // them a plain JSON POST usually gets through, and without them the
+            // challenge page comes back as HTML with a 403.
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+                 Chrome/124.0 Safari/537.36",
+            )
             .timeout(JUDGE_TIMEOUT)
             .json(&body)
             .send()
@@ -153,16 +185,40 @@ impl Judge {
         if reply.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(Error::Busy);
         }
+        // A wall announces itself as HTML, whatever the status says. Saying
+        // "the judge rejected us" here would send the operator hunting for a
+        // model name when the fix is on the network side.
+        let html = is_wall(
+            reply
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+        );
+        if html {
+            return Err(Error::Blocked);
+        }
         if !reply.status().is_success() {
             return Err(Error::Rejected);
         }
-        let body: Value = reply.json().await.map_err(|_| Error::Rejected)?;
+        let body: Value = match reply.json().await {
+            Ok(body) => body,
+            Err(_) => return Err(Error::Blocked),
+        };
         let verdict = match self.style {
             DecideStyle::Typesafe => read(&body, self.confidence),
             DecideStyle::Chat => read_chat(&body, self.confidence),
         };
         verdict.ok_or(Error::Rejected)
     }
+}
+
+/// Whether the content type says a wall answered: an HTML page, whatever the
+/// status code claims. A JSON API never answers with `text/html`.
+fn is_wall(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        let value = value.to_ascii_lowercase();
+        value.contains("text/html") || value.contains("application/xhtml")
+    })
 }
 
 /// The request body: one POST, two questions, one shared state.
@@ -369,6 +425,15 @@ mod tests {
         assert!(read(&json!({ "answers": {} }), 700).is_none());
         assert!(read(&json!({ "text": "接" }), 700).is_none());
         assert!(read(&json!({}), 700).is_none());
+    }
+
+    #[test]
+    fn a_wall_is_recognised_whatever_the_status_line_says() {
+        assert!(is_wall(Some("text/html; charset=UTF-8")));
+        assert!(is_wall(Some("TEXT/HTML")));
+        assert!(is_wall(Some("application/xhtml+xml")));
+        assert!(!is_wall(Some("application/json")));
+        assert!(!is_wall(None));
     }
 
     #[test]

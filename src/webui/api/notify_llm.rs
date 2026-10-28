@@ -806,7 +806,7 @@ pub(crate) async fn test_llm_decide(
         Err(error) => reply(
             StatusCode::BAD_GATEWAY,
             Some(json!({ "code": error.code() })),
-            format!("判定服务没有答出可用的结果（{}）", error.code()),
+            error.describe().to_string(),
         ),
     }
 }
