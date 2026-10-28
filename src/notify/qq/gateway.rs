@@ -110,6 +110,17 @@ pub enum GatewayEvent {
         openid: String,
         at: u64,
     },
+    /// The decision model read an unaddressed line and said it is worth an
+    /// answer. Not a wire event: the worker writes it to its own queue so the
+    /// judgement runs off the event loop and a slow judge cannot stall a group.
+    Judged {
+        openid: String,
+        msg_id: String,
+        author: Option<String>,
+        content: String,
+        attachment: Option<Attachment>,
+        at: u64,
+    },
     /// GROUP_DEL_ROBOT: the bot was removed or the group stopped accepting.
     GroupLeft {
         openid: String,
@@ -263,6 +274,22 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("reply_id", reply_id)
                 .field("attachment", &attachment)
                 .field("mentions_bot", mentions_bot)
+                .field("at", at)
+                .finish(),
+            Self::Judged {
+                openid: _,
+                msg_id,
+                author,
+                content: _,
+                attachment,
+                at,
+            } => f
+                .debug_struct("Judged")
+                .field("group", &REDACTED)
+                .field("msg_id", msg_id)
+                .field("author", &author.as_ref().map(|_| REDACTED))
+                .field("content", &REDACTED)
+                .field("attachment", &attachment)
                 .field("at", at)
                 .finish(),
         }

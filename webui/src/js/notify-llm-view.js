@@ -19,6 +19,14 @@ export const LLM_SEARCH_PATH = '/api/notify/llm/search';
 export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
+export const LLM_DECIDE_PATH = '/api/notify/llm/decide';
+export const LLM_DECIDE_DEFAULT_MODEL = 'jev-latest';
+export const LLM_DECIDE_DEFAULT_CONFIDENCE = 700;
+export const LLM_DECIDE_DEFAULT_PER_HOUR = 60;
+export const LLM_DECIDE_MIN_CONFIDENCE = 0;
+export const LLM_DECIDE_MAX_CONFIDENCE = 1000;
+export const LLM_DECIDE_MIN_PER_HOUR = 1;
+export const LLM_DECIDE_MAX_PER_HOUR = 600;
 export const WAKE_MAX_KEYWORDS = 12;
 export const WAKE_KEYWORD_MAX_CHARS = 16;
 export const WAKE_MAX_PERMILLE = 200;
@@ -242,6 +250,17 @@ export const IDS = {
   searchSave: 'notify-llm-search-save',
   searchResult: 'notify-llm-search-result',
   searchError: 'notify-llm-search-error',
+  decideEnabled: 'notify-llm-decide-enabled',
+  decideEndpoint: 'notify-llm-decide-endpoint',
+  decideModel: 'notify-llm-decide-model',
+  decideThreshold: 'notify-llm-decide-threshold',
+  decideThresholdValue: 'notify-llm-decide-threshold-value',
+  decidePerHour: 'notify-llm-decide-per-hour',
+  decideKey: 'notify-llm-decide-key',
+  decideKeyState: 'notify-llm-decide-key-state',
+  decideSave: 'notify-llm-decide-save',
+  decideResult: 'notify-llm-decide-result',
+  decideError: 'notify-llm-decide-error',
   commentLive: 'notify-llm-comment-live',
   configDirty: 'notify-llm-config-dirty',
   configResult: 'notify-llm-config-result',
@@ -539,6 +558,7 @@ export function llmView(data) {
       aliases: [],
       wake: normalizeWake(null),
       search: normalizeSearch(null),
+      decide: normalizeDecide(null),
       commentLive: false,
       personas: normalizePersonas(null),
       revision: 0,
@@ -575,6 +595,7 @@ export function llmView(data) {
     wake: wakeFromView(root),
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
+    decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
     commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
@@ -636,6 +657,122 @@ export function searchErrorMessage(error) {
     return '设置已被其他窗口改动，请重试';
   }
   const message = error?.body?.message || data.message || error?.message || '保存失败，请稍后重试。';
+  if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
+  return message;
+}
+
+// ---------- 纯函数：接话判定 ----------
+
+// 界面上是 0–100 的百分比滑杆，线上是 0–1000 的千分数。两边都先夹再取整，
+// 手改 DOM 或旧配置里的越界值不会把判定阈值带出范围。
+export function clampDecideConfidence(value, fallback = LLM_DECIDE_DEFAULT_CONFIDENCE) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(LLM_DECIDE_MAX_CONFIDENCE, Math.max(LLM_DECIDE_MIN_CONFIDENCE, Math.round(n)));
+}
+
+export function clampDecidePerHour(value, fallback = LLM_DECIDE_DEFAULT_PER_HOUR) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(LLM_DECIDE_MAX_PER_HOUR, Math.max(LLM_DECIDE_MIN_PER_HOUR, Math.round(n)));
+}
+
+export function normalizeDecide(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: source.enabled === true,
+    endpoint: String(source.endpoint ?? '').trim(),
+    model: source.model === undefined ? LLM_DECIDE_DEFAULT_MODEL : String(source.model).trim(),
+    confidence_permille: clampDecideConfidence(source.confidence_permille),
+    per_hour: clampDecidePerHour(source.per_hour),
+    key_set: source.key_set === true,
+  };
+}
+
+export function decideFromView(root) {
+  // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
+  return normalizeDecide(root?.llm?.decide ?? root?.config?.llm?.decide);
+}
+
+export function decideFromResponse(result) {
+  const root = result && typeof result === 'object' ? result : null;
+  const payload = root && root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+    ? root.data
+    : root;
+  if (!payload || !payload.decide || typeof payload.decide !== 'object') return null;
+  return {
+    decide: normalizeDecide(payload.decide),
+    revision: intOr(payload.revision, null),
+    secretRevision: intOr(payload.secret_revision, null),
+  };
+}
+
+export function decidePercent(permille) {
+  return Math.round(clampDecideConfidence(permille) / 10);
+}
+
+export function decidePermille(percent, fallback = LLM_DECIDE_DEFAULT_CONFIDENCE) {
+  if (percent === undefined || percent === null || (typeof percent === 'string' && percent.trim() === '')) {
+    return fallback;
+  }
+  return clampDecideConfidence(Number(percent) * 10, fallback);
+}
+
+// 表单字段可以只给一部分：保存路径总是给全，纯函数调用则从已保存值回落。
+function decideFormValues(form = {}, saved = undefined) {
+  const base = normalizeDecide(saved);
+  const confidence = form.confidencePermille !== undefined
+    ? clampDecideConfidence(form.confidencePermille, base.confidence_permille)
+    : decidePermille(form.threshold, base.confidence_permille);
+  return {
+    enabled: form.enabled === undefined ? base.enabled : form.enabled === true,
+    endpoint: form.endpoint === undefined ? base.endpoint : String(form.endpoint).trim(),
+    model: form.model === undefined ? base.model : String(form.model).trim(),
+    confidence_permille: confidence,
+    per_hour: clampDecidePerHour(form.perHour, base.per_hour),
+  };
+}
+
+export function decidePatch(view, form = {}) {
+  const patch = {
+    expected_revision: intOr(view?.revision, 0),
+    ...decideFormValues(form, view?.decide),
+  };
+  // 没有 secret_revision 的旧视图不发这个字段；Number(null) 是 0，不能直接 intOr。
+  if (Number.isSafeInteger(view?.secretRevision)) patch.expected_secret_revision = view.secretRevision;
+  // api_key 三态：字段不出现 = 保留；空串 = 清空；有值 = 替换。
+  // 输入框被碰过但内容为空时，readDecideForm 会显式给 apiKey: ''。
+  if (form.apiKey !== undefined && form.apiKey !== null) {
+    patch.api_key = String(form.apiKey).trim();
+  } else if (form.clearKey === true) {
+    patch.api_key = '';
+  }
+  return patch;
+}
+
+export function decideDirty(saved, form = {}, keyTouched = false) {
+  const base = normalizeDecide(saved);
+  const values = decideFormValues(form, saved);
+  return values.enabled !== base.enabled
+    || values.endpoint !== base.endpoint
+    || values.model !== base.model
+    || decidePercent(values.confidence_permille) !== decidePercent(base.confidence_permille)
+    || values.per_hour !== base.per_hour
+    || keyTouched
+    || form.apiKey !== undefined
+    || form.clearKey === true;
+}
+
+export function decideErrorMessage(error) {
+  const data = error?.body?.data || {};
+  if (error?.status === 409 || data.code === 'revision_conflict') {
+    const current = intOr(data.current_revision, null);
+    const suffix = current === null ? '' : `（服务器版本 ${current}）`;
+    return `判定设置已被其他页面改过${suffix}，刷新后再保存。`;
+  }
+  const message = error?.body?.message || data.message || error?.message || '保存失败，稍后再试。';
   if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
   return message;
 }

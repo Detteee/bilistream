@@ -287,6 +287,8 @@ impl Worker {
             density: HashMap::new(),
             llm_providers: Vec::new(),
             llm_search_key: zeroize::Zeroizing::new(String::new()),
+            llm_decide_key: zeroize::Zeroizing::new(String::new()),
+            judge_calls: HashMap::new(),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::super::llm::memory::Memory::new(),
             )),

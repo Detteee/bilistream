@@ -5858,6 +5858,52 @@ html.light-theme .analytics {
   }
 }
 
+/* 接话判定：地址、滑杆、密钥跨两列，窄屏收成一列。 */
+#view-notify .notify-llm-decide-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+  margin-top: var(--sp-3);
+}
+
+#view-notify .notify-llm-decide-wide {
+  grid-column: 1 / -1;
+}
+
+#view-notify .notify-llm-decide-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-llm-decide-label-row > label {
+  color: var(--text-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+
+#view-notify .notify-llm-decide-key-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+#view-notify .notify-llm-decide-key-row > input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+@media (max-width: 700px) {
+  #view-notify .notify-llm-decide-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-decide-wide {
+    grid-column: auto;
+  }
+}
+
 /* 群助手内部已有的小卡片稍微换底，和白色 section 卡分层。 */
 #view-notify .notify-llm-provider-card,
 #view-notify .notify-llm-memory-group,

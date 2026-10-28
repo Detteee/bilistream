@@ -58,6 +58,7 @@ pub struct SettingsSnapshot {
     /// The search backend's key from the same revision. Empty means "none",
     /// which is exactly right for the backends that do not take one.
     pub llm_search_key: Zeroizing<String>,
+    pub llm_decide_key: Zeroizing<String>,
     pub openid: OpenidState,
     pub credentials: super::credentials::CredentialsMeta,
     pub watch: super::watch_sync::WatchMeta,
@@ -71,11 +72,13 @@ pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
     let sealed = SecretDocState::from_doc(secrets.clone())?;
     let llm_providers = with_ids(sealed.llm);
     let llm_search_key = sealed.search;
+    let llm_decide_key = sealed.decide;
     Ok(SettingsSnapshot {
         config: parse_config(records.remove(CONFIG_RECORD))?,
         secret: parse_secret(secrets)?,
         llm_providers,
         llm_search_key,
+        llm_decide_key,
         openid: parse_openid(records.remove(OPENID_RECORD))?,
         credentials: super::credentials::parse_meta(
             records.remove(super::credentials::CREDENTIALS_RECORD),
@@ -149,6 +152,9 @@ struct LlmSecrets {
     /// The search backend's key, when the operator chose one that needs it.
     #[serde(default)]
     search: String,
+    /// The decision model's key: one more credential, sealed like the rest.
+    #[serde(default)]
+    decide: String,
 }
 
 /// One provider's address and key, paired with [`crate::notify::config`]'s
@@ -824,6 +830,7 @@ struct SecretDocState {
     qq: Option<AppSecret>,
     llm: Vec<LlmProvider>,
     search: Zeroizing<String>,
+    decide: Zeroizing<String>,
 }
 
 impl SecretDocState {
@@ -837,6 +844,7 @@ impl SecretDocState {
             qq: (!parsed.qq.app_secret.is_empty()).then(|| AppSecret::new(&parsed.qq.app_secret)),
             llm: parsed.llm.providers,
             search: Zeroizing::new(parsed.llm.search),
+            decide: Zeroizing::new(parsed.llm.decide),
         })
     }
 
@@ -852,6 +860,7 @@ impl SecretDocState {
             llm: LlmSecrets {
                 providers: self.llm,
                 search: self.search.to_string(),
+                decide: self.decide.to_string(),
             },
         };
         let value = serde_json::to_value(&doc).map_err(|_| io::Error::other("通知密钥无法保存"))?;
@@ -946,6 +955,46 @@ pub fn load_llm_search_key(store: &Store) -> io::Result<(Zeroizing<String>, Opti
     let doc = store.read(SECRETS_RECORD)?;
     let revision = doc.as_ref().map(|doc| doc.revision);
     Ok((SecretDocState::from_doc(doc)?.search, revision))
+}
+
+/// The decision model's key, if one was saved.
+pub fn load_llm_decide_key(store: &Store) -> io::Result<(Zeroizing<String>, Option<u64>)> {
+    let doc = store.read(SECRETS_RECORD)?;
+    let revision = doc.as_ref().map(|doc| doc.revision);
+    Ok((SecretDocState::from_doc(doc)?.decide, revision))
+}
+
+/// Save the decision settings and, when the caller gave one, its key — in one
+/// transaction so the switch and the credential cannot disagree.
+pub fn save_llm_decide(
+    store: &Store,
+    cfg: &NotifyConfig,
+    expected_config: Option<u64>,
+    key: Option<&str>,
+    expected_secret: Option<u64>,
+) -> io::Result<SavedRevisions> {
+    let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
+    let key = key.map(str::to_string);
+    store.transaction(move |tx| {
+        let config = match expected_config {
+            Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
+            None => tx.write(CONFIG_RECORD, value.clone())?,
+        };
+        let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+        if let Some(key) = key.as_deref() {
+            state.decide = Zeroizing::new(key.trim().to_string());
+        }
+        let secret = state.into_value()?;
+        let secret = match expected_secret {
+            Some(expected) => cas(tx, "secret", SECRETS_RECORD, expected, secret)?,
+            None => tx.write(SECRETS_RECORD, secret)?,
+        };
+        Ok(SavedRevisions {
+            config: Some(config),
+            secret: Some(secret),
+            openid: None,
+        })
+    })
 }
 
 /// Save the search settings and, when the caller gave one, its key — in one

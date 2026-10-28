@@ -206,6 +206,53 @@ pub(crate) fn strip_mentions(raw: &str) -> String {
     out
 }
 
+/// What a human wrote, with the platform's markup turned into words.
+///
+/// Mentions are dropped and a QQ inline emoji becomes `[表情]`: the model should
+/// know a face was sent, but a raw `<faceType=1,faceId=178>` is noise it reads
+/// as text and then tries to answer.
+pub(crate) fn plain_text(raw: &str) -> String {
+    let mentions = strip_mentions(raw);
+    let mut out = String::with_capacity(mentions.len());
+    let mut chars = mentions.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '<' && starts_with(&chars, "faceType") {
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+            }
+            out.push_str(EMOJI_MARKER);
+            continue;
+        }
+        out.push(character);
+    }
+    out.trim().to_string()
+}
+
+/// The marker `plain_text` writes for one QQ face.
+pub(crate) const EMOJI_MARKER: &str = "[表情]";
+
+/// Whether a line is nothing but faces and whitespace.
+///
+/// Such a line is a sticker, not a sentence: it gets the same treatment as a
+/// picture with no caption, and never a "say that again".
+pub(crate) fn emoji_only(text: &str) -> bool {
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while let Some(tail) = rest.strip_prefix(EMOJI_MARKER) {
+        rest = tail.trim_start();
+    }
+    rest.is_empty()
+}
+
+fn starts_with<'a>(chars: &std::iter::Peekable<std::str::Chars<'a>>, word: &str) -> bool {
+    let mut probe = chars.clone();
+    word.chars().all(|want| probe.next() == Some(want))
+}
+
 fn looks_like_host(token: &str) -> bool {
     let token = token.trim_end_matches('.');
     let labels: Vec<&str> = token.split('.').collect();

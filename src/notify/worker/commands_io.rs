@@ -332,6 +332,24 @@ impl Worker {
                     at,
                 );
             }
+            GatewayEvent::Judged {
+                openid,
+                msg_id,
+                author,
+                content,
+                attachment,
+                at,
+            } => {
+                self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                self.answer_group_judged(
+                    &openid,
+                    &msg_id,
+                    &content,
+                    attachment.as_ref(),
+                    author.as_deref(),
+                    at,
+                );
+            }
             GatewayEvent::FriendAdd {
                 openid,
                 event_id,

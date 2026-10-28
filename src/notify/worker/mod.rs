@@ -76,6 +76,9 @@ const GROUP_QUERY_PER_HOUR: u32 = 20;
 /// The assistant's own @ budget. Same floor as 查询 and the same hourly cap:
 /// a group that talks a lot must not spend more than it would on queries.
 const LLM_AT_MIN_SECS: u64 = 3;
+/// Two judgements of the same group within five seconds is one conversation,
+/// not two questions: the second would only spend quota.
+const JUDGE_MIN_SECS: u64 = 5;
 const LLM_AT_PER_HOUR: u32 = 20;
 /// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
 /// on purpose — a person typing to the bot directly deserves the headroom, and
@@ -374,6 +377,9 @@ pub struct Worker {
     llm_providers: Vec<super::store::LlmProvider>,
     /// The search key, kept next to the provider keys and refreshed with them.
     llm_search_key: zeroize::Zeroizing<String>,
+    llm_decide_key: zeroize::Zeroizing<String>,
+    /// How many lines this group has asked the judge about, per hour.
+    judge_calls: HashMap<String, budget::Budget>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without

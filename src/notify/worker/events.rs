@@ -76,7 +76,7 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
-        let content = super::super::format::strip_mentions(content);
+        let content = super::super::format::plain_text(content);
         match super::super::routing::group(
             &content,
             super::super::routing::Heard {
@@ -424,7 +424,7 @@ impl Worker {
         // member typed instead of an id they never wrote.
         let addressed =
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
-        let content = super::super::format::strip_mentions(content);
+        let content = super::super::format::plain_text(content);
         if addressed {
             let heard = super::super::voice::heard(&content, attachment);
             let heard_at = super::super::routing::Heard {
@@ -468,7 +468,7 @@ impl Worker {
         let bare_picture =
             content.trim().is_empty() && attachment.is_some_and(|attachment| attachment.is_image());
         let wake = &self.cfg.llm.wake;
-        let trigger = {
+        let judged = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
             let heard = super::super::routing::Heard {
                 at: false,
@@ -497,17 +497,168 @@ impl Worker {
                 }
                 other => other,
             };
+            // `None` means every cheap door stayed shut: the judge gets to look
+            // at that one. Handing the decision out of this block keeps the
+            // memory lock free, and asking the judge outside the event loop
+            // keeps one slow answer from stalling the other groups.
             match decided {
-                super::super::routing::Group::ReplyToBot => super::super::llm::Trigger::ReplyToBot,
-                super::super::routing::Group::NameHit => super::super::llm::Trigger::NameHit,
-                super::super::routing::Group::TopicHit => super::super::llm::Trigger::TopicHit,
-                super::super::routing::Group::Chance => super::super::llm::Trigger::Chance,
-                super::super::routing::Group::Skip if continuing => {
-                    super::super::llm::Trigger::Continue
+                super::super::routing::Group::ReplyToBot => {
+                    Some(super::super::llm::Trigger::ReplyToBot)
                 }
-                _ => return,
+                super::super::routing::Group::NameHit => Some(super::super::llm::Trigger::NameHit),
+                super::super::routing::Group::TopicHit => {
+                    Some(super::super::llm::Trigger::TopicHit)
+                }
+                super::super::routing::Group::Chance => Some(super::super::llm::Trigger::Chance),
+                super::super::routing::Group::Skip if continuing => {
+                    Some(super::super::llm::Trigger::Continue)
+                }
+                _ => None,
             }
         };
+        let Some(trigger) = judged else {
+            self.spawn_judge(openid, msg_id, &content, attachment, author, now);
+            return;
+        };
+        self.answer_group_line(openid, msg_id, &content, attachment, author, trigger, now);
+    }
+
+    /// Ask the decision model about one unaddressed line, off the event loop.
+    ///
+    /// Only the lines every cheap door refused get here. The judgement runs in
+    /// its own task because a four-second timeout would otherwise be paid by
+    /// every other group in the queue; a "yes" comes back as a [`GatewayEvent`]
+    /// in our own queue, so the answer is delivered by the ordinary path and
+    /// not by a second, unreviewed one.
+    fn spawn_judge(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        now: u64,
+    ) {
+        let cfg = &self.cfg.llm.decide;
+        if !cfg.enabled {
+            return;
+        }
+        // A picture with no words is a sticker, and a one-character reply is
+        // usually a laugh: neither is worth a paid lookup.
+        if content.trim().chars().count() < 2 {
+            return;
+        }
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
+            return;
+        };
+        let hourly = super::super::llm::decide::Judge::hourly(cfg);
+        if !self
+            .judge_calls
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now, JUDGE_MIN_SECS, hourly)
+        {
+            tracing::debug!("QQ 群这一小时的接话判定额度已用完");
+            return;
+        }
+        let scope = super::super::llm::memory::Scope::Group(local_id);
+        let situation = {
+            let memory = super::super::llm::memory::lock(&self.llm_memory);
+            let turns = memory.turns(scope, now);
+            let mut recent = Vec::with_capacity(turns.len() * 2);
+            for (user, assistant) in &turns {
+                recent.push(("群友".to_string(), user.clone()));
+                recent.push(("助理".to_string(), assistant.clone()));
+            }
+            super::super::llm::decide::Situation {
+                ours: turns.last().map(|(_, assistant)| assistant.clone()),
+                recent,
+                line: content.to_string(),
+            }
+        };
+        let tx = self.gateway_tx.clone();
+        let openid = openid.to_string();
+        let msg_id = msg_id.to_string();
+        let author = author.map(str::to_string);
+        let attachment = attachment.cloned();
+        tokio::spawn(async move {
+            match judge.ask(&situation).await {
+                Ok(verdict) if verdict.speak => {
+                    tracing::debug!(
+                        probability = verdict.probability,
+                        intent = %verdict.intent,
+                        "接话判定：接"
+                    );
+                    let _ = tx
+                        .send(gateway::GatewayEvent::Judged {
+                            openid,
+                            msg_id,
+                            author,
+                            content: situation.line.clone(),
+                            attachment,
+                            at: now,
+                        })
+                        .await;
+                }
+                Ok(verdict) => tracing::debug!(
+                    probability = verdict.probability,
+                    intent = %verdict.intent,
+                    "接话判定：不接"
+                ),
+                // Fail closed: a judge that cannot answer must not make the
+                // bot chattier than it was before the judge existed.
+                Err(error) => tracing::debug!(code = error.code(), "接话判定失败，按不接处理"),
+            }
+        });
+    }
+
+    /// A line the judge approved. It enters the same tail as every other door,
+    /// so budgets and the reply slot are paid exactly once.
+    pub(super) fn answer_group_judged(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        now: u64,
+    ) {
+        if !self.cfg.enabled || !self.gateway_owner {
+            return;
+        }
+        self.answer_group_line(
+            openid,
+            msg_id,
+            content,
+            attachment,
+            author,
+            super::super::llm::Trigger::Judged,
+            now,
+        );
+    }
+
+    /// The one tail every group line shares, whichever door opened it: the
+    /// relay is ready, the budgets are paid, the job is spawned. Keeping it
+    /// in one place is what stops `@`, a name hit, a follow-up and a judged
+    /// line from drifting apart in what they check.
+    #[allow(clippy::too_many_arguments)]
+    fn answer_group_line(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        trigger: super::super::llm::Trigger,
+        now: u64,
+    ) {
+        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        let scope = super::super::llm::memory::Scope::Group(local_id);
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
         }
@@ -533,7 +684,10 @@ impl Worker {
         // already started with us, so it pays the answered-reply budget rather
         // than the unasked one. Everything else stays on the rare diet: once
         // every 45 s and ten an hour.
-        let allowed = if matches!(trigger, super::super::llm::Trigger::Continue) {
+        let allowed = if matches!(
+            trigger,
+            super::super::llm::Trigger::Continue | super::super::llm::Trigger::Judged
+        ) {
             self.llm_queries
                 .entry(openid.to_string())
                 .or_default()

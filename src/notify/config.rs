@@ -187,6 +187,13 @@ pub struct LlmConfig {
     /// group's chatter leaving the machine is the operator's call, not ours.
     #[serde(default)]
     pub search: LlmSearch,
+    /// The decision model: a small yes/no judge that reads an unaddressed line
+    /// with the room's last few turns and says whether the bot should answer.
+    /// Separate from the reply providers because it returns a probability, not
+    /// prose, and because it is the only place the operator can bound the cost
+    /// of merely looking at a message.
+    #[serde(default)]
+    pub decide: LlmDecide,
     /// When the bot may speak in a group nobody addressed it in.
     ///
     /// The old rule was hard-coded: name hit only. A group where the bot is a
@@ -199,6 +206,7 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            decide: LlmDecide::default(),
             enabled: false,
             episodic: true,
             members: true,
@@ -261,6 +269,59 @@ impl LlmSearch {
         }
     }
 }
+
+/// The decision model (TypeSafe Jev and anything shaped like it): one POST, a
+/// typed answer, no prose. Priced per input token and rate limited per key, so
+/// the settings are a threshold and a ceiling rather than a prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LlmDecide {
+    pub enabled: bool,
+    /// Empty means the vendor's own address.
+    pub endpoint: String,
+    /// Model alias, e.g. `jev-latest`.
+    pub model: String,
+    /// How sure the judge has to be before the bot speaks, in thousandths
+    /// (`700` = 0.70). Integers so the panel slider, the stored file and the
+    /// comparison all agree exactly; floats would drift on the round trip.
+    pub confidence_permille: u16,
+    /// Ceiling per group per hour: every judged line is one request.
+    pub per_hour: u32,
+}
+
+impl Default for LlmDecide {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: String::new(),
+            model: "jev-latest".to_string(),
+            confidence_permille: DEFAULT_DECIDE_CONFIDENCE,
+            per_hour: DEFAULT_DECIDE_PER_HOUR,
+        }
+    }
+}
+
+impl LlmDecide {
+    /// The confidence bar this config actually means, kept inside `0.0..=1.0`
+    /// so a hand-edited file cannot make the bot answer everything.
+    pub fn confidence(&self) -> f32 {
+        f32::from(self.confidence_permille.min(1_000)) / 1_000.0
+    }
+
+    /// How many judged lines one group may cost per hour.
+    pub fn hourly(&self) -> u32 {
+        match self.per_hour {
+            0 => DEFAULT_DECIDE_PER_HOUR,
+            other => other.min(MAX_DECIDE_PER_HOUR),
+        }
+    }
+}
+
+/// One judge call per unaddressed message is the ceiling; sixty an hour is the
+/// default because a busy group sends far more lines than it says anything to
+/// the bot.
+pub const DEFAULT_DECIDE_CONFIDENCE: u16 = 700;
+pub const DEFAULT_DECIDE_PER_HOUR: u32 = 60;
+pub const MAX_DECIDE_PER_HOUR: u32 = 600;
 
 /// One search opens one extra round trip, so the ceiling is about latency and
 /// cost, not about politeness.
@@ -480,6 +541,20 @@ fn default_aliases() -> Vec<String> {
 }
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    let decide = &llm.decide;
+    if decide.model.trim().chars().count() > 64 {
+        return Err("判定模型的名称最多 64 字".to_string());
+    }
+    if decide.confidence_permille > 1_000 {
+        return Err("判定的把握阈值应在 0 到 1000 之间（千分数）".to_string());
+    }
+    if decide.per_hour > MAX_DECIDE_PER_HOUR {
+        return Err(format!("判定每小时最多 {MAX_DECIDE_PER_HOUR} 次"));
+    }
+    let endpoint = decide.endpoint.trim();
+    if !endpoint.is_empty() && !llm_base_url_allowed(endpoint) {
+        return Err("判定模型的地址必须是 https（或本机 http）".to_string());
+    }
     if llm.providers.len() > LLM_MAX_PROVIDERS {
         return Err(format!("最多 {LLM_MAX_PROVIDERS} 个提供商"));
     }

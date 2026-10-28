@@ -1339,3 +1339,55 @@ async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
     assert_eq!(messages[1].1["msg_id"], "g-cont-2");
     assert_eq!(relay.calls(), 2, "接续的话要真的走一次模型");
 }
+
+#[tokio::test]
+async fn a_judged_line_is_answered_through_the_same_door_as_an_at() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在聊今晚的台"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // The judge said yes; from here the line is an ordinary answer, so it must
+    // ride the same reply slot, budget and memory write as an `@`.
+    worker.answer_group_judged(GROUP, "g-judged-1", "你们在聊啥呢", None, None, now);
+
+    let messages = wait_messages(&mock, 1).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].0, GROUP);
+    assert_eq!(messages[0].1["content"], "在聊今晚的台");
+    // A judged line is not a passive reply: nobody asked us anything, so the
+    // answer goes out as an ordinary active message rather than borrowing the
+    // sender's reply slot (that slot count is finite and belongs to the asker).
+    assert_eq!(
+        messages[0].1.get("msg_id"),
+        None,
+        "a judged line is answered actively, not as a passive reply"
+    );
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Group(1), now),
+        vec![("你们在聊啥呢".to_string(), "在聊今晚的台".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn a_judged_line_with_no_relay_key_stays_silent_and_spends_nothing() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker.answer_group_judged(GROUP, "g-judged-2", "你们在聊啥呢", None, None, now);
+    settle().await;
+    assert!(mock.messages().is_empty(), "no key, no relay, no reply");
+}

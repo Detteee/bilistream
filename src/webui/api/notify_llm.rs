@@ -24,8 +24,8 @@
 use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
     config::{
-        llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmModel, LlmSearch, Protocol,
-        SearchBackend, ThinkingFormat, LLM_MAX_PROVIDERS,
+        llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmDecide, LlmModel, LlmSearch,
+        Protocol, SearchBackend, ThinkingFormat, LLM_MAX_PROVIDERS,
     },
     llm::memory,
     store::{self, LlmProvider},
@@ -644,6 +644,137 @@ pub(super) fn search_view(cfg: &LlmSearch, key: &str) -> Value {
         "max_uses": cfg.uses(),
         "key_set": !key.trim().is_empty(),
     })
+}
+
+/// The decision model as the panel sees it. Never the key itself.
+pub(super) fn decide_view(cfg: &LlmDecide, key: &str) -> Value {
+    json!({
+        "enabled": cfg.enabled,
+        "endpoint": cfg.endpoint,
+        "model": cfg.model,
+        "confidence_permille": cfg.confidence().mul_add(1_000.0, 0.0).round() as u16,
+        "per_hour": cfg.hourly(),
+        "key_set": !key.trim().is_empty(),
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DecideUpdate {
+    #[serde(default)]
+    pub(crate) expected_revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) expected_secret_revision: Option<u64>,
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) endpoint: String,
+    #[serde(default)]
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) confidence_permille: u16,
+    #[serde(default)]
+    pub(crate) per_hour: u32,
+    #[serde(default)]
+    pub(crate) api_key: Option<String>,
+}
+
+impl DecideUpdate {
+    /// Drop the typed key the moment it is no longer needed.
+    pub(crate) fn wipe(&mut self) {
+        if let Some(key) = self.api_key.as_mut() {
+            key.clear();
+        }
+    }
+}
+
+/// `PUT /api/notify/llm/decide`.
+pub(crate) async fn update_llm_decide(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let mut update: DecideUpdate = match serde_json::from_slice(&body) {
+        Ok(update) => update,
+        Err(_) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                Some(json!({ "code": "invalid_field", "field": "llm.decide" })),
+                "判定设置里有不认识的值",
+            )
+        }
+    };
+    if !mutation_allowed(&auth, &headers, generation) {
+        update.wipe();
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => {
+            update.wipe();
+            return reply(io_status(&error), None, error.to_string());
+        }
+    };
+    match apply_decide(&store, &mut update) {
+        Ok(view) => reply(StatusCode::OK, Some(view), ""),
+        Err(RelayError::Refused(refusal)) => super::refused(refusal),
+        Err(RelayError::Status(status, message)) => reply(status, None, message),
+        Err(RelayError::Invalid(field, message)) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({ "code": "invalid_field", "field": field })),
+            message,
+        ),
+    }
+}
+
+fn apply_decide(
+    store: &crate::storage::Store,
+    update: &mut DecideUpdate,
+) -> Result<Value, RelayError> {
+    let mut cfg = load_config(store)?;
+    cfg.llm.decide = LlmDecide {
+        enabled: update.enabled,
+        endpoint: update.endpoint.trim().to_string(),
+        model: update.model.trim().to_string(),
+        confidence_permille: update.confidence_permille,
+        per_hour: update.per_hour,
+    };
+    if let Err(message) = crate::notify::config::validate(&cfg) {
+        update.wipe();
+        return Err(RelayError::Invalid("llm.decide", message));
+    }
+    let key = update.api_key.take();
+    update.wipe();
+    let saved = store::save_llm_decide(
+        store,
+        &cfg,
+        update.expected_revision,
+        key.as_deref(),
+        update.expected_secret_revision,
+    );
+    drop(key);
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            return Err(match store::revision_conflict(&error) {
+                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
+                None => RelayError::Status(io_status(&error), error.to_string()),
+            })
+        }
+    };
+    let landed = load_config(store)?;
+    let (landed_key, _) = store::load_llm_decide_key(store)
+        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
+    if landed.llm.decide != cfg.llm.decide {
+        return Err(RelayError::Refused(Refusal::revision_conflict(
+            saved.config.unwrap_or(0),
+        )));
+    }
+    Ok(json!({
+        "revision": saved.config.unwrap_or(0),
+        "secret_revision": saved.secret.unwrap_or(0),
+        "decide": decide_view(&landed.llm.decide, &landed_key),
+    }))
 }
 
 /// `PUT /api/notify/llm/search`.

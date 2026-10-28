@@ -2983,6 +2983,53 @@
                 </div>
               </section>
 
+              <section class="notify-section" aria-labelledby="notify-llm-decide-title">
+                <h3 class="subsection-title" id="notify-llm-decide-title"><span>接话判定</span></h3>
+                <p class="settings-help-text">关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。</p>
+                <label class="notify-llm-check-row" for="notify-llm-decide-enabled">
+                  <input type="checkbox" id="notify-llm-decide-enabled">
+                  <span>用判定模型决定要不要接话</span>
+                </label>
+                <div class="notify-llm-decide-grid">
+                  <div class="control-group notify-llm-decide-wide">
+                    <label for="notify-llm-decide-endpoint">判定服务地址</label>
+                    <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.typesafe.ai/v1/systemone" autocomplete="off" spellcheck="false">
+                    <small class="settings-help-text">留空用默认地址；自建或代理填这里，必须是 https。</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-llm-decide-model">判定模型</label>
+                    <input type="text" id="notify-llm-decide-model" value="jev-latest" autocomplete="off" spellcheck="false">
+                    <small class="settings-help-text">留空按 jev-latest 处理，最多 64 字。</small>
+                  </div>
+                  <div class="control-group">
+                    <label for="notify-llm-decide-per-hour">每小时最多问几次</label>
+                    <input type="number" id="notify-llm-decide-per-hour" min="1" max="600" step="1" value="60">
+                    <small class="settings-help-text">每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。</small>
+                  </div>
+                  <div class="control-group notify-llm-decide-wide">
+                    <div class="notify-llm-decide-label-row">
+                      <label for="notify-llm-decide-threshold">把握阈值</label>
+                      <span class="cluster-badge" id="notify-llm-decide-threshold-value" role="status">70%</span>
+                    </div>
+                    <input type="range" id="notify-llm-decide-threshold" min="0" max="100" step="1" value="70">
+                    <small class="settings-help-text">把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。</small>
+                  </div>
+                  <div class="control-group notify-llm-decide-wide">
+                    <label for="notify-llm-decide-key">判定服务密钥</label>
+                    <div class="notify-llm-decide-key-row">
+                      <input type="password" id="notify-llm-decide-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
+                      <span class="cluster-badge" id="notify-llm-decide-key-state" role="status">未配置</span>
+                    </div>
+                    <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。留空=保留，输入后清空再保存=清除。</small>
+                  </div>
+                </div>
+                <div class="notify-llm-actions">
+                  <button type="button" class="btn-primary compact-btn" id="notify-llm-decide-save">保存判定设置</button>
+                  <p class="settings-help-text" id="notify-llm-decide-result" role="status" aria-live="polite"></p>
+                </div>
+                <small class="settings-help-text is-invalid" id="notify-llm-decide-error" role="alert" hidden></small>
+              </section>
+
               <section class="notify-section" aria-labelledby="notify-llm-search-title">
                 <h3 class="subsection-title" id="notify-llm-search-title"><span>联网搜索</span></h3>
                 <p class="settings-help-text">开启后，助手把拿不准的名字（频道、主播、梗）的<strong>问题本身</strong>发给搜索服务；免 Key 的服务偶尔会拒绝机房 IP，失败时它会照常回答，只是查不到。</p>

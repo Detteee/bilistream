@@ -18,6 +18,7 @@
 
 pub(crate) mod comment;
 pub(crate) mod complete;
+pub(crate) mod decide;
 pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod picture;
@@ -330,6 +331,9 @@ pub(crate) enum Trigger {
     /// It lands right after our own line with nobody else in between, so it is
     /// plainly the other half of the same exchange (`可爱`, `再发`).
     Continue,
+    /// The decision model read an unaddressed line and said it is worth an
+    /// answer. The judge is the only door that can open on its own say-so.
+    Judged,
 }
 
 impl Trigger {

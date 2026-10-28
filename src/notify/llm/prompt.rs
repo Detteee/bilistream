@@ -13,7 +13,7 @@
 //! but cannot invalidate the prefix.
 
 use super::{retain_ends, Message, Picture};
-use crate::notify::format::{clip, delink};
+use crate::notify::format::{clip, delink, emoji_only};
 
 /// The shipped card, compiled in so a fresh install needs no file on disk.
 ///
@@ -66,7 +66,7 @@ const OVERLAY_TAIL: &str = "\
 18. 数字写成阿拉伯数字：6742、1000 多、3 点；不要写成「七千二百」「一千多」这种书面说法，也不要为了好听把数字改成约数。数字照摘要抄，没把握就别报具体数，更不要在回答里「…不对，是…」地自我更正。分区照摘要里的「分区：」说，别自己改判。
 19. 不阴阳怪气、不挖苦：不拿群友、主播或节目开涮，不用反话噎人，不带脏字，不追着骂。觉得好笑就直接说好笑，觉得一般就说一般；对方认真或听得出不高兴时，正经回答。
 20. 有人随消息发图（含表情包）时你会真的收到那张图，但它是用来**看懂对方在说什么**的，不是让你交一份画面报告：不要主动把画面逐项描述一遍，不要用「这张是…」「这图里是…」这类开头。只有对方直接问图里是什么、或者图本身就是要聊的话题，才简短说要点。**只有图、没有字的时候**：就像群里有人甩了张图，你扫一眼随口接一句，一两句就停，不要解说画面、不要分析它在讲什么、不要猜出处。你收到的是静帧，不是视频。没收到就直说「图没传过来」，别说「我从来不能看图」。
-21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。";
+21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。\n22. 没看懂、拿不准对方在说什么的时候，不要让人「再说一遍」，也不要念一遍你猜的字：随手接一句、岔开，或者问一个具体的短问题（「哪个台？」）。群聊里没人喜欢被要求复述。";
 
 /// The platform rules, with rule 2 phrased for whether a search tool is
 /// actually offered this turn.
@@ -299,6 +299,16 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> String {
     if let Some(picture) = ctx.picture {
         let bare = user.trim().is_empty();
         wrote |= line(&mut out, "【本轮】", picture.line(bare));
+    } else if emoji_only(user) {
+        // A sticker with no caption arrives as `[表情]` and nothing else. The
+        // model used to read that as a sentence it failed to parse and asked
+        // people to repeat themselves; say what it actually is.
+        wrote |= line(
+            &mut out,
+            "【本轮】",
+            "对方只发了一个表情，一个字都没打：顺着这个表情接一句，或者也回一个表情；\
+             别问「你再说一遍」，也别解说这个表情是什么意思。",
+        );
     }
     if !wrote {
         out.push_str("（这一轮没有额外的参考材料。）\n");

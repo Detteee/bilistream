@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 
@@ -60,6 +60,9 @@ export function createLlmPanel({ onReload } = {}) {
     busy: false,
     dirty: false,
     searchBusy: false,
+    decideBusy: false,
+    decideKeyTouched: false,
+    decideThresholdTouched: false,
     picker: {
       open: false,
       token: 0,
@@ -543,6 +546,63 @@ async function saveSearch() {
     screen.renderSearchControls(next, state.view, { busy: false });
     showError(next.searchError, searchErrorMessage(error));
     refreshSearchDirty();
+  }
+}
+
+function readDecideForm() {
+  const els = elements();
+  const form = {};
+  if (els.decideEnabled) form.enabled = els.decideEnabled.checked === true;
+  if (els.decideEndpoint) form.endpoint = els.decideEndpoint.value;
+  if (els.decideModel) form.model = els.decideModel.value;
+  // 滑杆只有 0–100 的精度；没碰过就不送，避免把 83.5% 这样的旧值抹成 84%。
+  if (state.decideThresholdTouched && els.decideThreshold) form.threshold = els.decideThreshold.value;
+  if (els.decidePerHour) form.perHour = els.decidePerHour.value;
+  // 密钥只写不读：没碰过就不带字段；碰过则以当前输入为准（空串 = 清空）。
+  if (state.decideKeyTouched) form.apiKey = els.decideKey?.value ?? '';
+  return form;
+}
+
+function refreshDecideDirty() {
+  const els = elements();
+  screen.renderDecideThreshold(els);
+  screen.renderDecideDirty(els, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
+  hideError(els.decideError);
+}
+
+async function saveDecide() {
+  if (state.decideBusy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.decideError);
+  state.decideBusy = true;
+  screen.renderDecideControls(els, state.view, { busy: true });
+  setText(els.decideResult, '正在保存判定设置…');
+  try {
+    const saved = decideFromResponse(await putJson(LLM_DECIDE_PATH, decidePatch(state.view, readDecideForm())));
+    if (!saved) throw new Error('保存未返回判定设置。');
+    state.view = {
+      ...state.view,
+      decide: saved.decide,
+      revision: saved.revision ?? state.view.revision,
+      secretRevision: saved.secretRevision ?? state.view.secretRevision,
+    };
+    state.decideBusy = false;
+    state.decideKeyTouched = false;
+    state.decideThresholdTouched = false;
+    const next = elements();
+    screen.renderDecideInto(document, next, state.view, { busy: false, dirty: false });
+    // renderDecideInto 会清空 result，先重画再写「已保存」。
+    setText(next.decideResult, '已保存');
+    showNotification('判定设置已保存', 'success');
+  } catch (error) {
+    // 409 时先刷新到服务器的新版本，再显示冲突提示；刷新会重置 touched。
+    if (isConflict(error)) await reloadPanel();
+    state.decideBusy = false;
+    const next = elements();
+    screen.renderDecideControls(next, state.view, { busy: false });
+    screen.renderDecideDirty(next, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
+    setText(next.decideResult, '');
+    showError(next.decideError, decideErrorMessage(error));
   }
 }
 
@@ -1081,6 +1141,20 @@ function wire() {
   els.searchKey?.addEventListener('input', refreshSearchDirty);
   els.searchClear?.addEventListener('change', refreshSearchDirty);
   els.searchSave?.addEventListener('click', saveSearch);
+  // 判定设置单独保存；滑杆 input 时同步百分比，密钥输入才算碰过。
+  els.decideEnabled?.addEventListener('change', refreshDecideDirty);
+  els.decideEndpoint?.addEventListener('input', refreshDecideDirty);
+  els.decideModel?.addEventListener('input', refreshDecideDirty);
+  els.decideThreshold?.addEventListener('input', () => {
+    state.decideThresholdTouched = true;
+    refreshDecideDirty();
+  });
+  els.decidePerHour?.addEventListener('input', refreshDecideDirty);
+  els.decideKey?.addEventListener('input', () => {
+    state.decideKeyTouched = true;
+    refreshDecideDirty();
+  });
+  els.decideSave?.addEventListener('click', saveDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
   els.providerAdd?.addEventListener('click', beginProviderAdd);
   els.memoryClear?.addEventListener('click', () => deleteMemory(null));
@@ -1136,6 +1210,9 @@ function wire() {
     state.view = llmView(data);
     state.dirty = false;
     state.searchBusy = false;
+    state.decideBusy = false;
+    state.decideKeyTouched = false;
+    state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
     const marker = document.getElementById(IDS.configDirty);
     if (marker) marker.hidden = true;

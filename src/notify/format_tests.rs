@@ -575,3 +575,25 @@ fn mention_markup_never_reaches_the_model() {
     assert_eq!(strip_mentions("a < b > c"), "a < b > c");
     assert_eq!(strip_mentions("<@!unterminated"), "");
 }
+
+#[test]
+fn a_qq_face_becomes_a_marker_instead_of_markup() {
+    assert_eq!(plain_text("<faceType=1,faceId=178>"), EMOJI_MARKER);
+    assert_eq!(
+        plain_text("<@!123> <faceType=1,faceId=5> 在吗"),
+        "[表情] 在吗"
+    );
+    // A stray `<` that is not markup survives: it is someone's text.
+    assert_eq!(plain_text("a < b"), "a < b");
+}
+
+#[test]
+fn only_faces_counts_as_a_sticker() {
+    assert!(emoji_only(EMOJI_MARKER));
+    assert!(emoji_only("[表情] [表情]"));
+    assert!(emoji_only("  [表情]  "));
+    assert!(!emoji_only("[表情] 在吗"));
+    assert!(!emoji_only("在吗"));
+    assert!(!emoji_only(""));
+    assert!(!emoji_only("[表情包]"));
+}

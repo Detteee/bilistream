@@ -1,0 +1,474 @@
+// 接话判定：纯函数、渲染、三态密钥、脏标记、错误映射与页面骨架。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+// dom.js / dialog.js 在模块加载时就挂 document 监听，所以先给个空壳再动态 import。
+if (!globalThis.document) globalThis.document = { addEventListener() {} };
+
+const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
+const {
+  IDS,
+  LLM_DECIDE_PATH,
+  clampDecideConfidence,
+  clampDecidePerHour,
+  decideDirty,
+  decideErrorMessage,
+  decideFromResponse,
+  decideFromView,
+  decidePatch,
+  decidePercent,
+  llmElements,
+  llmView,
+  normalizeDecide,
+} = await import('../src/js/notify-llm-view.js');
+
+// ---------- 够用的假 DOM（仓库测试的惯例：每个测试文件自带一份） ----------
+
+class FakeElement {
+  constructor(tagName) {
+    this.tagName = String(tagName).toUpperCase();
+    this.children = [];
+    this.listeners = new Map();
+    this.dataset = {};
+    this.attributes = {};
+    this.className = '';
+    this.id = '';
+    this.value = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.selected = false;
+    this.checked = false;
+    this.files = null;
+    this.type = '';
+    this.title = '';
+    this.placeholder = '';
+    this._text = '';
+  }
+
+  set textContent(value) { this._text = String(value ?? ''); this.children = []; }
+  get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+
+  get firstChild() { return this.children[0] || null; }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      if (typeof node === 'string') { this._text += node; continue; }
+      if (node) this.children.push(node);
+    }
+  }
+
+  appendChild(node) { this.children.push(node); return node; }
+
+  replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
+
+  remove() {
+    const parent = this.parentNode;
+    if (parent) parent.children = parent.children.filter(child => child !== this);
+  }
+
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name]; }
+  removeAttribute(name) { delete this.attributes[name]; }
+
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  removeEventListener(type) { this.listeners.delete(type); }
+  dispatch(type) { return this.listeners.get(type)?.(); }
+  click() { return this.dispatch('click'); }
+  focus() {}
+  select() {}
+  closest(selector) {
+    if (selector.startsWith('.') && this.className.split(/\s+/).includes(selector.slice(1))) return this;
+    return this.parentNode?.closest?.(selector) || null;
+  }
+}
+
+function makeDocument() {
+  const nodes = new Map();
+  const doc = {
+    body: new FakeElement('body'),
+    createElement: tag => new FakeElement(tag),
+    createTextNode: text => Object.assign(new FakeElement('#text'), { _text: String(text) }),
+    getElementById: id => nodes.get(id) || null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  for (const id of Object.values(IDS)) {
+    if (!id) continue;
+    const element = new FakeElement('div');
+    element.id = id;
+    element.parentNode = doc.body;
+    nodes.set(id, element);
+  }
+  doc.body.closest = () => null;
+  return doc;
+}
+
+function jsonResponse(status, payload) {
+  return { status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(payload) };
+}
+
+// ---------- 数据与面板 ----------
+
+const DECIDE = {
+  enabled: true,
+  endpoint: 'https://judge.example/v1',
+  model: 'judge-1',
+  confidence_permille: 835,
+  per_hour: 42,
+  key_set: true,
+};
+
+function notifyData(decide = DECIDE) {
+  const { key_set, ...snapshot } = decide;
+  return {
+    revision: 11,
+    secret_revision: 4,
+    // 真实 GET 的 config 快照没有 key_set，回读视图 llm.decide 才有。
+    config: { llm: { enabled: true, decide: snapshot } },
+    llm: { decide },
+  };
+}
+
+function decideResponse(body, previous) {
+  return {
+    enabled: body.enabled,
+    endpoint: body.endpoint,
+    model: body.model,
+    confidence_permille: body.confidence_permille,
+    per_hour: body.per_hour,
+    key_set: body.api_key === undefined ? previous.key_set : body.api_key.trim() !== '',
+  };
+}
+
+async function withPanel(decide, run, options = {}) {
+  const doc = makeDocument();
+  const previousDocument = globalThis.document;
+  const previousFetch = globalThis.fetch;
+  const previousWindow = globalThis.window;
+  const calls = [];
+  const state = { reloads: 0, decide };
+  globalThis.document = doc;
+  globalThis.window = { confirm: () => true };
+  globalThis.fetch = async (url, request = {}) => {
+    const body = JSON.parse(request.body);
+    calls.push({ url: String(url), body });
+    if (options.respond) return options.respond(body, state.decide);
+    state.decide = decideResponse(body, state.decide);
+    return jsonResponse(200, {
+      success: true,
+      data: { revision: 12, secret_revision: 5, decide: state.decide },
+    });
+  };
+  const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; } });
+  panel.wire();
+  panel.update(notifyData(decide));
+  try {
+    await run({ doc, panel, els: llmElements(doc), calls, state });
+  } finally {
+    globalThis.document = previousDocument;
+    globalThis.fetch = previousFetch;
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+}
+
+// ---------- 纯函数 ----------
+
+test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () => {
+  assert.deepEqual(normalizeDecide(null), {
+    enabled: false,
+    endpoint: '',
+    model: 'jev-latest',
+    confidence_permille: 700,
+    per_hour: 60,
+    key_set: false,
+  });
+  assert.deepEqual(normalizeDecide({
+    enabled: 'yes',
+    endpoint: '  ',
+    model: '  ',
+    confidence_permille: 1234,
+    per_hour: 0,
+    key_set: 1,
+  }), {
+    enabled: false,
+    endpoint: '',
+    model: '',
+    confidence_permille: 1000,
+    per_hour: 1,
+    key_set: false,
+  });
+  assert.equal(clampDecideConfidence(''), 700);
+  assert.equal(clampDecideConfidence(Number.NaN), 700);
+  assert.equal(clampDecideConfidence(-10), 0);
+  assert.equal(clampDecideConfidence(900.4), 900);
+  assert.equal(clampDecidePerHour(''), 60);
+  assert.equal(clampDecidePerHour(999), 600);
+  assert.equal(clampDecidePerHour(-1), 1);
+});
+
+test('decideFromView：回读视图优先，config 快照只作回落', () => {
+  const fromView = decideFromView({
+    config: { llm: { decide: { ...DECIDE, key_set: false } } },
+    llm: { decide: DECIDE },
+  });
+  assert.equal(fromView.key_set, true, 'llm.decide 带 key_set，不能被 config 快照盖掉');
+  assert.equal(fromView.confidence_permille, 835);
+
+  const fromSnapshot = decideFromView({ config: { llm: { decide: DECIDE } } });
+  assert.equal(fromSnapshot.model, 'judge-1');
+  assert.equal(llmView(notifyData()).decide.key_set, true);
+});
+
+test('decideFromResponse：取 data.decide 与 revision，没有回读就返回 null', () => {
+  const saved = decideFromResponse({
+    success: true,
+    data: { revision: 12, secret_revision: 5, decide: DECIDE },
+  });
+  assert.equal(saved.decide.model, 'judge-1');
+  assert.equal(saved.decide.key_set, true);
+  assert.equal(saved.revision, 12);
+  assert.equal(saved.secretRevision, 5);
+  assert.equal(decideFromResponse({ data: { decide: null } }), null);
+  assert.equal(decideFromResponse(null), null);
+});
+
+test('decidePercent：0–1000 千分数映射到 0–100 百分比并夹紧', () => {
+  assert.equal(decidePercent(0), 0);
+  assert.equal(decidePercent(700), 70);
+  assert.equal(decidePercent(835), 84);
+  assert.equal(decidePercent(1000), 100);
+  assert.equal(decidePercent(1234), 100);
+  assert.equal(decidePercent(-1), 0);
+});
+
+test('decidePatch：revision、阈值边界与密钥三态', () => {
+  const view = { revision: 7, secretRevision: 2, decide: normalizeDecide({}) };
+  assert.deepEqual(decidePatch(view, {
+    enabled: true,
+    endpoint: ' https://judge.example/v1 ',
+    model: ' judge-1 ',
+    threshold: '0',
+    perHour: '999',
+  }), {
+    expected_revision: 7,
+    expected_secret_revision: 2,
+    enabled: true,
+    endpoint: 'https://judge.example/v1',
+    model: 'judge-1',
+    confidence_permille: 0,
+    per_hour: 600,
+  }, '阈值 0 与频率上限都要夹住');
+
+  assert.equal(decidePatch(view, { threshold: '100' }).confidence_permille, 1000);
+  assert.equal(decidePatch(view, { confidencePermille: 1234 }).confidence_permille, 1000);
+  assert.equal(decidePatch(view, { confidencePermille: -1 }).confidence_permille, 0);
+
+  assert.equal('api_key' in decidePatch(view, {}), false, '没碰密钥就不发字段');
+  assert.equal(decidePatch(view, { apiKey: '  ' }).api_key, '', '碰过但留空 = 清除');
+  assert.equal(decidePatch(view, { apiKey: ' sk-1 ' }).api_key, 'sk-1');
+  assert.equal(decidePatch(view, { clearKey: true }).api_key, '');
+
+  const legacy = decidePatch({ revision: 7, secretRevision: null }, {});
+  assert.equal('expected_secret_revision' in legacy, false, '旧视图没有 secret_revision 时不发');
+});
+
+test('decideDirty：只认真改过的字段，密钥碰过才算脏', () => {
+  const saved = { ...DECIDE, confidence_permille: 835 };
+  const same = {
+    enabled: true,
+    endpoint: ' https://judge.example/v1 ',
+    model: 'judge-1',
+    threshold: '84',
+    perHour: '42',
+  };
+  assert.equal(decideDirty(saved, same), false, '空白和百分比取整不应误报');
+  assert.equal(decideDirty(saved, { ...same, threshold: '85' }), true);
+  assert.equal(decideDirty(saved, { ...same, enabled: false }), true);
+  assert.equal(decideDirty(saved, { ...same, endpoint: 'https://other.example' }), true);
+  assert.equal(decideDirty(saved, { ...same, model: 'other' }), true);
+  assert.equal(decideDirty(saved, { ...same, perHour: '43' }), true);
+  assert.equal(decideDirty(saved, {}), false, '全空表单回落到已保存值');
+  assert.equal(decideDirty(saved, {}, true), true, '密钥输入框碰过就标脏');
+  assert.equal(decideDirty(saved, { apiKey: '' }), true);
+  assert.equal(decideDirty(saved, { clearKey: true }), true);
+});
+
+test('decideErrorMessage：409 建议刷新，400 带 data.field', () => {
+  assert.equal(
+    decideErrorMessage({ status: 409, body: { data: { code: 'revision_conflict', current_revision: 99 } } }),
+    '判定设置已被其他页面改过（服务器版本 99），刷新后再保存。',
+  );
+  assert.equal(
+    decideErrorMessage({ status: 400, body: { message: '判定地址不合法', data: { code: 'invalid_field', field: 'llm.decide' } } }),
+    '判定地址不合法（llm.decide）',
+  );
+  assert.equal(decideErrorMessage({ body: { message: '服务器说不行' } }), '服务器说不行');
+  assert.equal(decideErrorMessage({ message: '网络断了' }), '网络断了');
+  assert.equal(decideErrorMessage({}), '保存失败，稍后再试。');
+});
+
+// ---------- 渲染与保存 ----------
+
+test('渲染：百分比、密钥状态与控件值都来自回读视图', async () => {
+  await withPanel(DECIDE, async ({ els }) => {
+    assert.equal(els.decideEnabled.checked, true);
+    assert.equal(els.decideEndpoint.value, 'https://judge.example/v1');
+    assert.equal(els.decideModel.value, 'judge-1');
+    assert.equal(els.decideThreshold.value, '84', '835‰ 显示为 84%');
+    assert.equal(els.decideThresholdValue.textContent, '84%');
+    assert.equal(els.decidePerHour.value, '42');
+    assert.equal(els.decideKey.value, '', '密钥从不回显');
+    assert.equal(els.decideKeyState.textContent, '已配置');
+    assert.match(els.decideKeyState.className, /is-active/);
+    assert.equal(els.decideSave.disabled, false);
+    assert.equal(els.decideResult.textContent, '');
+    assert.equal(els.decideError.hidden, true);
+  });
+});
+
+test('渲染：config 快照没有 key_set 时显示未配置，阈值 0/1000 显示 0%/100%', async () => {
+  const doc = makeDocument();
+  const previous = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const panel = createLlmPanel({ onReload: async () => {} });
+    panel.wire();
+    panel.update({
+      revision: 3,
+      config: { llm: { enabled: true, decide: { ...DECIDE, confidence_permille: 1000, key_set: false } } },
+    });
+    const els = llmElements(doc);
+    assert.equal(els.decideThreshold.value, '100');
+    assert.equal(els.decideThresholdValue.textContent, '100%');
+    assert.equal(els.decideKeyState.textContent, '未配置');
+    assert.equal(els.decideKeyState.className, 'cluster-badge');
+
+    panel.update({
+      revision: 4,
+      config: { llm: { enabled: true, decide: { ...DECIDE, confidence_permille: 0 } } },
+    });
+    assert.equal(els.decideThreshold.value, '0');
+    assert.equal(els.decideThresholdValue.textContent, '0%');
+  } finally {
+    globalThis.document = previous;
+  }
+});
+
+test('保存：改动标脏，滑杆实时更新，PUT body 带齐字段并回读', async () => {
+  await withPanel(DECIDE, async ({ panel, els, calls }) => {
+    els.decideThreshold.value = '90';
+    els.decideThreshold.dispatch('input');
+    assert.equal(els.decideThresholdValue.textContent, '90%');
+    assert.equal(els.decideResult.textContent, '有未保存的改动');
+
+    els.decideEndpoint.value = 'https://judge.example/v2';
+    els.decideEndpoint.dispatch('input');
+    els.decideKey.value = ' sk-1 ';
+    els.decideKey.dispatch('input');
+
+    await els.decideSave.click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, LLM_DECIDE_PATH);
+    assert.deepEqual(calls[0].body, {
+      expected_revision: 11,
+      expected_secret_revision: 4,
+      enabled: true,
+      endpoint: 'https://judge.example/v2',
+      model: 'judge-1',
+      confidence_permille: 900,
+      per_hour: 42,
+      api_key: 'sk-1',
+    });
+
+    assert.equal(els.decideResult.textContent, '已保存');
+    assert.equal(els.decideError.hidden, true);
+    assert.equal(panel.state.view.revision, 12);
+    assert.equal(panel.state.view.secretRevision, 5);
+    assert.equal(panel.state.view.decide.endpoint, 'https://judge.example/v2');
+    assert.equal(panel.state.view.decide.key_set, true);
+    assert.equal(els.decideKey.value, '', '保存后输入框清空');
+  });
+});
+
+test('保存：没碰密钥不带 api_key，碰过再清空就送空串', async () => {
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    els.decideEndpoint.value = 'https://judge.example/v2';
+    els.decideEndpoint.dispatch('input');
+    await els.decideSave.click();
+    assert.equal('api_key' in calls[0].body, false);
+  });
+
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    els.decideKey.value = 'x';
+    els.decideKey.dispatch('input');
+    els.decideKey.value = '';
+    els.decideKey.dispatch('input');
+    await els.decideSave.click();
+    assert.equal(calls[0].body.api_key, '');
+  });
+});
+
+test('保存：400 显示后端中文提示，409 显示冲突并触发重新读取', async () => {
+  await withPanel(DECIDE, async ({ els, state }) => {
+    await els.decideSave.click();
+    assert.equal(els.decideError.textContent, '判定地址不合法（llm.decide）');
+    assert.equal(els.decideError.hidden, false);
+    assert.equal(els.decideResult.textContent, '');
+    assert.equal(state.reloads, 0);
+  }, {
+    respond: () => jsonResponse(400, {
+      success: false,
+      message: '判定地址不合法',
+      data: { code: 'invalid_field', field: 'llm.decide' },
+    }),
+  });
+
+  await withPanel(DECIDE, async ({ els, state }) => {
+    await els.decideSave.click();
+    assert.match(els.decideError.textContent, /判定设置已被其他页面改过（服务器版本 99）/);
+    assert.match(els.decideError.textContent, /刷新后再保存/);
+    assert.equal(state.reloads, 1, '409 后应重新读取');
+  }, {
+    respond: () => jsonResponse(409, {
+      success: false,
+      data: { code: 'revision_conflict', current_revision: 99 },
+    }),
+  });
+});
+
+// ---------- 页面骨架 ----------
+
+test('接话判定区块位置、id、默认值与关键文案齐全', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  for (const id of [
+    'notify-llm-decide-title', 'notify-llm-decide-enabled', 'notify-llm-decide-endpoint',
+    'notify-llm-decide-model', 'notify-llm-decide-threshold', 'notify-llm-decide-threshold-value',
+    'notify-llm-decide-per-hour', 'notify-llm-decide-key', 'notify-llm-decide-key-state',
+    'notify-llm-decide-save', 'notify-llm-decide-result', 'notify-llm-decide-error',
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
+  }
+
+  assert.match(html, /<span>接话判定<\/span>/);
+  assert.match(html, /用判定模型决定要不要接话/);
+  assert.match(html, /关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。/);
+  assert.match(html, /把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。/);
+  assert.match(html, /每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。/);
+  assert.match(html, /placeholder="https:\/\/api\.typesafe\.ai\/v1\/systemone"/);
+  assert.match(html, /placeholder="留空使用已保存凭据"/);
+  assert.match(html, /id="notify-llm-decide-threshold"[^>]*min="0"[^>]*max="100"[^>]*step="1"/);
+  assert.match(html, /id="notify-llm-decide-per-hour"[^>]*min="1"[^>]*max="600"/);
+  assert.match(html, /id="notify-llm-decide-threshold"[^>]*value="70"/);
+  assert.match(html, /id="notify-llm-decide-per-hour"[^>]*value="60"/);
+  assert.match(html, /id="notify-llm-decide-model"[^>]*value="jev-latest"/);
+
+  const aliases = html.indexOf('id="notify-llm-aliases-title"');
+  const decide = html.indexOf('id="notify-llm-decide-title"');
+  const search = html.indexOf('id="notify-llm-search-title"');
+  const memory = html.indexOf('id="notify-llm-memory-title"');
+  assert.ok(aliases < decide && decide < search && search < memory,
+    '接话判定在它的名字之后、情景记忆之前');
+});
