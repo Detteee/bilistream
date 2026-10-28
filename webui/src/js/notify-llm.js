@@ -6,6 +6,7 @@
 // 三层分工：`notify-llm-view.js` 纯函数（视图与校验）、`notify-llm-cards.js`
 // 只画 DOM、`notify-llm-forms.js` 读写接口。这里只负责把面板实例接上页面。
 import { createLlmPanel } from './notify-llm-forms.js';
+import { initLlmTabs } from './notify-llm-tabs.js';
 import { IDS } from './notify-llm-view.js';
 
 export * from './notify-llm-view.js';
@@ -19,6 +20,7 @@ let pending = null;
 export function initNotifyLlm(onReload) {
   if (panel) return;
   if (!document.getElementById(IDS.panel)) return;
+  initLlmTabs();
   panel = createLlmPanel({ onReload });
   panel.wire();
   if (pending !== null) {

@@ -962,3 +962,27 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
   assert.match(html, /id="notify-llm-aliases-count"/);
   assert.match(html, /人格卡换了记得改这里/);
 });
+
+test('群助手三页签与底部保存条：工作区可切换，保存入口常驻', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="notify-llm-tabs"[^>]*role="tablist"/);
+
+  const chatTab = html.indexOf('id="notify-llm-tab-chat"');
+  const personaTab = html.indexOf('id="notify-llm-tab-persona"');
+  const judgeTab = html.indexOf('id="notify-llm-tab-judge"');
+  assert.ok(chatTab > 0 && chatTab < personaTab && personaTab < judgeTab);
+
+  const chatPanel = html.indexOf('id="notify-llm-panel-chat"');
+  const personaPanel = html.indexOf('id="notify-llm-panel-persona"');
+  const judgePanel = html.indexOf('id="notify-llm-panel-judge"');
+  assert.ok(chatPanel > 0 && chatPanel < personaPanel && personaPanel < judgePanel);
+  assert.match(html.slice(personaPanel - 200, personaPanel + 200), /\bhidden\b/);
+  assert.match(html.slice(judgePanel - 200, judgePanel + 200), /\bhidden\b/);
+
+  const dock = html.indexOf('id="notify-save-dock"');
+  assert.ok(dock > judgePanel, '保存条应在页签内容之后');
+  assert.ok(html.indexOf('id="notify-save-btn"') > dock);
+  assert.ok(html.indexOf('id="notify-test-btn"') > dock);
+  assert.ok(html.indexOf('id="notify-llm-save-config"') > dock);
+  assert.match(html, /「即时生效」直接提交/);
+});

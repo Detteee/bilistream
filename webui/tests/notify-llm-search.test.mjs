@@ -452,7 +452,7 @@ test('开播通知：llmPatch 与回读校验都带上 comment_live', async () =
 
 // ---------- 页面骨架 ----------
 
-test('联网搜索区块在它的名字之后，控件 id 与关键文案齐全', async () => {
+test('联网搜索在判定页签内，控件 id 与关键文案齐全', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   for (const id of [
     'notify-llm-search-title', 'notify-llm-search-enabled', 'notify-llm-search-backend',
@@ -474,12 +474,15 @@ test('联网搜索区块在它的名字之后，控件 id 与关键文案齐全'
   assert.match(html, /开播通知后面加一句助手写的话/);
   assert.match(html, /同一个群里、私聊里看到的是同一句/, '开播通知要说明同一句话只生成一次');
 
-  // 置顶与它的名字是两半卡；搜索是整段，落在它的名字之后、情景记忆之前；
-  // 开播通知紧跟在搜索下面。
-  const aliases = html.indexOf('id="notify-llm-aliases-title"');
-  const search = html.indexOf('id="notify-llm-search-title"');
+  // 群助手按页签分组：开播通知在接话页签，联网搜索在判定页签。
+  const chat = html.indexOf('id="notify-llm-panel-chat"');
+  const persona = html.indexOf('id="notify-llm-panel-persona"');
+  const judge = html.indexOf('id="notify-llm-panel-judge"');
   const comment = html.indexOf('id="notify-llm-comment-live-title"');
-  const memory = html.indexOf('id="notify-llm-memory-title"');
-  assert.ok(aliases < search && search < comment && comment < memory,
-    '联网搜索紧随它的名字，开播通知在它下面，再到情景记忆');
+  const search = html.indexOf('id="notify-llm-search-title"');
+  const dock = html.indexOf('class="notify-save-dock"');
+  assert.ok(chat < comment && comment < persona,
+    '开播通知在接话页签内');
+  assert.ok(judge < search && search < dock,
+    '联网搜索在判定页签内，且在保存条之前');
 });

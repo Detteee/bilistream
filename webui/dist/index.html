@@ -2540,7 +2540,9 @@
 
               <div class="notify-channel-side">
               <section class="notify-section" aria-labelledby="notify-node-title">
-                <h3 class="subsection-title" id="notify-node-title">运行位置</h3>
+                <h3 class="subsection-title" id="notify-node-title"><span>运行位置</span>
+                  <span class="notify-save-mode" data-mode="instant" title="更改运行位置会立即提交">即时生效</span>
+                </h3>
                 <div class="field-row notify-node-row">
                   <label for="notify-node-select">QQ 运行节点</label>
                   <div class="field-control">
@@ -2667,6 +2669,7 @@
               <section class="notify-section" id="notify-groups" aria-labelledby="notify-groups-title">
                 <h3 class="subsection-title" id="notify-groups-title">
                   <span>QQ 群</span>
+                  <span class="notify-save-mode" data-mode="instant" title="勾选群会立即提交">即时生效</span>
                   <span class="cluster-badge" id="notify-groups-count" role="status">已发现 0 个群</span>
                 </h3>
                 <ul class="notify-groups-list" id="notify-groups-list" aria-labelledby="notify-groups-title"></ul>
@@ -2678,6 +2681,7 @@
               <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">
                 <h3 class="subsection-title" id="notify-card-font-title">
                   <span>查询图字体</span>
+                  <span class="notify-save-mode" data-mode="apply" title="「下载并应用」才提交字体选择">应用后生效</span>
                   <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
                 </h3>
                 <p class="settings-help-text">已安装的字体会继续可用；查询图会从已启用的字体中随机选一个。</p>
@@ -2843,313 +2847,347 @@
             </div>
             <div class="panel__body notify-llm-body">
               <small class="settings-help-text" id="notify-llm-summary" role="status"></small>
+              <div class="notify-llm-tabs" id="notify-llm-tabs" role="tablist" aria-label="群助手设置">
+                <button class="notify-llm-tab" type="button" id="notify-llm-tab-chat" role="tab" aria-selected="true" aria-controls="notify-llm-panel-chat" tabindex="0" data-llm-tab="chat">接话</button>
+                <button class="notify-llm-tab" type="button" id="notify-llm-tab-persona" role="tab" aria-selected="false" aria-controls="notify-llm-panel-persona" tabindex="-1" data-llm-tab="persona">人格与记忆</button>
+                <button class="notify-llm-tab" type="button" id="notify-llm-tab-judge" role="tab" aria-selected="false" aria-controls="notify-llm-panel-judge" tabindex="-1" data-llm-tab="judge">判定与搜索</button>
+              </div>
 
-              <section class="notify-section" aria-labelledby="notify-llm-switches-title">
-                <h3 class="subsection-title" id="notify-llm-switches-title"><span>总开关与行为</span></h3>
-                <label class="toggle-label notify-llm-master">
-                  <span class="toggle-switch">
-                    <input type="checkbox" id="notify-llm-enabled">
-                    <span class="toggle-slider" aria-hidden="true"></span>
-                  </span>
-                  <span class="toggle-text">
-                    <strong>启用群助手</strong>
-                    <small class="settings-help-text">关闭后所有群都不再回复，配置仍然保留。</small>
-                  </span>
-                </label>
-                <div class="notify-llm-switches" id="notify-llm-switches"></div>
-                <div class="notify-llm-wake">
-                  <h4 class="notify-llm-wake-title">什么时候能插话</h4>
-                  <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">这三项只在「自动接话」开着时生效。</p>
-                  <div class="notify-llm-wake-grid">
-                    <div class="control-group">
-                      <label class="notify-llm-check-row" for="notify-llm-wake-name">
-                        <input type="checkbox" id="notify-llm-wake-name" aria-describedby="notify-llm-wake-name-help">
-                        <span>名字命中</span>
-                      </label>
-                      <small class="settings-help-text" id="notify-llm-wake-name-help">文本里出现「它的名字」里任一个，就算在叫它。</small>
-                    </div>
-                    <div class="control-group">
-                      <label for="notify-llm-wake-chance">随机插话</label>
-                      <div class="notify-llm-wake-chance">
-                        <input type="number" id="notify-llm-wake-chance" min="0" max="200" step="10" inputmode="numeric">
-                        <span class="notify-llm-wake-unit" aria-hidden="true">‰</span>
-                      </div>
-                      <small class="settings-help-text">每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。</small>
-                    </div>
-                    <div class="control-group notify-llm-wake-wide">
-                      <div class="notify-llm-wake-topic-head">
-                        <label class="notify-llm-check-row" for="notify-llm-wake-topic">
-                          <input type="checkbox" id="notify-llm-wake-topic" aria-describedby="notify-llm-wake-topic-help">
-                          <span>话题命中</span>
+              <div class="notify-llm-tabpanel" id="notify-llm-panel-chat" role="tabpanel" aria-labelledby="notify-llm-tab-chat" tabindex="0">
+                <section class="notify-section" aria-labelledby="notify-llm-switches-title">
+                  <h3 class="subsection-title" id="notify-llm-switches-title"><span>总开关与行为</span></h3>
+                  <label class="toggle-label notify-llm-master">
+                    <span class="toggle-switch">
+                      <input type="checkbox" id="notify-llm-enabled">
+                      <span class="toggle-slider" aria-hidden="true"></span>
+                    </span>
+                    <span class="toggle-text">
+                      <strong>启用群助手</strong>
+                      <small class="settings-help-text">关闭后所有群都不再回复，配置仍然保留。</small>
+                    </span>
+                  </label>
+                  <div class="notify-llm-switches" id="notify-llm-switches"></div>
+                  <div class="notify-llm-wake">
+                    <h4 class="notify-llm-wake-title">什么时候能插话</h4>
+                    <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">这三项只在「自动接话」开着时生效。</p>
+                    <div class="notify-llm-wake-grid">
+                      <div class="control-group">
+                        <label class="notify-llm-check-row" for="notify-llm-wake-name">
+                          <input type="checkbox" id="notify-llm-wake-name" aria-describedby="notify-llm-wake-name-help">
+                          <span>名字命中</span>
                         </label>
-                        <span class="cluster-badge" id="notify-llm-wake-keyword-count" role="status">6/12</span>
+                        <small class="settings-help-text" id="notify-llm-wake-name-help">文本里出现「它的名字」里任一个，就算在叫它。</small>
                       </div>
-                      <textarea id="notify-llm-wake-keywords" rows="4" spellcheck="false" aria-label="话题词" aria-describedby="notify-llm-wake-topic-help" placeholder="直播&#10;开播&#10;下播&#10;播什么&#10;几点开&#10;在看什么"></textarea>
-                      <small class="settings-help-text" id="notify-llm-wake-topic-help">消息里出现这些词也算在叫它；关掉就不看词表。</small>
+                      <div class="control-group">
+                        <label for="notify-llm-wake-chance">随机插话</label>
+                        <div class="notify-llm-wake-chance">
+                          <input type="number" id="notify-llm-wake-chance" min="0" max="200" step="10" inputmode="numeric">
+                          <span class="notify-llm-wake-unit" aria-hidden="true">‰</span>
+                        </div>
+                        <small class="settings-help-text">每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。</small>
+                      </div>
+                      <div class="control-group notify-llm-wake-wide">
+                        <div class="notify-llm-wake-topic-head">
+                          <label class="notify-llm-check-row" for="notify-llm-wake-topic">
+                            <input type="checkbox" id="notify-llm-wake-topic" aria-describedby="notify-llm-wake-topic-help">
+                            <span>话题命中</span>
+                          </label>
+                          <span class="cluster-badge" id="notify-llm-wake-keyword-count" role="status">6/12</span>
+                        </div>
+                        <textarea id="notify-llm-wake-keywords" rows="4" spellcheck="false" aria-label="话题词" aria-describedby="notify-llm-wake-topic-help" placeholder="直播&#10;开播&#10;下播&#10;播什么&#10;几点开&#10;在看什么"></textarea>
+                        <small class="settings-help-text" id="notify-llm-wake-topic-help">消息里出现这些词也算在叫它；关掉就不看词表。</small>
+                      </div>
                     </div>
+                    <small class="settings-help-text is-invalid" id="notify-llm-wake-error" role="alert" hidden></small>
                   </div>
-                  <small class="settings-help-text is-invalid" id="notify-llm-wake-error" role="alert" hidden></small>
-                </div>
-              </section>
+                </section>
 
-              <section class="notify-section" aria-labelledby="notify-llm-provider-title">
-                <h3 class="subsection-title" id="notify-llm-provider-title">
-                  <span>提供商</span>
-                  <span class="cluster-badge" id="notify-llm-provider-count" role="status">0 / 8</span>
-                </h3>
-                <p class="settings-help-text">官方端点和第三方中转都填在这里。一张卡一套地址、密钥和模型目录；密钥只写不读，保存后不会再回显。</p>
-                <div class="notify-llm-provider-list" id="notify-llm-provider-list"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-provider-empty">还没有提供商。</p>
-                <div class="notify-llm-actions">
-                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-provider-add">+ 添加提供商</button>
-                  <p class="settings-help-text" id="notify-llm-provider-result" role="status" aria-live="polite"></p>
-                </div>
-                <small class="settings-help-text is-invalid" id="notify-llm-provider-error" role="alert" hidden></small>
-              </section>
-
-              <section class="notify-section" aria-labelledby="notify-llm-model-title">
-                <h3 class="subsection-title" id="notify-llm-model-title"><span>回话模型</span></h3>
-                <div class="control-group">
-                  <label for="notify-llm-model">默认模型</label>
-                  <select id="notify-llm-model"></select>
-                  <small class="settings-help-text">真正写回复的那个模型。留空表示用第一个提供商的第一个模型。</small>
-                </div>
-              </section>
-
-              <section class="notify-section" aria-labelledby="notify-llm-persona-title">
-                <h3 class="subsection-title" id="notify-llm-persona-title">
-                  <span>人格卡</span>
-                  <span class="cluster-badge" id="notify-llm-persona-count" role="status">共 0 张</span>
-                </h3>
-                <p class="settings-help-text">人格卡决定 TA 怎么说话；不选就用内置的大肥鱼。内置卡也能直接改：保存覆盖只动内置卡，另存为会复制成你自己的卡，恢复默认回到出厂文本。平台硬规则（一次 @ 只回一条、纯文本、不发链接）写在覆盖层里，卡里改不动它们。</p>
-
-                <div class="control-group">
-                  <label for="notify-llm-persona-default">默认人格卡</label>
-                  <div class="notify-llm-persona-default-row">
-                    <select id="notify-llm-persona-default" aria-describedby="notify-llm-persona-default-help"></select>
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-save-default">保存默认卡</button>
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-reload">重新读取</button>
+                <section class="notify-section" aria-labelledby="notify-llm-provider-title">
+                  <h3 class="subsection-title" id="notify-llm-provider-title">
+                    <span>提供商</span>
+                    <span class="notify-save-mode" data-mode="single" title="「保存提供商」只提交这张卡，不跟随底部保存条">单独保存</span>
+                    <span class="cluster-badge" id="notify-llm-provider-count" role="status">0 / 8</span>
+                  </h3>
+                  <p class="settings-help-text">官方端点和第三方中转都填在这里。一张卡一套地址、密钥和模型目录；密钥只写不读，保存后不会再回显。</p>
+                  <div class="notify-llm-provider-list" id="notify-llm-provider-list"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-provider-empty">还没有提供商。</p>
+                  <div class="notify-llm-actions">
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-provider-add">+ 添加提供商</button>
+                    <p class="settings-help-text" id="notify-llm-provider-result" role="status" aria-live="polite"></p>
                   </div>
-                  <small class="settings-help-text" id="notify-llm-persona-default-help">内置卡和空选择是一回事。选中只改本地草稿；点「保存默认卡」才提交。保存这张 / 设为默认 / 删除也会顺带提交当前选择。</small>
-                </div>
+                  <small class="settings-help-text is-invalid" id="notify-llm-provider-error" role="alert" hidden></small>
+                </section>
 
-                <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自己的人格卡；内置卡可以直接编辑，也可以「另存为」一张。</p>
-
-                <div class="notify-llm-persona-editor">
-                  <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-model-title">
+                  <h3 class="subsection-title" id="notify-llm-model-title"><span>回话模型</span></h3>
                   <div class="control-group">
-                    <label for="notify-llm-persona-name">卡名</label>
-                    <input type="text" id="notify-llm-persona-name" placeholder="例如：群友 / 客服 / 捧哏" spellcheck="false">
+                    <label for="notify-llm-model">默认模型</label>
+                    <select id="notify-llm-model"></select>
+                    <small class="settings-help-text">真正写回复的那个模型。留空表示用第一个提供商的第一个模型。</small>
                   </div>
+                </section>
+
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-comment-live-title">
+                  <h3 class="subsection-title" id="notify-llm-comment-live-title"><span>开播通知</span></h3>
+                  <label class="notify-llm-check-row" for="notify-llm-comment-live">
+                    <input type="checkbox" id="notify-llm-comment-live">
+                    <span>开播通知后面加一句助手写的话</span>
+                  </label>
+                  <p class="settings-help-text">同一个群里、私聊里看到的是同一句：这句话只为一条通知生成一次。它可能会为此查一次网。关掉就只发通知本身。</p>
+                </section>
+              </div>
+
+              <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" role="tabpanel" aria-labelledby="notify-llm-tab-persona" tabindex="0" hidden>
+                <section class="notify-section" id="notify-llm-persona" aria-labelledby="notify-llm-persona-title">
+                  <h3 class="subsection-title" id="notify-llm-persona-title">
+                    <span>人格卡</span>
+                    <span class="notify-save-mode" data-mode="single" title="人格卡的保存/设为默认会直接提交">单独保存</span>
+                    <span class="cluster-badge" id="notify-llm-persona-count" role="status">共 0 张</span>
+                  </h3>
+                  <p class="settings-help-text">人格卡决定 TA 怎么说话；不选就用内置的大肥鱼。内置卡也能直接改：保存覆盖只动内置卡，另存为会复制成你自己的卡，恢复默认回到出厂文本。平台硬规则（一次 @ 只回一条、纯文本、不发链接）写在覆盖层里，卡里改不动它们。</p>
+
                   <div class="control-group">
-                    <label for="notify-llm-persona-content">人格说明</label>
-                    <textarea id="notify-llm-persona-content" rows="8" spellcheck="false" class="notify-mono" placeholder="用几句话说明 TA 的身份、语气和边界。" aria-describedby="notify-llm-persona-help"></textarea>
-                    <small class="settings-help-text" id="notify-llm-persona-help">最多 4096 个字符。平台硬规则不用写在这里，覆盖层会兜底。</small>
+                    <label for="notify-llm-persona-default">默认人格卡</label>
+                    <div class="notify-llm-persona-default-row">
+                      <select id="notify-llm-persona-default" aria-describedby="notify-llm-persona-default-help"></select>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-save-default">保存默认卡</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-reload">重新读取</button>
+                    </div>
+                    <small class="settings-help-text" id="notify-llm-persona-default-help">内置卡和空选择是一回事。选中只改本地草稿；点「保存默认卡」才提交。保存这张 / 设为默认 / 删除也会顺带提交当前选择。</small>
+                  </div>
+
+                  <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自己的人格卡；内置卡可以直接编辑，也可以「另存为」一张。</p>
+
+                  <div class="notify-llm-persona-editor">
+                    <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>
+                    <div class="control-group">
+                      <label for="notify-llm-persona-name">卡名</label>
+                      <input type="text" id="notify-llm-persona-name" placeholder="例如：群友 / 客服 / 捧哏" spellcheck="false">
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-persona-content">人格说明</label>
+                      <textarea id="notify-llm-persona-content" rows="8" spellcheck="false" class="notify-mono" placeholder="用几句话说明 TA 的身份、语气和边界。" aria-describedby="notify-llm-persona-help"></textarea>
+                      <small class="settings-help-text" id="notify-llm-persona-help">最多 4096 个字符。平台硬规则不用写在这里，覆盖层会兜底。</small>
+                    </div>
+                    <div class="notify-llm-actions">
+                      <button type="button" class="btn-primary" id="notify-llm-persona-save">保存这张</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-cancel">取消编辑</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-new">新建人格卡</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-copy">复制内置卡</button>
+                      <p class="settings-help-text notify-llm-persona-dirty" id="notify-llm-persona-dirty" hidden>有未保存的改动</p>
+                    </div>
+                    <p class="settings-help-text" id="notify-llm-persona-result" role="status" aria-live="polite"></p>
+                    <small class="settings-help-text is-invalid" id="notify-llm-persona-error" role="alert" hidden></small>
+                  </div>
+                </section>
+
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-pins-title">
+                  <h3 class="subsection-title" id="notify-llm-pins-title">
+                    <span>置顶</span>
+                    <span class="cluster-badge" id="notify-llm-pins-count" role="status">0 / 8 行</span>
+                  </h3>
+                  <div class="control-group">
+                    <label for="notify-llm-pins">置顶内容</label>
+                    <textarea id="notify-llm-pins" rows="4" spellcheck="false" aria-describedby="notify-llm-pins-help"></textarea>
+                    <small class="settings-help-text" id="notify-llm-pins-help">一行一条，最多 8 条、合计 2048 字节，会拼进每轮对话的稳定前缀。</small>
+                  </div>
+                </section>
+
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-aliases-title">
+                  <h3 class="subsection-title" id="notify-llm-aliases-title">
+                    <span>它的名字</span>
+                    <span class="cluster-badge" id="notify-llm-aliases-count" role="status">0 / 8 个</span>
+                  </h3>
+                  <div class="control-group">
+                    <label for="notify-llm-aliases">群里怎么叫它</label>
+                    <textarea id="notify-llm-aliases" rows="3" spellcheck="false" aria-describedby="notify-llm-aliases-help"></textarea>
+                    <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。自动接话时，群里提到其中任意一个就算在叫它；名字跟人格卡走，人格卡换了记得改这里。留空则不按名字接话，只认 @ 和引用。</small>
+                  </div>
+                </section>
+
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
+                  <h3 class="subsection-title" id="notify-llm-memory-title">
+                    <span>情景记忆</span>
+                    <span class="notify-save-mode" data-mode="instant" title="「清空全部」会立即提交">即时生效</span>
+                    <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 个群 · 0 条</span>
+                  </h3>
+                  <p class="settings-help-text"><strong>记忆按群隔离</strong>：A 群的记忆不会进 B 群的回复；私聊不建情景记忆。</p>
+                  <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有情景记忆。</p>
+                  <div class="notify-llm-actions">
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-memory-clear">清空全部</button>
+                    <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
+                  </div>
+                </section>
+
+                <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
+                  <h3 class="subsection-title" id="notify-llm-member-title">
+                    <span>成员档案</span>
+                    <span class="cluster-badge" id="notify-llm-member-count" role="status">0 个群 · 0 人</span>
+                  </h3>
+                  <p class="settings-help-text"><strong>按群隔离</strong>：A 群的档案不会进 B 群的回复；只注入当前发言人的那一份。</p>
+                  <div class="notify-llm-member-groups" id="notify-llm-member-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-member-empty">还没有成员档案。有人在群里说话、且群聊攒够一轮蒸馏之后才会出现。</p>
+                  <div class="notify-llm-actions">
+                    <small class="settings-help-text is-invalid" id="notify-llm-member-error" role="alert" hidden></small>
+                  </div>
+                </section>
+
+                <section class="notify-section" id="notify-llm-stickers" aria-labelledby="notify-llm-sticker-title">
+                  <h3 class="subsection-title" id="notify-llm-sticker-title">
+                    <span>表情包</span>
+                    <span class="notify-save-mode" data-mode="instant" title="上传和删除表情包会立即提交">即时生效</span>
+                    <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个名字 · 0 张</span>
+                  </h3>
+                  <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。模型只拿到名字，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>。</p>
+                  <div class="notify-llm-sticker-groups" id="notify-llm-sticker-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-sticker-empty">还没有表情包。</p>
+                  <div class="notify-llm-sticker-upload" id="notify-llm-sticker-upload">
+                    <input type="text" id="notify-llm-sticker-name" maxlength="12" placeholder="名字，≤12 字" autocomplete="off" spellcheck="false" aria-label="表情包名字">
+                    <input type="file" id="notify-llm-sticker-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情包图片">
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-sticker-add">上传</button>
+                  </div>
+                  <small class="settings-help-text is-invalid" id="notify-llm-sticker-error" role="alert" hidden></small>
+                </section>
+              </div>
+
+              <div class="notify-llm-tabpanel" id="notify-llm-panel-judge" role="tabpanel" aria-labelledby="notify-llm-tab-judge" tabindex="0" hidden>
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-decide-title">
+                  <h3 class="subsection-title" id="notify-llm-decide-title"><span>接话判定</span>
+                    <span class="notify-save-mode" data-mode="single" title="「保存判定设置」只提交判定卡">单独保存</span></h3>
+                  <p class="settings-help-text">关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。</p>
+                  <label class="notify-llm-check-row" for="notify-llm-decide-enabled">
+                    <input type="checkbox" id="notify-llm-decide-enabled">
+                    <span>用判定模型决定要不要接话（需先打开「随机搭话」）</span>
+                  </label>
+                  <div class="notify-llm-decide-grid">
+                    <div class="control-group notify-llm-decide-wide">
+                      <label for="notify-llm-decide-style">接口类型</label>
+                      <select id="notify-llm-decide-style"></select>
+                      <small class="settings-help-text">填 OpenAI 兼容中转（如 <code>https://api.example.com/v1</code>）就选第一项，地址后面会自动补 <code>/chat/completions</code>；用 TypeSafe 的 Jev 选第二项。</small>
+                    </div>
+                    <div class="control-group notify-llm-decide-wide">
+                      <label for="notify-llm-decide-endpoint">判定服务地址</label>
+                      <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+                      <small class="settings-help-text">OpenAI 兼容填到 <code>/v1</code> 即可；TypeSafe 填到 <code>/v1/systemone</code>。必须是 https。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-decide-model">判定模型</label>
+                      <input type="text" id="notify-llm-decide-model" value="jev-latest" autocomplete="off" spellcheck="false">
+                      <small class="settings-help-text">判定用的小模型。OpenAI 兼容填中转上的模型名（如 <code>gpt-4o-mini</code>）；TypeSafe 填 <code>jev-latest</code>。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-decide-per-hour">每小时最多问几次</label>
+                      <input type="number" id="notify-llm-decide-per-hour" min="1" max="600" step="1" value="60">
+                      <small class="settings-help-text">每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。</small>
+                    </div>
+                    <div class="control-group notify-llm-decide-wide">
+                      <div class="notify-llm-decide-label-row">
+                        <label for="notify-llm-decide-threshold">把握阈值</label>
+                        <span class="cluster-badge" id="notify-llm-decide-threshold-value" role="status">70%</span>
+                      </div>
+                      <input type="range" id="notify-llm-decide-threshold" min="0" max="100" step="1" value="70">
+                      <small class="settings-help-text">把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。</small>
+                    </div>
+                    <div class="control-group notify-llm-decide-wide">
+                      <label for="notify-llm-decide-key">判定服务密钥</label>
+                      <div class="notify-llm-decide-key-row">
+                        <input type="password" id="notify-llm-decide-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
+                        <span class="cluster-badge" id="notify-llm-decide-key-state" role="status">未配置</span>
+                      </div>
+                      <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。留空=保留，输入后清空再保存=清除。</small>
+                    </div>
                   </div>
                   <div class="notify-llm-actions">
-                    <button type="button" class="btn-primary" id="notify-llm-persona-save">保存这张</button>
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-cancel">取消编辑</button>
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-new">新建人格卡</button>
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-copy">复制内置卡</button>
-                    <p class="settings-help-text notify-llm-persona-dirty" id="notify-llm-persona-dirty" hidden>有未保存的改动</p>
+                    <button type="button" class="btn-primary compact-btn" id="notify-llm-decide-save">保存判定设置</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-decide-test">测试判定</button>
+                    <p class="settings-help-text" id="notify-llm-decide-result" role="status" aria-live="polite"></p>
+                    <p class="settings-help-text" id="notify-llm-decide-test-result" role="status" aria-live="polite" hidden></p>
                   </div>
-                  <p class="settings-help-text" id="notify-llm-persona-result" role="status" aria-live="polite"></p>
-                  <small class="settings-help-text is-invalid" id="notify-llm-persona-error" role="alert" hidden></small>
-                </div>
-              </section>
+                  <small class="settings-help-text is-invalid" id="notify-llm-decide-error" role="alert" hidden></small>
+                </section>
 
-              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-pins-title">
-                <h3 class="subsection-title" id="notify-llm-pins-title">
-                  <span>置顶</span>
-                  <span class="cluster-badge" id="notify-llm-pins-count" role="status">0 / 8 行</span>
-                </h3>
-                <div class="control-group">
-                  <label for="notify-llm-pins">置顶内容</label>
-                  <textarea id="notify-llm-pins" rows="4" spellcheck="false" aria-describedby="notify-llm-pins-help"></textarea>
-                  <small class="settings-help-text" id="notify-llm-pins-help">一行一条，最多 8 条、合计 2048 字节，会拼进每轮对话的稳定前缀。</small>
-                </div>
-              </section>
-
-              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-aliases-title">
-                <h3 class="subsection-title" id="notify-llm-aliases-title">
-                  <span>它的名字</span>
-                  <span class="cluster-badge" id="notify-llm-aliases-count" role="status">0 / 8 个</span>
-                </h3>
-                <div class="control-group">
-                  <label for="notify-llm-aliases">群里怎么叫它</label>
-                  <textarea id="notify-llm-aliases" rows="3" spellcheck="false" aria-describedby="notify-llm-aliases-help"></textarea>
-                  <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。自动接话时，群里提到其中任意一个就算在叫它；名字跟人格卡走，人格卡换了记得改这里。留空则不按名字接话，只认 @ 和引用。</small>
-                </div>
-              </section>
-
-              <section class="notify-section" aria-labelledby="notify-llm-decide-title">
-                <h3 class="subsection-title" id="notify-llm-decide-title"><span>接话判定</span></h3>
-                <p class="settings-help-text">关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。</p>
-                <label class="notify-llm-check-row" for="notify-llm-decide-enabled">
-                  <input type="checkbox" id="notify-llm-decide-enabled">
-                  <span>用判定模型决定要不要接话（需先打开「随机搭话」）</span>
-                </label>
-                <div class="notify-llm-decide-grid">
-                  <div class="control-group notify-llm-decide-wide">
-                    <label for="notify-llm-decide-style">接口类型</label>
-                    <select id="notify-llm-decide-style"></select>
-                    <small class="settings-help-text">填 OpenAI 兼容中转（如 <code>https://api.example.com/v1</code>）就选第一项，地址后面会自动补 <code>/chat/completions</code>；用 TypeSafe 的 Jev 选第二项。</small>
-                  </div>
-                  <div class="control-group notify-llm-decide-wide">
-                    <label for="notify-llm-decide-endpoint">判定服务地址</label>
-                    <input type="text" id="notify-llm-decide-endpoint" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
-                    <small class="settings-help-text">OpenAI 兼容填到 <code>/v1</code> 即可；TypeSafe 填到 <code>/v1/systemone</code>。必须是 https。</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-llm-decide-model">判定模型</label>
-                    <input type="text" id="notify-llm-decide-model" value="jev-latest" autocomplete="off" spellcheck="false">
-                    <small class="settings-help-text">判定用的小模型。OpenAI 兼容填中转上的模型名（如 <code>gpt-4o-mini</code>）；TypeSafe 填 <code>jev-latest</code>。</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-llm-decide-per-hour">每小时最多问几次</label>
-                    <input type="number" id="notify-llm-decide-per-hour" min="1" max="600" step="1" value="60">
-                    <small class="settings-help-text">每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。</small>
-                  </div>
-                  <div class="control-group notify-llm-decide-wide">
-                    <div class="notify-llm-decide-label-row">
-                      <label for="notify-llm-decide-threshold">把握阈值</label>
-                      <span class="cluster-badge" id="notify-llm-decide-threshold-value" role="status">70%</span>
-                    </div>
-                    <input type="range" id="notify-llm-decide-threshold" min="0" max="100" step="1" value="70">
-                    <small class="settings-help-text">把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。</small>
-                  </div>
-                  <div class="control-group notify-llm-decide-wide">
-                    <label for="notify-llm-decide-key">判定服务密钥</label>
-                    <div class="notify-llm-decide-key-row">
-                      <input type="password" id="notify-llm-decide-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
-                      <span class="cluster-badge" id="notify-llm-decide-key-state" role="status">未配置</span>
-                    </div>
-                    <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。留空=保留，输入后清空再保存=清除。</small>
-                  </div>
-                </div>
-                <div class="notify-llm-actions">
-                  <button type="button" class="btn-primary compact-btn" id="notify-llm-decide-save">保存判定设置</button>
-                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-decide-test">测试判定</button>
-                  <p class="settings-help-text" id="notify-llm-decide-result" role="status" aria-live="polite"></p>
-                  <p class="settings-help-text" id="notify-llm-decide-test-result" role="status" aria-live="polite" hidden></p>
-                </div>
-                <small class="settings-help-text is-invalid" id="notify-llm-decide-error" role="alert" hidden></small>
-              </section>
-
-              <section class="notify-section" aria-labelledby="notify-llm-search-title">
-                <h3 class="subsection-title" id="notify-llm-search-title"><span>联网搜索</span></h3>
-                <p class="settings-help-text">开启后，助手把拿不准的名字（频道、主播、梗）的<strong>问题本身</strong>发给搜索服务；免 Key 的服务偶尔会拒绝机房 IP，失败时它会照常回答，只是查不到。</p>
-                <div class="notify-llm-search-grid">
-                  <label class="notify-llm-check-row notify-llm-search-wide" for="notify-llm-search-enabled">
-                    <input type="checkbox" id="notify-llm-search-enabled">
-                    <span>允许助手在拿不准时查一次</span>
-                  </label>
-                  <div class="control-group">
-                    <label for="notify-llm-search-backend">搜索服务</label>
-                    <select id="notify-llm-search-backend"></select>
-                    <small class="settings-help-text">免 Key 的服务可能拒绝机房 IP，失败不影响正常回答。</small>
-                  </div>
-                  <div class="control-group">
-                    <label for="notify-llm-search-uses">每次回答最多查几次</label>
-                    <input type="number" id="notify-llm-search-uses" min="1" max="3" step="1" value="2">
-                    <small class="settings-help-text">1–3 次，留空按 2 次。</small>
-                  </div>
-                  <div class="control-group notify-llm-search-wide">
-                    <label for="notify-llm-search-endpoint">搜索地址 <span class="notify-llm-search-optional">可选</span></label>
-                    <input type="text" id="notify-llm-search-endpoint" placeholder="留空用默认地址" autocomplete="off" spellcheck="false">
-                    <small class="settings-help-text">代理或自建镜像填这里，必须是 https</small>
-                  </div>
-                  <div class="control-group notify-llm-search-wide">
-                    <label for="notify-llm-search-key">服务密钥</label>
-                    <div class="notify-llm-search-key-row">
-                      <input type="password" id="notify-llm-search-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
-                      <span class="cluster-badge" id="notify-llm-search-key-status" role="status">未配置</span>
-                    </div>
-                    <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。</small>
-                    <label class="notify-llm-search-clear" id="notify-llm-search-clear-wrap" for="notify-llm-search-clear" hidden>
-                      <input type="checkbox" id="notify-llm-search-clear">
-                      <span>清除已保存的密钥</span>
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-search-title">
+                  <h3 class="subsection-title" id="notify-llm-search-title"><span>联网搜索</span>
+                    <span class="notify-save-mode" data-mode="single" title="「保存搜索设置」只提交搜索卡">单独保存</span></h3>
+                  <p class="settings-help-text">开启后，助手把拿不准的名字（频道、主播、梗）的<strong>问题本身</strong>发给搜索服务；免 Key 的服务偶尔会拒绝机房 IP，失败时它会照常回答，只是查不到。</p>
+                  <div class="notify-llm-search-grid">
+                    <label class="notify-llm-check-row notify-llm-search-wide" for="notify-llm-search-enabled">
+                      <input type="checkbox" id="notify-llm-search-enabled">
+                      <span>允许助手在拿不准时查一次</span>
                     </label>
+                    <div class="control-group">
+                      <label for="notify-llm-search-backend">搜索服务</label>
+                      <select id="notify-llm-search-backend"></select>
+                      <small class="settings-help-text">免 Key 的服务可能拒绝机房 IP，失败不影响正常回答。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-search-uses">每次回答最多查几次</label>
+                      <input type="number" id="notify-llm-search-uses" min="1" max="3" step="1" value="2">
+                      <small class="settings-help-text">1–3 次，留空按 2 次。</small>
+                    </div>
+                    <div class="control-group notify-llm-search-wide">
+                      <label for="notify-llm-search-endpoint">搜索地址 <span class="notify-llm-search-optional">可选</span></label>
+                      <input type="text" id="notify-llm-search-endpoint" placeholder="留空用默认地址" autocomplete="off" spellcheck="false">
+                      <small class="settings-help-text">代理或自建镜像填这里，必须是 https</small>
+                    </div>
+                    <div class="control-group notify-llm-search-wide">
+                      <label for="notify-llm-search-key">服务密钥</label>
+                      <div class="notify-llm-search-key-row">
+                        <input type="password" id="notify-llm-search-key" placeholder="留空使用已保存凭据" autocomplete="new-password" spellcheck="false">
+                        <span class="cluster-badge" id="notify-llm-search-key-status" role="status">未配置</span>
+                      </div>
+                      <small class="settings-help-text">只写不读：保存后不再回显，只显示是否已配置。</small>
+                      <label class="notify-llm-search-clear" id="notify-llm-search-clear-wrap" for="notify-llm-search-clear" hidden>
+                        <input type="checkbox" id="notify-llm-search-clear">
+                        <span>清除已保存的密钥</span>
+                      </label>
+                    </div>
                   </div>
-                </div>
-                <div class="notify-llm-actions">
-                  <button type="button" class="btn-primary compact-btn" id="notify-llm-search-save">保存搜索设置</button>
-                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-search-test">测试搜索</button>
-                  <p class="settings-help-text" id="notify-llm-search-result" role="status" aria-live="polite"></p>
-                </div>
-                <p class="settings-help-text" id="notify-llm-search-test-result" role="status" aria-live="polite" hidden></p>
-                <small class="settings-help-text is-invalid" id="notify-llm-search-error" role="alert" hidden></small>
-              </section>
-
-              <section class="notify-section" aria-labelledby="notify-llm-comment-live-title">
-                <h3 class="subsection-title" id="notify-llm-comment-live-title"><span>开播通知</span></h3>
-                <label class="notify-llm-check-row" for="notify-llm-comment-live">
-                  <input type="checkbox" id="notify-llm-comment-live">
-                  <span>开播通知后面加一句助手写的话</span>
-                </label>
-                <p class="settings-help-text">同一个群里、私聊里看到的是同一句：这句话只为一条通知生成一次。它可能会为此查一次网。关掉就只发通知本身。</p>
-              </section>
-
-              <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
-                <h3 class="subsection-title" id="notify-llm-memory-title">
-                  <span>情景记忆</span>
-                  <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 个群 · 0 条</span>
-                </h3>
-                <p class="settings-help-text"><strong>记忆按群隔离</strong>：A 群的记忆不会进 B 群的回复；私聊不建情景记忆。</p>
-                <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有情景记忆。</p>
-                <div class="notify-llm-actions">
-                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-memory-clear">清空全部</button>
-                  <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
-                </div>
-              </section>
-
-              <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
-                <h3 class="subsection-title" id="notify-llm-member-title">
-                  <span>成员档案</span>
-                  <span class="cluster-badge" id="notify-llm-member-count" role="status">0 个群 · 0 人</span>
-                </h3>
-                <p class="settings-help-text"><strong>按群隔离</strong>：A 群的档案不会进 B 群的回复；只注入当前发言人的那一份。</p>
-                <div class="notify-llm-member-groups" id="notify-llm-member-groups"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-member-empty">还没有成员档案。有人在群里说话、且群聊攒够一轮蒸馏之后才会出现。</p>
-                <div class="notify-llm-actions">
-                  <small class="settings-help-text is-invalid" id="notify-llm-member-error" role="alert" hidden></small>
-                </div>
-              </section>
-
-              <section class="notify-section" id="notify-llm-stickers" aria-labelledby="notify-llm-sticker-title">
-                <h3 class="subsection-title" id="notify-llm-sticker-title">
-                  <span>表情包</span>
-                  <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个名字 · 0 张</span>
-                </h3>
-                <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。模型只拿到名字，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>。</p>
-                <div class="notify-llm-sticker-groups" id="notify-llm-sticker-groups"></div>
-                <p class="settings-help-text notify-watch-empty" id="notify-llm-sticker-empty">还没有表情包。</p>
-                <div class="notify-llm-sticker-upload" id="notify-llm-sticker-upload">
-                  <input type="text" id="notify-llm-sticker-name" maxlength="12" placeholder="名字，≤12 字" autocomplete="off" spellcheck="false" aria-label="表情包名字">
-                  <input type="file" id="notify-llm-sticker-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情包图片">
-                  <button type="button" class="btn-ghost compact-btn" id="notify-llm-sticker-add">上传</button>
-                </div>
-                <small class="settings-help-text is-invalid" id="notify-llm-sticker-error" role="alert" hidden></small>
-              </section>
-
-              <div class="notify-llm-actions notify-llm-save">
-                <button type="button" class="btn-primary" id="notify-llm-save-config">保存群助手设置</button>
-                <p class="settings-help-text notify-dirty" id="notify-llm-config-dirty" hidden>有未保存的更改</p>
-                <p class="settings-help-text" id="notify-llm-config-result" role="status" aria-live="polite"></p>
+                  <div class="notify-llm-actions">
+                    <button type="button" class="btn-primary compact-btn" id="notify-llm-search-save">保存搜索设置</button>
+                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-search-test">测试搜索</button>
+                    <p class="settings-help-text" id="notify-llm-search-result" role="status" aria-live="polite"></p>
+                  </div>
+                  <p class="settings-help-text" id="notify-llm-search-test-result" role="status" aria-live="polite" hidden></p>
+                  <small class="settings-help-text is-invalid" id="notify-llm-search-error" role="alert" hidden></small>
+                </section>
               </div>
-              <small class="settings-help-text is-invalid" id="notify-llm-config-error" role="alert" hidden></small>
             </div>
           </section>
 
-          <div class="session-actions notify-actions">
-            <button id="notify-save-btn" type="button" class="btn-primary" disabled>保存通知设置</button>
-            <button id="notify-test-btn" type="button" class="btn-secondary"
-              title="向管理员发送一条测试私信，会占用共享发送额度">发送测试消息</button>
-            <p class="settings-help-text notify-dirty" id="notify-dirty" hidden>有未保存的更改</p>
+          <div class="notify-save-dock" id="notify-save-dock" role="region" aria-label="保存设置">
+            <p class="notify-save-mobile-note" role="status">有未保存的更改</p>
+            <div class="notify-save-scope">
+              <div class="notify-save-scope-head">
+                <span class="notify-save-scope-name">通知设置</span>
+                <span class="notify-save-scope-meta">渠道 · 规则 · 高级</span>
+                <span class="notify-save-state">已保存</span>
+                <p class="settings-help-text notify-dirty" id="notify-dirty" hidden>有未保存的更改</p>
+              </div>
+              <div class="notify-save-scope-actions">
+                <button id="notify-save-btn" type="button" class="btn-primary" disabled>保存通知设置</button>
+                <button id="notify-test-btn" type="button" class="btn-secondary"
+                  title="向管理员发送一条测试私信，会占用共享发送额度">发送测试</button>
+                <p id="notify-action-result" class="settings-help-text notify-save-result" role="status" aria-live="polite"></p>
+              </div>
+            </div>
+            <div class="notify-save-scope">
+              <div class="notify-save-scope-head">
+                <span class="notify-save-scope-name">群助手</span>
+                <span class="notify-save-scope-meta">接话 · 人格 · 判定</span>
+                <span class="notify-save-state">已保存</span>
+                <p class="settings-help-text notify-dirty" id="notify-llm-config-dirty" hidden>有未保存的更改</p>
+              </div>
+              <div class="notify-save-scope-actions">
+                <button type="button" class="btn-primary" id="notify-llm-save-config">保存群助手设置</button>
+                <p class="settings-help-text notify-save-result" id="notify-llm-config-result" role="status" aria-live="polite"></p>
+                <small class="settings-help-text is-invalid" id="notify-llm-config-error" role="alert" hidden></small>
+              </div>
+            </div>
+            <p class="notify-save-legend">未标注的改动先留在本页；「即时生效」直接提交，「单独保存」只保存所在卡片，「应用后生效」点按钮应用。</p>
           </div>
-          <p id="notify-action-result" class="settings-help-text" role="status" aria-live="polite"></p>
         </div>
       </section>
     </main>

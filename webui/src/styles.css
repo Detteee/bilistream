@@ -2931,11 +2931,6 @@ html:not(.app-ready) #main-page {
   font-size: var(--fs-sm);
 }
 
-/* The panel saves through its own endpoint, so it carries its own button row. */
-.notify-settings .notify-actions {
-  gap: var(--sp-2) var(--sp-3);
-  margin-top: var(--sp-5);
-}
 .notify-settings .notify-dirty {
   margin: 0;
   color: var(--warn);
@@ -3040,8 +3035,7 @@ html:not(.app-ready) #main-page {
   .notify-settings input[type="number"],
   .notify-settings input[type="password"],
   .notify-settings input[type="search"],
-  .notify-settings select,
-  .notify-settings .notify-actions > button {
+  .notify-settings select {
     min-height: 44px;
   }
   .notify-settings .panel__actions .icon-btn {
@@ -3056,11 +3050,6 @@ html:not(.app-ready) #main-page {
   }
   .notify-settings .credential-heading { align-items: center; }
 
-  .notify-settings .notify-actions {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .notify-settings .notify-dirty { order: -1; }
 }
 
 /* R7. A wrapped two-line pill reads as a blob; status badges use the small
@@ -4986,11 +4975,6 @@ html.light-theme .analytics {
   min-width: 0;
   margin: 0;
 }
-.notify-settings .notify-llm-save {
-  margin-top: var(--sp-4);
-  padding-top: var(--sp-3);
-  border-top: 1px solid var(--line);
-}
 .notify-settings .notify-llm-memory-groups {
   display: grid;
   gap: var(--sp-3);
@@ -5383,7 +5367,7 @@ html.light-theme .analytics {
 }
 
 /* 卡片底座：渠道侧栏、规则、高级、群助手里的 section 用同一套卡片。 */
-#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) {
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body, .notify-llm-tabpanel) > :is(section, details) {
   min-width: 0;
   margin-top: 0;
   padding: var(--sp-5);
@@ -5394,7 +5378,7 @@ html.light-theme .analytics {
 }
 
 /* 卡片标题：小色条 + 下划线，计数徽标自动靠右。 */
-#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title {
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body, .notify-llm-tabpanel) > :is(section, details) > .subsection-title {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -5408,7 +5392,7 @@ html.light-theme .analytics {
   line-height: 1.35;
 }
 
-#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title::before {
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body, .notify-llm-tabpanel) > :is(section, details) > .subsection-title::before {
   content: "";
   flex: 0 0 3px;
   width: 3px;
@@ -5417,7 +5401,7 @@ html.light-theme .analytics {
   background: linear-gradient(180deg, var(--brand), var(--brand-2));
 }
 
-#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) > .subsection-title > .cluster-badge {
+#view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body, .notify-llm-tabpanel) > :is(section, details) > .subsection-title > .cluster-badge {
   margin-left: auto;
 }
 
@@ -5723,27 +5707,15 @@ html.light-theme .analytics {
 }
 
 /* --------------------------------------------------------------------------
-   群助手：两列网格；置顶/名字与记忆/成员两两成对。
+   群助手：页签工作台。接话、人格与记忆、判定与搜索各占一页，
+   卡片在页内两列排；保存条固定在视口底部，不跟着长页面跑。
    -------------------------------------------------------------------------- */
 
 #view-notify .notify-llm-body {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-4);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
   align-items: start;
-}
-
-/* 群助手段落多，卡片内边距比其它 panel 再紧一档，避免页面被撑得过长。 */
-#view-notify .notify-llm-body > section {
-  padding: var(--sp-4);
-}
-
-#view-notify .notify-llm-body > * {
-  grid-column: 1 / -1;
-}
-
-#view-notify .notify-llm-body > .notify-llm-half {
-  grid-column: auto / span 1;
 }
 
 #view-notify #notify-llm-summary {
@@ -5763,25 +5735,104 @@ html.light-theme .analytics {
   display: none;
 }
 
-/* 六个行为开关做成小卡片，三列两行，比一行六个更好扫。 */
+/* 三段式页签：和面板头部同一套圆角、描边与底色，不做成三个大按钮。 */
+#view-notify .notify-llm-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-3);
+}
+
+#view-notify .notify-llm-tab {
+  flex: 1 1 10rem;
+  min-height: 40px;
+  padding: var(--sp-2) var(--sp-4);
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 650;
+  cursor: pointer;
+  transition:
+    color var(--dur) var(--ease),
+    background var(--dur) var(--ease),
+    border-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+
+#view-notify .notify-llm-tab:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface-1) 62%, transparent);
+}
+
+#view-notify .notify-llm-tab[aria-selected="true"] {
+  color: var(--brand);
+  border-color: var(--line);
+  background: var(--surface-1);
+  box-shadow: var(--sh-1);
+}
+
+#view-notify .notify-llm-tab:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+/* 页签内容：两列卡片；整宽卡片横跨两列，成对的小卡片各占一列。 */
+#view-notify .notify-llm-tabpanel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+  align-items: start;
+  min-width: 0;
+}
+
+#view-notify .notify-llm-tabpanel[hidden] {
+  display: none;
+}
+
+#view-notify .notify-llm-tabpanel > section {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: var(--sp-4);
+}
+
+#view-notify .notify-llm-tabpanel > .notify-llm-half {
+  grid-column: auto / span 1;
+}
+
+/* 六个行为开关改成表格式清单：标题在左、解释在右，不再被等高网格拉出空洞。 */
 #view-notify .notify-llm-switches {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-3);
-  margin-top: var(--sp-4);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  margin-top: var(--sp-3);
+  border-top: 1px solid var(--line);
 }
 
 #view-notify .notify-llm-switch-row {
   display: grid;
-  align-content: start;
-  gap: var(--sp-1);
-  padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--surface-3);
+  grid-template-columns: minmax(9.5rem, 0.45fr) minmax(0, 1.55fr);
+  gap: var(--sp-1) var(--sp-4);
+  align-items: start;
+  padding: var(--sp-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+}
+
+#view-notify .notify-llm-switch-row:last-child {
+  border-bottom: 0;
 }
 
 #view-notify .notify-llm-switch-control {
   align-items: flex-start;
+  gap: var(--sp-2);
 }
 
 #view-notify .notify-llm-switch-label {
@@ -5790,12 +5841,13 @@ html.light-theme .analytics {
 }
 
 #view-notify .notify-llm-switch-help {
-  line-height: 1.45;
+  margin: 1px 0 0;
+  line-height: 1.5;
 }
 
-/* 什么时候能插话：接在六个行为开关下面，窄屏收成一列。 */
+/* 什么时候能插话：名字 / 随机 / 话题一行三格，和上面的开关清单分开。 */
 #view-notify .notify-llm-wake {
-  margin-top: var(--sp-5);
+  margin-top: var(--sp-4);
   padding-top: var(--sp-4);
   border-top: 1px dashed var(--line);
 }
@@ -5813,13 +5865,13 @@ html.light-theme .analytics {
 
 #view-notify .notify-llm-wake-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-3) var(--sp-4);
   margin-top: var(--sp-3);
 }
 
 #view-notify .notify-llm-wake-wide {
-  grid-column: 1 / -1;
+  grid-column: auto;
 }
 
 #view-notify .notify-llm-wake-topic-head {
@@ -5844,18 +5896,42 @@ html.light-theme .analytics {
   font-weight: 600;
 }
 
+#view-notify #notify-llm-wake-keywords {
+  min-height: 6.2rem;
+  resize: vertical;
+}
+
 #view-notify #notify-llm-wake-keyword-count[data-tone="warn"] {
   color: var(--warn);
 }
 
-@media (max-width: 700px) {
-  #view-notify .notify-llm-wake-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+/* 人格卡：左边选默认卡和卡列表，右边编辑器；长说明不再把整张卡拉长。 */
+#view-notify #notify-llm-persona {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: var(--sp-3) var(--sp-4);
+  align-items: start;
+}
 
-  #view-notify .notify-llm-wake-wide {
-    grid-column: auto;
-  }
+#view-notify #notify-llm-persona > .subsection-title,
+#view-notify #notify-llm-persona > p.settings-help-text:not(.notify-watch-empty) {
+  grid-column: 1 / -1;
+}
+
+#view-notify #notify-llm-persona > .control-group,
+#view-notify #notify-llm-persona > .notify-llm-persona-list,
+#view-notify #notify-llm-persona > .notify-watch-empty {
+  grid-column: 1;
+}
+
+#view-notify #notify-llm-persona > .notify-llm-persona-editor {
+  grid-column: 2;
+  grid-row: 3 / span 3;
+  min-width: 0;
+  margin: 0;
+  padding: 0 0 0 var(--sp-4);
+  border-top: 0;
+  border-left: 1px solid var(--line);
 }
 
 /* 接话判定：地址、滑杆、密钥跨两列，窄屏收成一列。 */
@@ -5894,17 +5970,6 @@ html.light-theme .analytics {
   min-width: 0;
 }
 
-@media (max-width: 700px) {
-  #view-notify .notify-llm-decide-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  #view-notify .notify-llm-decide-wide {
-    grid-column: auto;
-  }
-}
-
-/* 群助手内部已有的小卡片稍微换底，和白色 section 卡分层。 */
 #view-notify .notify-llm-provider-card,
 #view-notify .notify-llm-memory-group,
 #view-notify .notify-llm-member-group,
@@ -5912,46 +5977,188 @@ html.light-theme .analytics {
   background: var(--surface-3);
 }
 
-#view-notify .notify-llm-body > .notify-llm-save {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-2) var(--sp-3);
-  margin: 0;
-  padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--line);
+/* 原生文件选择框在深色/浅色下都太跳，统一成轻量的次要按钮。 */
+#view-notify .notify-llm-sticker-upload input[type="file"] {
+  flex: 1 1 16rem;
+  min-width: 0;
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+}
+
+#view-notify .notify-llm-sticker-upload input[type="file"]::file-selector-button {
+  min-height: 32px;
+  margin-right: var(--sp-2);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--line-strong);
   border-radius: var(--r-sm);
+  background: var(--surface-1);
+  color: var(--text-dim);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* 保存方式徽标：只标少数会绕过整页保存的按钮，其余靠底部图例说明。 */
+#view-notify .notify-save-mode {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  margin-left: 2px;
+  padding: 0 var(--sp-2);
+  border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  border-radius: var(--r-pill);
   background: var(--surface-3);
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
 }
 
-#view-notify .notify-llm-save .notify-dirty {
+#view-notify .notify-save-mode[data-mode="instant"] {
+  border-color: color-mix(in srgb, var(--ok) 28%, var(--line));
+  background: color-mix(in srgb, var(--ok) 7%, var(--surface-1));
+  color: var(--ok);
+}
+
+#view-notify .notify-save-mode[data-mode="single"] {
+  border-color: color-mix(in srgb, var(--brand) 28%, var(--line));
+  background: color-mix(in srgb, var(--brand) 7%, var(--surface-1));
+  color: var(--brand);
+}
+
+#view-notify .notify-save-mode[data-mode="apply"] {
+  border-color: color-mix(in srgb, var(--warn) 30%, var(--line));
+  background: color-mix(in srgb, var(--warn) 7%, var(--surface-1));
+  color: var(--warn);
+}
+
+/* 页面底部保存条：两个作用域并排，滚动时始终可见。 */
+#view-notify {
+  padding-bottom: 160px;
+}
+
+#view-notify .notify-save-dock {
+  position: fixed;
+  left: 50%;
+  bottom: var(--sp-3);
+  z-index: 40;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0 var(--sp-4);
+  width: min(calc(100vw - var(--sp-6) * 2), 1272px);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--surface-1) 97%, transparent);
+  box-shadow: var(--sh-3);
+  backdrop-filter: blur(12px);
+  transform: translateX(-50%);
+}
+
+#view-notify .notify-save-scope {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+#view-notify .notify-save-scope + .notify-save-scope {
+  padding-left: var(--sp-4);
+  border-left: 1px solid var(--line);
+}
+
+#view-notify .notify-save-scope-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-2);
+}
+
+#view-notify .notify-save-scope-name {
+  color: var(--text);
+  font-size: var(--fs-sm);
+  font-weight: 700;
+}
+
+#view-notify .notify-save-scope-meta {
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+}
+
+#view-notify .notify-save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin-left: auto;
+  color: var(--ok);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+#view-notify .notify-save-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+#view-notify .notify-save-scope:has(.notify-dirty:not([hidden])) .notify-save-state {
+  display: none;
+}
+
+#view-notify .notify-save-scope-head .notify-dirty {
   margin: 0 0 0 auto;
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  font-weight: 600;
 }
 
-/* 页面底部保存条：白色浮岛，而不是又一行裸按钮。 */
-#view-notify .notify-actions {
+#view-notify .notify-save-mobile-note {
+  display: none;
+  margin: 0;
+  color: var(--warn);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+#view-notify .notify-save-dock:has(.notify-dirty:not([hidden])) {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line-strong));
+}
+
+#view-notify .notify-save-scope-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-2) var(--sp-3);
+  gap: var(--sp-1) var(--sp-2);
+}
+
+#view-notify .notify-save-scope-actions .btn-primary,
+#view-notify .notify-save-scope-actions .btn-secondary {
+  min-height: 36px;
+}
+
+#view-notify .notify-save-result {
+  flex: 1 1 10rem;
+  min-width: 0;
   margin: 0;
-  padding: var(--sp-3) var(--sp-4);
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--surface-1);
-  box-shadow: var(--sh-1);
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
 }
 
-#view-notify .notify-actions .notify-dirty {
-  margin: 0 0 0 auto;
-}
-
-#view-notify #notify-action-result {
-  margin: 0;
-}
-
-#view-notify #notify-action-result:empty {
+#view-notify .notify-save-result:empty {
   display: none;
+}
+
+#view-notify .notify-save-legend {
+  grid-column: 1 / -1;
+  margin: var(--sp-2) 0 0;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
 }
 
 /* --------------------------------------------------------------------------
@@ -5962,18 +6169,44 @@ html.light-theme .analytics {
   #view-notify .notify-channel-grid,
   #view-notify .notify-rules-body,
   #view-notify .notify-advanced-body,
-  #view-notify .notify-llm-body {
+  #view-notify .notify-llm-tabpanel {
     grid-template-columns: minmax(0, 1fr);
   }
 
   #view-notify .notify-rules-body > section,
-  #view-notify .notify-llm-body > *,
-  #view-notify .notify-llm-body > .notify-llm-half {
+  #view-notify .notify-llm-tabpanel > section,
+  #view-notify .notify-llm-tabpanel > .notify-llm-half {
     grid-column: 1 / -1;
   }
 
-  #view-notify .notify-llm-switches {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  #view-notify #notify-llm-persona {
+    display: block;
+  }
+
+  #view-notify #notify-llm-persona > .notify-llm-persona-editor {
+    margin-top: var(--sp-4);
+    padding: var(--sp-4) 0 0;
+    border-top: 1px dashed var(--line);
+    border-left: 0;
+  }
+}
+
+@media (max-width: 900px) {
+  #view-notify .notify-llm-wake-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-wake-wide {
+    grid-column: auto;
+  }
+
+  #view-notify {
+    padding-bottom: 170px;
+  }
+
+  #view-notify .notify-save-dock {
+    width: min(calc(100vw - var(--sp-4) * 2), 1272px);
+    padding: var(--sp-2) var(--sp-3);
   }
 }
 
@@ -5986,8 +6219,9 @@ html.light-theme .analytics {
     grid-column: auto;
   }
 
-  #view-notify .notify-llm-switches {
+  #view-notify .notify-llm-switch-row {
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-1);
   }
 
   #view-notify .notify-llm-search-grid {
@@ -6024,7 +6258,7 @@ html.light-theme .analytics {
     padding: var(--sp-4);
   }
 
-  #view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body) > :is(section, details) {
+  #view-notify :is(.notify-channel-grid, .notify-channel-side, .notify-rules-body, .notify-advanced-body, .notify-llm-body, .notify-llm-tabpanel) > :is(section, details) {
     padding: var(--sp-4);
   }
 
@@ -6032,18 +6266,95 @@ html.light-theme .analytics {
     padding: var(--sp-3) var(--sp-4);
   }
 
+  #view-notify .notify-llm-tab {
+    flex: 1 1 0;
+    min-height: 36px;
+    padding: var(--sp-1) var(--sp-2);
+    font-size: var(--fs-xs);
+  }
+
   #view-notify .notify-llm-switch-row {
-    padding: var(--sp-3);
+    padding: var(--sp-2) 0;
   }
 
-  #view-notify .notify-actions {
-    flex-direction: column;
-    align-items: stretch;
+  #view-notify .notify-save-dock {
+    bottom: var(--sp-2);
+    width: calc(100vw - var(--sp-4) * 2);
+    border-radius: var(--r-md);
   }
 
-  #view-notify .notify-actions .notify-dirty {
-    margin: 0;
-    order: -1;
+  #view-notify .notify-save-scope-meta {
+    display: none;
+  }
+
+}
+
+/* 手机上保存条要常驻，但不能吃掉半屏：两个作用域各一行，说明收进桌面端。 */
+@media (max-width: 560px) {
+  #view-notify {
+    padding-bottom: 150px;
+  }
+
+  #view-notify .notify-save-dock {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+    padding: var(--sp-1) var(--sp-2);
+  }
+
+  #view-notify .notify-save-scope {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  #view-notify .notify-save-scope + .notify-save-scope {
+    padding-top: 2px;
+    padding-left: 0;
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+
+  #view-notify .notify-save-scope-head {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  #view-notify .notify-save-scope-head .notify-dirty {
+    display: none;
+  }
+
+  #view-notify .notify-save-dock:has(.notify-dirty:not([hidden])) .notify-save-mobile-note {
+    display: block;
+    grid-column: 1 / -1;
+    padding: 0 var(--sp-2) var(--sp-1);
+  }
+
+  #view-notify .notify-save-scope-actions {
+    flex: 0 0 auto;
+    justify-content: flex-end;
+  }
+
+  #view-notify .notify-save-scope-actions .btn-primary,
+  #view-notify .notify-save-scope-actions .btn-secondary {
+    min-height: 34px;
+    padding: var(--sp-1) var(--sp-2);
+    font-size: var(--fs-xs);
+  }
+
+  #view-notify .notify-save-state {
+    display: none;
+  }
+
+  #view-notify .notify-save-legend {
+    display: none;
+  }
+
+  #view-notify .notify-llm-decide-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #view-notify .notify-llm-decide-wide {
+    grid-column: auto;
   }
 }
 

@@ -99,7 +99,55 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     ],
     emoji: { id: 'openmoji', label: 'OpenMoji（标题符号）', size: 1_475_052, installed: true, active: true, installed_bytes: 1_475_052 },
   });
-  const settings = () => ({ pending_live_events: pending(), revision, card_font: cardFont(), config: shownConfig(), secret_revision: 1, openid_revision: 1, credentials_generation: 7, watch_revision: 1, appsecret_set: true, openid_set: true, openid_bound_at: now() - 86400, ...budget(), ...watchFields() });
+  // LLM fixture: a populated panel for screenshot/browser checks. The mock has
+  // no /api/notify/llm/* routes, but the panel reads from GET /api/notify, so
+  // this is enough to render providers, personas, search and decide.
+  const llmPersonas = () => ({
+    revision: 3,
+    default_id: 'persona-1',
+    builtin: { name: '内置卡：大肥鱼', content: '你是直播间群里的助手，说话短、接得住梗，不端着。' },
+    cards: [
+      { id: 'persona-1', name: '群友', content: '像群友一样接话，别像客服。', updated_at: now() - 3600 },
+      { id: 'persona-2', name: '深夜电台', content: '语速慢一点，适合深夜。', updated_at: now() - 7200 },
+    ],
+  });
+  const llmConfig = () => ({
+    enabled: true,
+    episodic: true,
+    knowledge: true,
+    members: true,
+    auto: true,
+    direct: true,
+    stickers: true,
+    model: '',
+    pins: ['直播公告在主群置顶', '回答尽量两行内'],
+    aliases: ['小肥鱼', '鱼鱼'],
+    wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
+    comment_live: true,
+    personas: llmPersonas(),
+  });
+  const llmReadback = () => ({
+    providers: [{
+      id: 'p1',
+      name: 'DeepSeek 官方',
+      base_url: 'https://api.deepseek.com',
+      protocol: 'chat_completions',
+      auth: 'bearer',
+      thinking_format: 'deepseek',
+      api_key_set: true,
+      models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts: [] }],
+    }],
+    memory: [],
+    members: [],
+    stickers: [],
+    selection: '',
+    personas: llmPersonas(),
+    search: { enabled: true, backend: 'tavily', endpoint: '', max_uses: 2, key_set: true },
+    decide: { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, style: 'chat', key_set: true },
+    comment_live: true,
+    wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
+  });
+  const settings = () => ({ pending_live_events: pending(), revision, card_font: cardFont(), config: { ...shownConfig(), llm: llmConfig() }, llm: llmReadback(), secret_revision: 1, openid_revision: 1, credentials_generation: 7, watch_revision: 1, appsecret_set: true, openid_set: true, openid_bound_at: now() - 86400, ...budget(), ...watchFields() });
   const status = () => {
     const t = now();
     const last = mode === 'low' ? { ok: false, status: 'skipped_quota', at: t - 600 }
