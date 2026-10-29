@@ -10,6 +10,7 @@ use super::super::event::LiveInfo;
 use super::super::llm;
 use super::super::llm::comment::{self, Brief, Miss};
 use super::super::llm::complete::Route;
+use super::super::llm::search::Search;
 use crate::config::Channel;
 use crate::storage::Store;
 use std::collections::HashMap;
@@ -40,6 +41,9 @@ pub(super) struct Caption {
     routes: Vec<Route>,
     /// The cover to send the model, `None` when the route cannot see images.
     cover: Option<String>,
+    /// The lookup tool, when the panel has search on: one lookup is allowed
+    /// when the model does not know the channel, and it shares the deadline.
+    search: Option<std::sync::Arc<Search>>,
     /// What the group roster calls this channel; the notice already carries
     /// the official name, so this is the caption's own way to say it.
     alias: Option<String>,
@@ -82,7 +86,14 @@ impl Caption {
             start: start.as_deref(),
             cover: self.cover.as_deref(),
         };
-        comment::live(&self.http, &self.card, &self.routes, &brief).await
+        comment::live(
+            &self.http,
+            &self.card,
+            &self.routes,
+            self.search.as_deref(),
+            &brief,
+        )
+        .await
     }
 
     /// The last few dozen streams as one line each, newest first, and who this
@@ -246,6 +257,7 @@ impl super::Worker {
             card: llm::persona(&self.store),
             routes,
             cover,
+            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key),
             alias,
             youtube,
             live,

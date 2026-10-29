@@ -2293,7 +2293,7 @@ fn go_live(key: &str, name: &str, title: &str) -> OutItem {
 }
 
 #[tokio::test]
-async fn a_go_live_caption_is_one_relay_call_and_never_offers_search() {
+async fn a_go_live_caption_does_not_offer_search_while_the_switch_is_off() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("他今晚大概要打到半夜"))]).await;
@@ -2326,6 +2326,51 @@ async fn a_go_live_caption_is_one_relay_call_and_never_offers_search() {
     assert!(
         requests[0].1["tools"].is_null(),
         "the caption must not bring search tools: {}",
+        requests[0].1
+    );
+}
+
+/// The panel's lookup switch reaches the caption too: a model that does not
+/// know the channel may spend one lookup, and the notice still waits inside
+/// the same deadline. Search being on must not mean one call per caption —
+/// it only means the tool is on the table.
+#[tokio::test]
+async fn a_go_live_caption_offers_search_when_the_panel_turned_it_on() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("他今晚大概要打到半夜"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (mut worker, now) = worker_with(&store).await;
+    // What a reload leaves behind when the operator turns lookups on: the
+    // switch in the config and the key in the sealed settings.
+    worker.cfg.llm.search.enabled = true;
+    worker.cfg.llm.search.backend = crate::notify::config::SearchBackend::Tavily;
+    worker.llm_search_key = zeroize::Zeroizing::new("search-key".to_string());
+
+    let line = worker
+        .live_comment(
+            &[go_live(
+                "stream.live:twitch:shishidoakari",
+                "獅子堂あかり",
+                "深夜杂谈",
+            )],
+            now,
+        )
+        .await
+        .expect("a healthy relay answers the caption");
+    assert_eq!(line, "他今晚大概要打到半夜");
+
+    let requests = relay.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "a model that knows the channel asks for nothing: {requests:?}"
+    );
+    assert!(
+        requests[0].1["tools"].is_array(),
+        "the caption has to offer the lookup when search is on: {}",
         requests[0].1
     );
 }

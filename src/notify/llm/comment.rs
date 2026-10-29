@@ -19,6 +19,7 @@
 //! reply was unusable" all look the same unless the attempt says so.
 
 use super::complete::{self, Fail, Route};
+use super::search::Search;
 use super::{prompt, Message};
 
 /// Long enough for a joke or a fact, short enough to stay a caption.
@@ -103,6 +104,7 @@ pub(crate) async fn live(
     http: &reqwest::Client,
     card: &str,
     routes: &[Route],
+    search: Option<&Search>,
     brief: &Brief<'_>,
 ) -> Result<String, Miss> {
     if routes.is_empty() || brief.name.trim().is_empty() {
@@ -114,13 +116,16 @@ pub(crate) async fn live(
     };
     let question = Message::user(ask(brief, picture.is_some()));
     let messages = vec![
-        Message::system(prompt::caption(card)),
+        Message::system(prompt::caption(card, search.is_some())),
         match picture {
             Some(image) => question.with_image(image),
             None => question,
         },
     ];
-    let reply = complete::chat(http, routes, &messages, None)
+    // Search is off the table unless the panel turned it on: the model may ask
+    // for one lookup when it does not know the channel, and the relay answers
+    // inside the same deadline.
+    let reply = complete::chat(http, routes, &messages, search)
         .await
         .map_err(Miss::Relay)?;
     clean(&reply).ok_or(Miss::Unusable)

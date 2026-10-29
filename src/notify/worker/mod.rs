@@ -61,14 +61,14 @@ const GATEWAY_EVENTS: usize = 32;
 /// this long, so commands and gateway events never wait behind it.
 const SEND_CAP_SECS: u64 = 25;
 /// How long a live notice may wait for its caption. This is the only deadline
-/// the attempt has, so it has to fit every part that can spend time before the
-/// answer arrives: the material fetch (4s), the cover download (10s) and one
-/// relay call (`complete::REQUEST_TIMEOUT`, 25s) add up to 39s. A shorter
-/// budget would cut off a relay that was already answering, and the failure
-/// then reads as "the model never replied". Two full relay attempts
-/// deliberately do not fit: a slow first relay should cost the caption, not the
+/// the attempt has, so it has to fit everything that can spend time before the
+/// line arrives: the material fetch (4s), the cover download (10s), the call
+/// that may decide to search, and the call that writes the line after the
+/// lookup (`complete::REQUEST_TIMEOUT`, 25s each). 60s fits one slow relay call
+/// plus a normal one; two calls that both burn their timeout are cut on
+/// purpose — a relay that cannot answer should cost the caption, not the
 /// notice.
-const COMMENT_CAP_SECS: u64 = 40;
+const COMMENT_CAP_SECS: u64 = 60;
 /// Keep the gateway this long after losing execution authority, so a
 /// momentary sender-status flap does not reconnect the session.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;

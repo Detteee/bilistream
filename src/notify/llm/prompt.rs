@@ -262,8 +262,13 @@ pub(crate) fn assemble(
 /// handed a notice it cannot see will restate the notice instead of reacting to
 /// it. Same persona, so the line still sounds like this bot; only the rules
 /// about who is speaking change.
-pub(crate) fn caption(card: &str) -> String {
-    format!("{}\n\n{}", card_or_default(card), CAPTION_OVERLAY)
+pub(crate) fn caption(card: &str, search: bool) -> String {
+    let mut out = format!("{}\n\n{}", card_or_default(card), CAPTION_OVERLAY);
+    if search {
+        out.push('\n');
+        out.push_str(CAPTION_SEARCH);
+    }
+    out
 }
 
 /// Platform truth for a caption. Short on purpose: every extra rule is another
@@ -281,6 +286,11 @@ const CAPTION_OVERLAY: &str = "\
 
 能推的就推：日文标题里的「大会ぶり」就是「自大会以来第一次」，顺着说好久没播是对的；封面是 APEX 就能聊决赛圈、聊手感。推不出来的事（在线人数、心情、昨天干了什么）不要当事实说，开玩笑可以，编事情不行。
 ";
+
+/// The extra rule a caption gets when the panel has lookups on. The caller
+/// keeps the deadline: one lookup is one more relay call.
+const CAPTION_SEARCH: &str = "\
+拿不准就查一次：不认识这个人、不熟这个企划或游戏、想确认他最近在播什么，可以先搜一次再写。搜到就用，搜不到就按你知道的写；不要说你在查，也不要提搜到了什么。";
 
 /// The stable prefix. Same card in, same bytes out — no clock, no counter, no
 /// ordering that depends on the request.
@@ -901,7 +911,7 @@ mod tests {
 
     #[test]
     fn a_caption_gets_the_persona_and_its_own_rules_not_the_chat_overlay() {
-        let text = caption("你叫大肥鱼");
+        let text = caption("你叫大肥鱼", false);
         assert!(text.starts_with("你叫大肥鱼"), "{text}");
         assert!(text.contains("不要复述通知"), "{text}");
         // Quoting the title back is the failure the operator saw: the model
@@ -919,7 +929,22 @@ mod tests {
         assert!(!text.contains("你的视野有限"), "{text}");
         assert!(!text.contains("只以【节目摘要】"), "{text}");
         // An empty card still gets the shipped persona, same as a real turn.
-        assert!(caption("").contains(DEFAULT_PERSONA.trim()), "shipped card");
+        assert!(
+            caption("", false).contains(DEFAULT_PERSONA.trim()),
+            "shipped card"
+        );
+    }
+
+    #[test]
+    fn only_a_caption_that_may_search_says_so() {
+        let quiet = caption("你叫大肥鱼", false);
+        let able = caption("你叫大肥鱼", true);
+        assert!(!quiet.contains("拿不准就查一次"), "{quiet}");
+        assert!(able.contains("拿不准就查一次"), "{able}");
+        assert!(able.contains("不要说你在查"), "{able}");
+        // The rule is the only difference: turning lookups on must not
+        // change how a confident caption reads.
+        assert!(able.starts_with(&quiet), "the lookup note goes last");
     }
 
     #[test]
