@@ -232,8 +232,12 @@ impl ResolvedWatchChannel {
             title: observed
                 .iter()
                 .find_map(|obs| obs.title.clone().filter(|title| !title.trim().is_empty())),
+            // Twitch hands out a grey placeholder card until the encoder has
+            // been up for a while and the notice leaves before that, so a
+            // twitch-only channel gets no cover at all rather than a grey one.
             thumbnail: observed
                 .iter()
+                .filter(|obs| !obs.platform.eq_ignore_ascii_case("twitch"))
                 .find_map(|obs| obs.thumbnail.clone().filter(|url| !url.trim().is_empty())),
             start_actual: observed
                 .iter()
@@ -609,6 +613,37 @@ mod tests {
         let info = watched[0].live_info(&[youtube]).unwrap();
         assert_eq!(info.start_actual, None);
         assert!(info.is_premiere);
+    }
+
+    #[test]
+    fn a_twitch_placeholder_is_not_the_notice_cover_but_a_youtube_one_is() {
+        // The overlay row still carries what the platform published; it is the
+        // notice's summary that must not turn Twitch's grey stand-in into a
+        // cover (the private card and the group card both upload it).
+        let watched = watch();
+        let twitch = LiveObservation {
+            platform: "twitch".into(),
+            channel_id: "somelogin".into(),
+            channel_name: String::new(),
+            title: Some("夜の配信".into()),
+            thumbnail: Some("https://example.test/placeholder.jpg".into()),
+            start_actual: None,
+            is_premiere: false,
+        };
+        let info = watched[0]
+            .live_info(std::slice::from_ref(&twitch))
+            .expect("live");
+        assert_eq!(info.thumbnail, None);
+        let mut youtube = twitch.clone();
+        youtube.platform = "youtube".into();
+        youtube.channel_id = "UCwatched".into();
+        youtube.thumbnail = Some("https://example.test/yt.jpg".into());
+        let info = watched[0].live_info(&[twitch, youtube]).expect("live");
+        assert_eq!(
+            info.thumbnail.as_deref(),
+            Some("https://example.test/yt.jpg"),
+            "a real cover from another platform still reaches the notice"
+        );
     }
 
     #[test]

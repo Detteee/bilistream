@@ -733,25 +733,26 @@ impl Worker {
         } else {
             ""
         };
+        // Prose, not a field dump: a token-like label makes the redactor drop
+        // the rest of the record, so `decide_key=false` used to hide the two
+        // switches this line exists to report.
+        let switch = |on: bool| if on { "开着" } else { "关着" };
         if reason.is_empty() {
             tracing::info!(
+                "QQ 群助手就绪：{} 个提供商可用；{} 个群开着群助手；自动搭话{}；接话判定{}；开播评论{}；搜索：{}",
                 providers,
                 groups,
-                auto = llm.auto,
-                decide = llm.decide.enabled,
-                decide_key,
-                comment,
-                search,
-                "QQ 群助手就绪"
+                switch(llm.auto),
+                switch(llm.decide.enabled),
+                switch(comment),
+                search
             );
         } else {
             tracing::info!(
+                "QQ 群助手可能不说话：{}（{} 个提供商可用；{} 个群开着群助手）",
+                reason,
                 providers,
-                groups,
-                auto = llm.auto,
-                decide = llm.decide.enabled,
-                decide_key,
-                "QQ 群助手可能不说话：{reason}"
+                groups
             );
         }
     }

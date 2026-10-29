@@ -255,12 +255,32 @@ pub(crate) fn assemble(
     messages
 }
 
-/// The card plus the platform rules: the voice a one-off line should borrow
-/// when there is no conversation to keep. Same bytes as `assemble` produces for
-/// a real turn, so the comment cannot sound like a different bot.
-pub(crate) fn voice(card: &str, search: bool) -> String {
-    head(card, search)
+/// The card plus the rules a go-live caption needs.
+///
+/// Deliberately not [`head`]: that overlay is written for answering a group,
+/// and a model that reads "只看得到 @ 你的那条" and "以【节目摘要】为准" while being
+/// handed a notice it cannot see will restate the notice instead of reacting to
+/// it. Same persona, so the line still sounds like this bot; only the rules
+/// about who is speaking change.
+pub(crate) fn caption(card: &str) -> String {
+    format!("{}\n\n{}", card_or_default(card), CAPTION_OVERLAY)
 }
+
+/// Platform truth for a caption. Short on purpose: every extra rule is another
+/// thing the model can copy instead of writing a sentence.
+const CAPTION_OVERLAY: &str = "\
+# 覆盖层：开播通知后面的那一句
+
+现在不是谁在问你话。一条开播通知已经发出去了，谁开播、什么标题、几点、哪个平台，通知里都写着。你只写附在通知后面的那一句。
+
+不要复述通知：不写「开播了」，不念标题，不报平台和时间，不数在线人数，也不要写成「某某开播了，标题是……」这种句式。不写链接，不写 Markdown，不用引号把整句包起来，不解释自己在做什么。
+
+标题和封面是给你判断用的材料，不是给你念的内容：从标题猜他今天播什么、这企划有什么梗，从封面看出画面和气氛，然后把推断直接说出来。不要描述材料本身，不要写「标题是…」「封面里…」「画面中…」。要的是你的吐槽或话题，不是一份转述。他最近播过什么、现在跟谁一起播，也是材料：连着几场同一款游戏、老搭档又凑到一起，这种就值得接一句。
+
+形状是这样的：通知说「花芽すみれ 开播了 · APEX」，你写「すみれ又开APEX了，蹲一个决赛圈」；通知说「大会ぶりに起動していくう」，你写「好久没启动的样子，不知道手感还在不在～」。挑通知里的一件事往下接，接的是你自己的想法，不是把通知换个说法再念一遍。
+
+能推的就推：日文标题里的「大会ぶり」就是「自大会以来第一次」，顺着说好久没播是对的；封面是 APEX 就能聊决赛圈、聊手感。推不出来的事（在线人数、心情、昨天干了什么）不要当事实说，开玩笑可以，编事情不行。
+";
 
 /// The stable prefix. Same card in, same bytes out — no clock, no counter, no
 /// ordering that depends on the request.
@@ -878,6 +898,21 @@ fn json_body(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caption_gets_the_persona_and_its_own_rules_not_the_chat_overlay() {
+        let text = caption("你叫大肥鱼");
+        assert!(text.starts_with("你叫大肥鱼"), "{text}");
+        assert!(text.contains("不要复述通知"), "{text}");
+        // The chat overlay says the bot sees only messages addressed to it and
+        // must answer from the programme summary. Read by a model holding a
+        // go-live notice it cannot otherwise see, that turns "react to this"
+        // into "repeat this", which is the bug this prompt replaces.
+        assert!(!text.contains("你的视野有限"), "{text}");
+        assert!(!text.contains("只以【节目摘要】"), "{text}");
+        // An empty card still gets the shipped persona, same as a real turn.
+        assert!(caption("").contains(DEFAULT_PERSONA.trim()), "shipped card");
+    }
 
     #[test]
     fn a_picture_is_for_reading_the_message_not_for_taking_inventory() {

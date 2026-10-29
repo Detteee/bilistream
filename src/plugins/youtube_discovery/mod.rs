@@ -448,6 +448,61 @@ struct PlaylistStatus {
 
 static PLAYLIST_STATUS: Mutex<Option<PlaylistStatus>> = Mutex::new(None);
 
+/// Latest uploads per channel, from the same routine playlist poll that
+/// classifies live streams. Anything that needs to know what a channel has been
+/// playing — the go-live caption does — reads this instead of asking again.
+static UPLOADS: Mutex<Option<HashMap<String, Vec<Upload>>>> = Mutex::new(None);
+
+/// One upload as the probe last saw it.
+pub(crate) struct Upload {
+    pub title: String,
+    /// When YouTube published it, unix seconds, when the feed said.
+    pub at: Option<u64>,
+}
+
+/// The channel's latest uploads, newest first, as of the last poll. Empty when
+/// the probe has not reached this channel yet; nothing here goes to the network.
+pub(crate) fn recent_uploads(channel_id: &str, limit: usize) -> Vec<Upload> {
+    let guard = UPLOADS.lock().unwrap_or_else(|error| error.into_inner());
+    guard
+        .as_ref()
+        .and_then(|all| all.get(channel_id))
+        .map(|uploads| {
+            uploads
+                .iter()
+                .take(limit)
+                .map(|upload| Upload {
+                    title: upload.title.clone(),
+                    at: upload.at,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The snapshot a caption reads, built from the poll's own feed entries.
+fn uploads_from(seen: &HashMap<String, Vec<FeedEntry>>) -> HashMap<String, Vec<Upload>> {
+    seen.iter()
+        .map(|(channel, entries)| {
+            let uploads = entries
+                .iter()
+                .map(|entry| Upload {
+                    title: entry.title.clone(),
+                    at: entry
+                        .published
+                        .as_deref()
+                        .and_then(crate::notify::format::unix_secs_from_rfc3339),
+                })
+                .collect();
+            (channel.clone(), uploads)
+        })
+        .collect()
+}
+
+fn publish_uploads(seen: &HashMap<String, Vec<FeedEntry>>) {
+    *UPLOADS.lock().unwrap_or_else(|error| error.into_inner()) = Some(uploads_from(seen));
+}
+
 /// Uploads-playlist polling as of the worker's last loop; `None` before the
 /// first loop or without a key.
 pub(crate) fn playlist_status() -> Option<serde_json::Value> {
@@ -679,6 +734,7 @@ impl Worker {
             // Nothing can be classified without a key; drop stale items too.
             *DISCOVERY.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *PLAYLIST_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *UPLOADS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self = Worker::default();
             crate::webui::stream_list::wake();
             return Ok(());
@@ -1036,6 +1092,7 @@ impl Worker {
                 PlaylistOutcome::Failed => {}
             }
         }
+        publish_uploads(&self.playlist_seen);
     }
 
     async fn classify(
@@ -1332,6 +1389,32 @@ mod tests {
         assert!(text.contains("此前失败=12次"));
         assert!(text.contains("[ny] YouTube RSS 客户端创建失败"));
         assert!(!text.contains("synthetic-discovery-key"));
+    }
+
+    #[test]
+    fn the_uploads_probe_hands_its_titles_and_dates_to_whoever_asks() {
+        let entry = |id: &str, published: Option<&str>| FeedEntry {
+            video_id: id.to_string(),
+            channel_id: "UCprobe".to_string(),
+            channel_name: String::new(),
+            title: format!("{id} 标题"),
+            published: published.map(str::to_string),
+        };
+        let mut seen = HashMap::new();
+        seen.insert(
+            "UCprobe".to_string(),
+            vec![entry("a", Some("2026-10-28T12:00:00Z")), entry("b", None)],
+        );
+        publish_uploads(&seen);
+        let uploads = recent_uploads("UCprobe", 4);
+        assert_eq!(uploads.len(), 2);
+        assert_eq!(uploads[0].title, "a 标题");
+        assert_eq!(uploads[0].at, Some(1_793_188_800));
+        assert_eq!(uploads[1].at, None);
+        // A caption for a channel the probe has not reached gets nothing, not
+        // a stale title from somebody else.
+        assert!(recent_uploads("UCelsewhere", 4).is_empty());
+        assert_eq!(recent_uploads("UCprobe", 1).len(), 1);
     }
 
     #[test]

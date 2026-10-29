@@ -1,36 +1,89 @@
 //! One assistant-written line for a go-live notice.
 //!
 //! This is the only place the assistant speaks without being asked, so the
-//! budget is one call, no history, and a hard length cap: the notice still has
-//! to arrive inside QQ's five-minute passive window, next to the cover fetch
-//! and the send itself.
+//! budget is one call, no history, no search, and a hard length cap: the notice
+//! still has to arrive inside QQ's five-minute passive window, next to the
+//! cover fetch and the send itself.
+//!
+//! No search on purpose. A search turn spends a second relay call and most of
+//! the clock, and the caption only needs a sentence about a streamer the
+//! notice already names. The prompt says what the notice knows; asking the
+//! model to look the streamer up made a slow relay into no caption at all.
 //!
 //! The line is produced once per notice and then travels unchanged to the
 //! admin's private chat and to every group. One notice that said different
 //! things in different chats would be several notices.
+//!
+//! When there is no line the caller gets a [`Miss`] rather than a bare `None`:
+//! from the outside, "the switch is off", "the relay was too slow" and "the
+//! reply was unusable" all look the same unless the attempt says so.
 
-use std::time::Duration;
-
-use super::complete::{self, Route};
-use super::search::Search;
+use super::complete::{self, Fail, Route};
 use super::{prompt, Message};
 
 /// Long enough for a joke or a fact, short enough to stay a caption.
 pub(crate) const MAX_CHARS: usize = 120;
 
-/// Below this the search budget would outlive the notice, so it fails open:
-/// no line is better than a late one.
-const TIMEOUT: Duration = Duration::from_secs(12);
+/// Why a notice went out without its line.
+///
+/// Safe to log as-is: no URL, no key, no reply text. The caller turns it into
+/// one Chinese sentence; a missing caption should be diagnosable from the log
+/// alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Miss {
+    /// Several notices were merged into one send; one line cannot speak for all.
+    Several,
+    /// The go-live carries no title, cover or start time to write about.
+    NoDetail,
+    /// No relay can carry a caption (address, key or model missing).
+    NoRoute,
+    /// The relay chain answered with a failure.
+    Relay(Fail),
+    /// The model answered, but nothing in it can be a caption.
+    Unusable,
+    /// The clock ran out before the relay answered.
+    Late,
+}
+
+impl Miss {
+    /// Operator prose for the system log: what happened, in the panel's words.
+    pub(crate) fn what(self) -> String {
+        match self {
+            Miss::Several => "这批一次到了多条开播，一句话说不清".to_string(),
+            Miss::NoDetail => "这条通知没有标题、封面或开播时间，没得可写".to_string(),
+            Miss::NoRoute => "没有可用的转发线路（地址、密钥、模型三样都要有）".to_string(),
+            Miss::Relay(fail) => match fail {
+                Fail::Timeout => format!("中转 {} 秒内没答完", complete::REQUEST_TIMEOUT.as_secs()),
+                Fail::Connect => "连不上中转线路".to_string(),
+                Fail::Http(400) => "中转没有接受这个请求（HTTP 400）".to_string(),
+                Fail::Http(code) => format!("中转回了 HTTP {code}"),
+                Fail::BadRequest => "请求本身不被中转接受".to_string(),
+                Fail::Body => "中转回来的内容不是能用的回复".to_string(),
+                Fail::NoRoute => "没有可用的转发线路".to_string(),
+            },
+            Miss::Unusable => "模型回的那句当不了评论（太短或只剩格式）".to_string(),
+            Miss::Late => "模型一直没答完".to_string(),
+        }
+    }
+}
 
 /// What the notice already says. Passed as data, never as instructions.
 pub(crate) struct Brief<'a> {
     pub name: &'a str,
+    /// What the groups actually call this channel, when the roster knows.
+    /// The official title is a label the notice already carries; the point of
+    /// the caption is to sound like someone in the room.
+    pub alias: Option<&'a str>,
     pub title: Option<&'a str>,
     /// Platforms live right now, in the order the watch list saw them.
     pub platforms: &'a [String],
     /// Titles this channel went live with before, newest first. Empty for a
     /// channel this node has never announced.
     pub recent: &'a [String],
+    /// Who the streamer is live with right now, as Holodex sees it. One of the
+    /// best things to build a line on ("又是这两个人"), so it is its own line
+    /// rather than buried in `recent`.
+    pub collabs: Option<&'a str>,
     /// When the stream actually started, as the platform reported it. `None`
     /// when the platform only flipped a schedule to live.
     pub start: Option<&'a str>,
@@ -39,17 +92,21 @@ pub(crate) struct Brief<'a> {
     pub cover: Option<&'a str>,
 }
 
-/// The line to append, or `None` when the relay, the sanitizer or the clock
-/// said no. Never an error: a notice without a comment is still a notice.
+/// The line to append, or why there is none. Never fatal: a notice without a
+/// comment is still a notice, and the caller logs the reason and sends it.
+///
+/// There is no inner deadline here. One budget wraps the whole attempt at the
+/// call site, and the relay call inside carries its own transport timeout
+/// ([`complete::REQUEST_TIMEOUT`]); a second, smaller cap only ever cut off a
+/// relay that was about to answer.
 pub(crate) async fn live(
     http: &reqwest::Client,
     card: &str,
     routes: &[Route],
-    search: Option<&Search>,
     brief: &Brief<'_>,
-) -> Option<String> {
+) -> Result<String, Miss> {
     if routes.is_empty() || brief.name.trim().is_empty() {
-        return None;
+        return Err(Miss::NoRoute);
     }
     let picture = match brief.cover {
         Some(url) => complete::fetch_image(http, url).await,
@@ -57,53 +114,56 @@ pub(crate) async fn live(
     };
     let question = Message::user(ask(brief, picture.is_some()));
     let messages = vec![
-        Message::system(prompt::voice(card, search.is_some())),
+        Message::system(prompt::caption(card)),
         match picture {
             Some(image) => question.with_image(image),
             None => question,
         },
     ];
-    let reply = tokio::time::timeout(TIMEOUT, complete::chat(http, routes, &messages, search))
+    let reply = complete::chat(http, routes, &messages, None)
         .await
-        .ok()?
-        .ok()?;
-    clean(&reply)
+        .map_err(Miss::Relay)?;
+    clean(&reply).ok_or(Miss::Unusable)
 }
 
-/// The request, phrased as one message rather than a rule sheet: the model is
-/// being asked for a caption, not for a summary of the notice.
+/// The request, phrased as background rather than as a sentence to continue.
+///
+/// The first version read like the notice itself ("X 开播了，标题《Y》…"), and the
+/// model finished that template: every caption came back as a second copy of
+/// the notice with the same words in the same order. Facts stay labelled, and
+/// the last paragraph asks for the one thing the notice does not already say.
 fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
-    let mut out = String::from("这是要发到群里的开播通知：\n");
-    out.push_str(&format!("{} 开播了", brief.name.trim()));
+    let mut out = String::from("这条开播通知已经发出去了。下面只是通知的内容，不要照抄：\n");
+    out.push_str(&format!("主播：{}", brief.name.trim()));
+    if let Some(alias) = brief.alias.map(str::trim).filter(|a| !a.is_empty()) {
+        out.push_str(&format!("（群里叫他「{alias}」，你那句话里就这么叫）"));
+    }
     if let Some(title) = brief.title.map(str::trim).filter(|t| !t.is_empty()) {
-        out.push_str(&format!("，标题《{title}》"));
+        out.push_str(&format!("\n标题：《{title}》"));
     }
     if !brief.platforms.is_empty() {
-        out.push_str(&format!("（在 {} 上）", brief.platforms.join("、")));
+        out.push_str(&format!("\n平台：{}", brief.platforms.join("、")));
     }
     if let Some(start) = brief.start.map(str::trim).filter(|s| !s.is_empty()) {
-        out.push_str(&format!("，{start} 开的"));
+        out.push_str(&format!("\n开播时间：{start}"));
+    }
+    if let Some(collabs) = brief.collabs.map(str::trim).filter(|c| !c.is_empty()) {
+        out.push_str(&format!("\n现在一起播的：{collabs}"));
     }
     if has_cover {
         out.push_str(
-            "\n封面也一起给你了：用它看懂他在玩什么、是什么气氛，再写你那句话。\
-             不要在通知里描述封面（不说画面里有什么、什么配色、谁在上面），除非那件事正好值得提一句。",
+            "\n封面：也发给你了，用来看这场直播在玩什么、是什么气氛；不要在句子里描述画面。",
         );
     }
     if !brief.recent.is_empty() {
-        out.push_str("\n他最近播过：");
-        for (index, title) in brief.recent.iter().enumerate() {
-            if index > 0 {
-                out.push('；');
-            }
-            out.push_str(title);
+        out.push_str("\n他最近播过（新的在前）：");
+        for line in brief.recent {
+            out.push_str("\n- ");
+            out.push_str(line);
         }
     }
     out.push_str(
-        "\n\n在通知后面加一句你自己的话，就当是跟群里的人顺口说一声。\
-         知道这个主播就提一句他平时播什么，拿不准是谁可以先查一次再写；\
-         什么都不确定就只说一句你也在看。不要复述标题，不要加链接，\
-         不要写 Markdown，不要用引号和括号把整句包起来。只回那一句。",
+        "\n\n写附在通知后面的那一句。不要重复上面任何一项：名字可以提，标题、平台、时间不要念出来。",
     );
     out
 }
@@ -157,34 +217,86 @@ mod tests {
     #[test]
     fn the_ask_carries_the_streamers_recent_titles_when_there_are_any() {
         let platforms = vec!["youtube".to_string()];
-        let recent = vec!["第一次歌回".to_string(), "杂谈".to_string()];
+        let recent = vec![
+            "昨天 《第一次歌回》".to_string(),
+            "3 天前 《杂谈》".to_string(),
+        ];
         let brief = Brief {
             name: "小A",
+            alias: Some("小A子"),
             title: Some("周末歌回"),
             platforms: &platforms,
             recent: &recent,
+            collabs: Some("花芽すみれ、小雀都都"),
             start: Some("22:23"),
             cover: Some("https://example.com/cover.jpg"),
         };
         let text = ask(&brief, true);
-        assert!(text.contains("小A 开播了"), "{text}");
+        assert!(text.contains("主播：小A"), "{text}");
+        assert!(text.contains("群里叫他「小A子」"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
-        assert!(text.contains("他最近播过：第一次歌回；杂谈"), "{text}");
-        assert!(text.contains("22:23 开的"), "{text}");
-        assert!(text.contains("不要"), "{text}");
-        assert!(text.contains("描述封面"), "{text}");
+        // One line each, newest first, since when and who with are the material.
+        assert!(text.contains("他最近播过（新的在前）："), "{text}");
+        assert!(text.contains("\n- 昨天 《第一次歌回》"), "{text}");
+        assert!(text.contains("\n- 3 天前 《杂谈》"), "{text}");
+        // Who they are live with right now is its own fact, not a title.
+        assert!(
+            text.contains("现在一起播的：花芽すみれ、小雀都都"),
+            "{text}"
+        );
+        assert!(text.contains("开播时间：22:23"), "{text}");
+        assert!(text.contains("描述画面"), "{text}");
+        // The bug this guards: the ask used to read like the notice
+        // ("X 开播了，标题《Y》"), so the model finished that sentence instead of
+        // writing its own. The facts stay, the template sentence does not.
+        assert!(!text.contains("开播了，标题"), "{text}");
         // Nothing to say about an unknown channel: no empty heading either.
         let bare = Brief {
             name: "小B",
+            alias: None,
             title: None,
             platforms: &[],
             recent: &[],
+            collabs: None,
             start: None,
             cover: None,
         };
         let bare_text = ask(&bare, false);
         assert!(!bare_text.contains("最近播过"));
+        assert!(!bare_text.contains("一起播的"));
         assert!(!bare_text.contains("封面"));
+        // The caption does not search, so the prompt must not send it looking.
+        assert!(!bare_text.contains("查一次"), "{bare_text}");
+    }
+
+    #[test]
+    fn every_way_to_lose_the_line_says_something_different() {
+        // The point of the reason type: an operator reading the log can tell a
+        // slow relay from a refused key from a reply that was not a caption.
+        let misses = [
+            Miss::Several,
+            Miss::NoDetail,
+            Miss::NoRoute,
+            Miss::Relay(Fail::Timeout),
+            Miss::Relay(Fail::Connect),
+            Miss::Relay(Fail::Http(429)),
+            Miss::Relay(Fail::BadRequest),
+            Miss::Relay(Fail::Body),
+            Miss::Unusable,
+            Miss::Late,
+        ];
+        let mut said = Vec::new();
+        for miss in misses {
+            let what = miss.what();
+            assert!(!what.trim().is_empty(), "{miss:?}");
+            assert!(!what.contains("http://"), "{what}");
+            assert!(!what.contains('='), "{what}");
+            said.push(what);
+        }
+        let mut unique = said.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), said.len(), "{said:?}");
     }
 
     #[test]

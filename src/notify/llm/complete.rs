@@ -24,7 +24,7 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const BODY_LIMIT: usize = 256 * 1024;
 /// Big enough for a phone photo: it is downscaled before it goes on the wire.
 const IMAGE_LIMIT: usize = 8 * 1024 * 1024;
-const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT_VALUE: &str = concat!("bilistream/", env!("CARGO_PKG_VERSION"));
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 

@@ -389,6 +389,13 @@ fn redact(raw: &str) -> String {
         let prefix = &raw[start..value_start];
         if !is_url && !private_key {
             result.push_str(prefix);
+            // A switch is not a secret: `decide_key=false` must not swallow the
+            // rest of the record the way a token value does.
+            if let Some(stop) = switch_value(raw, value_start) {
+                result.push_str(&raw[value_start..stop]);
+                cursor = stop;
+                continue;
+            }
         }
         // Credential values can be quoted JSON, Debug's Some("...") or an
         // unlabelled wrapped tail. Keep only safe error classes from that tail.
@@ -435,6 +442,28 @@ fn redact(raw: &str) -> String {
     }
     result.push_str(&raw[cursor..]);
     result
+}
+
+/// A `true`/`false` straight after a credential label is a switch, not a
+/// secret. Returns where the word ends: the caller keeps it and keeps scanning,
+/// so one such field cannot hide everything printed after it. Anything else is
+/// `None`, so a value that merely starts with the same letters still vanishes.
+fn switch_value(raw: &str, start: usize) -> Option<usize> {
+    let rest = raw.get(start..)?;
+    let word = ["true", "false"]
+        .into_iter()
+        .find(|word| rest.starts_with(word))?;
+    let stop = start + word.len();
+    let tail = &raw[stop..];
+    // A boolean licenses nothing past a line break: that tail may still be a
+    // wrapped credential, so it keeps the old fail-closed treatment.
+    if tail.starts_with(['\n', '\r']) || tail.starts_with("\\n") || tail.starts_with("\\r") {
+        return None;
+    }
+    match tail.chars().next() {
+        Some(ch) if ch.is_alphanumeric() || ch == '_' || ch == '-' => None,
+        _ => Some(stop),
+    }
 }
 
 fn value_end(raw: &str, start: usize, value_start: usize) -> usize {
@@ -831,6 +860,24 @@ mod tests {
         assert!(result.contains("Broken pipe"));
         assert!(!result.contains("synthetic"));
         assert!(result.width() <= DIAGNOSTIC_COLUMNS);
+    }
+
+    #[test]
+    fn a_boolean_switch_after_a_credential_label_stays_in_the_record() {
+        // The readiness line reports its switches next to a token-like label;
+        // a redactor that ate the tail hid the fields the line was printed for.
+        let line = "QQ 群助手就绪：2 个提供商可用；自动搭话开着；decide_key=false comment=true search=tavily";
+        let result = safe_text(line, 4096);
+        assert!(result.contains("decide_key=false"), "{result}");
+        assert!(result.contains("comment=true"), "{result}");
+        assert!(result.contains("search=tavily"), "{result}");
+        // A value that merely starts with a boolean is a value, not a switch.
+        let secret = safe_text("decide_key=true-x9f3 synthetic-tail", 4096);
+        assert!(!secret.contains("x9f3"), "{secret}");
+        assert!(secret.contains(REDACTED), "{secret}");
+        // Nor does a boolean license a wrapped continuation.
+        let wrapped = safe_text("token=true\nsynthetic-tail", 4096);
+        assert!(!wrapped.contains("synthetic"), "{wrapped}");
     }
 
     #[test]

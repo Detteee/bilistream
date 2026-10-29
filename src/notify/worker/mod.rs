@@ -37,6 +37,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
 mod budget;
+mod caption;
 mod commands_io;
 mod deliver;
 mod events;
@@ -59,12 +60,15 @@ const GATEWAY_EVENTS: usize = 32;
 /// The whole send ladder (token, passive, active, wakeup) must finish in
 /// this long, so commands and gateway events never wait behind it.
 const SEND_CAP_SECS: u64 = 25;
-/// A go-live caption is optional: the notice must not wait on it.
-/// How long a live notice may wait for its caption. The model call alone is
-/// capped at 12s, and building the material (Holodex, the last titles, the
-/// cover download) happens first — a 12s cap here meant the caption was cut off
-/// whenever the cover was slow, which looks exactly like "the feature is off".
-const COMMENT_CAP_SECS: u64 = 25;
+/// How long a live notice may wait for its caption. This is the only deadline
+/// the attempt has, so it has to fit every part that can spend time before the
+/// answer arrives: the material fetch (4s), the cover download (10s) and one
+/// relay call (`complete::REQUEST_TIMEOUT`, 25s) add up to 39s. A shorter
+/// budget would cut off a relay that was already answering, and the failure
+/// then reads as "the model never replied". Two full relay attempts
+/// deliberately do not fit: a slow first relay should cost the caption, not the
+/// notice.
+const COMMENT_CAP_SECS: u64 = 40;
 /// Keep the gateway this long after losing execution authority, so a
 /// momentary sender-status flap does not reconnect the session.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;
@@ -383,6 +387,9 @@ pub struct Worker {
     llm_decide_key: zeroize::Zeroizing<String>,
     /// How many lines this group has asked the judge about, per hour.
     judge_calls: HashMap<String, budget::Budget>,
+    /// Go-live captions already rendered or in flight, keyed by episode: the
+    /// private notice and the group fan-out share one line, not two calls.
+    captions: Arc<caption::Captions>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Every social fact about a group: transcript, attention, fatigue, mute,

@@ -6,6 +6,8 @@
 //! through `reply_passive` and the passive-send contract.
 
 use super::*;
+use crate::notify::llm::comment::Miss;
+use crate::notify::llm::complete::Fail;
 use crate::notify::llm::memory;
 use crate::notify::store::LlmProvider;
 use crate::notify::test_support::MockQq;
@@ -92,6 +94,10 @@ impl Relay {
 
     fn moved(&self) -> usize {
         self.moved.lock().unwrap().len()
+    }
+
+    fn requests(&self) -> Vec<(String, Value)> {
+        self.seen.lock().unwrap().clone()
     }
 }
 
@@ -2253,5 +2259,274 @@ async fn a_dropped_reply_does_not_grow_the_judged_burst() {
             .burst,
         0,
         "density dropping the reply must not count as a judged send"
+    );
+}
+
+/// A go-live notice as the queue would hand it over: one streamer, a title and
+/// an actual start time, no cover (a cover would fetch an image and plan a
+/// vision route, which is not what these cases are about).
+fn go_live(key: &str, name: &str, title: &str) -> OutItem {
+    OutItem {
+        key: key.into(),
+        kind: EventKind::StreamLive,
+        item: ItemKind::Alert,
+        node: "solo".into(),
+        detail: None,
+        incident_at: 0,
+        queued_at: 0,
+        not_before: 0,
+        suppressed: 0,
+        flapping: None,
+        extra: ItemExtra {
+            old_owner: None,
+            live: Some(crate::notify::event::LiveInfo {
+                platforms: vec!["twitch".into()],
+                name: name.into(),
+                title: Some(title.into()),
+                thumbnail: None,
+                start_actual: Some("2026-10-29T17:54:00+08:00".into()),
+                is_premiere: false,
+                episode_keys: Vec::new(),
+            }),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_go_live_caption_is_one_relay_call_and_never_offers_search() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("他今晚大概要打到半夜"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let line = worker
+        .live_comment(
+            &[go_live(
+                "stream.live:twitch:shishidoakari",
+                "獅子堂あかり",
+                "深夜杂谈",
+            )],
+            now,
+        )
+        .await
+        .expect("a healthy relay answers the caption");
+    assert_eq!(line, "他今晚大概要打到半夜");
+
+    let requests = relay.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "one call is the whole caption budget: {requests:?}"
+    );
+    // Search is what made this run out of time: one lookup is at least two
+    // completions, so the request must not even offer the tools.
+    assert!(
+        requests[0].1["tools"].is_null(),
+        "the caption must not bring search tools: {}",
+        requests[0].1
+    );
+}
+
+#[tokio::test]
+async fn a_relay_that_answers_past_the_old_cutoff_still_gets_to_say_its_line() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    // Half a second past the 12s inner cutoff this path used to carry. The bug
+    // it guards: a relay that was still answering was cut off and reported as
+    // "the model never replied", so the notice went out without a caption.
+    let relay = Relay::with_delay(
+        [(200, answer("他今天开得早，估计会播到晚饭"))],
+        Duration::from_millis(12_500),
+    )
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let line = worker
+        .live_comment(
+            &[go_live(
+                "stream.live:twitch:shishidoakari",
+                "獅子堂あかり",
+                "深夜杂谈",
+            )],
+            now,
+        )
+        .await
+        .expect("a slow but healthy relay keeps its line");
+    assert_eq!(line, "他今天开得早，估计会播到晚饭");
+}
+
+#[tokio::test]
+async fn a_refused_relay_names_the_refusal_in_the_reason() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(429, json!({"error": {"message": "rate limited"}}))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let miss = worker
+        .live_comment(
+            &[go_live(
+                "stream.live:twitch:shishidoakari",
+                "獅子堂あかり",
+                "深夜杂谈",
+            )],
+            now,
+        )
+        .await
+        .expect_err("a 429 cannot produce a caption");
+    assert!(matches!(miss, Miss::Relay(Fail::Http(429))), "{miss:?}");
+    let said = miss.what();
+    assert!(said.contains("429"), "{said}");
+}
+
+#[tokio::test]
+async fn an_answer_too_short_to_say_anything_is_reported_as_unusable() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("好的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let miss = worker
+        .live_comment(
+            &[go_live(
+                "stream.live:twitch:shishidoakari",
+                "獅子堂あかり",
+                "深夜杂谈",
+            )],
+            now,
+        )
+        .await
+        .expect_err("two characters are not a caption");
+    assert_eq!(miss, Miss::Unusable);
+}
+
+#[tokio::test]
+async fn two_go_lives_in_one_batch_get_no_caption_and_cost_nothing() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("他今晚大概要打到半夜"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let batch = [
+        go_live(
+            "stream.live:twitch:shishidoakari",
+            "獅子堂あかり",
+            "深夜杂谈",
+        ),
+        go_live("stream.live:twitch:kamito", "Kamito", "排位"),
+    ];
+    let miss = worker
+        .live_comment(&batch, now)
+        .await
+        .expect_err("two go-lives do not share one sentence");
+    assert_eq!(miss, Miss::Several);
+    assert_eq!(relay.calls(), 0, "a refused batch must not reach the relay");
+}
+
+#[test]
+fn the_caption_budget_fits_every_part_that_spends_time_before_the_answer() {
+    // The bug this guards: the caption carried a 12s inner cutoff while one
+    // relay call may spend `complete::REQUEST_TIMEOUT`, so a slow but healthy
+    // relay was always reported as "the model never replied". The one deadline
+    // has to cover the parts in front of the relay as well.
+    let relay = crate::notify::llm::complete::REQUEST_TIMEOUT.as_secs();
+    let cover = crate::notify::llm::complete::IMAGE_TIMEOUT.as_secs();
+    let material = crate::notify::worker::caption::MATERIAL_DEADLINE.as_secs();
+    assert!(
+        COMMENT_CAP_SECS >= relay + cover + material,
+        "the caption's only deadline ({COMMENT_CAP_SECS}s) must fit one relay \
+         call ({relay}s), the cover download ({cover}s) and the material fetch \
+         ({material}s)"
+    );
+}
+
+#[tokio::test]
+async fn one_episode_is_one_relay_call_however_many_destinations_ask() {
+    // The union rule from the design: a streamer on both the private list and
+    // the group list still goes live once, so the caption is one call and both
+    // notices carry the identical line.
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("这标题一看就是要做黑暗料理"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let batch = [go_live(
+        "stream.live:youtube:UCwatched",
+        "橘ひなの",
+        "【 japanese ramen simulator 】ラーメン屋でバイトします",
+    )];
+    let private = worker.live_comment(&batch, now).await.expect("caption");
+    let group = worker.live_comment(&batch, now).await.expect("caption");
+    assert_eq!(private, group, "the group copy is the private copy");
+    assert_eq!(relay.calls(), 1, "one episode must not buy two captions");
+}
+
+#[tokio::test]
+async fn a_failed_episode_is_not_retried_by_the_second_destination() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(500, json!({"error": {"message": "boom"}}))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let batch = [go_live("stream.live:youtube:UCwatched", "橘ひなの", "雜談")];
+    let first = worker.live_comment(&batch, now).await;
+    let second = worker.live_comment(&batch, now).await;
+    assert!(first.is_err() && second.is_err());
+    assert_eq!(relay.calls(), 1, "a shared failure is shared, not retried");
+}
+
+#[tokio::test]
+async fn the_caption_uses_the_rosters_pet_name_not_the_channel_title() {
+    // Class channel names are how the groups talk; the notice already carries
+    // the official name, so the caption is where the alias belongs.
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("ひなの今天又在拉面店打工"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    store
+        .write(
+            "channels.json",
+            json!({"channels": [{
+                "name": "橘ひなの",
+                "aliases": ["ひなの"],
+                "platforms": {"youtube": "UCwatched"}
+            }]}),
+        )
+        .expect("channels.json");
+    let (worker, now) = worker_with(&store).await;
+
+    let batch = [go_live(
+        "stream.live:youtube:UCwatched",
+        "橘ひなの",
+        "ラーメン屋でバイト",
+    )];
+    worker.live_comment(&batch, now).await.expect("caption");
+    let requests = relay.requests();
+    let body = requests[0].1.to_string();
+    assert!(
+        body.contains("ひなの"),
+        "the alias must reach the ask: {body}"
     );
 }

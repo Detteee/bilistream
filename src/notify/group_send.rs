@@ -42,6 +42,9 @@ pub struct LiveNotice {
     pub thumbnail: Option<String>,
     pub start_actual: Option<String>,
     pub is_premiere: bool,
+    /// The assistant's one line about this stream, shared by every group that
+    /// gets the notice and the copy in the admin's private chat.
+    pub comment: Option<String>,
 }
 
 /// One rostered group for an opening notice. `label` is the panel name
@@ -96,6 +99,14 @@ pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
     if let Some(command) = command {
         text.push('\n');
         text.push_str(command);
+    }
+    // The caption is the last thing said about this stream, and it is already
+    // one line: the notice body stays a notice, the reaction reads as a reply.
+    if let Some(comment) = notice.comment.as_deref().map(delink) {
+        if !comment.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(comment.trim());
+        }
     }
     text
 }
@@ -1175,6 +1186,7 @@ mod tests {
             thumbnail: None,
             start_actual: None,
             is_premiere: false,
+            comment: None,
         }
     }
 
@@ -1275,6 +1287,30 @@ mod tests {
     }
 
     #[test]
+    fn the_assistants_line_rides_after_the_notice_and_markup_never_survives() {
+        let mut with_comment = notice(&["youtube"]);
+        with_comment.comment = Some("这标题一看就是要做黑暗料理".into());
+        assert_eq!(
+            live_text(&with_comment, None),
+            "🟢 主频道 开播了\nYouTube · 今晚直播\n\n这标题一看就是要做黑暗料理"
+        );
+        // The same renderer feeds every group, so a URL a model slipped in is
+        // defused here rather than left for QQ to unfurl.
+        with_comment.comment = Some("看这个 https://example.test 收工".into());
+        let text = live_text(&with_comment, None);
+        assert!(!text.contains("https://example.test"), "{text}");
+        assert!(text.contains("example[.]test"), "{text}");
+        assert!(text.ends_with("收工"), "{text}");
+        // A failed caption leaves the notice exactly as it was.
+        let mut blank = notice(&["youtube"]);
+        blank.comment = Some("   ".into());
+        assert_eq!(
+            live_text(&blank, None),
+            "🟢 主频道 开播了\nYouTube · 今晚直播"
+        );
+    }
+
+    #[test]
     fn text_has_the_platform_title_and_optional_command_only() {
         assert_eq!(
             live_text(&notice(&["youtube"]), None),
@@ -1291,6 +1327,7 @@ mod tests {
             thumbnail: None,
             start_actual: None,
             is_premiere: false,
+            comment: None,
         };
         assert_eq!(live_text(&nico, None), "🟢 主频道 开播了");
         for text in [

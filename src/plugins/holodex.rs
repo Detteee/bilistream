@@ -308,61 +308,179 @@ pub async fn sync_holodex_jwt_if_needed(
     }
 }
 
-/// Recent videos of one channel, newest first, titles only.
+/// One past stream: what it was, when it went live, and who was in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentStream {
+    pub title: String,
+    /// When it went live, when Holodex knows (unix seconds).
+    pub at: Option<u64>,
+    /// The channels this stream mentioned — in practice, the collab partners.
+    pub collabs: Vec<String>,
+}
+
+/// How many names one stream may contribute.
+const MENTION_MAX: usize = 3;
+/// Room for one title on the caption's own context line.
+const TITLE_MAX: usize = 60;
+
+/// A streamer's last few streams, newest first, with times and collab partners.
 ///
-/// Holodex answers from its own index, so this costs no YouTube quota — which
-/// makes it the cheap way to give a go-live caption something to say about a
-/// streamer whose titles this install has never seen.
-pub async fn recent_videos(channel_id: &str, limit: usize) -> Result<Vec<String>, Box<dyn Error>> {
-    let cfg = load_config().await?;
-    let api_key = match cfg.holodex_api_key {
-        Some(key) if !key.is_empty() => key,
-        _ => return Err("尚未配置 Holodex API Key".into()),
-    };
+/// Holodex answers from its own index, so this costs no YouTube quota, and a
+/// single call covers a long history — the caption asks for a whole window so
+/// it can notice a streak instead of reading one title. Takes a YouTube
+/// channel id (`UC…`), never a display name: `/channels/{name}` is a 404.
+pub async fn recent_streams(channel_id: &str, limit: usize) -> Result<Vec<RecentStream>, String> {
     if channel_id.trim().is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
-    let client = pooled_client(None)?;
-    let url = format!("https://holodex.net/api/v2/channels/{channel_id}?lang=all");
+    let api_key = holodex_api_key().await?;
+    let client = pooled_client(None).map_err(|error| error.to_string())?;
+    let url = format!(
+        "https://holodex.net/api/v2/channels/{channel_id}/videos?include=mentions&limit={}",
+        limit.min(50)
+    );
+    let body = holodex_body(&client, &url, &api_key).await?;
+    Ok(recent_from(&body, limit))
+}
+
+/// Who the streamer is live with right now, according to Holodex.
+///
+/// The `/live` endpoint is the one that fills `mentions`; the cached
+/// `/users/live` answer does not, which is why this asks for a single channel.
+pub async fn live_collabs(channel_id: &str) -> Result<Vec<String>, String> {
+    if channel_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let api_key = holodex_api_key().await?;
+    let client = pooled_client(None).map_err(|error| error.to_string())?;
+    let url = format!("https://holodex.net/api/v2/live?channel_id={channel_id}&include=mentions");
+    let body = holodex_body(&client, &url, &api_key).await?;
+    Ok(live_mentions(&body))
+}
+
+/// The configured key, or why there is none. String, not `Box<dyn Error>`:
+/// these run inside a spawned task that must stay `Send`.
+async fn holodex_api_key() -> Result<String, String> {
+    let cfg = load_config().await.map_err(|error| error.to_string())?;
+    match cfg.holodex_api_key {
+        Some(key) if !key.is_empty() => Ok(key),
+        _ => Err("尚未配置 Holodex API Key".to_string()),
+    }
+}
+
+async fn holodex_body(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> Result<serde_json::Value, String> {
     let response = client
-        .get(&url)
+        .get(url)
         .timeout(Duration::from_secs(10))
         .header("X-APIKEY", api_key)
         .send()
-        .await?;
+        .await
+        .map_err(|error| error.without_url().to_string())?;
     if !response.status().is_success() {
-        return Err(format!("Holodex API error: {}", response.status()).into());
+        return Err(format!("Holodex API error: {}", response.status()));
     }
-    let body: serde_json::Value = response_json_limited(response).await?;
-    Ok(recent_titles(&body, limit))
+    response_json_limited(response)
+        .await
+        .map_err(|error| error.to_string())
 }
 
-/// Titles out of a `/channels/{id}` body. Placeholders are schedules, not
-/// things that happened, so they say nothing about what the streamer is like.
-fn recent_titles(body: &serde_json::Value, limit: usize) -> Vec<String> {
+/// The video objects of an answer: a bare array, or the `items` of a paginated
+/// one. `/channels/{id}/videos` answers with either.
+fn videos(body: &serde_json::Value) -> Vec<&serde_json::Value> {
+    match body {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        serde_json::Value::Object(fields) => fields
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Streams out of a `/channels/{id}/videos` body, newest first. A placeholder
+/// is a scheduled slot, not something that happened, so it says nothing about
+/// what the streamer is like; the same goes for what is on air now and for what
+/// is only scheduled.
+fn recent_from(body: &serde_json::Value, limit: usize) -> Vec<RecentStream> {
     let mut out = Vec::new();
-    for video in body["videos"].as_array().into_iter().flatten() {
+    for video in videos(body) {
         if video["type"].as_str() == Some("placeholder") {
             continue;
         }
+        if let Some(status) = video["status"].as_str() {
+            if status != "past" {
+                continue;
+            }
+        }
         let Some(title) = video["title"]
             .as_str()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .map(|title| clip(title, TITLE_MAX))
+            .filter(|title| !title.is_empty())
         else {
             continue;
         };
-        let title = if title.chars().count() > 60 {
-            title.chars().take(60).collect()
-        } else {
-            title.to_string()
-        };
-        out.push(title);
+        out.push(RecentStream {
+            title,
+            at: ["available_at", "start_actual", "published_at"]
+                .iter()
+                .find_map(|field| video[*field].as_str())
+                .and_then(crate::notify::format::unix_secs_from_rfc3339),
+            collabs: mentions(video),
+        });
         if out.len() >= limit {
             break;
         }
     }
     out
+}
+
+/// The channels a video's `mentions` names, in Holodex's order, deduped.
+///
+/// Holodex writes a name as "橘ひなの / Hinano Tachibana"; the caption speaks
+/// the one the group uses, and the latin half is also what would stop the
+/// channel's own name from being recognised and filtered out.
+fn mentions(video: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for mention in video["mentions"].as_array().into_iter().flatten() {
+        let Some(name) = mention["name"]
+            .as_str()
+            .or_else(|| mention["english_name"].as_str())
+            .map(|name| name.split(" / ").next().unwrap_or(name))
+            .map(|name| clip(name, 40))
+        else {
+            continue;
+        };
+        if name.is_empty() || out.contains(&name) {
+            continue;
+        }
+        out.push(name);
+        if out.len() >= MENTION_MAX {
+            break;
+        }
+    }
+    out
+}
+
+/// Who the channel is live with: the mentions of the live item, if any.
+fn live_mentions(body: &serde_json::Value) -> Vec<String> {
+    videos(body)
+        .into_iter()
+        .map(mentions)
+        .find(|names| !names.is_empty())
+        .unwrap_or_default()
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
 }
 
 pub async fn get_holodex_live_title(
@@ -413,21 +531,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recent_titles_skip_schedule_placeholders_and_keep_the_newest() {
-        let body = serde_json::json!({
-            "videos": [
-                {"title": "第一次歌回", "type": "stream"},
-                {"title": "配信予定", "type": "placeholder"},
-                {"title": "  ", "type": "stream"},
-                {"title": "杂谈", "type": "stream"},
-                {"title": "第三次", "type": "stream"}
-            ]
-        });
+    fn recent_streams_carry_when_and_who_else_was_in_them() {
+        let body = serde_json::json!([
+            {
+                "title": "【APEX】大会ぶりに起動していくう",
+                "type": "stream",
+                "available_at": "2026-10-27T12:00:00Z",
+                "status": "past",
+                "mentions": [
+                    {"id": "UC1", "name": "花芽すみれ / Sumire Hanabusa"},
+                    {"id": "UC2", "name": "小雀都都"},
+                    {"id": "UC1", "name": "花芽すみれ"},
+                    {"id": "UC3", "name": "第三个人"}
+                ]
+            },
+            {"title": "杂谈", "type": "stream", "status": "past", "start_actual": "2026-10-26T12:00:00Z"},
+            {"title": "配信予定", "type": "placeholder"},
+            {"title": "  "},
+            {"title": "预告", "type": "stream", "status": "upcoming"},
+            {"title": "正在播", "type": "stream", "status": "live"}
+        ]);
+        let streams = recent_from(&body, 50);
+        assert_eq!(streams.len(), 2, "{streams:?}");
+        // "過去 / Latin" is one name, and it is the half the group uses.
+        assert_eq!(streams[0].collabs[0], "花芽すみれ");
+        assert_eq!(streams[0].title, "【APEX】大会ぶりに起動していくう");
         assert_eq!(
-            recent_titles(&body, 2),
-            vec!["第一次歌回".to_string(), "杂谈".to_string()]
+            streams[0].at,
+            crate::notify::format::unix_secs_from_rfc3339("2026-10-27T12:00:00Z")
         );
-        assert!(recent_titles(&serde_json::json!({}), 3).is_empty());
+        // Deduped and capped: three names are plenty for one line.
+        assert_eq!(
+            streams[0].collabs,
+            vec![
+                "花芽すみれ".to_string(),
+                "小雀都都".to_string(),
+                "第三个人".to_string()
+            ]
+        );
+        assert!(streams[1].collabs.is_empty());
+        assert_eq!(
+            streams[1].at,
+            crate::notify::format::unix_secs_from_rfc3339("2026-10-26T12:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_paginated_answer_is_read_the_same_way_and_a_stranger_says_nothing() {
+        let body = serde_json::json!({"total": 1, "items": [{"title": "歌回", "type": "stream"}]});
+        assert_eq!(recent_from(&body, 50).len(), 1);
+        assert!(recent_from(&serde_json::json!({}), 50).is_empty());
+        assert!(recent_from(&serde_json::json!([]), 50).is_empty());
+    }
+
+    #[test]
+    fn live_mentions_come_from_the_item_that_is_on_air() {
+        let body = serde_json::json!([
+            {"title": "x", "mentions": [{"name": "花芽すみれ"}, {"name": "花芽すみれ"}, {"name": "小雀都都"}]}
+        ]);
+        assert_eq!(
+            live_mentions(&body),
+            vec!["花芽すみれ".to_string(), "小雀都都".to_string()]
+        );
+        assert!(live_mentions(&serde_json::json!([])).is_empty());
+        assert!(live_mentions(&serde_json::json!([{"title": "x"}])).is_empty());
     }
 
     #[tokio::test]

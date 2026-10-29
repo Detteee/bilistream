@@ -1,70 +1,27 @@
 //! Turning queue items into QQ messages: render, spend a passive reply, and
 //! say so in the system log. Nothing here decides *what* to send.
 
+use super::super::llm::comment::Miss;
 use super::*;
 
 impl Worker {
-    /// The assistant's one line for a go-live notice, or `None` when this batch
-    /// is not a single go-live, no relay is usable, or the model took too long.
+    /// The assistant's one line for a go-live notice, or why there is none.
     ///
     /// Deliberately outside the `Job` path: this reply has no conversation, no
     /// history and no scope, so it must not spend a memory lease or a per-group
     /// budget that belongs to the chat.
-    async fn live_comment(&self, batch: &[super::super::policy::OutItem]) -> Option<String> {
+    pub(super) async fn live_comment(
+        &self,
+        batch: &[super::super::policy::OutItem],
+        now: u64,
+    ) -> Result<String, Miss> {
         let [item] = batch else {
-            return None;
+            return Err(Miss::Several);
         };
-        if item.kind != EventKind::StreamLive {
-            return None;
-        }
-        let live = item.extra.live.as_ref()?;
-        // A cover makes the line better, not possible: without a vision model
-        // the same call runs text-only rather than skipping the caption.
-        let wants_cover = live.thumbnail.is_some();
-        let mut routes =
-            super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, wants_cover);
-        let cover = if routes.is_empty() && wants_cover {
-            routes = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
-            None
-        } else {
-            live.thumbnail.as_deref()
-        };
-        if routes.is_empty() {
-            return None;
-        }
-        let search = super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key);
-        // What this streamer has been doing lately. Holodex answers from its
-        // own index (no YouTube quota); the titles this node remembered are the
-        // fallback when Holodex is not configured or does not know the channel.
-        let mut recent: Vec<String> = match item.key.strip_prefix("stream.live:youtube:") {
-            Some(channel) => crate::plugins::holodex::recent_videos(channel, 3)
-                .await
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        if recent.is_empty() {
-            recent = super::super::live::recent_titles(&item.key, 4)
-                .into_iter()
-                .filter(|title| Some(title.as_str()) != live.title.as_deref())
-                .take(3)
-                .collect();
-        }
-        let brief = super::super::llm::comment::Brief {
-            name: &live.name,
-            title: live.title.as_deref(),
-            platforms: &live.platforms,
-            recent: &recent,
-            start: live.start_actual.as_deref(),
-            cover,
-        };
-        super::super::llm::comment::live(
-            &self.llm_http,
-            &super::super::llm::persona(&self.store),
-            &routes,
-            search.as_deref(),
-            &brief,
-        )
-        .await
+        let live = item.extra.live.clone().ok_or(Miss::NoDetail)?;
+        // The episode cache keys on the channel, not on this batch: a streamer
+        // on both lists pays for one caption and both notices carry it.
+        self.captions.line(&self.caption(live), now).await
     }
 
     /// A new gateway holder takes the next term; losing it drops the term.
@@ -291,6 +248,7 @@ impl Worker {
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::super::llm::memory::Memory::new(),
             )),
+            captions: Arc::new(caption::Captions::default()),
             participation: Arc::new(std::sync::Mutex::new(ParticipationBook::default())),
             name_attempts: HashMap::new(),
             limiter: commands::Limiter::default(),
@@ -383,37 +341,16 @@ impl Worker {
         }
         // One line, produced once here and then carried unchanged to the admin
         // and to every group: the notice is a single message with several
-        // destinations, not one message per destination.
-        if self.cfg.llm.comment_live {
+        // destinations, not one message per destination. Only a go-live has
+        // anything to caption; other alerts in this batch would otherwise be
+        // reported as a failed caption attempt.
+        if self.cfg.llm.comment_live && batch.iter().any(|item| item.kind == EventKind::StreamLive)
+        {
             // The comment is a caption, not the notice itself: when it is slow
-            // the notice ships without it rather than late.
-            let started = std::time::Instant::now();
-            let line = tokio::time::timeout(
-                std::time::Duration::from_secs(COMMENT_CAP_SECS),
-                self.live_comment(&batch),
-            )
-            .await
-            .ok()
-            .flatten();
-            tracing::info!(
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                generated = line.is_some(),
-                "开播评论"
-            );
-            if line.is_none() {
-                // The switch is on, so silence here is a bug report. Say which
-                // of the two it was: nothing to describe, or the model never
-                // answered. Without that, "no comment" and "no switch" look
-                // the same from the outside.
-                let described = batch
-                    .iter()
-                    .any(|item| item.kind == EventKind::StreamLive && item.extra.live.is_some());
-                if described {
-                    tracing::info!("开播通知的评论没生成（模型没答或超时），这条照常发出");
-                } else {
-                    tracing::info!("开播通知拿不到直播详情（标题/封面/开播时间），评论跳过");
-                }
-            }
+            // the notice ships without it rather than late. `Captions::line`
+            // owns the only deadline (COMMENT_CAP_SECS) and the one log line
+            // per episode, so the notice text and the log can never disagree.
+            let line = self.live_comment(&batch, now).await.ok();
             if let Some(line) = line {
                 rendered.text.push_str("\n\n");
                 rendered.text.push_str(&line);
@@ -799,7 +736,13 @@ impl Worker {
         if tick.resolved {
             self.dirty = true;
         }
-        let mut pending: Vec<(group_send::GroupTarget, group_send::LiveNotice)> = Vec::new();
+        // One notice per channel: a channel watched from several groups is
+        // still one go-live, one message and one caption.
+        let mut pending: Vec<(
+            group_send::GroupTarget,
+            group_send::LiveNotice,
+            crate::notify::event::LiveInfo,
+        )> = Vec::new();
         for (local_id, key, info) in tick.events {
             let Some((_, openid, label)) = groups.iter().find(|(id, _, _)| *id == local_id) else {
                 continue;
@@ -819,13 +762,15 @@ impl Worker {
                     label: label.clone(),
                 },
                 group_send::LiveNotice {
-                    name: info.name,
-                    platforms: info.platforms,
-                    title: info.title,
-                    thumbnail: info.thumbnail,
-                    start_actual: info.start_actual,
+                    name: info.name.clone(),
+                    platforms: info.platforms.clone(),
+                    title: info.title.clone(),
+                    thumbnail: info.thumbnail.clone(),
+                    start_actual: info.start_actual.clone(),
                     is_premiere: info.is_premiere,
+                    comment: None,
                 },
+                info,
             ));
         }
         if pending.is_empty() {
@@ -834,19 +779,45 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
-        tokio::spawn(async move {
-            let mut notices: Vec<(group_send::LiveNotice, Vec<group_send::GroupTarget>)> =
-                Vec::new();
-            for (target, notice) in pending {
-                match notices
-                    .iter_mut()
-                    .find(|(queued, _)| queued.name == notice.name)
-                {
-                    Some((_, targets)) => targets.push(target),
-                    None => notices.push((notice, vec![target])),
+        let mut notices: Vec<(
+            group_send::LiveNotice,
+            Vec<group_send::GroupTarget>,
+            Option<caption::Caption>,
+        )> = Vec::new();
+        for (target, notice, info) in pending {
+            match notices
+                .iter_mut()
+                .find(|(queued, _, _)| queued.name == notice.name)
+            {
+                Some((_, targets, _)) => targets.push(target),
+                None => {
+                    // Built here, not inside the spawn: `caption` borrows the
+                    // worker, and one stream needs one caption however many
+                    // groups it reaches.
+                    let caption = self.cfg.llm.comment_live.then(|| self.caption(info));
+                    notices.push((notice, vec![target], caption));
                 }
             }
-            for (index, (notice, targets)) in notices.into_iter().enumerate() {
+        }
+        let captions = Arc::clone(&self.captions);
+        tokio::spawn(async move {
+            // Render every caption first, all at once: a slow relay must not
+            // hold back the notices of the channels that answered quickly.
+            let lines = futures_util::future::join_all(notices.iter().map(|(_, _, caption)| {
+                let captions = Arc::clone(&captions);
+                let caption = caption.as_ref();
+                async move {
+                    match caption {
+                        Some(caption) => captions.line(caption, now).await.ok(),
+                        None => None,
+                    }
+                }
+            }))
+            .await;
+            for (index, ((mut notice, targets, _), line)) in
+                notices.into_iter().zip(lines).enumerate()
+            {
+                notice.comment = line;
                 group_send::wait_group_gap(index).await;
                 group_send::send_live(&sender, &targets, notice).await;
             }
