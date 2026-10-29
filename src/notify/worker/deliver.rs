@@ -9,19 +9,91 @@ impl Worker {
     ///
     /// Deliberately outside the `Job` path: this reply has no conversation, no
     /// history and no scope, so it must not spend a memory lease or a per-group
-    /// budget that belongs to the chat.
+    /// budget that belongs to the chat. Production sends through the grace
+    /// window instead; the full wait is what the failure modes are tested on.
+    #[cfg(test)]
     pub(super) async fn live_comment(
         &self,
         batch: &[super::super::policy::OutItem],
         now: u64,
     ) -> Result<String, Miss> {
+        // The episode cache keys on the channel, not on this batch: a streamer
+        // on both lists pays for one caption and both notices carry it.
+        let mut pending = self.caption_pending(batch, now).await?;
+        pending.line().await
+    }
+
+    /// The caption attempt for one go-live batch, without waiting for it.
+    ///
+    /// The render starts in its own task and finishes on its own deadline, so
+    /// a notice that will not wait can still leave it running and send the
+    /// line afterwards.
+    pub(super) async fn caption_pending(
+        &self,
+        batch: &[super::super::policy::OutItem],
+        now: u64,
+    ) -> Result<caption::Pending, Miss> {
         let [item] = batch else {
             return Err(Miss::Several);
         };
         let live = item.extra.live.clone().ok_or(Miss::NoDetail)?;
-        // The episode cache keys on the channel, not on this batch: a streamer
-        // on both lists pays for one caption and both notices carry it.
-        self.captions.line(&self.caption(live), now).await
+        Ok(self.captions.start(&self.caption(live), now).await)
+    }
+
+    /// Send the line of a notice that went out without it.
+    ///
+    /// One short message per episode, never a second notice: the alert above
+    /// it already carried the name, the title and the start time. Runs on the
+    /// worker tick because sending needs the ledger and the passive slot, and
+    /// a moved-out worker cannot be borrowed by the render task.
+    pub(super) async fn flush_comments(&mut self, now: u64) {
+        if self.follow_ups.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for follow in std::mem::take(&mut self.follow_ups) {
+            match follow.pending.settled() {
+                Some(Ok(line)) => {
+                    let rendered = self.comment_message(&follow, &line);
+                    match self.send(&rendered, now).await {
+                        SendOutcome::Delivered { .. } => tracing::info!(
+                            "QQ 开播评论已补发：{}（{} 字）",
+                            crate::logging::safe_text(&follow.name, 40),
+                            line.chars().count()
+                        ),
+                        SendOutcome::Retry { reason, .. }
+                        | SendOutcome::Undeliverable { reason, .. } => tracing::info!(
+                            "QQ 开播评论没补上：{}；{}",
+                            crate::logging::safe_text(&follow.name, 40),
+                            self.mask(&reason)
+                        ),
+                    }
+                }
+                // The render task already reported the miss.
+                Some(Err(_)) => {}
+                None if now < follow.until => keep.push(follow),
+                None => {}
+            }
+        }
+        self.follow_ups = keep;
+    }
+
+    /// The follow-up body: just the line, with its own identity so the history
+    /// records it apart from the notice it failed to ride.
+    fn comment_message(&self, follow: &caption::FollowUp, line: &str) -> Rendered {
+        Rendered {
+            attempt: super::super::sink::AttemptContext::new(
+                "notify.caption",
+                format!("notify.caption:{}", follow.pending.episode()),
+                "caption",
+            ),
+            text: line.to_string(),
+            minimal: line.to_string(),
+            markdown: None,
+            cover: None,
+            critical: false,
+            undelivered_included: false,
+        }
     }
 
     /// A new gateway holder takes the next term; losing it drops the term.
@@ -249,6 +321,7 @@ impl Worker {
                 super::super::llm::memory::Memory::new(),
             )),
             captions: Arc::new(caption::Captions::default()),
+            follow_ups: Vec::new(),
             participation: Arc::new(std::sync::Mutex::new(ParticipationBook::default())),
             name_attempts: HashMap::new(),
             limiter: commands::Limiter::default(),
@@ -345,19 +418,28 @@ impl Worker {
         // destinations, not one message per destination. Only a go-live has
         // anything to caption; other alerts in this batch would otherwise be
         // reported as a failed caption attempt.
+        // The line rides the same message when it is ready inside the grace
+        // window. Past it the notice goes alone and the render keeps running:
+        // a live alert that arrives a minute late is worse than one without a
+        // caption, and the caption still owes this chat a message.
+        let mut late: Option<caption::FollowUp> = None;
         if self.cfg.llm.comment_live && batch.iter().any(|item| item.kind == EventKind::StreamLive)
         {
-            // The comment is a caption, not the notice itself: when it is slow
-            // the notice ships without it rather than late. `Captions::line`
-            // owns the only deadline (COMMENT_CAP_SECS) and the one log line
-            // per episode, so the notice text and the log can never disagree.
-            let line = self.live_comment(&batch, now).await.ok();
-            if let Some(line) = line {
-                rendered.text.push_str("\n\n");
-                rendered.text.push_str(&line);
-                if let Some(markdown) = rendered.markdown.as_mut() {
-                    markdown.push_str("\n\n");
-                    markdown.push_str(&line);
+            // Several go-lives in one batch have no single sentence between
+            // them; the notices still go out, just without one.
+            if let Ok(mut pending) = self.caption_pending(&batch, now).await {
+                match pending.line_within(super::CAPTION_GRACE_SECS).await {
+                    Ok(line) => {
+                        rendered.text.push_str("\n\n");
+                        rendered.text.push_str(&line);
+                        if let Some(markdown) = rendered.markdown.as_mut() {
+                            markdown.push_str("\n\n");
+                            markdown.push_str(&line);
+                        }
+                    }
+                    Err(Miss::Late) => late = Some(caption::FollowUp::new(pending, now)),
+                    // A real failure is logged once by the render task.
+                    Err(_) => {}
                 }
             }
         }
@@ -406,6 +488,11 @@ impl Worker {
                 self.retry_secs = RETRY_MIN_SECS;
                 self.next_send_at = 0;
                 self.no_capable_node = false;
+                // The notice went out alone: its line still owes this chat one
+                // short message, sent as soon as the render lands.
+                if let Some(follow) = late.take() {
+                    self.follow_ups.push(follow);
+                }
                 self.outcome(true, now, Some(mode), None, None, trace_id, false);
             }
             SendOutcome::Retry {
@@ -809,27 +896,56 @@ impl Worker {
         let captions = Arc::clone(&self.captions);
         let participation = Arc::clone(&self.participation);
         tokio::spawn(async move {
-            // Render every caption first, all at once: a slow relay must not
-            // hold back the notices of the channels that answered quickly.
-            let lines = futures_util::future::join_all(notices.iter().map(|(_, _, caption, _)| {
-                let captions = Arc::clone(&captions);
-                let caption = caption.as_ref();
-                async move {
-                    match caption {
-                        Some(caption) => captions.line(caption, now).await.ok(),
-                        None => None,
-                    }
+            // Start every caption at once: a slow relay must not hold back the
+            // channels that answered quickly.
+            let mut pending: Vec<Option<caption::Pending>> = Vec::with_capacity(notices.len());
+            for (_, _, caption, _) in &notices {
+                pending.push(match caption {
+                    Some(caption) => Some(captions.start(caption, now).await),
+                    None => None,
+                });
+            }
+            // The card gets the same grace the private notice gets: a line
+            // that misses it is not worth a late card.
+            let lines = futures_util::future::join_all(pending.iter_mut().map(|slot| async move {
+                match slot {
+                    Some(caption) => caption.line_within(super::CAPTION_GRACE_SECS).await.ok(),
+                    None => None,
                 }
             }))
             .await;
-            for (index, ((mut notice, targets, _, notice_id), line)) in
-                notices.into_iter().zip(lines).enumerate()
+            // Cards that went out alone: their line follows as one short text,
+            // to the groups that actually got the card.
+            let mut later: Vec<(caption::Pending, Vec<group_send::GroupTarget>)> = Vec::new();
+            for (index, (((mut notice, targets, _, notice_id), line), slot)) in
+                notices.into_iter().zip(lines).zip(pending).enumerate()
             {
+                // The line that missed the deadline may still land while the
+                // card is being sent: the follow-up checks the render again
+                // rather than trusting this snapshot.
+                let had_line = line.is_some();
                 notice.comment = line;
                 group_send::wait_group_gap(index).await;
                 let (text, sent) = group_send::send_live(&sender, &targets, notice).await;
                 if text.is_empty() {
                     continue;
+                }
+                if let Some(slot) = slot {
+                    if !had_line {
+                        let reached: Vec<group_send::GroupTarget> = sent
+                            .iter()
+                            .filter(|(_, ok)| *ok)
+                            .filter_map(|(openid, _)| {
+                                targets
+                                    .iter()
+                                    .find(|target| target.openid == *openid)
+                                    .cloned()
+                            })
+                            .collect();
+                        if !reached.is_empty() {
+                            later.push((slot, reached));
+                        }
+                    }
                 }
                 let mut book = participation
                     .lock()
@@ -839,6 +955,13 @@ impl Worker {
                         book.note_notice(&openid, now, &text, format!("{notice_id}:{openid}"));
                     }
                 }
+            }
+            for (mut slot, targets) in later {
+                let Ok(line) = slot.line().await else {
+                    continue;
+                };
+                let name = slot.name().to_string();
+                group_send::send_comment(&sender, &targets, &name, &line).await;
             }
         });
     }

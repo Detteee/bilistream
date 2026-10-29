@@ -49,6 +49,7 @@ pub struct LiveNotice {
 
 /// One rostered group for an opening notice. `label` is the panel name
 /// (`群 1` or a display name); `openid` is only for the OpenAPI path.
+#[derive(Clone)]
 pub struct GroupTarget {
     pub openid: String,
     pub label: String,
@@ -198,6 +199,55 @@ pub async fn send_live(
         log_group_live(&notice.name, &target.label, &result);
     }
     (text, sent)
+}
+
+/// The line that missed its card: one short text per group, sent right after.
+///
+/// No cover, no command and no second card — the notice above it already had
+/// the name, the title and the start time, so this is only the sentence that
+/// was still being written when the card left.
+pub async fn send_comment(sender: &Sender, targets: &[GroupTarget], name: &str, comment: &str) {
+    let text = delink(comment.trim());
+    if text.trim().is_empty() {
+        return;
+    }
+    let Some(token) = token(sender).await else {
+        for target in targets {
+            log_group_comment_unsent(name, &target.label, "未能取得访问令牌");
+        }
+        return;
+    };
+    for (index, target) in targets.iter().enumerate() {
+        wait_group_gap(index).await;
+        let result = deliver_group_with_retry(sender, &token, &target.openid, &text, None).await;
+        log_group_comment(name, &target.label, &result);
+    }
+}
+
+pub(crate) fn log_group_comment(name: &str, group: &str, result: &api::ApiResult) {
+    if result.ok {
+        tracing::info!(
+            "QQ 群开播评论已送达：{}（{}）",
+            live_name(name),
+            live_group(group)
+        );
+        return;
+    }
+    tracing::warn!(
+        "QQ 群开播评论未送达：{}（{}）；{}",
+        live_name(name),
+        live_group(group),
+        live_log_reason(result)
+    );
+}
+
+fn log_group_comment_unsent(name: &str, group: &str, reason: &str) {
+    tracing::warn!(
+        "QQ 群开播评论未发送：{}（{}）；{}",
+        live_name(name),
+        live_group(group),
+        reason
+    );
 }
 
 pub(crate) async fn wait_group_gap(index: usize) {

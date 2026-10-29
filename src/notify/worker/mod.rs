@@ -69,6 +69,12 @@ const SEND_CAP_SECS: u64 = 25;
 /// purpose — a relay that cannot answer should cost the caption, not the
 /// notice.
 const COMMENT_CAP_SECS: u64 = 60;
+/// How long a notice waits for its caption before going out alone.
+///
+/// Holding a live alert until the model finishes is what made a one-minute
+/// caption look like a missing notice. A line ready inside this window rides
+/// the same message; one that is not is sent straight after it.
+const CAPTION_GRACE_SECS: u64 = 30;
 /// Keep the gateway this long after losing execution authority, so a
 /// momentary sender-status flap does not reconnect the session.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;
@@ -390,6 +396,9 @@ pub struct Worker {
     /// Go-live captions already rendered or in flight, keyed by episode: the
     /// private notice and the group fan-out share one line, not two calls.
     captions: Arc<caption::Captions>,
+    /// Notices that went out before their line was ready: the render kept
+    /// running, and each one owes the admin a short follow-up message.
+    follow_ups: Vec<caption::FollowUp>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Every social fact about a group: transcript, attention, fatigue, mute,

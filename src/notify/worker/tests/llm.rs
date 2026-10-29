@@ -2585,6 +2585,39 @@ async fn a_failed_episode_is_not_retried_by_the_second_destination() {
 }
 
 #[tokio::test]
+async fn a_notice_that_stops_waiting_leaves_the_render_running() {
+    // The notice owns a grace window, not the caption: giving up on it must
+    // not cancel the call, or the follow-up would pay for the same line twice.
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::with_delay(
+        [(200, answer("他今晚大概要打到半夜"))],
+        Duration::from_millis(600),
+    )
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    let (worker, now) = worker_with(&store).await;
+
+    let batch = [go_live(
+        "stream.live:twitch:shishidoakari",
+        "獅子堂あかり",
+        "深夜杂谈",
+    )];
+    let mut pending = worker
+        .caption_pending(&batch, now)
+        .await
+        .expect("a single go-live is one caption");
+    assert!(matches!(pending.line_within(0).await, Err(Miss::Late)));
+    assert!(pending.settled().is_none(), "not ready, not failed");
+
+    let line = pending.line().await.expect("the render kept going");
+    assert_eq!(line, "他今晚大概要打到半夜");
+    assert_eq!(relay.calls(), 1, "the follow-up reuses that same call");
+}
+
+#[tokio::test]
 async fn the_caption_uses_the_rosters_pet_name_not_the_channel_title() {
     // Class channel names are how the groups talk; the notice already carries
     // the official name, so the caption is where the alias belongs.

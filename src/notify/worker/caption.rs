@@ -14,8 +14,7 @@ use super::super::llm::search::Search;
 use crate::config::Channel;
 use crate::storage::Store;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tokio::sync::OnceCell;
+use tokio::sync::{watch, Mutex};
 
 /// How long a finished line stays reusable. The private notice and the group
 /// fan-out of one observation meet within seconds; a go-live later than this
@@ -34,6 +33,7 @@ const RECENT_STREAMS: usize = 50;
 
 /// Everything one caption needs, owned: the group fan-out renders on a spawned
 /// task that cannot borrow the worker.
+#[derive(Clone)]
 pub(super) struct Caption {
     http: reqwest::Client,
     /// The persona card, read once when the caption is prepared.
@@ -151,62 +151,129 @@ impl Caption {
     }
 }
 
-type Slot = Arc<OnceCell<Result<String, Miss>>>;
+/// One line's shared state: `None` while the model is thinking, the answer or
+/// the reason once it is done.
+type Value = Option<Result<String, Miss>>;
 
 /// The shared captions of one worker, keyed by episode.
+///
+/// The render runs in its own task, so no caller owns the clock any more: a
+/// notice that stops waiting does not cancel the call, and the group card that
+/// asks a moment later joins the same render instead of paying for a second.
 #[derive(Default)]
 pub(super) struct Captions {
-    slots: Mutex<HashMap<String, (u64, Slot)>>,
+    slots: Mutex<HashMap<String, (u64, watch::Sender<Value>)>>,
 }
 
 impl Captions {
-    /// The line for this episode, rendering it once no matter how many
-    /// destinations ask. Returns `Err` for every caller of a failed episode.
-    pub(super) async fn line(&self, caption: &Caption, now: u64) -> Result<String, Miss> {
-        let (cell, first) = self.slot(caption.episode(), now);
-        let started = std::time::Instant::now();
-        let result = match tokio::time::timeout(
-            std::time::Duration::from_secs(super::COMMENT_CAP_SECS),
-            cell.get_or_init(|| caption.render(now)),
-        )
-        .await
-        {
-            Ok(result) => result.clone(),
+    /// Start — or join — this episode's render and hand back a handle.
+    pub(super) async fn start(&self, caption: &Caption, now: u64) -> Pending {
+        let mut slots = self.slots.lock().await;
+        slots.retain(|_, (made_at, _)| now.saturating_sub(*made_at) < KEEP_SECS);
+        if let Some((_, tx)) = slots.get(caption.episode()) {
+            return Pending {
+                episode: caption.episode().to_string(),
+                name: caption.live.name.clone(),
+                rx: tx.subscribe(),
+            };
+        }
+        let (tx, rx) = watch::channel(None);
+        slots.insert(caption.episode().to_string(), (now, tx.clone()));
+        drop(slots);
+        let episode = caption.episode().to_string();
+        let name = caption.live.name.clone();
+        let log_name = name.clone();
+        let caption = caption.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(super::COMMENT_CAP_SECS),
+                caption.render(now),
+            )
+            .await
             // The deadline is the caption's own, not the relay's: say so.
-            Err(_) => Err(Miss::Late),
-        };
-        if first {
+            .unwrap_or(Err(Miss::Late));
             // One record per episode, whoever ended up asking first: the
             // notice text and the log line can never disagree.
             match &result {
                 Ok(line) => tracing::info!(
                     "开播评论已生成：{}（{} 字、用时 {}）",
-                    crate::logging::safe_text(&caption.live.name, 40),
+                    crate::logging::safe_text(&log_name, 40),
                     line.chars().count(),
                     crate::logging::human_elapsed(started.elapsed())
                 ),
                 Err(miss) => tracing::info!(
                     "开播评论没生成：{}（{}）；这条照常发出",
-                    crate::logging::safe_text(&caption.live.name, 40),
+                    crate::logging::safe_text(&log_name, 40),
                     miss.what()
                 ),
             }
-        }
-        result
+            let _ = tx.send(Some(result));
+        });
+        Pending { episode, name, rx }
+    }
+}
+
+/// A handle on one episode's render.
+pub(super) struct Pending {
+    episode: String,
+    name: String,
+    rx: watch::Receiver<Value>,
+}
+
+impl Pending {
+    pub(super) fn episode(&self) -> &str {
+        &self.episode
     }
 
-    /// The episode's cell, plus whether this call created it (only the creator
-    /// logs, so one caption never produces two records).
-    fn slot(&self, episode: &str, now: u64) -> (Slot, bool) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.retain(|_, (made_at, _)| now.saturating_sub(*made_at) < KEEP_SECS);
-        match slots.get(episode) {
-            Some((_, cell)) => (Arc::clone(cell), false),
-            None => {
-                let cell: Slot = Arc::new(OnceCell::new());
-                slots.insert(episode.to_string(), (now, Arc::clone(&cell)));
-                (cell, true)
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The answer if the model is done, `None` while it is still thinking.
+    pub(super) fn settled(&self) -> Option<Result<String, Miss>> {
+        self.rx.borrow().clone()
+    }
+
+    /// Wait for the model. Bounded by the render task's own deadline, so this
+    /// cannot run past `COMMENT_CAP_SECS`.
+    pub(super) async fn line(&mut self) -> Result<String, Miss> {
+        loop {
+            if let Some(value) = self.settled() {
+                return value;
             }
+            if self.rx.changed().await.is_err() {
+                // The cache dropped the slot without an answer (the worker is
+                // shutting down); treat it as the deadline it never got to.
+                return Err(Miss::Late);
+            }
+        }
+    }
+
+    /// Wait at most this long; `Miss::Late` only means "not ready yet".
+    pub(super) async fn line_within(&mut self, secs: u64) -> Result<String, Miss> {
+        match tokio::time::timeout(std::time::Duration::from_secs(secs), self.line()).await {
+            Ok(result) => result,
+            Err(_) => Err(Miss::Late),
+        }
+    }
+}
+
+/// A notice that went out alone: the line is still being written and is sent
+/// as one short message as soon as it lands.
+pub(super) struct FollowUp {
+    pub(super) name: String,
+    pub(super) pending: Pending,
+    /// Dropped after this moment, so a stuck slot cannot pin memory forever.
+    pub(super) until: u64,
+}
+
+impl FollowUp {
+    pub(super) fn new(pending: Pending, now: u64) -> Self {
+        Self {
+            name: pending.name.clone(),
+            pending,
+            until: now + 2 * super::COMMENT_CAP_SECS + super::CAPTION_GRACE_SECS,
         }
     }
 }

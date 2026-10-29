@@ -412,6 +412,9 @@ impl Worker {
         self.channel_live(now, &seen);
         self.manage_gateway(now);
         self.deliver(now, &digest).await;
+        // A notice that went out before its line was ready: send the line now
+        // that the render has had a tick or two to finish.
+        self.flush_comments(now).await;
         self.deliver_live(now).await;
         self.publish(now, &digest);
         if self.dirty && now.saturating_sub(self.saved_at) >= STATE_SAVE_SECS {
