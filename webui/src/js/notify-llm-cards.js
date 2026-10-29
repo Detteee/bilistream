@@ -726,10 +726,16 @@ function renderMemoryInto(doc, els, memory, disabled = false) {
       const text = doc.createElement('span');
       text.className = 'notify-llm-memory-text';
       text.textContent = item.text;
+      const mark = doc.createElement('span');
+      mark.className = 'cluster-badge notify-llm-memory-importance';
+      mark.textContent = `★${item.importance}`;
+      mark.title = `重要度 ${item.importance}/5`;
       const at = doc.createElement('time');
       at.className = 'notify-llm-memory-time';
-      at.textContent = formatUtc8(item.at);
-      row.append(text, at);
+      at.textContent = item.expires_at > 0
+        ? `${formatUtc8(item.at)} · ${formatUtc8(item.expires_at)} 到期`
+        : formatUtc8(item.at);
+      row.append(text, mark, at);
       return row;
     }));
 

@@ -441,6 +441,85 @@ async fn a_group_reply_carries_the_lines_it_did_not_answer() {
 }
 
 #[tokio::test]
+async fn recall_reads_what_the_room_was_talking_about() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("记得，落日飞车嘛"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // The fact lives in episodic memory; the message that asks for it carries
+    // no keyword at all.
+    memory::save_episodes(
+        &store,
+        &[memory::Episode {
+            local_id: 1,
+            text: "落日飞车\n群里聊过这支乐队".to_string(),
+            at: now,
+            ..memory::Episode::default()
+        }],
+    )
+    .unwrap();
+
+    worker
+        .handle_gateway_event(chat("昨晚那场落日飞车的直播真不错", "g-recall-1", now))
+        .await;
+    settle().await;
+    assert_eq!(relay.calls(), 0, "别人聊天不叫它");
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 还记得吗", "g-recall-2", now + 1))
+        .await;
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(body.contains("【你记得的】"), "{body}");
+    assert!(
+        body.contains("落日飞车"),
+        "群里刚说过的话把记忆带了进来：{body}"
+    );
+}
+
+#[tokio::test]
+async fn recall_stays_empty_when_the_room_never_mentioned_it() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("嗯"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    memory::save_episodes(
+        &store,
+        &[memory::Episode {
+            local_id: 1,
+            text: "落日飞车\n群里聊过这支乐队".to_string(),
+            at: now,
+            ..memory::Episode::default()
+        }],
+    )
+    .unwrap();
+
+    worker
+        .handle_gateway_event(chat("今天好热", "g-recall-cold-1", now))
+        .await;
+    settle().await;
+    worker
+        .handle_gateway_event(at("<@!BOTID> 还记得吗", "g-recall-cold-2", now + 1))
+        .await;
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(
+        !body.contains("【你记得的】"),
+        "没有关键词就不硬塞记忆：{body}"
+    );
+}
+
+#[tokio::test]
 async fn a_query_still_wins_and_never_reaches_the_relay() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
@@ -811,11 +890,13 @@ async fn two_groups_never_see_each_others_memory() {
                 local_id: 1,
                 text: "落日飞车\n一号群聊过的事".to_string(),
                 at: 100,
+                ..memory::Episode::default()
             },
             memory::Episode {
                 local_id: 2,
                 text: "落日飞车\n二号群聊过的事".to_string(),
                 at: 200,
+                ..memory::Episode::default()
             },
         ],
     )

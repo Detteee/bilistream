@@ -116,12 +116,15 @@ const EPISODE_MAX_CHARS: usize = 60;
 const MAX_EPISODES: usize = 4;
 
 /// The member profile is injected whole, so it has a hard ceiling.
-const MEMBER_MAX_CHARS: usize = 240;
+const MEMBER_MAX_CHARS: usize = 360;
 
 /// A label is how the group refers to someone, not a sentence about them.
 const MEMBER_LABEL_MAX_CHARS: usize = 12;
 
 const KEY_EPISODES: &str = "episodes";
+const KEY_TEXT: &str = "text";
+const KEY_IMPORTANCE: &str = "importance";
+const KEY_DAYS: &str = "days";
 const KEY_MEMBER: &str = "member";
 const KEY_LABEL: &str = "label";
 const KEY_FACTS: &str = "facts";
@@ -729,10 +732,12 @@ pub(crate) fn distill(user: &str, assistant: &str) -> Vec<Message> {
 
 const DISTILL_SYSTEM: &str = r#"你在替一个 QQ 群聊机器人整理长期记忆。只输出一个 JSON 对象，不要解释，不要代码块。
 
-格式：{"episodes": ["…"], "member": {"label": "…", "facts": "…"} 或 null}
+格式：{"episodes": [{"text": "…", "importance": 1~5, "days": 0|1|7|30|90}], "member": {"label": "…", "facts": "…"} 或 null}
 
-episodes：这段对话里以后还用得上的情景，0~3 条，每条一句话、不超过 40 字，写成可复用的事实（谁喜欢什么、群里发生过什么、说定过什么）；没有就给空数组。
-member：只写「群友」这一个人稳定的信息。label 是群里对他的称呼（昵称、外号；看不出就写空字符串，最多 12 字）——**不能写主播名、频道名、平台名**。facts 写他的偏好、习惯、口头禅、忌讳，以及与这个群里其他人的关系，不超过 240 字；**不要写身份等同**（「他就是某某」「某某本人」「他是个主播」），也不要把这段对话里提到的第三方（主播、频道、观众、up 主）写成他的身份或称呼；看不出就整个 member 写 null。
+episodes：这段对话里以后还用得上的情景，0~3 条，每条 text 一句话、不超过 40 字，写成可复用的事实（谁喜欢什么、群里发生过什么、说定过什么）；没有就给空数组。
+importance：这件事以后有多重要，1=随口一提，3=一般，5=长期有效的重要事实；看不出来写 3。
+days：这条大概多久还有效，只能是 0（长期不变，例如他住在杭州）、1（就今天）、7、30、90；看不出来写 0。
+member：只写「群友」这一个人稳定的信息。label 是群里对他的称呼（昵称、外号；看不出就写空字符串，最多 12 字）——**不能写主播名、频道名、平台名**。facts 写他的偏好、习惯、口头禅、忌讳，以及与这个群里其他人的关系，不超过 360 字；**不要写身份等同**（「他就是某某」「某某本人」「他是个主播」），也不要把这段对话里提到的第三方（主播、频道、观众、up 主）写成他的身份或称呼；看不出就整个 member 写 null。
 不要写网址、域名、账号、口令；不要复述原话；不要记录一次性的闲聊。"#;
 
 /// The member half of a distillation reply: how the group names this speaker,
@@ -747,7 +752,9 @@ pub(crate) struct MemberFacts {
 ///
 /// `None` means "treat this as a failed run", never "nothing to remember": the
 /// caller must not overwrite memory with an empty result it cannot trust.
-pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<MemberFacts>)> {
+pub(crate) fn parse_distill(
+    raw: &str,
+) -> Option<(Vec<super::memory::DistilledEpisode>, Option<MemberFacts>)> {
     let value: serde_json::Value = serde_json::from_str(json_body(raw)?).ok()?;
     let object = value.as_object()?;
 
@@ -756,10 +763,7 @@ pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<MemberFact
         Some(value) => value
             .as_array()?
             .iter()
-            .filter_map(|entry| entry.as_str())
-            .map(one_line)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| clip(&entry, EPISODE_MAX_CHARS))
+            .filter_map(distilled_episode)
             .take(MAX_EPISODES)
             .collect(),
     };
@@ -787,6 +791,50 @@ pub(crate) fn parse_distill(raw: &str) -> Option<(Vec<String>, Option<MemberFact
     };
 
     Some((episodes, member))
+}
+
+/// One episode from either shape the model may send.
+///
+/// A bare string is the older protocol and still means "ordinary, no expiry";
+/// an object may add how much the fact is worth (`importance`, 1–5) and how
+/// long it stays true (`days`, one of 0/1/7/30/90). Every field is optional,
+/// so a model that half-follows the shape still writes something usable.
+fn distilled_episode(entry: &serde_json::Value) -> Option<super::memory::DistilledEpisode> {
+    let importance = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_f64)
+            .map(|number| {
+                number
+                    .round()
+                    .clamp(1.0, f64::from(super::memory::IMPORTANCE_MAX)) as u8
+            })
+            .unwrap_or(super::memory::IMPORTANCE_DEFAULT)
+    };
+    let (text, importance, days) = match entry {
+        serde_json::Value::String(text) => (one_line(text), super::memory::IMPORTANCE_DEFAULT, 0),
+        serde_json::Value::Object(fields) => {
+            let text = fields
+                .get(KEY_TEXT)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let text = one_line(text);
+            let days = fields
+                .get(KEY_DAYS)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                .min(u64::from(u32::MAX)) as u32;
+            (text, importance(fields.get(KEY_IMPORTANCE)), days)
+        }
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(super::memory::DistilledEpisode {
+        text: clip(&text, EPISODE_MAX_CHARS),
+        importance,
+        days,
+    })
 }
 
 /// One profile, clipped to what the prompt can carry. Missing facts mean the
@@ -1273,7 +1321,16 @@ mod tests {
         )
         .expect("fenced json should parse");
 
-        assert_eq!(episodes, vec!["他喜欢美式".to_string()]);
+        let texts: Vec<&str> = episodes
+            .iter()
+            .map(|episode| episode.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["他喜欢美式"]);
+        assert_eq!(
+            episodes[0].importance,
+            crate::notify::llm::memory::IMPORTANCE_DEFAULT
+        );
+        assert_eq!(episodes[0].days, 0, "旧形状没有有效期");
         // 旧的一行式回答仍然读得懂：整段就是事实，没有称呼。
         assert_eq!(
             member,

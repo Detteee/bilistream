@@ -2550,6 +2550,7 @@ mod tests {
                 local_id,
                 text: "某群\n聊过这个".to_string(),
                 at: 1_700_000_000,
+                ..notify::llm::memory::Episode::default()
             }],
         )
         .unwrap();

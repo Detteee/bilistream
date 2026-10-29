@@ -327,6 +327,8 @@ pub(super) fn memory_view(
                 "group": names.get(&episode.local_id).cloned().unwrap_or_default(),
                 "text": episode.text,
                 "at": episode.at,
+                "importance": episode.importance,
+                "expires_at": episode.expires_at,
             }))
             .collect::<Vec<Value>>()),
         Err(error) => {
@@ -2265,11 +2267,13 @@ mod tests {
                 local_id: 7,
                 text: "七号群\n聊过这个".to_string(),
                 at: 1,
+                ..memory::Episode::default()
             },
             memory::Episode {
                 local_id: 9,
                 text: "九号群\n也聊过".to_string(),
                 at: 2,
+                ..memory::Episode::default()
             },
         ];
         memory::save_episodes(&store.1, &episodes).expect("写入情景");
@@ -2305,11 +2309,13 @@ mod tests {
                     local_id: 7,
                     text: "七号群\n聊过这个".to_string(),
                     at: 1,
+                    ..memory::Episode::default()
                 },
                 memory::Episode {
                     local_id: 11,
                     text: "被踢的群\n还在记录里".to_string(),
                     at: 2,
+                    ..memory::Episode::default()
                 },
             ],
         )

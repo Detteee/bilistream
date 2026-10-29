@@ -717,9 +717,9 @@ test('接话模型下拉按提供商展开，保留目录外的已选值', () =>
 
 test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
   const memory = [
-    { local_id: 2, group: 'B 群', text: '旧', at: 10 },
+    { local_id: 2, group: 'B 群', text: '旧', at: 10, importance: 5, expires_at: 900 },
     { local_id: 2, group: 'B 群', text: '新', at: 30 },
-    { local_id: 1, group: '', text: 'A', at: 20 },
+    { local_id: 1, group: '', text: 'A', at: 20, importance: 1 },
   ];
   const groups = memoryGroups(memory);
   assert.deepEqual(groups.map(group => group.local_id), [2, 1]);
@@ -732,6 +732,17 @@ test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
   const cards = findByClass(els.memoryGroups, 'notify-llm-memory-group');
   assert.equal(cards.length, 2);
   assert.equal(cards[0].getAttribute('data-local-id'), '2');
+
+  // 重要度和过期时间来自 API；旧记录没有这两个字段时按 3 分、不过期显示。
+  const marks = findByClass(cards[0], 'notify-llm-memory-importance');
+  assert.deepEqual(marks.map(node => node.textContent), ['★3', '★5']);
+  const times = findByClass(cards[0], 'notify-llm-memory-time');
+  assert.match(times[0].textContent, /^[0-9-]+ [0-9:]+$/);
+  assert.match(times[1].textContent, /到期$/);
+  assert.deepEqual(
+    findByClass(cards[1], 'notify-llm-memory-importance').map(node => node.textContent),
+    ['★1'],
+  );
 });
 
 test('成员档案按群分组，组内按时间倒序，两群四条都渲染', () => {

@@ -62,6 +62,24 @@ const KNOWLEDGE_CHARS: usize = 240;
 const EPISODES_PER_GROUP: usize = 40;
 const EPISODES_TOTAL: usize = 200;
 
+/// What an episode the model did not rank carries. Three is "worth keeping
+/// until the room says otherwise": it decays like a normal fact, and an
+/// episode the model marked 1 or 2 has to be compensated by a keyword hit to
+/// beat a fresh ordinary one.
+pub(crate) const IMPORTANCE_DEFAULT: u8 = 3;
+pub(crate) const IMPORTANCE_MAX: u8 = 5;
+
+/// How fast a fact loses value when nobody brings it up: half its freshness
+/// after two weeks. It decays towards zero but never reaches it, so an old
+/// fact that matches the question still beats a recent one that does not —
+/// recency is a weighting, not a gate.
+const FRESH_HALF_DAYS: u64 = 14;
+
+/// Distillation may ask for one of these lifetimes, in days. `0` means the
+/// fact is meant to outlive the month (`他住在杭州`); the rest are the only
+/// values accepted so a hallucinated `days: 36500` cannot pin a row forever.
+const EPISODE_DAYS: [u32; 5] = [0, 1, 7, 30, 90];
+
 /// Member-profile caps. One row per speaker is unbounded by nature — a busy
 /// group has hundreds of people — so the newest are kept and the rest age out.
 const MEMBERS_PER_GROUP: usize = 200;
@@ -69,7 +87,7 @@ const MEMBERS_TOTAL: usize = 1000;
 
 /// What a member profile may carry into the prompt. The whole point is a short
 /// line about *this* speaker, not a dossier.
-const MEMBER_FACTS_CHARS: usize = 240;
+const MEMBER_FACTS_CHARS: usize = 360;
 const MEMBER_LABEL_CHARS: usize = 24;
 
 /// How many `@` message ids are remembered per scope. The same message can also
@@ -100,12 +118,60 @@ pub(crate) enum Scope {
 ///
 /// `text` is already desensitised by the caller and the write path re-checks
 /// it: the record must never carry a link, a key, or an openid.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Episode {
     pub local_id: u32,
     pub text: String,
     pub at: u64,
+    /// How much the fact is worth, 1..=5. Rows written before this field
+    /// existed read as [`IMPORTANCE_DEFAULT`], which is exactly the old
+    /// behaviour: nothing ranked, everything kept.
+    pub importance: u8,
+    /// Unix seconds after which the fact is no longer worth recalling. `0`
+    /// means "no expiry": the model may ask for that only for durable facts
+    /// (where someone lives) rather than for what is on stream tonight.
+    #[serde(default)]
+    pub expires_at: u64,
+}
+
+impl Default for Episode {
+    fn default() -> Self {
+        Self {
+            local_id: 0,
+            text: String::new(),
+            at: 0,
+            importance: IMPORTANCE_DEFAULT,
+            expires_at: 0,
+        }
+    }
+}
+
+/// One episode as the distillation model wrote it, before the write path turns
+/// the lifetime into an absolute [`Episode::expires_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DistilledEpisode {
+    pub text: String,
+    pub importance: u8,
+    pub days: u32,
+}
+
+impl DistilledEpisode {
+    /// The lifetime the model asked for, clamped to the accepted ladder. A
+    /// value it did not send is treated as "ordinary".
+    pub(crate) fn lifetime(&self, now: u64) -> (u8, u64) {
+        let days = if EPISODE_DAYS.contains(&self.days) {
+            self.days
+        } else {
+            0
+        };
+        let expires_at = if days == 0 {
+            0
+        } else {
+            now.saturating_add(u64::from(days) * 86_400)
+        };
+        (self.importance.clamp(1, IMPORTANCE_MAX), expires_at)
+    }
 }
 
 /// One person's distilled profile, keyed by a salted hash of their openid.
@@ -270,56 +336,76 @@ impl Memory {
     /// returns early for it), so it recalls nothing rather than the union of
     /// every group.
     ///
-    /// Scoring is label 4 / summary 2 / body 1 summed over the query terms, and
-    /// only the label+summary line is returned: injecting whole bodies would
+    /// `question` is what the bot was asked, `context` is the tail of the room
+    /// transcript. They are scored separately and the better one wins: 「还记得
+    /// 上次说的吗」 carries no keyword on its own, and giving the two strings one
+    /// shared term budget would let a long question starve the context it
+    /// depends on.
+    ///
+    /// Scoring is `keywords × importance × freshness`, the same shape the
+    /// LivingMemory plugin behind group_chat_plus uses
+    /// (`综合得分 = 相关性 × 重要性 × 时间新鲜度`): keyword hits still say
+    /// *which* memories are about this message, importance says how much the
+    /// group cared, and freshness keeps last month's small talk from outranking
+    /// yesterday's. Importance 3 — what every row written before this field
+    /// existed reads as — is neutral (×1.0), so old records rank exactly as
+    /// they used to and only the decay changes.
+    ///
+    /// Only the label+summary line is returned: injecting whole bodies would
     /// blow the tail budget and hand the model text nobody vetted.
-    pub(crate) fn recall(episodes: &[Episode], scope: Scope, query: &str) -> Vec<String> {
-        let terms = query_terms(query);
-        if terms.is_empty() {
+    pub(crate) fn recall(
+        episodes: &[Episode],
+        scope: Scope,
+        question: &str,
+        context: &str,
+        now: u64,
+    ) -> Vec<String> {
+        let question_terms = query_terms(question);
+        let context_terms = query_terms(context);
+        if question_terms.is_empty() && context_terms.is_empty() {
             return Vec::new();
         }
         let mine = match scope {
             Scope::Group(local_id) => Some(local_id),
             Scope::Direct => None,
         };
-        let mut best: HashMap<String, u32> = HashMap::new();
+        let mut best: HashMap<String, f32> = HashMap::new();
         for episode in episodes {
             // Someone else's group: never even scored, so a shared
             // keyword cannot pull it in.
-            if mine != Some(episode.local_id) {
+            if mine != Some(episode.local_id) || expired(episode, now) {
                 continue;
             }
             let (label, summary, body) = episode_parts(&episode.text);
             let label = label.to_lowercase();
             let summary = summary.to_lowercase();
             let body = body.to_lowercase();
-            let mut score = 0u32;
-            for term in &terms {
-                if label.contains(term.as_str()) {
-                    score += 4;
-                } else if summary.contains(term.as_str()) {
-                    score += 2;
-                } else if body.contains(term.as_str()) {
-                    score += 1;
-                }
-            }
-            if score == 0 {
+            let keywords = hits(&question_terms, &label, &summary, &body).max(hits(
+                &context_terms,
+                &label,
+                &summary,
+                &body,
+            ));
+            if keywords == 0 {
                 continue;
             }
             let line = episode_line(&episode.text);
             if line.is_empty() {
                 continue;
             }
-            let slot = best.entry(line).or_insert(0);
-            *slot = (*slot).max(score);
+            let score = score(keywords, episode, now);
+            let slot = best.entry(line).or_insert(0.0);
+            if score > *slot {
+                *slot = score;
+            }
         }
-        let mut ranked: Vec<(u32, String)> = best
+        let mut ranked: Vec<(f32, String)> = best
             .into_iter()
             .map(|(line, score)| (score, line))
             .collect();
         // Ties break on the text so two runs over the same record inject the
         // same block in the same order (the tail must stay byte-stable).
-        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         ranked.truncate(RECALL_LIMIT);
         ranked.into_iter().map(|(_, line)| line).collect()
     }
@@ -495,19 +581,22 @@ impl Memory {
     }
 }
 
-/// Fold freshly distilled strings in, replacing this group's older episodes.
+/// Fold freshly distilled episodes into this group's rows.
 ///
-/// `run` would otherwise have to reimplement the cap and the reject rule, and
-/// the two copies would drift.
+/// Episodes accumulate now: a distillation appends and refreshes, it does not
+/// wipe the group's history the way it used to. The same sentence distilled
+/// twice is one row (the newer write wins on time, the higher mark wins on
+/// importance), so a group that keeps talking about the same thing cannot
+/// fill its budget with duplicates. Caps run after the merge.
 pub(crate) fn merge_episodes(
     existing: &mut Vec<Episode>,
     local_id: u32,
-    fresh: Vec<String>,
+    fresh: Vec<DistilledEpisode>,
     at: u64,
 ) {
-    existing.retain(|episode| episode.local_id != local_id);
-    for text in fresh {
-        let text = text.trim();
+    for fresh in fresh {
+        let (importance, expires_at) = fresh.lifetime(at);
+        let text = fresh.text.trim();
         if text.is_empty() {
             continue;
         }
@@ -515,13 +604,72 @@ pub(crate) fn merge_episodes(
             tracing::debug!("LLM 助手：情景蒸馏结果疑似含密钥或链接，已丢弃");
             continue;
         }
-        existing.push(Episode {
-            local_id,
-            text: text.to_owned(),
-            at,
-        });
+        absorb(
+            existing,
+            Episode {
+                local_id,
+                text: text.to_owned(),
+                at,
+                importance,
+                expires_at,
+            },
+        );
     }
-    cap_episodes(existing);
+    cap_episodes(existing, at);
+}
+
+/// What "the same episode" means: case, spacing and line breaks folded away so
+/// a re-distilled sentence refreshes its row instead of stacking beside it.
+fn episode_key(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether a dated fact has outlived what it was worth.
+fn expired(episode: &Episode, now: u64) -> bool {
+    episode.expires_at != 0 && now >= episode.expires_at
+}
+
+/// The share of a fact's pull that is left `now`: half after
+/// [`FRESH_HALF_DAYS`], never exactly zero.
+fn freshness(now: u64, at: u64) -> f32 {
+    let age_days = now.saturating_sub(at) as f32 / 86_400.0;
+    0.5f32.powf(age_days / FRESH_HALF_DAYS as f32)
+}
+
+/// Weighted keyword hits: a match in the label says most, a match in the body
+/// least. A term counts once, at the strongest field it appears in, so a
+/// sentence that repeats the same word cannot inflate itself.
+fn hits(terms: &[String], label: &str, summary: &str, body: &str) -> u32 {
+    let mut total = 0u32;
+    for term in terms {
+        if label.contains(term.as_str()) {
+            total += 4;
+        } else if summary.contains(term.as_str()) {
+            total += 2;
+        } else if body.contains(term.as_str()) {
+            total += 1;
+        }
+    }
+    total
+}
+
+/// Recall score: keywords pick the candidates, importance and freshness settle
+/// the order. Importance 3 is neutral, so a row from before this field existed
+/// ranks exactly as it did.
+fn score(keywords: u32, episode: &Episode, now: u64) -> f32 {
+    let importance =
+        f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) / f32::from(IMPORTANCE_DEFAULT);
+    keywords as f32 * importance * freshness(now, episode.at)
+}
+
+/// What capping is allowed to forget first: the lowest-value row, where value
+/// is importance discounted by age. A high-importance fact survives a fresh
+/// trivial one; two equal marks fall back to age.
+fn retention(episode: &Episode, now: u64) -> f32 {
+    f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) * freshness(now, episode.at)
 }
 
 /// Read the sealed record. A corrupt record is an error rather than an empty
@@ -542,6 +690,7 @@ pub(crate) fn load_episodes(store: &Store) -> std::io::Result<Vec<Episode>> {
 /// writes cannot erase each other because they touch different `local_id`s.
 pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Result<u64> {
     let incoming = episodes.to_vec();
+    let now = crate::storage::now();
     store.transaction(move |tx| {
         let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
             Some(document) => {
@@ -549,7 +698,7 @@ pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Res
             }
             None => MemoryRecord::default(),
         };
-        merge_into(&mut record.episodes, &incoming);
+        merge_into(&mut record.episodes, &incoming, now);
         record.revision = record.revision.saturating_add(1);
         record.updated_at = crate::storage::now();
         let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
@@ -998,13 +1147,12 @@ struct MemoryRecord {
     members: Vec<Member>,
 }
 
-/// Newest wins, then the two caps apply newest-first so the oldest are the ones
-/// that go: an episode about last month is less likely to be the answer than
-/// one about yesterday.
-fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode]) {
-    let replaced: std::collections::HashSet<u32> =
-        incoming.iter().map(|episode| episode.local_id).collect();
-    existing.retain(|episode| !replaced.contains(&episode.local_id));
+/// Merge one caller's rows over the record, then apply the caps at `now`.
+///
+/// The incoming list carries the caller's whole view of the groups it touched,
+/// including the rows it just merged, so replacing those ids is what keeps two
+/// concurrent writers from erasing each other's groups.
+fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode], now: u64) {
     for episode in incoming {
         let text = episode.text.trim();
         if text.is_empty() {
@@ -1014,30 +1162,74 @@ fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode]) {
             tracing::debug!("LLM 助手：情景写入跳过一条疑似含密钥或链接的记录");
             continue;
         }
-        existing.push(Episode {
-            local_id: episode.local_id,
-            text: text.to_owned(),
-            at: episode.at,
-        });
+        absorb(
+            existing,
+            Episode {
+                local_id: episode.local_id,
+                text: text.to_owned(),
+                at: episode.at,
+                importance: episode.importance.clamp(1, IMPORTANCE_MAX),
+                expires_at: episode.expires_at,
+            },
+        );
     }
-    cap_episodes(existing);
+    cap_episodes(existing, now);
 }
 
-fn cap_episodes(episodes: &mut Vec<Episode>) {
-    let mut seen: HashMap<u32, usize> = HashMap::new();
-    let mut kept: Vec<Episode> = Vec::with_capacity(episodes.len().min(EPISODES_TOTAL));
-    let mut drain = std::mem::take(episodes);
-    drain.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.text.cmp(&b.text)));
-    for episode in drain.into_iter().rev() {
-        let count = seen.entry(episode.local_id).or_insert(0);
-        if *count >= EPISODES_PER_GROUP || kept.len() >= EPISODES_TOTAL {
+/// Fold one row in: refresh the row it repeats, otherwise append it.
+///
+/// Accumulating at the write path too (not just in [`merge_episodes`]) means a
+/// caller that saves only what it just learned cannot erase what the group
+/// already had — the record is the union, and the panel's delete button is the
+/// only thing that removes rows.
+fn absorb(existing: &mut Vec<Episode>, episode: Episode) {
+    let key = episode_key(&episode.text);
+    if let Some(previous) = existing
+        .iter_mut()
+        .find(|held| held.local_id == episode.local_id && episode_key(&held.text) == key)
+    {
+        previous.at = previous.at.max(episode.at);
+        previous.importance = previous.importance.max(episode.importance);
+        previous.expires_at = previous.expires_at.max(episode.expires_at);
+        return;
+    }
+    existing.push(episode);
+}
+
+/// Drop what has expired, then keep the highest-retention rows under both caps.
+///
+/// The caps are per group and overall; retention (`importance × freshness`)
+/// decides which rows go when a group is over budget, so a group that keeps
+/// repeating something durable does not push it out for this evening's small
+/// talk. `EPISODES_PER_GROUP` stays the hard ceiling the panel's counters
+/// promise.
+fn cap_episodes(episodes: &mut Vec<Episode>, now: u64) {
+    episodes.retain(|episode| !expired(episode, now));
+    let mut order: Vec<usize> = (0..episodes.len()).collect();
+    order.sort_by(|&left, &right| {
+        retention(&episodes[right], now)
+            .total_cmp(&retention(&episodes[left], now))
+            .then_with(|| episodes[right].at.cmp(&episodes[left].at))
+            .then_with(|| episodes[right].text.cmp(&episodes[left].text))
+    });
+    let mut per_group: HashMap<u32, usize> = HashMap::new();
+    let mut keep = vec![false; episodes.len()];
+    let mut kept = 0usize;
+    for index in order {
+        let count = per_group.entry(episodes[index].local_id).or_insert(0);
+        if *count >= EPISODES_PER_GROUP || kept >= EPISODES_TOTAL {
             continue;
         }
         *count += 1;
-        kept.push(episode);
+        kept += 1;
+        keep[index] = true;
     }
-    kept.reverse();
-    *episodes = kept;
+    let mut index = 0;
+    episodes.retain(|_| {
+        let this = keep[index];
+        index += 1;
+        this
+    });
 }
 
 /// Split an episode into the three fields the scorer treats differently.
@@ -1307,20 +1499,29 @@ mod tests {
                 local_id: 1,
                 text: "落日飞车\n独立乐队\n来自台北".to_string(),
                 at: 100,
+                ..Episode::default()
             },
             Episode {
                 local_id: 1,
                 text: "闲聊\n随便聊聊\n昨天聊到落日飞车".to_string(),
                 at: 200,
+                ..Episode::default()
             },
             Episode {
                 local_id: 1,
                 text: "开播\n周五晚上\n固定档".to_string(),
                 at: 300,
+                ..Episode::default()
             },
         ];
         // 中文没有空格，整段查询对不上任何一行；命中的只有相邻双字。
-        let hits = Memory::recall(&episodes, Scope::Group(1), "昨天有人问落日飞车的歌");
+        let hits = Memory::recall(
+            &episodes,
+            Scope::Group(1),
+            "昨天有人问落日飞车的歌",
+            "",
+            400,
+        );
         assert_eq!(hits.len(), 2, "第三条完全不沾边");
         assert!(
             hits[0].starts_with("落日飞车"),
@@ -1343,28 +1544,30 @@ mod tests {
                 local_id: 7,
                 text: "落日飞车\n七号群聊过".to_string(),
                 at: 100,
+                ..Episode::default()
             },
             Episode {
                 local_id: 9,
                 text: "落日飞车\n九号群也聊过".to_string(),
                 at: 200,
+                ..Episode::default()
             },
         ];
-        let seven = Memory::recall(&episodes, Scope::Group(7), "落日飞车");
+        let seven = Memory::recall(&episodes, Scope::Group(7), "落日飞车", "", 400);
         assert_eq!(seven.len(), 1, "{seven:?}");
         assert!(seven[0].contains("七号群聊过"), "{seven:?}");
         assert!(!seven[0].contains("九号群"), "另一个群的记忆不能串过来");
 
-        let nine = Memory::recall(&episodes, Scope::Group(9), "落日飞车");
+        let nine = Memory::recall(&episodes, Scope::Group(9), "落日飞车", "", 400);
         assert_eq!(nine.len(), 1, "{nine:?}");
         assert!(nine[0].contains("九号群也聊过"), "{nine:?}");
 
         assert!(
-            Memory::recall(&episodes, Scope::Group(11), "落日飞车").is_empty(),
+            Memory::recall(&episodes, Scope::Group(11), "落日飞车", "", 400).is_empty(),
             "没聊过的群拿到空列表"
         );
         assert!(
-            Memory::recall(&episodes, Scope::Direct, "落日飞车").is_empty(),
+            Memory::recall(&episodes, Scope::Direct, "落日飞车", "", 400).is_empty(),
             "私聊不共用任何群的记忆"
         );
     }
@@ -1375,9 +1578,36 @@ mod tests {
             local_id: 2,
             text: "落日飞车\n独立乐队".to_string(),
             at: 1,
+            ..Episode::default()
         }];
-        assert!(Memory::recall(&episodes, Scope::Group(2), "，。！").is_empty());
-        assert!(Memory::recall(&episodes, Scope::Group(2), "").is_empty());
+        assert!(Memory::recall(&episodes, Scope::Group(2), "，。！", "", 10).is_empty());
+        assert!(Memory::recall(&episodes, Scope::Group(2), "", "", 10).is_empty());
+    }
+
+    #[test]
+    fn a_long_question_cannot_starve_the_room_context() {
+        // The question has no keyword in common with the row and plenty of its
+        // own terms; the room line is the only thing that matches. Scoring the
+        // two separately is what keeps the context from being cut off by the
+        // question's term budget.
+        let episodes = vec![Episode {
+            local_id: 5,
+            text: "落日飞车\n群里聊过这支乐队".to_string(),
+            at: 1_000,
+            ..Episode::default()
+        }];
+        let question =
+            "今天天气怎么样啊我们晚上要不要一起出去吃饭顺便看看有没有什么新的东西可以玩".repeat(3);
+        assert!(Memory::recall(&episodes, Scope::Group(5), &question, "", 1_000).is_empty());
+        let hits = Memory::recall(
+            &episodes,
+            Scope::Group(5),
+            &question,
+            "昨晚那场落日飞车真不错",
+            1_000,
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].contains("落日飞车"), "{hits:?}");
     }
 
     #[test]
@@ -1393,11 +1623,13 @@ mod tests {
                 local_id: 7,
                 text: "落日飞车\n独立乐队".to_string(),
                 at: 1_700_000_000,
+                ..Episode::default()
             },
             Episode {
                 local_id: 9,
                 text: "开播\n周五晚上".to_string(),
                 at: 1_700_000_100,
+                ..Episode::default()
             },
         ];
         let revision = save_episodes(&store.1, &episodes).expect("写入密封记录");
@@ -1408,21 +1640,42 @@ mod tests {
         assert_eq!(loaded[0].text, episodes[0].text);
         assert_eq!(loaded[1].local_id, 9);
 
-        // 同一 local_id 的写入是替换，不是追加。
-        let replaced = vec![Episode {
+        // 同一条记忆再蒸馏一次：刷新那一条，不再堆一条。
+        let again = vec![Episode {
             local_id: 7,
-            text: "落日飞车\n换了个说法".to_string(),
+            text: "落日飞车\n独立乐队".to_string(),
             at: 1_700_000_200,
+            importance: 5,
+            ..Episode::default()
         }];
-        save_episodes(&store.1, &replaced).expect("替换写入");
+        save_episodes(&store.1, &again).expect("刷新写入");
         let loaded = load_episodes(&store.1).expect("再读一次");
-        assert_eq!(loaded.len(), 2, "七号群只有一条");
-        let replaced = loaded
+        assert_eq!(loaded.len(), 2, "同一条只留一条");
+        let refreshed = loaded
             .iter()
             .find(|episode| episode.local_id == 7)
             .expect("七号群还在");
-        assert_eq!(replaced.text, "落日飞车\n换了个说法", "同 id 覆盖旧文本");
-        assert_eq!(replaced.at, 1_700_000_200);
+        assert_eq!(refreshed.at, 1_700_000_200, "时间刷新到最近一次");
+        assert_eq!(refreshed.importance, 5, "重要度取更高的一次");
+
+        // 同一个群换个说法是一条新记忆：旧的记忆不会被整组覆盖。
+        let more = vec![Episode {
+            local_id: 7,
+            text: "落日飞车\n换了个说法".to_string(),
+            at: 1_700_000_300,
+            ..Episode::default()
+        }];
+        save_episodes(&store.1, &more).expect("追加写入");
+        let loaded = load_episodes(&store.1).expect("再读一次");
+        assert_eq!(loaded.len(), 3, "七号群两条、九号群一条");
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|episode| episode.local_id == 7)
+                .count(),
+            2,
+            "新说法和旧记忆并存"
+        );
 
         let deleted = delete_episodes(&store.1, 7).expect("删除七号群");
         assert!(deleted > 0);
@@ -1447,10 +1700,11 @@ mod tests {
                     local_id: group_id,
                     text: format!("第{index}条\n摘要"),
                     at: 1_000 + index,
+                    ..Episode::default()
                 });
             }
         }
-        cap_episodes(&mut per_group);
+        cap_episodes(&mut per_group, 2_000);
         assert_eq!(per_group.len(), 3 * EPISODES_PER_GROUP);
         for group_id in 0..3u32 {
             let kept = per_group
@@ -1474,10 +1728,11 @@ mod tests {
                     local_id: group_id,
                     text: format!("第{index}条\n摘要"),
                     at: 1_000 + index as u64,
+                    ..Episode::default()
                 });
             }
         }
-        cap_episodes(&mut total);
+        cap_episodes(&mut total, 2_000);
         assert_eq!(total.len(), EPISODES_TOTAL, "总量上限就是硬上限");
         for group_id in 0..6u32 {
             let kept = total
@@ -1489,25 +1744,145 @@ mod tests {
     }
 
     #[test]
-    fn merge_episodes_replaces_one_group_and_never_stores_a_secret() {
+    fn merge_episodes_accumulates_and_never_stores_a_secret() {
         let mut existing = vec![Episode {
             local_id: 3,
             text: "旧情景\n旧摘要".to_string(),
             at: 10,
+            ..Episode::default()
         }];
         merge_episodes(
             &mut existing,
             3,
             vec![
-                "新情景\n新摘要".to_string(),
-                "key 是 sk-live-xyz".to_string(),
-                "  ".to_string(),
+                distilled("新情景\n新摘要", 4, 7),
+                distilled("key 是 sk-live-xyz", 3, 0),
+                distilled("  ", 3, 0),
             ],
             20,
         );
-        assert_eq!(existing.len(), 1, "旧情景被替换，密钥和空串都不写");
-        assert_eq!(existing[0].text, "新情景\n新摘要");
-        assert_eq!(existing[0].at, 20);
+        assert_eq!(existing.len(), 2, "旧情景留着，密钥和空串都不写");
+        assert_eq!(existing[0].text, "旧情景\n旧摘要", "先写的那条还在");
+        assert_eq!(existing[1].text, "新情景\n新摘要");
+        assert_eq!(existing[1].importance, 4, "模型给的权重被记下来");
+        assert_eq!(
+            existing[1].expires_at,
+            20 + 7 * 86_400,
+            "7 天有效期写成绝对时间"
+        );
+    }
+
+    #[test]
+    fn the_same_episode_is_refreshed_not_duplicated() {
+        let mut existing = vec![Episode {
+            local_id: 3,
+            text: "他喜欢美式".to_string(),
+            at: 10,
+            importance: 1,
+            ..Episode::default()
+        }];
+        merge_episodes(
+            &mut existing,
+            3,
+            vec![distilled(" 他喜欢美式 ", 5, 30)],
+            500,
+        );
+        assert_eq!(existing.len(), 1, "同一句话只留一行");
+        assert_eq!(existing[0].at, 500, "重提一次就是重新计时");
+        assert_eq!(existing[0].importance, 5, "更高的权重留着");
+        assert_eq!(existing[0].expires_at, 500 + 30 * 86_400);
+    }
+
+    #[test]
+    fn an_expired_episode_is_never_recalled_and_is_dropped_on_write() {
+        let mut existing = vec![
+            Episode {
+                local_id: 3,
+                text: "今晚开播\n八点".to_string(),
+                at: 100,
+                expires_at: 1_000,
+                ..Episode::default()
+            },
+            Episode {
+                local_id: 3,
+                text: "他住杭州\n长期".to_string(),
+                at: 100,
+                importance: 5,
+                ..Episode::default()
+            },
+        ];
+        assert!(
+            Memory::recall(&existing, Scope::Group(3), "今晚开播", "", 2_000)
+                .iter()
+                .all(|line| !line.contains("今晚开播")),
+            "过期条目不再被召回"
+        );
+        cap_episodes(&mut existing, 2_000);
+        assert_eq!(existing.len(), 1, "过期条目在写入时就被丢掉");
+        assert_eq!(existing[0].text, "他住杭州\n长期");
+    }
+
+    #[test]
+    fn a_fresh_fact_outranks_a_stale_one_but_importance_can_win() {
+        // Same keyword, same group: freshness settles how old a row may be,
+        // importance settles what survives once the ages are similar.
+        let episodes = vec![
+            Episode {
+                local_id: 4,
+                text: "落日飞车\n上个月聊过".to_string(),
+                at: 0,
+                importance: 5,
+                ..Episode::default()
+            },
+            Episode {
+                local_id: 4,
+                text: "落日飞车\n今天聊过".to_string(),
+                at: 29 * 86_400,
+                ..Episode::default()
+            },
+            Episode {
+                local_id: 4,
+                text: "落日飞车\n随口一提".to_string(),
+                at: 30 * 86_400,
+                importance: 1,
+                ..Episode::default()
+            },
+        ];
+        let hits = Memory::recall(&episodes, Scope::Group(4), "落日飞车", "", 30 * 86_400);
+        assert!(hits[0].contains("今天聊过"), "最新的一条排第一：{hits:?}");
+        assert!(
+            hits[1].contains("上个月聊过"),
+            "同样旧的两条里，重要度高的一条在前：{hits:?}"
+        );
+
+        // Three days is inside the half-life, so a high mark still beats a
+        // fresh throwaway line.
+        let recent = vec![
+            Episode {
+                local_id: 4,
+                text: "落日飞车\n三天前聊过".to_string(),
+                at: 27 * 86_400,
+                importance: 5,
+                ..Episode::default()
+            },
+            Episode {
+                local_id: 4,
+                text: "落日飞车\n刚提一句".to_string(),
+                at: 30 * 86_400,
+                importance: 1,
+                ..Episode::default()
+            },
+        ];
+        let hits = Memory::recall(&recent, Scope::Group(4), "落日飞车", "", 30 * 86_400);
+        assert!(hits[0].contains("三天前聊过"), "重要度压过新鲜度：{hits:?}");
+    }
+
+    fn distilled(text: &str, importance: u8, days: u32) -> DistilledEpisode {
+        DistilledEpisode {
+            text: text.to_string(),
+            importance,
+            days,
+        }
     }
 
     #[test]

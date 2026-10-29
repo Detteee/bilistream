@@ -528,6 +528,9 @@ export function normalizeMemory(memory) {
       group: String(raw.group ?? ''),
       text: String(raw.text ?? ''),
       at: intOr(raw.at, 0),
+      // 旧记录没有这两个字段，按“普通、不过期”显示。
+      importance: intOr(raw.importance, 3),
+      expires_at: intOr(raw.expires_at, 0),
     }];
   });
 }

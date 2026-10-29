@@ -758,19 +758,63 @@ impl Job {
     }
 }
 
-/// E: the episodes that match this message. A broken sealed record costs the
-/// episodes, not the reply.
+/// E: the episodes that match what is being asked, not just the one sentence
+/// that happens to be the current turn.
+///
+/// The query is the message plus the tail of the room transcript: 「那你还记得
+/// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
+/// A broken sealed record costs the episodes, not the reply.
 fn recall(job: &Job) -> Vec<String> {
     match memory::load_episodes(&job.store) {
         // The scope goes in, not a pre-filtered slice: making the boundary a
         // parameter of `recall` is what stops a future caller from injecting
         // another group's history by forgetting to filter.
-        Ok(episodes) => memory::Memory::recall(&episodes, job.scope, &job.user_text),
+        Ok(episodes) => memory::Memory::recall(
+            &episodes,
+            job.scope,
+            &job.user_text,
+            &recall_context(job),
+            job.now,
+        ),
         Err(_) => {
             tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
             Vec::new()
         }
     }
+}
+
+/// How much of the room goes into the recall query. Pure keyword matching has
+/// no embedding to fall back on, so context is the only thing that turns
+/// 「还记得吗」 into a lookup; a few lines are enough and keep the query well
+/// inside [`memory::QUERY_TERMS`]' budget.
+const RECALL_CONTEXT_LINES: usize = 6;
+const RECALL_CONTEXT_CHARS: usize = 240;
+const RECALL_LINE_CHARS: usize = 40;
+
+/// What the room was talking about just before this turn, oldest first. Pure
+/// keyword matching has no embedding to fall back on, so context is the only
+/// thing that turns 「还记得吗」 into a lookup; a few lines are enough.
+fn recall_context(job: &Job) -> String {
+    let mut context: Vec<String> = Vec::with_capacity(RECALL_CONTEXT_LINES);
+    let mut used = 0usize;
+    for line in job.room.iter().rev() {
+        if context.len() >= RECALL_CONTEXT_LINES || used >= RECALL_CONTEXT_CHARS {
+            break;
+        }
+        // Only humans: our own lines and the other bot's are not evidence of
+        // what the group is talking about.
+        if !matches!(line.speaker, room::Speaker::Member(_)) || line.sticker {
+            continue;
+        }
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let text: String = text.chars().take(RECALL_LINE_CHARS).collect();
+        used += text.chars().count();
+        context.push(text);
+    }
+    context.iter().rev().cloned().collect::<Vec<_>>().join(" ")
 }
 
 /// W: what is on air, from the same snapshot the `/查询` picture uses, so the
