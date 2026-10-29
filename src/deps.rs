@@ -42,6 +42,18 @@ const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downl
 #[cfg(target_os = "windows")]
 const FFMPEG_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 
+/// Land this binary's own `webui/dist` beside the executable.
+///
+/// The panel is served from a snapshot of those files taken at startup, so the
+/// copy on disk has to be this build's before the router loads it. This runs
+/// on every boot, not only when a file is missing: a restart that keeps the
+/// previous release's page makes every new control look like it was never
+/// built. Cheap when nothing changed — one byte compare per asset.
+pub fn refresh_bundled_assets() -> Result<usize, Box<dyn Error>> {
+    let exe_dir = current_exe_dir()?;
+    Ok(crate::webui::assets::install_missing_assets(&exe_dir)?)
+}
+
 /// Ensure all required files and dependencies are present
 pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
     DOWNLOAD_IN_PROGRESS.store(true, Ordering::Relaxed);
@@ -57,7 +69,7 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
     // `webui/dist` before anything looks at it — otherwise last release's page
     // keeps running and every new button looks like it was never built. This
     // runs on every boot, not only when something is missing.
-    match crate::webui::assets::install_missing_assets(&exe_dir) {
+    match refresh_bundled_assets() {
         Ok(0) => {}
         Ok(refreshed) => tracing::info!("界面文件已更新（{refreshed} 个）"),
         Err(error) => tracing::warn!("界面文件更新失败：{error}"),

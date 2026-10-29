@@ -315,6 +315,18 @@ impl BackendRuntime {
     ) -> Result<Self, String> {
         bilistream::install_crypto_provider();
         init_logger_with_capture();
+        // The panel is served from a snapshot of `webui/dist` taken when the
+        // router is built, so this build's own copy has to land first: the
+        // dependency task runs concurrently and used to lose that race, which
+        // is why a restart could keep serving the previous release's page.
+        match bilistream::deps::refresh_bundled_assets() {
+            Ok(0) => {}
+            Ok(refreshed) => tracing::info!("界面文件已更新（{refreshed} 个）"),
+            Err(error) => tracing::warn!(
+                "界面文件更新失败：{}",
+                bilistream::logging::safe_diagnostic(&error.to_string())
+            ),
+        }
         // Resolve encrypted credentials before accepting connections or spawning services.
         let auth = crate::webui::listen::prepare_auth(crate::webui::listen_bind())
             .await
