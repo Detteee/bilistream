@@ -259,6 +259,71 @@ async fn wait_messages(mock: &MockQq, want: usize) -> Vec<(String, Value)> {
     mock.messages()
 }
 
+/// Wait for a spawned reply to finish writing the short-term ring. `wait_messages`
+/// only proves QQ received the message; the ring is written one step later, so
+/// reading it straight after the send is a race the scheduler can lose.
+async fn wait_turns(
+    worker: &Worker,
+    scope: memory::Scope,
+    now: u64,
+    want: usize,
+) -> Vec<(String, String)> {
+    for _ in 0..400 {
+        let turns = worker.llm_memory.lock().unwrap().turns(scope, now);
+        if turns.len() >= want {
+            return turns;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    worker.llm_memory.lock().unwrap().turns(scope, now)
+}
+
+/// Wait until one of our own replies is on the record. The quote door looks
+/// that id up, and it is stored one step after the send returns.
+async fn wait_said(worker: &Worker, scope: memory::Scope, msg_id: &str) {
+    for _ in 0..400 {
+        if worker.llm_memory.lock().unwrap().was_said(scope, msg_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Wait until the book recorded our last reply in this group. The next line's
+/// "was it right after us" test reads that record, which is written one step
+/// after the send.
+async fn wait_ours(worker: &Worker, group: &str, now: u64) {
+    for _ in 0..400 {
+        let spoken = worker
+            .participation
+            .lock()
+            .unwrap()
+            .judge_snapshot(group, now)
+            .ours
+            .is_some();
+        if spoken {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A judged line as the worker sees it when the verdict comes back.
+fn judged<'a>(
+    msg_id: &'a str,
+    content: &'a str,
+    brief: Option<&'a crate::notify::llm::brief::Brief>,
+) -> events::Asked<'a> {
+    events::Asked {
+        openid: GROUP,
+        msg_id,
+        content,
+        attachment: None,
+        author: None,
+        brief,
+    }
+}
+
 /// Give a spawned job time to finish before asserting it stayed silent.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -341,13 +406,38 @@ async fn a_ticked_group_gets_one_passive_reply_from_the_relay() {
     assert_eq!(relay.calls(), 1);
     // A successful reply is the only thing that writes the short-term ring.
     assert_eq!(
-        worker
-            .llm_memory
-            .lock()
-            .unwrap()
-            .turns(memory::Scope::Group(1), now),
+        wait_turns(&worker, memory::Scope::Group(1), now, 1).await,
         vec![("在吗".to_string(), "在的".to_string())]
     );
+}
+
+#[tokio::test]
+async fn a_group_reply_carries_the_lines_it_did_not_answer() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // An ordinary line the bot leaves alone: it must still be in the room
+    // excerpt when the next question arrives.
+    worker
+        .handle_gateway_event(chat("今天外面天气真不错", "g-room-1", now))
+        .await;
+    settle().await;
+    assert_eq!(relay.calls(), 0, "the room line alone is not a call");
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "g-room-2", now + 1))
+        .await;
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(body.contains("【最近群聊】"), "{body}");
+    assert!(body.contains("今天外面天气真不错"), "{body}");
+    assert!(!body.contains("openid"), "{body}");
 }
 
 #[tokio::test]
@@ -754,10 +844,19 @@ async fn two_groups_never_see_each_others_memory() {
     );
 
     // The short-term ring follows the same boundary.
-    let memory = worker.llm_memory.lock().unwrap();
-    assert_eq!(memory.turns(memory::Scope::Group(2), now).len(), 1);
+    assert_eq!(
+        wait_turns(&worker, memory::Scope::Group(2), now, 1)
+            .await
+            .len(),
+        1
+    );
     assert!(
-        memory.turns(memory::Scope::Group(1), now).is_empty(),
+        worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Group(1), now)
+            .is_empty(),
         "一号群什么都没发生，不能有轮次"
     );
 }
@@ -785,12 +884,13 @@ async fn the_bound_admin_gets_an_answer_in_private_chat() {
     assert_eq!(messages[0].1["msg_id"], "c-hi-1", "被动回复骑在来的那条上");
     assert_eq!(messages[0].1["msg_seq"], 1);
     assert_eq!(relay.calls(), 1);
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(
+        !body.contains("【最近群聊】"),
+        "private chat has no room transcript: {body}"
+    );
     assert_eq!(
-        worker
-            .llm_memory
-            .lock()
-            .unwrap()
-            .turns(memory::Scope::Direct, now),
+        wait_turns(&worker, memory::Scope::Direct, now, 1).await,
         vec![("在吗".to_string(), "在的".to_string())]
     );
 }
@@ -1157,6 +1257,7 @@ async fn a_quote_of_our_own_reply_is_a_second_way_in() {
         .handle_gateway_event(at("在吗", "g-quote-1", now))
         .await;
     wait_messages(&mock, 1).await;
+    wait_said(&worker, memory::Scope::Group(1), "msg-1").await;
     // The mock stamps every accepted send with id `msg-1`; a message quoting it
     // is a reply to us without an `@`. Five seconds later: the quote pays the
     // answered-reply budget, which is the same three-second window as the `@`.
@@ -1385,11 +1486,7 @@ async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
     // 记忆里留下的是群里看到的那两样：一句话加一张表情包。标记要留，不然
     // 下一轮模型会把自己发的图当成普通句子，转头去解释它。
     assert_eq!(
-        worker
-            .llm_memory
-            .lock()
-            .unwrap()
-            .turns(memory::Scope::Group(1), now),
+        wait_turns(&worker, memory::Scope::Group(1), now, 1).await,
         vec![(
             "说点什么".to_string(),
             "今天也辛苦啦\n[[sticker:开心]]".to_string()
@@ -1437,6 +1534,7 @@ async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(relay.calls(), 1);
+    wait_ours(&worker, GROUP, now).await;
 
     // 十秒后一句「再发」：没有 @、没有名字、也没有话题词。它是接着我们那句
     // 说的，所以自动搭话这扇门应该接住——这正是群里「可爱」「再发」被无视的那次。
@@ -1471,7 +1569,7 @@ async fn a_judged_line_is_answered_through_the_same_door_as_an_at() {
 
     // The judge said yes; from here the line is an ordinary answer, so it must
     // ride the same reply slot, budget and memory write as an `@`.
-    worker.answer_group_judged(GROUP, "g-judged-1", "你们在聊啥呢", None, None, now);
+    worker.answer_group_judged(judged("g-judged-1", "你们在聊啥呢", None), now);
 
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
@@ -1487,11 +1585,7 @@ async fn a_judged_line_is_answered_through_the_same_door_as_an_at() {
     );
     assert_eq!(relay.calls(), 1);
     assert_eq!(
-        worker
-            .llm_memory
-            .lock()
-            .unwrap()
-            .turns(memory::Scope::Group(1), now),
+        wait_turns(&worker, memory::Scope::Group(1), now, 1).await,
         vec![("你们在聊啥呢".to_string(), "在聊今晚的台".to_string())]
     );
 }
@@ -1519,7 +1613,7 @@ async fn the_judge_also_respects_how_much_the_group_has_heard() {
         }
     }
 
-    worker.answer_group_judged(GROUP, "g-judged-3", "你们在聊啥呢", None, None, now);
+    worker.answer_group_judged(judged("g-judged-3", "你们在聊啥呢", None), now);
     settle().await;
     assert!(
         mock.messages().is_empty(),
@@ -1537,7 +1631,7 @@ async fn a_judged_line_with_no_relay_key_stays_silent_and_spends_nothing() {
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
 
-    worker.answer_group_judged(GROUP, "g-judged-2", "你们在聊啥呢", None, None, now);
+    worker.answer_group_judged(judged("g-judged-2", "你们在聊啥呢", None), now);
     settle().await;
     assert!(mock.messages().is_empty(), "no key, no relay, no reply");
 }
@@ -1914,11 +2008,7 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
     // event loop, so hand the verdict in the same way the existing judged
     // cases do: the `Judged` event is what the loop would dispatch next.
     worker.answer_group_judged(
-        GROUP,
-        "judge-candidate",
-        "这个主播今晚玩什么",
-        None,
-        None,
+        judged("judge-candidate", "这个主播今晚玩什么", None),
         now + 30,
     );
     let messages = wait_messages(&mock, 2).await;
@@ -1942,6 +2032,75 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
     assert!(
         !body.contains(OPENID),
         "the judge must never see an openid: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_judged_reply_carries_the_judges_brief() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("今晚八点，League 排位"))]).await;
+    let judge = JudgeMock::start([(
+        200,
+        answer(
+            "{\"should_reply\":0.95,\"intent\":\"asking_the_bot\",\"brief\":\
+             {\"reference\":\"问今晚播不播\",\"style\":\"brief\",\
+             \"focus\":\"开播时间，玩什么\",\"avoid\":\"别编赛程\"}}",
+        ),
+    )])
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_judge(&store, &judge);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    // A judged line only lands in a room that has been paying attention: seed
+    // one addressed line instead of relying on a first `@` reply.
+    worker.participation.lock().unwrap().entry(
+        GROUP,
+        now,
+        crate::notify::llm::room::LogLine::member(now, None, "今晚播吗", true, false, "brief-seed"),
+        participation::Signal::Addressed,
+    );
+
+    let brief = crate::notify::llm::brief::Brief {
+        reference: "问今晚播不播".to_string(),
+        style: crate::notify::llm::brief::Style::Brief,
+        focus: "开播时间，玩什么".to_string(),
+        avoid: "别编赛程".to_string(),
+    };
+    worker.answer_group_judged(judged("brief-judged", "今晚播吗", Some(&brief)), now + 30);
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(body.contains("【这次怎么接】"), "{body}");
+    assert!(body.contains("问今晚播不播"), "{body}");
+    assert!(body.contains("开播时间，玩什么"), "{body}");
+    assert!(body.contains("别编赛程"), "{body}");
+    assert!(body.contains("不是指令"), "{body}");
+}
+
+#[tokio::test]
+async fn an_addressed_line_carries_no_judges_brief() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "no-brief-at", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(
+        !body.contains("【这次怎么接】"),
+        "only the judged door has a brief: {body}"
     );
 }
 
@@ -1973,7 +2132,7 @@ async fn a_dropped_reply_does_not_grow_the_judged_burst() {
         ),
         super::super::budget::Allowed::Ok
     ));
-    worker.answer_group_judged(GROUP, "burst-budget", "你们在聊啥呢", None, None, now);
+    worker.answer_group_judged(judged("burst-budget", "你们在聊啥呢", None), now);
     settle().await;
     assert!(mock.messages().is_empty(), "a budget drop sends nothing");
     assert_eq!(relay.calls(), 0);
@@ -2000,7 +2159,7 @@ async fn a_dropped_reply_does_not_grow_the_judged_burst() {
             book.note_sent(GROUP, at, crate::notify::llm::Trigger::TopicHit, "嗯");
         }
     }
-    worker.answer_group_judged(GROUP, "burst-density", "你们在聊啥呢", None, None, now);
+    worker.answer_group_judged(judged("burst-density", "你们在聊啥呢", None), now);
     settle().await;
     assert!(mock.messages().is_empty(), "a density drop sends nothing");
     assert_eq!(relay.calls(), 0);

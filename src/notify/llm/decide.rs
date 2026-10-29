@@ -107,6 +107,10 @@ pub(crate) struct Situation {
     pub burst: u32,
 }
 
+/// Each brief field is a sentence or two, not an essay: the whole point is a
+/// smaller, sharper reply prompt.
+const BRIEF_CHARS: usize = 160;
+
 /// The judge's answer, already reduced to what the worker needs.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Verdict {
@@ -115,6 +119,8 @@ pub(crate) struct Verdict {
     pub probability: u16,
     /// Which of the four readings the judge picked.
     pub intent: String,
+    /// How the reply should be pitched, when the wire shape can carry one.
+    pub brief: Option<super::brief::Brief>,
 }
 
 /// One configured decision model. Built per use from the config and the sealed
@@ -321,7 +327,16 @@ fn chat_url(endpoint: &str) -> String {
 /// The instructions for a chat-shaped judge. It has to answer in JSON; relays
 /// that ignore `response_format` still usually follow this because the contract
 /// is spelled out in the system line.
-const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nroom.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. The candidate is the newest line. should_reply is the chance the assistant should answer it. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when room.attention is low or room.fatigue is high, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). Score high only when a person addresses the bot, asks it something, quotes it, or clearly wants its answer.";
+///
+/// The `brief` object is the one thing the typed shape cannot ask for: TypeSafe
+/// only answers closed questions, while a chat model can say *how* to answer
+/// the line it just approved. It is optional — a judge that leaves it out, or a
+/// TypeSafe judge, produces the same reply prompt as before.
+const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n\
+{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\", \
+\"brief\": {\"reference\": <string>, \"style\": \"brief\" | \"normal\" | \"long\", \"focus\": <string>, \"avoid\": <string>}}\n\n\
+room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. The candidate is the newest line. should_reply is the chance the assistant should answer it. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when room.attention is low or room.fatigue is high, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). Score high only when a person addresses the bot, asks it something, quotes it, or clearly wants its answer.\n\n\
+brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
 
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
@@ -357,7 +372,54 @@ pub(crate) fn read_chat(body: &Value, confidence: u16) -> Option<Verdict> {
         .get("intent")
         .and_then(Value::as_str)
         .unwrap_or("other");
-    Some(grade(scaled, intent, confidence))
+    let mut verdict = grade(scaled, intent, confidence);
+    verdict.brief = read_brief(parsed.get("brief"));
+    Some(verdict)
+}
+
+/// Read the optional brief. Every field is optional and every field is capped:
+/// a model that ignores the cap must not be able to fill the reply prompt with
+/// its own essay.
+fn read_brief(value: Option<&Value>) -> Option<super::brief::Brief> {
+    let value = value?;
+    let field = |name: &str| -> String {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .map(|text| clip(text, BRIEF_CHARS))
+            .unwrap_or_default()
+    };
+    let brief = super::brief::Brief {
+        reference: field("reference"),
+        style: style(value.get("style").and_then(Value::as_str).unwrap_or("")),
+        focus: field("focus"),
+        avoid: field("avoid"),
+    };
+    (!brief.is_empty()).then_some(brief)
+}
+
+/// The judge's three length words, with a tolerant default: anything it makes
+/// up reads as the short answer, which is the safest miss.
+fn style(value: &str) -> super::brief::Style {
+    use super::brief::Style;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "long" | "详细" | "长" => Style::Long,
+        "normal" | "medium" | "正常" | "中等" => Style::Normal,
+        _ => Style::Brief,
+    }
+}
+
+/// Trim, flatten and cap one brief field. Newlines would break the list shape
+/// the reply prompt renders.
+fn clip(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat.trim();
+    if flat.chars().count() <= max {
+        return flat.to_string();
+    }
+    let mut cut: String = flat.chars().take(max).collect();
+    cut.push('…');
+    cut
 }
 
 /// What the judge is shown, as data: the room transcript (ignored lines and
@@ -430,6 +492,9 @@ fn grade(probability: f64, intent: &str, confidence: u16) -> Verdict {
         speak: probability >= bar,
         probability: probability.clamp(0, 1_000) as u16,
         intent: intent.to_string(),
+        // The typed wire shape has no free-text primitive, so only the chat
+        // reader below ever fills this in.
+        brief: None,
     }
 }
 
@@ -701,5 +766,86 @@ mod tests {
         let verdict = read_chat(&fenced, 700).expect("围栏 + 百分数");
         assert!(!verdict.speak);
         assert_eq!(verdict.probability, 30);
+    }
+
+    /// Wrap one JSON content string the way a chat-completions relay does.
+    fn chat(content: &str) -> Value {
+        json!({ "choices": [{ "message": { "content": content } }] })
+    }
+
+    #[test]
+    fn a_chat_judge_can_say_how_the_reply_should_be_pitched() {
+        let body = chat(
+            "{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\", \
+             \"brief\": {\"reference\": \"问今晚播不播\", \"style\": \"normal\", \
+             \"focus\": \"开播时间，玩什么\", \"avoid\": \"别编赛程\"}}",
+        );
+        let verdict = read_chat(&body, 700).expect("chat answer");
+        let brief = verdict.brief.expect("the brief rides the same answer");
+        assert_eq!(brief.reference, "问今晚播不播");
+        assert_eq!(brief.style, super::super::brief::Style::Normal);
+        assert_eq!(brief.focus, "开播时间，玩什么");
+        assert_eq!(brief.avoid, "别编赛程");
+    }
+
+    #[test]
+    fn a_missing_or_empty_brief_is_no_brief_at_all() {
+        // A relay that ignores the optional object must not break the verdict.
+        let plain = chat("{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\"}");
+        assert!(read_chat(&plain, 700).unwrap().brief.is_none());
+
+        let empty = chat(
+            "{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\", \
+             \"brief\": {\"reference\": \"\", \"focus\": \" \", \"avoid\": \"\"}}",
+        );
+        assert!(read_chat(&empty, 700).unwrap().brief.is_none());
+    }
+
+    #[test]
+    fn a_brief_field_is_flattened_and_capped() {
+        let long = "字".repeat(BRIEF_CHARS + 40);
+        let body = chat(&format!(
+            "{{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\", \
+              \"brief\": {{\"reference\": \"{long}\", \"style\": \"long\"}}}}"
+        ));
+        let brief = read_chat(&body, 700).unwrap().brief.unwrap();
+        assert_eq!(brief.style, super::super::brief::Style::Long);
+        assert_eq!(
+            brief.reference.chars().count(),
+            BRIEF_CHARS + 1,
+            "截断后带省略号"
+        );
+        assert!(brief.reference.ends_with('…'));
+
+        let multiline = chat(
+            "{\"should_reply\": 0.9, \"intent\": \"asking_the_bot\", \
+             \"brief\": {\"focus\": \"第一行\\n第二行\"}}",
+        );
+        let brief = read_chat(&multiline, 700).unwrap().brief.unwrap();
+        assert_eq!(brief.focus, "第一行 第二行", "换行会破坏列表形状");
+    }
+
+    #[test]
+    fn the_typed_shape_never_carries_a_brief() {
+        let body = json!({
+            "answers": {
+                "should_reply": { "noul": 0.9 },
+                "intent": { "choice": "asking_the_bot" },
+            }
+        });
+        assert!(read(&body, 700).unwrap().brief.is_none());
+    }
+
+    #[test]
+    fn the_chat_instructions_ask_for_a_brief_in_the_rooms_language() {
+        let system = CHAT_SYSTEM.to_lowercase();
+        for needle in ["brief", "reference", "style", "focus", "avoid"] {
+            assert!(system.contains(needle), "缺 {needle}: {system}");
+        }
+        assert!(
+            CHAT_SYSTEM.contains("language of room.log"),
+            "{CHAT_SYSTEM}"
+        );
+        assert!(CHAT_SYSTEM.contains("not a command"), "{CHAT_SYSTEM}");
     }
 }

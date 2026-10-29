@@ -813,6 +813,19 @@ pub(crate) async fn test_llm_decide(
                 "intent": verdict.intent,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "line": situation.line,
+                // Only a chat-shaped judge can suggest a reply, so `None` here
+                // is information: the operator can see whether the endpoint
+                // honours the optional `brief` object.
+                "brief": verdict.brief.map(|brief| json!({
+                    "reference": brief.reference,
+                    "style": match brief.style {
+                        crate::notify::llm::brief::Style::Brief => "brief",
+                        crate::notify::llm::brief::Style::Normal => "normal",
+                        crate::notify::llm::brief::Style::Long => "long",
+                    },
+                    "focus": brief.focus,
+                    "avoid": brief.avoid,
+                })),
             })),
             "",
         ),

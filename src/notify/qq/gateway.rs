@@ -135,6 +135,10 @@ pub enum GatewayEvent {
         author: Option<String>,
         content: String,
         attachment: Option<Attachment>,
+        /// The judge's suggestion for how to answer, when its wire shape could
+        /// produce one. Carried with the verdict rather than re-asked, so the
+        /// decision and the reply see the same room.
+        brief: Option<crate::notify::llm::brief::Brief>,
         at: u64,
     },
     /// GROUP_DEL_ROBOT: the bot was removed or the group stopped accepting.
@@ -298,6 +302,7 @@ impl std::fmt::Debug for GatewayEvent {
                 author,
                 content: _,
                 attachment,
+                brief,
                 at,
             } => f
                 .debug_struct("Judged")
@@ -306,6 +311,8 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("author", &author.as_ref().map(|_| REDACTED))
                 .field("content", &REDACTED)
                 .field("attachment", &attachment)
+                // The brief is model text: log whether it exists, not what it says.
+                .field("brief", &brief.is_some())
                 .field("at", at)
                 .finish(),
         }

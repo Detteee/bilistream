@@ -347,15 +347,19 @@ impl Worker {
                 author,
                 content,
                 attachment,
+                brief,
                 at,
             } => {
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
                 self.answer_group_judged(
-                    &openid,
-                    &msg_id,
-                    &content,
-                    attachment.as_ref(),
-                    author.as_deref(),
+                    events::Asked {
+                        openid: &openid,
+                        msg_id: &msg_id,
+                        content: &content,
+                        attachment: attachment.as_ref(),
+                        author: author.as_deref(),
+                        brief: brief.as_ref(),
+                    },
                     at,
                 );
             }

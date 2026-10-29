@@ -21,6 +21,20 @@ fn is_sticker(content: &str, attachment: Option<&gateway::Attachment>) -> bool {
         || (content.trim().is_empty() && attachment.is_some_and(gateway::Attachment::is_sticker))
 }
 
+/// One group line the assistant is about to answer: what came in, and how it
+/// got here. Bundling the tail keeps the shared door from taking eight
+/// positional arguments, two of which are easy to swap by accident.
+pub(super) struct Asked<'a> {
+    pub(super) openid: &'a str,
+    pub(super) msg_id: &'a str,
+    pub(super) content: &'a str,
+    pub(super) attachment: Option<&'a gateway::Attachment>,
+    pub(super) author: Option<&'a str>,
+    /// What the judge thought the reply should say. Only the judged door has
+    /// one, and only that door should pass it.
+    pub(super) brief: Option<&'a super::super::llm::brief::Brief>,
+}
+
 impl Worker {
     pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
         Some(group_send::Sender {
@@ -158,6 +172,15 @@ impl Worker {
         });
     }
 
+    /// The member-only room excerpt for the reply prompt. The current message
+    /// is already the last user turn, so it is left out of the reference block.
+    fn room_excerpt(&self, group: &str, msg_id: &str) -> Vec<super::super::llm::room::LogLine> {
+        self.participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reply_excerpt(group, msg_id)
+    }
+
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
     /// per group. The first @ after a find must answer; ticking is for 开播.
     pub(super) fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
@@ -269,6 +292,10 @@ impl Worker {
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
+            room: self.room_excerpt(openid, msg_id),
+            // The `@` door never asks the judge, so there is no brief: its
+            // prompt stays exactly what it was.
+            brief: None,
             stickers: self.sticker_names(),
             now,
         };
@@ -458,6 +485,9 @@ impl Worker {
             // non-group scope, so this switch only saves the work.
             episodic: false,
             knowledge: self.cfg.llm.knowledge,
+            // Private chat has no room transcript, and no judge behind it.
+            room: Vec::new(),
+            brief: None,
             stickers: self.sticker_names(),
             now,
         };
@@ -638,11 +668,14 @@ impl Worker {
                 self.spawn_judge(openid, msg_id, &content, snapshot, attachment, author);
             }
             participation::Plan::Answer(answer) => self.answer_group_line(
-                openid,
-                msg_id,
-                &content,
-                attachment,
-                author,
+                Asked {
+                    openid,
+                    msg_id,
+                    content: &content,
+                    attachment,
+                    author,
+                    brief: None,
+                },
                 answer.trigger,
                 now,
             ),
@@ -798,8 +831,10 @@ impl Worker {
                     tracing::info!(
                         probability = verdict.probability,
                         intent = %verdict.intent,
+                        brief = verdict.brief.is_some(),
                         "接话判定：建议接"
                     );
+                    let brief = verdict.brief;
                     // The verdict enters the worker queue like any other
                     // event; only that path can send, and only a real send
                     // records the burst.
@@ -810,6 +845,7 @@ impl Worker {
                             author,
                             content: candidate,
                             attachment,
+                            brief,
                             at,
                         })
                         .await
@@ -834,15 +870,7 @@ impl Worker {
     /// so budgets and the reply slot are paid exactly once. The social ceiling
     /// is re-checked here, not when the verdict was formed, because the room
     /// may have moved on during the request.
-    pub(super) fn answer_group_judged(
-        &mut self,
-        openid: &str,
-        msg_id: &str,
-        content: &str,
-        attachment: Option<&gateway::Attachment>,
-        author: Option<&str>,
-        now: u64,
-    ) {
+    pub(super) fn answer_group_judged(&mut self, asked: Asked<'_>, now: u64) {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
@@ -850,7 +878,7 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .can_answer_judged(openid, now);
+            .can_answer_judged(asked.openid, now);
         match allowed {
             Ok(_) => {}
             Err(reason) => {
@@ -873,32 +901,27 @@ impl Worker {
                 return;
             }
         }
-        self.answer_group_line(
-            openid,
-            msg_id,
-            content,
-            attachment,
-            author,
-            super::super::llm::Trigger::Judged,
-            now,
-        );
+        self.answer_group_line(asked, super::super::llm::Trigger::Judged, now);
     }
 
     /// The one tail every group line shares, whichever door opened it: the
     /// relay is ready, the budgets are paid, the job is spawned. Keeping it
     /// in one place is what stops `@`, a name hit, a follow-up and a judged
     /// line from drifting apart in what they check.
-    #[allow(clippy::too_many_arguments)]
     fn answer_group_line(
         &mut self,
-        openid: &str,
-        msg_id: &str,
-        content: &str,
-        attachment: Option<&gateway::Attachment>,
-        author: Option<&str>,
+        asked: Asked<'_>,
         trigger: super::super::llm::Trigger,
         now: u64,
     ) {
+        let Asked {
+            openid,
+            msg_id,
+            content,
+            attachment,
+            author,
+            brief,
+        } = asked;
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
             return;
         };
@@ -982,6 +1005,8 @@ impl Worker {
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
+            room: self.room_excerpt(openid, msg_id),
+            brief: brief.cloned(),
             stickers: Vec::new(),
             now,
         };

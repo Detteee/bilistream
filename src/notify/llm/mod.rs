@@ -16,6 +16,7 @@
 //! [`crate::notify::config::llm_base_url_allowed`]: one guard for the panel and
 //! the wire alike.
 
+pub mod brief;
 pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod decide;
@@ -389,6 +390,13 @@ pub(crate) struct Job {
     pub(crate) pins: Vec<String>,
     pub(crate) episodic: bool,
     pub(crate) knowledge: bool,
+    /// The member-only slice of the room transcript, already capped by
+    /// [`room::RoomLog::reply_excerpt`]. Empty in private chat.
+    pub(crate) room: Vec<room::LogLine>,
+    /// How the decision model suggested answering this line. Only the judged
+    /// path fills it in; every other door leaves it `None` and the reply prompt
+    /// is byte-for-byte what it was before.
+    pub(crate) brief: Option<brief::Brief>,
     pub(crate) stickers: Vec<String>,
     /// The lookup tool, when the operator turned it on and its key (if any) is
     /// present. `None` means the model is told nothing about searching.
@@ -539,6 +547,8 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         recalled: &recalled,
         member: member.as_deref(),
         knowledge: &knowledge,
+        room: &job.room,
+        brief: job.brief.as_ref(),
         stickers: &job.stickers,
         picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),

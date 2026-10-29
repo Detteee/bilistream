@@ -490,6 +490,14 @@ impl ParticipationBook {
             None => snapshot(&GroupState::new(now), now),
         }
     }
+
+    /// The member-only excerpt the reply prompt may see.
+    pub(super) fn reply_excerpt(&self, group: &str, skip_msg_id: &str) -> Vec<LogLine> {
+        match self.groups.get(group) {
+            Some(state) => state.log.reply_excerpt(skip_msg_id),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// A message that asked the bot to stop, but only when it was addressed to it.

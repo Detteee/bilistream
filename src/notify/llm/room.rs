@@ -1,12 +1,12 @@
-//! The recent group transcript, kept only for the participation judge.
+//! The recent group transcript.
 //!
-//! The reply prompt deliberately never sees this: it is a judge input, not
-//! conversational context. What makes it worth keeping is exactly what the
-//! normal memory drops — the lines the bot chose not to answer, other bots,
-//! and the sentence somebody used to ask it to stop.
+//! Two readers share it. The participation judge gets the full room, including
+//! other bots and the sentence somebody used to ask the bot to stop. The reply
+//! prompt gets a smaller, member-only excerpt: what the group said while the
+//! bot was quiet, capped so it cannot crowd out the actual conversation.
 //!
 //! Raw openids never leave this module. A member is a short stable tag derived
-//! from the openid, so the judge can follow one person across lines without
+//! from the openid, so both readers can follow one person across lines without
 //! being handed an account identifier.
 
 use std::collections::hash_map::DefaultHasher;
@@ -22,6 +22,14 @@ pub(crate) const LOG_TEXT_CHARS: usize = 120;
 /// A second cap, on the whole transcript. A room of 24 long lines would
 /// otherwise grow the judge prompt without bound.
 pub(crate) const LOG_TOTAL_CHARS: usize = 2 * 1024;
+/// How many member lines the reply prompt borrows from the room. The reply
+/// already carries six of its own turns; ten more lines are enough to hear the
+/// conversation the bot was not part of without turning the prompt into a log
+/// dump.
+pub(crate) const REPLY_LINES: usize = 10;
+/// The reply excerpt's own character cap, labels included. Kept well under the
+/// 4 KB history budget so it can never push the actual exchange out.
+pub(crate) const REPLY_CHARS: usize = 600;
 
 /// Who said a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +185,37 @@ impl RoomLog {
         self.lines.len()
     }
 
+    /// The member-only excerpt the reply prompt may see.
+    ///
+    /// This is deliberately narrower than the judge's view: no bot lines (the
+    /// history already replays those), no other bots, no stickers, and never
+    /// the member line that opened this turn — that one is already the current
+    /// user message. Newest lines win when the budget runs out.
+    pub(crate) fn reply_excerpt(&self, skip_msg_id: &str) -> Vec<LogLine> {
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for line in self.lines.iter().rev() {
+            if line.msg_id == skip_msg_id
+                || !matches!(line.speaker, Speaker::Member(_))
+                || line.sticker
+                || line.text.trim().is_empty()
+            {
+                continue;
+            }
+            let cost = line.text.chars().count() + line.speaker.label().chars().count() + 2;
+            if used + cost > REPLY_CHARS {
+                break;
+            }
+            used += cost;
+            kept.push(line.clone());
+            if kept.len() == REPLY_LINES {
+                break;
+            }
+        }
+        kept.reverse();
+        kept
+    }
+
     /// For tests and debug logs; the judge reads the structured lines.
     #[cfg(test)]
     pub(crate) fn render(&self, now: u64) -> Vec<String> {
@@ -299,5 +338,59 @@ mod tests {
         log.push(LogLine::bot(2, "二", "2"));
         log.push(LogLine::member(3, Some("b"), "三", false, false, "3"));
         assert_eq!(log.penultimate().map(|line| line.text.as_str()), Some("二"));
+    }
+
+    #[test]
+    fn the_reply_excerpt_is_members_only_and_skips_the_current_line() {
+        let mut log = RoomLog::default();
+        log.push(LogLine::member(
+            1,
+            Some("a"),
+            "刚才那波团战",
+            false,
+            false,
+            "m1",
+        ));
+        log.push(LogLine::bot(2, "我觉得能打", "b1"));
+        log.push(LogLine::other_bot(3, "别的 bot 在说话", "o1"));
+        log.push(LogLine::member(4, Some("b"), "", false, true, "s1"));
+        log.push(LogLine::member(
+            5,
+            Some("c"),
+            "大肥鱼你觉得呢",
+            true,
+            false,
+            "m2",
+        ));
+        let excerpt = log.reply_excerpt("m2");
+        assert_eq!(excerpt.len(), 1);
+        assert_eq!(excerpt[0].text, "刚才那波团战");
+        assert!(matches!(excerpt[0].speaker, Speaker::Member(_)));
+    }
+
+    #[test]
+    fn the_reply_excerpt_is_bounded_by_lines_and_characters() {
+        let mut log = RoomLog::default();
+        for index in 0..20 {
+            log.push(LogLine::member(
+                index as u64,
+                Some("speaker"),
+                "这是一条足够长的群聊消息，用来把字数预算撑满。",
+                false,
+                false,
+                format!("id-{index}"),
+            ));
+        }
+        let excerpt = log.reply_excerpt("id-19");
+        assert_eq!(excerpt.len(), REPLY_LINES);
+        let chars: usize = excerpt
+            .iter()
+            .map(|line| line.text.chars().count() + line.speaker.label().chars().count() + 2)
+            .sum();
+        assert!(chars <= REPLY_CHARS, "{chars}");
+        assert_eq!(
+            excerpt.last().map(|line| line.msg_id.as_str()),
+            Some("id-18")
+        );
     }
 }
