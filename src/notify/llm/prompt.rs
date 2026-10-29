@@ -275,9 +275,9 @@ const CAPTION_OVERLAY: &str = "\
 
 不要复述通知：不写「开播了」，不念标题，不报平台和时间，不数在线人数，也不要写成「某某开播了，标题是……」这种句式。不写链接，不写 Markdown，不用引号把整句包起来，不解释自己在做什么。
 
-标题和封面是给你判断用的材料，不是给你念的内容：从标题猜他今天播什么、这企划有什么梗，从封面看出画面和气氛，然后把推断直接说出来。不要描述材料本身，不要写「标题是…」「封面里…」「画面中…」。要的是你的吐槽或话题，不是一份转述。他最近播过什么、现在跟谁一起播，也是材料：连着几场同一款游戏、老搭档又凑到一起，这种就值得接一句。
+标题和封面只用来判断，永远不要提到它们：不引用标题里的字，也不写「标题是…」「标题就写个…」「封面里…」「画面中…」。从标题猜他今天播什么、这企划有什么梗，从封面看出画面和气氛，然后把推断直接说出来——说的是你的反应，不是对标题的转述。他最近播过什么、现在跟谁一起播，也是材料：连着几场同一款游戏、老搭档又凑到一起，这种就值得接一句。
 
-形状是这样的：通知说「花芽すみれ 开播了 · APEX」，你写「すみれ又开APEX了，蹲一个决赛圈」；通知说「大会ぶりに起動していくう」，你写「好久没启动的样子，不知道手感还在不在～」。挑通知里的一件事往下接，接的是你自己的想法，不是把通知换个说法再念一遍。
+形状是这样的：通知说「花芽すみれ 开播了 · APEX」，你写「すみれ又开APEX了，蹲一个决赛圈」；标题写「【スト６】なにか」，你写「moka又回街霸了，好像还没想好今晚练什么~」，而不是「标题就写个『なにか』，估计自己也没想好」；标题写「大会ぶりに起動していくう」，你写「好久没启动的样子，不知道手感还在不在～」。挑通知里的一件事往下接，接的是你自己的想法，不是把通知换个说法再念一遍，也不是点评标题。
 
 能推的就推：日文标题里的「大会ぶり」就是「自大会以来第一次」，顺着说好久没播是对的；封面是 APEX 就能聊决赛圈、聊手感。推不出来的事（在线人数、心情、昨天干了什么）不要当事实说，开玩笑可以，编事情不行。
 ";
@@ -904,6 +904,14 @@ mod tests {
         let text = caption("你叫大肥鱼");
         assert!(text.starts_with("你叫大肥鱼"), "{text}");
         assert!(text.contains("不要复述通知"), "{text}");
+        // Quoting the title back is the failure the operator saw: the model
+        // wrote 「标题就写个『なにか』」 instead of reacting to it.
+        assert!(text.contains("标题就写个"), "quoted-title example: {text}");
+        assert!(
+            text.contains("moka又回街霸了，好像还没想好今晚练什么~"),
+            "reacted example: {text}"
+        );
+        assert!(text.contains("不是点评标题"), "{text}");
         // The chat overlay says the bot sees only messages addressed to it and
         // must answer from the programme summary. Read by a model holding a
         // go-live notice it cannot otherwise see, that turns "react to this"

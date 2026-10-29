@@ -139,7 +139,11 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         out.push_str(&format!("（群里叫他「{alias}」，你那句话里就这么叫）"));
     }
     if let Some(title) = brief.title.map(str::trim).filter(|t| !t.is_empty()) {
-        out.push_str(&format!("\n标题：《{title}》"));
+        // The bracket is there to show where the title ends; the remark is
+        // there because a bare 「标题：《…》」 invites quoting it back.
+        out.push_str(&format!(
+            "\n标题（只用来判断，不要引用里面的字）：《{title}》"
+        ));
     }
     if !brief.platforms.is_empty() {
         out.push_str(&format!("\n平台：{}", brief.platforms.join("、")));
@@ -163,7 +167,7 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         }
     }
     out.push_str(
-        "\n\n写附在通知后面的那一句。不要重复上面任何一项：名字可以提，标题、平台、时间不要念出来。",
+        "\n\n写附在通知后面的那一句。不要重复上面任何一项：名字可以提，标题连提都不要提，平台和时间不要念出来。",
     );
     out
 }
@@ -235,6 +239,10 @@ mod tests {
         assert!(text.contains("主播：小A"), "{text}");
         assert!(text.contains("群里叫他「小A子」"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
+        assert!(
+            text.contains("标题（只用来判断，不要引用里面的字）"),
+            "{text}"
+        );
         // One line each, newest first, since when and who with are the material.
         assert!(text.contains("他最近播过（新的在前）："), "{text}");
         assert!(text.contains("\n- 昨天 《第一次歌回》"), "{text}");
