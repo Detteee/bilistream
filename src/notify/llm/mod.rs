@@ -339,6 +339,19 @@ pub(crate) enum Trigger {
 }
 
 impl Trigger {
+    /// Stable name for the panel's decision list.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mention => "mention",
+            Self::ReplyToBot => "reply",
+            Self::NameHit => "name",
+            Self::TopicHit => "topic",
+            Self::Chance => "chance",
+            Self::Continue => "continue",
+            Self::Judged => "judged",
+        }
+    }
+
     /// Whether this turn is the bot joining a conversation it was not addressed
     /// in. Those replies get a tighter budget: the group did not ask for them.
     pub(crate) fn unasked(self) -> bool {
@@ -476,7 +489,7 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     } else {
         caption
     };
-    let item = stickers::by_name(&job.store, name)?;
+    let item = stickers::by_key(&job.store, name)?;
     let (bytes, _) = stickers::read(&job.store, &item.file)?;
     let outcome = group_send::reply_sticker(
         &job.sender,
@@ -801,9 +814,12 @@ fn recall_context(job: &Job) -> String {
         if context.len() >= RECALL_CONTEXT_LINES || used >= RECALL_CONTEXT_CHARS {
             break;
         }
-        // Only humans: our own lines and the other bot's are not evidence of
-        // what the group is talking about.
-        if !matches!(line.speaker, room::Speaker::Member(_)) || line.sticker {
+        // Humans are the main evidence of a topic. A go-live notice is the
+        // other one: it is what the group was just told about, so asking
+        // "还记得那个台吗" must be able to find it. Our own chatter and the
+        // other bot's lines stay out.
+        let topical = matches!(line.speaker, room::Speaker::Member(_)) || line.notice;
+        if !topical || line.sticker {
             continue;
         }
         let text = line.text.trim();

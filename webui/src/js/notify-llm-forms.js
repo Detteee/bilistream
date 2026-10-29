@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -103,11 +103,11 @@ function setPersonaControls(disabled) {
 
 function setStickerControls(disabled) {
   const els = elements();
-  for (const key of ['stickerName', 'stickerFile', 'stickerAdd']) {
+  for (const key of ['stickerName', 'stickerTags', 'stickerFile', 'stickerAdd']) {
     if (els[key]) els[key].disabled = disabled;
   }
   if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    for (const button of document.querySelectorAll('.notify-llm-sticker-delete')) {
+    for (const button of document.querySelectorAll('.notify-llm-sticker-delete, .notify-llm-sticker-edit-tags')) {
       button.disabled = disabled;
     }
   }
@@ -151,7 +151,7 @@ function errorMessage(error) {
     restoreProviderModels, addProviderModel, removeProviderModel, toggleProviderEfforts,
     addProviderEffort, removeProviderEffort, changeProviderReasoning,
     openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
-    addPickedModels, deleteMemory, deleteMember, deleteSticker,
+    addPickedModels, deleteMemory, deleteMember, deleteSticker, unmuteGroup, editStickerTags,
     editPersona, editBuiltinPersona, copyBuiltinPersona, restoreBuiltinPersona,
     setDefaultPersona, deletePersona,
   };
@@ -848,6 +848,23 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
   }
 }
 
+async function unmuteGroup(localId) {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.participationError);
+  state.busy = true;
+  setBusy(true);
+  try {
+    await putJson(LLM_UNMUTE_PATH, { local_id: localId });
+    showNotification('已恢复这个群的接话', 'success');
+    setBusy(false);
+    await reloadPanel();
+  } catch (error) {
+    setBusy(false);
+    showError(els.participationError, errorMessage(error));
+  }
+}
+
 async function deleteMemory(localId) {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
@@ -917,6 +934,13 @@ async function uploadSticker() {
     showError(els.stickerError, '名字最多 12 个字。');
     return;
   }
+  const tags = parseStickerTags(els.stickerTags?.value ?? '');
+  const tagsProblem = stickerTagsProblem(tags);
+  if (tagsProblem) {
+    showError(els.stickerError, tagsProblem);
+    els.stickerTags?.focus?.();
+    return;
+  }
   if (!file) {
     showError(els.stickerError, '先选一张图片。');
     return;
@@ -925,7 +949,7 @@ async function uploadSticker() {
   setBusy(true);
   try {
     const result = await fetchWithWebUiAuth(
-      stickerUploadPath(name),
+      stickerUploadPath(name, tags),
       {
         method: 'POST',
         headers: { 'Content-Type': file.type || 'application/octet-stream' },
@@ -935,6 +959,7 @@ async function uploadSticker() {
     );
     if (!result?.data?.sticker?.file) throw new Error('服务器没有返回表情包信息。');
     if (els.stickerName) els.stickerName.value = '';
+    if (els.stickerTags) els.stickerTags.value = '';
     if (els.stickerFile) els.stickerFile.value = '';
     showNotification('表情包已上传', 'success');
     setBusy(false);
@@ -956,6 +981,37 @@ async function deleteSticker(file, name) {
   try {
     await deleteJson(stickerDeletePath(file));
     showNotification('表情包已删除', 'success');
+    setBusy(false);
+    await reloadPanel();
+  } catch (error) {
+    setBusy(false);
+    showError(els.stickerError, stickerErrorMessage(error));
+  }
+}
+
+// 手改标签：prompt 里一行，顿号或逗号分隔；留空 = 清空标签，取消 = 不改。
+async function editStickerTags(file, name, currentTags = []) {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.stickerError);
+  if (typeof window === 'undefined' || typeof window.prompt !== 'function') return;
+  const entered = window.prompt(
+    `「${name || '未命名'}」的标签：最多 ${STICKER_MAX_TAGS} 个，每个 ≤${STICKER_MAX_TAG_CHARS} 字，用顿号或逗号分隔。`,
+    (currentTags || []).join('、'),
+  );
+  if (entered === null) return;
+  const tags = parseStickerTags(entered);
+  const problem = stickerTagsProblem(tags);
+  if (problem) {
+    showError(els.stickerError, problem);
+    return;
+  }
+  state.busy = true;
+  setBusy(true);
+  try {
+    const result = await putJson(stickerTagsPath(), { file, tags });
+    if (!result?.data?.sticker?.file) throw new Error('服务器没有返回表情包信息。');
+    showNotification('标签已更新', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {

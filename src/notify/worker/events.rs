@@ -21,6 +21,20 @@ fn is_sticker(content: &str, attachment: Option<&gateway::Attachment>) -> bool {
         || (content.trim().is_empty() && attachment.is_some_and(gateway::Attachment::is_sticker))
 }
 
+/// Stable, panel-facing name for why the social layer said no.
+fn ignore_reason(reason: participation::Ignore) -> &'static str {
+    use participation::Ignore;
+    match reason {
+        Ignore::Disabled => "disabled",
+        Ignore::Muted(_) => "muted",
+        Ignore::LowAttention => "low_attention",
+        Ignore::JudgeOff => "judge_off",
+        Ignore::Sticker => "sticker",
+        Ignore::Density => "density",
+        Ignore::Burst => "burst",
+    }
+}
+
 /// One group line the assistant is about to answer: what came in, and how it
 /// got here. Bundling the tail keeps the shared door from taking eight
 /// positional arguments, two of which are easy to swap by accident.
@@ -33,6 +47,45 @@ pub(super) struct Asked<'a> {
     /// What the judge thought the reply should say. Only the judged door has
     /// one, and only that door should pass it.
     pub(super) brief: Option<&'a super::super::llm::brief::Brief>,
+}
+
+/// The decision fields that move independently of its outcome. Bundled so
+/// the ledger helper stays under clippy's argument ceiling and callers say
+/// "planned" or "judged" instead of passing four positional flags.
+struct DecisionNote<'a> {
+    trigger: Option<super::super::llm::Trigger>,
+    judged: bool,
+    probability: Option<u32>,
+    intent: Option<&'a str>,
+}
+
+impl<'a> DecisionNote<'a> {
+    fn planned(trigger: super::super::llm::Trigger) -> Self {
+        Self {
+            trigger: Some(trigger),
+            judged: matches!(trigger, super::super::llm::Trigger::Judged),
+            probability: None,
+            intent: None,
+        }
+    }
+
+    fn judged(probability: Option<u32>, intent: Option<&'a str>) -> Self {
+        Self {
+            trigger: Some(super::super::llm::Trigger::Judged),
+            judged: true,
+            probability,
+            intent,
+        }
+    }
+
+    fn dropped() -> Self {
+        Self {
+            trigger: None,
+            judged: false,
+            probability: None,
+            intent: None,
+        }
+    }
 }
 
 impl Worker {
@@ -149,6 +202,41 @@ impl Worker {
         }
     }
 
+    /// The panel's decision ledger. One row per candidate line, updated in
+    /// place as it moves from planned to judged to sent/dropped.
+    fn note_decision(
+        &self,
+        group: &str,
+        now: u64,
+        msg_id: &str,
+        note: DecisionNote<'_>,
+        outcome: participation::DecisionOutcome,
+    ) {
+        self.participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_decision(
+                group,
+                now,
+                msg_id,
+                note.trigger,
+                note.judged,
+                note.probability,
+                note.intent,
+                outcome,
+            );
+    }
+
+    fn drop_decision(&self, group: &str, now: u64, msg_id: &str, reason: &'static str) {
+        self.note_decision(
+            group,
+            now,
+            msg_id,
+            DecisionNote::dropped(),
+            participation::DecisionOutcome::Dropped(reason),
+        );
+    }
+
     /// The one exit every assistant reply goes through. `llm::run` is the
     /// authority on whether anything was actually sent; only then does the
     /// book learn about it (transcript, density, fatigue, judged burst). A
@@ -157,18 +245,41 @@ impl Worker {
     fn spawn_reply(
         &self,
         group: &str,
+        msg_id: &str,
         trigger: super::super::llm::Trigger,
         job: super::super::llm::Job,
     ) {
         let book = Arc::clone(&self.participation);
         let group = group.to_string();
+        let msg_id = msg_id.to_string();
         tokio::spawn(async move {
             let Some(text) = super::super::llm::run(job).await else {
+                book.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .note_decision(
+                        &group,
+                        super::now_secs(),
+                        &msg_id,
+                        None,
+                        false,
+                        None,
+                        None,
+                        participation::DecisionOutcome::Dropped("send_failed"),
+                    );
                 return;
             };
-            book.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .note_sent(&group, super::now_secs(), trigger, &text);
+            let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.note_sent(&group, super::now_secs(), trigger, &text);
+            book.note_decision(
+                &group,
+                super::now_secs(),
+                &msg_id,
+                Some(trigger),
+                false,
+                None,
+                None,
+                participation::DecisionOutcome::Sent,
+            );
         });
     }
 
@@ -231,31 +342,50 @@ impl Worker {
             return;
         };
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            self.drop_decision(openid, now, msg_id, "not_ready");
             return;
         }
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        self.note_decision(
+            openid,
+            now,
+            msg_id,
+            DecisionNote::planned(super::super::llm::Trigger::Mention),
+            participation::DecisionOutcome::Pending,
+        );
         // The same message may arrive twice: once as its own `@` event and
         // once as a full group message. Whoever gets here second must stay
         // quiet; the first one already spent the reply.
         if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
+            self.drop_decision(openid, now, msg_id, "already_answered");
             tracing::debug!("这条消息已经回答过，不再重复");
             return;
         }
-        if !matches!(
-            self.llm_queries
-                .entry(openid.to_string())
-                .or_default()
-                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR),
-            super::budget::Allowed::Ok
-        ) {
-            tracing::debug!("QQ 群助手过于频繁，已忽略");
-            return;
+        match self
+            .llm_queries
+            .entry(openid.to_string())
+            .or_default()
+            .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
+        {
+            super::budget::Allowed::Ok => {}
+            super::budget::Allowed::TooSoon => {
+                self.drop_decision(openid, now, msg_id, "budget_soon");
+                tracing::debug!("QQ 群助手过于频繁，已忽略");
+                return;
+            }
+            super::budget::Allowed::Hourly => {
+                self.drop_decision(openid, now, msg_id, "budget_hourly");
+                tracing::debug!("QQ 群助手过于频繁，已忽略");
+                return;
+            }
         }
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            self.drop_decision(openid, now, msg_id, "busy");
             tracing::debug!("QQ 群助手已有回复在跑，已忽略");
             return;
         };
         let Some(sender) = self.group_sender() else {
+            self.drop_decision(openid, now, msg_id, "no_sender");
             return;
         };
         let mut image_url = attachment
@@ -263,9 +393,11 @@ impl Worker {
             .map(|attachment| attachment.url.clone());
         let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
+            self.drop_decision(openid, now, msg_id, "no_route");
             return;
         }
         let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            self.drop_decision(openid, now, msg_id, "outbound");
             return;
         };
         // Remember the id before the job runs: the same message also arrives
@@ -299,7 +431,7 @@ impl Worker {
             stickers: self.sticker_names(),
             now,
         };
-        self.spawn_reply(openid, super::super::llm::Trigger::Mention, job);
+        self.spawn_reply(openid, msg_id, super::super::llm::Trigger::Mention, job);
     }
 
     /// The assistant answering the admin in private chat.
@@ -663,22 +795,46 @@ impl Worker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .plan(openid, now, signal, self.cfg.llm.auto, judge_ready);
         match plan {
-            participation::Plan::Ignore(reason) => self.log_plan_ignore(reason),
+            participation::Plan::Ignore(reason) => {
+                // A line nobody addressed and no rule caught is not a
+                // decision the panel needs to see; only lines that had a
+                // real door and were then refused are worth a row.
+                if !matches!(signal, participation::Signal::Skip) {
+                    self.drop_decision(openid, now, msg_id, ignore_reason(reason));
+                }
+                self.log_plan_ignore(reason);
+            }
             participation::Plan::AskJudge(snapshot) => {
+                self.note_decision(
+                    openid,
+                    now,
+                    msg_id,
+                    DecisionNote::judged(None, None),
+                    participation::DecisionOutcome::Pending,
+                );
                 self.spawn_judge(openid, msg_id, &content, snapshot, attachment, author);
             }
-            participation::Plan::Answer(answer) => self.answer_group_line(
-                Asked {
+            participation::Plan::Answer(answer) => {
+                self.note_decision(
                     openid,
+                    now,
                     msg_id,
-                    content: &content,
-                    attachment,
-                    author,
-                    brief: None,
-                },
-                answer.trigger,
-                now,
-            ),
+                    DecisionNote::planned(answer.trigger),
+                    participation::DecisionOutcome::Pending,
+                );
+                self.answer_group_line(
+                    Asked {
+                        openid,
+                        msg_id,
+                        content: &content,
+                        attachment,
+                        author,
+                        brief: None,
+                    },
+                    answer.trigger,
+                    now,
+                )
+            }
         }
     }
 
@@ -775,16 +931,19 @@ impl Worker {
     ) {
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
+            self.drop_decision(openid, snapshot.now, msg_id, "judge_off");
             tracing::debug!("接话判定没跑：判定开关关着");
             return;
         }
         // A picture with no words is a sticker, and a one-character reply is
         // usually a laugh: neither is worth a paid lookup.
         if content.trim().chars().count() < 2 {
+            self.drop_decision(openid, snapshot.now, msg_id, "judge_short");
             tracing::debug!("接话判定没跑：消息太短，不值得花一次请求");
             return;
         }
         let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
+            self.drop_decision(openid, snapshot.now, msg_id, "judge_off");
             tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
         };
@@ -797,15 +956,22 @@ impl Worker {
         match allowed {
             super::budget::Allowed::Ok => {}
             super::budget::Allowed::TooSoon => {
+                self.drop_decision(openid, snapshot.now, msg_id, "judge_soon");
                 tracing::debug!("接话判定没跑：两条判定之间至少隔 {JUDGE_MIN_SECS} 秒");
                 return;
             }
             super::budget::Allowed::Hourly => {
+                self.drop_decision(openid, snapshot.now, msg_id, "judge_hourly");
                 tracing::info!("接话判定没跑：这一小时的判定额度已用完");
                 return;
             }
         }
+        self.participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_judge_started(openid);
         let at = snapshot.now;
+        let book = Arc::clone(&self.participation);
         // The book already built the transcript, including the line being
         // judged and the other bot's lines. It is the only view the judge gets:
         // no openids, no memory, no roster.
@@ -835,14 +1001,28 @@ impl Worker {
                         brief = verdict.brief.is_some(),
                         "接话判定：建议接"
                     );
+                    {
+                        let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        book.note_decision(
+                            &openid,
+                            at,
+                            &msg_id,
+                            Some(super::super::llm::Trigger::Judged),
+                            true,
+                            Some(u32::from(verdict.probability)),
+                            Some(&verdict.intent),
+                            participation::DecisionOutcome::Pending,
+                        );
+                        book.note_judge_passed(&openid);
+                    }
                     let brief = verdict.brief;
                     // The verdict enters the worker queue like any other
                     // event; only that path can send, and only a real send
                     // records the burst.
                     if tx
                         .send(gateway::GatewayEvent::Judged {
-                            openid,
-                            msg_id,
+                            openid: openid.clone(),
+                            msg_id: msg_id.clone(),
                             author,
                             content: candidate,
                             attachment,
@@ -852,17 +1032,57 @@ impl Worker {
                         .await
                         .is_err()
                     {
+                        book.lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .note_decision(
+                                &openid,
+                                at,
+                                &msg_id,
+                                Some(super::super::llm::Trigger::Judged),
+                                true,
+                                None,
+                                None,
+                                participation::DecisionOutcome::Dropped("queue_closed"),
+                            );
                         tracing::warn!("接话判定结果没能送回工作队列");
                     }
                 }
-                Ok(verdict) => tracing::info!(
-                    probability = verdict.probability,
-                    intent = %verdict.intent,
-                    "接话判定：建议不接"
-                ),
+                Ok(verdict) => {
+                    tracing::info!(
+                        probability = verdict.probability,
+                        intent = %verdict.intent,
+                        "接话判定：建议不接"
+                    );
+                    book.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .note_decision(
+                            &openid,
+                            at,
+                            &msg_id,
+                            Some(super::super::llm::Trigger::Judged),
+                            true,
+                            Some(u32::from(verdict.probability)),
+                            Some(&verdict.intent),
+                            participation::DecisionOutcome::Dropped("judge_no"),
+                        );
+                }
                 // Fail closed: a judge that cannot answer must not make the
                 // bot chattier than it was before the judge existed.
-                Err(error) => tracing::warn!(code = error.code(), "接话判定失败，按不接处理"),
+                Err(error) => {
+                    tracing::warn!(code = error.code(), "接话判定失败，按不接处理");
+                    book.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .note_decision(
+                            &openid,
+                            at,
+                            &msg_id,
+                            Some(super::super::llm::Trigger::Judged),
+                            true,
+                            None,
+                            None,
+                            participation::DecisionOutcome::Dropped("judge_error"),
+                        );
+                }
             }
         });
     }
@@ -884,6 +1104,9 @@ impl Worker {
             Ok(_) => {}
             Err(reason) => {
                 use participation::Ignore;
+                if !matches!(reason, Ignore::Disabled) {
+                    self.drop_decision(asked.openid, now, asked.msg_id, ignore_reason(reason));
+                }
                 match reason {
                     Ignore::Muted(until) => {
                         tracing::debug!("接话判定结果到了，但群里正安静（到 {until}）");
@@ -927,11 +1150,20 @@ impl Worker {
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        self.note_decision(
+            openid,
+            now,
+            msg_id,
+            DecisionNote::planned(trigger),
+            participation::DecisionOutcome::Pending,
+        );
         if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
+            self.drop_decision(openid, now, msg_id, "already_answered");
             tracing::debug!("这条消息已经回答过，不再重复");
             return;
         }
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
+            self.drop_decision(openid, now, msg_id, "not_ready");
             return;
         }
         // The social gates (mute, attention, density, judged burst) already
@@ -959,19 +1191,23 @@ impl Worker {
         match allowed {
             super::budget::Allowed::Ok => {}
             super::budget::Allowed::TooSoon => {
+                self.drop_decision(openid, now, msg_id, "budget_soon");
                 tracing::debug!("QQ 群助手过于频繁，已忽略");
                 return;
             }
             super::budget::Allowed::Hourly => {
+                self.drop_decision(openid, now, msg_id, "budget_hourly");
                 tracing::info!("QQ 群助手这一小时的回复额度已用完，已忽略");
                 return;
             }
         }
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
+            self.drop_decision(openid, now, msg_id, "busy");
             tracing::debug!("QQ 群助手已有回复在跑，已忽略");
             return;
         };
         let Some(sender) = self.group_sender() else {
+            self.drop_decision(openid, now, msg_id, "no_sender");
             return;
         };
         // An unasked answer may still be about a picture: the group sent one
@@ -981,9 +1217,11 @@ impl Worker {
             .map(|attachment| attachment.url.clone());
         let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
+            self.drop_decision(openid, now, msg_id, "no_route");
             return;
         }
         let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
+            self.drop_decision(openid, now, msg_id, "outbound");
             return;
         };
         let job = super::super::llm::Job {
@@ -1011,6 +1249,6 @@ impl Worker {
             stickers: Vec::new(),
             now,
         };
-        self.spawn_reply(openid, trigger, job);
+        self.spawn_reply(openid, msg_id, trigger, job);
     }
 }

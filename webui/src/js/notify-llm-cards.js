@@ -747,6 +747,80 @@ function renderMemoryInto(doc, els, memory, disabled = false) {
   if (els.memoryClear) els.memoryClear.disabled = disabled || !Array.isArray(memory) || memory.length === 0;
 }
 
+const PARTICIPATION_TRIGGERS = {
+  mention: '@', reply: '引用', name: '名字', topic: '话题', chance: '概率', continue: '接着聊', judged: '判定',
+};
+
+function renderParticipationInto(doc, els, participation, options = {}) {
+  if (!els?.participationGroups) return;
+  const view = participation && typeof participation === 'object' ? participation : {};
+  const groups = Array.isArray(view.groups) ? view.groups : [];
+  const decisions = Array.isArray(view.decisions) ? view.decisions : [];
+  const now = Number.isInteger(view.now) ? view.now : Math.floor(Date.now() / 1000);
+  setText(els.participationCount, `${groups.length} 个群 · ${decisions.length} 条决策`);
+
+  els.participationGroups.replaceChildren(...groups.map(group => {
+    const row = doc.createElement('div');
+    row.className = 'notify-llm-participation-group';
+    row.dataset.localId = String(group.local_id);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-participation-head';
+    const label = doc.createElement('strong');
+    label.textContent = group.label || `群 ${group.local_id}`;
+    const muted = group.muted_until > now;
+    const state = doc.createElement('span');
+    state.className = muted ? 'cluster-badge is-active' : 'cluster-badge';
+    state.textContent = muted ? `静音到 ${formatUtc8(group.muted_until)}` : '未静音';
+    head.append(label, state);
+    if (muted) {
+      const resume = doc.createElement('button');
+      resume.type = 'button';
+      resume.className = 'btn-ghost compact-btn notify-llm-participation-unmute';
+      resume.textContent = '恢复';
+      resume.disabled = options.disabled === true;
+      resume.addEventListener('click', () => options.handlers?.unmuteGroup?.(group.local_id));
+      head.append(resume);
+    }
+
+    const metrics = doc.createElement('div');
+    metrics.className = 'notify-llm-participation-metrics';
+    const judgedRate = group.judged === 0 ? 0 : group.judged_passed / group.judged;
+    metrics.textContent = `${group.messages} 条消息 · 回复 ${group.replies}（${Number(group.replies_per_100 || 0).toFixed(1)}/百条）`
+      + ` · Continue ${Math.round(Number(group.continue_share || 0) * 100)}%`
+      + ` · 判定 ${group.judged_passed}/${group.judged}（${Math.round(judgedRate * 100)}%）`;
+    row.append(head, metrics);
+    return row;
+  }));
+
+  if (els.participationEmpty) els.participationEmpty.hidden = groups.length > 0;
+  if (els.participationDecisions) {
+    els.participationDecisions.replaceChildren(...decisions.map(item => {
+      const row = doc.createElement('li');
+      row.className = 'notify-llm-decision';
+      const time = doc.createElement('time');
+      time.textContent = formatUtc8(item.at);
+      const who = doc.createElement('span');
+      who.className = 'notify-llm-decision-group';
+      who.textContent = item.label || `群 ${item.local_id}`;
+      const trigger = doc.createElement('span');
+      trigger.className = 'cluster-badge';
+      trigger.textContent = PARTICIPATION_TRIGGERS[item.trigger] || item.trigger || '—';
+      const outcome = doc.createElement('span');
+      outcome.className = item.outcome === 'sent' ? 'cluster-badge is-active' : 'cluster-badge';
+      outcome.textContent = item.outcome_label || item.outcome;
+      row.append(time, who, trigger, outcome);
+      if (Number.isInteger(item.probability)) {
+        const probability = doc.createElement('span');
+        probability.className = 'notify-llm-decision-probability';
+        probability.textContent = `判定 ${Math.round(item.probability / 10)}%`;
+        row.append(probability);
+      }
+      return row;
+    }));
+  }
+}
+
 function renderMembersInto(doc, els, members, disabled = false) {
   if (!els?.memberGroups) return;
   const list = normalizeMemberProfiles(members);
@@ -852,7 +926,35 @@ function renderStickersInto(doc, els, items, disabled = false) {
       remove.setAttribute('aria-label', `删除表情包「${item.name}」`);
       remove.addEventListener('click', () => handlers.deleteSticker?.(item.file, item.name));
 
-      tile.append(image, remove);
+      // 标签是可选检索词，可能一个都没有；用内联尺寸是因为 72px 的格子放不下
+      // 现成的 .cluster-badge（它不换行）。
+      const tags = doc.createElement('div');
+      tags.className = 'notify-llm-sticker-tags';
+      tags.setAttribute('style', 'display:flex;flex-wrap:wrap;gap:2px;margin-top:2px;max-width:72px;');
+      tags.replaceChildren(...(item.tags || []).map(tag => {
+        const badge = doc.createElement('span');
+        badge.className = 'notify-llm-sticker-tag';
+        badge.setAttribute('data-tag', tag);
+        badge.setAttribute(
+          'style',
+          'padding:0 3px;border:1px solid var(--line);border-radius:6px;background:var(--surface-2);color:var(--text-dim);font-size:10px;line-height:1.5;white-space:normal;overflow-wrap:anywhere;',
+        );
+        badge.textContent = tag;
+        return badge;
+      }));
+      if (!tags.children.length) tags.hidden = true;
+
+      const edit = doc.createElement('button');
+      edit.type = 'button';
+      edit.className = 'btn-ghost compact-btn notify-llm-sticker-edit-tags';
+      edit.textContent = '改标签';
+      edit.title = `编辑表情包「${item.name}」的标签`;
+      edit.disabled = disabled;
+      edit.setAttribute('data-file', item.file);
+      edit.setAttribute('aria-label', `编辑表情包「${item.name}」的标签`);
+      edit.addEventListener('click', () => handlers.editStickerTags?.(item.file, item.name, item.tags || []));
+
+      tile.append(image, remove, tags, edit);
       return tile;
     }));
     card.append(head, grid);
@@ -860,7 +962,7 @@ function renderStickersInto(doc, els, items, disabled = false) {
   }));
   setHidden(els.stickerEmpty, groups.length > 0);
   setText(els.stickerCount, `${groups.length} 个名字 · ${total} 张`);
-  for (const key of ['stickerName', 'stickerFile', 'stickerAdd']) {
+  for (const key of ['stickerName', 'stickerTags', 'stickerFile', 'stickerAdd']) {
     if (els[key]) els[key].disabled = disabled;
   }
 }
@@ -1132,6 +1234,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
+  renderParticipationInto(doc, els, current?.participation, { disabled, handlers });
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderStickersInto(doc, els, current?.stickerItems || [], disabled);
   renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
@@ -1146,6 +1249,7 @@ function renderLlmInto(doc, els, current, options = {}) {
     providerEditor,
     renderPersonaInto,
     renderMemoryInto,
+    renderParticipationInto,
     renderMembersInto,
     renderStickersInto,
     updatePinsCount,

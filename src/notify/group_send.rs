@@ -162,12 +162,16 @@ pub fn switch_command(
 /// tick is not blocked. Each group writes one 系统日志 record after the
 /// final HTTP attempt, using the same channel name the QQ copy uses
 /// (`X 开播了`). Openids stay out.
-pub async fn send_live(sender: &Sender, targets: &[GroupTarget], notice: LiveNotice) {
+pub async fn send_live(
+    sender: &Sender,
+    targets: &[GroupTarget],
+    notice: LiveNotice,
+) -> (String, Vec<(String, bool)>) {
     let Some(token) = token(sender).await else {
         for target in targets {
             log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
         }
-        return;
+        return (String::new(), Vec::new());
     };
     let (streams, restreaming) = match crate::webui::public::streams::query_streams().await {
         Ok(query) => (query.streams, query.owner_is_restreaming),
@@ -185,12 +189,15 @@ pub async fn send_live(sender: &Sender, targets: &[GroupTarget], notice: LiveNot
     )
     .await
     .map(card::prepare_live_cover);
+    let mut sent = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
         let result =
             deliver_group_with_retry(sender, &token, &target.openid, &text, cover.as_deref()).await;
+        sent.push((target.openid.clone(), result.ok));
         log_group_live(&notice.name, &target.label, &result);
     }
+    (text, sent)
 }
 
 pub(crate) async fn wait_group_gap(index: usize) {

@@ -269,6 +269,7 @@ impl Worker {
             running: false,
         };
         worker.reload_settings();
+        crate::app_state::AppState::current().set_notify_book(Arc::clone(&worker.participation));
         worker
     }
     pub(super) async fn deliver(&mut self, now: u64, digest: &ClusterDigest) {
@@ -783,27 +784,34 @@ impl Worker {
             group_send::LiveNotice,
             Vec<group_send::GroupTarget>,
             Option<caption::Caption>,
+            String,
         )> = Vec::new();
         for (target, notice, info) in pending {
             match notices
                 .iter_mut()
-                .find(|(queued, _, _)| queued.name == notice.name)
+                .find(|(queued, _, _, _)| queued.name == notice.name)
             {
-                Some((_, targets, _)) => targets.push(target),
+                Some((_, targets, _, _)) => targets.push(target),
                 None => {
                     // Built here, not inside the spawn: `caption` borrows the
                     // worker, and one stream needs one caption however many
                     // groups it reaches.
                     let caption = self.cfg.llm.comment_live.then(|| self.caption(info));
-                    notices.push((notice, vec![target], caption));
+                    let notice_id = format!(
+                        "live:{}:{}",
+                        notice.name,
+                        notice.start_actual.as_deref().unwrap_or("")
+                    );
+                    notices.push((notice, vec![target], caption, notice_id));
                 }
             }
         }
         let captions = Arc::clone(&self.captions);
+        let participation = Arc::clone(&self.participation);
         tokio::spawn(async move {
             // Render every caption first, all at once: a slow relay must not
             // hold back the notices of the channels that answered quickly.
-            let lines = futures_util::future::join_all(notices.iter().map(|(_, _, caption)| {
+            let lines = futures_util::future::join_all(notices.iter().map(|(_, _, caption, _)| {
                 let captions = Arc::clone(&captions);
                 let caption = caption.as_ref();
                 async move {
@@ -814,12 +822,23 @@ impl Worker {
                 }
             }))
             .await;
-            for (index, ((mut notice, targets, _), line)) in
+            for (index, ((mut notice, targets, _, notice_id), line)) in
                 notices.into_iter().zip(lines).enumerate()
             {
                 notice.comment = line;
                 group_send::wait_group_gap(index).await;
-                group_send::send_live(&sender, &targets, notice).await;
+                let (text, sent) = group_send::send_live(&sender, &targets, notice).await;
+                if text.is_empty() {
+                    continue;
+                }
+                let mut book = participation
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                for (openid, ok) in sent {
+                    if ok {
+                        book.note_notice(&openid, now, &text, format!("{notice_id}:{openid}"));
+                    }
+                }
             }
         });
     }

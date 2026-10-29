@@ -489,6 +489,50 @@ async fn recall_reads_what_the_room_was_talking_about() {
 }
 
 #[tokio::test]
+async fn a_live_notice_feeds_the_memory_lookup_but_stays_out_of_the_reply_excerpt() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("记得，Kamito 那场"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    memory::save_episodes(
+        &store,
+        &[memory::Episode {
+            local_id: 1,
+            text: "Kamito\n群里聊过这个台".to_string(),
+            at: now,
+            ..memory::Episode::default()
+        }],
+    )
+    .unwrap();
+    worker.participation.lock().unwrap().note_notice(
+        GROUP,
+        now,
+        "🟢 Kamito 开播了：今晚玩什么",
+        "live-1",
+    );
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 还记得那个台吗", "notice-recall", now + 1))
+        .await;
+    wait_messages(&mock, 1).await;
+    let body = relay.seen.lock().unwrap()[0].1.to_string();
+    assert!(body.contains("【你记得的】"), "{body}");
+    assert!(
+        body.contains("Kamito"),
+        "the notice gives the memory query a topic: {body}"
+    );
+    assert!(
+        !body.contains("【最近群聊】"),
+        "the notice is not a member line and must not enter the reply excerpt: {body}"
+    );
+}
+
+#[tokio::test]
 async fn recall_stays_empty_when_the_room_never_mentioned_it() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;

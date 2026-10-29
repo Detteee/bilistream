@@ -28,6 +28,7 @@ use crate::notify::{
         Protocol, SearchBackend, ThinkingFormat, LLM_MAX_PROVIDERS,
     },
     llm::memory,
+    stickers,
     store::{self, LlmProvider},
     Refusal,
 };
@@ -40,23 +41,140 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
+
+/// One manifest row as the panel sees it: `sha256` stays server-side, the
+/// opaque `file` handle is all the panel needs to fetch or delete it.
+fn sticker_json(item: &stickers::Item) -> Value {
+    json!({
+        "name": item.name.clone(),
+        "file": item.file.clone(),
+        "bytes": item.bytes,
+        "at": item.at,
+        "tags": item.tags.clone(),
+    })
+}
 
 /// The gallery as the panel sees it: one row per file, newest last.
 pub(crate) fn stickers_view(store: &crate::storage::Store) -> Value {
-    let items: Vec<Value> = crate::notify::stickers::items(store)
-        .into_iter()
-        .map(|item| {
-            json!({
-                "name": item.name,
-                "file": item.file,
-                "bytes": item.bytes,
-                "at": item.at,
-            })
-        })
-        .collect();
+    let items: Vec<Value> = stickers::items(store).iter().map(sticker_json).collect();
     json!({ "items": items })
+}
+
+/// Query string 里的标签：`,`、`，`、`、` 和空白都算分隔符。校验与去重交给
+/// `stickers::add_with_tags`，这里只把用户输入拆成候选。
+pub(crate) fn parse_sticker_tags(raw: &str) -> Vec<String> {
+    raw.split(|ch: char| ch == ',' || ch == '，' || ch == '、' || ch.is_whitespace())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The live group-assistant state the panel shows: which groups are muted,
+/// how much each one talked/answered, and the last twenty decisions.
+///
+/// Openids never leave this function: the book is keyed by them, the panel is
+/// not. Unknown openids are groups that have not been in the roster since the
+/// worker started, so they are simply omitted.
+pub(crate) fn participation_view(
+    book: Option<Arc<Mutex<crate::notify::worker::participation::ParticipationBook>>>,
+    groups: &[(String, u32, String)],
+    now: u64,
+) -> Value {
+    let Some(book) = book else {
+        return json!({"available": false, "now": now, "groups": [], "decisions": []});
+    };
+    let by_openid: HashMap<&str, (u32, &str)> = groups
+        .iter()
+        .map(|(openid, local_id, label)| (openid.as_str(), (*local_id, label.as_str())))
+        .collect();
+    let view = book
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .snapshot(now);
+    let mut groups_out = Vec::new();
+    for group in &view.groups {
+        let Some((local_id, label)) = by_openid.get(group.group.as_str()).copied() else {
+            continue;
+        };
+        let m = group.metrics;
+        groups_out.push(json!({
+            "local_id": local_id,
+            "label": label,
+            "muted_until": group.mute_until,
+            "messages": m.messages,
+            "replies": m.replies,
+            "continues": m.continues,
+            "judged": m.judged,
+            "judged_passed": m.judged_passed,
+            "replies_per_100": if m.messages == 0 { 0.0 } else { m.replies as f64 * 100.0 / m.messages as f64 },
+            "continue_share": if m.replies == 0 { 0.0 } else { m.continues as f64 / m.replies as f64 },
+            "judge_pass_rate": if m.judged == 0 { 0.0 } else { m.judged_passed as f64 / m.judged as f64 },
+        }));
+    }
+    groups_out.sort_by_key(|row| row["local_id"].as_u64().unwrap_or(u64::MAX));
+    let decisions = view
+        .decisions
+        .iter()
+        .filter_map(|row| {
+            let (local_id, label) = by_openid.get(row.group.as_str()).copied()?;
+            Some(json!({
+                "local_id": local_id,
+                "label": label,
+                "at": row.at,
+                "trigger": row.trigger.map(|trigger| trigger.label()),
+                "judged": row.judged,
+                "probability": row.probability,
+                "intent": row.intent,
+                "outcome": row.outcome.label(),
+                "outcome_label": row.label(),
+            }))
+        })
+        .collect::<Vec<_>>();
+    json!({"available": true, "now": now, "groups": groups_out, "decisions": decisions})
+}
+
+/// `PUT /api/notify/llm/unmute` with `{ "local_id": N }`: drop an early mute.
+#[derive(Deserialize)]
+pub(crate) struct UnmuteBody {
+    local_id: u32,
+}
+
+pub(crate) async fn unmute_llm_group(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<UnmuteBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let settings = match crate::notify::store::load_settings(&store) {
+        Ok(settings) => settings,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let Some(entry) = settings
+        .groups
+        .groups
+        .iter()
+        .find(|entry| entry.local_id == body.local_id)
+    else {
+        return reply(StatusCode::NOT_FOUND, None, "没有这个群");
+    };
+    let Some(book) = crate::app_state::AppState::current().notify_book() else {
+        return reply(StatusCode::NOT_FOUND, None, "群助手还没有启动");
+    };
+    book.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unmute(&entry.openid);
+    reply(StatusCode::OK, Some(json!({"unmuted": body.local_id})), "")
 }
 
 /// One uploaded file.
@@ -64,9 +182,13 @@ pub(crate) fn stickers_view(store: &crate::storage::Store) -> Value {
 pub(crate) struct StickerQuery {
     #[serde(default)]
     name: String,
+    /// 逗号 / 顿号 / 空白分隔，可省略。
+    #[serde(default)]
+    tags: String,
 }
 
-/// `POST /api/notify/llm/stickers?name=xx` with the raw image as the body.
+/// `POST /api/notify/llm/stickers?name=xx&tags=a,b` with the raw image as the
+/// body.
 ///
 /// No multipart: one file per request keeps the parser (and its limits) out of
 /// the picture. The format is sniffed from the bytes, not trusted from the
@@ -86,29 +208,62 @@ pub(crate) async fn upload_llm_sticker(
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match crate::notify::stickers::add(&store, &query.name, &body) {
+    let tags = parse_sticker_tags(&query.tags);
+    match stickers::add_with_tags(&store, &query.name, &tags, &body) {
         Ok(item) => reply(
             StatusCode::OK,
-            Some(json!({
-                "sticker": {
-                    "name": item.name,
-                    "file": item.file,
-                    "bytes": item.bytes,
-                    "at": item.at,
-                },
-            })),
+            Some(json!({ "sticker": sticker_json(&item) })),
             "",
         ),
         Err(error) => match error {
-            crate::notify::stickers::Error::Io(error) => {
-                reply(io_status(&error), None, "表情包保存失败")
-            }
+            stickers::Error::Io(error) => reply(io_status(&error), None, "表情包保存失败"),
             other => reply(
                 StatusCode::BAD_REQUEST,
                 Some(json!({"code": other.code(), "field": "sticker"})),
                 other.to_string(),
             ),
         },
+    }
+}
+
+/// One manual tag edit.
+#[derive(Deserialize)]
+pub(crate) struct StickerTagsUpdate {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// `PUT /api/notify/llm/stickers/tags` body `{"file": "...", "tags": [...]}`.
+/// An unknown `file` is the same 404 the preview gives; an empty tag list
+/// clears the tags.
+pub(crate) async fn update_llm_sticker_tags(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(update): Json<StickerTagsUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match stickers::set_tags(&store, &update.file, &update.tags) {
+        Ok(Some(item)) => reply(
+            StatusCode::OK,
+            Some(json!({ "sticker": sticker_json(&item) })),
+            "",
+        ),
+        Ok(None) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
+        Err(stickers::Error::Io(error)) => reply(io_status(&error), None, "表情包保存失败"),
+        Err(other) => reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code": other.code(), "field": "sticker"})),
+            other.to_string(),
+        ),
     }
 }
 
@@ -119,7 +274,7 @@ pub(crate) async fn get_llm_sticker(Path(file): Path<String>, _headers: HeaderMa
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    let Some((bytes, media_type)) = crate::notify::stickers::read(&store, &file) else {
+    let Some((bytes, media_type)) = stickers::read(&store, &file) else {
         return reply(StatusCode::NOT_FOUND, None, "没有这张表情包");
     };
     (
@@ -150,12 +305,10 @@ pub(crate) async fn delete_llm_sticker(
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match crate::notify::stickers::remove(&store, &file) {
+    match stickers::remove(&store, &file) {
         Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": file })), ""),
         Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
-        Err(crate::notify::stickers::Error::Io(error)) => {
-            reply(io_status(&error), None, "表情包删除失败")
-        }
+        Err(stickers::Error::Io(error)) => reply(io_status(&error), None, "表情包删除失败"),
         Err(error) => reply(
             StatusCode::BAD_REQUEST,
             Some(json!({"code": error.code(), "field": "sticker"})),
@@ -1590,16 +1743,23 @@ mod tests {
     }
 
     #[test]
-    fn the_sticker_view_lists_files_but_never_paths_or_hashes() {
+    fn the_sticker_view_lists_files_tags_and_never_paths_or_hashes() {
         let store = TestStore::new("llm-api-stickers");
         let png = b"\x89PNG\r\n\x1a\n-synthetic";
-        let item = crate::notify::stickers::add(&store.1, "开心", png).expect("存一张");
+        let item = crate::notify::stickers::add_with_tags(
+            &store.1,
+            "开心",
+            &["标签甲".to_string(), "标签乙".to_string()],
+            png,
+        )
+        .expect("存一张");
         let view = stickers_view(&store.1);
         let rows = view["items"].as_array().expect("items");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["name"], "开心");
         assert_eq!(rows[0]["file"], item.file);
         assert_eq!(rows[0]["bytes"], png.len() as u64);
+        assert_eq!(rows[0]["tags"], json!(["标签甲", "标签乙"]));
         assert!(
             rows[0].get("sha256").is_none(),
             "对外只给清单，不给哈希字段"
@@ -1609,6 +1769,51 @@ mod tests {
             stickers_view(&store.1)["items"].as_array().unwrap().len(),
             0
         );
+    }
+
+    #[test]
+    fn sticker_upload_tags_are_split_on_commas_ideographic_commas_and_spaces() {
+        assert_eq!(
+            parse_sticker_tags(" 开心, 猫猫、无语 ， 鼓励  "),
+            vec!["开心", "猫猫", "无语", "鼓励"]
+        );
+        assert!(parse_sticker_tags("").is_empty());
+        assert!(parse_sticker_tags("  \t ").is_empty());
+    }
+
+    #[test]
+    fn a_tag_edit_updates_the_view_and_rejects_an_invalid_tag() {
+        let store = TestStore::new("llm-api-sticker-tags");
+        let png = b"\x89PNG\r\n\x1a\n-tags";
+        let item = crate::notify::stickers::add(&store.1, "无语", png).expect("存一张");
+        let update: StickerTagsUpdate =
+            serde_json::from_str(r#"{"file":"a.png"}"#).expect("缺省字段");
+        assert_eq!(update.file, "a.png");
+        assert!(update.tags.is_empty());
+
+        let updated = crate::notify::stickers::set_tags(
+            &store.1,
+            &item.file,
+            &["鼓励".to_string(), "开心".to_string()],
+        )
+        .expect("改标签")
+        .expect("存在");
+        assert_eq!(updated.tags, vec!["鼓励", "开心"]);
+        let rows = stickers_view(&store.1);
+        assert_eq!(rows["items"][0]["tags"], json!(["鼓励", "开心"]));
+
+        // 空列表 = 清空标签。
+        crate::notify::stickers::set_tags(&store.1, &item.file, &[]).expect("清空");
+        assert_eq!(stickers_view(&store.1)["items"][0]["tags"], json!([]));
+
+        let error = crate::notify::stickers::set_tags(
+            &store.1,
+            &item.file,
+            &["一二三四五六七八九".to_string()],
+        )
+        .expect_err("标签太长要拒绝");
+        assert_eq!(error.code(), "invalid_tag");
+        crate::notify::stickers::remove(&store.1, &item.file).expect("删一张");
     }
 
     #[test]
@@ -2478,5 +2683,45 @@ mod probe_tests {
         ));
         let mut local = probe("", "http://127.0.0.1:8080/v1", "sk-typed");
         assert!(probe_target(&mut local, &[]).is_ok());
+    }
+    #[test]
+    fn the_participation_view_maps_openids_to_roster_labels_without_leaking_them() {
+        use crate::notify::llm::room::LogLine;
+        use crate::notify::worker::participation::{DecisionOutcome, ParticipationBook, Signal};
+        use std::sync::{Arc, Mutex};
+
+        let mut book = ParticipationBook::default();
+        book.entry(
+            "group-openid-1",
+            1_000,
+            LogLine::member(1_000, Some("speaker"), "在吗", true, false, "m-1"),
+            Signal::Addressed,
+        );
+        book.note_decision(
+            "group-openid-1",
+            1_000,
+            "m-1",
+            Some(crate::notify::llm::Trigger::Mention),
+            false,
+            None,
+            None,
+            DecisionOutcome::Sent,
+        );
+        let view = participation_view(
+            Some(Arc::new(Mutex::new(book))),
+            &[("group-openid-1".to_string(), 7, "甲群".to_string())],
+            1_001,
+        );
+        assert_eq!(view["available"], true);
+        assert_eq!(view["groups"][0]["local_id"], 7);
+        assert_eq!(view["groups"][0]["label"], "甲群");
+        assert_eq!(view["groups"][0]["messages"], 1);
+        assert_eq!(view["decisions"][0]["trigger"], "mention");
+        assert_eq!(view["decisions"][0]["outcome"], "sent");
+        assert!(!view.to_string().contains("group-openid-1"));
+
+        let empty = participation_view(None, &[], 1);
+        assert_eq!(empty["available"], false);
+        assert_eq!(empty["groups"].as_array().map(Vec::len), Some(0));
     }
 }

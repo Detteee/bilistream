@@ -6641,3 +6641,51 @@ html.light-theme .analytics {
 #view-notify .notify-rules-body:has(#notify-card-font .notify-font-panel:not([hidden])) > #notify-card-font {
   grid-column: 1 / -1;
 }
+
+.notify-settings .notify-llm-participation-groups {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.notify-settings .notify-llm-participation-group {
+  display: grid;
+  gap: var(--sp-1);
+  padding-top: var(--sp-1);
+  border-top: 1px dashed var(--line);
+}
+.notify-settings .notify-llm-participation-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.notify-settings .notify-llm-participation-metrics {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-decisions-title {
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-decisions {
+  display: grid;
+  gap: var(--sp-1);
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.notify-settings .notify-llm-decision {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding-top: var(--sp-1);
+  border-top: 1px dashed var(--line);
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-decision-group {
+  font-weight: 600;
+}
+.notify-settings .notify-llm-decision-probability {
+  color: var(--muted);
+}

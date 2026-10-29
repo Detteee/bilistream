@@ -2,10 +2,11 @@
 //!
 //! 图库是**本地文件**，不是模型生成、不从网络拉：文件落在
 //! `data_dir/stickers/<sha256[..32]>.<ext>`，清单落在 `data_dir/stickers.json`。
-//! 模型只拿得到名字（见 `names`），输出的 `[[sticker:名字]]` 只按名字查清单，
-//! 永远不拼路径 —— 所以清单里的 `file` 字段必须是本模块写进去的哈希名。
+//! 模型只拿得到名字和标签（见 `names`），输出的 `[[sticker:名字或标签]]` 只按清单
+//! 查找，永远不拼路径 —— 所以清单里的 `file` 字段必须是本模块写进去的哈希名。
 //!
-//! 上限（prd R53）：单文件 1 MiB、最多 50 个、总量 20 MiB、名字 ≤12 字。
+//! 上限（prd R53）：单文件 1 MiB、最多 50 个、总量 20 MiB、名字 ≤12 字、
+//! 每张图最多 4 个标签且每个标签 ≤8 字。
 
 use std::fs;
 use std::io;
@@ -24,7 +25,11 @@ pub const MAX_FILES: usize = 50;
 pub const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
 /// 名字最多几个字。
 pub const MAX_NAME_CHARS: usize = 12;
-/// 注入提示词的名字最多几个。
+/// 一张图最多几个标签。
+pub const MAX_TAGS: usize = 4;
+/// 单个标签最多几个字。
+pub const MAX_TAG_CHARS: usize = 8;
+/// 注入提示词的名字与标签合计最多几个。
 pub const PROMPT_NAMES: usize = 20;
 
 const DIR: &str = "stickers";
@@ -39,6 +44,10 @@ pub struct Item {
     pub bytes: u64,
     pub sha256: String,
     pub at: u64,
+    /// 面板额外给的检索词：模型写 `[[sticker:标签]]` 也能取到这张图。
+    /// 旧清单没有这个字段，反序列化成空表。
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -53,6 +62,8 @@ pub enum Error {
     Total,
     /// 名字空、太长或带控制字符。
     Name(&'static str),
+    /// 标签太多、太长或带控制字符。
+    Tag(&'static str),
     Io(io::Error),
 }
 
@@ -64,6 +75,7 @@ impl std::fmt::Display for Error {
             Self::Full => f.write_str("图库最多 50 个文件"),
             Self::Total => f.write_str("图库总量不能超过 20 MiB"),
             Self::Name(why) => f.write_str(why),
+            Self::Tag(why) => f.write_str(why),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -78,6 +90,7 @@ impl Error {
             Self::Full => "gallery_full",
             Self::Total => "gallery_total",
             Self::Name(_) => "invalid_name",
+            Self::Tag(_) => "invalid_tag",
             Self::Io(_) => "io",
         }
     }
@@ -117,33 +130,57 @@ pub fn items(store: &Store) -> Vec<Item> {
     kept
 }
 
-/// 注入提示词的名字，最多 `PROMPT_NAMES` 个，重复的只留一次。
+/// 注入提示词的可选词：每张图先名字、后标签，去重并保持清单顺序，最多
+/// `PROMPT_NAMES` 个。模型因此既能写名字也能写标签来要图。
 pub fn names(store: &Store) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for item in items(store) {
-        if !out.contains(&item.name) {
-            out.push(item.name);
-        }
-        if out.len() >= PROMPT_NAMES {
-            break;
+        for token in std::iter::once(&item.name).chain(item.tags.iter()) {
+            if out.iter().any(|seen| seen == token) {
+                continue;
+            }
+            out.push(token.clone());
+            if out.len() >= PROMPT_NAMES {
+                return out;
+            }
         }
     }
     out
 }
 
+/// `names` 的别名：给把「名字 + 标签」统称 keys 的调用方。
+pub fn keys(store: &Store) -> Vec<String> {
+    names(store)
+}
+
 /// 按名字取第一个文件（同名可以有多张，先喂的先用）。
 pub fn by_name(store: &Store, name: &str) -> Option<Item> {
-    let mut found = items(store).into_iter().filter(|item| item.name == name);
+    pick_rotating(items(store).into_iter().filter(|item| item.name == name))
+}
+
+/// 按模型给出的键取图：先当名字查，再当标签查。同名多张时仍按名字轮换；
+/// 标签命中多张时每张等概率 —— 否则常用标签永远只发第一张。
+pub fn by_key(store: &Store, key: &str) -> Option<Item> {
+    let all = items(store);
+    if let Some(item) = pick_rotating(all.iter().filter(|item| item.name == key).cloned()) {
+        return Some(item);
+    }
+    pick_rotating(
+        all.into_iter()
+            .filter(|item| item.tags.iter().any(|tag| tag == key)),
+    )
+}
+
+/// 同一组候选里随机取一个；取不到随机数就退回第一个：不轮换也比不发强。
+fn pick_rotating(mut found: impl Iterator<Item = Item>) -> Option<Item> {
     let first = found.next()?;
     let rest: Vec<Item> = found.collect();
     if rest.is_empty() {
         return Some(first);
     }
-    // 同一个名字下放了几张就轮流取，不然「开心」永远只有第一张。
     let mut bytes = [0u8; 8];
     let pick = match getrandom::fill(&mut bytes) {
         Ok(()) => (u64::from_le_bytes(bytes) % (rest.len() as u64 + 1)) as usize,
-        // 取不到随机数就退回第一张：不轮换也比不发强。
         Err(_) => 0,
     };
     std::iter::once(first).chain(rest).nth(pick)
@@ -159,9 +196,21 @@ pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
     ))
 }
 
-/// 存一张。同名同内容幂等；同名不同内容就是同一个名字下的另一张。
+/// 存一张，不带标签。
 pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {
+    add_with_tags(store, name, &[], bytes)
+}
+
+/// 存一张并带上标签。同名同内容幂等：再传一次时，带了新标签就更新标签，
+/// 没带就保持原标签（旧面板重传不会把人工加的标签抹掉）。
+pub fn add_with_tags(
+    store: &Store,
+    name: &str,
+    tags: &[String],
+    bytes: &[u8],
+) -> Result<Item, Error> {
     let name = check_name(name)?;
+    let tags = check_tags(tags)?;
     let ext = sniff(bytes).ok_or(Error::Unsupported)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::TooLarge);
@@ -169,11 +218,19 @@ pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {
     let digest = hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
     let file = file_for(&digest, ext);
     let existing = items(store);
-    if let Some(item) = existing
+    if let Some(index) = existing
         .iter()
-        .find(|item| item.file == file && item.name == name)
+        .position(|item| item.file == file && item.name == name)
     {
-        return Ok(item.clone());
+        let mut item = existing[index].clone();
+        if tags.is_empty() {
+            return Ok(item);
+        }
+        item.tags = tags;
+        let mut next = existing;
+        next[index] = item.clone();
+        save(store, &next).map_err(Error::Io)?;
+        return Ok(item);
     }
     if existing.len() >= MAX_FILES {
         return Err(Error::Full);
@@ -190,11 +247,26 @@ pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {
         bytes: bytes.len() as u64,
         sha256: digest,
         at: now(),
+        tags,
     };
     let mut next = existing;
     next.push(item.clone());
     save(store, &next).map_err(Error::Io)?;
     Ok(item)
+}
+
+/// 改一张图的标签；`Ok(None)` 表示清单里没有这个文件。
+pub fn set_tags(store: &Store, file: &str, tags: &[String]) -> Result<Option<Item>, Error> {
+    let mut existing = items(store);
+    let Some(index) = existing.iter().position(|item| item.file == file) else {
+        return Ok(None);
+    };
+    let tags = check_tags(tags)?;
+    let mut item = existing[index].clone();
+    item.tags = tags;
+    existing[index] = item.clone();
+    save(store, &existing).map_err(Error::Io)?;
+    Ok(Some(item))
 }
 
 /// 删一张。文件与清单行一起删；删完这个名字没有图了，名字自然消失。
@@ -244,6 +316,31 @@ fn check_name(name: &str) -> Result<String, Error> {
         return Err(Error::Name("名字里不能有控制字符"));
     }
     Ok(trimmed.to_string())
+}
+
+/// 标签的规范形：去首尾空白、丢掉空项、去重并保持输入顺序；最多 `MAX_TAGS`
+/// 个，每个 ≤`MAX_TAG_CHARS` 字，且不能带控制字符。
+fn check_tags(tags: &[String]) -> Result<Vec<String>, Error> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().any(char::is_control) {
+            return Err(Error::Tag("标签里不能有控制字符"));
+        }
+        if tag.chars().count() > MAX_TAG_CHARS {
+            return Err(Error::Tag("每个标签最多 8 个字"));
+        }
+        if !out.iter().any(|seen| seen == tag) {
+            out.push(tag.to_string());
+        }
+    }
+    if out.len() > MAX_TAGS {
+        return Err(Error::Tag("标签最多 4 个"));
+    }
+    Ok(out)
 }
 
 fn file_for(sha256: &str, ext: &str) -> String {
@@ -378,5 +475,165 @@ mod tests {
         assert!(!remove(&store, "nope.png").expect("remove"));
         assert!(read(&store, "nope.png").is_none());
         assert!(read(&store, "../../etc/passwd").is_none());
+    }
+
+    fn png(label: &str) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(label.as_bytes());
+        bytes
+    }
+
+    fn tags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|tag| (*tag).to_string()).collect()
+    }
+
+    #[test]
+    fn tag_rules_trim_dedupe_reject_and_bound() {
+        assert_eq!(
+            check_tags(&tags(&[" 开心 ", "开心", "", "猫猫"])).expect("合法标签"),
+            tags(&["开心", "猫猫"])
+        );
+        assert!(check_tags(&[]).expect("空标签").is_empty());
+        assert!(matches!(
+            check_tags(&tags(&["一二三四五六七八九"])),
+            Err(Error::Tag(_))
+        ));
+        assert!(matches!(check_tags(&tags(&["a\u{7}"])), Err(Error::Tag(_))));
+        assert!(matches!(
+            check_tags(&tags(&["一", "二", "三", "四", "五"])),
+            Err(Error::Tag(_))
+        ));
+    }
+
+    #[test]
+    fn a_legacy_manifest_row_without_tags_still_loads() {
+        let item: Item = serde_json::from_str(
+            r#"{"name":"旧图","file":"abc.png","bytes":1,"sha256":"abc","at":1}"#,
+        )
+        .expect("旧清单");
+        assert!(item.tags.is_empty());
+    }
+
+    #[test]
+    fn tags_round_trip_and_a_reupload_can_update_them() {
+        let _guard = store();
+        let store = store_handle();
+        let bytes = png("tags-round-trip");
+        let first =
+            add_with_tags(&store, "标签往返", &tags(&["开心", "猫猫"]), &bytes).expect("存图");
+        assert_eq!(first.tags, tags(&["开心", "猫猫"]));
+        assert_eq!(
+            items(&store)
+                .into_iter()
+                .find(|item| item.file == first.file)
+                .expect("清单行")
+                .tags,
+            tags(&["开心", "猫猫"])
+        );
+        // 同名同内容再传一次：带了标签就更新，没带就保持原标签。
+        let updated = add_with_tags(&store, "标签往返", &tags(&["鼓励"]), &bytes).expect("重传");
+        assert_eq!(updated.file, first.file);
+        assert_eq!(updated.tags, tags(&["鼓励"]));
+        let kept = add(&store, "标签往返", &bytes).expect("空标签重传");
+        assert_eq!(kept.tags, tags(&["鼓励"]));
+        remove(&store, &first.file).expect("清理");
+    }
+
+    #[test]
+    fn set_tags_edits_one_row_and_unknown_files_are_none() {
+        let _guard = store();
+        let store = store_handle();
+        let item = add(&store, "改标签", &png("tags-edit")).expect("存图");
+        let updated = set_tags(&store, &item.file, &tags(&["鼓励", "鼓励", " 猫猫 "]))
+            .expect("改标签")
+            .expect("存在");
+        assert_eq!(updated.tags, tags(&["鼓励", "猫猫"]));
+        assert_eq!(
+            by_key(&store, "鼓励").map(|found| found.file),
+            Some(item.file.clone())
+        );
+        assert!(set_tags(&store, "nope.png", &tags(&["x"]))
+            .expect("未知文件")
+            .is_none());
+        assert!(matches!(
+            set_tags(&store, &item.file, &tags(&["一二三四五六七八九"])),
+            Err(Error::Tag(_))
+        ));
+        // 清空标签是合法的。
+        let cleared = set_tags(&store, &item.file, &[])
+            .expect("清空")
+            .expect("存在");
+        assert!(cleared.tags.is_empty());
+        remove(&store, &item.file).expect("清理");
+    }
+
+    #[test]
+    fn by_key_prefers_names_then_rotates_tags() {
+        let _guard = store();
+        let store = store_handle();
+        let named = add(&store, "键名", &png("by-key-name")).expect("名字图");
+        let tagged_a =
+            add_with_tags(&store, "标签图甲", &tags(&["键标签"]), &png("by-key-a")).expect("甲");
+        let tagged_b =
+            add_with_tags(&store, "标签图乙", &tags(&["键标签"]), &png("by-key-b")).expect("乙");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(by_key(&store, "键标签").expect("标签命中").file);
+        }
+        assert!(
+            seen.contains(&tagged_a.file) && seen.contains(&tagged_b.file),
+            "{seen:?}"
+        );
+        // 名字优先于标签，未知键返回 None。
+        assert_eq!(
+            by_key(&store, "键名").map(|item| item.file),
+            Some(named.file.clone())
+        );
+        assert!(by_key(&store, "不存在的键").is_none());
+        for item in [named, tagged_a, tagged_b] {
+            remove(&store, &item.file).expect("清理");
+        }
+    }
+
+    #[test]
+    fn by_key_rotates_items_that_share_a_name() {
+        let _guard = store();
+        let store = store_handle();
+        let a = add(&store, "键轮换", &png("by-key-rot-a")).expect("甲");
+        let b = add(&store, "键轮换", &png("by-key-rot-b")).expect("乙");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(by_key(&store, "键轮换").expect("命中").file);
+        }
+        assert!(seen.contains(&a.file) && seen.contains(&b.file), "{seen:?}");
+        remove(&store, &a.file).expect("清理");
+        remove(&store, &b.file).expect("清理");
+    }
+
+    #[test]
+    fn names_lists_names_and_tags_in_manifest_order_without_duplicates() {
+        let _guard = store();
+        let store = store_handle();
+        let item = add_with_tags(
+            &store,
+            "顺序名",
+            &tags(&["顺序标签", "顺序名"]),
+            &png("names-order"),
+        )
+        .expect("存图");
+        let names = names(&store);
+        assert!(names.len() <= PROMPT_NAMES);
+        let name_pos = names
+            .iter()
+            .position(|token| token == "顺序名")
+            .expect("名字");
+        let tag_pos = names
+            .iter()
+            .position(|token| token == "顺序标签")
+            .expect("标签");
+        assert!(name_pos < tag_pos);
+        assert_eq!(names.iter().filter(|token| *token == "顺序名").count(), 1);
+        assert_eq!(keys(&store), names);
+        remove(&store, &item.file).expect("清理");
     }
 }

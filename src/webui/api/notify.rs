@@ -176,6 +176,13 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         .iter()
         .map(|entry| (entry.local_id, entry.display()))
         .collect();
+    let live_groups: Vec<(String, u32, String)> = settings
+        .groups
+        .groups
+        .iter()
+        .filter(|entry| !entry.openid.is_empty())
+        .map(|entry| (entry.openid.clone(), entry.local_id, entry.display()))
+        .collect();
     let (search_key, _) = crate::notify::store::load_llm_search_key(store).unwrap_or_default();
     let (decide_key, _) = crate::notify::store::load_llm_decide_key(store).unwrap_or_default();
     view["llm"] = json!({
@@ -187,6 +194,11 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "comment_live": llm_config.comment_live,
         "stickers": llm_api::stickers_view(store),
+        "participation": llm_api::participation_view(
+            crate::app_state::AppState::current().notify_book(),
+            &live_groups,
+            crate::storage::now(),
+        ),
     });
     Ok(view)
 }

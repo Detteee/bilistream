@@ -5,6 +5,7 @@ use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::{broadcast, Notify};
 
 use crate::cluster::ClusterState;
+use crate::notify::worker::participation::ParticipationBook;
 use crate::webui::state::StatusData;
 
 const LOG_CAPACITY: usize = 500;
@@ -33,6 +34,10 @@ struct Inner {
     cluster_monitoring_changed: Notify,
     cluster_node_mode_apply: tokio::sync::Mutex<()>,
     cluster_switch: tokio::sync::Mutex<()>,
+    /// The live group-assistant book, installed by the running worker. The
+    /// panel reads mute deadlines, recent decisions and counters from it; the
+    /// default `None` keeps every Web UI test and a headless process honest.
+    notify_book: RwLock<Option<Arc<Mutex<ParticipationBook>>>>,
 }
 
 impl AppState {
@@ -47,8 +52,28 @@ impl AppState {
                 cluster_monitoring_changed: Notify::new(),
                 cluster_node_mode_apply: tokio::sync::Mutex::new(()),
                 cluster_switch: tokio::sync::Mutex::new(()),
+                notify_book: RwLock::new(None),
             }),
         }
+    }
+
+    /// Publish the running worker's social book to the panel. Called once per
+    /// `Worker::new`; a later worker (a restart in the same process) wins.
+    pub(crate) fn set_notify_book(&self, book: Arc<Mutex<ParticipationBook>>) {
+        *self
+            .inner
+            .notify_book
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(book);
+    }
+
+    /// The book the panel should read, if this process has a notify worker.
+    pub(crate) fn notify_book(&self) -> Option<Arc<Mutex<ParticipationBook>>> {
+        self.inner
+            .notify_book
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn process_inner() -> &'static Inner {

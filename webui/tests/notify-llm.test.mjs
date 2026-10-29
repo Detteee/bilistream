@@ -17,6 +17,8 @@ const {
   LLM_MAX_PROVIDERS,
   LLM_PRESETS,
   NEW_PROVIDER_ID,
+  STICKER_MAX_TAG_CHARS,
+  STICKER_MAX_TAGS,
   addModelEffort,
   assistantUpdate,
   bindCards,
@@ -37,10 +39,13 @@ const {
   modelCatalogErrorMessage,
   modelsMeta,
   normalizeMemberProfiles,
+  normalizeParticipation,
+  normalizeStickers,
   notifyLlmUpdate,
   normalizeProvider,
   parseModelCatalog,
   parsePins,
+  parseStickerTags,
   personaCopyDraft,
   personaErrorMessage,
   personaSaveBody,
@@ -62,6 +67,10 @@ const {
   removeModelEffort,
   renderLlmInto,
   renderModelPicker,
+  stickerErrorMessage,
+  stickerTagsPath,
+  stickerTagsProblem,
+  stickerUploadPath,
   validateLlmPatch,
   validateProviders,
 } = await import('../src/js/notify-llm.js');
@@ -86,6 +95,12 @@ const IDS = [
   'notify-llm-picker-search', 'notify-llm-picker-all', 'notify-llm-picker-count',
   'notify-llm-picker-list', 'notify-llm-picker-error', 'notify-llm-picker-cancel',
   'notify-llm-picker-add',
+  'notify-llm-sticker-groups', 'notify-llm-sticker-count', 'notify-llm-sticker-empty',
+  'notify-llm-sticker-upload', 'notify-llm-sticker-name', 'notify-llm-sticker-tags',
+  'notify-llm-sticker-file', 'notify-llm-sticker-add', 'notify-llm-sticker-error',
+  'notify-llm-participation-groups', 'notify-llm-participation-count',
+  'notify-llm-participation-empty', 'notify-llm-participation-decisions',
+  'notify-llm-participation-error',
 ];
 
 class FakeElement {
@@ -715,6 +730,55 @@ test('接话模型下拉按提供商展开，保留目录外的已选值', () =>
   assert.equal(els.model.value, 'gone-model');
 });
 
+test('接话状态渲染静音、指标与最近的决策', () => {
+  const participation = {
+    available: true,
+    now: 1000,
+    groups: [{
+      local_id: 1,
+      label: '甲群',
+      muted_until: 1200,
+      messages: 10,
+      replies: 2,
+      continues: 1,
+      judged: 3,
+      judged_passed: 2,
+      replies_per_100: 20,
+      continue_share: 0.5,
+      judge_pass_rate: 2 / 3,
+    }],
+    decisions: [{
+      local_id: 1,
+      label: '甲群',
+      at: 900,
+      trigger: 'judged',
+      judged: true,
+      probability: 800,
+      intent: 'asking_the_bot',
+      outcome: 'sent',
+      outcome_label: '已发送',
+    }],
+  };
+  const normalized = normalizeParticipation(participation);
+  assert.equal(normalized.available, true);
+  assert.equal(normalized.groups[0].muted_until, 1200);
+  assert.equal(normalized.decisions[0].probability, 800);
+
+  const data = notifyData({});
+  data.llm = { participation };
+  const { els } = render(data);
+  assert.equal(els.participationCount.textContent, '1 个群 · 1 条决策');
+  assert.equal(findByClass(els.participationGroups, 'notify-llm-participation-group').length, 1);
+  const groups = findByClass(els.participationGroups, 'notify-llm-participation-group');
+  assert.match(groups[0].textContent, /甲群/);
+  assert.match(groups[0].textContent, /静音到/);
+  assert.match(groups[0].textContent, /回复 2（20\.0\/百条）/);
+  assert.equal(findByClass(els.participationGroups, 'notify-llm-participation-unmute').length, 1);
+  assert.match(els.participationDecisions.textContent, /甲群/);
+  assert.match(els.participationDecisions.textContent, /已发送/);
+  assert.match(els.participationDecisions.textContent, /判定 80%/);
+});
+
 test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
   const memory = [
     { local_id: 2, group: 'B 群', text: '旧', at: 10, importance: 5, expires_at: 900 },
@@ -996,4 +1060,96 @@ test('群助手三页签与底部保存条：工作区可切换，保存入口�
   assert.ok(html.indexOf('id="notify-test-btn"') > dock);
   assert.ok(html.indexOf('id="notify-llm-save-config"') > dock);
   assert.match(html, /「即时生效」直接提交/);
+});
+
+test('表情包标签纯函数：分隔、去重、上限与上传 query', async () => {
+  const { stickerDeletePath, stickerPreviewPath } = await import('../src/js/notify-llm.js');
+
+  assert.deepEqual(parseStickerTags(' 开心、猫猫, 无语，鼓励 '), ['开心', '猫猫', '无语', '鼓励']);
+  assert.deepEqual(parseStickerTags(['开心', ' 开心 ', '', '猫猫']), ['开心', '猫猫']);
+  assert.deepEqual(parseStickerTags(''), []);
+  assert.deepEqual(parseStickerTags(undefined), []);
+
+  assert.equal(stickerTagsProblem([]), '');
+  assert.equal(stickerTagsProblem(['开心', '猫猫']), '');
+  assert.match(
+    stickerTagsProblem(Array.from({ length: STICKER_MAX_TAGS + 1 }, (_, i) => `标签${i}`)),
+    /最多/,
+  );
+  assert.match(stickerTagsProblem(['字'.repeat(STICKER_MAX_TAG_CHARS + 1)]), /最多/);
+  assert.match(stickerTagsProblem(['开心\u0007']), /控制字符/);
+
+  const items = normalizeStickers({
+    items: [
+      { name: ' 开心 ', file: ' a.png ', bytes: 10, at: 2, tags: [' 猫猫 ', '猫猫', '', '鼓励'] },
+      { name: '无语', file: 'b.png', tags: Array.from({ length: STICKER_MAX_TAGS + 2 }, (_, i) => `t${i}`) },
+      { name: '', file: 'c.png' },
+    ],
+  });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].name, '开心');
+  assert.equal(items[0].file, 'a.png');
+  assert.deepEqual(items[0].tags, ['猫猫', '鼓励']);
+  assert.deepEqual(items[1].tags, ['t0', 't1', 't2', 't3'], '多余标签在客户端截断');
+
+  assert.equal(
+    stickerUploadPath(' 开心 ', ['猫猫', '无语']),
+    '/api/notify/llm/stickers?name=%E5%BC%80%E5%BF%83&tags=%E7%8C%AB%E7%8C%AB%2C%E6%97%A0%E8%AF%AD',
+  );
+  assert.equal(stickerUploadPath('开心'), '/api/notify/llm/stickers?name=%E5%BC%80%E5%BF%83');
+  assert.equal(stickerTagsPath(), '/api/notify/llm/stickers/tags');
+  assert.equal(stickerPreviewPath('a b.png'), '/api/notify/llm/stickers/a%20b.png');
+  assert.equal(stickerDeletePath('a b.png'), '/api/notify/llm/stickers/a%20b.png');
+  assert.match(
+    stickerErrorMessage({ body: { data: { code: 'invalid_tag' } } }),
+    /标签/,
+  );
+});
+
+test('表情包卡片：tile 显示标签，改标签按钮把当前值交给回调', async () => {
+  const doc = makeDocument();
+  const els = llmElements(doc);
+  const calls = [];
+  const screen = bindCards(createCardsState(), {
+    editStickerTags: (file, name, tags) => calls.push([file, name, tags]),
+  });
+  screen.renderStickersInto(
+    doc,
+    els,
+    [
+      { name: '开心', file: 'a.png', bytes: 10, at: 1, tags: ['猫猫', '鼓励'] },
+      { name: '无语', file: 'b.png', bytes: 10, at: 2, tags: [] },
+    ],
+    false,
+  );
+
+  const groups = findByClass(els.stickerGroups, 'notify-llm-sticker-group');
+  assert.equal(groups.length, 2);
+  assert.equal(els.stickerCount.textContent, '2 个名字 · 2 张');
+  assert.equal(els.stickerEmpty.hidden, true);
+
+  const badges = findByClass(els.stickerGroups, 'notify-llm-sticker-tag');
+  assert.deepEqual(badges.map(badge => badge.textContent), ['猫猫', '鼓励']);
+  assert.equal(badges[0].getAttribute('data-tag'), '猫猫');
+
+  const edits = findByClass(els.stickerGroups, 'notify-llm-sticker-edit-tags');
+  assert.equal(edits.length, 2);
+  assert.equal(edits[0].getAttribute('data-file'), 'a.png');
+  edits[0].listeners.get('click')();
+  assert.deepEqual(calls, [['a.png', '开心', ['猫猫', '鼓励']]]);
+
+  // 第二张没有标签：徽标区隐藏，但改标签按钮仍在，回调拿到空表。
+  const tiles = findByClass(els.stickerGroups, 'notify-llm-sticker-tile');
+  const emptyTags = findByClass(tiles[1], 'notify-llm-sticker-tags')[0];
+  assert.equal(emptyTags.hidden, true);
+  edits[1].listeners.get('click')();
+  assert.deepEqual(calls[1], ['b.png', '无语', []]);
+});
+
+test('表情包表单：有标签输入框，说明模型可以按标签要图', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="notify-llm-sticker-tags"/);
+  assert.match(html, /\[\[sticker:名字\]\]/);
+  assert.match(html, /\[\[sticker:标签\]\]/);
+  assert.match(html, /每张最多 4 个标签/);
 });

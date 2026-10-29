@@ -21,6 +21,7 @@ export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
 export const LLM_DECIDE_PATH = '/api/notify/llm/decide';
+export const LLM_UNMUTE_PATH = '/api/notify/llm/unmute';
 export const LLM_DECIDE_TEST_PATH = '/api/notify/llm/decide/test';
 /** §the judge speaks either TypeSafe's typed object or plain chat completions. */
 export const LLM_DECIDE_STYLES = [
@@ -292,9 +293,15 @@ export const IDS = {
   stickerEmpty: 'notify-llm-sticker-empty',
   stickerUpload: 'notify-llm-sticker-upload',
   stickerName: 'notify-llm-sticker-name',
+  stickerTags: 'notify-llm-sticker-tags',
   stickerFile: 'notify-llm-sticker-file',
   stickerAdd: 'notify-llm-sticker-add',
   stickerError: 'notify-llm-sticker-error',
+  participationGroups: 'notify-llm-participation-groups',
+  participationCount: 'notify-llm-participation-count',
+  participationEmpty: 'notify-llm-participation-empty',
+  participationDecisions: 'notify-llm-participation-decisions',
+  participationError: 'notify-llm-participation-error',
   personaDefault: 'notify-llm-persona-default',
   personaList: 'notify-llm-persona-list',
   personaCount: 'notify-llm-persona-count',
@@ -517,6 +524,45 @@ export function modelsMeta(provider) {
   return preset && sameModels(preset.models, p.models) ? '预设默认' : '已自定义';
 }
 
+export function normalizeParticipation(value) {
+  const raw = value && typeof value === 'object' ? value : {};
+  const groups = (Array.isArray(raw.groups) ? raw.groups : []).flatMap(item => {
+    const row = item && typeof item === 'object' ? item : {};
+    const localId = intOr(row.local_id, null);
+    if (localId === null) return [];
+    return [{
+      local_id: localId,
+      label: String(row.label ?? ''),
+      muted_until: intOr(row.muted_until, 0),
+      messages: intOr(row.messages, 0),
+      replies: intOr(row.replies, 0),
+      continues: intOr(row.continues, 0),
+      judged: intOr(row.judged, 0),
+      judged_passed: intOr(row.judged_passed, 0),
+      replies_per_100: Number(row.replies_per_100) || 0,
+      continue_share: Number(row.continue_share) || 0,
+      judge_pass_rate: Number(row.judge_pass_rate) || 0,
+    }];
+  });
+  const decisions = (Array.isArray(raw.decisions) ? raw.decisions : []).flatMap(item => {
+    const row = item && typeof item === 'object' ? item : {};
+    const localId = intOr(row.local_id, null);
+    if (localId === null) return [];
+    return [{
+      local_id: localId,
+      label: String(row.label ?? ''),
+      at: intOr(row.at, 0),
+      trigger: row.trigger ? String(row.trigger) : '',
+      judged: row.judged === true,
+      probability: row.probability === null || row.probability === undefined ? null : intOr(row.probability, null),
+      intent: row.intent ? String(row.intent) : '',
+      outcome: String(row.outcome ?? ''),
+      outcome_label: String(row.outcome_label ?? row.outcome ?? ''),
+    }];
+  });
+  return { available: raw.available === true, now: intOr(raw.now, 0), groups, decisions };
+}
+
 export function normalizeMemory(memory) {
   if (!Array.isArray(memory)) return [];
   return memory.flatMap(item => {
@@ -604,6 +650,7 @@ export function llmView(data) {
     memory: normalizeMemory(root.llm?.memory),
     memberProfiles: normalizeMemberProfiles(root.llm?.members),
     stickerItems: normalizeStickers(root.llm?.stickers),
+    participation: normalizeParticipation(root.llm?.participation),
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
@@ -1260,9 +1307,38 @@ export function memberDeletePath(localId, key) {
 
 // ---------- 表情包：纯函数 ----------
 
-// GET 的 llm.stickers 形如 { items: [{ name, file, bytes, at }] }。
+// GET 的 llm.stickers 形如 { items: [{ name, file, bytes, at, tags }] }。
 // file 是不透明句柄，只用于拼预览 / 删除 URL；空名字或空句柄直接丢掉。
-function normalizeStickers(stickers) {
+// 标签是额外的检索词，模型也能用 [[sticker:标签]] 要图。
+export const STICKER_MAX_TAGS = 4;
+export const STICKER_MAX_TAG_CHARS = 8;
+
+// 输入框 / 接口里的标签：中英文逗号、顿号、空白都算分隔符；去空、去重、保序。
+export function parseStickerTags(raw) {
+  const parts = Array.isArray(raw) ? raw : String(raw ?? '').split(/[,，、\s]+/);
+  const out = [];
+  for (const part of parts) {
+    const tag = String(part ?? '').trim();
+    if (!tag || out.includes(tag)) continue;
+    out.push(tag);
+  }
+  return out;
+}
+
+// 空串表示合法；否则返回可直接展示的中文提示（服务端仍会再校验一遍）。
+export function stickerTagsProblem(tags) {
+  const list = Array.isArray(tags) ? tags : parseStickerTags(tags);
+  if (list.length > STICKER_MAX_TAGS) return `标签最多 ${STICKER_MAX_TAGS} 个。`;
+  if (list.some(tag => Array.from(String(tag)).length > STICKER_MAX_TAG_CHARS)) {
+    return `每个标签最多 ${STICKER_MAX_TAG_CHARS} 个字。`;
+  }
+  if (list.some(tag => /[\u0000-\u001f\u007f]/.test(String(tag)))) {
+    return '标签里不能有控制字符。';
+  }
+  return '';
+}
+
+export function normalizeStickers(stickers) {
   const items = Array.isArray(stickers)
     ? stickers
     : (Array.isArray(stickers?.items) ? stickers.items : []);
@@ -1276,6 +1352,7 @@ function normalizeStickers(stickers) {
       file,
       bytes: intOr(raw.bytes, 0),
       at: intOr(raw.at, 0),
+      tags: parseStickerTags(raw.tags).slice(0, STICKER_MAX_TAGS),
     }];
   });
 }
@@ -1290,8 +1367,15 @@ export function stickerGroups(items) {
   return [...groups.entries()].map(([name, list]) => ({ name, items: list }));
 }
 
-export function stickerUploadPath(name) {
-  return `/api/notify/llm/stickers?name=${encodeURIComponent(String(name ?? '').trim())}`;
+export function stickerUploadPath(name, tags = []) {
+  const base = `/api/notify/llm/stickers?name=${encodeURIComponent(String(name ?? '').trim())}`;
+  const list = parseStickerTags(tags);
+  return list.length ? `${base}&tags=${encodeURIComponent(list.join(','))}` : base;
+}
+
+// 手改标签走 PUT，资源是固定子路径，不会和 {file} 预览路径撞车。
+export function stickerTagsPath() {
+  return '/api/notify/llm/stickers/tags';
 }
 
 export function stickerPreviewPath(file) {
@@ -1309,6 +1393,7 @@ const STICKER_ERROR_MESSAGES = {
   gallery_full: '图库最多 50 张，先删掉几张再传。',
   gallery_total: '图库总量不能超过 20 MiB，先删掉几张再传。',
   invalid_name: '名字要 1–12 个字，且不能带控制字符。',
+  invalid_tag: `标签最多 ${STICKER_MAX_TAGS} 个，每个最多 ${STICKER_MAX_TAG_CHARS} 个字，且不能带控制字符。`,
 };
 
 export function stickerErrorMessage(error) {

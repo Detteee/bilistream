@@ -41,7 +41,7 @@ mod caption;
 mod commands_io;
 mod deliver;
 mod events;
-mod participation;
+pub(crate) mod participation;
 
 mod supervisor;
 

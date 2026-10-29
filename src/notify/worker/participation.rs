@@ -44,6 +44,8 @@ const DENSITY_MAX: usize = 3;
 pub(super) const JUDGED_WINDOW_SECS: u64 = 300;
 /// At most this many judged replies inside the window.
 pub(super) const JUDGED_MAX: usize = 2;
+/// How many recent decisions the panel can see.
+pub(crate) const DECISION_RING: usize = 20;
 
 /// Attention a reply costs, and the fatigue it leaves behind.
 const ATTENTION_PAY: f32 = 0.15;
@@ -67,7 +69,7 @@ const STOP_PHRASES: [&str; 9] = [
 
 /// What opened the door for one group line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Signal {
+pub(crate) enum Signal {
     /// Someone `@`-ed the bot: the body contains the app mention.
     Addressed,
     /// The message quotes something the bot said.
@@ -115,7 +117,7 @@ impl Signal {
 
 /// The result of observing one message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Entry {
+pub(crate) enum Entry {
     /// The line was recorded and may be considered.
     Proceed,
     /// The group asked the assistant to stop (or it still is muted).
@@ -217,6 +219,69 @@ impl Attention {
 }
 
 /// Everything the book knows about one group.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GroupMetrics {
+    pub(crate) messages: u64,
+    pub(crate) replies: u64,
+    pub(crate) continues: u64,
+    pub(crate) judged: u64,
+    pub(crate) judged_passed: u64,
+}
+
+/// One line for the panel's recent-decisions list. It is updated in place as
+/// a message moves from "planned" to "judged" to "sent/dropped".
+#[derive(Clone, Debug)]
+pub(crate) struct Decision {
+    pub(crate) group: String,
+    pub(crate) msg_id: String,
+    pub(crate) at: u64,
+    pub(crate) trigger: Option<Trigger>,
+    pub(crate) judged: bool,
+    pub(crate) probability: Option<u32>,
+    pub(crate) intent: Option<String>,
+    pub(crate) outcome: DecisionOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecisionOutcome {
+    Pending,
+    Sent,
+    Dropped(&'static str),
+}
+
+impl DecisionOutcome {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sent => "sent",
+            Self::Dropped(reason) => reason,
+        }
+    }
+}
+
+impl Decision {
+    pub(crate) fn label(&self) -> &'static str {
+        match self.outcome {
+            DecisionOutcome::Pending => "等待中",
+            DecisionOutcome::Sent => "已发送",
+            DecisionOutcome::Dropped(reason) => reason,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GroupView {
+    pub(crate) group: String,
+    pub(crate) mute_until: u64,
+    pub(crate) metrics: GroupMetrics,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BookView {
+    pub(crate) groups: Vec<GroupView>,
+    pub(crate) decisions: Vec<Decision>,
+}
+
 #[derive(Debug)]
 pub(super) struct GroupState {
     log: RoomLog,
@@ -227,6 +292,7 @@ pub(super) struct GroupState {
     last_reply_at: Option<u64>,
     density: VecDeque<u64>,
     judged: VecDeque<u64>,
+    metrics: GroupMetrics,
 }
 
 impl GroupState {
@@ -240,6 +306,7 @@ impl GroupState {
             last_reply_at: None,
             density: VecDeque::new(),
             judged: VecDeque::new(),
+            metrics: GroupMetrics::default(),
         }
     }
 }
@@ -252,12 +319,13 @@ impl GroupState {
 #[derive(Debug, Default)]
 pub(crate) struct ParticipationBook {
     groups: HashMap<String, GroupState>,
+    decisions: VecDeque<Decision>,
 }
 
 impl ParticipationBook {
     /// Observe one message addressed to or seen by the assistant, and say
     /// whether the group is taking part at all.
-    pub(super) fn entry(
+    pub(crate) fn entry(
         &mut self,
         group: &str,
         now: u64,
@@ -286,6 +354,9 @@ impl ParticipationBook {
         // mute counts normally.
         let already_muted = muted_until(state, now).is_some();
         let inserted = state.log.push(line);
+        if inserted {
+            state.metrics.messages = state.metrics.messages.saturating_add(1);
+        }
         if inserted && !already_muted {
             if sticker {
                 if signal.addressed() {
@@ -323,6 +394,23 @@ impl ParticipationBook {
             },
             None => Entry::Proceed,
         }
+    }
+
+    /// The bot posted an automated go-live notice. It enters the transcript
+    /// (so memory recall and the judge can see what the group was told) but it
+    /// is not a reply: no density, no attention, no judged count, no streak.
+    pub(super) fn note_notice(
+        &mut self,
+        group: &str,
+        now: u64,
+        text: impl Into<String>,
+        msg_id: impl Into<String>,
+    ) {
+        let state = self
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(now));
+        state.log.push(LogLine::notice(now, text, msg_id));
     }
 
     /// Another bot spoke in the group: it belongs in the transcript the judge
@@ -458,6 +546,10 @@ impl ParticipationBook {
         } else {
             state.unasked_streak = 0;
         }
+        state.metrics.replies = state.metrics.replies.saturating_add(1);
+        if matches!(trigger, Trigger::Continue) {
+            state.metrics.continues = state.metrics.continues.saturating_add(1);
+        }
         if matches!(trigger, Trigger::Judged) {
             state.judged.push_back(now);
         }
@@ -465,21 +557,102 @@ impl ParticipationBook {
         prune(&mut state.judged, now, JUDGED_WINDOW_SECS);
     }
 
-    /// The second the group is muted until, while the mute is still open.
+    /// The raw mute deadline, for the tests that drive expiry explicitly.
     #[cfg(test)]
-    pub(super) fn mute_until(&self, group: &str) -> Option<u64> {
+    pub(crate) fn mute_until(&self, group: &str) -> Option<u64> {
         self.groups
             .get(group)
             .map(|state| state.mute_until)
-            .filter(|until| *until != 0)
+            .filter(|until| *until > 0)
     }
 
-    /// Drop a mute early (tests today, the WebUI later).
-    #[cfg(test)]
-    pub(super) fn unmute(&mut self, group: &str) {
+    /// Drop a mute early from the panel.
+    pub(crate) fn unmute(&mut self, group: &str) {
         if let Some(state) = self.groups.get_mut(group) {
             state.mute_until = 0;
         }
+    }
+
+    /// Record one candidate line. Repeated calls for the same group+message
+    /// update the same row, so a message that is first planned, then judged,
+    /// then sent appears once.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_decision(
+        &mut self,
+        group: &str,
+        now: u64,
+        msg_id: &str,
+        trigger: Option<Trigger>,
+        judged: bool,
+        probability: Option<u32>,
+        intent: Option<&str>,
+        outcome: DecisionOutcome,
+    ) {
+        if let Some(row) = self
+            .decisions
+            .iter_mut()
+            .find(|row| row.group == group && row.msg_id == msg_id)
+        {
+            row.at = now;
+            if trigger.is_some() {
+                row.trigger = trigger;
+            }
+            row.judged |= judged;
+            if probability.is_some() {
+                row.probability = probability;
+            }
+            if intent.is_some() {
+                row.intent = intent.map(str::to_string);
+            }
+            row.outcome = outcome;
+            return;
+        }
+        self.decisions.push_back(Decision {
+            group: group.to_string(),
+            msg_id: msg_id.to_string(),
+            at: now,
+            trigger,
+            judged,
+            probability,
+            intent: intent.map(str::to_string),
+            outcome,
+        });
+        while self.decisions.len() > DECISION_RING {
+            self.decisions.pop_front();
+        }
+    }
+
+    pub(crate) fn note_judge_started(&mut self, group: &str) {
+        let state = self.groups.get_mut(group);
+        if let Some(state) = state {
+            state.metrics.judged = state.metrics.judged.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn note_judge_passed(&mut self, group: &str) {
+        if let Some(state) = self.groups.get_mut(group) {
+            state.metrics.judged_passed = state.metrics.judged_passed.saturating_add(1);
+        }
+    }
+
+    /// What the panel reads: mute deadlines, per-group counters and the last
+    /// decisions. Unknown groups simply do not appear.
+    pub(crate) fn snapshot(&self, now: u64) -> BookView {
+        let groups = self
+            .groups
+            .iter()
+            .map(|(group, state)| GroupView {
+                group: group.clone(),
+                mute_until: if state.mute_until > now {
+                    state.mute_until
+                } else {
+                    0
+                },
+                metrics: state.metrics,
+            })
+            .collect();
+        let decisions = self.decisions.iter().rev().cloned().collect();
+        BookView { groups, decisions }
     }
 
     /// The judge input for one group, whether or not the group is known.
@@ -557,7 +730,7 @@ fn continue_ready(state: &GroupState, now: u64, line: &LogLine, signal: Signal) 
         && state
             .log
             .penultimate()
-            .is_some_and(|before| before.speaker == Speaker::Bot)
+            .is_some_and(|before| before.speaker == Speaker::Bot && !before.notice)
         && state
             .last_reply_at
             .is_some_and(|at| now.saturating_sub(at) <= CONTINUE_SECS)
@@ -572,7 +745,7 @@ fn snapshot(state: &GroupState, now: u64) -> JudgeSnapshot {
     let ours = state
         .log
         .lines()
-        .filter(|line| line.speaker == Speaker::Bot)
+        .filter(|line| line.speaker == Speaker::Bot && !line.notice)
         .last();
     let (ours, ours_age_secs) = match ours {
         Some(line) => (Some(line.text.clone()), Some(now.saturating_sub(line.at))),
@@ -776,6 +949,62 @@ mod tests {
     }
 
     #[test]
+    fn the_panel_snapshot_counts_only_real_sends_and_keeps_the_last_decisions() {
+        let mut book = ParticipationBook::default();
+        book.entry(
+            GROUP,
+            1_000,
+            member(1_000, "在吗", "m-1"),
+            Signal::Addressed,
+        );
+        book.note_decision(
+            GROUP,
+            1_001,
+            "m-1",
+            Some(Trigger::Mention),
+            false,
+            None,
+            None,
+            DecisionOutcome::Pending,
+        );
+        book.note_sent(GROUP, 1_001, Trigger::Mention, "在的");
+        book.note_decision(
+            GROUP,
+            1_001,
+            "m-1",
+            Some(Trigger::Mention),
+            false,
+            None,
+            None,
+            DecisionOutcome::Sent,
+        );
+        book.note_decision(
+            GROUP,
+            1_002,
+            "m-2",
+            None,
+            true,
+            Some(900),
+            Some("smalltalk"),
+            DecisionOutcome::Dropped("judge_no"),
+        );
+
+        book.note_judge_started(GROUP);
+        let view = book.snapshot(1_002);
+        assert_eq!(view.groups.len(), 1);
+        assert_eq!(view.groups[0].metrics.messages, 1);
+        assert_eq!(view.groups[0].metrics.replies, 1);
+        assert_eq!(view.groups[0].metrics.judged, 1);
+        assert_eq!(view.groups[0].metrics.judged_passed, 0);
+        assert_eq!(view.decisions.len(), 2);
+        assert_eq!(
+            view.decisions[0].outcome,
+            DecisionOutcome::Dropped("judge_no")
+        );
+        assert_eq!(view.decisions[1].outcome, DecisionOutcome::Sent);
+    }
+
+    #[test]
     fn unmute_clears_a_mute() {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, 1_000, member(1_000, "闭嘴", "m1"), Signal::Addressed);
@@ -919,6 +1148,42 @@ mod tests {
         assert!(!is_continue(&book.plan(
             GROUP,
             1_010,
+            Signal::Skip,
+            true,
+            false
+        )));
+    }
+
+    #[test]
+    fn a_live_notice_joins_the_transcript_but_is_not_a_turn() {
+        let mut book = after_our_reply(1_000);
+        book.note_notice(
+            GROUP,
+            1_010,
+            "🟢 Kamito 开播了：今晚玩什么",
+            "live:kamito:2026-10-29T12:00:00Z",
+        );
+        // The notice is in the transcript the judge reads…
+        let snapshot = book.judge_snapshot(GROUP, 1_011);
+        assert!(
+            snapshot
+                .log
+                .iter()
+                .any(|line| line.notice && line.text.contains("Kamito")),
+            "{:?}",
+            snapshot.log
+        );
+        // …but it is not the bot's conversational turn, so a short line after
+        // it is not a Continue.
+        book.entry(
+            GROUP,
+            1_011,
+            member(1_011, "可爱", "m-notice"),
+            Signal::Skip,
+        );
+        assert!(!is_continue(&book.plan(
+            GROUP,
+            1_011,
             Signal::Skip,
             true,
             false

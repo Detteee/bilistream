@@ -3021,6 +3021,19 @@
                   </div>
                 </section>
 
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-participation-title">
+                  <h3 class="subsection-title" id="notify-llm-participation-title">
+                    <span>接话状态</span>
+                    <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
+                  </h3>
+                  <p class="settings-help-text">每群的静音截止、回复/百条、Continue 占比与判定通过率；最近 20 条决策会显示判定结果和预算原因。静音到期自动恢复，也可以点「恢复」立即解除。</p>
+                  <div class="notify-llm-participation-groups" id="notify-llm-participation-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-participation-empty">还没有接话记录。群助手收到消息并做出决定后，这里会出现每群的数字。</p>
+                  <h4 class="subsection-title notify-llm-decisions-title">最近决策</h4>
+                  <ol class="notify-llm-decisions" id="notify-llm-participation-decisions"></ol>
+                  <small class="settings-help-text is-invalid" id="notify-llm-participation-error" role="alert" hidden></small>
+                </section>
+
                 <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
                   <h3 class="subsection-title" id="notify-llm-member-title">
                     <span>成员档案</span>
@@ -3040,11 +3053,12 @@
                     <span class="notify-save-mode" data-mode="instant" title="上传和删除表情包会立即提交">即时生效</span>
                     <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个名字 · 0 张</span>
                   </h3>
-                  <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。模型只拿到名字，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>。</p>
+                  <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。每张最多 4 个标签（每个 ≤8 字），模型只拿到名字和标签，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>，也可以只写 <code class="notify-mono">[[sticker:标签]]</code>。</p>
                   <div class="notify-llm-sticker-groups" id="notify-llm-sticker-groups"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-sticker-empty">还没有表情包。</p>
                   <div class="notify-llm-sticker-upload" id="notify-llm-sticker-upload">
                     <input type="text" id="notify-llm-sticker-name" maxlength="12" placeholder="名字，≤12 字" autocomplete="off" spellcheck="false" aria-label="表情包名字">
+                    <input type="text" id="notify-llm-sticker-tags" placeholder="标签，用逗号分隔（≤4 个）" autocomplete="off" spellcheck="false" aria-label="表情包标签，最多 4 个">
                     <input type="file" id="notify-llm-sticker-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情包图片">
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-sticker-add">上传</button>
                   </div>

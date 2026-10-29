@@ -81,6 +81,10 @@ pub(crate) struct LogLine {
     pub(crate) stop: bool,
     /// The line carried a sticker or an emoji-only body.
     pub(crate) sticker: bool,
+    /// The line was an automated go-live notice, not something the bot said
+    /// in conversation. It belongs in the transcript (memory recall reads it),
+    /// but it must not count as the bot's previous turn for Continue.
+    pub(crate) notice: bool,
     /// The QQ message id, used to merge the `@` event and the ordinary group
     /// event for the same message.
     pub(crate) msg_id: String,
@@ -102,6 +106,7 @@ impl LogLine {
             addressed,
             stop: false,
             sticker,
+            notice: false,
             msg_id: msg_id.into(),
         }
     }
@@ -114,6 +119,23 @@ impl LogLine {
             addressed: false,
             stop: false,
             sticker: false,
+            notice: false,
+            msg_id: msg_id.into(),
+        }
+    }
+
+    /// A go-live notice this bot posted to the group. It is a bot line for the
+    /// transcript, but not a turn: nobody is expected to answer it, and it
+    /// must not become the "our last line" Continue looks for.
+    pub(crate) fn notice(at: u64, text: impl Into<String>, msg_id: impl Into<String>) -> Self {
+        Self {
+            at,
+            speaker: Speaker::Bot,
+            text: clamp_text(text.into()),
+            addressed: false,
+            stop: false,
+            sticker: false,
+            notice: true,
             msg_id: msg_id.into(),
         }
     }
@@ -126,6 +148,7 @@ impl LogLine {
             addressed: false,
             stop: false,
             sticker: false,
+            notice: false,
             msg_id: msg_id.into(),
         }
     }
@@ -148,6 +171,7 @@ impl RoomLog {
                 if old.msg_id == line.msg_id {
                     old.addressed |= line.addressed;
                     old.stop |= line.stop;
+                    old.notice |= line.notice;
                     if old.text.is_empty() {
                         old.text = line.text;
                     }

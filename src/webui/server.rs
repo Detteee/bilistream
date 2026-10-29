@@ -202,7 +202,12 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route("/notify/llm/personas", put(api::update_llm_personas))
+        .route("/notify/llm/unmute", put(api::unmute_llm_group))
         .route("/notify/llm/stickers", post(api::upload_llm_sticker))
+        .route(
+            "/notify/llm/stickers/tags",
+            put(api::update_llm_sticker_tags),
+        )
         .route(
             "/notify/llm/stickers/{file}",
             get(api::get_llm_sticker).delete(api::delete_llm_sticker),
