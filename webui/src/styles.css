@@ -6231,6 +6231,26 @@ html.light-theme .analytics {
   #view-notify .notify-llm-search-key-row {
     flex-wrap: wrap;
   }
+
+  /* 群列表在窄屏改成三层：群本身占满一行，群助手与改名落到下一行。
+     否则「群助手 + 改名」会把群名挤成每行一个字。 */
+  #view-notify .notify-group-row {
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  #view-notify .notify-group-row > .notify-watch-option:first-child {
+    flex: 1 1 100%;
+  }
+
+  #view-notify .notify-group-row > .notify-assistant-option {
+    flex: 1 1 auto;
+    width: auto;
+  }
+
+  #view-notify .notify-group-row > .notify-group-rename {
+    flex: 0 0 auto;
+  }
 }
 
 @media (max-width: 560px) {
