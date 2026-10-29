@@ -773,15 +773,22 @@ pub(crate) async fn test_llm_decide(
             "还没有保存判定服务密钥，先填上再测",
         );
     };
+    let now = 30;
+    let ours = "小A 在播，League of Legends 排位";
     let situation = crate::notify::llm::decide::Situation {
-        recent: vec![
-            ("群友".to_string(), "今天谁在播".to_string()),
-            (
-                "助理".to_string(),
-                "小A 在播，League of Legends 排位".to_string(),
+        now,
+        log: vec![
+            crate::notify::llm::room::LogLine::member(
+                0,
+                Some("probe"),
+                "今天谁在播",
+                false,
+                false,
+                "probe-1",
             ),
+            crate::notify::llm::room::LogLine::bot(30, ours, "probe-2"),
         ],
-        ours: Some("小A 在播，League of Legends 排位".to_string()),
+        ours: Some(ours.to_string()),
         line: probe
             .line
             .as_deref()
@@ -791,6 +798,9 @@ pub(crate) async fn test_llm_decide(
             .to_string(),
         // The sample is a first exchange: nobody spoke yet, nothing is a row.
         ours_age_secs: Some(30),
+        attention: 0.5,
+        fatigue: 0.2,
+        unasked_streak: 1,
         burst: 0,
     };
     let started = std::time::Instant::now();

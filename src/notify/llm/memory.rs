@@ -82,20 +82,6 @@ const ASKED_IDS: usize = 16;
 /// one screenful of chat — further back the quote is no longer about this
 /// conversation.
 const BOT_IDS: usize = 8;
-/// How long after our own line an unaddressed message still counts as the same
-/// exchange. Long enough for 「可爱」 or 「再发」 typed right away, short enough
-/// that a group picking the topic back up an hour later is its own turn.
-const CONTINUE_WINDOW_SECS: u64 = 120;
-
-/// The same window for very short lines. 「再发」 typed half an hour after the
-/// sticker, in a group where nobody else has said a word since, is still that
-/// same exchange — people walk away and come back. A long line is a new topic
-/// however quiet the room is, so it keeps the tight window.
-const QUIET_WINDOW_SECS: u64 = 3_600;
-
-/// What counts as a short burst of conversation glue rather than a new topic.
-const SHORT_LINE_CHARS: usize = 8;
-
 /// Which conversation a turn belongs to. Groups are keyed by their local id so
 /// a group rename cannot split or merge a bucket; private chat is one bucket.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -172,11 +158,6 @@ pub(crate) struct Memory {
     asked: HashMap<Scope, VecDeque<String>>,
     /// Ids of our own group messages, oldest first.
     said: HashMap<Scope, VecDeque<String>>,
-    /// When this scope last heard from us, and whether anybody else has spoken
-    /// since. The pair is what makes 「再发」「可爱」 readable as a follow-up
-    /// to our own line rather than as chatter aimed at nobody.
-    ours: HashMap<Scope, u64>,
-    interrupted: HashMap<Scope, bool>,
 }
 
 impl Memory {
@@ -223,8 +204,6 @@ impl Memory {
             tracing::debug!("LLM 助手：短期记忆跳过一条疑似含密钥或链接的对话");
             return;
         }
-        self.ours.insert(scope, now);
-        self.interrupted.insert(scope, false);
         let ring = self.short.entry(scope).or_default();
         if !ring.fresh(now) && ring.last_at != 0 {
             // Idle long enough that the turns are no longer the conversation
@@ -285,36 +264,6 @@ impl Memory {
     /// Keyword recall over the distilled episodes **of one conversation**.
     ///
     /// The scope filter is not an optimisation, it is the boundary: an episode
-    /// A member spoke. Any exchange we were in ends here: the next line is
-    /// somebody else's turn, not a continuation of ours.
-    pub(crate) fn note_heard(&mut self, scope: Scope) {
-        if self.ours.contains_key(&scope) {
-            self.interrupted.insert(scope, true);
-        }
-    }
-
-    /// Whether the last thing this scope heard was us, recent enough that an
-    /// unaddressed line is still part of the same exchange.
-    pub(crate) fn continuing(&self, scope: Scope, now: u64, short: bool) -> bool {
-        let Some(at) = self.ours.get(&scope) else {
-            return false;
-        };
-        if self.interrupted.get(&scope).copied().unwrap_or(false) {
-            return false;
-        }
-        let window = if short {
-            QUIET_WINDOW_SECS
-        } else {
-            CONTINUE_WINDOW_SECS
-        };
-        now.saturating_sub(*at) <= window
-    }
-
-    /// Whether a line is short enough to be conversation glue.
-    pub(crate) fn short_line(text: &str) -> bool {
-        text.chars().count() <= SHORT_LINE_CHARS
-    }
-
     /// distilled in group A carries what group A's regulars said, and
     /// injecting it into group B's reply would answer one group with another
     /// group's history. `Direct` keeps no episodes at all (distillation
@@ -1883,52 +1832,5 @@ mod tests {
             members.iter().any(|m| m.local_id == 8),
             "别的群不受这一群的上限影响"
         );
-    }
-}
-
-#[cfg(test)]
-mod continuation_tests {
-    use super::*;
-
-    #[test]
-    fn our_own_line_opens_a_short_window_for_a_follow_up() {
-        let mut memory = Memory::new();
-        memory.remember(Scope::Group(7), "发个表情包", "看这个", 1_000);
-        assert!(
-            memory.continuing(Scope::Group(7), 1_010, false),
-            "紧接着的一句算接着我们说的"
-        );
-        assert!(
-            !memory.continuing(Scope::Group(7), 1_000 + CONTINUE_WINDOW_SECS + 1, false),
-            "过了窗口就不算同一轮对话"
-        );
-        assert!(
-            memory.continuing(Scope::Group(7), 1_000 + 1_500, true),
-            "短句在安静的群里窗口更长：人走开又回来还是这一轮"
-        );
-        assert!(
-            !memory.continuing(Scope::Group(8), 1_010, false),
-            "别的群不相干"
-        );
-    }
-
-    #[test]
-    fn somebody_else_speaking_ends_the_exchange() {
-        let mut memory = Memory::new();
-        memory.remember(Scope::Group(7), "发个表情包", "看这个", 1_000);
-        memory.note_heard(Scope::Group(7));
-        assert!(
-            !memory.continuing(Scope::Group(7), 1_010, true),
-            "别人插过话，下一句就不是接我们的了"
-        );
-    }
-
-    #[test]
-    fn a_new_answer_from_us_reopens_the_window() {
-        let mut memory = Memory::new();
-        memory.remember(Scope::Group(7), "发个表情包", "看这个", 1_000);
-        memory.note_heard(Scope::Group(7));
-        memory.remember(Scope::Group(7), "再发", "给", 2_000);
-        assert!(memory.continuing(Scope::Group(7), 2_030, false));
     }
 }

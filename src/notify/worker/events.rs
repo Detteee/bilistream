@@ -13,6 +13,14 @@ fn wake_roll() -> u16 {
     }
 }
 
+/// Whether a line is a sticker for the transcript: an emoji-only message, or
+/// a sticker attachment carrying no words. This only feeds the book's streak;
+/// whether the line was addressed to the bot is decided elsewhere.
+fn is_sticker(content: &str, attachment: Option<&gateway::Attachment>) -> bool {
+    super::super::format::emoji_only(content)
+        || (content.trim().is_empty() && attachment.is_some_and(gateway::Attachment::is_sticker))
+}
+
 impl Worker {
     pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
         Some(group_send::Sender {
@@ -76,13 +84,25 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
-        // An `@` is someone asking this one directly, so a streak of stickers
-        // ends here instead of suppressing the answer.
-        self.sticker_streak.remove(openid);
-        // Someone called it by name: the conversation is live again, so the
-        // judged-line ceiling starts from zero.
-        self.judged_burst.remove(openid);
         let content = super::super::format::plain_text(content);
+        // Observe before any gate: the transcript is the judge's whole input,
+        // and an `@` is the strongest reason the group is paying attention.
+        let line = super::super::llm::room::LogLine::member(
+            now,
+            author,
+            content.clone(),
+            true,
+            is_sticker(&content, attachment),
+            msg_id,
+        );
+        let entry = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(openid, now, line, participation::Signal::Addressed);
+        if self.entry_stops(entry) {
+            return;
+        }
         match super::super::routing::group(
             &content,
             super::super::routing::Heard {
@@ -96,18 +116,61 @@ impl Worker {
         }
     }
 
+    /// Log what the book said about an inbound line and tell the caller
+    /// whether to stop here. A mute requested in this very line is a product
+    /// rule, not a rate limit: it silences even an `@`, and the bot says
+    /// nothing back (an acknowledgement would be the first thing the group
+    /// asked it not to send).
+    fn entry_stops(&self, entry: participation::Entry) -> bool {
+        match entry {
+            participation::Entry::Proceed => false,
+            participation::Entry::Muted { until, requested } => {
+                if requested {
+                    tracing::info!("QQ 群助手被要求安静，静默到 {until} 之前不再接话");
+                } else {
+                    tracing::debug!("QQ 群助手静默中（到 {until} 之前），忽略这条消息");
+                }
+                true
+            }
+        }
+    }
+
+    /// The one exit every assistant reply goes through. `llm::run` is the
+    /// authority on whether anything was actually sent; only then does the
+    /// book learn about it (transcript, density, fatigue, judged burst). A
+    /// budget or gate drop returns before spawning, so it never grows those
+    /// numbers.
+    fn spawn_reply(
+        &self,
+        group: &str,
+        trigger: super::super::llm::Trigger,
+        job: super::super::llm::Job,
+    ) {
+        let book = Arc::clone(&self.participation);
+        let group = group.to_string();
+        tokio::spawn(async move {
+            let Some(text) = super::super::llm::run(job).await else {
+                return;
+            };
+            book.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note_sent(&group, super::now_secs(), trigger, &text);
+        });
+    }
+
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
     /// per group. The first @ after a find must answer; ticking is for 开播.
     pub(super) fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
         let Some((_local_id, target)) = self.roster_query_target(openid) else {
             return;
         };
-        if !self
-            .group_queries
-            .entry(openid.to_string())
-            .or_default()
-            .allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR)
-        {
+        if !matches!(
+            self.group_queries
+                .entry(openid.to_string())
+                .or_default()
+                .allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR),
+            super::budget::Allowed::Ok
+        ) {
             tracing::debug!("QQ 群查询过于频繁，已忽略");
             return;
         }
@@ -147,16 +210,24 @@ impl Worker {
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
         }
-        if !self
-            .llm_queries
-            .entry(openid.to_string())
-            .or_default()
-            .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
-        {
+        let scope = super::super::llm::memory::Scope::Group(local_id);
+        // The same message may arrive twice: once as its own `@` event and
+        // once as a full group message. Whoever gets here second must stay
+        // quiet; the first one already spent the reply.
+        if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
+            tracing::debug!("这条消息已经回答过，不再重复");
+            return;
+        }
+        if !matches!(
+            self.llm_queries
+                .entry(openid.to_string())
+                .or_default()
+                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR),
+            super::budget::Allowed::Ok
+        ) {
             tracing::debug!("QQ 群助手过于频繁，已忽略");
             return;
         }
-        let scope = super::super::llm::memory::Scope::Group(local_id);
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
             tracing::debug!("QQ 群助手已有回复在跑，已忽略");
             return;
@@ -201,7 +272,7 @@ impl Worker {
             stickers: self.sticker_names(),
             now,
         };
-        tokio::spawn(super::super::llm::run(job));
+        self.spawn_reply(openid, super::super::llm::Trigger::Mention, job);
     }
 
     /// The assistant answering the admin in private chat.
@@ -253,15 +324,6 @@ impl Worker {
             }
         };
         drop(gate);
-        // Everything we let through counts, whichever door asked: the window is
-        // about how much the group has heard, not about which rule opened the
-        // gate.
-        if reply.is_some() && matches!(chat, Chat::Group) {
-            self.density
-                .entry(session.to_string())
-                .or_default()
-                .note(now);
-        }
         reply
     }
 
@@ -325,10 +387,11 @@ impl Worker {
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
         }
-        if !self
-            .llm_direct
-            .allow(now, LLM_DIRECT_MIN_SECS, LLM_DIRECT_PER_HOUR)
-        {
+        if !matches!(
+            self.llm_direct
+                .allow(now, LLM_DIRECT_MIN_SECS, LLM_DIRECT_PER_HOUR),
+            super::budget::Allowed::Ok
+        ) {
             tracing::debug!("QQ 助手私聊过于频繁，已忽略");
             return;
         }
@@ -422,7 +485,21 @@ impl Worker {
         author: Option<&str>,
         now: u64,
     ) {
-        if author_bot || !self.cfg.enabled || !self.gateway_owner {
+        if author_bot {
+            // Another bot is part of the room the judge reads — its lines are
+            // what the humans are reacting to — but it never triggers us.
+            let line = super::super::llm::room::LogLine::other_bot(
+                now,
+                super::super::format::plain_text(content),
+                msg_id,
+            );
+            self.participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe_other_bot(openid, now, line);
+            return;
+        }
+        if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
         // The mention is judged on the raw body — the markup *is* the mention —
@@ -431,11 +508,26 @@ impl Worker {
         let addressed =
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
+        let sticker = is_sticker(&content, attachment);
         if addressed {
-            // An `@` is a person asking for this one, so a streak of stickers
-            // ends here instead of suppressing the answer.
-            self.sticker_streak.remove(openid);
-            self.judged_burst.remove(openid);
+            // One observation for the transcript, whether this line came in as
+            // an `@` or as a full-message event: the book dedupes by msg id.
+            let line = super::super::llm::room::LogLine::member(
+                now,
+                author,
+                content.clone(),
+                true,
+                sticker,
+                msg_id,
+            );
+            let entry = self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(openid, now, line, participation::Signal::Addressed);
+            if self.entry_stops(entry) {
+                return;
+            }
             let heard = super::super::voice::heard(&content, attachment);
             let heard_at = super::super::routing::Heard {
                 at: true,
@@ -447,49 +539,26 @@ impl Worker {
             }
             return;
         }
-        // Five stickers in a row is one joke, not five turns. Answer the first
-        // one and stay quiet for the rest of the streak; a word from anyone
-        // ends the streak.
-        let sticker = super::super::format::emoji_only(&content)
-            || (content.trim().is_empty()
-                && attachment.is_some_and(gateway::Attachment::is_sticker));
-        let streak = {
-            let count = self.sticker_streak.entry(openid.to_string()).or_insert(0);
-            if sticker {
-                *count += 1;
-            } else {
-                *count = 0;
-            }
-            *count
-        };
-        if sticker && streak > 1 {
-            tracing::info!("[notify] 群里连着发表情包（第 {streak} 个），这次不接");
-            return;
-        }
+        // Everything below is the automatic door. The assistant must be ticked
+        // for this group before a line can cost a decision at all; unticked
+        // groups still exist in the transcript (with no attention bump) so a
+        // group that gets ticked later has some context.
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
+            let line = super::super::llm::room::LogLine::member(
+                now,
+                author,
+                content.clone(),
+                false,
+                sticker,
+                msg_id,
+            );
+            self.participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(openid, now, line, participation::Signal::Skip);
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
-        // Every message a group sends updates the exchange record, whether or
-        // not this one is answered: somebody else speaking is what ends our
-        // turn. Read the answer first, then record the message.
-        let continuing = {
-            let mut memory = super::super::llm::memory::lock(&self.llm_memory);
-            let continuing = !content.trim().is_empty()
-                && memory.continuing(
-                    scope,
-                    now,
-                    super::super::llm::memory::Memory::short_line(&content),
-                );
-            memory.note_heard(scope);
-            continuing
-        };
-        // The switch comes next, before any matching: a busy group sends this
-        // event dozens of times a second and none of those lines should cost
-        // a scan. A follow-up to our own line is not one of those lines.
-        if !self.cfg.llm.auto && !continuing {
-            return;
-        }
         // A picture with no words is the shape of a sticker: people drop them as
         // punctuation rather than as a way to start a conversation. Answering
         // every one of those reads as a parrot, so the probability door charges
@@ -497,7 +566,7 @@ impl Worker {
         let bare_picture =
             content.trim().is_empty() && attachment.is_some_and(|attachment| attachment.is_image());
         let wake = &self.cfg.llm.wake;
-        let judged = {
+        let (signal, already_answered) = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
             let heard = super::super::routing::Heard {
                 at: false,
@@ -526,30 +595,82 @@ impl Worker {
                 }
                 other => other,
             };
-            // `None` means every cheap door stayed shut: the judge gets to look
-            // at that one. Handing the decision out of this block keeps the
-            // memory lock free, and asking the judge outside the event loop
-            // keeps one slow answer from stalling the other groups.
-            match decided {
-                super::super::routing::Group::ReplyToBot => {
-                    Some(super::super::llm::Trigger::ReplyToBot)
-                }
-                super::super::routing::Group::NameHit => Some(super::super::llm::Trigger::NameHit),
-                super::super::routing::Group::TopicHit => {
-                    Some(super::super::llm::Trigger::TopicHit)
-                }
-                super::super::routing::Group::Chance => Some(super::super::llm::Trigger::Chance),
-                super::super::routing::Group::Skip if continuing => {
-                    Some(super::super::llm::Trigger::Continue)
-                }
-                _ => None,
-            }
+            let signal = match decided {
+                super::super::routing::Group::ReplyToBot => participation::Signal::ReplyToBot,
+                super::super::routing::Group::NameHit => participation::Signal::NameHit,
+                super::super::routing::Group::TopicHit => participation::Signal::TopicHit,
+                super::super::routing::Group::Chance => participation::Signal::Chance,
+                _ => participation::Signal::Skip,
+            };
+            (signal, heard.answered)
         };
-        let Some(trigger) = judged else {
-            self.spawn_judge(openid, msg_id, &content, attachment, author, now);
+        // Observe even a duplicate: the transcript should say the group said
+        // it. It is only the deciding that stops here.
+        let line = super::super::llm::room::LogLine::member(
+            now,
+            author,
+            content.clone(),
+            false,
+            sticker,
+            msg_id,
+        );
+        let entry = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(openid, now, line, signal);
+        if self.entry_stops(entry) {
             return;
-        };
-        self.answer_group_line(openid, msg_id, &content, attachment, author, trigger, now);
+        }
+        if already_answered {
+            tracing::debug!("这条消息已经作为 @ 回答过，不再走自动路径");
+            return;
+        }
+        let judge_ready = self.judge_ready();
+        let plan = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .plan(openid, now, signal, self.cfg.llm.auto, judge_ready);
+        match plan {
+            participation::Plan::Ignore(reason) => self.log_plan_ignore(reason),
+            participation::Plan::AskJudge(snapshot) => {
+                self.spawn_judge(openid, msg_id, &content, snapshot, attachment, author);
+            }
+            participation::Plan::Answer(answer) => self.answer_group_line(
+                openid,
+                msg_id,
+                &content,
+                attachment,
+                author,
+                answer.trigger,
+                now,
+            ),
+        }
+    }
+
+    /// The judge switch is enough here: a missing address or key is reported
+    /// by `spawn_judge` (and then stays silent), and answering unjudged would
+    /// be the wrong fallback for a group that asked for judgement.
+    fn judge_ready(&self) -> bool {
+        self.cfg.llm.decide.enabled
+    }
+
+    /// One line for why the automatic door stayed shut. Kept out of
+    /// [`ParticipationBook`] so the decision stays pure and testable.
+    fn log_plan_ignore(&self, reason: participation::Ignore) {
+        use participation::Ignore;
+        match reason {
+            Ignore::Disabled => tracing::debug!("自动搭话关着，这条只观察不回复"),
+            Ignore::Muted(until) => {
+                tracing::debug!("QQ 群助手静默中（到 {until} 之前），这条不回复");
+            }
+            Ignore::LowAttention => tracing::debug!("群里的注意力还不够，先不搭话"),
+            Ignore::JudgeOff => tracing::debug!("没有判定服务，这条不搭话"),
+            Ignore::Sticker => tracing::info!("[notify] 群里连着发表情包，这次不接"),
+            Ignore::Density => tracing::debug!("群里刚听过回复，这次不再搭话"),
+            Ignore::Burst => tracing::info!("接话判定连着接了两次，先歇一会儿，等有人叫它再说"),
+        }
     }
 
     /// Say once, when the gateway comes up, whether the assistant can actually
@@ -614,9 +735,9 @@ impl Worker {
         openid: &str,
         msg_id: &str,
         content: &str,
+        snapshot: participation::JudgeSnapshot,
         attachment: Option<&gateway::Attachment>,
         author: Option<&str>,
-        now: u64,
     ) {
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
@@ -629,48 +750,42 @@ impl Worker {
             tracing::debug!("接话判定没跑：消息太短，不值得花一次请求");
             return;
         }
-        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
-            tracing::info!("接话判定没跑：这个群没有勾「群助手」");
-            return;
-        };
         let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
             tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
         };
         let hourly = super::super::llm::decide::Judge::hourly(cfg);
-        if !self
+        let allowed = self
             .judge_calls
             .entry(openid.to_string())
             .or_default()
-            .allow(now, JUDGE_MIN_SECS, hourly)
-        {
-            tracing::info!("接话判定没跑：这一小时的判定额度已用完");
-            return;
+            .allow(snapshot.now, JUDGE_MIN_SECS, hourly);
+        match allowed {
+            super::budget::Allowed::Ok => {}
+            super::budget::Allowed::TooSoon => {
+                tracing::debug!("接话判定没跑：两条判定之间至少隔 {JUDGE_MIN_SECS} 秒");
+                return;
+            }
+            super::budget::Allowed::Hourly => {
+                tracing::info!("接话判定没跑：这一小时的判定额度已用完");
+                return;
+            }
         }
-        let scope = super::super::llm::memory::Scope::Group(local_id);
-        // What the judge needs to know about our own last line: how long ago it
-        // was, and how many yeses it already gave in a row.
-        let (ours_age, burst) = match self.judged_burst.get(openid) {
-            Some((at, count)) if now.saturating_sub(*at) <= JUDGE_BURST_WINDOW => {
-                (Some(now.saturating_sub(*at)), *count)
-            }
-            _ => (None, 0),
-        };
-        let situation = {
-            let memory = super::super::llm::memory::lock(&self.llm_memory);
-            let turns = memory.turns(scope, now);
-            let mut recent = Vec::with_capacity(turns.len() * 2);
-            for (user, assistant) in &turns {
-                recent.push(("群友".to_string(), user.clone()));
-                recent.push(("助理".to_string(), assistant.clone()));
-            }
-            super::super::llm::decide::Situation {
-                ours: turns.last().map(|(_, assistant)| assistant.clone()),
-                recent,
-                line: content.to_string(),
-                ours_age_secs: ours_age,
-                burst,
-            }
+        let at = snapshot.now;
+        // The book already built the transcript, including the line being
+        // judged and the other bot's lines. It is the only view the judge gets:
+        // no openids, no memory, no roster.
+        let candidate = content.to_string();
+        let situation = super::super::llm::decide::Situation {
+            now: snapshot.now,
+            log: snapshot.log,
+            ours: snapshot.ours,
+            ours_age_secs: snapshot.ours_age_secs,
+            attention: snapshot.attention,
+            fatigue: snapshot.fatigue,
+            unasked_streak: snapshot.unasked_streak,
+            burst: snapshot.burst,
+            line: candidate.clone(),
         };
         let tx = self.gateway_tx.clone();
         let openid = openid.to_string();
@@ -683,23 +798,30 @@ impl Worker {
                     tracing::info!(
                         probability = verdict.probability,
                         intent = %verdict.intent,
-                        "接话判定：接"
+                        "接话判定：建议接"
                     );
-                    let _ = tx
+                    // The verdict enters the worker queue like any other
+                    // event; only that path can send, and only a real send
+                    // records the burst.
+                    if tx
                         .send(gateway::GatewayEvent::Judged {
                             openid,
                             msg_id,
                             author,
-                            content: situation.line.clone(),
+                            content: candidate,
                             attachment,
-                            at: now,
+                            at,
                         })
-                        .await;
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("接话判定结果没能送回工作队列");
+                    }
                 }
                 Ok(verdict) => tracing::info!(
                     probability = verdict.probability,
                     intent = %verdict.intent,
-                    "接话判定：不接"
+                    "接话判定：建议不接"
                 ),
                 // Fail closed: a judge that cannot answer must not make the
                 // bot chattier than it was before the judge existed.
@@ -708,39 +830,10 @@ impl Worker {
         });
     }
 
-    /// How many judged lines may be answered back-to-back with no direct call
-    /// in between, and the window that counts as "back-to-back". One yes makes
-    /// the next line look like the same conversation, so the ceiling is what
-    /// stops a chatty loop rather than a smarter question.
-    pub(super) fn judged_burst_allows(&mut self, openid: &str, now: u64) -> bool {
-        match self.judged_burst.get(openid) {
-            Some((at, count))
-                if now.saturating_sub(*at) <= JUDGE_BURST_WINDOW && *count >= JUDGE_BURST_MAX =>
-            {
-                tracing::info!("接话判定连着接了 {count} 次，先歇一会儿，等有人叫它再说");
-                false
-            }
-            _ => true,
-        }
-    }
-
-    /// Record one accepted judged line, resetting the burst when the last yes
-    /// is older than the window.
-    pub(super) fn note_judged(&mut self, openid: &str, now: u64) {
-        let entry = self
-            .judged_burst
-            .entry(openid.to_string())
-            .or_insert((now, 0));
-        if now.saturating_sub(entry.0) > JUDGE_BURST_WINDOW {
-            *entry = (now, 1);
-        } else {
-            entry.0 = now;
-            entry.1 = entry.1.saturating_add(1);
-        }
-    }
-
     /// A line the judge approved. It enters the same tail as every other door,
-    /// so budgets and the reply slot are paid exactly once.
+    /// so budgets and the reply slot are paid exactly once. The social ceiling
+    /// is re-checked here, not when the verdict was formed, because the room
+    /// may have moved on during the request.
     pub(super) fn answer_group_judged(
         &mut self,
         openid: &str,
@@ -753,10 +846,33 @@ impl Worker {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
-        if !self.judged_burst_allows(openid, now) {
-            return;
+        let allowed = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .can_answer_judged(openid, now);
+        match allowed {
+            Ok(_) => {}
+            Err(reason) => {
+                use participation::Ignore;
+                match reason {
+                    Ignore::Muted(until) => {
+                        tracing::debug!("接话判定结果到了，但群里正安静（到 {until}）");
+                    }
+                    Ignore::LowAttention => {
+                        tracing::debug!("接话判定结果到了，但群里的注意力已经不够");
+                    }
+                    Ignore::Density => {
+                        tracing::debug!("接话判定结果到了，但群里刚听过回复");
+                    }
+                    Ignore::Burst => {
+                        tracing::info!("接话判定连着接了两次，先歇一会儿，等有人叫它再说");
+                    }
+                    other => tracing::debug!(?other, "接话判定结果被忽略"),
+                }
+                return;
+            }
         }
-        self.note_judged(openid, now);
         self.answer_group_line(
             openid,
             msg_id,
@@ -787,54 +903,45 @@ impl Worker {
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
+        if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
+            tracing::debug!("这条消息已经回答过，不再重复");
+            return;
+        }
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
         }
-        // Unasked answers pass one more gate: a group that just heard from us
-        // is not owed a fourth line, whatever opened the door — the dice, a
-        // keyword, or the judge saying yes. A direct call (`@`, the name, a
-        // reply to us) is someone asking, so it skips the dice and only pays
-        // the hourly budget. A follow-up to our own line is the tail of a
-        // conversation the group already started with us, so it skips it too.
-        if matches!(
-            trigger,
-            super::super::llm::Trigger::TopicHit
-                | super::super::llm::Trigger::Chance
-                | super::super::llm::Trigger::Judged
-        ) {
-            let willing = self
-                .density
+        // The social gates (mute, attention, density, judged burst) already
+        // ran inside the book, before the worker paid anything. What is left
+        // here is the hard rate limit: a direct call rides the answered-reply
+        // budget, everything else the rare automatic one. A drop is silence,
+        // not a sent line, so it must not reach `note_sent`.
+        let allowed = match trigger {
+            super::super::llm::Trigger::Mention
+            | super::super::llm::Trigger::ReplyToBot
+            | super::super::llm::Trigger::Continue => self
+                .llm_queries
                 .entry(openid.to_string())
                 .or_default()
-                .permille(now);
-            if wake_roll() >= willing {
-                tracing::debug!("QQ 群近五分钟已经听过回复，这次不再搭话");
+                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR),
+            super::super::llm::Trigger::NameHit
+            | super::super::llm::Trigger::TopicHit
+            | super::super::llm::Trigger::Chance
+            | super::super::llm::Trigger::Judged => self
+                .llm_auto
+                .entry(openid.to_string())
+                .or_default()
+                .allow(now, LLM_AUTO_MIN_SECS, LLM_AUTO_PER_HOUR),
+        };
+        match allowed {
+            super::budget::Allowed::Ok => {}
+            super::budget::Allowed::TooSoon => {
+                tracing::debug!("QQ 群助手过于频繁，已忽略");
                 return;
             }
-        }
-        // A follow-up to our own line is the tail of a conversation the group
-        // already started with us, so it pays the answered-reply budget rather
-        // than the unasked one. Everything else stays on the rare diet: once
-        // every 45 s and ten an hour.
-        // Only a follow-up to our own line counts as "someone is talking to
-        // us". A judged line is a guess, so it stays on the rare diet: the
-        // judge saying yes twice in a row must not turn into two answers
-        // three seconds apart.
-        let allowed = if matches!(trigger, super::super::llm::Trigger::Continue) {
-            self.llm_queries
-                .entry(openid.to_string())
-                .or_default()
-                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
-        } else {
-            self.llm_auto.entry(openid.to_string()).or_default().allow(
-                now,
-                LLM_AUTO_MIN_SECS,
-                LLM_AUTO_PER_HOUR,
-            )
-        };
-        if !allowed {
-            tracing::debug!("QQ 群助手自动搭话过于频繁，已忽略");
-            return;
+            super::budget::Allowed::Hourly => {
+                tracing::info!("QQ 群助手这一小时的回复额度已用完，已忽略");
+                return;
+            }
         }
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
             tracing::debug!("QQ 群助手已有回复在跑，已忽略");
@@ -878,6 +985,6 @@ impl Worker {
             stickers: Vec::new(),
             now,
         };
-        tokio::spawn(super::super::llm::run(job));
+        self.spawn_reply(openid, trigger, job);
     }
 }

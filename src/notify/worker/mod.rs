@@ -40,10 +40,12 @@ mod budget;
 mod commands_io;
 mod deliver;
 mod events;
+mod participation;
 
 mod supervisor;
 
-use budget::{Budget, Density};
+use budget::Budget;
+use participation::ParticipationBook;
 
 /// Wake at least this often even when nothing happens (fallback tick).
 const IDLE_TICK_SECS: u64 = 15;
@@ -81,12 +83,9 @@ const GROUP_QUERY_PER_HOUR: u32 = 20;
 /// a group that talks a lot must not spend more than it would on queries.
 const LLM_AT_MIN_SECS: u64 = 3;
 /// Two judgements of the same group within five seconds is one conversation,
-/// not two questions: the second would only spend quota.
+/// not two questions: the second would only spend quota. The burst ceiling
+/// itself belongs to [`ParticipationBook`], which knows what was actually sent.
 const JUDGE_MIN_SECS: u64 = 5;
-/// Two judged lines back-to-back is a conversation; a third within five minutes
-/// without anyone calling it by name is a loop.
-const JUDGE_BURST_WINDOW: u64 = 300;
-const JUDGE_BURST_MAX: u32 = 2;
 const LLM_AT_PER_HOUR: u32 = 20;
 /// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
 /// on purpose — a person typing to the bot directly deserves the headroom, and
@@ -313,14 +312,6 @@ pub struct Worker {
     next_send_at: u64,
     retry_secs: u64,
     bad_credentials: bool,
-    /// Consecutive sticker-only messages per group. People paste five stickers
-    /// in a row; answering every one of them is the fastest way to look like a
-    /// machine.
-    pub(super) sticker_streak: HashMap<String, u32>,
-    /// When the judge last approved a line and how many it has approved in a
-    /// row. Without a ceiling, one "yes" makes the next line look like more of
-    /// the same conversation, and the bot answers three times in a row.
-    pub(super) judged_burst: HashMap<String, (u64, u32)>,
     gateway: Option<GatewayTask>,
     gateway_state: (&'static str, u64, Option<String>),
     gateway_tx: mpsc::Sender<GatewayEvent>,
@@ -384,10 +375,6 @@ pub struct Worker {
     /// stream can be busy, so a slow group must not be starved by a chatty one
     /// and one chatty group must not starve itself.
     llm_auto: HashMap<String, Budget>,
-    /// What each group heard from us in the last five minutes, whichever door
-    /// asked. Unasked replies pass this before the dice, so a group in the
-    /// middle of a conversation decays our willingness instead of stacking.
-    density: HashMap<String, Density>,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
@@ -398,6 +385,10 @@ pub struct Worker {
     judge_calls: HashMap<String, budget::Budget>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
+    /// Every social fact about a group: transcript, attention, fatigue, mute,
+    /// sticker streak, unasked streak, density and judged burst. Held only for
+    /// short synchronous blocks, never across an await.
+    pub(super) participation: std::sync::Arc<std::sync::Mutex<participation::ParticipationBook>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without
     /// a name is not probed on every gateway event.
     name_attempts: HashMap<u32, u64>,

@@ -69,7 +69,8 @@ const OVERLAY_TAIL: &str = "\
 21. 摘要有的是标题、分区、在看人数，没有画面也没有声音。标题里写着 WP、watch party、同時視聴、観戦、応援 这类字，就是「一起看」，不是本人在打；分区写着游戏名也不代表他在玩，观战配信常常就归在那个游戏分区。看不到的（打什么位置、画面里是谁）直接说看不到。\n22. 没看懂、拿不准对方在说什么的时候，不要让人「再说一遍」，也不要念一遍你猜的字：随手接一句、岔开，或者问一个具体的短问题（「哪个台？」）。群聊里没人喜欢被要求复述。
 23. 查过没查到就直接说没查到，一句话带过；不要叫对方自己去搜、自己去翻、去看面板，也不要说「你自己查更实在」「这种让我翻不如你翻」。也不要反过来挑剔对方的问题（「别拿这个当验收」「说个具体点的词」）。能给的先给，给不了的部分再说明白。
 24. 不要每句都报「N 人在看」：人数只在对方问热度、或者它本身是个变化（刚涨上来、掉了一半）时才提，别当成句子的常规成分。同理，别把跟你说话的人当成播主：【发言人】是聊天对象，摘要里的主播是正在播的那个人，两者不是一回事，也不要把谁认成对话里提到的某个主播。
-25. 说主播用群里正在叫的名字：摘要里写着「（群里叫 X）」的，X 就是大家平时的叫法，对方这么叫你也就这么叫；不要自己换成频道全称、译名，也不要加「老师」「さん」这类后缀。第一次需要指认时可以连全称一起说一次，之后跟着对方叫。";
+25. 说主播用群里正在叫的名字：摘要里写着「（群里叫 X）」的，X 就是大家平时的叫法，对方这么叫你也就这么叫；不要自己换成频道全称、译名，也不要加「老师」「さん」这类后缀。第一次需要指认时可以连全称一起说一次，之后跟着对方叫。
+26. 【节目摘要】和【频道知识】里的台都是这台转发服务在转的源频道，不是这台服务本身，也不是「本频道」「我们自己的号」；有人问某个台是谁，就说是一个我们转的频道，别把某个台说成这台或这台服务的账号。摘要第一句是这台服务自己在转什么：没在转就说没在转。";
 
 /// The platform rules, with rule 2 phrased for whether a search tool is
 /// actually offered this turn.
@@ -410,45 +411,69 @@ pub(crate) struct Upcoming<'a> {
     pub when: Option<&'a str>,
 }
 
+/// The channel this restream service is pushing to Bilibili right now.
+pub(crate) struct Restream<'a> {
+    pub name: &'a str,
+    pub aka: Option<&'a str>,
+    pub title: Option<&'a str>,
+}
+
+/// The station's own state: what *this* restream service is relaying, as
+/// opposed to the source channels it watches.
+///
+/// The group says 「这台」 about the service and 「Kamito」 about a channel; a
+/// line that called a source channel 本频道 taught the model to merge the two,
+/// and it started answering 「Kamito 就是这台频道本身」.
+pub(crate) struct Station<'a> {
+    /// The owner node is pushing to Bilibili right now.
+    pub restreaming: bool,
+    /// Which channel it is pushing, when the cluster knows the identity.
+    pub restream: Option<Restream<'a>>,
+}
+
 /// What is on air and what is still to come, as one link-free paragraph.
 ///
 /// Same snapshot as the `/query` picture, so the model and the user cannot
-/// disagree about who is live. `owner` is the operator's own channel: it is
-/// worth saying out loud whether *their* stream is up, because that is the
-/// question a channel owner actually asks. `upcoming` carries the panel's
-/// 预告 rows — a channel that has not started is the answer to 「今晚谁来」,
-/// and leaving it out made the assistant claim nobody was scheduled.
+/// disagree about who is live. The first line is the station itself: whether
+/// this restream service is pushing something right now, and which source
+/// channel it is relaying. Everything after it is a source channel — never
+/// 「本频道」 — because the group's 这台 is the service, not any of them.
+/// `upcoming` carries the panel's 预告 rows — a channel that has not started is
+/// the answer to 「今晚谁来」, and leaving it out made the assistant claim nobody
+/// was scheduled.
 ///
 /// Titles, categories and viewer counts are carried because 「在播什么」 is the
 /// question people actually ask; a bare list of names is a lookup table, not an
 /// answer. Everything here is still delinked and flattened.
-pub(crate) fn brief(
-    live: &[Live<'_>],
-    upcoming: &[Upcoming<'_>],
-    owner: Option<&str>,
-) -> Option<String> {
-    if live.is_empty() && upcoming.is_empty() && owner.is_none() {
-        return None;
-    }
-
+pub(crate) fn brief(live: &[Live<'_>], upcoming: &[Upcoming<'_>], station: Station<'_>) -> String {
+    let pushed = station.restream.as_ref().map(|entry| entry.name);
     let mut lines: Vec<String> = Vec::new();
-    if let Some(owner) = owner {
-        let owner_line = match live.iter().find(|entry| entry.name == owner) {
-            Some(entry) => {
-                let (title, extras) = live_row(entry);
-                format!(
-                    "本频道「{}」正在播：{title}{extras}",
-                    named(owner, entry.aka)
-                )
-            }
-            None => format!("本频道「{}」当前没开播", one_line(owner)),
-        };
-        lines.push(owner_line);
+    match station.restream.as_ref() {
+        Some(entry) => {
+            // The live row has the platform's category and the crowd; the
+            // cluster identity only carries a title. Prefer the richer one.
+            let (title, extras) = match live.iter().find(|row| row.name == entry.name) {
+                Some(row) => live_row(row),
+                None => (restream_title(entry), String::new()),
+            };
+            lines.push(format!(
+                "这台转发服务正在转播：{}《{}》{extras}",
+                named(entry.name, entry.aka),
+                title
+            ));
+        }
+        // Pushing, but the cluster lost the identity: say only what is known.
+        None if station.restreaming => {
+            lines.push("这台转发服务正在转播".to_string());
+        }
+        None => {
+            lines.push("这台转发服务当前没在转播".to_string());
+        }
     }
 
     let mut others: Vec<String> = Vec::new();
     for entry in live {
-        if Some(entry.name) == owner {
+        if Some(entry.name) == pushed {
             continue;
         }
         let (title, extras) = live_row(entry);
@@ -460,11 +485,13 @@ pub(crate) fn brief(
     }
 
     if others.is_empty() {
-        if owner.is_some() {
+        if pushed.is_some() {
             lines.push("其他频道当前都没开播".to_string());
+        } else {
+            lines.push("当前没有频道在播".to_string());
         }
     } else {
-        let label = if owner.is_some() {
+        let label = if pushed.is_some() {
             "其他在播："
         } else {
             "当前在播："
@@ -477,7 +504,18 @@ pub(crate) fn brief(
         lines.push(format!("预告：{}", list.join("、")));
     }
 
-    Some(retain_ends(&lines.join("\n"), BRIEF_MAX_CHARS))
+    retain_ends(&lines.join("\n"), BRIEF_MAX_CHARS)
+}
+
+/// The pushed channel's title when its row is not in the live list.
+fn restream_title(entry: &Restream<'_>) -> String {
+    entry
+        .title
+        .map(one_line)
+        .filter(|title| !title.is_empty())
+        .map(|title| clip_title(&title))
+        // A restream without a title still has to read as a sentence.
+        .unwrap_or_else(|| "没有标题".to_string())
 }
 
 /// The platform category in plain Chinese. Holodex and YouTube hand these over
@@ -517,8 +555,9 @@ fn clip_title(title: &str) -> String {
 
 /// The title, and the parenthesised extras (category and crowd) when any.
 ///
-/// The two are returned apart because they sit in different places: every
-/// non-owner row is `名字《标题》（…）`, and the owner line is a sentence.
+/// The two are returned apart because they sit in different places: a source
+/// row is `名字《标题》（…）`, while the station's sentence wraps the pushed
+/// channel's title and extras after the verb.
 fn live_row(entry: &Live<'_>) -> (String, String) {
     let title = match entry.title.map(one_line).filter(|title| !title.is_empty()) {
         Some(title) => clip_title(&title),
@@ -753,6 +792,13 @@ mod tests {
 
     fn round(user: &str, assistant: &str) -> (String, String) {
         (user.to_string(), assistant.to_string())
+    }
+
+    fn station(restream: Option<Restream<'_>>) -> Station<'_> {
+        Station {
+            restreaming: restream.is_some(),
+            restream,
+        }
     }
 
     fn systems(messages: &[Message]) -> Vec<&str> {
@@ -1143,15 +1189,82 @@ mod tests {
             },
         ];
 
-        let text = brief(&live, &[], Some("小A")).expect("a live channel is a brief");
+        let text = brief(&live, &[], station(None));
 
+        assert!(text.contains("这台转发服务当前没在转播"), "{text}");
         assert!(text.contains("小A"));
         assert!(text.contains("小B"));
-        assert!(text.contains("本频道"));
+        assert!(!text.contains("本频道"), "源频道不是这台服务本身：{text}");
         assert!(!text.contains("http"));
         assert!(!text.contains("evil.example.com"));
         assert!(!text.contains('\n') || text.lines().count() <= 2);
-        assert!(brief(&[], &[], None).is_none());
+        let empty = brief(&[], &[], station(None));
+        assert!(empty.contains("当前没有频道在播"), "{empty}");
+    }
+
+    #[test]
+    fn the_station_line_says_which_channel_is_being_restreamed() {
+        let live = [
+            Live {
+                aka: Some("kamito、かみと"),
+                name: "紡木こかげ",
+                title: Some("雑談"),
+                topic: None,
+                area: Some("虚拟主播"),
+                viewers: Some(12),
+            },
+            Live {
+                aka: None,
+                name: "小B",
+                title: Some("歌回"),
+                topic: None,
+                area: None,
+                viewers: None,
+            },
+        ];
+        let text = brief(
+            &live,
+            &[],
+            station(Some(Restream {
+                name: "紡木こかげ",
+                aka: Some("kamito、かみと"),
+                title: Some("雑談"),
+            })),
+        );
+
+        assert!(
+            text.contains("这台转发服务正在转播：紡木こかげ（群里叫 kamito、かみと）《雑談》"),
+            "{text}"
+        );
+        assert!(text.contains("其他在播：小B《歌回》"), "{text}");
+        assert_eq!(
+            text.matches("紡木こかげ").count(),
+            1,
+            "正在转的台不该在名单里重复：{text}"
+        );
+        assert!(!text.contains("本频道"), "{text}");
+    }
+
+    #[test]
+    fn an_off_station_and_an_empty_room_are_stated_plainly() {
+        let text = brief(&[], &[], station(None));
+        assert!(text.contains("这台转发服务当前没在转播"), "{text}");
+        assert!(text.contains("当前没有频道在播"), "{text}");
+        assert!(!text.contains("本频道"), "{text}");
+    }
+
+    #[test]
+    fn a_restream_without_an_identity_says_less_not_more() {
+        let text = brief(
+            &[],
+            &[],
+            Station {
+                restreaming: true,
+                restream: None,
+            },
+        );
+        assert!(text.contains("这台转发服务正在转播"), "{text}");
+        assert!(!text.contains("正在转播："), "{text}");
     }
 
     #[test]
@@ -1175,7 +1288,7 @@ mod tests {
             },
         ];
 
-        let text = brief(&live, &[], None).expect("two live channels are a brief");
+        let text = brief(&live, &[], station(None));
 
         assert!(text.contains("小A《杂谈营业》"), "{text}");
         assert!(text.contains("像虚拟主播"), "分区是推断，要说明：{text}");
@@ -1206,14 +1319,15 @@ mod tests {
             when: Some("10-29 20:00"),
         }];
 
-        let text = brief(&live, &upcoming, Some("小A")).expect("a schedule is a brief");
+        let text = brief(&live, &upcoming, station(None));
 
         assert!(text.contains("预告："), "{text}");
         assert!(text.contains("小B《周末歌回》"), "{text}");
         assert!(text.contains("10-29 20:00"), "时间也在里面：{text}");
         assert!(text.contains("像虚拟主播"), "{text}");
         // 预告 alone is still worth saying even when nobody is live.
-        assert!(brief(&[], &upcoming, None).is_some_and(|text| text.contains("预告")));
+        let upcoming_only = brief(&[], &upcoming, station(None));
+        assert!(upcoming_only.contains("预告"), "{upcoming_only}");
     }
 
     #[test]
@@ -1226,7 +1340,7 @@ mod tests {
             area: Some("英雄联盟"),
             viewers: Some(7256),
         }];
-        let text = brief(&live, &[], None).expect("a live channel is a brief");
+        let text = brief(&live, &[], station(None));
         assert!(text.contains("分区：杂谈"), "{text}");
         // The keyword guess must not contradict the platform's own category.
         assert!(!text.contains("像英雄联盟"), "{text}");
@@ -1279,7 +1393,7 @@ mod tests {
             area: Some("英雄联盟"),
             viewers: Some(6742),
         }];
-        let text = brief(&live, &[], None).expect("a live channel is a brief");
+        let text = brief(&live, &[], station(None));
         assert!(text.contains("応援WPするぞ"), "标题的结尾被砍掉了：{text}");
         assert!(text.contains("6742 人在看"));
     }
@@ -1308,7 +1422,7 @@ mod tests {
             })
             .collect();
 
-        let text = brief(&items, &[], None).expect("channels are a brief");
+        let text = brief(&items, &[], station(None));
 
         assert!(text.contains('…'));
         assert!(text.contains("部分内容未注入"));
@@ -1357,7 +1471,7 @@ mod tests {
             area: None,
             viewers: Some(12),
         }];
-        let text = brief(&live, &[], None).expect("brief");
+        let text = brief(&live, &[], station(None));
         assert!(text.contains("（群里叫 kamito、かみと）"), "{text}");
     }
 
@@ -1365,5 +1479,13 @@ mod tests {
     fn the_overlay_asks_for_the_groups_own_name() {
         let overlay = overlay(false);
         assert!(overlay.contains("说主播用群里正在叫的名字"), "{overlay}");
+    }
+
+    #[test]
+    fn the_overlay_says_channels_are_restreamed_sources() {
+        let text = overlay(false);
+        assert!(text.contains("源频道"), "{text}");
+        assert!(text.contains("不是这台服务本身"), "{text}");
+        assert!(text.contains("我们转的频道"), "{text}");
     }
 }

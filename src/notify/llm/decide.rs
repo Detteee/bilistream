@@ -16,16 +16,12 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::complete;
+use super::room;
 use crate::notify::config::{DecideStyle, LlmDecide, MAX_DECIDE_PER_HOUR};
 
 /// Judging is on the critical path of "somebody said something"; four seconds
 /// is generous for a classifier and short enough to still feel like a chat.
 pub(crate) const JUDGE_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// How many turns of the room the judge gets. A turn is one line each way, so
-/// the window is twice this many entries: enough to see who is talking to whom,
-/// short enough to stay cheap.
-pub(crate) const RECENT_TURNS: usize = 6;
 
 /// The vendor's own address when the operator left the field empty.
 pub(crate) const DEFAULT_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -84,8 +80,13 @@ impl Error {
 /// What the judge was shown. Owned so the caller can hand it to a task.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Situation {
-    /// The room's last turns, oldest first: `(who, what)`.
-    pub recent: Vec<(String, String)>,
+    /// When the decision is made, so the log can be rendered as ages instead of
+    /// absolute timestamps.
+    pub now: u64,
+    /// The room's recent transcript, oldest first: ignored lines, other bots,
+    /// and the assistant's own lines all stay in. Bounded by [`room::LOG_LINES`]
+    /// and [`room::LOG_TOTAL_CHARS`] where it is recorded.
+    pub log: Vec<room::LogLine>,
     /// The assistant's last line in this group, if it has one.
     pub ours: Option<String>,
     /// The line being judged.
@@ -94,8 +95,15 @@ pub(crate) struct Situation {
     /// A judge that does not know the bot just answered reads the same room as
     /// "the bot is part of this conversation" and keeps saying yes.
     pub ours_age_secs: Option<u64>,
-    /// How many lines the judge already approved in this burst. The second
-    /// yes in a row is worth less than the first.
+    /// How much the room is paying attention to the assistant, `0..=1`. Low
+    /// means nobody here is listening right now.
+    pub attention: f32,
+    /// How tired of speaking the assistant is, `0..=1`. High means it already
+    /// said too much recently.
+    pub fatigue: f32,
+    /// Unasked replies sent back-to-back. The next unasked yes is worth less.
+    pub unasked_streak: u32,
+    /// How many judged lines were actually sent in this burst.
     pub burst: u32,
 }
 
@@ -254,11 +262,24 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
         "questions": {
             "should_reply": {
                 "type": "noul",
-                "instructions": "Is the candidate message addressed to the assistant bot, \
-                                 or does it invite the bot to answer? People talking among \
-                                 themselves about something unrelated must be false. If the \
-                                 assistant spoke seconds ago and the candidate is not \
-                                 addressed to it, this is ordinary chatter: false.",
+                "instructions": "The state has room.log: the recent lines of this group \
+                                 chat, oldest first, including lines the assistant chose \
+                                 to ignore, lines from other bots (who is 别的bot) and the \
+                                 assistant's own lines (who is 你). The assistant sees \
+                                 only this log — no earlier messages and no hidden state. \
+                                 room.attention (0..1) is how much the room is paying \
+                                 attention to the assistant; room.fatigue (0..1) rises as \
+                                 it speaks; room.unasked_streak counts unasked replies in \
+                                 a row. Decide whether candidate (the newest line) is \
+                                 addressed to the assistant bot or genuinely invites it \
+                                 to answer. Answer false when: the log shows somebody \
+                                 asking the assistant to stop or be quiet (闭嘴, 别说话, \
+                                 shut up); attention is low or fatigue is high; the \
+                                 candidate merely continues a human-to-human thread; or \
+                                 members are talking among themselves, even when the \
+                                 candidate follows or reacts to the assistant's last \
+                                 line. Answer true only when a person asks the bot \
+                                 something, quotes it, or clearly wants its answer.",
             },
             "intent": {
                 "type": "choice",
@@ -300,7 +321,7 @@ fn chat_url(endpoint: &str) -> String {
 /// The instructions for a chat-shaped judge. It has to answer in JSON; relays
 /// that ignore `response_format` still usually follow this because the contract
 /// is spelled out in the system line.
-const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nshould_reply is the chance the candidate line is addressed to the assistant bot or invites it to answer. People talking among themselves about something unrelated must score low. If room.assistant_last_seconds_ago is small and the candidate does not address the assistant, score it low.";
+const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n{\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\"}\n\nroom.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. The candidate is the newest line. should_reply is the chance the assistant should answer it. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when room.attention is low or room.fatigue is high, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). Score high only when a person addresses the bot, asks it something, quotes it, or clearly wants its answer.";
 
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
@@ -339,28 +360,33 @@ pub(crate) fn read_chat(body: &Value, confidence: u16) -> Option<Verdict> {
     Some(grade(scaled, intent, confidence))
 }
 
-/// What the judge is shown, as data: the last few turns, the bot's last line,
+/// What the judge is shown, as data: the room transcript (ignored lines and
+/// other bots included), the assistant's own last line, the attention state,
 /// and the line under judgement. Shared by both wire shapes.
 pub(crate) fn state(situation: &Situation) -> Value {
-    // Entries alternate 群友/助理, so six turns is twelve entries. Cutting at
-    // six showed three exchanges and always started mid-turn.
-    let window: Vec<(String, String)> = situation
-        .recent
+    let log: Vec<Value> = situation
+        .log
         .iter()
-        .rev()
-        .take(RECENT_TURNS * 2)
-        .rev()
-        .cloned()
+        .map(|line| {
+            let mut row = json!({
+                "ago_secs": situation.now.saturating_sub(line.at),
+                "who": line.speaker.label(),
+                "said": line.text.as_str(),
+                "addressed_to_bot": line.addressed,
+            });
+            if line.sticker {
+                row["sticker"] = json!(true);
+            }
+            row
+        })
         .collect();
-    let window = match window.first() {
-        Some((who, _)) if who == "助理" => window.into_iter().skip(1).collect(),
-        _ => window,
-    };
-    let recent: Vec<Value> = window
-        .iter()
-        .map(|(who, what)| json!({ "who": who, "said": what }))
-        .collect();
-    let mut room = json!({ "recent": recent, "assistant_last": situation.ours });
+    let mut room = json!({
+        "log": log,
+        "assistant_last": situation.ours,
+        "attention": rounded(situation.attention),
+        "fatigue": rounded(situation.fatigue),
+        "unasked_streak": situation.unasked_streak,
+    });
     if let Some(age) = situation.ours_age_secs {
         room["assistant_last_seconds_ago"] = json!(age);
     }
@@ -368,6 +394,12 @@ pub(crate) fn state(situation: &Situation) -> Value {
         room["assistant_replies_in_a_row"] = json!(situation.burst);
     }
     json!({ "room": room, "candidate": situation.line })
+}
+
+/// Two decimal places is all a judge can use: `0.6200000047683716` would only
+/// add prompt noise and tokens.
+fn rounded(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
 }
 
 /// Read the answer. `None` when the shape is not the one we asked for.
@@ -407,38 +439,122 @@ mod tests {
 
     fn situation() -> Situation {
         Situation {
-            recent: vec![
-                ("群友".to_string(), "还有谁在播".to_string()),
-                ("助理".to_string(), "看这个".to_string()),
+            now: 1_000,
+            log: vec![
+                room::LogLine::member(900, Some("openid-a"), "今天不看了", false, false, "m1"),
+                room::LogLine::bot(955, "看这个", "b1"),
+                room::LogLine::member(960, Some("openid-b"), "再发", true, false, "m2"),
             ],
             ours: Some("看这个".to_string()),
-            line: "再发".to_string(),
             ours_age_secs: Some(45),
+            attention: 0.62,
+            fatigue: 0.2,
+            unasked_streak: 1,
             burst: 1,
+            line: "再发".to_string(),
         }
     }
 
     #[test]
-    fn the_request_carries_the_room_the_last_line_and_two_questions() {
+    fn the_request_carries_the_room_log_the_last_line_and_two_questions() {
         let body = request("jev-latest", &situation());
         assert_eq!(body["model"], "jev-latest");
         assert_eq!(body["state"]["candidate"], "再发");
-        assert_eq!(body["state"]["room"]["recent"][0]["said"], "还有谁在播");
+        let log = body["state"]["room"]["log"].as_array().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0]["said"], "今天不看了");
+        assert_eq!(log[1]["who"], "你");
+        assert_eq!(log[1]["said"], "看这个");
         assert_eq!(body["state"]["room"]["assistant_last"], "看这个");
         assert_eq!(body["questions"]["should_reply"]["type"], "noul");
         assert_eq!(body["questions"]["intent"]["type"], "choice");
     }
 
     #[test]
-    fn a_short_history_keeps_only_the_recent_turns() {
+    fn the_log_keeps_ignored_lines_and_other_bots() {
         let mut s = situation();
-        s.recent = (0..20)
-            .map(|index| ("群友".to_string(), format!("第{index}句")))
-            .collect();
-        let body = request("jev-latest", &s);
-        let recent = body["state"]["room"]["recent"].as_array().unwrap();
-        assert_eq!(recent.len(), RECENT_TURNS * 2, "六轮十二条");
-        assert_eq!(recent[RECENT_TURNS * 2 - 1]["said"], "第19句");
+        s.log = vec![
+            // Nobody answered this one; it is still part of the room.
+            room::LogLine::member(910, Some("openid-a"), "这主播下播了", false, false, "m1"),
+            // Another bot's line must not look like a member's.
+            room::LogLine::other_bot(920, "我去睡了，晚安", "o1"),
+            room::LogLine::member(990, Some("openid-b"), "大肥鱼你还在吗", true, false, "m2"),
+        ];
+        s.line = "大肥鱼你还在吗".to_string();
+        let rendered = state(&s);
+        let log = rendered["room"]["log"].as_array().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0]["said"], "这主播下播了");
+        assert_eq!(log[0]["addressed_to_bot"], false);
+        assert_eq!(log[1]["who"], "别的bot");
+        assert_eq!(log[1]["said"], "我去睡了，晚安");
+        assert_eq!(log[1]["addressed_to_bot"], false);
+        // The newest line is the candidate and is marked as being for the bot.
+        assert_eq!(log[2]["said"], rendered["candidate"]);
+        assert_eq!(log[2]["addressed_to_bot"], true);
+        assert_eq!(log[2]["ago_secs"], 10);
+        let who = log[2]["who"].as_str().unwrap();
+        assert!(who.starts_with("群友"), "{who}");
+        // Raw openids never reach the model.
+        assert!(!rendered.to_string().contains("openid-"), "{rendered}");
+    }
+
+    #[test]
+    fn the_state_renders_the_attention_book_and_stays_compact() {
+        let rendered = state(&situation());
+        assert_eq!(rendered["room"]["attention"], json!(0.62));
+        assert_eq!(rendered["room"]["fatigue"], json!(0.2));
+        assert_eq!(rendered["room"]["unasked_streak"], 1);
+        assert_eq!(rendered["room"]["assistant_last_seconds_ago"], 45);
+        assert_eq!(rendered["room"]["assistant_replies_in_a_row"], 1);
+
+        // A fresh group has nothing to say about the assistant yet.
+        let quiet = Situation {
+            now: 10,
+            line: "在吗".to_string(),
+            ..Situation::default()
+        };
+        let quiet = state(&quiet);
+        assert!(quiet["room"]["log"].as_array().unwrap().is_empty());
+        assert!(quiet["room"].get("assistant_last_seconds_ago").is_none());
+        assert!(quiet["room"].get("assistant_replies_in_a_row").is_none());
+        assert_eq!(quiet["room"]["attention"], json!(0.0));
+    }
+
+    #[test]
+    fn the_instructions_say_to_respect_stop_requests_and_stay_quiet() {
+        let body = request("jev-latest", &situation());
+        let instructions = body["questions"]["should_reply"]["instructions"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        for needle in [
+            "stop",
+            "attention",
+            "fatigue",
+            "ignore",
+            "other bots",
+            "human-to-human",
+        ] {
+            assert!(
+                instructions.contains(needle),
+                "the typed instruction misses {needle}: {instructions}"
+            );
+        }
+        let system = CHAT_SYSTEM.to_lowercase();
+        for needle in [
+            "stop",
+            "attention",
+            "fatigue",
+            "ignore",
+            "other bots",
+            "human-to-human",
+        ] {
+            assert!(
+                system.contains(needle),
+                "the chat system prompt misses {needle}: {system}"
+            );
+        }
     }
 
     #[test]
@@ -585,55 +701,5 @@ mod tests {
         let verdict = read_chat(&fenced, 700).expect("围栏 + 百分数");
         assert!(!verdict.speak);
         assert_eq!(verdict.probability, 30);
-    }
-}
-
-#[cfg(test)]
-mod window_tests {
-    use super::*;
-
-    fn room(entries: &[(&str, &str)]) -> Situation {
-        Situation {
-            recent: entries
-                .iter()
-                .map(|(who, what)| ((*who).to_string(), (*what).to_string()))
-                .collect(),
-            ours: None,
-            line: "再发".to_string(),
-            ours_age_secs: None,
-            burst: 0,
-        }
-    }
-
-    #[test]
-    fn the_window_is_six_whole_turns_not_six_entries() {
-        let mut entries = Vec::new();
-        for i in 0..10 {
-            entries.push(("群友", format!("问{i}")));
-            entries.push(("助理", format!("答{i}")));
-        }
-        let situation = Situation {
-            recent: entries
-                .iter()
-                .map(|(who, what)| ((*who).to_string(), what.clone()))
-                .collect(),
-            ours: None,
-            line: "再发".to_string(),
-            ours_age_secs: None,
-            burst: 0,
-        };
-        let state = state(&situation);
-        let recent = state["room"]["recent"].as_array().unwrap();
-        assert_eq!(recent.len(), 12, "六轮就是十二条");
-        assert_eq!(recent[0]["said"], "问4");
-        assert_eq!(recent[11]["said"], "答9");
-    }
-
-    #[test]
-    fn a_window_never_starts_with_the_assistant_on_its_own() {
-        let situation = room(&[("助理", "答上一轮"), ("群友", "你刚才说啥"), ("助理", "答")]);
-        let state = state(&situation);
-        let recent = state["room"]["recent"].as_array().unwrap();
-        assert_eq!(recent[0]["who"], "群友");
     }
 }

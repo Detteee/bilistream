@@ -23,6 +23,7 @@ pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod picture;
 pub(crate) mod prompt;
+pub(crate) mod room;
 pub(crate) mod search;
 
 use std::sync::{Arc, Mutex};
@@ -506,7 +507,7 @@ fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, 
 /// attachment, an unreadable memory record, or a missing snapshot each cost
 /// their own contribution and nothing else. Only the relay call itself is
 /// allowed to end the attempt without a send.
-pub(crate) async fn run(job: Job) {
+pub(crate) async fn run(job: Job) -> Option<String> {
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
     let scope = job.lease.scope();
@@ -558,8 +559,9 @@ pub(crate) async fn run(job: Job) {
         Ok(text) => text,
         Err(fail) => {
             tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
-            send(&job, FAILED_LINE).await;
-            return;
+            let outcome = send(&job, FAILED_LINE).await;
+            log_outcome(&job, &outcome);
+            return outcome.sent.then(|| FAILED_LINE.to_string());
         }
     };
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
@@ -599,8 +601,10 @@ pub(crate) async fn run(job: Job) {
         // The relay answered but QQ refused the message: the group never saw
         // this turn, so remembering it would teach the next reply from a reply
         // that never happened.
-        return;
+        log_outcome(&job, &outcome);
+        return None;
     }
+    log_outcome(&job, &outcome);
     {
         // What the group saw stays in the history as what it saw: a caption plus
         // a sticker. Without the marker the next turn reads its own sticker as a
@@ -623,6 +627,25 @@ pub(crate) async fn run(job: Job) {
     if (job.episodic || job.members) && matches!(scope, memory::Scope::Group(_)) {
         distill(&job, &text);
     }
+    Some(text)
+}
+
+/// Say once what actually reached QQ. The judge used to log "接" before the
+/// event was even queued; this line is the only place where "sent" means sent.
+fn log_outcome(job: &Job, outcome: &group_send::Outcome) {
+    let mode = match job.reply {
+        outbound::Reply::Passive(_) => "passive",
+        outbound::Reply::Active => "active",
+    };
+    tracing::info!(
+        sent = outcome.sent,
+        id = ?outcome.id,
+        code = ?outcome.code,
+        http = outcome.http,
+        trigger = ?job.trigger,
+        mode,
+        "QQ 群助手发送结果"
+    );
 }
 
 /// One passive text reply. The single exit for everything the assistant says,
@@ -741,15 +764,14 @@ fn recall(job: &Job) -> Vec<String> {
 }
 
 /// W: what is on air, from the same snapshot the `/查询` picture uses, so the
-/// model and the picture cannot disagree about who is live. A failure is
-/// `None` rather than an error: a reply without the snapshot is still a reply.
+/// model and the picture cannot disagree about who is live. The same query
+/// says whether this restream service is pushing something and which channel:
+/// that station line is the only thing in the summary allowed to speak for
+/// 「这台」, so the model stops calling a source channel the service itself. A
+/// failure is `None` rather than an error: a reply without the snapshot is
+/// still a reply.
 async fn snapshot() -> Option<String> {
     let query = crate::webui::public::streams::query_streams().await.ok()?;
-    let owner = crate::config::load_config()
-        .await
-        .ok()
-        .map(|cfg| cfg.priority_channel.channel_name)
-        .filter(|name| !name.trim().is_empty());
     // 群里的叫法（面板「频道」里的别名）。没有它，模型只会念频道全称，
     // 群里说的是 kamito，它答的是「紡木こかげ」。
     let alias_text: std::collections::HashMap<String, String> =
@@ -807,7 +829,15 @@ async fn snapshot() -> Option<String> {
             when: row.when.as_deref(),
         })
         .collect();
-    prompt::brief(&live, &upcoming, owner.as_deref())
+    let station = prompt::Station {
+        restreaming: query.owner_is_restreaming,
+        restream: query.restream.as_ref().map(|stream| prompt::Restream {
+            name: stream.channel_name.as_str(),
+            aka: alias_text.get(&stream.channel_name).map(String::as_str),
+            title: stream.title.as_deref(),
+        }),
+    };
+    Some(prompt::brief(&live, &upcoming, station))
 }
 
 /// P: the operator's card, or the shipped one when they have not written one.
