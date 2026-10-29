@@ -440,6 +440,13 @@ const STICKER_FALLBACK: &str = "表情包这边没发出去，等会儿再试。
 /// 模型只回了空白（或只回了一个没用的标记）时的兜底。同样是为了不留静默。
 const EMPTY_FALLBACK: &str = "这句我没接上，你再说一遍？";
 
+/// 对方只发了一个表情、模型却没接住时的兜底。不要再让人「再说一遍」：
+/// 表情本身没有话可复述，换一句接住这个动作就够了。
+const STICKER_ONLY_FALLBACK: &str = "这表情我收下了。";
+
+/// 消息正文是空的、也没有图：平台没转过来，或者对方只发了一个残破的附件。
+const BLANK_FALLBACK: &str = "嗯？";
+
 /// 只写标记、不写正文时给图配的一句。QQ 的被动消息正文不能是空的，而
 /// 「发个表情包」这种情形本来也不需要正文。
 const STICKER_CAPTION: &str = "看这个";
@@ -539,6 +546,9 @@ pub(crate) async fn run(job: Job) {
     };
 
     let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
+    // Whether the picture actually reached the turn, not merely whether one was
+    // planned: a failed download leaves a blank text turn behind.
+    let picture_seen = image.is_some();
     if let (Some(image), Some(turn)) = (image, messages.last_mut()) {
         turn.image = Some(image);
     }
@@ -574,7 +584,13 @@ pub(crate) async fn run(job: Job) {
         }
         _ => {
             if text.trim().is_empty() {
-                text = EMPTY_FALLBACK.to_string();
+                text = if !picture_seen && format::emoji_only(&job.user_text) {
+                    STICKER_ONLY_FALLBACK.to_string()
+                } else if job.user_text.trim().is_empty() && !picture_seen {
+                    BLANK_FALLBACK.to_string()
+                } else {
+                    EMPTY_FALLBACK.to_string()
+                };
             }
             send(&job, &text).await
         }

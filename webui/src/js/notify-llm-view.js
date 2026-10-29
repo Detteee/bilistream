@@ -121,8 +121,8 @@ export function off() {
 
 // 预设只填表单，不发任何网络请求；保存后生效。
 // 卡片的「预设」标签按 name + base_url 命中这里；恢复默认模型也只改本地草稿。
-function presetModel(id, name, efforts) {
-  return { id, name, vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts };
+function presetModel(id, name, efforts, vision) {
+  return { id, name, vision: vision === true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts };
 }
 
 export const LLM_PRESETS = [
@@ -138,7 +138,7 @@ export const LLM_PRESETS = [
       effort('low', { kind: 'level', value: 'low' }),
       effort('high', { kind: 'level', value: 'high' }),
       effort('max', { kind: 'level', value: 'max' }),
-    ])],
+    ], false)],
   },
   {
     key: 'deepseek-anthropic',
@@ -152,7 +152,7 @@ export const LLM_PRESETS = [
       effort('low', { kind: 'level', value: 'low' }),
       effort('high', { kind: 'level', value: 'high' }),
       effort('max', { kind: 'level', value: 'max' }),
-    ])],
+    ], false)],
   },
   {
     key: 'openai',
@@ -167,7 +167,7 @@ export const LLM_PRESETS = [
       effort('low', { kind: 'level', value: 'low' }),
       effort('medium', { kind: 'level', value: 'medium' }),
       effort('high', { kind: 'level', value: 'high' }),
-    ])],
+    ], true)],
   },
   {
     key: 'anthropic',
@@ -181,7 +181,7 @@ export const LLM_PRESETS = [
       effort('low', { kind: 'level', value: 'low' }),
       effort('medium', { kind: 'level', value: 'medium' }),
       effort('high', { kind: 'level', value: 'high' }),
-    ])],
+    ], true)],
   },
   {
     key: 'moonshot',
@@ -190,7 +190,7 @@ export const LLM_PRESETS = [
     protocol: 'chat_completions',
     auth: 'bearer',
     thinking_format: 'openai',
-    models: [presetModel('moonshot-v1-8k', 'Moonshot v1 8K', [off()])],
+    models: [presetModel('moonshot-v1-8k', 'Moonshot v1 8K', [off()], false)],
   },
   {
     key: 'zhipu',
@@ -199,7 +199,7 @@ export const LLM_PRESETS = [
     protocol: 'chat_completions',
     auth: 'bearer',
     thinking_format: 'openai',
-    models: [presetModel('glm-4-flash', 'GLM-4 Flash', [off()])],
+    models: [presetModel('glm-4-flash', 'GLM-4 Flash', [off()], false)],
   },
   {
     key: 'qwen',
@@ -208,7 +208,7 @@ export const LLM_PRESETS = [
     protocol: 'chat_completions',
     auth: 'bearer',
     thinking_format: 'openai',
-    models: [presetModel('qwen-plus', 'Qwen Plus', [off()])],
+    models: [presetModel('qwen-plus', 'Qwen Plus', [off()], false)],
   },
 ];
 

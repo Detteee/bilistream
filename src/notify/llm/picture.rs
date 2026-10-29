@@ -26,14 +26,14 @@ use image::{
 use super::{Image, Picture};
 
 /// The long side every provider ends up scaling to anyway.
-const MAX_SIDE: u32 = 1568;
+const MAX_SIDE: u32 = 2048;
 /// A picture already this small is passed through untouched: re-encoding a
 /// screenshot is how text goes soft.
-const PASS_BYTES: usize = 400 * 1024;
+const PASS_BYTES: usize = 1024 * 1024;
 /// What one encoded picture may weigh. Base64 grows it by a third, so this
 /// stays well under the smallest relay body limit we have seen.
-const SEND_BYTES: usize = 1536 * 1024;
-const JPEG_QUALITY: u8 = 85;
+const SEND_BYTES: usize = 3 * 1024 * 1024;
+const JPEG_QUALITY: u8 = 90;
 const FALLBACK_SIDE: u32 = 1024;
 const FALLBACK_QUALITY: u8 = 75;
 /// Decoding a 100-megapixel PNG is how a reply turns into an OOM.
@@ -143,6 +143,17 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
     }
     let decoded = decode(bytes, format)?;
     let fitted = fit(decoded, MAX_SIDE);
+    // Screenshots are PNG for a reason: JPEG makes small text fuzzy. Keep the
+    // lossless encoding when the fitted picture is still within the budget.
+    if format == Format::Png {
+        if let Some(png) = within_png(&fitted) {
+            return Some(Image {
+                media_type: "image/png",
+                base64: encode(&png),
+                picture: kind(format),
+            });
+        }
+    }
     if let Some(jpeg) = within(&fitted, JPEG_QUALITY) {
         return Some(Image {
             media_type: "image/jpeg",
@@ -319,6 +330,14 @@ fn within(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
     (jpeg.len() <= SEND_BYTES).then_some(jpeg)
 }
 
+/// Re-encode as PNG (lossless), or `None` when that would be too heavy.
+fn within_png(image: &DynamicImage) -> Option<Vec<u8>> {
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, ImageFormat::Png).ok()?;
+    let png = out.into_inner();
+    (png.len() <= SEND_BYTES).then_some(png)
+}
+
 /// JPEG has no alpha: composite onto white first, or every transparent sticker
 /// arrives with black corners.
 fn jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
@@ -421,14 +440,25 @@ mod tests {
     }
 
     #[test]
-    fn a_big_picture_is_fitted_and_re_encoded() {
+    fn a_big_screenshot_stays_lossless_and_is_fitted() {
         let bytes = png(&rgb(3000, 2000, [200, 100, 50]));
+        let image = prepare(&bytes).expect("prepared");
+        assert_eq!(image.media_type, "image/png");
+        assert_eq!(image.picture, Picture::Still);
+        let picture = decoded(&image);
+        assert_eq!(picture.width(), MAX_SIDE);
+        assert_eq!(picture.height(), 1365);
+    }
+
+    #[test]
+    fn a_big_jpeg_photo_is_fitted_and_re_encoded() {
+        let bytes = jpeg(&rgb(3000, 2000, [200, 100, 50]), 80).expect("jpeg");
         let image = prepare(&bytes).expect("prepared");
         assert_eq!(image.media_type, "image/jpeg");
         assert_eq!(image.picture, Picture::Still);
         let picture = decoded(&image);
         assert_eq!(picture.width(), MAX_SIDE);
-        assert_eq!(picture.height(), 1045);
+        assert_eq!(picture.height(), 1365);
     }
 
     #[test]

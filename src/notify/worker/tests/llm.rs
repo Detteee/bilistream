@@ -718,6 +718,36 @@ async fn the_bound_admin_gets_an_answer_in_private_chat() {
     );
 }
 
+/// Private chat must scrub QQ markup exactly like the group paths do. Before
+/// this, an animated face reached the model as `<faceType=1,faceId=…>` and the
+/// model tried to read the numbers as a sentence.
+#[tokio::test]
+async fn a_face_in_private_chat_reaches_the_model_as_a_name() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("哈哈"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(private("<faceType=1,faceId=178>", "c-face-1", now))
+        .await;
+    let _ = wait_messages(&mock, 1).await;
+
+    let seen = relay.seen.lock().unwrap();
+    let body = &seen.first().expect("模型应该收到一次请求").1;
+    let user = body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"].as_str())
+        .expect("请求里要有一条用户消息");
+    assert!(user.contains("[表情:斜眼笑]"), "{user}");
+    assert!(!user.contains("faceType"), "{user}");
+}
+
 /// Only the bound admin is answered. A group owner or admin is a different
 /// thing entirely, and so is any stranger who finds the bot.
 #[tokio::test]

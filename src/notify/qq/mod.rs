@@ -3,6 +3,7 @@
 pub mod api;
 pub mod card;
 pub mod errors;
+pub mod faces;
 pub mod gateway;
 pub mod token;
 

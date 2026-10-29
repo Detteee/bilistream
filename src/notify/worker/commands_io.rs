@@ -257,7 +257,15 @@ impl Worker {
                         // Only a read-only command gets an answer. A voice
                         // question arrives as an empty string: the transcript
                         // (or the refusal to guess) stands in for it.
-                        let heard = super::super::voice::heard(&content, attachment.as_ref());
+                        //
+                        // Private chat used to skip this scrub: a face arrived
+                        // as the raw `<faceType=…>` tag and the model tried to
+                        // read the numbers as a sentence. Group paths have
+                        // always gone through `plain_text`; do the same here.
+                        let heard = super::super::format::plain_text(&super::super::voice::heard(
+                            &content,
+                            attachment.as_ref(),
+                        ));
                         match super::super::routing::private(&heard) {
                             super::super::routing::Private::Command(cmd) => {
                                 self.answer_command(cmd, now).await;

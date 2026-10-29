@@ -577,14 +577,29 @@ fn mention_markup_never_reaches_the_model() {
 }
 
 #[test]
-fn a_qq_face_becomes_a_marker_instead_of_markup() {
-    assert_eq!(plain_text("<faceType=1,faceId=178>"), EMOJI_MARKER);
+fn a_qq_face_becomes_a_named_marker_instead_of_markup() {
+    // `ext` is absent, but QQ's own id table still knows the name.
+    assert_eq!(plain_text("<faceType=1,faceId=178>"), "[表情:斜眼笑]");
     assert_eq!(
         plain_text("<@!123> <faceType=1,faceId=5> 在吗"),
-        "[表情] 在吗"
+        "[表情:流泪] 在吗"
     );
+    // An id outside the table still says a face arrived, never the raw tag.
+    assert_eq!(plain_text("<faceType=1,faceId=9999>"), EMOJI_MARKER);
     // A stray `<` that is not markup survives: it is someone's text.
     assert_eq!(plain_text("a < b"), "a < b");
+}
+
+#[test]
+fn a_market_face_uses_its_summary_not_raw_markup() {
+    assert_eq!(
+        plain_text("<mface emoji_id=\"1\" summary=\"[抱抱]\">"),
+        "[表情:抱抱]"
+    );
+    assert_eq!(plain_text("<marketFace name='猫猫虫'>"), "[表情:猫猫虫]");
+    // No readable attribute: still a face, never a wall of numbers.
+    assert_eq!(plain_text("<mface emoji_id=\"1\">"), EMOJI_MARKER);
+    assert!(emoji_only("[表情:抱抱]"));
 }
 
 #[test]

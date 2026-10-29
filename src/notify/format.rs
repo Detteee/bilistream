@@ -12,6 +12,7 @@
 use super::event::{reason_text, EventKind, Severity};
 use super::ledger::NotifyLedger;
 use super::policy::{ItemKind, OutItem, LATCHED_REASONS};
+use super::qq::faces;
 use chrono::{FixedOffset, TimeZone};
 use std::collections::HashMap;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -216,16 +217,35 @@ pub(crate) fn plain_text(raw: &str) -> String {
     let mut out = String::with_capacity(mentions.len());
     let mut chars = mentions.chars().peekable();
     while let Some(character) = chars.next() {
-        if character == '<' && starts_with(&chars, "faceType") {
-            let mut tag = String::from("faceType");
-            for next in chars.by_ref() {
-                if next == '>' {
-                    break;
+        if character == '<' {
+            if starts_with(&chars, "faceType") {
+                let mut tag = String::from("faceType");
+                for next in chars.by_ref() {
+                    if next == '>' {
+                        break;
+                    }
+                    tag.push(next);
                 }
-                tag.push(next);
+                out.push_str(&face_label(&tag));
+                continue;
             }
-            out.push_str(&face_label(&tag));
-            continue;
+            // Market-face stickers (saved sticker packs) travel as `<mface ...>`
+            // on some clients. Left alone, the whole tag reaches the model as
+            // gibberish; its `summary` attribute is the only readable name.
+            if starts_with(&chars, "mface")
+                || starts_with(&chars, "marketFace")
+                || starts_with(&chars, "market_face")
+            {
+                let mut tag = String::new();
+                for next in chars.by_ref() {
+                    if next == '>' {
+                        break;
+                    }
+                    tag.push(next);
+                }
+                out.push_str(&market_label(&tag));
+                continue;
+            }
         }
         out.push(character);
     }
@@ -244,9 +264,7 @@ pub(crate) const EMOJI_MARKER: &str = "[表情]";
 /// Keeping it is free and tells the model *which* face arrived instead of only
 /// that one did: `[表情:满布问号]` is a joke, `[表情]` is noise.
 fn face_label(tag: &str) -> String {
-    let name = tag
-        .split_once("ext=\"")
-        .map(|(_, rest)| rest.split('"').next().unwrap_or_default())
+    let name = attribute(tag, "ext")
         .and_then(|encoded| {
             let bytes =
                 base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
@@ -254,20 +272,74 @@ fn face_label(tag: &str) -> String {
             let text = text.get("text")?.as_str()?.trim().to_string();
             Some(text)
         })
-        .map(|text| {
-            text.trim_matches(|c| c == '[' || c == ']')
-                .trim()
-                .to_string()
-        })
-        .filter(|name| !name.is_empty() && name.chars().count() <= FACE_NAME_MAX_CHARS);
+        .map(|text| clean_name(&text))
+        .filter(|name| !name.is_empty())
+        // `ext` is not on every client. The numeric id is, and QQ's own face
+        // table turns it into a name the model can react to.
+        .or_else(|| {
+            face_id(tag)
+                .and_then(faces::name)
+                .map(clean_name)
+                .filter(|name| !name.is_empty())
+        });
     match name {
         Some(name) => format!("{EMOJI_PREFIX}:{name}]"),
         None => EMOJI_MARKER.to_string(),
     }
 }
 
-/// A face name longer than this is not a name; it is something else wearing a
-/// `text` key.
+/// The numeric id inside a `<faceType=1,faceId=178>` tag.
+fn face_id(tag: &str) -> Option<u16> {
+    let rest = tag.split_once("faceId=")?.1.trim_start_matches(['\'', '"']);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// A sticker name travels in one of several attributes depending on the client.
+fn market_label(tag: &str) -> String {
+    let name = ["summary", "name", "text"]
+        .into_iter()
+        .filter_map(|key| attribute(tag, key))
+        .map(clean_name)
+        .find(|name| !name.is_empty());
+    match name {
+        Some(name) => format!("{EMOJI_PREFIX}:{name}]"),
+        None => EMOJI_MARKER.to_string(),
+    }
+}
+
+fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = tag.split_once(&format!("{key}="))?;
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(&rest[..end])
+}
+
+/// Keep a label short and clean: no wrapping brackets, no entities, one line.
+fn clean_name(text: &str) -> String {
+    let text = text
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let text = text
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim()
+        .replace(['\n', '\r', '\t'], " ");
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(FACE_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// A label is a cue, not a caption: long ones are cut rather than dropped.
 const FACE_NAME_MAX_CHARS: usize = 12;
 
 /// Whether a line is nothing but faces and whitespace.
