@@ -441,6 +441,41 @@ test('开播通知：回读视图优先，缺省回落到 config 快照', async 
   assert.equal(llmView({ config: { llm: {} } }).commentLive, false);
 });
 
+test('开播通知：等评论的秒数从 config.llm.comment_grace_secs 渲染', async () => {
+  await withPanel(BING, async ({ els }) => {
+    assert.equal(els.commentGrace.value, '45', '面板显示配置里的秒数');
+    assert.equal(els.commentGrace.disabled, false);
+  }, { llm: { comment_live: true, comment_grace_secs: 45 } });
+});
+
+test('开播通知：等评论的秒数缺省 30，越界夹回 0–120', async () => {
+  const { llmView, llmPatch, llmPatchMatches, clampCommentGrace } = await import('../src/js/notify-llm-view.js');
+  assert.equal(llmView({ config: { llm: {} }, llm: {} }).commentGrace, 30, '缺省等 30 秒');
+  assert.equal(llmView({ config: { llm: {} }, llm: { comment_grace_secs: 12 } }).commentGrace, 12);
+  assert.equal(clampCommentGrace(999), 120, '上限两分钟');
+  assert.equal(clampCommentGrace(-5), 0, '0 表示从不等待');
+  assert.equal(clampCommentGrace(''), 30, '清空输入框不当成 0');
+  assert.equal(clampCommentGrace('abc'), 30);
+  assert.equal(llmPatch({ commentGrace: '15' }).comment_grace_secs, 15);
+  assert.equal(llmPatch({}).comment_grace_secs, 30, '老调用方不带这个字段时用缺省值');
+  const patch = llmPatch({ commentGrace: 20 });
+  assert.equal(llmPatchMatches(patch, { ...patch }), true);
+  assert.equal(llmPatchMatches(patch, { ...patch, comment_grace_secs: 0 }), false);
+});
+
+test('开播通知：改秒数走同一条 patch 保存路径', async () => {
+  await withPanel(BING, async ({ doc, els, calls }) => {
+    const marker = doc.getElementById(IDS.configDirty);
+    assert.equal(marker.hidden, true);
+    els.commentGrace.value = '7';
+    els.commentGrace.dispatch('input');
+    assert.equal(marker.hidden, false, '改秒数应点亮「有未保存的更改」');
+    await els.saveConfig.click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].body.config.llm.comment_grace_secs, 7);
+  });
+});
+
 test('开播通知：llmPatch 与回读校验都带上 comment_live', async () => {
   const { llmPatch, llmPatchMatches } = await import('../src/js/notify-llm-view.js');
   const patch = llmPatch({ commentLive: true });
@@ -459,7 +494,7 @@ test('联网搜索在判定页签内，控件 id 与关键文案齐全', async (
     'notify-llm-search-endpoint', 'notify-llm-search-key', 'notify-llm-search-key-status',
     'notify-llm-search-clear', 'notify-llm-search-clear-wrap', 'notify-llm-search-uses',
     'notify-llm-search-save', 'notify-llm-search-result', 'notify-llm-search-error',
-    'notify-llm-comment-live', 'notify-llm-comment-live-title',
+    'notify-llm-comment-live', 'notify-llm-comment-live-title', 'notify-llm-comment-grace',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
   }

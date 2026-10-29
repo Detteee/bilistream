@@ -269,11 +269,13 @@ pub(super) struct FollowUp {
 }
 
 impl FollowUp {
-    pub(super) fn new(pending: Pending, now: u64) -> Self {
+    /// `grace` is the panel's number for this batch, so a follow-up lives as
+    /// long as the render can plus that wait plus a minute of slack.
+    pub(super) fn new(pending: Pending, now: u64, grace: u64) -> Self {
         Self {
             name: pending.name.clone(),
             pending,
-            until: now + 2 * super::COMMENT_CAP_SECS + super::CAPTION_GRACE_SECS,
+            until: now + super::COMMENT_CAP_SECS + grace + 60,
         }
     }
 }

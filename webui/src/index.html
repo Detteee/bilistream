@@ -2933,7 +2933,16 @@
                     <input type="checkbox" id="notify-llm-comment-live">
                     <span>开播通知后面加一句助手写的话</span>
                   </label>
+                  <div class="control-group settings-inline-row">
+                    <label for="notify-llm-comment-grace">最多等它</label>
+                    <span class="settings-inline-value">
+                      <input type="number" id="notify-llm-comment-grace" min="0" max="120" step="5"
+                        aria-label="开播通知等评论的秒数">
+                      <span>秒</span>
+                    </span>
+                  </div>
                   <p class="settings-help-text">同一个群里、私聊里看到的是同一句：这句话只为一条通知生成一次。它可能会为此查一次网。关掉就只发通知本身。</p>
+                  <p class="settings-help-text">赶上就拼在同一条通知里，赶不上就先发通知、评论过一会儿单独补一条。0 表示通知从不等待。</p>
                 </section>
               </div>
 

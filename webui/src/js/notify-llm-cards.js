@@ -1211,6 +1211,10 @@ function renderLlmInto(doc, els, current, options = {}) {
     els.commentLive.checked = current?.commentLive === true;
     els.commentLive.disabled = disabled;
   }
+  if (els.commentGrace) {
+    els.commentGrace.value = String(current?.commentGrace ?? 30);
+    els.commentGrace.disabled = disabled;
+  }
   renderSwitches(doc, els.switches, current, disabled);
   renderProviders(doc, els, current, { disabled, editing: state.editingProvider !== null });
   renderModelSelect(

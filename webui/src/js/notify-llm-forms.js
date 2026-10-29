@@ -710,6 +710,7 @@ async function saveConfig() {
     enabled: document.getElementById(IDS.enabled)?.checked === true,
     // 开播通知的一句话与其它 llm 开关共用同一条 patch 保存路径。
     commentLive: document.getElementById(IDS.commentLive)?.checked === true,
+    commentGrace: document.getElementById(IDS.commentGrace)?.value ?? '',
     switches: {
       episodic: checkedSwitch('episodic'),
       members: checkedSwitch('members'),
@@ -1264,6 +1265,7 @@ function wire() {
   if (!els.panel) return;
   els.enabled?.addEventListener('change', markDirty);
   els.commentLive?.addEventListener('change', markDirty);
+  els.commentGrace?.addEventListener('input', markDirty);
   const wakeChanged = () => {
     hideError(els.wakeError);
     markDirty();

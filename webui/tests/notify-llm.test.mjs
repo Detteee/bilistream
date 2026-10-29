@@ -434,6 +434,7 @@ test('配置补丁只含开关/开播通知/模型/置顶/名字，不再带 cat
   assert.deepEqual(patch, {
     enabled: true,
     comment_live: false,
+    comment_grace_secs: 30,
     episodic: true,
     members: false,
     auto: true,

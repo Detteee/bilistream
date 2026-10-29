@@ -167,6 +167,10 @@ pub struct LlmConfig {
     /// and the same line goes to the admin and to every group: a notice that
     /// said different things per chat would be a different notice.
     pub comment_live: bool,
+    /// How long a go-live notice may wait for that line before going out
+    /// alone. The panel owns this number: a group that would rather have the
+    /// notice on time than the line attached can set it to 0.
+    pub comment_grace_secs: u64,
     /// Selected model id. Empty means the first model of the first catalog.
     pub model: String,
     /// Admin-written pins, injected into every turn.
@@ -215,6 +219,7 @@ impl Default for LlmConfig {
             knowledge: true,
             stickers: true,
             comment_live: false,
+            comment_grace_secs: 30,
             model: String::new(),
             pins: Vec::new(),
             aliases: default_aliases(),
@@ -226,6 +231,13 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    /// The grace the worker honours. Anything past two minutes is a typo and
+    /// a notice that old is not news any more, so the panel's number is only
+    /// trusted up to that.
+    pub fn caption_grace(&self) -> u64 {
+        self.comment_grace_secs.min(120)
+    }
+
     /// The selected model, or the first one when the selection is stale.
     /// `None` only when no catalog holds a model at all.
     pub fn selected(&self) -> Option<(&Provider, &LlmModel)> {
@@ -901,6 +913,16 @@ mod tests {
     fn llm_config_defaults_to_off_and_a_stale_selection_falls_back() {
         assert!(!LlmConfig::default().enabled, "助手默认关");
         assert!(LlmConfig::default().selected().is_none());
+        assert_eq!(
+            LlmConfig::default().comment_grace_secs,
+            30,
+            "通知默认等评论 30 秒"
+        );
+        let slow = LlmConfig {
+            comment_grace_secs: 9_000,
+            ..Default::default()
+        };
+        assert_eq!(slow.caption_grace(), 120, "面板的秒数只信到两分钟");
 
         let mut llm = LlmConfig {
             model: "gone".into(),

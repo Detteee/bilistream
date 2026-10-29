@@ -20,6 +20,10 @@ export const LLM_SEARCH_TEST_PATH = '/api/notify/llm/search/test';
 export const LLM_SEARCH_MAX_USES = 3;
 export const LLM_SEARCH_MIN_USES = 1;
 export const LLM_SEARCH_DEFAULT_USES = 2;
+/** 开播通知为那句评论最多等多久。0 表示从不等待，120 是后端也认的上限。 */
+export const LLM_COMMENT_GRACE_DEFAULT = 30;
+export const LLM_COMMENT_GRACE_MIN = 0;
+export const LLM_COMMENT_GRACE_MAX = 120;
 export const LLM_DECIDE_PATH = '/api/notify/llm/decide';
 export const LLM_UNMUTE_PATH = '/api/notify/llm/unmute';
 export const LLM_DECIDE_TEST_PATH = '/api/notify/llm/decide/test';
@@ -275,6 +279,7 @@ export const IDS = {
   decideTestResult: 'notify-llm-decide-test-result',
   decideError: 'notify-llm-decide-error',
   commentLive: 'notify-llm-comment-live',
+  commentGrace: 'notify-llm-comment-grace',
   configDirty: 'notify-llm-config-dirty',
   configResult: 'notify-llm-config-result',
   configError: 'notify-llm-config-error',
@@ -621,6 +626,7 @@ export function llmView(data) {
       search: normalizeSearch(null),
       decide: normalizeDecide(null),
       commentLive: false,
+      commentGrace: LLM_COMMENT_GRACE_DEFAULT,
       personas: normalizePersonas(null),
       revision: 0,
       secretRevision: null,
@@ -660,6 +666,8 @@ export function llmView(data) {
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
     commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
+    // 等评论的秒数也是普通配置字段，回读视图里没有时就落在 config 快照上。
+    commentGrace: clampCommentGrace(root.llm?.comment_grace_secs ?? llm.comment_grace_secs),
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
@@ -732,6 +740,13 @@ export function clampDecideConfidence(value, fallback = LLM_DECIDE_DEFAULT_CONFI
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(LLM_DECIDE_MAX_CONFIDENCE, Math.max(LLM_DECIDE_MIN_CONFIDENCE, Math.round(n)));
+}
+
+export function clampCommentGrace(value, fallback = LLM_COMMENT_GRACE_DEFAULT) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(LLM_COMMENT_GRACE_MAX, Math.max(LLM_COMMENT_GRACE_MIN, Math.round(n)));
 }
 
 export function clampDecidePerHour(value, fallback = LLM_DECIDE_DEFAULT_PER_HOUR) {
@@ -995,6 +1010,7 @@ export function llmPatch(input) {
   const patch = {
     enabled: source.enabled === true,
     comment_live: source.commentLive === true,
+    comment_grace_secs: clampCommentGrace(source.commentGrace),
     episodic: switches.episodic !== false,
     members: switches.members !== false,
     auto: switches.auto === true,
@@ -1014,6 +1030,7 @@ export function llmPatchMatches(patch, savedLlm) {
   if (!savedLlm || typeof savedLlm !== 'object') return false;
   if (Boolean(savedLlm.enabled) !== patch.enabled) return false;
   if ((savedLlm.comment_live === true) !== patch.comment_live) return false;
+  if (clampCommentGrace(savedLlm.comment_grace_secs) !== patch.comment_grace_secs) return false;
   if ((savedLlm.episodic !== false) !== patch.episodic) return false;
   if ((savedLlm.members !== false) !== patch.members) return false;
   if ((savedLlm.auto === true) !== patch.auto) return false;

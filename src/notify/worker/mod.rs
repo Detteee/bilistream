@@ -69,12 +69,7 @@ const SEND_CAP_SECS: u64 = 25;
 /// purpose — a relay that cannot answer should cost the caption, not the
 /// notice.
 const COMMENT_CAP_SECS: u64 = 60;
-/// How long a notice waits for its caption before going out alone.
-///
-/// Holding a live alert until the model finishes is what made a one-minute
-/// caption look like a missing notice. A line ready inside this window rides
-/// the same message; one that is not is sent straight after it.
-const CAPTION_GRACE_SECS: u64 = 30;
+
 /// Keep the gateway this long after losing execution authority, so a
 /// momentary sender-status flap does not reconnect the session.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;

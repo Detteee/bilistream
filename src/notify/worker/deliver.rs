@@ -427,8 +427,9 @@ impl Worker {
         {
             // Several go-lives in one batch have no single sentence between
             // them; the notices still go out, just without one.
+            let grace = self.cfg.llm.caption_grace();
             if let Ok(mut pending) = self.caption_pending(&batch, now).await {
-                match pending.line_within(super::CAPTION_GRACE_SECS).await {
+                match pending.line_within(grace).await {
                     Ok(line) => {
                         rendered.text.push_str("\n\n");
                         rendered.text.push_str(&line);
@@ -437,7 +438,7 @@ impl Worker {
                             markdown.push_str(&line);
                         }
                     }
-                    Err(Miss::Late) => late = Some(caption::FollowUp::new(pending, now)),
+                    Err(Miss::Late) => late = Some(caption::FollowUp::new(pending, now, grace)),
                     // A real failure is logged once by the render task.
                     Err(_) => {}
                 }
@@ -895,6 +896,7 @@ impl Worker {
         }
         let captions = Arc::clone(&self.captions);
         let participation = Arc::clone(&self.participation);
+        let grace = self.cfg.llm.caption_grace();
         tokio::spawn(async move {
             // Start every caption at once: a slow relay must not hold back the
             // channels that answered quickly.
@@ -909,7 +911,7 @@ impl Worker {
             // that misses it is not worth a late card.
             let lines = futures_util::future::join_all(pending.iter_mut().map(|slot| async move {
                 match slot {
-                    Some(caption) => caption.line_within(super::CAPTION_GRACE_SECS).await.ok(),
+                    Some(caption) => caption.line_within(grace).await.ok(),
                     None => None,
                 }
             }))
