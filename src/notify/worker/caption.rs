@@ -57,8 +57,10 @@ pub(super) struct Caption {
     episode: String,
     /// OperatorDocs store for optional caption prefer retrieve (All-only).
     store: Arc<Store>,
-    /// Sanitized `llm.caption_prefer_packs`. Empty = tip path (no retrieve).
+    /// Sanitized `llm.caption_prefer_packs`.
     prefer_packs: Vec<String>,
+    /// Sanitized `llm.caption_prefer_docs`. Prefer active = packs∪docs non-empty.
+    prefer_docs: Vec<String>,
 }
 
 impl Caption {
@@ -91,16 +93,23 @@ impl Caption {
             start: start.as_deref(),
             cover: self.cover.as_deref(),
         };
-        // Empty prefer → tip-identical (no retrieve). Non-empty → All-only
-        // filter + pin-on-miss under caption caps; never inherits 接话 prefer.
-        let knowledge = if self.prefer_packs.is_empty() {
+        // Packs∪docs both empty → tip-identical (no retrieve). Prefer active →
+        // All-only filter + pin-on-miss under caption caps; never inherits 接话.
+        // Footgun: empty packs alone must NOT skip when docs are non-empty.
+        let knowledge = if self.prefer_packs.is_empty() && self.prefer_docs.is_empty() {
             Vec::new()
         } else {
             let q = comment::caption_query(&brief);
             if q.is_empty() {
                 Vec::new()
             } else {
-                llm::knowledge::retrieve_caption(&self.store, &q, None, &self.prefer_packs)
+                llm::knowledge::retrieve_caption(
+                    &self.store,
+                    &q,
+                    None,
+                    &self.prefer_packs,
+                    &self.prefer_docs,
+                )
             }
         };
         comment::live(
@@ -351,6 +360,7 @@ impl super::Worker {
             episode,
             store: Arc::clone(&self.store),
             prefer_packs: self.cfg.llm.caption_prefer_packs(),
+            prefer_docs: self.cfg.llm.caption_prefer_docs(),
         }
     }
 }

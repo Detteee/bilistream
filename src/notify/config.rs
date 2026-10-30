@@ -304,6 +304,7 @@ impl LlmTools {
 }
 
 /// Trim, drop empty, dedupe while preserving first-seen order.
+/// Shared by prefer_packs and prefer_docs (pack ids / docs.id); cap 32×64.
 pub fn sanitize_prefer_packs(raw: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(raw.len());
     for id in raw {
@@ -351,6 +352,16 @@ pub struct LlmConfig {
     /// vs knowledge_prefer_packs empty=full FTS. Never inherits 接话 prefer.
     #[serde(default)]
     pub caption_prefer_packs: Vec<String>,
+    /// OperatorDocs doc ids preferred for 接话【频道知识】 inject (panel uploads).
+    /// Independent of knowledge_prefer_packs; hit = pack OR doc. Empty with
+    /// empty packs = tip full visible FTS. Sanitize same as prefer packs.
+    #[serde(default)]
+    pub knowledge_prefer_docs: Vec<String>,
+    /// OperatorDocs doc ids preferred for 开播附句【企划参考】 inject.
+    /// Empty with empty caption_prefer_packs = tip no inject. Never inherits
+    /// 接话 prefer docs/packs. Sanitize same as prefer packs.
+    #[serde(default)]
+    pub caption_prefer_docs: Vec<String>,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
     /// Add one assistant-written line to a go-live notice. One call per notice,
@@ -419,6 +430,8 @@ impl Default for LlmConfig {
             knowledge: true,
             knowledge_prefer_packs: Vec::new(),
             caption_prefer_packs: Vec::new(),
+            knowledge_prefer_docs: Vec::new(),
+            caption_prefer_docs: Vec::new(),
             stickers: true,
             comment_live: false,
             comment_grace_secs: 30,
@@ -444,6 +457,16 @@ impl LlmConfig {
     /// Sanitized caption prefer-pack ids (same sanitize; independent list).
     pub fn caption_prefer_packs(&self) -> Vec<String> {
         sanitize_prefer_packs(&self.caption_prefer_packs)
+    }
+
+    /// Sanitized 接话 prefer-doc ids (docs.id; same sanitize as packs).
+    pub fn prefer_docs(&self) -> Vec<String> {
+        sanitize_prefer_packs(&self.knowledge_prefer_docs)
+    }
+
+    /// Sanitized caption prefer-doc ids (same sanitize; independent list).
+    pub fn caption_prefer_docs(&self) -> Vec<String> {
+        sanitize_prefer_packs(&self.caption_prefer_docs)
     }
 
     /// The grace the worker honours. Anything past two minutes is a typo and
@@ -1099,6 +1122,22 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
             return Err("开播附句优选知识包 id 过长".to_string());
         }
     }
+    if llm.knowledge_prefer_docs.len() > 64 {
+        return Err("接话优选文档过多".to_string());
+    }
+    for id in &llm.knowledge_prefer_docs {
+        if id.chars().count() > 128 {
+            return Err("接话优选文档 id 过长".to_string());
+        }
+    }
+    if llm.caption_prefer_docs.len() > 64 {
+        return Err("开播附句优选文档过多".to_string());
+    }
+    for id in &llm.caption_prefer_docs {
+        if id.chars().count() > 128 {
+            return Err("开播附句优选文档 id 过长".to_string());
+        }
+    }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
     }
@@ -1431,14 +1470,22 @@ mod tests {
         let mut cfg = LlmConfig::default();
         assert!(cfg.prefer_packs().is_empty());
         assert!(cfg.caption_prefer_packs().is_empty());
+        assert!(cfg.prefer_docs().is_empty());
+        assert!(cfg.caption_prefer_docs().is_empty());
         cfg.knowledge_prefer_packs = raw.clone();
         assert_eq!(cfg.prefer_packs(), vec!["vspo", "other", "third"]);
-        cfg.caption_prefer_packs = raw;
+        cfg.caption_prefer_packs = raw.clone();
         assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
-        // Lists stay independent: clearing 接话 does not clear caption.
+        cfg.knowledge_prefer_docs = raw.clone();
+        assert_eq!(cfg.prefer_docs(), vec!["vspo", "other", "third"]);
+        cfg.caption_prefer_docs = raw;
+        assert_eq!(cfg.caption_prefer_docs(), vec!["vspo", "other", "third"]);
+        // Lists stay independent: clearing 接话 packs does not clear caption/docs.
         cfg.knowledge_prefer_packs.clear();
         assert!(cfg.prefer_packs().is_empty());
         assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
+        assert_eq!(cfg.prefer_docs(), vec!["vspo", "other", "third"]);
+        assert_eq!(cfg.caption_prefer_docs(), vec!["vspo", "other", "third"]);
     }
 
     #[test]

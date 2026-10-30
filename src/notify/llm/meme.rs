@@ -754,7 +754,7 @@ mod tests {
             "kb_search/tool_search must not hit meme rows: {kb:?}"
         );
         let retrieved =
-            super::super::knowledge::retrieve(&temp.1, "plane-meme-unique-xyz", Some(1), vec![], &[]);
+            super::super::knowledge::retrieve(&temp.1, "plane-meme-unique-xyz", Some(1), vec![], &[], &[]);
         assert!(
             retrieved.iter().all(|s| !s.contains("plane-meme-unique-xyz")),
             "{retrieved:?}"

@@ -964,6 +964,7 @@ impl Worker {
             episodic: false,
             knowledge: self.cfg.llm.knowledge,
             knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
+            knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
             // Private chat has no room transcript, and no judge behind it.
             room: Vec::new(),
             brief: None,
@@ -1877,6 +1878,7 @@ impl Worker {
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
             knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
+            knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
             room: self.room_excerpt(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.

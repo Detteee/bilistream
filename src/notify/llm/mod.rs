@@ -412,6 +412,8 @@ pub(crate) struct Job {
     pub(crate) knowledge: bool,
     /// OperatorDocs prefer packs for this turn (sanitized copy from cfg).
     pub(crate) knowledge_prefer_packs: Vec<String>,
+    /// OperatorDocs prefer doc ids for this turn (sanitized; OR with packs).
+    pub(crate) knowledge_prefer_docs: Vec<String>,
     /// The member-only slice of the room transcript, already capped by
     /// [`room::RoomLog::reply_excerpt`]. Empty in private chat.
     pub(crate) room: Vec<room::LogLine>,
@@ -591,6 +593,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             static_hits,
             job.knowledge,
             &job.knowledge_prefer_packs,
+            &job.knowledge_prefer_docs,
         )
     };
     // MemeGlossary inject: local-only, gated by ask-like heuristic (Q3).
