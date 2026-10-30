@@ -6806,10 +6806,13 @@ html.light-theme .analytics {
   font-size: var(--fs-xs);
 }
 .notify-settings .notify-llm-participation-armed,
-.notify-settings .notify-llm-decision-post-bot {
+.notify-settings .notify-llm-participation-inflight,
+.notify-settings .notify-llm-decision-post-bot,
+.notify-settings .notify-llm-decision-inflight {
   font-size: var(--fs-xs);
 }
-.notify-settings .notify-llm-decision[data-post-bot-next="1"] .notify-llm-decision-why {
+.notify-settings .notify-llm-decision[data-post-bot-next="1"] .notify-llm-decision-why,
+.notify-settings .notify-llm-decision[data-inflight-followup="1"] .notify-llm-decision-why {
   color: var(--warn, var(--text));
 }
 .notify-settings .notify-llm-decision-why {

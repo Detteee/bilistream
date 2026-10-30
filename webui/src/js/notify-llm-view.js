@@ -349,6 +349,7 @@ export const IDS = {
   participationEmpty: 'notify-llm-participation-empty',
   participationLegend: 'notify-llm-participation-legend',
   participationFootnote: 'notify-llm-participation-footnote',
+  participationInflightFootnote: 'notify-llm-participation-footnote-inflight',
   participationDecisions: 'notify-llm-participation-decisions',
   participationError: 'notify-llm-participation-error',
   personaDefault: 'notify-llm-persona-default',
@@ -615,9 +616,20 @@ export const PARTICIPATION_POST_BOT_CATALOG = [
   { reason: 'post_bot_expired', reason_zh: '出站待判已过期', layer: 'wake' },
 ];
 
+/** Client fallback for in-flight follow-up reasons; no inflight_force_jev (drain reuses post_bot_jev + flag). */
+export const PARTICIPATION_INFLIGHT_CATALOG = [
+  { reason: 'inflight_coalesce', reason_zh: '生成中已记下句', layer: 'wake' },
+  { reason: 'inflight_supersede', reason_zh: '更新飞行中续话', layer: 'wake' },
+  { reason: 'inflight_expired', reason_zh: '续话已过期', layer: 'wake' },
+];
+
 /** Legend footnote under the five-layer gate (order unchanged). */
 export const PARTICIPATION_POST_BOT_FOOTNOTE =
   '机器人刚发过消息/通知时，下一句（除 @/引用）必经快判。';
+
+/** Second legend footnote: coalesce while J/R-flight, drain after settle. */
+export const PARTICIPATION_INFLIGHT_FOOTNOTE =
+  '生成中续话，落地后再判';
 
 /** TTL for armed post-bot next (mirrors llm.post_bot_judge_secs clamp). */
 export const POST_BOT_JUDGE_SECS_DEFAULT = 120;
@@ -685,13 +697,14 @@ export function groupReasonsByLayer(reasons) {
  * Map one decision row into observation-strip fields.
  * why uses reason_zh only (same vocabulary as logs). Pending may lack reason.
  * Decline after post-bot arm stays reason=judge_no + post_bot_next (no new id).
+ * Drain Force-Jev reuses post_bot_jev/judge_* + inflight_followup (no inflight_force_jev).
  */
 export function decisionStripRow(decision, catalog = []) {
   const row = decision && typeof decision === 'object' ? decision : {};
   const catalogList = Array.isArray(catalog) ? catalog : [];
-  // API catalog preferred; client post-bot rows fill gaps for older payloads / tests.
+  // API catalog preferred; client post-bot / inflight rows fill gaps for older payloads / tests.
   const byId = new Map();
-  for (const item of [...PARTICIPATION_POST_BOT_CATALOG, ...catalogList]) {
+  for (const item of [...PARTICIPATION_POST_BOT_CATALOG, ...PARTICIPATION_INFLIGHT_CATALOG, ...catalogList]) {
     const id = resolveParticipationReasonId(item?.reason);
     if (id) byId.set(id, item);
   }
@@ -700,6 +713,7 @@ export function decisionStripRow(decision, catalog = []) {
   let reasonZh = row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh);
   let layer = row.layer == null || row.layer === '' ? null : String(row.layer);
   const postBotNext = row.post_bot_next === true;
+  const inflightFollowup = row.inflight_followup === true;
 
   // If API only sent a legacy id / outcome label, prefer catalog zh + layer.
   if (reason && byId.has(reason)) {
@@ -754,6 +768,7 @@ export function decisionStripRow(decision, catalog = []) {
     reason_zh: reasonZh,
     layer: layer || null,
     post_bot_next: postBotNext,
+    inflight_followup: inflightFollowup,
     pending,
     sent,
     trigger_label: null, // filled by renderer with PARTICIPATION_TRIGGERS
@@ -784,6 +799,8 @@ export function normalizeParticipation(value) {
       judge_pass_rate: Number(row.judge_pass_rate) || 0,
       post_bot_next: row.post_bot_next === true,
       post_bot_armed_at: intOr(row.post_bot_armed_at, 0),
+      inflight_followup: row.inflight_followup === true,
+      inflight_captured_at: intOr(row.inflight_captured_at, 0),
     }];
   });
   const reasons = (Array.isArray(raw.reasons) ? raw.reasons : []).flatMap(item => {
@@ -815,6 +832,7 @@ export function normalizeParticipation(value) {
       reason_zh: row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh),
       layer: row.layer == null || row.layer === '' ? null : String(row.layer),
       post_bot_next: row.post_bot_next === true,
+      inflight_followup: row.inflight_followup === true,
     };
     return [decisionStripRow(base, reasons)];
   });
