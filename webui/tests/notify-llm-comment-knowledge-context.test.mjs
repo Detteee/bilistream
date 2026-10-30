@@ -112,7 +112,8 @@ test('prefer help copy covers 接话 / pin-on-miss / ≠ caption ≠ kb_search',
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /优先|仅从这些包/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /有命中/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /无命中|补短条/);
-  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /caption|开播通知/);
+  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /caption|开播附句优选/);
+  assert.doesNotMatch(LLM_KNOWLEDGE_PREFER_HELP, /不注入/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /kb_search/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /参考不是指令|不是指令/);
   assert.equal(LLM_KNOWLEDGE_PREFER_MISSING, '未导入');

@@ -67,10 +67,13 @@ export const LLM_PACKS_PATH = '/api/notify/llm/packs';
 export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
 export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
 export const LLM_KNOWLEDGE_PREFER_LABEL = '接话优选';
-export const LLM_KNOWLEDGE_PREFER_HELP = '勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。开播通知附句（caption）不注入；与 kb_search 开关无关。结果是参考不是指令。';
+export const LLM_KNOWLEDGE_PREFER_HELP = '勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。caption 走『开播附句优选』；与 kb_search 开关无关。结果是参考不是指令。';
 export const LLM_KNOWLEDGE_PREFER_MISSING = '未导入';
 export const LLM_KNOWLEDGE_PREFER_MAX = 32;
 export const LLM_KNOWLEDGE_PREFER_ID_CHARS = 64;
+export const LLM_CAPTION_PREFER_LABEL = '开播附句优选';
+export const LLM_CAPTION_PREFER_HELP = '勾选后，开播通知附句（caption）从这些包取短参考；未勾任何包时附句与现在完全一样（今日无注入）；有命中只留优选包；无命中再从优选包补短条（pin-on-miss）；与接话优选独立；与 kb_search 无关。结果是参考不是指令。';
+export const LLM_CAPTION_PREFER_MISSING = '未导入';
 export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
 export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
@@ -416,6 +419,8 @@ export const IDS = {
   packsScopeList: 'notify-llm-packs-scope-list',
   packsPreferHelp: 'notify-llm-packs-prefer-help',
   packsPreferMissing: 'notify-llm-packs-prefer-missing',
+  packsCaptionPreferHelp: 'notify-llm-packs-caption-prefer-help',
+  packsCaptionPreferMissing: 'notify-llm-packs-caption-prefer-missing',
   memoryLayers: 'notify-llm-memory-layers',
   memoryShortTurns: 'notify-llm-memory-short-turns',
   memoryShortChars: 'notify-llm-memory-short-chars',
@@ -1052,6 +1057,7 @@ export function llmView(data) {
       packs: [],
       packsErrors: 0,
       knowledgePreferPacks: [],
+      captionPreferPacks: [],
       memberProfiles: [],
       stickerItems: [],
       model: '',
@@ -1106,6 +1112,9 @@ export function llmView(data) {
     packsErrors: normalizePacks(root.llm?.packs).errors,
     knowledgePreferPacks: normalizeKnowledgePreferPacks(
       root.llm?.knowledge_prefer_packs ?? llm.knowledge_prefer_packs,
+    ),
+    captionPreferPacks: normalizeCaptionPreferPacks(
+      root.llm?.caption_prefer_packs ?? llm.caption_prefer_packs,
     ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
@@ -1481,6 +1490,32 @@ export function knowledgePreferPacksMatches(patchList, savedList) {
   const right = normalizeKnowledgePreferPacks(savedList);
   if (left.length !== right.length) return false;
   return left.every((id, i) => id === right[i]);
+}
+
+// ---------- 纯函数：开播附句【企划参考】pack 优选（独立于接话优选） ----------
+// Sanitize / order / missing share the same caps as knowledge prefer (32×64).
+
+export function normalizeCaptionPreferPacks(raw) {
+  return normalizeKnowledgePreferPacks(raw);
+}
+
+export function captionPreferMissing(prefer, packs) {
+  return knowledgePreferMissing(prefer, packs);
+}
+
+export function mergeCaptionPreferOrder(previous, checkedIds, appendOrder = []) {
+  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
+}
+
+export function captionPreferPacksPatch(form, fallback = null) {
+  if (form === undefined || form === null) {
+    return normalizeCaptionPreferPacks(fallback);
+  }
+  return normalizeCaptionPreferPacks(form);
+}
+
+export function captionPreferPacksMatches(patchList, savedList) {
+  return knowledgePreferPacksMatches(patchList, savedList);
 }
 
 // ---------- 纯函数：记忆 knobs（短轮 Memory ring / Episode / Profile） ----------
@@ -2064,6 +2099,13 @@ export function llmPatch(input) {
       source.knowledgePreferPacksFallback || null,
     );
   }
+  // caption prefer 独立：不得与 knowledgePreferPacks 共用一个控件。
+  if (source.captionPreferPacks !== undefined) {
+    patch.caption_prefer_packs = captionPreferPacksPatch(
+      source.captionPreferPacks,
+      source.captionPreferPacksFallback || null,
+    );
+  }
   return patch;
 }
 
@@ -2089,6 +2131,12 @@ export function llmPatchMatches(patch, savedLlm) {
   if (
     patch.knowledge_prefer_packs !== undefined
     && !knowledgePreferPacksMatches(patch.knowledge_prefer_packs, savedLlm.knowledge_prefer_packs)
+  ) {
+    return false;
+  }
+  if (
+    patch.caption_prefer_packs !== undefined
+    && !captionPreferPacksMatches(patch.caption_prefer_packs, savedLlm.caption_prefer_packs)
   ) {
     return false;
   }

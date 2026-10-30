@@ -6960,8 +6960,17 @@ html.light-theme .analytics {
   overflow-wrap: anywhere;
 }
 
-.notify-settings .notify-llm-pack-prefer {
+.notify-settings .notify-llm-pack-prefer-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
   margin-top: var(--sp-1);
+  align-items: center;
+}
+
+.notify-settings .notify-llm-pack-prefer,
+.notify-settings .notify-llm-pack-caption-prefer {
+  margin-top: 0;
   font-size: var(--fs-sm);
 }
 
@@ -6974,7 +6983,8 @@ html.light-theme .analytics {
   margin-left: var(--sp-2);
 }
 
-.notify-settings .notify-llm-packs-prefer-missing {
+.notify-settings .notify-llm-packs-prefer-missing,
+.notify-settings .notify-llm-packs-caption-prefer-missing {
   margin: 0;
   color: var(--muted);
 }

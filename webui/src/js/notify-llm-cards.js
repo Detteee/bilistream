@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -1698,10 +1698,12 @@ function renderPacksInto(doc, els, current, options = {}) {
   const packs = Array.isArray(current?.packs) ? current.packs : normalizePacks(current?.packs).packs;
   const groups = Array.isArray(current?.assistantGroups) ? current.assistantGroups : [];
   const preferFromView = normalizeKnowledgePreferPacks(current?.knowledgePreferPacks);
+  const captionPreferFromView = normalizeCaptionPreferPacks(current?.captionPreferPacks);
   setText(els.packsCount, String(packs.length));
   setText(els.packsEmpty, LLM_PACKS_EMPTY);
   setHidden(els.packsEmpty, packs.length > 0);
   if (els.packsPreferHelp) setText(els.packsPreferHelp, LLM_KNOWLEDGE_PREFER_HELP);
+  if (els.packsCaptionPreferHelp) setText(els.packsCaptionPreferHelp, LLM_CAPTION_PREFER_HELP);
   if (els.packsImport) els.packsImport.disabled = disabled || packs.length === 0;
   if (els.packsScopeAll) els.packsScopeAll.disabled = disabled;
   if (els.packsScopeGroups) els.packsScopeGroups.disabled = disabled;
@@ -1738,8 +1740,8 @@ function renderPacksInto(doc, els, current, options = {}) {
     }
   }
 
-  // Prefer draft: if prefer checkboxes already in DOM (re-render while dirty), keep them;
-  // otherwise bind from view. Missing-id rows also feed the draft set.
+  // Prefer drafts: if prefer checkboxes already in DOM (re-render while dirty), keep them;
+  // otherwise bind from view. Knowledge and caption prefer are independent controls.
   let preferSet;
   const existingPreferInputs = typeof els.packsList.querySelectorAll === 'function'
     ? els.packsList.querySelectorAll('.notify-llm-pack-prefer-input')
@@ -1753,7 +1755,28 @@ function renderPacksInto(doc, els, current, options = {}) {
     preferSet = new Set(preferFromView);
   }
 
-  const missing = knowledgePreferMissing([...preferSet], packs);
+  let captionPreferSet;
+  const existingCaptionPreferInputs = typeof els.packsList.querySelectorAll === 'function'
+    ? els.packsList.querySelectorAll('.notify-llm-pack-caption-prefer-input')
+    : [];
+  if (existingCaptionPreferInputs.length > 0) {
+    captionPreferSet = new Set();
+    for (const input of existingCaptionPreferInputs) {
+      if (input.checked) captionPreferSet.add(String(input.dataset.packId || input.value || '').trim());
+    }
+  } else {
+    captionPreferSet = new Set(captionPreferFromView);
+  }
+
+  const knowledgeMissing = knowledgePreferMissing([...preferSet], packs);
+  const captionMissing = captionPreferMissing([...captionPreferSet], packs);
+  const missingIds = [];
+  const missingSeen = new Set();
+  for (const id of [...knowledgeMissing, ...captionMissing]) {
+    if (missingSeen.has(id)) continue;
+    missingSeen.add(id);
+    missingIds.push(id);
+  }
 
   const packCards = packs.map(pack => {
     const card = doc.createElement('article');
@@ -1776,8 +1799,10 @@ function renderPacksInto(doc, els, current, options = {}) {
       desc.textContent = pack.description;
       head.append(desc);
     }
-    const preferRow = doc.createElement('label');
-    preferRow.className = 'notify-llm-check-row notify-llm-pack-prefer';
+    const preferRow = doc.createElement('div');
+    preferRow.className = 'notify-llm-pack-prefer-row';
+    const knowledgePreferLabel = doc.createElement('label');
+    knowledgePreferLabel.className = 'notify-llm-check-row notify-llm-pack-prefer';
     const preferInput = doc.createElement('input');
     preferInput.type = 'checkbox';
     preferInput.className = 'notify-llm-pack-prefer-input';
@@ -1788,7 +1813,21 @@ function renderPacksInto(doc, els, current, options = {}) {
     preferInput.setAttribute('aria-label', `${LLM_KNOWLEDGE_PREFER_LABEL} ${pack.title || pack.id}`);
     const preferSpan = doc.createElement('span');
     preferSpan.textContent = LLM_KNOWLEDGE_PREFER_LABEL;
-    preferRow.append(preferInput, preferSpan);
+    knowledgePreferLabel.append(preferInput, preferSpan);
+    const captionPreferLabel = doc.createElement('label');
+    captionPreferLabel.className = 'notify-llm-check-row notify-llm-pack-caption-prefer';
+    const captionPreferInput = doc.createElement('input');
+    captionPreferInput.type = 'checkbox';
+    captionPreferInput.className = 'notify-llm-pack-caption-prefer-input';
+    captionPreferInput.value = pack.id;
+    captionPreferInput.dataset.packId = pack.id;
+    captionPreferInput.checked = captionPreferSet.has(pack.id);
+    captionPreferInput.disabled = disabled;
+    captionPreferInput.setAttribute('aria-label', `${LLM_CAPTION_PREFER_LABEL} ${pack.title || pack.id}`);
+    const captionPreferSpan = doc.createElement('span');
+    captionPreferSpan.textContent = LLM_CAPTION_PREFER_LABEL;
+    captionPreferLabel.append(captionPreferInput, captionPreferSpan);
+    preferRow.append(knowledgePreferLabel, captionPreferLabel);
     head.append(preferRow);
     const list = doc.createElement('div');
     list.className = 'notify-llm-pack-files';
@@ -1827,8 +1866,8 @@ function renderPacksInto(doc, els, current, options = {}) {
     return card;
   });
 
-  // Weak「未导入」rows for prefer ids not in local packs list (order = prefer order).
-  const missingCards = missing.map(id => {
+  // Weak「未导入」rows for prefer ids not in local packs (union; independent checkboxes).
+  const missingCards = missingIds.map(id => {
     const card = doc.createElement('article');
     card.className = 'notify-llm-pack notify-llm-pack-missing';
     card.dataset.packId = id;
@@ -1841,20 +1880,44 @@ function renderPacksInto(doc, els, current, options = {}) {
     badge.className = 'cluster-badge notify-llm-pack-missing-badge';
     badge.textContent = LLM_KNOWLEDGE_PREFER_MISSING;
     head.append(title, badge);
-    const preferRow = doc.createElement('label');
-    preferRow.className = 'notify-llm-check-row notify-llm-pack-prefer';
-    const preferInput = doc.createElement('input');
-    preferInput.type = 'checkbox';
-    preferInput.className = 'notify-llm-pack-prefer-input';
-    preferInput.value = id;
-    preferInput.dataset.packId = id;
-    preferInput.dataset.missing = '1';
-    preferInput.checked = true;
-    preferInput.disabled = disabled;
-    preferInput.setAttribute('aria-label', `${LLM_KNOWLEDGE_PREFER_LABEL} ${id}（${LLM_KNOWLEDGE_PREFER_MISSING}）`);
-    const preferSpan = doc.createElement('span');
-    preferSpan.textContent = `${LLM_KNOWLEDGE_PREFER_LABEL}（${LLM_KNOWLEDGE_PREFER_MISSING}）`;
-    preferRow.append(preferInput, preferSpan);
+    const preferRow = doc.createElement('div');
+    preferRow.className = 'notify-llm-pack-prefer-row';
+    const inKnowledge = preferSet.has(id);
+    const inCaption = captionPreferSet.has(id);
+    if (inKnowledge) {
+      const knowledgePreferLabel = doc.createElement('label');
+      knowledgePreferLabel.className = 'notify-llm-check-row notify-llm-pack-prefer';
+      const preferInput = doc.createElement('input');
+      preferInput.type = 'checkbox';
+      preferInput.className = 'notify-llm-pack-prefer-input';
+      preferInput.value = id;
+      preferInput.dataset.packId = id;
+      preferInput.dataset.missing = '1';
+      preferInput.checked = true;
+      preferInput.disabled = disabled;
+      preferInput.setAttribute('aria-label', `${LLM_KNOWLEDGE_PREFER_LABEL} ${id}（${LLM_KNOWLEDGE_PREFER_MISSING}）`);
+      const preferSpan = doc.createElement('span');
+      preferSpan.textContent = `${LLM_KNOWLEDGE_PREFER_LABEL}（${LLM_KNOWLEDGE_PREFER_MISSING}）`;
+      knowledgePreferLabel.append(preferInput, preferSpan);
+      preferRow.append(knowledgePreferLabel);
+    }
+    if (inCaption) {
+      const captionPreferLabel = doc.createElement('label');
+      captionPreferLabel.className = 'notify-llm-check-row notify-llm-pack-caption-prefer';
+      const captionPreferInput = doc.createElement('input');
+      captionPreferInput.type = 'checkbox';
+      captionPreferInput.className = 'notify-llm-pack-caption-prefer-input';
+      captionPreferInput.value = id;
+      captionPreferInput.dataset.packId = id;
+      captionPreferInput.dataset.missing = '1';
+      captionPreferInput.checked = true;
+      captionPreferInput.disabled = disabled;
+      captionPreferInput.setAttribute('aria-label', `${LLM_CAPTION_PREFER_LABEL} ${id}（${LLM_CAPTION_PREFER_MISSING}）`);
+      const captionPreferSpan = doc.createElement('span');
+      captionPreferSpan.textContent = `${LLM_CAPTION_PREFER_LABEL}（${LLM_CAPTION_PREFER_MISSING}）`;
+      captionPreferLabel.append(captionPreferInput, captionPreferSpan);
+      preferRow.append(captionPreferLabel);
+    }
     head.append(preferRow);
     card.append(head);
     return card;
@@ -1863,12 +1926,21 @@ function renderPacksInto(doc, els, current, options = {}) {
   els.packsList.replaceChildren(...packCards, ...missingCards);
 
   if (els.packsPreferMissing) {
-    if (missing.length) {
-      setText(els.packsPreferMissing, `优选里有 ${missing.length} 个包本机未导入：${missing.join('、')}`);
+    if (knowledgeMissing.length) {
+      setText(els.packsPreferMissing, `接话优选里有 ${knowledgeMissing.length} 个包本机未导入：${knowledgeMissing.join('、')}`);
       setHidden(els.packsPreferMissing, false);
     } else {
       setText(els.packsPreferMissing, '');
       setHidden(els.packsPreferMissing, true);
+    }
+  }
+  if (els.packsCaptionPreferMissing) {
+    if (captionMissing.length) {
+      setText(els.packsCaptionPreferMissing, `开播附句优选里有 ${captionMissing.length} 个包本机未导入：${captionMissing.join('、')}`);
+      setHidden(els.packsCaptionPreferMissing, false);
+    } else {
+      setText(els.packsCaptionPreferMissing, '');
+      setHidden(els.packsCaptionPreferMissing, true);
     }
   }
 }
