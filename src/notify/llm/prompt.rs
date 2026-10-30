@@ -1009,6 +1009,15 @@ mod tests {
     }
 
     #[test]
+    fn caption_path_has_no_channel_knowledge_block() {
+        // R5 / D1: caption / comment_live must never wire OperatorDocs retrieve.
+        let quiet = caption("你叫大肥鱼", false);
+        let able = caption("你叫大肥鱼", true);
+        assert!(!quiet.contains("【频道知识】"), "{quiet}");
+        assert!(!able.contains("【频道知识】"), "{able}");
+    }
+
+    #[test]
     fn a_picture_is_for_reading_the_message_not_for_taking_inventory() {
         let still = Picture::Still.line(false);
         assert!(still.contains("不要报画面清单"), "{still}");

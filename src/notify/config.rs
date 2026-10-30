@@ -303,6 +303,27 @@ impl LlmTools {
     }
 }
 
+/// Trim, drop empty, dedupe while preserving first-seen order.
+pub fn sanitize_prefer_packs(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for id in raw {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.iter().any(|seen: &String| seen == trimmed) {
+            continue;
+        }
+        // Cap one id length so a paste cannot bloat the config record.
+        let clipped: String = trimmed.chars().take(64).collect();
+        out.push(clipped);
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    out
+}
+
 /// 群助手 (design §llm). Every switch is here so one record decides what the
 /// helper may do; `enabled` is the master switch and defaults off.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -320,6 +341,11 @@ pub struct LlmConfig {
     pub direct: bool,
     /// Inject the `knowledge.md` channel lines that matched.
     pub knowledge: bool,
+    /// OperatorDocs pack ids preferred for 接话【频道知识】 inject.
+    /// Empty = tip bit-identical FTS over all visible docs. Sanitize on read:
+    /// trim, drop empty, dedupe preserving order.
+    #[serde(default)]
+    pub knowledge_prefer_packs: Vec<String>,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
     /// Add one assistant-written line to a go-live notice. One call per notice,
@@ -386,6 +412,7 @@ impl Default for LlmConfig {
             auto: false,
             direct: true,
             knowledge: true,
+            knowledge_prefer_packs: Vec::new(),
             stickers: true,
             comment_live: false,
             comment_grace_secs: 30,
@@ -403,6 +430,11 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    /// Sanitized prefer-pack ids (trim / drop empty / dedupe, order preserved).
+    pub fn prefer_packs(&self) -> Vec<String> {
+        sanitize_prefer_packs(&self.knowledge_prefer_packs)
+    }
+
     /// The grace the worker honours. Anything past two minutes is a typo and
     /// a notice that old is not news any more, so the panel's number is only
     /// trusted up to that.
@@ -1040,6 +1072,14 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if llm.tools.kb_max_uses > 8 {
         return Err("知识库工具次数过多".to_string());
     }
+    if llm.knowledge_prefer_packs.len() > 64 {
+        return Err("接话优选知识包过多".to_string());
+    }
+    for id in &llm.knowledge_prefer_packs {
+        if id.chars().count() > 128 {
+            return Err("接话优选知识包 id 过长".to_string());
+        }
+    }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
     }
@@ -1352,6 +1392,27 @@ mod tests {
         assert_eq!(llm.post_bot_judge_secs, 120);
         assert_eq!(llm.post_bot_judge_secs(), 120);
         assert!(validate_llm(&llm).is_ok());
+    }
+
+    #[test]
+    fn sanitize_prefer_packs_trims_dedupes_preserves_order() {
+        let raw = vec![
+            "  vspo ".into(),
+            "".into(),
+            "other".into(),
+            "vspo".into(),
+            "  ".into(),
+            "third".into(),
+        ];
+        assert_eq!(
+            sanitize_prefer_packs(&raw),
+            vec!["vspo".to_string(), "other".to_string(), "third".to_string()]
+        );
+        assert!(sanitize_prefer_packs(&[]).is_empty());
+        let mut cfg = LlmConfig::default();
+        assert!(cfg.prefer_packs().is_empty());
+        cfg.knowledge_prefer_packs = raw;
+        assert_eq!(cfg.prefer_packs(), vec!["vspo", "other", "third"]);
     }
 
     #[test]

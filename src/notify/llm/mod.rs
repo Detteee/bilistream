@@ -410,6 +410,8 @@ pub(crate) struct Job {
     pub(crate) pins: Vec<String>,
     pub(crate) episodic: bool,
     pub(crate) knowledge: bool,
+    /// OperatorDocs prefer packs for this turn (sanitized copy from cfg).
+    pub(crate) knowledge_prefer_packs: Vec<String>,
     /// The member-only slice of the room transcript, already capped by
     /// [`room::RoomLog::reply_excerpt`]. Empty in private chat.
     pub(crate) room: Vec<room::LogLine>,
@@ -570,17 +572,26 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         memory::Scope::Group(id) => Some(id),
         _ => None,
     };
-    let knowledge = if job.knowledge {
-        let static_hits = memory::lock(&job.memory).knowledge(&job.store, &job.user_text);
+    let knowledge = {
+        let static_hits = if job.knowledge {
+            memory::lock(&job.memory).knowledge(&job.store, &job.user_text)
+        } else {
+            Vec::new()
+        };
         let query = job
             .brief
             .as_ref()
             .map(|b| b.search_query.trim())
             .filter(|q| !q.is_empty())
             .unwrap_or(job.user_text.as_str());
-        knowledge::retrieve(&job.store, query, local_id, static_hits)
-    } else {
-        Vec::new()
+        knowledge::reply_knowledge(
+            &job.store,
+            query,
+            local_id,
+            static_hits,
+            job.knowledge,
+            &job.knowledge_prefer_packs,
+        )
     };
     // MemeGlossary inject: local-only, gated by ask-like heuristic (Q3).
     let meme_hits = if job.tools_cfg.meme_glossary_enabled {

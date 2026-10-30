@@ -963,6 +963,7 @@ impl Worker {
             // non-group scope, so this switch only saves the work.
             episodic: false,
             knowledge: self.cfg.llm.knowledge,
+            knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
             // Private chat has no room transcript, and no judge behind it.
             room: Vec::new(),
             brief: None,
@@ -1875,6 +1876,7 @@ impl Worker {
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             knowledge: self.cfg.llm.knowledge,
+            knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
             room: self.room_excerpt(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.

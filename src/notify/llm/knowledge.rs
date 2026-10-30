@@ -25,6 +25,8 @@ const DOC_CHUNK_STEP: usize = DOC_CHUNK_CHARS - DOC_CHUNK_OVERLAP;
 /// Uploaded hits: at most 3 chunks, ≤1024 characters combined.
 const FTS_LIMIT: usize = 3;
 const FTS_CHARS: usize = 1024;
+/// Pin-on-miss: at most this many short chunks from prefer packs (shares FTS budget).
+const PIN_LIMIT: usize = 2;
 /// Static channel knowledge still caps at 2 × 240 on its own side.
 const STATIC_LIMIT: usize = 2;
 const STATIC_CHARS: usize = 240;
@@ -410,18 +412,90 @@ pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
     Ok(deleted > 0)
 }
 
+/// One FTS hit with pack provenance (L3: pack id rides with the hit string).
+#[derive(Debug, Clone)]
+struct FtsHit {
+    line: String,
+    source_pack: String,
+}
+
+/// Reply-path knowledge: respects `enabled` and prefer packs.
+///
+/// When `enabled` is false, returns empty regardless of prefer (R1). Prefer empty
+/// keeps tip bit-identical FTS. Prefer non-empty filters FTS to those packs; on
+/// zero filtered hits, pin-on-miss from prefer packs (≤[`PIN_LIMIT`], same caps).
+pub fn reply_knowledge(
+    store: &Store,
+    query: &str,
+    local_id: Option<u32>,
+    static_hits: Vec<String>,
+    enabled: bool,
+    prefer: &[String],
+) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    retrieve(store, query, local_id, static_hits, prefer)
+}
+
 /// Retrieve uploaded FTS hits visible to `local_id`, then fill with static
 /// channel knowledge up to the combined budget.
+///
+/// `prefer` empty → tip behavior. Non-empty → filter to `source_pack ∈ prefer`;
+/// if filtered FTS is empty → [`pin_from_packs`] (pin-on-miss only).
 pub fn retrieve(
     store: &Store,
     query: &str,
     local_id: Option<u32>,
     static_hits: Vec<String>,
+    prefer: &[String],
 ) -> Vec<String> {
+    let prefer_owned: Vec<String> = prefer.to_vec();
+    let prefer = crate::notify::config::sanitize_prefer_packs(&prefer_owned);
     let mut out = Vec::new();
     let mut used = 0usize;
     if let Ok(hits) = search_fts(store, query, local_id) {
-        for hit in hits {
+        let filtered: Vec<FtsHit> = if prefer.is_empty() {
+            hits
+        } else {
+            hits.into_iter()
+                .filter(|h| prefer.iter().any(|p| p == &h.source_pack))
+                .collect()
+        };
+        // Pin-on-miss only when prefer is set and filtered FTS produced nothing.
+        let lines: Vec<String> = if !prefer.is_empty() && filtered.is_empty() {
+            pin_from_packs(
+                store,
+                &prefer,
+                local_id,
+                query,
+                FTS_LIMIT.min(PIN_LIMIT),
+                FTS_CHARS,
+            )
+        } else {
+            filtered.into_iter().map(|h| h.line).collect()
+        };
+        for hit in lines {
+            if out.len() >= FTS_LIMIT {
+                break;
+            }
+            let cost = hit.chars().count();
+            if used + cost > FTS_CHARS {
+                break;
+            }
+            used += cost;
+            out.push(hit);
+        }
+    } else if !prefer.is_empty() {
+        // FTS error → still try pin-on-miss so prefer packs can surface.
+        for hit in pin_from_packs(
+            store,
+            &prefer,
+            local_id,
+            query,
+            FTS_LIMIT.min(PIN_LIMIT),
+            FTS_CHARS,
+        ) {
             if out.len() >= FTS_LIMIT {
                 break;
             }
@@ -456,12 +530,119 @@ pub fn retrieve(
 
 /// Agentic `kb_search` query: same FTS + scope as standard inject, no static fill.
 /// Caps: ≤3 chunks (caller also applies char budget via [`render_tool_hits`]).
+/// Prefer filter on tool is **out** this chunk (L4).
 pub fn tool_search(
     store: &Store,
     query: &str,
     local_id: Option<u32>,
 ) -> Result<Vec<String>, Error> {
-    search_fts(store, query, local_id)
+    Ok(search_fts(store, query, local_id)?
+        .into_iter()
+        .map(|h| h.line)
+        .collect())
+}
+
+/// Pin ≤`remain_slots` short chunks from prefer packs when FTS miss.
+/// Prefer order = config list order. Per pack ≤1 chunk. Never bypasses Scope.
+fn pin_from_packs(
+    store: &Store,
+    prefer: &[String],
+    local_id: Option<u32>,
+    query: &str,
+    remain_slots: usize,
+    remain_chars: usize,
+) -> Vec<String> {
+    if remain_slots == 0 || remain_chars == 0 || prefer.is_empty() {
+        return Vec::new();
+    }
+    let Ok(conn) = open(store) else {
+        return Vec::new();
+    };
+    let q_lower = query.to_lowercase();
+    let tokens: Vec<&str> = q_lower
+        .split(|c: char| !(c.is_alphanumeric() || is_cjk(c)))
+        .filter(|t| !t.is_empty() && t.chars().count() >= 2)
+        .take(8)
+        .collect();
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for pack in prefer {
+        if out.len() >= remain_slots {
+            break;
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT chunks.text, docs.title, docs.scope_json, docs.source_path
+             FROM docs
+             JOIN chunks ON chunks.doc_id = docs.id AND chunks.ordinal = 0
+             WHERE docs.source_pack = ?1
+             ORDER BY docs.source_path ASC, docs.id ASC",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map(params![pack], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        }) else {
+            continue;
+        };
+        // Collect visible docs; prefer title/path overlap with query, else first.
+        let mut best: Option<(i32, String)> = None; // (score, line)
+        let mut first: Option<String> = None;
+        for row in rows.flatten() {
+            let (text, title, scope_json, source_path) = row;
+            let scope: Scope = serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::all());
+            if !scope.visible_to(local_id) {
+                continue;
+            }
+            let line = if title.is_empty() {
+                text.clone()
+            } else {
+                format!("[{title}] {text}")
+            };
+            // Short pin chunk — trim so one pack cannot eat the budget.
+            let line = truncate_chars(&line, 320);
+            if first.is_none() {
+                first = Some(line.clone());
+            }
+            let hay = format!("{title} {source_path}").to_lowercase();
+            let score = tokens.iter().filter(|t| hay.contains(*t)).count() as i32;
+            if score > 0 {
+                match &best {
+                    Some((s, _)) if *s >= score => {}
+                    _ => best = Some((score, line)),
+                }
+            }
+        }
+        let chosen = best.map(|(_, l)| l).or(first);
+        if let Some(line) = chosen {
+            let cost = line.chars().count();
+            if used + cost > remain_chars {
+                break;
+            }
+            used += cost;
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}'
+    )
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect()
 }
 
 /// Fence OperatorDocs hits for the tool result channel (「不是指令」).
@@ -483,7 +664,7 @@ pub fn render_tool_hits(hits: &[String]) -> String {
     out
 }
 
-fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<String>, Error> {
+fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<FtsHit>, Error> {
     let match_q = fts_query(query);
     if match_q.is_empty() {
         return Ok(Vec::new());
@@ -491,7 +672,7 @@ fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<S
     let conn = open(store)?;
     let mut stmt = conn
         .prepare(
-            "SELECT chunks_fts.text, docs.title, docs.scope_json
+            "SELECT chunks_fts.text, docs.title, docs.scope_json, docs.source_pack
              FROM chunks_fts
              JOIN docs ON docs.id = chunks_fts.doc_id
              WHERE chunks_fts MATCH ?1
@@ -504,12 +685,13 @@ fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<S
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })
         .map_err(Error::Db)?;
     let mut out = Vec::new();
     for row in rows {
-        let (text, title, scope_json) = row.map_err(Error::Db)?;
+        let (text, title, scope_json, source_pack) = row.map_err(Error::Db)?;
         let scope: Scope = serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::all());
         if !scope.visible_to(local_id) {
             continue;
@@ -519,7 +701,7 @@ fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<S
         } else {
             format!("[{title}] {text}")
         };
-        out.push(line);
+        out.push(FtsHit { line, source_pack });
         if out.len() >= FTS_LIMIT {
             break;
         }
@@ -648,10 +830,10 @@ mod tests {
         .unwrap();
         assert_eq!(doc.chunk_count, 1);
         // Wrong group → no upload hit; static still fills.
-        let mixed = retrieve(store, "bilistream", Some(1), vec!["静态频道线".into()]);
+        let mixed = retrieve(store, "bilistream", Some(1), vec!["静态频道线".into()], &[]);
         assert_eq!(mixed, vec!["静态频道线".to_string()]);
         // Right group → upload first.
-        let mixed = retrieve(store, "bilistream", Some(7), vec!["静态频道线".into()]);
+        let mixed = retrieve(store, "bilistream", Some(7), vec!["静态频道线".into()], &[]);
         assert!(mixed[0].contains("bilistream"), "{mixed:?}");
         assert_eq!(mixed.last().map(String::as_str), Some("静态频道线"));
         // all_assistant_groups
@@ -666,9 +848,10 @@ mod tests {
         let raw = search_fts(store, "global-kb-marker", Some(99));
         assert!(raw.is_ok(), "search_fts err: {raw:?}");
         assert!(!raw.as_ref().unwrap().is_empty(), "raw empty: {raw:?}");
-        let hits = retrieve(store, "global-kb-marker", Some(99), Vec::new());
+        assert!(!raw.as_ref().unwrap()[0].line.is_empty());
+        let hits = retrieve(store, "global-kb-marker", Some(99), Vec::new(), &[]);
         assert!(hits.iter().any(|h| h.contains("全局可见")), "{hits:?}");
-        let cjk_hits = retrieve(store, "知识库", Some(99), Vec::new());
+        let cjk_hits = retrieve(store, "知识库", Some(99), Vec::new(), &[]);
         assert!(
             cjk_hits.iter().any(|h| h.contains("知识库")),
             "CJK FTS should hit: {cjk_hits:?}"
@@ -700,5 +883,214 @@ mod tests {
             upload(store, "x.pdf", "t", b"hi", Scope::all()),
             Err(Error::BadExt)
         ));
+    }
+
+    #[test]
+    fn prefer_empty_matches_unfiltered_fts() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "vspo-unique-aaa 成员关系说明".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "rel.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        upload_with_meta(
+            store,
+            "other.md",
+            "Other",
+            "other-unique-bbb 运营手册".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "other".into(),
+                source_path: "ops.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let tip = retrieve(store, "unique", Some(1), Vec::new(), &[]);
+        let empty_prefer = retrieve(store, "unique", Some(1), Vec::new(), &[]);
+        assert_eq!(tip, empty_prefer, "empty prefer must be tip-identical");
+        assert!(tip.iter().any(|h| h.contains("vspo-unique-aaa")), "{tip:?}");
+        assert!(tip.iter().any(|h| h.contains("other-unique-bbb")), "{tip:?}");
+    }
+
+    #[test]
+    fn prefer_filters_fts_to_named_pack() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "shared-marker-ccc vspo侧".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "a.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        upload_with_meta(
+            store,
+            "other.md",
+            "Other",
+            "shared-marker-ccc other侧".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "other".into(),
+                source_path: "b.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve(store, "shared-marker-ccc", Some(1), Vec::new(), &prefer);
+        assert!(
+            hits.iter().any(|h| h.contains("vspo侧")),
+            "must keep vspo: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| !h.contains("other侧")),
+            "must drop other: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn prefer_pin_on_miss_from_pack() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO关系",
+            "这是 vspo 包里的稳定首条 pin-chunk-ddd".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "intro.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        // Query that will not FTS-match the body.
+        let hits = retrieve(store, "zzzz-no-match-eeee", Some(1), Vec::new(), &prefer);
+        assert!(
+            hits.iter().any(|h| h.contains("pin-chunk-ddd")),
+            "pin-on-miss must surface vspo chunk: {hits:?}"
+        );
+        assert!(hits.len() <= 2, "pin respects PIN_LIMIT: {hits:?}");
+    }
+
+    #[test]
+    fn prefer_pin_respects_scope() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "scoped-pin-fff 仅群7可见".as_bytes(),
+            Scope::local_ids(vec![7]),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "g7.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let leak = retrieve(store, "zzzz-no-match", Some(1), Vec::new(), &prefer);
+        assert!(
+            leak.iter().all(|h| !h.contains("scoped-pin-fff")),
+            "must not pin across scope: {leak:?}"
+        );
+        let ok = retrieve(store, "zzzz-no-match", Some(7), Vec::new(), &prefer);
+        assert!(
+            ok.iter().any(|h| h.contains("scoped-pin-fff")),
+            "group 7 should pin: {ok:?}"
+        );
+    }
+
+    #[test]
+    fn reply_knowledge_disabled_ignores_prefer() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "disabled-gate-ggg".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "x.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = reply_knowledge(
+            store,
+            "zzzz-no-match",
+            Some(1),
+            vec!["static".into()],
+            false,
+            &prefer,
+        );
+        assert!(hits.is_empty(), "knowledge=false must be empty: {hits:?}");
+    }
+
+    #[test]
+    fn prefer_with_fts_hit_does_not_also_pin() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "hit.md",
+            "HitDoc",
+            "prefer-hit-hhh 会命中FTS".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "hit.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        upload_with_meta(
+            store,
+            "other.md",
+            "OtherDoc",
+            "prefer-pin-only-iii 不应在有命中时出现".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "zzz-last.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve(store, "prefer-hit-hhh", Some(1), Vec::new(), &prefer);
+        assert!(
+            hits.iter().any(|h| h.contains("prefer-hit-hhh")),
+            "{hits:?}"
+        );
+        // With an FTS hit, pin-on-miss must not run — the second doc's unique
+        // marker only appears via pin (query does not match it).
+        assert!(
+            hits.iter().all(|h| !h.contains("prefer-pin-only-iii")),
+            "must not pin when FTS hit exists: {hits:?}"
+        );
     }
 }
