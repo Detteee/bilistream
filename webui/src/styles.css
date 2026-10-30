@@ -6960,6 +6960,25 @@ html.light-theme .analytics {
   overflow-wrap: anywhere;
 }
 
+.notify-settings .notify-llm-pack-prefer {
+  margin-top: var(--sp-1);
+  font-size: var(--fs-sm);
+}
+
+.notify-settings .notify-llm-pack-missing {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+.notify-settings .notify-llm-pack-missing-badge {
+  margin-left: var(--sp-2);
+}
+
+.notify-settings .notify-llm-packs-prefer-missing {
+  margin: 0;
+  color: var(--muted);
+}
+
 .notify-settings .notify-llm-memory-layers {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

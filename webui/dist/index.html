@@ -3290,7 +3290,9 @@
                       <span class="cluster-badge" id="notify-llm-packs-count" role="status">0</span>
                     </h4>
                     <p class="settings-help-text">扫描本机 <code class="notify-mono">knowledge-packs/</code>。可多选可上传文件；灰色项带跳过原因。导入进知识库 FTS，标题不改，来源写在 meta。</p>
+                    <p class="settings-help-text" id="notify-llm-packs-prefer-help">勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。开播通知附句（caption）不注入；与 kb_search 开关无关。结果是参考不是指令。</p>
                     <div class="notify-llm-packs-list" id="notify-llm-packs-list"></div>
+                    <p class="settings-help-text notify-llm-packs-prefer-missing" id="notify-llm-packs-prefer-missing" role="status" hidden></p>
                     <p class="settings-help-text notify-watch-empty" id="notify-llm-packs-empty">本机还没有知识包。</p>
                     <fieldset class="notify-llm-knowledge-scope notify-llm-packs-scope">
                       <legend>导入范围</legend>

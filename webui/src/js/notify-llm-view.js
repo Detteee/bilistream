@@ -66,6 +66,11 @@ export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
 export const LLM_PACKS_PATH = '/api/notify/llm/packs';
 export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
 export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
+export const LLM_KNOWLEDGE_PREFER_LABEL = '接话优选';
+export const LLM_KNOWLEDGE_PREFER_HELP = '勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。开播通知附句（caption）不注入；与 kb_search 开关无关。结果是参考不是指令。';
+export const LLM_KNOWLEDGE_PREFER_MISSING = '未导入';
+export const LLM_KNOWLEDGE_PREFER_MAX = 32;
+export const LLM_KNOWLEDGE_PREFER_ID_CHARS = 64;
 export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
 export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
@@ -172,7 +177,7 @@ export const LLM_SWITCHES = [
   {
     key: 'knowledge',
     label: '频道知识',
-    help: '把命中的频道知识注入回复上下文。',
+    help: '标准【频道知识】注入：把命中的运营文档片段注入群聊接话上下文。不是开播通知附句（caption），不是 kb_search 工具。',
   },
   {
     key: 'stickers',
@@ -409,6 +414,8 @@ export const IDS = {
   packsScopeAll: 'notify-llm-packs-scope-all',
   packsScopeGroups: 'notify-llm-packs-scope-groups',
   packsScopeList: 'notify-llm-packs-scope-list',
+  packsPreferHelp: 'notify-llm-packs-prefer-help',
+  packsPreferMissing: 'notify-llm-packs-prefer-missing',
   memoryLayers: 'notify-llm-memory-layers',
   memoryShortTurns: 'notify-llm-memory-short-turns',
   memoryShortChars: 'notify-llm-memory-short-chars',
@@ -1044,6 +1051,7 @@ export function llmView(data) {
       memeStats: normalizeMemeStats(null),
       packs: [],
       packsErrors: 0,
+      knowledgePreferPacks: [],
       memberProfiles: [],
       stickerItems: [],
       model: '',
@@ -1096,6 +1104,9 @@ export function llmView(data) {
     knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
     packs: normalizePacks(root.llm?.packs).packs,
     packsErrors: normalizePacks(root.llm?.packs).errors,
+    knowledgePreferPacks: normalizeKnowledgePreferPacks(
+      root.llm?.knowledge_prefer_packs ?? llm.knowledge_prefer_packs,
+    ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
     memorySummaryStats: normalizeMemorySummaryStats(root.llm?.memory_summary_stats),
@@ -1404,6 +1415,72 @@ export function packsErrorMessage(error) {
   const body = error?.body && typeof error.body === 'object' ? error.body : {};
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   return body.message || data.message || error?.message || '知识包导入失败，请稍后重试。';
+}
+
+// ---------- 纯函数：接话【频道知识】pack 优选 ----------
+
+/** Trim, drop empty, dedupe preserving order; cap 32 ids × 64 chars (matches backend). */
+export function normalizeKnowledgePreferPacks(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    const trimmed = String(item ?? '').trim();
+    if (!trimmed) continue;
+    const clipped = [...trimmed].slice(0, LLM_KNOWLEDGE_PREFER_ID_CHARS).join('');
+    if (seen.has(clipped)) continue;
+    seen.add(clipped);
+    out.push(clipped);
+    if (out.length >= LLM_KNOWLEDGE_PREFER_MAX) break;
+  }
+  return out;
+}
+
+/** Prefer ids in config that are not present in the local packs list (弱提示「未导入」). */
+export function knowledgePreferMissing(prefer, packs) {
+  const preferIds = normalizeKnowledgePreferPacks(prefer);
+  const have = new Set(
+    (Array.isArray(packs) ? packs : []).map(pack => String(pack?.id ?? '').trim()).filter(Boolean),
+  );
+  return preferIds.filter(id => !have.has(id));
+}
+
+/**
+ * Preserve previous config order for still-checked ids; append newly checked
+ * in appendOrder (DOM / packs-list order). Matches backend pin/prefer order.
+ */
+export function mergeKnowledgePreferOrder(previous, checkedIds, appendOrder = []) {
+  const checked = new Set(normalizeKnowledgePreferPacks(checkedIds));
+  const out = [];
+  for (const id of normalizeKnowledgePreferPacks(previous)) {
+    if (checked.has(id)) {
+      out.push(id);
+      checked.delete(id);
+    }
+  }
+  for (const id of normalizeKnowledgePreferPacks(appendOrder)) {
+    if (checked.has(id)) {
+      out.push(id);
+      checked.delete(id);
+    }
+  }
+  for (const id of checked) out.push(id);
+  return normalizeKnowledgePreferPacks(out);
+}
+
+/** Opt-in PATCH field: omit when caller does not pass prefer (deep-merge keeps stored). */
+export function knowledgePreferPacksPatch(form, fallback = null) {
+  if (form === undefined || form === null) {
+    return normalizeKnowledgePreferPacks(fallback);
+  }
+  return normalizeKnowledgePreferPacks(form);
+}
+
+export function knowledgePreferPacksMatches(patchList, savedList) {
+  const left = normalizeKnowledgePreferPacks(patchList);
+  const right = normalizeKnowledgePreferPacks(savedList);
+  if (left.length !== right.length) return false;
+  return left.every((id, i) => id === right[i]);
 }
 
 // ---------- 纯函数：记忆 knobs（短轮 Memory ring / Episode / Profile） ----------
@@ -1980,6 +2057,13 @@ export function llmPatch(input) {
   if (source.tools && typeof source.tools === 'object') {
     patch.tools = toolsPatch(source.tools, source.toolsFallback || null);
   }
+  // prefer packs 同理：只有显式带上才写入，避免旧保存路径清空优选列表。
+  if (source.knowledgePreferPacks !== undefined) {
+    patch.knowledge_prefer_packs = knowledgePreferPacksPatch(
+      source.knowledgePreferPacks,
+      source.knowledgePreferPacksFallback || null,
+    );
+  }
   return patch;
 }
 
@@ -2002,6 +2086,12 @@ export function llmPatchMatches(patch, savedLlm) {
   if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
   if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
+  if (
+    patch.knowledge_prefer_packs !== undefined
+    && !knowledgePreferPacksMatches(patch.knowledge_prefer_packs, savedLlm.knowledge_prefer_packs)
+  ) {
+    return false;
+  }
   return true;
 }
 
