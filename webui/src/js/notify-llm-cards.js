@@ -1272,10 +1272,11 @@ function renderSearchProviders(doc, els, current, options = {}) {
   if (!els?.searchProviderList) return;
   const disabled = options.disabled === true;
   const editing = options.editing === true;
-  const search = editing
-    ? normalizeSearch({ ...(current?.search || {}), providers: state.searchProviderDraft || [] })
-    : normalizeSearch(current?.search);
-  const providers = search.providers;
+  // Draft (add/edit/delete before 「保存搜索设置」) wins over the saved view.
+  const search = normalizeSearch(current?.search);
+  const providers = Array.isArray(state.searchProviderDraft)
+    ? state.searchProviderDraft.map(normalizeSearchProvider)
+    : search.providers;
   const activeId = options.activeId ?? search.active_id;
   els.searchProviderList.replaceChildren(...searchProviderRows(doc, providers, activeId, {
     disabled,

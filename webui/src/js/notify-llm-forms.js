@@ -630,6 +630,11 @@ function applySearchProviderEditor(key) {
 function deleteSearchProvider(key) {
   if (state.searchBusy || state.editingSearchProvider !== null) return;
   const draft = ensureSearchDraft();
+  const provider = draft.find(item => searchProviderKey(item) === key);
+  if (!provider) return;
+  // Mirror LLM 中转 deleteProvider: confirm before dropping a row (and its saved Key on save).
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(`删除搜索源「${searchProviderLabel(provider)}」？保存后已存密钥也会一起删。`)) return;
   state.searchProviderDraft = draft.filter(item => searchProviderKey(item) !== key);
   state.searchProviderKeys.delete(key);
   if (state._searchActiveId === key) state._searchActiveId = state.searchProviderDraft[0] ? searchProviderKey(state.searchProviderDraft[0]) : '';

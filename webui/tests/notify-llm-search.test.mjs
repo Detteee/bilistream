@@ -14,6 +14,7 @@ const {
   knowledgeClientReject,
   knowledgeScopeQuery,
   llmElements,
+  normalizeAssistantGroups,
   normalizeKnowledgeDocs,
   normalizeSearch,
   searchDirty,
@@ -345,6 +346,37 @@ test('知识库：normalize / reject / scope 查询', () => {
   assert.equal(knowledgeClientReject({ name: 'x.md', size: 100 }), '');
   assert.equal(knowledgeScopeQuery(true, [1, 2]), 'all');
   assert.equal(knowledgeScopeQuery(false, [1, 2]), '1,2');
+});
+
+test('知识库范围：只列 assistant && enabled && present && active 的群', () => {
+  const rows = normalizeAssistantGroups([
+    { local_id: 1, name: '全开', assistant: true, enabled: true, present: true, active: true },
+    { local_id: 2, name: '未开助手', assistant: false, enabled: true, present: true, active: true },
+    { local_id: 3, name: '未开通知', assistant: true, enabled: false, present: true, active: true },
+    { local_id: 4, name: '不在群', assistant: true, enabled: true, present: false, active: true },
+    { local_id: 5, name: '失活', assistant: true, enabled: true, present: true, active: false },
+    { local_id: 6, name: '缺字段', assistant: true },
+  ]);
+  assert.deepEqual(rows.map(row => row.local_id), [1]);
+  assert.equal(rows[0].label, '全开');
+});
+
+test('删除搜索源：取消确认不删，确认后从草稿去掉', async () => {
+  let confirmed = false;
+  await withPanel(EXA, async ({ doc, panel, els }) => {
+    globalThis.window.confirm = () => confirmed;
+    assert.ok(doc.getElementById('notify-llm-search-provider-delete-s1'));
+    doc.getElementById('notify-llm-search-provider-delete-s1').click();
+    assert.equal(panel.state.searchProviderDraft?.length ?? 1, 1, '取消确认时草稿行还在');
+    assert.equal(els.searchProviderList.children.length, 1, '取消确认时列表仍有一张卡');
+
+    confirmed = true;
+    doc.getElementById('notify-llm-search-provider-delete-s1').click();
+    assert.equal(panel.state.searchProviderDraft.length, 0, '确认后草稿应清空');
+    assert.equal(els.searchProviderList.children.length, 0, '确认后列表应空');
+    assert.equal(els.searchProviderEmpty.hidden, false);
+    assert.equal(els.searchResult.textContent, '有未保存的改动');
+  });
 });
 
 test('知识库：空列表文案与 HTML 骨架', async () => {

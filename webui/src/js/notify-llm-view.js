@@ -901,14 +901,17 @@ export function normalizeAssistantGroups(groups) {
     const raw = item && typeof item === 'object' ? item : {};
     const localId = intOr(raw.local_id, null);
     if (localId === null) return [];
-    if (raw.assistant !== true) return [];
-    const name = String(raw.name ?? '').trim();
+    // Design D3: picker = assistant && enabled && present && active.
+    if (raw.assistant !== true || raw.enabled !== true || raw.present !== true || raw.active !== true) {
+      return [];
+    }
+    const name = String(raw.name ?? raw.label ?? '').trim();
     return [{
       local_id: localId,
       label: name || `群 ${localId}`,
-      enabled: raw.enabled === true,
-      present: raw.present !== false,
-      active: raw.active !== false,
+      enabled: true,
+      present: true,
+      active: true,
     }];
   });
 }
