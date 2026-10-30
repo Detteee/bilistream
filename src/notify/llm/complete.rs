@@ -1078,12 +1078,16 @@ mod tests {
     }
 
     fn search_at(base: &str) -> super::search::Search {
-        super::search::Search {
-            backend: crate::notify::config::SearchBackend::Bing,
-            endpoint: format!("{base}/search"),
-            key: zeroize::Zeroizing::new(String::new()),
-            uses: 2,
-        }
+        super::search::Search::from_candidates(
+            vec![super::search::ReadyProvider {
+                id: "s1".into(),
+                kind: crate::notify::config::SearchKind::Bing,
+                endpoint: format!("{base}/search"),
+                key: zeroize::Zeroizing::new(String::new()),
+            }],
+            2,
+        )
+        .expect("one candidate")
     }
 
     fn client() -> reqwest::Client {

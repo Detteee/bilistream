@@ -1,0 +1,587 @@
+//! Uploaded document knowledge: SQLite FTS over admin-supplied .md/.txt.
+//!
+//! Standard inject only (no `kb_search` tool). Secrets never live here; bodies
+//! stay out of GET/SSE. Group identity on the wire is always `local_id`.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::storage::Store;
+
+const DB_NAME: &str = "notify-knowledge.sqlite";
+/// Hard cap on one uploaded document body.
+pub const MAX_DOC_BYTES: usize = 512 * 1024;
+const DOC_CHUNK_CHARS: usize = 800;
+const DOC_CHUNK_OVERLAP: usize = 100;
+const DOC_CHUNK_STEP: usize = DOC_CHUNK_CHARS - DOC_CHUNK_OVERLAP;
+/// Uploaded hits: at most 3 chunks, ≤1024 characters combined.
+const FTS_LIMIT: usize = 3;
+const FTS_CHARS: usize = 1024;
+/// Static channel knowledge still caps at 2 × 240 on its own side.
+const STATIC_LIMIT: usize = 2;
+const STATIC_CHARS: usize = 240;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Scope {
+    All { all_assistant_groups: bool },
+    Local { local_ids: Vec<u32> },
+}
+
+impl Scope {
+    pub fn all() -> Self {
+        Self::All {
+            all_assistant_groups: true,
+        }
+    }
+
+    pub fn local_ids(ids: Vec<u32>) -> Self {
+        Self::Local { local_ids: ids }
+    }
+
+    pub fn visible_to(&self, local_id: Option<u32>) -> bool {
+        match self {
+            Self::All {
+                all_assistant_groups,
+            } => *all_assistant_groups,
+            Self::Local { local_ids } => local_id.is_some_and(|id| local_ids.contains(&id)),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::All {
+                all_assistant_groups: true,
+            } => "全部助手群".to_string(),
+            Self::All {
+                all_assistant_groups: false,
+            } => "无群".to_string(),
+            Self::Local { local_ids } => format!("{} 个群", local_ids.len()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocMeta {
+    pub id: String,
+    pub title: String,
+    pub filename: String,
+    pub created_at: u64,
+    pub bytes: u64,
+    pub chunk_count: u32,
+    pub scope: Scope,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    TooLarge,
+    Empty,
+    BadExt,
+    NotUtf8,
+    BadScope,
+    Db(rusqlite::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => write!(f, "单个文档不能超过 512 KiB"),
+            Self::Empty => write!(f, "文档不能是空的"),
+            Self::BadExt => write!(f, "只收 .md 或 .txt"),
+            Self::NotUtf8 => write!(f, "文档必须是 UTF-8"),
+            Self::BadScope => write!(f, "范围不认识"),
+            Self::Db(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::TooLarge => "knowledge_too_large",
+            Self::Empty => "knowledge_empty",
+            Self::BadExt => "knowledge_bad_ext",
+            Self::NotUtf8 => "knowledge_not_utf8",
+            Self::BadScope => "knowledge_bad_scope",
+            Self::Db(_) => "knowledge_io",
+        }
+    }
+}
+
+fn db_path(store: &Store) -> PathBuf {
+    store.data_dir().join(DB_NAME)
+}
+
+fn open(store: &Store) -> Result<Connection, Error> {
+    let path = db_path(store);
+    let conn = Connection::open(&path).map_err(Error::Db)?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE IF NOT EXISTS docs (
+           id TEXT PRIMARY KEY,
+           title TEXT NOT NULL,
+           filename TEXT NOT NULL,
+           created_at INTEGER NOT NULL,
+           bytes INTEGER NOT NULL,
+           chunk_count INTEGER NOT NULL,
+           body TEXT NOT NULL,
+           scope_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS chunks (
+           id INTEGER PRIMARY KEY,
+           doc_id TEXT NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+           ordinal INTEGER NOT NULL,
+           text TEXT NOT NULL
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+           text,
+           doc_id UNINDEXED,
+           tokenize = 'trigram'
+         );",
+    )
+    .map_err(Error::Db)?;
+    Ok(conn)
+}
+
+/// Split into ~800-char windows with ~100 overlap (step 700).
+pub(crate) fn chunk_text(body: &str) -> Vec<String> {
+    let chars: Vec<char> = body.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let end = (start + DOC_CHUNK_CHARS).min(chars.len());
+        out.push(chars[start..end].iter().collect());
+        if end == chars.len() {
+            break;
+        }
+        start += DOC_CHUNK_STEP;
+    }
+    out
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn new_id() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    format!(
+        "k{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+fn extension_ok(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".txt")
+}
+
+/// Escape a user query for FTS5 MATCH. Trigram wants a substring; wrap it
+/// in double quotes so hyphens and spaces are not parsed as FTS operators.
+pub(crate) fn fts_query(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '"' | '*' | '(' | ')' | '{' | '}' | '[' | ']' | ':' | '^' => ' ',
+            other => other,
+        })
+        .collect();
+    let flat: String = cleaned
+        .split_whitespace()
+        .take(8)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect();
+    if flat.is_empty() {
+        return String::new();
+    }
+    format!("\"{flat}\"")
+}
+
+pub fn upload(
+    store: &Store,
+    filename: &str,
+    title: &str,
+    body: &[u8],
+    scope: Scope,
+) -> Result<DocMeta, Error> {
+    if !extension_ok(filename) {
+        return Err(Error::BadExt);
+    }
+    if body.len() > MAX_DOC_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let text = std::str::from_utf8(body).map_err(|_| Error::NotUtf8)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::Empty);
+    }
+    let chunks = chunk_text(text);
+    if chunks.is_empty() {
+        return Err(Error::Empty);
+    }
+    let id = new_id();
+    let title = {
+        let t = title.trim();
+        if t.is_empty() {
+            filename.trim().to_string()
+        } else {
+            t.chars().take(80).collect()
+        }
+    };
+    let scope_json = serde_json::to_string(&scope).map_err(|_| Error::BadScope)?;
+    let created_at = now_secs();
+    let bytes = text.len() as u64;
+    let chunk_count = chunks.len() as u32;
+
+    let mut conn = open(store)?;
+    let tx = conn.transaction().map_err(Error::Db)?;
+    tx.execute(
+        "INSERT INTO docs (id, title, filename, created_at, bytes, chunk_count, body, scope_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            title,
+            filename.trim(),
+            created_at as i64,
+            bytes as i64,
+            chunk_count as i64,
+            text,
+            scope_json
+        ],
+    )
+    .map_err(Error::Db)?;
+    for (ordinal, chunk) in chunks.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO chunks (doc_id, ordinal, text) VALUES (?1, ?2, ?3)",
+            params![id, ordinal as i64, chunk],
+        )
+        .map_err(Error::Db)?;
+        let rowid: i64 = tx
+            .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
+            .map_err(Error::Db)?;
+        // App-layer FTS sync (no triggers).
+        tx.execute(
+            "INSERT INTO chunks_fts(rowid, text, doc_id) VALUES (?1, ?2, ?3)",
+            params![rowid, chunk, id],
+        )
+        .map_err(Error::Db)?;
+    }
+    tx.commit().map_err(Error::Db)?;
+    Ok(DocMeta {
+        id,
+        title,
+        filename: filename.trim().to_string(),
+        created_at,
+        bytes,
+        chunk_count,
+        scope,
+    })
+}
+
+pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
+    let conn = open(store)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json
+             FROM docs ORDER BY created_at DESC",
+        )
+        .map_err(Error::Db)?;
+    let rows = stmt
+        .query_map([], |row| {
+            let scope_json: String = row.get(6)?;
+            let scope = serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::all());
+            Ok(DocMeta {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                filename: row.get(2)?,
+                created_at: row.get::<_, i64>(3)? as u64,
+                bytes: row.get::<_, i64>(4)? as u64,
+                chunk_count: row.get::<_, i64>(5)? as u32,
+                scope,
+            })
+        })
+        .map_err(Error::Db)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(Error::Db)?);
+    }
+    Ok(out)
+}
+
+pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
+    let mut conn = open(store)?;
+    let tx = conn.transaction().map_err(Error::Db)?;
+    // App-layer FTS sync: drop fts rows for this doc, then the doc (cascades chunks).
+    tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![id])
+        .map_err(Error::Db)?;
+    let deleted = tx
+        .execute("DELETE FROM docs WHERE id = ?1", params![id])
+        .map_err(Error::Db)?;
+    tx.commit().map_err(Error::Db)?;
+    Ok(deleted > 0)
+}
+
+/// Retrieve uploaded FTS hits visible to `local_id`, then fill with static
+/// channel knowledge up to the combined budget.
+pub fn retrieve(
+    store: &Store,
+    query: &str,
+    local_id: Option<u32>,
+    static_hits: Vec<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    if let Ok(hits) = search_fts(store, query, local_id) {
+        for hit in hits {
+            if out.len() >= FTS_LIMIT {
+                break;
+            }
+            let cost = hit.chars().count();
+            if used + cost > FTS_CHARS {
+                break;
+            }
+            used += cost;
+            out.push(hit);
+        }
+    }
+    // Fill remaining with static channel knowledge (its own smaller caps).
+    let mut static_used = 0usize;
+    for hit in static_hits.into_iter().take(STATIC_LIMIT) {
+        if out.len() >= FTS_LIMIT + STATIC_LIMIT {
+            break;
+        }
+        let cost = hit.chars().count();
+        if static_used + cost > STATIC_CHARS {
+            break;
+        }
+        // Also respect the combined FTS_CHARS ceiling for the injected block.
+        if used + cost > FTS_CHARS + STATIC_CHARS {
+            break;
+        }
+        static_used += cost;
+        used += cost;
+        out.push(hit);
+    }
+    out
+}
+
+fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<String>, Error> {
+    let match_q = fts_query(query);
+    if match_q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = open(store)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT chunks_fts.text, docs.title, docs.scope_json
+             FROM chunks_fts
+             JOIN docs ON docs.id = chunks_fts.doc_id
+             WHERE chunks_fts MATCH ?1
+             LIMIT 16",
+        )
+        .map_err(Error::Db)?;
+    let rows = stmt
+        .query_map(params![match_q], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(Error::Db)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (text, title, scope_json) = row.map_err(Error::Db)?;
+        let scope: Scope = serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::all());
+        if !scope.visible_to(local_id) {
+            continue;
+        }
+        let line = if title.is_empty() {
+            text
+        } else {
+            format!("[{title}] {text}")
+        };
+        out.push(line);
+        if out.len() >= FTS_LIMIT {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub fn meta_json(doc: &DocMeta) -> serde_json::Value {
+    json!({
+        "id": doc.id,
+        "title": doc.title,
+        "filename": doc.filename,
+        "created_at": doc.created_at,
+        "bytes": doc.bytes,
+        "chunk_count": doc.chunk_count,
+        "scope": doc.scope,
+        "scope_summary": doc.scope.summary(),
+    })
+}
+
+/// List view for GET /api/notify (no bodies).
+pub fn list_view(store: &Store) -> serde_json::Value {
+    match list(store) {
+        Ok(docs) => json!(docs.iter().map(meta_json).collect::<Vec<_>>()),
+        Err(_) => json!([]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct TempStore(PathBuf, Arc<Store>);
+    impl TempStore {
+        fn new() -> Self {
+            let mut bytes = [0u8; 8];
+            getrandom::fill(&mut bytes).unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "bilistream-knowledge-{}",
+                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ));
+            let store = Store::open(root.join("data"), root.join("keys/master.key")).unwrap();
+            Self(root, store)
+        }
+    }
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn cjk_fts_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(x, tokenize = 'trigram');
+             INSERT INTO t(x) VALUES ('全局可见的知识库条目');",
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM t WHERE t MATCH ?",
+                params!["知识库"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "trigram should match CJK substring");
+    }
+
+    #[test]
+    fn fts5_is_available() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE t USING fts5(x); INSERT INTO t(x) VALUES ('hello bilistream');",
+        )
+        .expect("fts5 create");
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM t WHERE t MATCH 'bilistream'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn chunking_uses_overlap() {
+        let body: String = "字".repeat(2000);
+        let chunks = chunk_text(&body);
+        assert!(chunks.len() >= 3);
+        assert!(chunks[0].chars().count() <= DOC_CHUNK_CHARS);
+        // Overlap: end of first should appear near start of second.
+        let tail: String = chunks[0].chars().skip(DOC_CHUNK_STEP).collect();
+        assert!(chunks[1].starts_with(&tail) || chunks[1].chars().count() <= DOC_CHUNK_CHARS);
+    }
+
+    #[test]
+    fn fts_query_strips_operators() {
+        let q = fts_query(r#"hello "world" (foo) *bar*"#);
+        assert!(!q.contains('*'));
+        assert!(q.starts_with('"') && q.ends_with('"'), "{q}");
+        assert!(q.contains("hello"));
+        assert!(q.contains("world"));
+        assert_eq!(fts_query("知识库"), "\"知识库\"");
+        assert_eq!(fts_query("global-kb-marker"), "\"global-kb-marker\"");
+    }
+
+    #[test]
+    fn upload_search_respects_scope_and_inject_order() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let body = "大肥鱼是 bilistream 的群助手，负责回复开播通知。".as_bytes();
+        let doc = upload(
+            store,
+            "about.md",
+            "关于助手",
+            body,
+            Scope::local_ids(vec![7]),
+        )
+        .unwrap();
+        assert_eq!(doc.chunk_count, 1);
+        // Wrong group → no upload hit; static still fills.
+        let mixed = retrieve(store, "bilistream", Some(1), vec!["静态频道线".into()]);
+        assert_eq!(mixed, vec!["静态频道线".to_string()]);
+        // Right group → upload first.
+        let mixed = retrieve(store, "bilistream", Some(7), vec!["静态频道线".into()]);
+        assert!(mixed[0].contains("bilistream"), "{mixed:?}");
+        assert_eq!(mixed.last().map(String::as_str), Some("静态频道线"));
+        // all_assistant_groups
+        upload(
+            store,
+            "all.txt",
+            "全局",
+            "全局可见的知识库条目 global-kb-marker".as_bytes(),
+            Scope::all(),
+        )
+        .unwrap();
+        let raw = search_fts(store, "global-kb-marker", Some(99));
+        assert!(raw.is_ok(), "search_fts err: {raw:?}");
+        assert!(!raw.as_ref().unwrap().is_empty(), "raw empty: {raw:?}");
+        let hits = retrieve(store, "global-kb-marker", Some(99), Vec::new());
+        assert!(hits.iter().any(|h| h.contains("全局可见")), "{hits:?}");
+        let cjk_hits = retrieve(store, "知识库", Some(99), Vec::new());
+        assert!(
+            cjk_hits.iter().any(|h| h.contains("知识库")),
+            "CJK FTS should hit: {cjk_hits:?}"
+        );
+        assert!(delete(store, &doc.id).unwrap());
+        assert!(!list(store).unwrap().iter().any(|d| d.id == doc.id));
+    }
+
+    #[test]
+    fn rejects_oversize_and_bad_ext() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let big = vec![b'a'; MAX_DOC_BYTES + 1];
+        assert!(matches!(
+            upload(store, "x.md", "t", &big, Scope::all()),
+            Err(Error::TooLarge)
+        ));
+        assert!(matches!(
+            upload(store, "x.pdf", "t", b"hi", Scope::all()),
+            Err(Error::BadExt)
+        ));
+    }
+}

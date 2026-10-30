@@ -334,9 +334,9 @@ fn chat_url(endpoint: &str) -> String {
 /// TypeSafe judge, produces the same reply prompt as before.
 const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n\
 {\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\", \
-\"brief\": {\"reference\": <string>, \"style\": \"brief\" | \"normal\" | \"long\", \"focus\": <string>, \"avoid\": <string>}}\n\n\
+\"brief\": {\"reference\": <string>, \"style\": \"brief\" | \"normal\" | \"long\", \"focus\": <string>, \"avoid\": <string>, \"need_search\": <bool>, \"search_query\": <string>}}\n\n\
 room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. The candidate is the newest line. should_reply is the chance the assistant should answer it. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when room.attention is low or room.fatigue is high, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). Score high only when a person addresses the bot, asks it something, quotes it, or clearly wants its answer.\n\n\
-brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
+brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Also set need_search true when a web lookup would help, and put a short search_query (keywords, under 40 characters) when you do; leave both false/empty when the room already has the answer. Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
 
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
@@ -389,11 +389,17 @@ fn read_brief(value: Option<&Value>) -> Option<super::brief::Brief> {
             .map(|text| clip(text, BRIEF_CHARS))
             .unwrap_or_default()
     };
+    let need_search = value
+        .get("need_search")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let brief = super::brief::Brief {
         reference: field("reference"),
         style: style(value.get("style").and_then(Value::as_str).unwrap_or("")),
         focus: field("focus"),
         avoid: field("avoid"),
+        need_search,
+        search_query: field("search_query"),
     };
     (!brief.is_empty()).then_some(brief)
 }
@@ -839,7 +845,15 @@ mod tests {
     #[test]
     fn the_chat_instructions_ask_for_a_brief_in_the_rooms_language() {
         let system = CHAT_SYSTEM.to_lowercase();
-        for needle in ["brief", "reference", "style", "focus", "avoid"] {
+        for needle in [
+            "brief",
+            "reference",
+            "style",
+            "focus",
+            "avoid",
+            "need_search",
+            "search_query",
+        ] {
             assert!(system.contains(needle), "缺 {needle}: {system}");
         }
         assert!(

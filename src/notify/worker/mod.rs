@@ -384,7 +384,7 @@ pub struct Worker {
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
     /// The search key, kept next to the provider keys and refreshed with them.
-    llm_search_key: zeroize::Zeroizing<String>,
+    llm_search_keys: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
     llm_decide_key: zeroize::Zeroizing<String>,
     /// How many lines this group has asked the judge about, per hour.
     judge_calls: HashMap<String, budget::Budget>,

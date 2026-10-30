@@ -326,7 +326,7 @@ impl super::Worker {
             card: llm::persona(&self.store),
             routes,
             cover,
-            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key),
+            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             alias,
             youtube,
             live,

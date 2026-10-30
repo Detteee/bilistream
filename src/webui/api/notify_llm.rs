@@ -25,7 +25,7 @@ use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
     config::{
         llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmDecide, LlmModel, LlmSearch,
-        Protocol, SearchBackend, ThinkingFormat, LLM_MAX_PROVIDERS,
+        Protocol, SearchKind, ThinkingFormat, LLM_MAX_PROVIDERS, LLM_MAX_SEARCH_PROVIDERS,
     },
     llm::memory,
     stickers,
@@ -757,11 +757,25 @@ fn apply_providers(
     }))
 }
 
-/// What the panel sends for the search tool.
-///
-/// `api_key` is three-state, exactly like a provider's key: absent keeps the
-/// sealed one, `""` clears it, a value replaces it. The backend and the address
-/// are not secret, so they live in the settings record.
+/// One search provider row from the panel.
+#[derive(Deserialize)]
+pub(crate) struct SearchProviderUpdate {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) kind: SearchKind,
+    #[serde(default)]
+    pub(crate) base_url: String,
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    /// Three-state: absent keeps, `""` clears, value replaces.
+    #[serde(default)]
+    pub(crate) api_key: Option<String>,
+}
+
+/// What the panel sends for the multi-provider search tool.
 #[derive(Deserialize)]
 pub(crate) struct SearchUpdate {
     #[serde(default)]
@@ -771,33 +785,41 @@ pub(crate) struct SearchUpdate {
     #[serde(default)]
     pub(crate) enabled: bool,
     #[serde(default)]
-    pub(crate) backend: SearchBackend,
-    #[serde(default)]
-    pub(crate) endpoint: String,
+    pub(crate) active_id: String,
     #[serde(default)]
     pub(crate) max_uses: u8,
     #[serde(default)]
-    pub(crate) api_key: Option<String>,
+    pub(crate) providers: Vec<SearchProviderUpdate>,
 }
 
 impl SearchUpdate {
-    /// Drop the typed key as soon as it is no longer needed, whatever happens
-    /// next: a refusal must not leave it in a live struct.
+    /// Drop every typed key as soon as it is no longer needed.
     pub(crate) fn wipe(&mut self) {
-        if let Some(key) = self.api_key.as_mut() {
-            key.clear();
+        for provider in &mut self.providers {
+            if let Some(key) = provider.api_key.as_mut() {
+                key.clear();
+            }
         }
     }
 }
 
-/// The search switch as the panel sees it. `key_set`, never the key.
-pub(super) fn search_view(cfg: &LlmSearch, key: &str) -> Value {
+/// The search switch as the panel sees it. Per-row `key_set`, never the key.
+pub(super) fn search_view(
+    cfg: &LlmSearch,
+    keys: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+) -> Value {
     json!({
         "enabled": cfg.enabled,
-        "backend": cfg.backend,
-        "endpoint": cfg.endpoint,
+        "active_id": cfg.active_id,
         "max_uses": cfg.uses(),
-        "key_set": !key.trim().is_empty(),
+        "providers": cfg.providers.iter().map(|p| json!({
+            "id": p.id,
+            "name": p.name,
+            "kind": p.kind,
+            "base_url": p.base_url,
+            "enabled": p.enabled,
+            "key_set": keys.get(&p.id).is_some_and(|k| !k.trim().is_empty()),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -999,10 +1021,13 @@ pub(crate) async fn test_llm_decide(
 /// a broken key and an empty result look identical from the outside.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct SearchProbe {
+    /// Probe this provider id; empty means active_id / first ready.
     #[serde(default)]
-    pub(crate) backend: Option<crate::notify::config::SearchBackend>,
+    pub(crate) id: Option<String>,
     #[serde(default)]
-    pub(crate) endpoint: Option<String>,
+    pub(crate) kind: Option<SearchKind>,
+    #[serde(default)]
+    pub(crate) base_url: Option<String>,
     #[serde(default)]
     pub(crate) api_key: Option<String>,
     #[serde(default)]
@@ -1029,39 +1054,54 @@ pub(crate) async fn test_llm_search(
         Ok(loaded) => loaded,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    let mut saved = cfg.llm.search.clone();
-    if let Some(backend) = probe.backend {
-        saved.backend = backend;
-    }
-    if let Some(endpoint) = probe.endpoint.as_deref() {
-        let endpoint = endpoint.trim();
-        if !endpoint.is_empty() {
-            saved.endpoint = endpoint.to_string();
-        }
-    }
-    // A test is a test: the feature switch being off says nothing about whether
-    // the backend and the key work, and that is the only question here.
-    saved.enabled = true;
-    let stored_key = match store::load_llm_search_key(&store) {
-        Ok((key, _)) => key,
+    let stored_keys = match store::load_llm_search_keys(&store) {
+        Ok((keys, _)) => keys,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    let typed = probe.api_key.unwrap_or_default();
-    let key = if typed.trim().is_empty() {
-        stored_key.as_str().to_string()
-    } else {
-        typed
-    };
-    let Some(search) = crate::notify::llm::search::Search::new(&saved, &key) else {
+    let mut settings = cfg.llm.search.clone();
+    settings.enabled = true;
+    // Optional overlay: probe a single unsaved row.
+    if probe.kind.is_some() || probe.base_url.is_some() || probe.id.is_some() {
+        let id = probe
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("probe")
+            .to_string();
+        let kind = probe.kind.unwrap_or(SearchKind::Bing);
+        let base_url = probe.base_url.clone().unwrap_or_default();
+        settings.active_id = id.clone();
+        settings.providers = vec![crate::notify::config::SearchProvider {
+            id: id.clone(),
+            name: kind.label().to_string(),
+            kind,
+            base_url,
+            enabled: true,
+        }];
+        let mut keys = stored_keys.clone();
+        let typed = probe.api_key.clone().unwrap_or_default();
+        if !typed.trim().is_empty() {
+            keys.insert(id, zeroize::Zeroizing::new(typed));
+        }
+        return run_search_probe(settings, &keys, probe.query.as_deref()).await;
+    }
+    run_search_probe(settings, &stored_keys, probe.query.as_deref()).await
+}
+
+async fn run_search_probe(
+    settings: LlmSearch,
+    keys: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+    query: Option<&str>,
+) -> Response {
+    let Some(search) = crate::notify::llm::search::Search::new(&settings, keys) else {
         return reply(
             StatusCode::BAD_REQUEST,
             Some(json!({ "code": "invalid_field", "field": "llm.search" })),
-            "这个搜索服务要密钥，先把 Key 填上再测",
+            "没有就绪的搜索源：检查启用状态与 Key",
         );
     };
-    let query = probe
-        .query
-        .as_deref()
+    let query = query
         .map(str::trim)
         .filter(|query| !query.is_empty())
         .unwrap_or(SEARCH_SAMPLE_QUERY);
@@ -1075,7 +1115,8 @@ pub(crate) async fn test_llm_search(
             reply(
                 StatusCode::OK,
                 Some(json!({
-                    "backend": search.backend.label(),
+                    "backend": search.label(),
+                    "provider_id": search.candidates.first().map(|p| p.id.as_str()),
                     "query": query,
                     "hits": hits.len(),
                     "titles": titles,
@@ -1232,26 +1273,29 @@ fn apply_search(
     update: &mut SearchUpdate,
 ) -> Result<Value, RelayError> {
     let mut cfg = load_config(store)?;
+    let existing = store::load_llm_search_keys(store)
+        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?
+        .0;
+    let (providers, keys) =
+        build_search_providers(&cfg.llm.search, &existing, &mut update.providers)?;
     cfg.llm.search = LlmSearch {
         enabled: update.enabled,
-        backend: update.backend,
-        endpoint: update.endpoint.trim().to_string(),
+        active_id: update.active_id.trim().to_string(),
         max_uses: update.max_uses,
+        providers,
     };
     if let Err(message) = crate::notify::config::validate(&cfg) {
         update.wipe();
         return Err(RelayError::Invalid("llm.search", message));
     }
-    let key = update.api_key.take();
     update.wipe();
     let saved = store::save_llm_search(
         store,
         &cfg,
         update.expected_revision,
-        key.as_deref(),
+        keys,
         update.expected_secret_revision,
     );
-    drop(key);
     let saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
@@ -1262,7 +1306,7 @@ fn apply_search(
         }
     };
     let landed = load_config(store)?;
-    let (landed_key, _) = store::load_llm_search_key(store)
+    let (landed_keys, _) = store::load_llm_search_keys(store)
         .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
     if landed.llm.search != cfg.llm.search {
         return Err(RelayError::Refused(Refusal::revision_conflict(
@@ -1272,8 +1316,201 @@ fn apply_search(
     Ok(json!({
         "revision": saved.config.unwrap_or(0),
         "secret_revision": saved.secret.unwrap_or(0),
-        "search": search_view(&landed.llm.search, &landed_key),
+        "search": search_view(&landed.llm.search, &landed_keys),
     }))
+}
+
+fn build_search_providers(
+    current: &LlmSearch,
+    existing: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+    submitted: &mut [SearchProviderUpdate],
+) -> Result<
+    (
+        Vec<crate::notify::config::SearchProvider>,
+        std::collections::BTreeMap<String, String>,
+    ),
+    RelayError,
+> {
+    if submitted.len() > LLM_MAX_SEARCH_PROVIDERS {
+        return Err(RelayError::Invalid(
+            "llm.search",
+            format!("最多 {LLM_MAX_SEARCH_PROVIDERS} 个搜索源"),
+        ));
+    }
+    let mut used: Vec<String> = current
+        .providers
+        .iter()
+        .map(|p| p.id.clone())
+        .chain(existing.keys().cloned())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut entries = Vec::with_capacity(submitted.len());
+    let mut keys = std::collections::BTreeMap::new();
+    for provider in submitted.iter_mut() {
+        let id = match provider.id.trim() {
+            "" => next_search_id(&mut used),
+            id => {
+                let id = id.to_string();
+                if seen.contains(&id) {
+                    return Err(RelayError::Invalid(
+                        "llm.search",
+                        "同一个搜索源出现了两次，请刷新后重试".to_string(),
+                    ));
+                }
+                id
+            }
+        };
+        seen.push(id.clone());
+        if !provider.base_url.trim().is_empty()
+            && !crate::notify::config::llm_base_url_allowed(provider.base_url.trim())
+        {
+            return Err(RelayError::Invalid(
+                "llm.search",
+                "搜索地址必须是 https（本机可用 http）".to_string(),
+            ));
+        }
+        let api_key = match provider.api_key.take() {
+            Some(mut key) => {
+                let trimmed = key.trim().to_string();
+                key.clear();
+                trimmed
+            }
+            None => existing.get(&id).map(|k| k.to_string()).unwrap_or_default(),
+        };
+        if !api_key.is_empty() {
+            keys.insert(id.clone(), api_key);
+        }
+        entries.push(crate::notify::config::SearchProvider {
+            id,
+            name: provider.name.trim().to_string(),
+            kind: provider.kind,
+            base_url: provider.base_url.trim().to_string(),
+            enabled: provider.enabled,
+        });
+    }
+    Ok((entries, keys))
+}
+
+fn next_search_id(used: &mut Vec<String>) -> String {
+    for index in 0..u32::MAX as usize {
+        let id = store::search_provider_id(index);
+        if !used.contains(&id) {
+            used.push(id.clone());
+            return id;
+        }
+    }
+    unreachable!("a search provider id is always free")
+}
+
+// ── Knowledge upload (FTS) ───────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub(crate) struct KnowledgeQuery {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    title: String,
+    /// `all` (default) or comma-separated local_ids.
+    #[serde(default)]
+    scope: String,
+}
+
+/// `POST /api/notify/llm/knowledge?filename=&title=&scope=` with raw body.
+pub(crate) async fn upload_llm_knowledge(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Query(query): Query<KnowledgeQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let scope = parse_knowledge_scope(&query.scope);
+    match crate::notify::llm::knowledge::upload(&store, &query.filename, &query.title, &body, scope)
+    {
+        Ok(doc) => reply(
+            StatusCode::OK,
+            Some(json!({ "doc": crate::notify::llm::knowledge::meta_json(&doc) })),
+            "",
+        ),
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::knowledge::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            let code = error.code();
+            if status == StatusCode::BAD_REQUEST {
+                reply(
+                    status,
+                    Some(json!({"code": code, "field": "knowledge"})),
+                    error.to_string(),
+                )
+            } else {
+                reply(status, None, error.to_string())
+            }
+        }
+    }
+}
+
+fn parse_knowledge_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "all" {
+        return crate::notify::llm::knowledge::Scope::all();
+    }
+    let ids: Vec<u32> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    if ids.is_empty() {
+        crate::notify::llm::knowledge::Scope::all()
+    } else {
+        crate::notify::llm::knowledge::Scope::local_ids(ids)
+    }
+}
+
+/// `GET /api/notify/llm/knowledge` — list metadata, never bodies.
+pub(crate) async fn list_llm_knowledge() -> Response {
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::llm::knowledge::list(&store) {
+        Ok(docs) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "docs": docs.iter().map(crate::notify::llm::knowledge::meta_json).collect::<Vec<_>>(),
+            })),
+            "",
+        ),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+    }
+}
+
+/// `DELETE /api/notify/llm/knowledge/{id}`.
+pub(crate) async fn delete_llm_knowledge(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::llm::knowledge::delete(&store, &id) {
+        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
+        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这份知识"),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

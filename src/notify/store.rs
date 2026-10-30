@@ -23,6 +23,7 @@ use super::ledger::NotifyLedger;
 use crate::storage::{Document, Store, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io;
 use zeroize::Zeroizing;
 
@@ -55,9 +56,8 @@ pub struct SettingsSnapshot {
     /// Relay credentials from the SAME record revision as `secret`, so a
     /// save cannot pair a new AppSecret with a stale provider list.
     pub llm_providers: Vec<LlmProvider>,
-    /// The search backend's key from the same revision. Empty means "none",
-    /// which is exactly right for the backends that do not take one.
-    pub llm_search_key: Zeroizing<String>,
+    /// Search provider keys from the same revision, keyed by provider id.
+    pub llm_search_keys: BTreeMap<String, Zeroizing<String>>,
     pub llm_decide_key: Zeroizing<String>,
     pub openid: OpenidState,
     pub credentials: super::credentials::CredentialsMeta,
@@ -71,13 +71,13 @@ pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
     let secrets = records.remove(SECRETS_RECORD);
     let sealed = SecretDocState::from_doc(secrets.clone())?;
     let llm_providers = with_ids(sealed.llm);
-    let llm_search_key = sealed.search;
+    let llm_search_keys = sealed.search_keys;
     let llm_decide_key = sealed.decide;
     Ok(SettingsSnapshot {
         config: parse_config(records.remove(CONFIG_RECORD))?,
         secret: parse_secret(secrets)?,
         llm_providers,
-        llm_search_key,
+        llm_search_keys,
         llm_decide_key,
         openid: parse_openid(records.remove(OPENID_RECORD))?,
         credentials: super::credentials::parse_meta(
@@ -149,8 +149,13 @@ impl Drop for QqSecrets {
 struct LlmSecrets {
     #[serde(default)]
     providers: Vec<LlmProvider>,
-    /// The search backend's key, when the operator chose one that needs it.
+    /// Search provider keys, keyed by the same id as `LlmSearch::providers`.
     #[serde(default)]
+    search_keys: BTreeMap<String, String>,
+    /// Pre-multi-provider single key. Read into `search_keys["s1"]` when the
+    /// map is empty; never written back.
+    #[serde(default)]
+    #[serde(skip_serializing)]
     search: String,
     /// The decision model's key: one more credential, sealed like the rest.
     #[serde(default)]
@@ -829,7 +834,7 @@ fn parse_secret(doc: Option<Document>) -> io::Result<(Option<AppSecret>, Option<
 struct SecretDocState {
     qq: Option<AppSecret>,
     llm: Vec<LlmProvider>,
-    search: Zeroizing<String>,
+    search_keys: BTreeMap<String, Zeroizing<String>>,
     decide: Zeroizing<String>,
 }
 
@@ -840,10 +845,24 @@ impl SecretDocState {
         };
         let parsed: SecretsDoc = serde_json::from_value(doc.value)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "通知密钥记录无效"))?;
+        let mut search_keys: BTreeMap<String, Zeroizing<String>> = parsed
+            .llm
+            .search_keys
+            .into_iter()
+            .map(|(id, key)| (id, Zeroizing::new(key)))
+            .collect();
+        // One-version migrate: old single `search` string → s1, matching the
+        // config-side migrate that invents provider id `s1`.
+        if search_keys.is_empty() {
+            let legacy = parsed.llm.search.trim();
+            if !legacy.is_empty() {
+                search_keys.insert("s1".to_string(), Zeroizing::new(legacy.to_string()));
+            }
+        }
         Ok(Self {
             qq: (!parsed.qq.app_secret.is_empty()).then(|| AppSecret::new(&parsed.qq.app_secret)),
             llm: parsed.llm.providers,
-            search: Zeroizing::new(parsed.llm.search),
+            search_keys,
             decide: Zeroizing::new(parsed.llm.decide),
         })
     }
@@ -859,7 +878,12 @@ impl SecretDocState {
             },
             llm: LlmSecrets {
                 providers: self.llm,
-                search: self.search.to_string(),
+                search_keys: self
+                    .search_keys
+                    .iter()
+                    .map(|(id, key)| (id.clone(), key.to_string()))
+                    .collect(),
+                search: String::new(),
                 decide: self.decide.to_string(),
             },
         };
@@ -949,12 +973,19 @@ pub fn save_providers(
     })
 }
 
-/// The search key alone. Empty means "no key", which is the honest state for
-/// the backends that do not want one.
-pub fn load_llm_search_key(store: &Store) -> io::Result<(Zeroizing<String>, Option<u64>)> {
+/// Search provider keys, keyed by provider id.
+#[allow(clippy::type_complexity)]
+pub fn load_llm_search_keys(
+    store: &Store,
+) -> io::Result<(BTreeMap<String, Zeroizing<String>>, Option<u64>)> {
     let doc = store.read(SECRETS_RECORD)?;
     let revision = doc.as_ref().map(|doc| doc.revision);
-    Ok((SecretDocState::from_doc(doc)?.search, revision))
+    Ok((SecretDocState::from_doc(doc)?.search_keys, revision))
+}
+
+/// The handle a fresh search provider gets: `s1`, `s2`, … — stable across edits.
+pub fn search_provider_id(index: usize) -> String {
+    format!("s{}", index + 1)
 }
 
 /// The decision model's key, if one was saved.
@@ -997,26 +1028,27 @@ pub fn save_llm_decide(
     })
 }
 
-/// Save the search settings and, when the caller gave one, its key — in one
-/// transaction so the switch and the credential cannot disagree.
+/// Save the search settings and the sealed search-key map in one transaction.
+/// `search_keys` is the whole map after the caller's three-state merge; LLM
+/// provider keys and the AppSecret are carried through untouched.
 pub fn save_llm_search(
     store: &Store,
     cfg: &NotifyConfig,
     expected_config: Option<u64>,
-    key: Option<&str>,
+    search_keys: BTreeMap<String, String>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    let key = key.map(str::to_string);
     store.transaction(move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
         };
         let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
-        if let Some(key) = key.as_deref() {
-            state.search = Zeroizing::new(key.trim().to_string());
-        }
+        state.search_keys = search_keys
+            .into_iter()
+            .map(|(id, key)| (id, Zeroizing::new(key)))
+            .collect();
         let secret = state.into_value()?;
         let secret = match expected_secret {
             Some(expected) => cas(tx, "secret", SECRETS_RECORD, expected, secret)?,
@@ -1628,6 +1660,108 @@ mod tests {
         save_settings(store, None, SecretChange::Clear, revision.unwrap(), None).unwrap();
         assert!(load_secret(store).unwrap().0.is_none());
         assert_eq!(load_llm_providers(store).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn saving_search_keys_keeps_llm_provider_keys_and_the_reverse() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        save_llm_providers(
+            store,
+            vec![LlmProvider::new(
+                "p1",
+                "https://relay.example.com/v1",
+                "synthetic-llm-key",
+            )],
+            None,
+        )
+        .unwrap();
+        let mut cfg = NotifyConfig::default();
+        cfg.llm.search = crate::notify::config::LlmSearch {
+            enabled: true,
+            active_id: "s1".into(),
+            max_uses: 2,
+            providers: vec![crate::notify::config::SearchProvider {
+                id: "s1".into(),
+                name: "Exa".into(),
+                kind: crate::notify::config::SearchKind::Exa,
+                base_url: String::new(),
+                enabled: true,
+            }],
+        };
+        let mut keys = BTreeMap::new();
+        keys.insert("s1".into(), "synthetic-search-key".into());
+        save_llm_search(store, &cfg, None, keys, None).unwrap();
+
+        let (providers, _) = load_llm_providers(store).unwrap();
+        assert_eq!(providers[0].api_key.as_str(), "synthetic-llm-key");
+        let (search_keys, _) = load_llm_search_keys(store).unwrap();
+        assert_eq!(
+            search_keys.get("s1").map(|k| k.as_str()),
+            Some("synthetic-search-key")
+        );
+
+        // Saving LLM providers must not wipe search keys.
+        save_llm_providers(
+            store,
+            vec![LlmProvider::new(
+                "p1",
+                "https://relay.example.com/v1",
+                "synthetic-llm-key-2",
+            )],
+            None,
+        )
+        .unwrap();
+        let (search_keys, _) = load_llm_search_keys(store).unwrap();
+        assert_eq!(
+            search_keys.get("s1").map(|k| k.as_str()),
+            Some("synthetic-search-key"),
+            "保存 LLM providers 清空了 search_keys"
+        );
+
+        // Saving search keys must not wipe LLM providers.
+        let mut keys = BTreeMap::new();
+        keys.insert("s1".into(), "synthetic-search-key-3".into());
+        save_llm_search(store, &cfg, None, keys, None).unwrap();
+        let (providers, _) = load_llm_providers(store).unwrap();
+        assert_eq!(
+            providers[0].api_key.as_str(),
+            "synthetic-llm-key-2",
+            "保存 search_keys 清空了 LLM providers"
+        );
+    }
+
+    #[test]
+    fn a_legacy_single_search_key_migrates_to_s1() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        // Write the old shape by hand.
+        store
+            .write(
+                SECRETS_RECORD,
+                serde_json::json!({
+                    "qq": {},
+                    "llm": {
+                        "providers": [],
+                        "search": "legacy-search-key",
+                        "decide": ""
+                    }
+                }),
+            )
+            .unwrap();
+        let (keys, _) = load_llm_search_keys(store).unwrap();
+        assert_eq!(
+            keys.get("s1").map(|k| k.as_str()),
+            Some("legacy-search-key")
+        );
+        // Writing back drops the legacy field.
+        let mut state_keys = BTreeMap::new();
+        state_keys.insert("s1".into(), "legacy-search-key".into());
+        let cfg = NotifyConfig::default();
+        save_llm_search(store, &cfg, None, state_keys, None).unwrap();
+        let doc = store.read(SECRETS_RECORD).unwrap().unwrap();
+        assert!(doc.value["llm"].get("search").is_none() || doc.value["llm"]["search"] == "");
+        assert_eq!(doc.value["llm"]["search_keys"]["s1"], "legacy-search-key");
     }
 
     #[test]

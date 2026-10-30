@@ -2202,6 +2202,8 @@ async fn a_judged_reply_carries_the_judges_brief() {
         style: crate::notify::llm::brief::Style::Brief,
         focus: "开播时间，玩什么".to_string(),
         avoid: "别编赛程".to_string(),
+        need_search: false,
+        search_query: String::new(),
     };
     worker.answer_group_judged(judged("brief-judged", "今晚播吗", Some(&brief)), now + 30);
     wait_messages(&mock, 1).await;
@@ -2390,8 +2392,18 @@ async fn a_go_live_caption_offers_search_when_the_panel_turned_it_on() {
     // What a reload leaves behind when the operator turns lookups on: the
     // switch in the config and the key in the sealed settings.
     worker.cfg.llm.search.enabled = true;
-    worker.cfg.llm.search.backend = crate::notify::config::SearchBackend::Tavily;
-    worker.llm_search_key = zeroize::Zeroizing::new("search-key".to_string());
+    worker.cfg.llm.search.active_id = "s1".into();
+    worker.cfg.llm.search.providers = vec![crate::notify::config::SearchProvider {
+        id: "s1".into(),
+        name: "Tavily".into(),
+        kind: crate::notify::config::SearchKind::Tavily,
+        base_url: String::new(),
+        enabled: true,
+    }];
+    worker.llm_search_keys.insert(
+        "s1".into(),
+        zeroize::Zeroizing::new("search-key".to_string()),
+    );
 
     let line = worker
         .live_comment(

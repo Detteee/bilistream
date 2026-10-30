@@ -408,7 +408,7 @@ impl Worker {
             sender,
             http: self.llm_http.clone(),
             routes,
-            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key),
+            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             store: Arc::clone(&self.store),
             memory: Arc::clone(&self.llm_memory),
             lease,
@@ -595,7 +595,7 @@ impl Worker {
             sender,
             http: self.llm_http.clone(),
             routes,
-            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key),
+            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             store: Arc::clone(&self.store),
             memory: Arc::clone(&self.llm_memory),
             lease,
@@ -871,8 +871,8 @@ impl Worker {
         let groups = self.roster.assistant_count();
         let decide_key = !self.llm_decide_key.is_empty();
         let comment = llm.comment_live;
-        let search = super::super::llm::search_of(llm, &self.llm_search_key)
-            .map(|search| search.backend.label())
+        let search = super::super::llm::search_of(llm, &self.llm_search_keys)
+            .map(|search| search.label())
             .unwrap_or("关闭");
         let reason = if !self.cfg.enabled {
             "通知总开关关着"
@@ -1228,7 +1228,7 @@ impl Worker {
             sender,
             http: self.llm_http.clone(),
             routes,
-            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_key),
+            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             store: Arc::clone(&self.store),
             memory: Arc::clone(&self.llm_memory),
             lease,

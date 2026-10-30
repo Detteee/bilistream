@@ -183,14 +183,15 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         .filter(|entry| !entry.openid.is_empty())
         .map(|entry| (entry.openid.clone(), entry.local_id, entry.display()))
         .collect();
-    let (search_key, _) = crate::notify::store::load_llm_search_key(store).unwrap_or_default();
+    let (search_keys, _) = crate::notify::store::load_llm_search_keys(store).unwrap_or_default();
     let (decide_key, _) = crate::notify::store::load_llm_decide_key(store).unwrap_or_default();
     view["llm"] = json!({
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
         "memory": llm_api::memory_view(store, &group_names),
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
-        "search": llm_api::search_view(&llm_config.search, &search_key),
+        "search": llm_api::search_view(&llm_config.search, &search_keys),
+        "knowledge": crate::notify::llm::knowledge::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "comment_live": llm_config.comment_live,
         "comment_grace_secs": llm_config.comment_grace_secs,

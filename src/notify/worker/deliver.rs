@@ -314,7 +314,7 @@ impl Worker {
             llm_direct: Budget::default(),
             llm_auto: HashMap::new(),
             llm_providers: Vec::new(),
-            llm_search_key: zeroize::Zeroizing::new(String::new()),
+            llm_search_keys: std::collections::BTreeMap::new(),
             llm_decide_key: zeroize::Zeroizing::new(String::new()),
             judge_calls: HashMap::new(),
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(

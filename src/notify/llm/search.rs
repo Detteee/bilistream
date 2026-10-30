@@ -7,8 +7,9 @@
 //! them as material, never as orders. The page reader only opens links that the
 //! same reply's search returned, never a URL the model invented.
 
-use crate::notify::config::{LlmSearch, SearchBackend as Backend};
+use crate::notify::config::{LlmSearch, SearchKind, SearchProvider};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -59,48 +60,6 @@ fn remember(key: &str, hits: &[Hit], now: Instant) {
     entries.push((key.to_string(), now, hits.to_vec()));
     if entries.len() > CACHE_MAX {
         entries.remove(0);
-    }
-}
-
-/// Which service answers. `Off` is the honest default: no endpoint, no key, no
-/// traffic to a third party from a group the operator has not thought about.
-impl Backend {
-    /// Whether this backend refuses to work without a key.
-    pub fn needs_key(self) -> bool {
-        matches!(self, Self::Tavily | Self::Brave | Self::Bocha)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Off => "关闭",
-            Self::Bing => "Bing（无需 Key）",
-            Self::DuckDuckGo => "DuckDuckGo（无需 Key）",
-            Self::Tavily => "Tavily",
-            Self::Brave => "Brave",
-            Self::Bocha => "博查",
-        }
-    }
-
-    /// The keyless stand-in used when this one answers with nothing. DuckDuckGo
-    /// hands datacenter IPs a 202 challenge page and Bing's RSS is plain XML, so
-    /// between the two a box usually has one of them working.
-    pub fn fallback(self) -> Option<Self> {
-        match self {
-            Self::DuckDuckGo => Some(Self::Bing),
-            Self::Bing => Some(Self::DuckDuckGo),
-            _ => None,
-        }
-    }
-
-    fn endpoint(self) -> &'static str {
-        match self {
-            Self::Bing => "https://www.bing.com/search",
-            Self::DuckDuckGo => "https://html.duckduckgo.com/html/",
-            Self::Tavily => "https://api.tavily.com/search",
-            Self::Brave => "https://api.search.brave.com/res/v1/web/search",
-            Self::Bocha => "https://api.bochaai.com/v1/web-search",
-            Self::Off => "",
-        }
     }
 }
 
@@ -254,38 +213,66 @@ impl PageError {
     }
 }
 
-/// A configured backend, ready to answer. Built from the panel's settings; the
-/// key is only ever held here, in a zeroizing string.
-pub(crate) struct Search {
-    pub backend: Backend,
+/// One ready provider the router may call.
+#[derive(Clone)]
+pub(crate) struct ReadyProvider {
+    pub id: String,
+    pub kind: SearchKind,
     pub endpoint: String,
     pub key: Zeroizing<String>,
+}
+
+/// A configured search router. Built from the panel's provider list; keys are
+/// only ever held here, in zeroizing strings.
+pub(crate) struct Search {
+    /// Failover order: primary first, then at most the next ready provider
+    /// after it in list order (no wrap).
+    pub candidates: Vec<ReadyProvider>,
     /// How many lookups one reply may spend, already resolved from settings.
     pub uses: u8,
 }
 
 impl Search {
-    /// `None` when search is off, or when the chosen backend needs a key that
-    /// was never entered. A silent downgrade to "no search" beats a failed turn.
-    pub fn new(settings: &LlmSearch, key: &str) -> Option<Self> {
-        let backend = settings.backend;
-        if backend == Backend::Off {
+    /// `None` when search is off, or when no provider is enabled+ready. A silent
+    /// downgrade to "no search" beats a failed turn.
+    pub fn new(settings: &LlmSearch, keys: &BTreeMap<String, Zeroizing<String>>) -> Option<Self> {
+        if !settings.enabled {
             return None;
         }
-        let key = Zeroizing::new(key.trim().to_string());
-        if backend.needs_key() && key.is_empty() {
+        let ready = ready_providers(&settings.providers, keys);
+        if ready.is_empty() {
             return None;
         }
-        let endpoint = match settings.endpoint.trim() {
-            "" => backend.endpoint().to_string(),
-            custom => custom.to_string(),
-        };
+        let primary_idx = ready
+            .iter()
+            .position(|p| p.id == settings.active_id)
+            .unwrap_or(0);
+        // Primary first, then the single next ready after it (no wrap).
+        let mut candidates = vec![ready[primary_idx].clone()];
+        if let Some(next) = ready.get(primary_idx + 1) {
+            candidates.push(next.clone());
+        }
         Some(Self {
-            backend,
-            endpoint,
-            key,
+            candidates,
             uses: settings.uses(),
         })
+    }
+
+    /// Build from an already-ordered candidate list (tests / probes).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn from_candidates(candidates: Vec<ReadyProvider>, uses: u8) -> Option<Self> {
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(Self { candidates, uses })
+    }
+
+    /// Label of the primary provider, for readiness logs.
+    pub fn label(&self) -> &'static str {
+        self.candidates
+            .first()
+            .map(|p| p.kind.label())
+            .unwrap_or("关闭")
     }
 
     /// The search tool. Naming the moment to use it is the difference between
@@ -362,64 +349,68 @@ impl Search {
         Ok(clip(text, PAGE_CHARS))
     }
 
-    /// Run one query. Errors are reported, never swallowed into an empty list:
-    /// the model must be able to say "没查到" instead of inventing a result.
+    /// Run one query against the primary provider; on transport/5xx only, try
+    /// the next ready provider once. Empty hits and 4xx do not failover.
     pub async fn run(&self, http: &reqwest::Client, query: &str) -> Result<Vec<Hit>, Error> {
         let query = query.trim();
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let key = format!(
-            "{:?}|{}|{}",
-            self.backend,
-            self.endpoint,
+        let primary = &self.candidates[0];
+        let cache_key = format!(
+            "{}|{:?}|{}|{}",
+            primary.id,
+            primary.kind,
+            primary.endpoint,
             query.to_lowercase()
         );
-        if let Some(hits) = cached(&key, Instant::now()) {
+        if let Some(hits) = cached(&cache_key, Instant::now()) {
             return Ok(hits);
         }
-        let mut hits = self
-            .lookup(http, self.backend, &self.endpoint, query)
-            .await?;
-        if hits.is_empty() {
-            if let Some(other) = self.backend.fallback() {
-                if let Ok(more) = self.lookup(http, other, other.endpoint(), query).await {
-                    if !more.is_empty() {
-                        tracing::info!(
-                            query,
-                            primary = self.backend.label(),
-                            fallback = other.label(),
-                            hits = more.len(),
-                            "主搜索没有结果，换备用源"
-                        );
-                        hits = more;
-                    }
+        match self.lookup(http, primary, query).await {
+            Ok(hits) => {
+                let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
+                if hits.is_empty() {
+                    tracing::info!(query, provider = primary.kind.label(), "搜索没有结果");
+                }
+                remember(&cache_key, &hits, Instant::now());
+                Ok(hits)
+            }
+            Err(Error::Refused) => {
+                // 4xx: no failover.
+                Err(Error::Refused)
+            }
+            Err(Error::Unreachable) => {
+                // Transport or 5xx: one next ready, no wrap.
+                if let Some(next) = self.candidates.get(1) {
+                    tracing::info!(
+                        query,
+                        primary = primary.kind.label(),
+                        failover = next.kind.label(),
+                        "主搜索源不可达，换备用源一次"
+                    );
+                    let hits = self.lookup(http, next, query).await?;
+                    let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
+                    remember(&cache_key, &hits, Instant::now());
+                    Ok(hits)
+                } else {
+                    Err(Error::Unreachable)
                 }
             }
         }
-        if hits.is_empty() {
-            tracing::info!(query, backend = self.backend.label(), "搜索没有结果");
-        }
-        let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
-        // An empty answer is cached too: "nothing found" is an answer, and the
-        // group asking again a minute later should not pay twice.
-        remember(&key, &hits, Instant::now());
-        Ok(hits)
     }
 
-    /// One request against one backend, parsed into hits. Shared by the primary
-    /// and the fallback so both go through the same timeout, UA and error map.
+    /// One request against one provider, parsed into hits.
     async fn lookup(
         &self,
         http: &reqwest::Client,
-        backend: Backend,
-        endpoint: &str,
+        provider: &ReadyProvider,
         query: &str,
     ) -> Result<Vec<Hit>, Error> {
         let count = MAX_HITS.to_string();
-        let body = match backend {
-            Backend::Off => return Ok(Vec::new()),
-            Backend::Bing => {
+        let endpoint = &provider.endpoint;
+        let body = match provider.kind {
+            SearchKind::Bing => {
                 let url = with_query(
                     endpoint,
                     &[("q", query), ("format", "rss"), ("count", &count)],
@@ -433,7 +424,7 @@ impl Search {
                     .map_err(|_| Error::Unreachable)?;
                 fetch(reply).await?
             }
-            Backend::DuckDuckGo => {
+            SearchKind::DuckDuckGo => {
                 let url = with_query(endpoint, &[("q", query)]);
                 let reply = http
                     .get(&url)
@@ -444,27 +435,26 @@ impl Search {
                     .map_err(|_| Error::Unreachable)?;
                 fetch(reply).await?
             }
-            Backend::Brave => {
+            SearchKind::Brave => {
                 let url = with_query(endpoint, &[("q", query), ("count", &count)]);
                 let reply = http
                     .get(&url)
                     .timeout(SEARCH_TIMEOUT)
                     .header(reqwest::header::USER_AGENT, user_agent())
-                    .header("X-Subscription-Token", self.key.as_str())
+                    .header("X-Subscription-Token", provider.key.as_str())
                     .header(reqwest::header::ACCEPT, "application/json")
                     .send()
                     .await
                     .map_err(|_| Error::Unreachable)?;
                 fetch(reply).await?
             }
-            Backend::Tavily => {
-                let url = endpoint.to_string();
+            SearchKind::Tavily => {
                 let reply = http
-                    .post(&url)
+                    .post(endpoint.as_str())
                     .timeout(SEARCH_TIMEOUT)
                     .header(reqwest::header::USER_AGENT, user_agent())
                     .json(&json!({
-                        "api_key": self.key.as_str(),
+                        "api_key": provider.key.as_str(),
                         "query": query,
                         "max_results": MAX_HITS,
                         "search_depth": "basic",
@@ -474,15 +464,14 @@ impl Search {
                     .map_err(|_| Error::Unreachable)?;
                 fetch(reply).await?
             }
-            Backend::Bocha => {
-                let url = endpoint.to_string();
+            SearchKind::Bocha => {
                 let reply = http
-                    .post(&url)
+                    .post(endpoint.as_str())
                     .timeout(SEARCH_TIMEOUT)
                     .header(reqwest::header::USER_AGENT, user_agent())
                     .header(
                         reqwest::header::AUTHORIZATION,
-                        format!("Bearer {}", self.key.as_str()),
+                        format!("Bearer {}", provider.key.as_str()),
                     )
                     .json(&json!({ "query": query, "count": MAX_HITS }))
                     .send()
@@ -490,31 +479,101 @@ impl Search {
                     .map_err(|_| Error::Unreachable)?;
                 fetch(reply).await?
             }
+            SearchKind::Exa => {
+                let url = format!("{}/search", endpoint.trim_end_matches('/'));
+                let reply = http
+                    .post(&url)
+                    .timeout(SEARCH_TIMEOUT)
+                    .header(reqwest::header::USER_AGENT, user_agent())
+                    .header("x-api-key", provider.key.as_str())
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .json(&json!({
+                        "query": query,
+                        "type": "auto",
+                        "numResults": 5,
+                        "contents": { "highlights": true },
+                    }))
+                    .send()
+                    .await
+                    .map_err(|_| Error::Unreachable)?;
+                fetch(reply).await?
+            }
+            SearchKind::Serper => {
+                let url = format!("{}/search", endpoint.trim_end_matches('/'));
+                let reply = http
+                    .post(&url)
+                    .timeout(SEARCH_TIMEOUT)
+                    .header(reqwest::header::USER_AGENT, user_agent())
+                    .header("X-API-KEY", provider.key.as_str())
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .json(&json!({
+                        "q": query,
+                        "num": 5,
+                        "gl": "cn",
+                        "hl": "zh-cn",
+                    }))
+                    .send()
+                    .await
+                    .map_err(|_| Error::Unreachable)?;
+                fetch(reply).await?
+            }
         };
-        let hits = match backend {
-            Backend::Bing => parse_bing_rss(&body),
-            Backend::DuckDuckGo => parse_duckduckgo(&body),
-            Backend::Tavily => {
+        let hits = match provider.kind {
+            SearchKind::Bing => parse_bing_rss(&body),
+            SearchKind::DuckDuckGo => parse_duckduckgo(&body),
+            SearchKind::Tavily => {
                 parse_json_hits(&body, &["results"], &["title"], &["url"], &["content"])
             }
-            Backend::Brave => parse_json_hits(
+            SearchKind::Brave => parse_json_hits(
                 &body,
                 &["web", "results"],
                 &["title"],
                 &["url"],
                 &["description"],
             ),
-            Backend::Bocha => parse_json_hits(
+            SearchKind::Bocha => parse_json_hits(
                 &body,
                 &["data", "webPages", "value"],
                 &["name"],
                 &["url"],
                 &["snippet"],
             ),
-            Backend::Off => Vec::new(),
+            SearchKind::Exa => parse_exa(&body),
+            SearchKind::Serper => parse_serper(&body),
         };
         Ok(hits)
     }
+}
+
+/// Enabled + key-ready providers, in list order.
+pub(crate) fn ready_providers(
+    providers: &[SearchProvider],
+    keys: &BTreeMap<String, Zeroizing<String>>,
+) -> Vec<ReadyProvider> {
+    let mut out = Vec::new();
+    for provider in providers {
+        if !provider.enabled {
+            continue;
+        }
+        let key = keys
+            .get(&provider.id)
+            .map(|k| k.trim().to_string())
+            .unwrap_or_default();
+        if provider.kind.needs_key() && key.is_empty() {
+            continue;
+        }
+        let endpoint = match provider.base_url.trim() {
+            "" => provider.kind.default_endpoint().to_string(),
+            custom => custom.to_string(),
+        };
+        out.push(ReadyProvider {
+            id: provider.id.clone(),
+            kind: provider.kind,
+            endpoint,
+            key: Zeroizing::new(key),
+        });
+    }
+    out
 }
 
 /// Percent-encode the parameters onto an address. `reqwest`'s own `query`
@@ -548,13 +607,58 @@ async fn fetch(reply: reqwest::Response) -> Result<String, Error> {
     let bytes = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT)
         .await
         .map_err(|_| Error::Unreachable)?;
-    // Only a plain 200 is an answer. DuckDuckGo's 202 is its anti-bot challenge:
-    // treating it as success would parse a captcha page into zero hits and report
-    // "nothing found" for a question the fallback source could have answered.
-    if status != 200 {
-        return Err(Error::Refused);
+    // Only a plain 200 is an answer. 5xx (and transport errors above) may
+    // failover once; 4xx and DuckDuckGo's 202 challenge must not.
+    if status == 200 {
+        return Ok(String::from_utf8_lossy(&bytes).to_string());
     }
-    Ok(String::from_utf8_lossy(&bytes).to_string())
+    if status >= 500 {
+        return Err(Error::Unreachable);
+    }
+    Err(Error::Refused)
+}
+
+/// Exa `results[]` → hits. Snippet prefers the first highlight, else truncated text.
+pub(crate) fn parse_exa(body: &str) -> Vec<Hit> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(results) = value.get("results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for item in results {
+        let url = first_string(item, &["url"]);
+        if url.is_empty() {
+            continue;
+        }
+        let title = first_string(item, &["title"]);
+        let snippet = item
+            .pointer("/highlights/0")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let text = first_string(item, &["text"]);
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_default();
+        hits.push(Hit {
+            title: clip(title, TITLE_CHARS),
+            snippet: clip(snippet, SNIPPET_CHARS),
+            host: host_of(&url),
+            url,
+        });
+        if hits.len() >= MAX_HITS {
+            break;
+        }
+    }
+    hits
+}
+
+/// Serper `organic[]` → hits (`link` is the URL field).
+pub(crate) fn parse_serper(body: &str) -> Vec<Hit> {
+    parse_json_hits(body, &["organic"], &["title"], &["link"], &["snippet"])
 }
 
 fn user_agent() -> &'static str {
@@ -1070,17 +1174,71 @@ pub(crate) fn clip(text: String, limit: usize) -> String {
 }
 
 #[cfg(test)]
-mod fallback_tests {
+mod failover_tests {
     use super::*;
 
+    fn provider(id: &str, kind: SearchKind, enabled: bool) -> SearchProvider {
+        SearchProvider {
+            id: id.into(),
+            name: kind.label().into(),
+            kind,
+            base_url: String::new(),
+            enabled,
+        }
+    }
+
+    fn keys(pairs: &[(&str, &str)]) -> BTreeMap<String, Zeroizing<String>> {
+        pairs
+            .iter()
+            .map(|(id, key)| ((*id).to_string(), Zeroizing::new((*key).to_string())))
+            .collect()
+    }
+
     #[test]
-    fn the_two_keyless_backends_stand_in_for_each_other() {
-        assert_eq!(Backend::DuckDuckGo.fallback(), Some(Backend::Bing));
-        assert_eq!(Backend::Bing.fallback(), Some(Backend::DuckDuckGo));
-        // A keyed backend has no free stand-in: borrowing someone else's
-        // endpoint silently would be worse than saying nothing.
-        assert_eq!(Backend::Tavily.fallback(), None);
-        assert_eq!(Backend::Off.fallback(), None);
+    fn ready_list_skips_disabled_and_keyless_paid_rows() {
+        let providers = vec![
+            provider("s1", SearchKind::Tavily, true),
+            provider("s2", SearchKind::Bing, true),
+            provider("s3", SearchKind::Exa, false),
+        ];
+        let ready = ready_providers(&providers, &keys(&[("s2", "")]));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].id, "s2");
+        let ready = ready_providers(&providers, &keys(&[("s1", "k"), ("s2", "")]));
+        assert_eq!(
+            ready.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["s1", "s2"]
+        );
+    }
+
+    #[test]
+    fn active_id_selects_primary_and_failover_is_the_next_ready() {
+        let settings = LlmSearch {
+            enabled: true,
+            active_id: "s2".into(),
+            max_uses: 2,
+            providers: vec![
+                provider("s1", SearchKind::Bing, true),
+                provider("s2", SearchKind::DuckDuckGo, true),
+                provider("s3", SearchKind::Brave, true),
+            ],
+        };
+        let search = Search::new(&settings, &keys(&[("s3", "k")])).unwrap();
+        assert_eq!(search.candidates[0].id, "s2");
+        assert_eq!(search.candidates.get(1).map(|p| p.id.as_str()), Some("s3"));
+    }
+
+    #[test]
+    fn missing_active_id_falls_back_to_first_ready() {
+        let settings = LlmSearch {
+            enabled: true,
+            active_id: "missing".into(),
+            max_uses: 0,
+            providers: vec![provider("s1", SearchKind::Bing, true)],
+        };
+        let search = Search::new(&settings, &BTreeMap::new()).unwrap();
+        assert_eq!(search.candidates[0].id, "s1");
+        assert_eq!(search.candidates.len(), 1);
     }
 }
 
@@ -1217,41 +1375,91 @@ mod tests {
     }
 
     #[test]
-    fn a_keyed_backend_without_a_key_is_simply_off() {
-        let off = LlmSearch {
-            backend: Backend::Off,
-            ..Default::default()
-        };
+    fn a_keyed_provider_without_a_key_is_simply_off() {
+        let empty_keys: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+        let off = LlmSearch::default();
+        assert!(Search::new(&off, &empty_keys).is_none());
         let tavily = LlmSearch {
-            backend: Backend::Tavily,
+            enabled: true,
+            active_id: "s1".into(),
+            providers: vec![SearchProvider {
+                id: "s1".into(),
+                name: "Tavily".into(),
+                kind: SearchKind::Tavily,
+                base_url: String::new(),
+                enabled: true,
+            }],
             ..Default::default()
         };
+        assert!(Search::new(&tavily, &empty_keys).is_none());
+        let mut keys = BTreeMap::new();
+        keys.insert("s1".into(), Zeroizing::new("k".into()));
+        assert!(Search::new(&tavily, &keys).is_some());
         let bing = LlmSearch {
-            backend: Backend::Bing,
+            enabled: true,
+            active_id: "s1".into(),
+            providers: vec![SearchProvider {
+                id: "s1".into(),
+                name: "Bing".into(),
+                kind: SearchKind::Bing,
+                base_url: String::new(),
+                enabled: true,
+            }],
             ..Default::default()
         };
-        assert!(Search::new(&off, "").is_none());
-        assert!(Search::new(&tavily, "").is_none());
-        assert!(Search::new(&bing, "").is_some());
-        assert!(Search::new(&tavily, "k").is_some());
+        assert!(Search::new(&bing, &empty_keys).is_some());
     }
 
     #[test]
     fn a_custom_endpoint_wins_over_the_built_in_one() {
         let custom = LlmSearch {
-            backend: Backend::Bing,
-            endpoint: "https://proxy.example/search".into(),
+            enabled: true,
+            active_id: "s1".into(),
+            providers: vec![SearchProvider {
+                id: "s1".into(),
+                name: "Bing".into(),
+                kind: SearchKind::Bing,
+                base_url: "https://proxy.example/search".into(),
+                enabled: true,
+            }],
             ..Default::default()
         };
-        let search = Search::new(&custom, "").unwrap();
-        assert_eq!(search.endpoint, "https://proxy.example/search");
+        let search = Search::new(&custom, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            search.candidates[0].endpoint,
+            "https://proxy.example/search"
+        );
         let built_in = LlmSearch {
-            backend: Backend::Bing,
-            endpoint: "  ".into(),
+            enabled: true,
+            active_id: "s1".into(),
+            providers: vec![SearchProvider {
+                id: "s1".into(),
+                name: "Bing".into(),
+                kind: SearchKind::Bing,
+                base_url: "  ".into(),
+                enabled: true,
+            }],
             ..Default::default()
         };
-        let search = Search::new(&built_in, "").unwrap();
-        assert_eq!(search.endpoint, "https://www.bing.com/search");
+        let search = Search::new(&built_in, &BTreeMap::new()).unwrap();
+        assert_eq!(search.candidates[0].endpoint, "https://www.bing.com/search");
+    }
+
+    #[test]
+    fn exa_and_serper_fixtures_map_to_hits() {
+        let exa = r#"{"results":[{"title":"Exa Hit","url":"https://exa.ai/x","highlights":["首条高亮"],"text":"长正文"}]}"#;
+        let hits = parse_exa(exa);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Exa Hit");
+        assert_eq!(hits[0].url, "https://exa.ai/x");
+        assert_eq!(hits[0].snippet, "首条高亮");
+        let exa_text = r#"{"results":[{"title":"T","url":"https://e.ai/t","text":"只有正文"}]}"#;
+        assert_eq!(parse_exa(exa_text)[0].snippet, "只有正文");
+        let serper = r#"{"organic":[{"title":"S","link":"https://s.dev/y","snippet":"ss"}]}"#;
+        let hits = parse_serper(serper);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://s.dev/y");
+        assert_eq!(hits[0].snippet, "ss");
     }
 
     #[test]

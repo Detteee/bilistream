@@ -20,6 +20,7 @@ pub mod brief;
 pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod decide;
+pub(crate) mod knowledge;
 pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod picture;
@@ -421,13 +422,16 @@ pub(crate) struct Job {
 ///
 /// Built per reply from the live settings rather than cached on the worker: the
 /// switch has to be able to follow a panel save without a restart.
-pub(crate) fn search_of(cfg: &LlmConfig, key: &str) -> Option<Arc<search::Search>> {
-    // The switch and the backend are two separate fields; turning the switch
-    // off must win, or the panel's "关闭" would still send lookups.
+pub(crate) fn search_of(
+    cfg: &LlmConfig,
+    keys: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+) -> Option<Arc<search::Search>> {
+    // The switch and the provider list are separate; turning the switch off
+    // must win, or the panel's "关闭" would still send lookups.
     if !cfg.search.enabled {
         return None;
     }
-    search::Search::new(&cfg.search, key).map(Arc::new)
+    search::Search::new(&cfg.search, keys).map(Arc::new)
 }
 
 /// 去掉正文末尾的表情包标记，返回「要发的文本」与「要发的表情名」。
@@ -549,7 +553,18 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         _ => None,
     };
     let knowledge = if job.knowledge {
-        memory::lock(&job.memory).knowledge(&job.store, &job.user_text)
+        let static_hits = memory::lock(&job.memory).knowledge(&job.store, &job.user_text);
+        let query = job
+            .brief
+            .as_ref()
+            .map(|b| b.search_query.trim())
+            .filter(|q| !q.is_empty())
+            .unwrap_or(job.user_text.as_str());
+        let local_id = match job.scope {
+            memory::Scope::Group(id) => Some(id),
+            _ => None,
+        };
+        knowledge::retrieve(&job.store, query, local_id, static_hits)
     } else {
         Vec::new()
     };

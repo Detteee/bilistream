@@ -871,7 +871,7 @@ pub(crate) fn load_members(store: &Store) -> std::io::Result<Vec<Member>> {
     };
     let mut record: MemoryRecord =
         serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-    record.members.sort_by(|a, b| b.at.cmp(&a.at));
+    record.members.sort_by_key(|a| std::cmp::Reverse(a.at));
     Ok(record.members)
 }
 
@@ -959,7 +959,7 @@ fn read_record(store: &Store) -> Option<MemoryRecord> {
 /// Newest per group and overall wins; the rest age out. Applied on every write,
 /// which is also what keeps a long-lived record from growing without bound.
 fn cap_members(members: &mut Vec<Member>) {
-    members.sort_by(|a, b| b.at.cmp(&a.at));
+    members.sort_by_key(|a| std::cmp::Reverse(a.at));
     let mut per_group: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     members.retain(|member| {
         let seen = per_group.entry(member.local_id).or_default();

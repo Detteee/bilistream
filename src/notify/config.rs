@@ -254,22 +254,21 @@ impl LlmConfig {
     }
 }
 
-/// Whether the assistant may search, and with which service.
+/// Whether the assistant may search, and through which providers.
 ///
-/// Nothing secret lives here: the key sits in the sealed record next to the
-/// provider keys. The switch exists because searching sends the group's question
-/// to a third party, which is a decision the operator has to make on purpose.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
-#[serde(default)]
+/// Nothing secret lives here: each provider's key sits in the sealed
+/// `search_keys` map next to the LLM provider keys. The switch exists because
+/// searching sends the group's question to a third party.
+#[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct LlmSearch {
     pub enabled: bool,
-    pub backend: SearchBackend,
-    /// Empty means the backend's own address. A proxy or a self-hosted mirror
-    /// goes here; it still has to be https (or a loopback http address).
-    pub endpoint: String,
+    /// Which provider to try first when that row is ready. Empty (or unknown)
+    /// falls back to the first ready provider in list order.
+    pub active_id: String,
     /// How many lookups one reply may spend. Zero is a misconfiguration and is
     /// read as the default rather than as "no limit".
     pub max_uses: u8,
+    pub providers: Vec<SearchProvider>,
 }
 
 impl LlmSearch {
@@ -278,6 +277,113 @@ impl LlmSearch {
         match self.max_uses {
             0 => DEFAULT_SEARCH_USES,
             other => other.min(MAX_SEARCH_USES),
+        }
+    }
+}
+
+/// One search source the panel listed. The sealed key is keyed by [`SearchProvider::id`].
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SearchProvider {
+    pub id: String,
+    /// What the panel shows. Empty falls back to the kind's label.
+    pub name: String,
+    pub kind: SearchKind,
+    /// Empty means the kind's own address.
+    pub base_url: String,
+    pub enabled: bool,
+}
+
+/// Custom deserialize so a pre-multi-provider `{backend,endpoint}` record lands
+/// as one `providers` row (`s1`) without a separate migration pass.
+impl<'de> Deserialize<'de> for LlmSearch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            active_id: String,
+            #[serde(default)]
+            max_uses: u8,
+            /// Present (even empty) means the new shape; absent means migrate.
+            #[serde(default)]
+            providers: Option<Vec<SearchProvider>>,
+            #[serde(default)]
+            backend: Option<LegacySearchBackend>,
+            #[serde(default)]
+            endpoint: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        if let Some(providers) = raw.providers {
+            return Ok(Self {
+                enabled: raw.enabled,
+                active_id: raw.active_id,
+                max_uses: raw.max_uses,
+                providers,
+            });
+        }
+        // Legacy single-backend shape.
+        let Some(backend) = raw.backend else {
+            return Ok(Self {
+                enabled: raw.enabled,
+                active_id: raw.active_id,
+                max_uses: raw.max_uses,
+                providers: Vec::new(),
+            });
+        };
+        match backend {
+            LegacySearchBackend::Off => Ok(Self {
+                enabled: false,
+                active_id: String::new(),
+                max_uses: raw.max_uses,
+                providers: Vec::new(),
+            }),
+            other => {
+                let kind = other.into_kind();
+                Ok(Self {
+                    enabled: raw.enabled,
+                    active_id: "s1".to_string(),
+                    max_uses: raw.max_uses,
+                    providers: vec![SearchProvider {
+                        id: "s1".to_string(),
+                        name: kind.label().to_string(),
+                        kind,
+                        base_url: raw.endpoint,
+                        enabled: true,
+                    }],
+                })
+            }
+        }
+    }
+}
+
+/// Wire spelling of the old single-backend enum, including `off`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacySearchBackend {
+    Off,
+    Bing,
+    #[serde(rename = "duckduckgo", alias = "duck_duck_go", alias = "ddg")]
+    DuckDuckGo,
+    Tavily,
+    Brave,
+    Bocha,
+    Exa,
+    Serper,
+}
+
+impl LegacySearchBackend {
+    fn into_kind(self) -> SearchKind {
+        match self {
+            Self::Off => SearchKind::Bing, // unreachable: Off handled above
+            Self::Bing => SearchKind::Bing,
+            Self::DuckDuckGo => SearchKind::DuckDuckGo,
+            Self::Tavily => SearchKind::Tavily,
+            Self::Brave => SearchKind::Brave,
+            Self::Bocha => SearchKind::Bocha,
+            Self::Exa => SearchKind::Exa,
+            Self::Serper => SearchKind::Serper,
         }
     }
 }
@@ -406,14 +512,13 @@ impl Wake {
     }
 }
 
-/// Which service answers a lookup. All but `Off` are real APIs or the public
-/// no-key result pages; none of them is a crawler.
+/// Which search dialect a provider row speaks. There is no `Off` kind: turning
+/// search off is [`LlmSearch::enabled`], not a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SearchBackend {
-    #[default]
-    Off,
+pub enum SearchKind {
     /// `bing.com/search?format=rss`: no key, and the RSS shape is stable.
+    #[default]
     Bing,
     /// The HTML result page. No key; occasionally refuses a datacenter IP.
     ///
@@ -428,7 +533,49 @@ pub enum SearchBackend {
     Brave,
     /// Needs a key; the only one here that is strong on Chinese pages.
     Bocha,
+    /// Exa neural search. Needs a key.
+    Exa,
+    /// Serper Google results. Needs a key.
+    Serper,
 }
+
+impl SearchKind {
+    /// Whether this dialect refuses to work without a key.
+    pub fn needs_key(self) -> bool {
+        matches!(
+            self,
+            Self::Tavily | Self::Brave | Self::Bocha | Self::Exa | Self::Serper
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bing => "Bing（无需 Key）",
+            Self::DuckDuckGo => "DuckDuckGo（无需 Key）",
+            Self::Tavily => "Tavily",
+            Self::Brave => "Brave",
+            Self::Bocha => "博查",
+            Self::Exa => "Exa",
+            Self::Serper => "Serper",
+        }
+    }
+
+    /// Built-in address when the row's `base_url` is empty.
+    pub fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::Bing => "https://www.bing.com/search",
+            Self::DuckDuckGo => "https://html.duckduckgo.com/html/",
+            Self::Tavily => "https://api.tavily.com/search",
+            Self::Brave => "https://api.search.brave.com/res/v1/web/search",
+            Self::Bocha => "https://api.bochaai.com/v1/web-search",
+            Self::Exa => "https://api.exa.ai",
+            Self::Serper => "https://google.serper.dev",
+        }
+    }
+}
+
+/// How many search providers the panel may list.
+pub const LLM_MAX_SEARCH_PROVIDERS: usize = 8;
 
 /// One relay the assistant may call. Everything here is non-secret and is
 /// echoed to the panel; the API key alone lives in the sealed record, keyed by
@@ -630,14 +777,35 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
             return Err(format!("话题词最多 {WAKE_KEYWORD_MAX_CHARS} 个字"));
         }
     }
-    // A search endpoint that is not https would send the group's question over
-    // cleartext; loopback http stays legal for a local mirror.
-    let endpoint = llm.search.endpoint.trim();
-    if endpoint.chars().count() > LLM_SEARCH_ENDPOINT_MAX {
-        return Err(format!("搜索地址最多 {LLM_SEARCH_ENDPOINT_MAX} 个字符"));
+    if llm.search.providers.len() > LLM_MAX_SEARCH_PROVIDERS {
+        return Err(format!("最多 {LLM_MAX_SEARCH_PROVIDERS} 个搜索源"));
     }
-    if !endpoint.is_empty() && !llm_base_url_allowed(endpoint) {
-        return Err("搜索地址必须是 https（本机可用 http）".to_string());
+    let mut seen_search: Vec<&str> = Vec::new();
+    for (index, provider) in llm.search.providers.iter().enumerate() {
+        let id = provider.id.trim();
+        if id.chars().count() > 16 {
+            return Err("搜索源 id 应为 1–16 字".to_string());
+        }
+        if !id.is_empty() {
+            if seen_search.contains(&id) {
+                return Err("搜索源 id 重复".to_string());
+            }
+            seen_search.push(id);
+        }
+        let name = provider.name.trim();
+        if name.chars().count() > 40 {
+            return Err(format!("第 {} 个搜索源的名称过长", index + 1));
+        }
+        let endpoint = provider.base_url.trim();
+        if endpoint.chars().count() > LLM_SEARCH_ENDPOINT_MAX {
+            return Err(format!("搜索地址最多 {LLM_SEARCH_ENDPOINT_MAX} 个字符"));
+        }
+        if !endpoint.is_empty() && !llm_base_url_allowed(endpoint) {
+            return Err("搜索地址必须是 https（本机可用 http）".to_string());
+        }
+    }
+    if llm.search.active_id.trim().chars().count() > 16 {
+        return Err("搜索 active_id 应为 1–16 字".to_string());
     }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
@@ -858,11 +1026,41 @@ mod tests {
         // The panel sends `duckduckgo`; the derived snake_case name would be
         // `duck_duck_go`. Both must load, and the compact one is what we write
         // back, or the panel would show a value it does not offer.
-        let compact: SearchBackend = serde_json::from_str("\"duckduckgo\"").unwrap();
-        assert_eq!(compact, SearchBackend::DuckDuckGo);
-        let derived: SearchBackend = serde_json::from_str("\"duck_duck_go\"").unwrap();
-        assert_eq!(derived, SearchBackend::DuckDuckGo);
+        let compact: SearchKind = serde_json::from_str("\"duckduckgo\"").unwrap();
+        assert_eq!(compact, SearchKind::DuckDuckGo);
+        let derived: SearchKind = serde_json::from_str("\"duck_duck_go\"").unwrap();
+        assert_eq!(derived, SearchKind::DuckDuckGo);
         assert_eq!(serde_json::to_string(&compact).unwrap(), "\"duckduckgo\"");
+    }
+
+    #[test]
+    fn an_old_single_backend_search_migrates_to_one_provider_row() {
+        let legacy: LlmSearch = serde_json::from_str(
+            r#"{"enabled":true,"backend":"tavily","endpoint":"https://api.tavily.com/search","max_uses":2}"#,
+        )
+        .unwrap();
+        assert!(legacy.enabled);
+        assert_eq!(legacy.active_id, "s1");
+        assert_eq!(legacy.providers.len(), 1);
+        assert_eq!(legacy.providers[0].id, "s1");
+        assert_eq!(legacy.providers[0].kind, SearchKind::Tavily);
+        assert_eq!(
+            legacy.providers[0].base_url,
+            "https://api.tavily.com/search"
+        );
+        assert!(legacy.providers[0].enabled);
+        let off: LlmSearch =
+            serde_json::from_str(r#"{"enabled":true,"backend":"off","endpoint":"","max_uses":1}"#)
+                .unwrap();
+        assert!(!off.enabled);
+        assert!(off.providers.is_empty());
+        assert_eq!(off.active_id, "");
+        // New shape with an empty providers list is not re-migrated.
+        let empty: LlmSearch =
+            serde_json::from_str(r#"{"enabled":false,"active_id":"","max_uses":0,"providers":[]}"#)
+                .unwrap();
+        assert!(empty.providers.is_empty());
+        assert!(!empty.enabled);
     }
 
     #[test]

@@ -436,7 +436,13 @@ fn brief_block(out: &mut String, brief: Option<&super::brief::Brief>) -> bool {
     let reference = one_line(&brief.reference);
     let focus = one_line(&brief.focus);
     let avoid = one_line(&brief.avoid);
-    if reference.is_empty() && focus.is_empty() && avoid.is_empty() {
+    let search_query = one_line(&brief.search_query);
+    if reference.is_empty()
+        && focus.is_empty()
+        && avoid.is_empty()
+        && !brief.need_search
+        && search_query.is_empty()
+    {
         return false;
     }
     out.push_str(
@@ -452,6 +458,13 @@ fn brief_block(out: &mut String, brief: Option<&super::brief::Brief>) -> bool {
     }
     if !avoid.is_empty() {
         out.push_str(&format!("- 别做的：{avoid}\n"));
+    }
+    if brief.need_search {
+        if search_query.is_empty() {
+            out.push_str("- 查找：这一轮可能需要查一下网页\n");
+        } else {
+            out.push_str(&format!("- 查找：可搜「{search_query}」\n"));
+        }
     }
     true
 }
@@ -1035,6 +1048,8 @@ mod tests {
             style: super::super::brief::Style::Normal,
             focus: "开播时间，玩什么".to_string(),
             avoid: "别编赛程".to_string(),
+            need_search: false,
+            search_query: String::new(),
         };
         let ctx = Context {
             room: &[],

@@ -47,12 +47,20 @@ pub struct Brief {
     /// What the answer must not do here (pick a fight, repeat itself, invent a
     /// schedule it was not given).
     pub avoid: String,
+    /// Whether the judge thinks a web lookup would help this answer.
+    pub need_search: bool,
+    /// Short query the reply model may use; empty falls back to the user line.
+    pub search_query: String,
 }
 
 impl Brief {
     /// Nothing to say, or the model answered with empty strings: either way the
     /// reply must not get an empty section.
     pub(crate) fn is_empty(&self) -> bool {
-        self.reference.is_empty() && self.focus.is_empty() && self.avoid.is_empty()
+        self.reference.is_empty()
+            && self.focus.is_empty()
+            && self.avoid.is_empty()
+            && !self.need_search
+            && self.search_query.is_empty()
     }
 }
