@@ -237,7 +237,7 @@ function refreshProviderSection() {
   screen.renderProviders(document, els, state.view, { disabled: state.busy, editing: state.editingProvider !== null });
   const chosen = els.model?.value || state.view?.model || '';
   const providers = state.editingProvider !== null && state.providerDraft ? state.providerDraft : (state.view?.providers || []);
-  renderModelSelect(document, els.model, providers, chosen, state.busy || !state.view?.ready);
+  screen.renderModelSelect(document, els.model, providers, chosen, state.busy || !state.view?.ready);
 }
 
 function beginProviderEdit(key) {
@@ -461,15 +461,15 @@ function addPickedModels() {
   const picker = state.picker;
   if (!picker.open || picker.loading || picker.error || !picker.selected.size) return;
   const key = picker.providerKey;
-  // 先把弹窗收起来：添加成功与否都要立刻有反应，不然按下去像没生效。
+  // closeModelPicker 会清空 selected；勾选项必须在关窗前钉住，否则「添加所选」永远是空的。
+  const picked = picker.catalog.filter(model => picker.selected.has(model.id));
+  // 先关窗再合并：添加成功与否都要立刻有反应，不然按下去像没生效。
   closeModelPicker();
-  // 草稿有可能因为重新渲染被换掉，缺了就按 DOM 现读一份，别静默什么都不做。
-  const provider = draftProvider(key) || collectProviderDom(key);
+  const provider = draftProvider(key);
   if (!provider) {
     showNotification('服务商编辑器已收起，请重新点「编辑」再试', 'warning');
     return;
   }
-  const picked = picker.catalog.filter(model => picker.selected.has(model.id));
   const result = mergeSelectedModels(provider.models, picked);
   if (!result.added) {
     setText(elements().providerResult, result.skipped
@@ -478,9 +478,6 @@ function addPickedModels() {
     return;
   }
   provider.models = result.models;
-  // 加完把模型目录展开，让人当场看见新行；否则还得多点一次才看到。
-  state.expandedModels = state.expandedModels || new Set();
-  state.expandedModels.add(key);
   refreshProviderSection();
   markDirty();
   const parts = [`已添加 ${result.added} 个模型。`];

@@ -1774,6 +1774,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   return {
     renderLlmInto,
     renderProviders,
+    renderModelSelect,
     renderModelPicker,
     providerEditor,
     renderPersonaInto,
@@ -1812,6 +1813,8 @@ export const renderLlmInto = (doc, els, current, options = {}) =>
   once('renderLlmInto')(doc, els, current, options);
 export const renderProviders = (doc, els, current, options = {}) =>
   once('renderProviders')(doc, els, current, options);
+export const renderModelSelect = (doc, select, providers, selected, disabled) =>
+  once('renderModelSelect')(doc, select, providers, selected, disabled);
 export const renderModelPicker = (doc, els, picker) =>
   once('renderModelPicker')(doc, els, picker);
 export const renderPersonaInto = (doc, els, personas, options = {}) =>
