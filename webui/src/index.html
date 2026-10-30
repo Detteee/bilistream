@@ -3051,6 +3051,27 @@
                       <label for="notify-llm-memory-idle-secs">短对话环 · 空闲清空（秒）</label>
                       <input type="number" id="notify-llm-memory-idle-secs" min="60" max="86400" step="1" inputmode="numeric">
                     </div>
+                    <p class="settings-help-text">Episode：重要度与新鲜度半衰期决定哪些封存段落更常被想起；容量顶是软上限。</p>
+                    <div class="notify-llm-memory-episode-knobs" id="notify-llm-memory-episode-knobs">
+                      <div class="control-group">
+                        <label for="notify-llm-memory-importance">Episode · 默认重要度</label>
+                        <input type="number" id="notify-llm-memory-importance" min="1" max="5" step="1" inputmode="numeric" aria-describedby="notify-llm-memory-importance-help">
+                        <small class="settings-help-text" id="notify-llm-memory-importance-help">1–5；摘要写入 Episode 时也用这个默认。</small>
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-memory-fresh-half-days">Episode · 新鲜度半衰期（天）</label>
+                        <input type="number" id="notify-llm-memory-fresh-half-days" min="1" max="365" step="1" inputmode="numeric" aria-describedby="notify-llm-memory-fresh-help">
+                        <small class="settings-help-text" id="notify-llm-memory-fresh-help">越短，旧 Episode 越快淡出召回。</small>
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-memory-episodes-per-group">Episode · 每群上限 <span class="notify-llm-search-optional">可选</span></label>
+                        <input type="number" id="notify-llm-memory-episodes-per-group" min="1" max="200" step="1" inputmode="numeric">
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-memory-episodes-total">Episode · 总上限 <span class="notify-llm-search-optional">可选</span></label>
+                        <input type="number" id="notify-llm-memory-episodes-total" min="1" max="1000" step="1" inputmode="numeric">
+                      </div>
+                    </div>
                     <label class="notify-llm-check-row" for="notify-llm-memory-window-summary">
                       <input type="checkbox" id="notify-llm-memory-window-summary">
                       <span>窗口摘要（丢轮前浓缩成 Episode；默认关）</span>

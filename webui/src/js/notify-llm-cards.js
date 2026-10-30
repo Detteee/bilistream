@@ -1601,6 +1601,22 @@ function renderMemoryKnobsInto(doc, els, current, options = {}) {
     els.memoryIdleSecs.value = String(knobs.idle_secs);
     els.memoryIdleSecs.disabled = disabled;
   }
+  if (els.memoryImportance) {
+    els.memoryImportance.value = String(knobs.importance_default);
+    els.memoryImportance.disabled = disabled;
+  }
+  if (els.memoryFreshHalfDays) {
+    els.memoryFreshHalfDays.value = String(knobs.fresh_half_days);
+    els.memoryFreshHalfDays.disabled = disabled;
+  }
+  if (els.memoryEpisodesPerGroup) {
+    els.memoryEpisodesPerGroup.value = String(knobs.episodes_per_group);
+    els.memoryEpisodesPerGroup.disabled = disabled;
+  }
+  if (els.memoryEpisodesTotal) {
+    els.memoryEpisodesTotal.value = String(knobs.episodes_total);
+    els.memoryEpisodesTotal.disabled = disabled;
+  }
   if (els.memoryWindowSummary) {
     els.memoryWindowSummary.checked = knobs.window_summary.enabled === true;
     els.memoryWindowSummary.disabled = disabled;

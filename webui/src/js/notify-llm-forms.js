@@ -883,6 +883,10 @@ function readMemoryKnobsForm() {
     short_turns: els.memoryShortTurns?.value,
     short_chars: els.memoryShortChars?.value,
     idle_secs: els.memoryIdleSecs?.value,
+    importance_default: els.memoryImportance?.value,
+    fresh_half_days: els.memoryFreshHalfDays?.value,
+    episodes_per_group: els.memoryEpisodesPerGroup?.value,
+    episodes_total: els.memoryEpisodesTotal?.value,
     window_summary: {
       enabled: els.memoryWindowSummary?.checked === true,
       summary_provider_id: els.memorySummaryProvider?.value ?? '',
@@ -1622,6 +1626,10 @@ function wire() {
   els.memoryShortTurns?.addEventListener('input', memoryKnobChanged);
   els.memoryShortChars?.addEventListener('input', memoryKnobChanged);
   els.memoryIdleSecs?.addEventListener('input', memoryKnobChanged);
+  els.memoryImportance?.addEventListener('input', memoryKnobChanged);
+  els.memoryFreshHalfDays?.addEventListener('input', memoryKnobChanged);
+  els.memoryEpisodesPerGroup?.addEventListener('input', memoryKnobChanged);
+  els.memoryEpisodesTotal?.addEventListener('input', memoryKnobChanged);
   els.memoryWindowSummary?.addEventListener('change', memoryKnobChanged);
   els.memorySummaryProvider?.addEventListener('input', memoryKnobChanged);
   els.memoryExtract?.addEventListener('change', memoryKnobChanged);

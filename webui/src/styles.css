@@ -6957,9 +6957,16 @@ html.light-theme .analytics {
   gap: var(--sp-2);
 }
 
+.notify-settings .notify-llm-memory-episode-knobs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
 @media (max-width: 720px) {
   .notify-settings .notify-llm-memory-layers,
-  .notify-settings .notify-llm-memory-extract-knobs {
+  .notify-settings .notify-llm-memory-extract-knobs,
+  .notify-settings .notify-llm-memory-episode-knobs {
     grid-template-columns: 1fr;
   }
 }
