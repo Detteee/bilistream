@@ -86,6 +86,7 @@ struct DecisionNote<'a> {
     judged: bool,
     probability: Option<u32>,
     intent: Option<&'a str>,
+    post_bot_next: bool,
 }
 
 impl<'a> DecisionNote<'a> {
@@ -95,6 +96,7 @@ impl<'a> DecisionNote<'a> {
             judged: matches!(trigger, super::super::llm::Trigger::Judged),
             probability: None,
             intent: None,
+            post_bot_next: false,
         }
     }
 
@@ -104,6 +106,7 @@ impl<'a> DecisionNote<'a> {
             judged: true,
             probability,
             intent,
+            post_bot_next: false,
         }
     }
 
@@ -113,7 +116,13 @@ impl<'a> DecisionNote<'a> {
             judged: false,
             probability: None,
             intent: None,
+            post_bot_next: false,
         }
+    }
+
+    fn with_post_bot(mut self) -> Self {
+        self.post_bot_next = true;
+        self
     }
 }
 
@@ -253,6 +262,7 @@ impl Worker {
                 note.probability,
                 note.intent,
                 outcome,
+                note.post_bot_next,
             );
     }
 
@@ -297,6 +307,7 @@ impl Worker {
                         participation::DecisionOutcome::Dropped(
                             super::pipeline::Reason::SendFailed.id(),
                         ),
+                        false,
                     );
                 return;
             };
@@ -315,6 +326,7 @@ impl Worker {
                 None,
                 None,
                 participation::DecisionOutcome::Sent,
+                false,
             );
         });
     }
@@ -742,11 +754,35 @@ impl Worker {
             return;
         }
         let judge_ready = self.judge_ready();
-        let plan = self
-            .participation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .plan(openid, now, signal, self.cfg.llm.auto, judge_ready);
+        let post_bot_ttl = self.cfg.llm.post_bot_judge_secs();
+        let (plan, post_bot_armed_at) = {
+            let mut book = self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if book.expire_post_bot(openid, now, post_bot_ttl) {
+                log_reason(
+                    super::pipeline::Reason::PostBotExpired,
+                    "出站待判已过期，按普通梯子",
+                );
+            }
+            let armed_at = book.post_bot_armed_at(openid);
+            let plan = book.plan(
+                openid,
+                now,
+                signal,
+                self.cfg.llm.auto,
+                judge_ready,
+                post_bot_ttl,
+            );
+            // D3 Answer may have cleared the arm inside plan; keep the snap
+            // only when we still intend to force Jev on this line.
+            let armed_for_jev = match &plan {
+                participation::Plan::AskJudge(_) => armed_at,
+                _ => None,
+            };
+            (plan, armed_for_jev)
+        };
         match plan {
             participation::Plan::Ignore(reason) => {
                 // A line nobody addressed and no rule caught is not a
@@ -758,20 +794,53 @@ impl Worker {
                 self.log_plan_ignore(reason);
             }
             participation::Plan::AskJudge(snapshot) => {
+                if post_bot_armed_at.is_some() {
+                    log_reason(super::pipeline::Reason::PostBotJev, "出站后下一句进入快判");
+                }
                 // Preflight before PendingJudge (P0): short / off / key / rate.
                 if let Err(reason) = self.judge_preflight(openid, &content, snapshot.now) {
-                    self.drop_decision(openid, now, msg_id, reason.id());
+                    if let Some(armed_at) = post_bot_armed_at {
+                        self.participation
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .consume_post_bot_at(openid, armed_at);
+                    }
+                    let note = if post_bot_armed_at.is_some() {
+                        DecisionNote::dropped().with_post_bot()
+                    } else {
+                        DecisionNote::dropped()
+                    };
+                    self.note_decision(
+                        openid,
+                        now,
+                        msg_id,
+                        note,
+                        participation::DecisionOutcome::Dropped(reason.id()),
+                    );
                     log_reason(reason, "接话判定预检未过");
                     return;
                 }
+                let note = if post_bot_armed_at.is_some() {
+                    DecisionNote::judged(None, None).with_post_bot()
+                } else {
+                    DecisionNote::judged(None, None)
+                };
                 self.note_decision(
                     openid,
                     now,
                     msg_id,
-                    DecisionNote::judged(None, None),
+                    note,
                     participation::DecisionOutcome::Pending,
                 );
-                self.spawn_judge(openid, msg_id, &content, snapshot, attachment, author);
+                self.spawn_judge(
+                    openid,
+                    msg_id,
+                    &content,
+                    snapshot,
+                    attachment,
+                    author,
+                    post_bot_armed_at,
+                );
             }
             participation::Plan::Answer(answer) => {
                 self.note_decision(
@@ -909,6 +978,7 @@ impl Worker {
     /// every other group in the queue; a "yes" comes back as a [`GatewayEvent`]
     /// in our own queue, so the answer is delivered by the ordinary path and
     /// not by a second, unreviewed one.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_judge(
         &mut self,
         openid: &str,
@@ -917,14 +987,34 @@ impl Worker {
         snapshot: participation::JudgeSnapshot,
         attachment: Option<&gateway::Attachment>,
         author: Option<&str>,
+        post_bot_armed_at: Option<u64>,
     ) {
+        let post_bot = post_bot_armed_at.is_some();
+        let consume_arm = |book: &mut participation::ParticipationBook| {
+            if let Some(armed_at) = post_bot_armed_at {
+                book.consume_post_bot_at(openid, armed_at);
+            }
+        };
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
-            self.drop_decision(
+            {
+                let mut book = self
+                    .participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                consume_arm(&mut book);
+            }
+            let note = if post_bot {
+                DecisionNote::dropped().with_post_bot()
+            } else {
+                DecisionNote::dropped()
+            };
+            self.note_decision(
                 openid,
                 snapshot.now,
                 msg_id,
-                super::pipeline::Reason::JudgeOff.id(),
+                note,
+                participation::DecisionOutcome::Dropped(super::pipeline::Reason::JudgeOff.id()),
             );
             tracing::debug!("接话判定没跑：判定开关关着");
             return;
@@ -932,21 +1022,47 @@ impl Worker {
         // A picture with no words is a sticker, and a one-character reply is
         // usually a laugh: neither is worth a paid lookup.
         if content.trim().chars().count() < 2 {
-            self.drop_decision(
+            {
+                let mut book = self
+                    .participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                consume_arm(&mut book);
+            }
+            let note = if post_bot {
+                DecisionNote::dropped().with_post_bot()
+            } else {
+                DecisionNote::dropped()
+            };
+            self.note_decision(
                 openid,
                 snapshot.now,
                 msg_id,
-                super::pipeline::Reason::JudgeShort.id(),
+                note,
+                participation::DecisionOutcome::Dropped(super::pipeline::Reason::JudgeShort.id()),
             );
             tracing::debug!("接话判定没跑：消息太短，不值得花一次请求");
             return;
         }
         let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
-            self.drop_decision(
+            {
+                let mut book = self
+                    .participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                consume_arm(&mut book);
+            }
+            let note = if post_bot {
+                DecisionNote::dropped().with_post_bot()
+            } else {
+                DecisionNote::dropped()
+            };
+            self.note_decision(
                 openid,
                 snapshot.now,
                 msg_id,
-                super::pipeline::Reason::JudgeOff.id(),
+                note,
+                participation::DecisionOutcome::Dropped(super::pipeline::Reason::JudgeOff.id()),
             );
             tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
@@ -960,21 +1076,51 @@ impl Worker {
         match allowed {
             super::budget::Allowed::Ok => {}
             super::budget::Allowed::TooSoon => {
-                self.drop_decision(
+                {
+                    let mut book = self
+                        .participation
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    consume_arm(&mut book);
+                }
+                let note = if post_bot {
+                    DecisionNote::dropped().with_post_bot()
+                } else {
+                    DecisionNote::dropped()
+                };
+                self.note_decision(
                     openid,
                     snapshot.now,
                     msg_id,
-                    super::pipeline::Reason::JudgeSoon.id(),
+                    note,
+                    participation::DecisionOutcome::Dropped(
+                        super::pipeline::Reason::JudgeSoon.id(),
+                    ),
                 );
                 tracing::debug!("接话判定没跑：两条判定之间至少隔 {JUDGE_MIN_SECS} 秒");
                 return;
             }
             super::budget::Allowed::Hourly => {
-                self.drop_decision(
+                {
+                    let mut book = self
+                        .participation
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    consume_arm(&mut book);
+                }
+                let note = if post_bot {
+                    DecisionNote::dropped().with_post_bot()
+                } else {
+                    DecisionNote::dropped()
+                };
+                self.note_decision(
                     openid,
                     snapshot.now,
                     msg_id,
-                    super::pipeline::Reason::JudgeHourly.id(),
+                    note,
+                    participation::DecisionOutcome::Dropped(
+                        super::pipeline::Reason::JudgeHourly.id(),
+                    ),
                 );
                 tracing::info!("接话判定没跑：这一小时的判定额度已用完");
                 return;
@@ -1007,6 +1153,25 @@ impl Worker {
         let author = author.map(str::to_string);
         let attachment = attachment.cloned();
         tokio::spawn(async move {
+            let finish = |book: &mut participation::ParticipationBook,
+                          outcome: participation::DecisionOutcome,
+                          probability: Option<u32>,
+                          intent: Option<&str>| {
+                if let Some(armed_at) = post_bot_armed_at {
+                    book.consume_post_bot_at(&openid, armed_at);
+                }
+                book.note_decision(
+                    &openid,
+                    at,
+                    &msg_id,
+                    Some(super::super::llm::Trigger::Judged),
+                    true,
+                    probability,
+                    intent,
+                    outcome,
+                    post_bot,
+                );
+            };
             match judge.ask(&situation).await {
                 Ok(verdict) if verdict.speak => {
                     tracing::info!(
@@ -1017,15 +1182,11 @@ impl Worker {
                     );
                     {
                         let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        book.note_decision(
-                            &openid,
-                            at,
-                            &msg_id,
-                            Some(super::super::llm::Trigger::Judged),
-                            true,
+                        finish(
+                            &mut book,
+                            participation::DecisionOutcome::Pending,
                             Some(u32::from(verdict.probability)),
                             Some(&verdict.intent),
-                            participation::DecisionOutcome::Pending,
                         );
                         book.note_judge_passed(&openid);
                     }
@@ -1046,20 +1207,20 @@ impl Worker {
                         .await
                         .is_err()
                     {
-                        book.lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .note_decision(
-                                &openid,
-                                at,
-                                &msg_id,
-                                Some(super::super::llm::Trigger::Judged),
-                                true,
-                                None,
-                                None,
-                                participation::DecisionOutcome::Dropped(
-                                    super::pipeline::Reason::QueueClosed.id(),
-                                ),
-                            );
+                        let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        book.note_decision(
+                            &openid,
+                            at,
+                            &msg_id,
+                            Some(super::super::llm::Trigger::Judged),
+                            true,
+                            None,
+                            None,
+                            participation::DecisionOutcome::Dropped(
+                                super::pipeline::Reason::QueueClosed.id(),
+                            ),
+                            post_bot,
+                        );
                         tracing::warn!("接话判定结果没能送回工作队列");
                     }
                 }
@@ -1069,39 +1230,30 @@ impl Worker {
                         intent = %verdict.intent,
                         "接话判定：建议不接"
                     );
-                    book.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .note_decision(
-                            &openid,
-                            at,
-                            &msg_id,
-                            Some(super::super::llm::Trigger::Judged),
-                            true,
-                            Some(u32::from(verdict.probability)),
-                            Some(&verdict.intent),
-                            participation::DecisionOutcome::Dropped(
-                                super::pipeline::Reason::JudgeNo.id(),
-                            ),
-                        );
+                    let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Decline = judge_no + post_bot_next flag (Q4) — no new id.
+                    finish(
+                        &mut book,
+                        participation::DecisionOutcome::Dropped(
+                            super::pipeline::Reason::JudgeNo.id(),
+                        ),
+                        Some(u32::from(verdict.probability)),
+                        Some(&verdict.intent),
+                    );
                 }
                 // Fail closed: a judge that cannot answer must not make the
                 // bot chattier than it was before the judge existed.
                 Err(error) => {
                     tracing::warn!(code = error.code(), "接话判定失败，按不接处理");
-                    book.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .note_decision(
-                            &openid,
-                            at,
-                            &msg_id,
-                            Some(super::super::llm::Trigger::Judged),
-                            true,
-                            None,
-                            None,
-                            participation::DecisionOutcome::Dropped(
-                                super::pipeline::Reason::JudgeFail.id(),
-                            ),
-                        );
+                    let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    finish(
+                        &mut book,
+                        participation::DecisionOutcome::Dropped(
+                            super::pipeline::Reason::JudgeFail.id(),
+                        ),
+                        None,
+                        None,
+                    );
                 }
             }
         });

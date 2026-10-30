@@ -1669,6 +1669,8 @@ async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(relay.calls(), 1);
     wait_ours(&worker, GROUP, now).await;
+    // Post-bot arm would force Jev; clear to exercise unarmed Continue.
+    worker.participation.lock().unwrap().clear_post_bot(GROUP);
 
     // 十秒后一句「再发」：没有 @、没有名字、也没有话题词。它是接着我们那句
     // 说的，所以自动搭话这扇门应该接住——这正是群里「可爱」「再发」被无视的那次。
@@ -1801,7 +1803,14 @@ fn a_run_of_stickers_gets_one_answer_not_three() {
     );
     assert!(
         matches!(
-            book.plan(GROUP, now + 10, participation::Signal::Skip, true, true),
+            book.plan(
+                GROUP,
+                now + 10,
+                participation::Signal::Skip,
+                true,
+                true,
+                crate::notify::worker::participation::POST_BOT_JUDGE_SECS
+            ),
             participation::Plan::AskJudge(_)
         ),
         "the first sticker of a run may still go to the judge"
@@ -1814,7 +1823,14 @@ fn a_run_of_stickers_gets_one_answer_not_three() {
     );
     assert!(
         matches!(
-            book.plan(GROUP, now + 20, participation::Signal::Skip, true, true),
+            book.plan(
+                GROUP,
+                now + 20,
+                participation::Signal::Skip,
+                true,
+                true,
+                crate::notify::worker::participation::POST_BOT_JUDGE_SECS
+            ),
             participation::Plan::Ignore(participation::Ignore::Sticker)
         ),
         "the second sticker is the same joke, and must not even reach the judge"
@@ -1838,7 +1854,14 @@ fn a_spoken_line_ends_the_sticker_streak() {
         participation::Signal::Skip,
     );
     assert!(matches!(
-        book.plan(GROUP, now + 10, participation::Signal::Skip, true, true),
+        book.plan(
+            GROUP,
+            now + 10,
+            participation::Signal::Skip,
+            true,
+            true,
+            crate::notify::worker::participation::POST_BOT_JUDGE_SECS
+        ),
         participation::Plan::AskJudge(_)
     ));
     // 有人打了字：表情包的连击断了，下一张又是新的玩笑。
@@ -1856,7 +1879,14 @@ fn a_spoken_line_ends_the_sticker_streak() {
     );
     assert!(
         matches!(
-            book.plan(GROUP, now + 30, participation::Signal::Skip, true, true),
+            book.plan(
+                GROUP,
+                now + 30,
+                participation::Signal::Skip,
+                true,
+                true,
+                crate::notify::worker::participation::POST_BOT_JUDGE_SECS
+            ),
             participation::Plan::AskJudge(_)
         ),
         "the word between them resets the count"
@@ -2038,6 +2068,7 @@ async fn a_long_line_breaks_continuation_but_a_short_one_still_answers_once() {
         .handle_gateway_event(at("<@!BOTID> 在吗", "cont-1", now))
         .await;
     wait_messages(&mock, 1).await;
+    worker.participation.lock().unwrap().clear_post_bot(GROUP);
 
     // A long line is a new thought, not the tail of our sentence.
     worker
@@ -2060,6 +2091,7 @@ async fn a_long_line_breaks_continuation_but_a_short_one_still_answers_once() {
         .handle_gateway_event(at("<@!BOTID> 再来", "cont-2", now + 20))
         .await;
     wait_messages(&mock, 2).await;
+    worker.participation.lock().unwrap().clear_post_bot(GROUP);
 
     // The short line right after our reply is the same exchange, once.
     worker

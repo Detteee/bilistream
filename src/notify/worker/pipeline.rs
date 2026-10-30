@@ -59,6 +59,9 @@ pub(crate) enum Reason {
     OtherBot,
     NotReady,
     QueueClosed,
+    PostBotArmed,
+    PostBotJev,
+    PostBotExpired,
 }
 
 impl Reason {
@@ -91,6 +94,9 @@ impl Reason {
             Self::OtherBot => "other_bot",
             Self::NotReady => "not_ready",
             Self::QueueClosed => "queue_closed",
+            Self::PostBotArmed => "post_bot_armed",
+            Self::PostBotJev => "post_bot_jev",
+            Self::PostBotExpired => "post_bot_expired",
         }
     }
 
@@ -123,13 +129,20 @@ impl Reason {
             Self::OtherBot => "他机器人消息",
             Self::NotReady => "线路未就绪",
             Self::QueueClosed => "队列已关闭",
+            Self::PostBotArmed => "出站后待判",
+            Self::PostBotJev => "出站后快判",
+            Self::PostBotExpired => "出站待判已过期",
         }
     }
 
     pub(crate) fn layer(self) -> Layer {
         match self {
             Self::Muted | Self::StopPhrase | Self::AutoOff | Self::OtherBot => Layer::Hard,
-            Self::WakeMiss | Self::StickerStreak | Self::AttentionLow => Layer::Wake,
+            Self::WakeMiss
+            | Self::StickerStreak
+            | Self::AttentionLow
+            | Self::PostBotArmed
+            | Self::PostBotExpired => Layer::Wake,
             Self::Density | Self::JudgedBurst | Self::BudgetSoon | Self::BudgetHourly => {
                 Layer::Rate
             }
@@ -138,7 +151,8 @@ impl Reason {
             | Self::JudgeSoon
             | Self::JudgeHourly
             | Self::JudgeNo
-            | Self::JudgeFail => Layer::Jev,
+            | Self::JudgeFail
+            | Self::PostBotJev => Layer::Jev,
             Self::Busy
             | Self::NoRoute
             | Self::NoSender
@@ -182,6 +196,9 @@ impl Reason {
             "other_bot" => Self::OtherBot,
             "not_ready" => Self::NotReady,
             "queue_closed" => Self::QueueClosed,
+            "post_bot_armed" => Self::PostBotArmed,
+            "post_bot_jev" => Self::PostBotJev,
+            "post_bot_expired" => Self::PostBotExpired,
             _ => return None,
         })
     }
@@ -197,7 +214,7 @@ pub(crate) fn reason_catalog() -> &'static [Reason] {
     Reason::all()
 }
 
-const ALL_REASONS: [Reason; 27] = [
+const ALL_REASONS: [Reason; 30] = [
     Reason::Muted,
     Reason::StopPhrase,
     Reason::StickerStreak,
@@ -225,6 +242,9 @@ const ALL_REASONS: [Reason; 27] = [
     Reason::OtherBot,
     Reason::NotReady,
     Reason::QueueClosed,
+    Reason::PostBotArmed,
+    Reason::PostBotJev,
+    Reason::PostBotExpired,
 ];
 
 /// Which hourly bucket a door spends.

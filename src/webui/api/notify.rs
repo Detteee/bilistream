@@ -203,6 +203,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "comment_live": llm_config.comment_live,
         "comment_grace_secs": llm_config.comment_grace_secs,
+        "post_bot_judge_secs": llm_config.post_bot_judge_secs(),
         "stickers": llm_api::stickers_view(store),
         "participation": llm_api::participation_view(
             crate::app_state::AppState::current().notify_book(),

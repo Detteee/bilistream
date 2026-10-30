@@ -330,6 +330,10 @@ pub struct LlmConfig {
     /// 短轮 Memory ring / Episode / Profile knobs (not RoomLog).
     #[serde(default)]
     pub memory: LlmMemory,
+    /// Seconds the post-bot force-Jev arm stays live after a successful send
+    /// or notice (60–300; default 120).
+    #[serde(default = "default_post_bot_judge_secs")]
+    pub post_bot_judge_secs: u64,
 }
 
 impl Default for LlmConfig {
@@ -352,6 +356,7 @@ impl Default for LlmConfig {
             search: LlmSearch::default(),
             wake: Wake::default(),
             memory: LlmMemory::default(),
+            post_bot_judge_secs: default_post_bot_judge_secs(),
         }
     }
 }
@@ -362,6 +367,11 @@ impl LlmConfig {
     /// trusted up to that.
     pub fn caption_grace(&self) -> u64 {
         self.comment_grace_secs.min(120)
+    }
+
+    /// Post-bot force-Jev TTL, clamped to the design window (60–300).
+    pub fn post_bot_judge_secs(&self) -> u64 {
+        self.post_bot_judge_secs.clamp(60, 300)
     }
 
     /// The selected model, or the first one when the selection is stale.
@@ -836,6 +846,10 @@ pub const LLM_CARD_CONTENT_MAX: usize = 4096;
 /// the list, and an empty list is honoured as "no names at all".
 pub const DEFAULT_ALIASES: &[&str] = &["大肥鱼", "肥鱼", "小助手"];
 
+fn default_post_bot_judge_secs() -> u64 {
+    120
+}
+
 fn default_aliases() -> Vec<String> {
     DEFAULT_ALIASES
         .iter()
@@ -1275,7 +1289,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn memory_knobs_default_off_window_summary_and_extract() {
         let llm = LlmConfig::default();
         assert!(!llm.memory.window_summary.enabled);
@@ -1284,9 +1297,12 @@ mod tests {
         assert_eq!(llm.memory.short_turns, 6);
         assert_eq!(llm.memory.short_chars, 4096);
         assert_eq!(llm.memory.idle_secs, 1800);
+        assert_eq!(llm.post_bot_judge_secs, 120);
+        assert_eq!(llm.post_bot_judge_secs(), 120);
         assert!(validate_llm(&llm).is_ok());
     }
 
+    #[test]
     fn llm_config_defaults_to_off_and_a_stale_selection_falls_back() {
         assert!(!LlmConfig::default().enabled, "助手默认关");
         assert!(LlmConfig::default().selected().is_none());

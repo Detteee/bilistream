@@ -105,6 +105,8 @@ pub(crate) fn participation_view(
             "local_id": local_id,
             "label": label,
             "muted_until": group.mute_until,
+            "post_bot_next": group.post_bot_next,
+            "post_bot_armed_at": group.post_bot_armed_at,
             "messages": m.messages,
             "replies": m.replies,
             "continues": m.continues,
@@ -137,6 +139,7 @@ pub(crate) fn participation_view(
                     _ => Some(row.label()),
                 },
                 "layer": row.layer_id(),
+                "post_bot_next": row.post_bot_next,
             }))
         })
         .collect::<Vec<_>>();
@@ -3029,6 +3032,7 @@ mod probe_tests {
             None,
             None,
             DecisionOutcome::Sent,
+            false,
         );
         let view = participation_view(
             Some(Arc::new(Mutex::new(book))),

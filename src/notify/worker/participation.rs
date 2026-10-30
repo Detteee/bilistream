@@ -46,6 +46,17 @@ pub(super) const JUDGED_WINDOW_SECS: u64 = 300;
 pub(super) const JUDGED_MAX: usize = 2;
 /// How many recent decisions the panel can see.
 pub(crate) const DECISION_RING: usize = 20;
+/// Default TTL for post-bot force-Jev arm (seconds). Aligns peer immersive/GCP.
+pub(crate) const POST_BOT_JUDGE_SECS: u64 = 120;
+/// Inclusive clamp for `llm.post_bot_judge_secs`.
+pub(crate) const POST_BOT_JUDGE_SECS_MIN: u64 = 60;
+pub(crate) const POST_BOT_JUDGE_SECS_MAX: u64 = 300;
+
+/// Clamp an operator-supplied post-bot TTL into the allowed window.
+pub(crate) fn clamp_post_bot_judge_secs(secs: u64) -> u64 {
+    let secs = if secs == 0 { POST_BOT_JUDGE_SECS } else { secs };
+    secs.clamp(POST_BOT_JUDGE_SECS_MIN, POST_BOT_JUDGE_SECS_MAX)
+}
 
 /// Attention a reply costs, and the fatigue it leaves behind.
 const ATTENTION_PAY: f32 = 0.15;
@@ -241,6 +252,9 @@ pub(crate) struct Decision {
     pub(crate) probability: Option<u32>,
     pub(crate) intent: Option<String>,
     pub(crate) outcome: DecisionOutcome,
+    /// True when this row is the post-bot armed next (Jev force / decline flag).
+    /// Decline reuses `judge_no` + this flag (Designer Q4) — no `post_bot_decline`.
+    pub(crate) post_bot_next: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +313,10 @@ pub(crate) struct GroupView {
     pub(crate) group: String,
     pub(crate) mute_until: u64,
     pub(crate) metrics: GroupMetrics,
+    /// Armed for force-Jev on the next Hard-pass inbound (panel marker).
+    pub(crate) post_bot_next: bool,
+    /// Unix secs when the arm was last refreshed; 0 if not armed.
+    pub(crate) post_bot_armed_at: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +336,9 @@ pub(super) struct GroupState {
     density: VecDeque<u64>,
     judged: VecDeque<u64>,
     metrics: GroupMetrics,
+    /// After a successful outbound, the next Hard-pass inbound must Jev.
+    post_bot_next: bool,
+    post_bot_armed_at: u64,
 }
 
 impl GroupState {
@@ -332,6 +353,8 @@ impl GroupState {
             density: VecDeque::new(),
             judged: VecDeque::new(),
             metrics: GroupMetrics::default(),
+            post_bot_next: false,
+            post_bot_armed_at: 0,
         }
     }
 }
@@ -436,6 +459,7 @@ impl ParticipationBook {
             .entry(group.to_string())
             .or_insert_with(|| GroupState::new(now));
         state.log.push(LogLine::notice(now, text, msg_id));
+        arm_post_bot(state, now);
     }
 
     /// Another bot spoke in the group: it belongs in the transcript the judge
@@ -450,6 +474,13 @@ impl ParticipationBook {
     }
 
     /// Decide what an already-recorded line may do next.
+    ///
+    /// `post_bot_ttl` is the armed-window length (already clamped by the
+    /// caller). When `post_bot_next` is set and not expired, Continue / NameHit
+    /// / Topic / Chance cannot direct-Answer, and Rate cannot sole-Silent
+    /// (density / attention_low / judged_burst); the line must AskJudge.
+    /// Mention / ReplyToBot still Answer and consume the arm (D3). Muted
+    /// inbounds never reach here with a consume — `entry` stops first (R10).
     pub(super) fn plan(
         &mut self,
         group: &str,
@@ -457,7 +488,9 @@ impl ParticipationBook {
         signal: Signal,
         auto: bool,
         judge_ready: bool,
+        post_bot_ttl: u64,
     ) -> Plan {
+        let post_bot_ttl = clamp_post_bot_judge_secs(post_bot_ttl);
         let state = self
             .groups
             .entry(group.to_string())
@@ -466,25 +499,39 @@ impl ParticipationBook {
         if let Some(until) = muted_until(state, now) {
             return Plan::Ignore(Ignore::Muted(until));
         }
+        // TTL: expired arm clears before any door; then the ordinary ladder.
+        expire_post_bot(state, now, post_bot_ttl);
         // `entry` records the line before this is called; without one there is
         // nothing to answer.
         let Some(line) = state.log.last() else {
             return Plan::Ignore(Ignore::Disabled);
         };
-        // Layer 2 wake + hard auto: `@` / ReplyToBot always answer.
+        // Layer 2 wake + hard auto: `@` / ReplyToBot always answer; D3 consume.
         if signal.addressed() {
             let Some(trigger) = signal.trigger() else {
                 return Plan::Ignore(Ignore::Disabled);
             };
+            clear_post_bot(state);
             return Plan::Answer(Answer { trigger });
         }
         // One sticker is a joke; the rest of the run is the same joke.
+        // Hard Ignore — does not consume the arm (sticker_streak stays armed).
         if line.sticker && state.sticker_streak > 1 {
             return Plan::Ignore(Ignore::Sticker);
         }
         // NameHit / Topic / Chance / Continue / Judged need 自动接话.
+        // auto_off: do not burn Jev; do not consume the arm (R13).
         if !auto {
             return Plan::Ignore(Ignore::Disabled);
+        }
+        let armed = state.post_bot_next;
+        if armed {
+            // Force Jev: no Continue/NameHit/Topic/Chance Answer; Rate cannot
+            // sole-Silent this line. Arm stays until Jev completes (caller).
+            if judge_ready {
+                return Plan::AskJudge(snapshot(state, now));
+            }
+            return Plan::Ignore(Ignore::JudgeOff);
         }
         // NameHit: auto on, bypass attention (DoorPolicy).
         if signal == Signal::NameHit {
@@ -586,6 +633,7 @@ impl ParticipationBook {
         }
         prune(&mut state.density, now, DENSITY_WINDOW_SECS);
         prune(&mut state.judged, now, JUDGED_WINDOW_SECS);
+        arm_post_bot(state, now);
     }
 
     /// The raw mute deadline, for the tests that drive expiry explicitly.
@@ -604,6 +652,62 @@ impl ParticipationBook {
         }
     }
 
+    /// Whether this conversation is armed for force-Jev (after TTL apply).
+    #[cfg(test)]
+    pub(super) fn is_post_bot_armed(&mut self, group: &str, now: u64, ttl: u64) -> bool {
+        let Some(state) = self.groups.get_mut(group) else {
+            return false;
+        };
+        expire_post_bot(state, now, ttl);
+        state.post_bot_next
+    }
+
+    /// Snapshot of `post_bot_armed_at` when armed (for match-on-consume).
+    pub(super) fn post_bot_armed_at(&self, group: &str) -> Option<u64> {
+        self.groups.get(group).and_then(|state| {
+            if state.post_bot_next {
+                Some(state.post_bot_armed_at)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Clear an expired arm. Returns true when an arm was cleared this call.
+    pub(super) fn expire_post_bot(&mut self, group: &str, now: u64, ttl: u64) -> bool {
+        let Some(state) = self.groups.get_mut(group) else {
+            return false;
+        };
+        if !state.post_bot_next {
+            return false;
+        }
+        if now.saturating_sub(state.post_bot_armed_at) > ttl {
+            clear_post_bot(state);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume the arm after Jev completes, but only if it still matches the
+    /// `armed_at` snapshotted when the judge was spawned (re-outbound refresh
+    /// must not be wiped by a stale verdict).
+    pub(super) fn consume_post_bot_at(&mut self, group: &str, armed_at: u64) {
+        if let Some(state) = self.groups.get_mut(group) {
+            if state.post_bot_next && state.post_bot_armed_at == armed_at {
+                clear_post_bot(state);
+            }
+        }
+    }
+
+    /// Unconditionally clear the arm (D3 Answer, or tests).
+    #[cfg(test)]
+    pub(super) fn clear_post_bot(&mut self, group: &str) {
+        if let Some(state) = self.groups.get_mut(group) {
+            clear_post_bot(state);
+        }
+    }
+
     /// Record one candidate line. Repeated calls for the same group+message
     /// update the same row, so a message that is first planned, then judged,
     /// then sent appears once.
@@ -618,6 +722,7 @@ impl ParticipationBook {
         probability: Option<u32>,
         intent: Option<&str>,
         outcome: DecisionOutcome,
+        post_bot_next: bool,
     ) {
         if let Some(row) = self
             .decisions
@@ -636,6 +741,7 @@ impl ParticipationBook {
                 row.intent = intent.map(str::to_string);
             }
             row.outcome = outcome;
+            row.post_bot_next |= post_bot_next;
             return;
         }
         self.decisions.push_back(Decision {
@@ -647,6 +753,7 @@ impl ParticipationBook {
             probability,
             intent: intent.map(str::to_string),
             outcome,
+            post_bot_next,
         });
         while self.decisions.len() > DECISION_RING {
             self.decisions.pop_front();
@@ -680,6 +787,12 @@ impl ParticipationBook {
                     0
                 },
                 metrics: state.metrics,
+                post_bot_next: state.post_bot_next,
+                post_bot_armed_at: if state.post_bot_next {
+                    state.post_bot_armed_at
+                } else {
+                    0
+                },
             })
             .collect();
         let decisions = self.decisions.iter().rev().cloned().collect();
@@ -743,6 +856,28 @@ fn muted_until(state: &mut GroupState, now: u64) -> Option<u64> {
         return None;
     }
     Some(state.mute_until)
+}
+
+fn arm_post_bot(state: &mut GroupState, now: u64) {
+    state.post_bot_next = true;
+    state.post_bot_armed_at = now;
+}
+
+fn clear_post_bot(state: &mut GroupState) {
+    state.post_bot_next = false;
+    state.post_bot_armed_at = 0;
+}
+
+fn expire_post_bot(state: &mut GroupState, now: u64, ttl: u64) -> bool {
+    if !state.post_bot_next {
+        return false;
+    }
+    if now.saturating_sub(state.post_bot_armed_at) > ttl {
+        clear_post_bot(state);
+        true
+    } else {
+        false
+    }
 }
 
 /// Continue is an adjacency rule, not a mood: the line immediately before
@@ -839,11 +974,19 @@ mod tests {
     }
 
     /// A group where the bot answered an `@` at `now`; the next line is a
-    /// candidate continuation.
+    /// candidate continuation. Leaves `post_bot_next` armed (note_sent).
     fn after_our_reply(now: u64) -> ParticipationBook {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, now, member(now, "在吗", "m0"), Signal::Addressed);
         book.note_sent(GROUP, now, Trigger::Mention, "在");
+        book
+    }
+
+    /// Same as [`after_our_reply`] but clears the post-bot arm so Continue /
+    /// density tests exercise the unarmed ladder.
+    fn after_our_reply_clear_arm(now: u64) -> ParticipationBook {
+        let mut book = after_our_reply(now);
+        book.clear_post_bot(GROUP);
         book
     }
 
@@ -920,7 +1063,14 @@ mod tests {
             }
         );
         assert!(matches!(
-            book.plan(GROUP, 1_100, Signal::Addressed, true, true),
+            book.plan(
+                GROUP,
+                1_100,
+                Signal::Addressed,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Muted(1_600))
         ));
         assert!(matches!(
@@ -968,7 +1118,14 @@ mod tests {
         );
         assert_eq!(book.mute_until(GROUP), None);
         assert!(matches!(
-            book.plan(GROUP, 1_600, Signal::Addressed, true, true),
+            book.plan(
+                GROUP,
+                1_600,
+                Signal::Addressed,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Answer(_)
         ));
     }
@@ -991,6 +1148,7 @@ mod tests {
             None,
             None,
             DecisionOutcome::Pending,
+            false,
         );
         book.note_sent(GROUP, 1_001, Trigger::Mention, "在的");
         book.note_decision(
@@ -1002,6 +1160,7 @@ mod tests {
             None,
             None,
             DecisionOutcome::Sent,
+            false,
         );
         book.note_decision(
             GROUP,
@@ -1012,6 +1171,7 @@ mod tests {
             Some(900),
             Some("smalltalk"),
             DecisionOutcome::Dropped("judge_no"),
+            false,
         );
 
         book.note_judge_started(GROUP);
@@ -1092,7 +1252,7 @@ mod tests {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, 1_000, member(1_000, "随便说说", "m1"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::Skip, true, true),
+            book.plan(GROUP, 1_000, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::LowAttention)
         ));
 
@@ -1105,7 +1265,14 @@ mod tests {
             Signal::TopicHit,
         );
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::TopicHit, true, true),
+            book.plan(
+                GROUP,
+                1_000,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::AskJudge(_)
         ));
     }
@@ -1128,8 +1295,17 @@ mod tests {
             member(1_020, "这个话题", "d"),
             Signal::TopicHit,
         );
+        // note_sent arms post_bot; clear so this asserts the fatigue gate alone.
+        book.clear_post_bot(GROUP);
         assert!(matches!(
-            book.plan(GROUP, 1_020, Signal::TopicHit, true, true),
+            book.plan(
+                GROUP,
+                1_020,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::LowAttention)
         ));
     }
@@ -1143,7 +1319,7 @@ mod tests {
         ] {
             let mut book = ParticipationBook::default();
             book.entry(GROUP, 1_000, member(1_000, "文字", "m1"), signal);
-            match book.plan(GROUP, 1_000, signal, false, false) {
+            match book.plan(GROUP, 1_000, signal, false, false, POST_BOT_JUDGE_SECS) {
                 Plan::Answer(answer) => assert_eq!(answer.trigger, trigger),
                 other => panic!("{signal:?} should answer, got {other:?}"),
             }
@@ -1160,10 +1336,24 @@ mod tests {
             Signal::NameHit,
         );
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::NameHit, false, false),
+            book.plan(
+                GROUP,
+                1_000,
+                Signal::NameHit,
+                false,
+                false,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Disabled)
         ));
-        match book.plan(GROUP, 1_000, Signal::NameHit, true, false) {
+        match book.plan(
+            GROUP,
+            1_000,
+            Signal::NameHit,
+            true,
+            false,
+            POST_BOT_JUDGE_SECS,
+        ) {
             Plan::Answer(answer) => assert_eq!(answer.trigger, Trigger::NameHit),
             other => panic!("NameHit with auto on should answer, got {other:?}"),
         }
@@ -1171,18 +1361,19 @@ mod tests {
 
     #[test]
     fn continue_needs_a_short_line_right_after_our_own_reply() {
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
         assert!(is_continue(&book.plan(
             GROUP,
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
 
         // A long line is a new thought, not the second half of ours.
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(
             GROUP,
             1_010,
@@ -1194,7 +1385,8 @@ mod tests {
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
@@ -1230,13 +1422,14 @@ mod tests {
             1_011,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
     #[test]
     fn continue_ends_when_a_human_line_comes_in_between() {
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_005, member(1_005, "嗯", "m1"), Signal::Skip);
         book.entry(GROUP, 1_010, member(1_010, "可爱", "m2"), Signal::Skip);
         // The line before the candidate is the human's, not ours.
@@ -1245,43 +1438,47 @@ mod tests {
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
     #[test]
     fn continue_expires_after_two_minutes() {
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_120, member(1_120, "可爱", "m1"), Signal::Skip);
         assert!(is_continue(&book.plan(
             GROUP,
             1_120,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
 
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_121, member(1_121, "可爱", "m1"), Signal::Skip);
         assert!(!is_continue(&book.plan(
             GROUP,
             1_121,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
     #[test]
     fn continue_is_never_given_twice_in_a_row() {
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
         assert!(is_continue(&book.plan(
             GROUP,
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
         book.note_sent(GROUP, 1_010, Trigger::Continue, "可爱");
         book.entry(GROUP, 1_020, member(1_020, "再发", "m2"), Signal::Skip);
@@ -1290,7 +1487,8 @@ mod tests {
             1_020,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
@@ -1305,18 +1503,20 @@ mod tests {
             1_001,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
 
         // A sticker is never a continuation even after our own line.
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_010, sticker(1_010, "s1"), Signal::Skip);
         assert!(!is_continue(&book.plan(
             GROUP,
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
@@ -1327,30 +1527,37 @@ mod tests {
         book.entry(GROUP, 1_001, sticker(1_001, "s1"), Signal::Skip);
         // The first sticker is not suppressed by the streak itself.
         assert!(!matches!(
-            book.plan(GROUP, 1_001, Signal::Skip, true, false),
+            book.plan(GROUP, 1_001, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::Sticker)
         ));
         book.entry(GROUP, 1_002, sticker(1_002, "s2"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_002, Signal::Skip, true, false),
+            book.plan(GROUP, 1_002, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::Sticker)
         ));
         // An addressed sticker is a new joke and resets the run.
         book.entry(GROUP, 1_003, sticker(1_003, "s3"), Signal::Addressed);
         book.entry(GROUP, 1_004, sticker(1_004, "s4"), Signal::Skip);
         assert!(!matches!(
-            book.plan(GROUP, 1_004, Signal::Skip, true, false),
+            book.plan(GROUP, 1_004, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::Sticker)
         ));
     }
 
     #[test]
     fn continue_waits_for_the_automatic_door_too() {
-        let mut book = after_our_reply(1_000);
+        let mut book = after_our_reply_clear_arm(1_000);
         book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
         // Eligible for Continue, but Continue is an automatic door.
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::Skip, false, false),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Skip,
+                false,
+                false,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Disabled)
         ));
         assert!(is_continue(&book.plan(
@@ -1358,7 +1565,8 @@ mod tests {
             1_010,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
@@ -1373,7 +1581,14 @@ mod tests {
             Signal::TopicHit,
         );
         assert!(matches!(
-            book.plan(GROUP, 1_001, Signal::TopicHit, false, true),
+            book.plan(
+                GROUP,
+                1_001,
+                Signal::TopicHit,
+                false,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Disabled)
         ));
     }
@@ -1388,7 +1603,14 @@ mod tests {
             Signal::TopicHit,
         );
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::TopicHit, true, false),
+            book.plan(
+                GROUP,
+                1_000,
+                Signal::TopicHit,
+                true,
+                false,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Answer(Answer {
                 trigger: Trigger::TopicHit
             })
@@ -1398,7 +1620,14 @@ mod tests {
         book.entry(GROUP, 1_000, member(1_000, "@bot", "m0"), Signal::Addressed);
         book.entry(GROUP, 1_001, member(1_001, "哈哈", "m1"), Signal::Chance);
         assert!(matches!(
-            book.plan(GROUP, 1_001, Signal::Chance, true, false),
+            book.plan(
+                GROUP,
+                1_001,
+                Signal::Chance,
+                true,
+                false,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Answer(Answer {
                 trigger: Trigger::Chance
             })
@@ -1409,7 +1638,7 @@ mod tests {
         book.entry(GROUP, 1_000, member(1_000, "@bot", "m0"), Signal::Addressed);
         book.entry(GROUP, 1_001, member(1_001, "随便说说", "m1"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_001, Signal::Skip, true, false),
+            book.plan(GROUP, 1_001, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::JudgeOff)
         ));
     }
@@ -1447,7 +1676,8 @@ mod tests {
             1_002,
             Signal::Skip,
             true,
-            false
+            false,
+            POST_BOT_JUDGE_SECS
         )));
     }
 
@@ -1498,7 +1728,7 @@ mod tests {
             );
         }
         // At expiry the gate is still closed: nobody new invited the bot.
-        let plan = book.plan(GROUP, 1_600, Signal::Skip, true, true);
+        let plan = book.plan(GROUP, 1_600, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
         assert!(
             matches!(plan, Plan::Ignore(Ignore::LowAttention)),
             "{plan:?}"
@@ -1620,8 +1850,16 @@ mod tests {
             member(1_010, "今晚直播", "m1"),
             Signal::TopicHit,
         );
+        book.clear_post_bot(GROUP);
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::TopicHit, true, true),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Density)
         ));
 
@@ -1634,8 +1872,16 @@ mod tests {
             member(1_010, "今晚直播", "m1"),
             Signal::TopicHit,
         );
+        book.clear_post_bot(GROUP);
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::TopicHit, true, true),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
             Plan::Ignore(Ignore::Burst)
         ));
     }
@@ -1645,7 +1891,7 @@ mod tests {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, 1_000, member(1_000, "随便说说", "m1"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::Skip, true, true),
+            book.plan(GROUP, 1_000, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
             Plan::Ignore(Ignore::LowAttention)
         ));
         // Still nothing recorded: the denied plan cost no ceiling.
@@ -1706,5 +1952,153 @@ mod tests {
         assert_eq!(snapshot.fatigue, 0.0);
         assert_eq!(snapshot.unasked_streak, 0);
         assert_eq!(snapshot.burst, 0);
+    }
+
+    #[test]
+    fn note_sent_arms_post_bot_and_skip_forces_ask_judge() {
+        let mut book = after_our_reply(1_000);
+        assert!(book.is_post_bot_armed(GROUP, 1_000, POST_BOT_JUDGE_SECS));
+        book.entry(
+            GROUP,
+            1_010,
+            member(1_010, "随便说说吧", "m1"),
+            Signal::Skip,
+        );
+        assert!(matches!(
+            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::AskJudge(_)
+        ));
+        // Arm still set until Jev completes (caller consumes).
+        assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+        book.consume_post_bot_at(GROUP, 1_000);
+        assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+    }
+
+    #[test]
+    fn note_notice_arms_post_bot_like_note_sent() {
+        let mut book = ParticipationBook::default();
+        book.note_notice(GROUP, 1_000, "🟢 开播了", "notice-1");
+        assert!(book.is_post_bot_armed(GROUP, 1_000, POST_BOT_JUDGE_SECS));
+        book.entry(GROUP, 1_010, member(1_010, "今晚看吗", "m1"), Signal::Skip);
+        assert!(matches!(
+            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::AskJudge(_)
+        ));
+    }
+
+    #[test]
+    fn continue_when_armed_does_not_direct_answer() {
+        let mut book = after_our_reply(1_000);
+        book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
+        let plan = book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
+        assert!(
+            matches!(plan, Plan::AskJudge(_)),
+            "armed Continue must AskJudge, got {plan:?}"
+        );
+        assert!(!is_continue(&plan));
+    }
+
+    #[test]
+    fn density_full_when_armed_still_reaches_jev() {
+        let mut book = ParticipationBook::default();
+        for step in 0..DENSITY_MAX as u64 {
+            book.note_sent(GROUP, 1_000 + step, Trigger::Continue, "嗯");
+        }
+        book.entry(
+            GROUP,
+            1_010,
+            member(1_010, "今晚直播", "m1"),
+            Signal::TopicHit,
+        );
+        assert!(matches!(
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
+            Plan::AskJudge(_)
+        ));
+    }
+
+    #[test]
+    fn mention_when_armed_answers_and_clears_arm() {
+        let mut book = after_our_reply(1_000);
+        book.entry(
+            GROUP,
+            1_010,
+            member(1_010, "@bot 在吗", "m1"),
+            Signal::Addressed,
+        );
+        assert!(matches!(
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Addressed,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
+            Plan::Answer(Answer {
+                trigger: Trigger::Mention
+            })
+        ));
+        assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+    }
+
+    #[test]
+    fn post_bot_ttl_expiry_clears_arm_without_force() {
+        let mut book = after_our_reply(1_000);
+        assert!(book.is_post_bot_armed(GROUP, 1_000, POST_BOT_JUDGE_SECS));
+        // 121s later: expired (> 120).
+        assert!(book.expire_post_bot(GROUP, 1_121, POST_BOT_JUDGE_SECS));
+        assert!(!book.is_post_bot_armed(GROUP, 1_121, POST_BOT_JUDGE_SECS));
+        // Far enough that attention has decayed below the gate (half-life 240s).
+        book.entry(
+            GROUP,
+            1_500,
+            member(1_500, "随便说说吧", "m1"),
+            Signal::Skip,
+        );
+        assert!(matches!(
+            book.plan(GROUP, 1_500, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::Ignore(Ignore::LowAttention)
+        ));
+    }
+
+    #[test]
+    fn second_outbound_refreshes_armed_at() {
+        let mut book = after_our_reply(1_000);
+        assert_eq!(book.post_bot_armed_at(GROUP), Some(1_000));
+        book.note_sent(GROUP, 1_050, Trigger::Mention, "又来");
+        assert_eq!(book.post_bot_armed_at(GROUP), Some(1_050));
+        // Stale consume from the first arm must not clear the refreshed one.
+        book.consume_post_bot_at(GROUP, 1_000);
+        assert!(book.is_post_bot_armed(GROUP, 1_050, POST_BOT_JUDGE_SECS));
+        book.consume_post_bot_at(GROUP, 1_050);
+        assert!(!book.is_post_bot_armed(GROUP, 1_050, POST_BOT_JUDGE_SECS));
+    }
+
+    #[test]
+    fn muted_inbound_does_not_consume_post_bot_arm() {
+        let mut book = after_our_reply(1_000);
+        // Stop request mutes; entry returns Muted (worker would stop — R10).
+        let entry = book.entry(GROUP, 1_010, member(1_010, "闭嘴", "m1"), Signal::Addressed);
+        assert!(matches!(
+            entry,
+            Entry::Muted {
+                requested: true,
+                ..
+            }
+        ));
+        assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+        // plan while muted still does not clear (and returns Muted).
+        assert!(matches!(
+            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::Ignore(Ignore::Muted(_))
+        ));
+        assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
     }
 }
