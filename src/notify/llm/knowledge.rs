@@ -27,6 +27,10 @@ const FTS_LIMIT: usize = 3;
 const FTS_CHARS: usize = 1024;
 /// Pin-on-miss: at most this many short chunks from prefer packs (shares FTS budget).
 const PIN_LIMIT: usize = 2;
+/// Caption-path caps (tighter than chat). PIN shares this budget.
+const CAPTION_FTS_LIMIT: usize = 2;
+const CAPTION_FTS_CHARS: usize = 480;
+const CAPTION_PIN_LIMIT: usize = 2;
 /// Static channel knowledge still caps at 2 × 240 on its own side.
 const STATIC_LIMIT: usize = 2;
 const STATIC_CHARS: usize = 240;
@@ -524,6 +528,66 @@ pub fn retrieve(
         static_used += cost;
         used += cost;
         out.push(hit);
+    }
+    out
+}
+
+/// Caption-path OperatorDocs retrieve (【企划参考】).
+///
+/// **Asymmetric vs chat [`retrieve`]:** empty `prefer` → empty (no FTS, no pin) so
+/// tip caption stays bit-identical. Non-empty → filter FTS to `source_pack ∈ prefer`
+/// then pin-on-miss. Caps are [`CAPTION_FTS_LIMIT`] / [`CAPTION_FTS_CHARS`].
+/// Pass `local_id = None` for All-only (fail-closed multi-group fan-out).
+/// No static channel fill. Never mounts kb_search.
+pub fn retrieve_caption(
+    store: &Store,
+    query: &str,
+    local_id: Option<u32>,
+    prefer: &[String],
+) -> Vec<String> {
+    let prefer_owned: Vec<String> = prefer.to_vec();
+    let prefer = crate::notify::config::sanitize_prefer_packs(&prefer_owned);
+    if prefer.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let limit = CAPTION_FTS_LIMIT;
+    let chars = CAPTION_FTS_CHARS;
+    let pin_slots = CAPTION_FTS_LIMIT.min(CAPTION_PIN_LIMIT);
+    if let Ok(hits) = search_fts(store, query, local_id) {
+        let filtered: Vec<FtsHit> = hits
+            .into_iter()
+            .filter(|h| prefer.iter().any(|p| p == &h.source_pack))
+            .collect();
+        let lines: Vec<String> = if filtered.is_empty() {
+            pin_from_packs(store, &prefer, local_id, query, pin_slots, chars)
+        } else {
+            filtered.into_iter().map(|h| h.line).collect()
+        };
+        for hit in lines {
+            if out.len() >= limit {
+                break;
+            }
+            let cost = hit.chars().count();
+            if used + cost > chars {
+                break;
+            }
+            used += cost;
+            out.push(hit);
+        }
+    } else {
+        for hit in pin_from_packs(store, &prefer, local_id, query, pin_slots, chars) {
+            if out.len() >= limit {
+                break;
+            }
+            let cost = hit.chars().count();
+            if used + cost > chars {
+                break;
+            }
+            used += cost;
+            out.push(hit);
+        }
     }
     out
 }
@@ -1091,6 +1155,128 @@ mod tests {
         assert!(
             hits.iter().all(|h| !h.contains("prefer-pin-only-iii")),
             "must not pin when FTS hit exists: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn caption_prefer_empty_retrieves_nothing() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "caption-empty-aaa 成员说明".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "a.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        // Empty prefer → no retrieve (≠ chat empty=full FTS).
+        let hits = retrieve_caption(store, "caption-empty-aaa", None, &[]);
+        assert!(hits.is_empty(), "empty caption prefer must skip retrieve: {hits:?}");
+        // Chat path still finds it with empty prefer.
+        let chat = retrieve(store, "caption-empty-aaa", Some(1), Vec::new(), &[]);
+        assert!(chat.iter().any(|h| h.contains("caption-empty-aaa")), "{chat:?}");
+    }
+
+    #[test]
+    fn caption_prefer_filters_and_caps() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "caption-match-bbb vspo侧企划".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "a.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        upload_with_meta(
+            store,
+            "other.md",
+            "Other",
+            "caption-match-bbb other侧".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "other".into(),
+                source_path: "b.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve_caption(store, "caption-match-bbb", None, &prefer);
+        assert!(
+            hits.iter().any(|h| h.contains("vspo侧")),
+            "must keep vspo: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| !h.contains("other侧")),
+            "must drop other: {hits:?}"
+        );
+        assert!(hits.len() <= 2, "caption FTS_LIMIT: {hits:?}");
+        let total: usize = hits.iter().map(|h| h.chars().count()).sum();
+        assert!(total <= 480, "caption FTS_CHARS: {total} in {hits:?}");
+    }
+
+    #[test]
+    fn caption_prefer_pin_on_miss_all_only() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO关系",
+            "这是 vspo 包里的稳定首条 caption-pin-ccc".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "intro.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve_caption(store, "zzzz-no-match-eeee", None, &prefer);
+        assert!(
+            hits.iter().any(|h| h.contains("caption-pin-ccc")),
+            "pin-on-miss must surface All-scope vspo: {hits:?}"
+        );
+        assert!(hits.len() <= 2, "caption PIN_LIMIT: {hits:?}");
+    }
+
+    #[test]
+    fn caption_prefer_pin_no_leak_local_other() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO",
+            "caption-scoped-ddd 仅群7可见".as_bytes(),
+            Scope::local_ids(vec![7]),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "g7.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        // local_id=None → All-only; Local{7} must not leak into fan-out caption.
+        let leak = retrieve_caption(store, "zzzz-no-match", None, &prefer);
+        assert!(
+            leak.iter().all(|h| !h.contains("caption-scoped-ddd")),
+            "must not pin Local into All-only caption: {leak:?}"
         );
     }
 }

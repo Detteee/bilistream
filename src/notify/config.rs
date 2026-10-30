@@ -346,6 +346,11 @@ pub struct LlmConfig {
     /// trim, drop empty, dedupe preserving order.
     #[serde(default)]
     pub knowledge_prefer_packs: Vec<String>,
+    /// OperatorDocs pack ids preferred for 开播附句【企划参考】 inject.
+    /// Empty = tip bit-identical caption (NO retrieve / NO fence) — asymmetric
+    /// vs knowledge_prefer_packs empty=full FTS. Never inherits 接话 prefer.
+    #[serde(default)]
+    pub caption_prefer_packs: Vec<String>,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
     /// Add one assistant-written line to a go-live notice. One call per notice,
@@ -413,6 +418,7 @@ impl Default for LlmConfig {
             direct: true,
             knowledge: true,
             knowledge_prefer_packs: Vec::new(),
+            caption_prefer_packs: Vec::new(),
             stickers: true,
             comment_live: false,
             comment_grace_secs: 30,
@@ -433,6 +439,11 @@ impl LlmConfig {
     /// Sanitized prefer-pack ids (trim / drop empty / dedupe, order preserved).
     pub fn prefer_packs(&self) -> Vec<String> {
         sanitize_prefer_packs(&self.knowledge_prefer_packs)
+    }
+
+    /// Sanitized caption prefer-pack ids (same sanitize; independent list).
+    pub fn caption_prefer_packs(&self) -> Vec<String> {
+        sanitize_prefer_packs(&self.caption_prefer_packs)
     }
 
     /// The grace the worker honours. Anything past two minutes is a typo and
@@ -1080,6 +1091,14 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
             return Err("接话优选知识包 id 过长".to_string());
         }
     }
+    if llm.caption_prefer_packs.len() > 64 {
+        return Err("开播附句优选知识包过多".to_string());
+    }
+    for id in &llm.caption_prefer_packs {
+        if id.chars().count() > 128 {
+            return Err("开播附句优选知识包 id 过长".to_string());
+        }
+    }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
     }
@@ -1411,8 +1430,15 @@ mod tests {
         assert!(sanitize_prefer_packs(&[]).is_empty());
         let mut cfg = LlmConfig::default();
         assert!(cfg.prefer_packs().is_empty());
-        cfg.knowledge_prefer_packs = raw;
+        assert!(cfg.caption_prefer_packs().is_empty());
+        cfg.knowledge_prefer_packs = raw.clone();
         assert_eq!(cfg.prefer_packs(), vec!["vspo", "other", "third"]);
+        cfg.caption_prefer_packs = raw;
+        assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
+        // Lists stay independent: clearing 接话 does not clear caption.
+        cfg.knowledge_prefer_packs.clear();
+        assert!(cfg.prefer_packs().is_empty());
+        assert_eq!(cfg.caption_prefer_packs(), vec!["vspo", "other", "third"]);
     }
 
     #[test]

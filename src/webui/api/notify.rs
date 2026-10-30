@@ -213,6 +213,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "knowledge_prefer_packs": llm_config.prefer_packs(),
+        "caption_prefer_packs": llm_config.caption_prefer_packs(),
         "comment_live": llm_config.comment_live,
         "comment_grace_secs": llm_config.comment_grace_secs,
         "post_bot_judge_secs": llm_config.post_bot_judge_secs(),
@@ -500,8 +501,9 @@ pub(crate) fn updated_config(
             _ => UpdateError::Status(StatusCode::BAD_REQUEST, "通知设置格式无效".into()),
         })?;
     parsed.qq.app_id = parsed.qq.app_id.trim().to_string();
-    // Prefer packs: store the sanitized list so panel round-trips stay clean.
+    // Prefer packs: store the sanitized lists so panel round-trips stay clean.
     parsed.llm.knowledge_prefer_packs = parsed.llm.prefer_packs();
+    parsed.llm.caption_prefer_packs = parsed.llm.caption_prefer_packs();
     for channel in &mut parsed.watch.channels {
         channel.normalize();
     }
@@ -2787,6 +2789,66 @@ mod tests {
         assert_eq!(parsed.llm.model, "keep-me");
     }
 
+
+
+    #[test]
+    fn caption_prefer_packs_default_empty_in_settings_view() {
+        let (_root, store) = temp_store();
+        let view = settings_view_for_tests(&store).unwrap();
+        let packs = view["llm"]["caption_prefer_packs"].as_array().unwrap();
+        assert!(packs.is_empty(), "{packs:?}");
+        let cfg_packs = view["config"]["llm"]["caption_prefer_packs"]
+            .as_array()
+            .unwrap();
+        assert!(cfg_packs.is_empty());
+    }
+
+    #[test]
+    fn saving_caption_prefer_packs_does_not_clear_other_keys() {
+        let (_root, store) = temp_store();
+        let mut cfg = notify::config::NotifyConfig::default();
+        cfg.llm.search.enabled = true;
+        cfg.llm.search.max_uses = 2;
+        cfg.llm.search.active_id = "s1".into();
+        cfg.llm.search.providers = vec![notify::config::SearchProvider {
+            id: "s1".into(),
+            name: "Bing".into(),
+            kind: notify::config::SearchKind::Bing,
+            base_url: String::new(),
+            enabled: true,
+        }];
+        cfg.llm.model = "keep-me".into();
+        cfg.llm.tools.kb_search_enabled = true;
+        cfg.llm.tools.meme_glossary_enabled = true;
+        cfg.llm.knowledge_prefer_packs = vec!["keep-jiehua".into()];
+        store::save_config(&store, &cfg, None).unwrap();
+        let (current, _) = store::load_config(&store).unwrap();
+        let parsed = updated_config(
+            &store,
+            &current,
+            &json!({
+                "llm": {
+                    "caption_prefer_packs": ["vspo-custom-knowledge", "  ", "vspo-custom-knowledge", "other"]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.llm.caption_prefer_packs(),
+            vec!["vspo-custom-knowledge".to_string(), "other".to_string()],
+            "sanitize trim/dedupe/order"
+        );
+        assert_eq!(
+            parsed.llm.prefer_packs(),
+            vec!["keep-jiehua".to_string()],
+            "接话 prefer must survive caption prefer save"
+        );
+        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive");
+        assert!(parsed.llm.tools.meme_glossary_enabled, "meme must survive");
+        assert!(parsed.llm.search.enabled, "search must survive");
+        assert_eq!(parsed.llm.search.active_id, "s1");
+        assert_eq!(parsed.llm.model, "keep-me");
+    }
 
     #[test]
     fn saving_tools_kb_knobs_does_not_clear_search_or_llm_shape() {

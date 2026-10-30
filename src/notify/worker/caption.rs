@@ -14,6 +14,7 @@ use super::super::llm::search::Search;
 use crate::config::Channel;
 use crate::storage::Store;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
 /// How long a finished line stays reusable. The private notice and the group
@@ -54,6 +55,10 @@ pub(super) struct Caption {
     /// `stream.live:<kind>:<name>`: the episode this line belongs to, shared by
     /// the private list and every group that watches the same channel.
     episode: String,
+    /// OperatorDocs store for optional caption prefer retrieve (All-only).
+    store: Arc<Store>,
+    /// Sanitized `llm.caption_prefer_packs`. Empty = tip path (no retrieve).
+    prefer_packs: Vec<String>,
 }
 
 impl Caption {
@@ -86,12 +91,25 @@ impl Caption {
             start: start.as_deref(),
             cover: self.cover.as_deref(),
         };
+        // Empty prefer → tip-identical (no retrieve). Non-empty → All-only
+        // filter + pin-on-miss under caption caps; never inherits 接话 prefer.
+        let knowledge = if self.prefer_packs.is_empty() {
+            Vec::new()
+        } else {
+            let q = comment::caption_query(&brief);
+            if q.is_empty() {
+                Vec::new()
+            } else {
+                llm::knowledge::retrieve_caption(&self.store, &q, None, &self.prefer_packs)
+            }
+        };
         comment::live(
             &self.http,
             &self.card,
             &self.routes,
             self.search.as_deref(),
             &brief,
+            &knowledge,
         )
         .await
     }
@@ -331,6 +349,8 @@ impl super::Worker {
             youtube,
             live,
             episode,
+            store: Arc::clone(&self.store),
+            prefer_packs: self.cfg.llm.caption_prefer_packs(),
         }
     }
 }

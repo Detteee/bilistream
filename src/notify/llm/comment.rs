@@ -106,6 +106,7 @@ pub(crate) async fn live(
     routes: &[Route],
     search: Option<&Search>,
     brief: &Brief<'_>,
+    knowledge: &[String],
 ) -> Result<String, Miss> {
     if routes.is_empty() || brief.name.trim().is_empty() {
         return Err(Miss::NoRoute);
@@ -116,7 +117,7 @@ pub(crate) async fn live(
     };
     let question = Message::user(ask(brief, picture.is_some()));
     let messages = vec![
-        Message::system(prompt::caption(card, search.is_some())),
+        Message::system(prompt::caption(card, search.is_some(), knowledge)),
         match picture {
             Some(image) => question.with_image(image),
             None => question,
@@ -131,6 +132,39 @@ pub(crate) async fn live(
         .await
         .map_err(Miss::Relay)?;
     clean(&reply).ok_or(Miss::Unusable)
+}
+
+/// Build an FTS query from the caption brief (name + alias + title tokens).
+/// Empty name yields empty (caller already Miss::NoRoute).
+pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let name = brief.name.trim();
+    if !name.is_empty() {
+        parts.push(name);
+    }
+    if let Some(alias) = brief.alias.map(str::trim).filter(|a| !a.is_empty()) {
+        parts.push(alias);
+    }
+    let title_owned: Option<String> = brief
+        .title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            t.chars()
+                .map(|c| match c {
+                    '【' | '】' | '[' | ']' | '「' | '」' | '『' | '』' => ' ',
+                    other => other,
+                })
+                .collect::<String>()
+        });
+    if let Some(ref cleaned) = title_owned {
+        for tok in cleaned.split_whitespace() {
+            if tok.chars().count() >= 2 {
+                parts.push(tok);
+            }
+        }
+    }
+    parts.join(" ")
 }
 
 /// The request, phrased as background rather than as a sentence to continue.
@@ -224,6 +258,38 @@ pub(crate) fn clean(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_query_uses_name_alias_and_title_tokens() {
+        let platforms: Vec<String> = vec![];
+        let recent: Vec<String> = vec![];
+        let brief = Brief {
+            name: "花芽すみれ",
+            alias: Some("すみれ"),
+            title: Some("【スト６】なにか"),
+            platforms: &platforms,
+            recent: &recent,
+            collabs: None,
+            start: None,
+            cover: None,
+        };
+        let q = caption_query(&brief);
+        assert!(q.contains("花芽すみれ"), "{q}");
+        assert!(q.contains("すみれ"), "{q}");
+        assert!(q.contains("スト６") || q.contains("なにか"), "{q}");
+        assert!(!q.contains('【'), "{q}");
+        let bare = Brief {
+            name: "  ",
+            alias: None,
+            title: None,
+            platforms: &[],
+            recent: &[],
+            collabs: None,
+            start: None,
+            cover: None,
+        };
+        assert!(caption_query(&bare).is_empty());
+    }
 
     #[test]
     fn the_ask_carries_the_streamers_recent_titles_when_there_are_any() {
