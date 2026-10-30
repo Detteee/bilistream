@@ -2012,7 +2012,10 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
   renderStickersInto(doc, els, current?.stickerItems || [], disabled);
   renderPersonaInto(doc, els, current?.personas, { busy: options.busy, ready });
-  if (els.saveConfig) els.saveConfig.disabled = disabled || state.editingProvider !== null;
+  const editing = state.editingProvider !== null || state.editingSearchProvider !== null;
+  if (els.saveConfig) {
+    els.saveConfig.disabled = disabled || options.dirty !== true || editing;
+  }
   if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
 }
 

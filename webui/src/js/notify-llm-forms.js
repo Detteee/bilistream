@@ -121,10 +121,31 @@ function checkedSwitch(key) {
   return document.getElementById(`notify-llm-switch-${key}`)?.checked === true;
 }
 
+function syncSaveConfigEnabled() {
+  const els = elements();
+  const editing = state.editingProvider !== null || state.editingSearchProvider !== null;
+  const canSave = state.dirty === true
+    && state.busy !== true
+    && state.view?.ready === true
+    && !editing;
+  if (els.saveConfig) els.saveConfig.disabled = !canSave;
+  const marker = document.getElementById(IDS.configDirty);
+  if (marker) marker.hidden = state.dirty !== true;
+  const scope = marker?.closest?.('.notify-save-scope')
+    || els.saveConfig?.closest?.('.notify-save-scope');
+  const saveState = scope?.querySelector?.('.notify-save-state');
+  if (saveState) {
+    saveState.textContent = state.dirty ? '未保存' : '已保存';
+    const classes = String(saveState.className || '').split(/\s+/).filter(Boolean);
+    const next = classes.filter(c => c !== 'is-dirty');
+    if (state.dirty) next.push('is-dirty');
+    saveState.className = next.join(' ');
+  }
+}
+
 function markDirty() {
   state.dirty = true;
-  const marker = document.getElementById(IDS.configDirty);
-  if (marker) marker.hidden = false;
+  syncSaveConfigEnabled();
 }
 
 function hideError(el) {
@@ -239,6 +260,7 @@ function refreshProviderSection() {
   const chosen = els.model?.value || state.view?.model || '';
   const providers = state.editingProvider !== null && state.providerDraft ? state.providerDraft : (state.view?.providers || []);
   screen.renderModelSelect(document, els.model, providers, chosen, state.busy || !state.view?.ready);
+  syncSaveConfigEnabled();
 }
 
 function beginProviderEdit(key) {
@@ -492,7 +514,7 @@ function addPickedModels() {
 function setBusy(next) {
   state.busy = next;
   const els = elements();
-  if (els.saveConfig) els.saveConfig.disabled = next || !state.view?.ready || state.editingProvider !== null;
+  syncSaveConfigEnabled();
   if (els.providerAdd) els.providerAdd.disabled = next || !state.view?.ready || state.editingProvider !== null;
   setPersonaControls(next || !state.view?.ready);
   setStickerControls(next || !state.view?.ready);
@@ -550,6 +572,7 @@ function refreshSearchProviders() {
   });
   screen.renderSearchControls(els, state.view, { busy: state.searchBusy });
   refreshSearchDirty();
+  syncSaveConfigEnabled();
 }
 
 function refreshSearchDirty() {
@@ -1885,8 +1908,7 @@ function wire() {
     state.decideKeyTouched = false;
     state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
-    const marker = document.getElementById(IDS.configDirty);
-    if (marker) marker.hidden = true;
+    syncSaveConfigEnabled();
   }
 
   return {
