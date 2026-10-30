@@ -874,6 +874,13 @@ async function importPacks() {
   }
 }
 
+function readToolsForm() {
+  const els = elements();
+  return {
+    kb_search_enabled: els.kbSearchEnabled?.checked === true,
+  };
+}
+
 function readMemoryKnobsForm() {
   const els = elements();
   return {
@@ -1031,6 +1038,8 @@ async function saveConfig() {
     wake,
     memory: readMemoryKnobsForm(),
     memoryFallback: state.view.memoryKnobs,
+    tools: readToolsForm(),
+    toolsFallback: state.view.tools,
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
@@ -1601,6 +1610,7 @@ function wire() {
   els.searchSave?.addEventListener('click', saveSearch);
   els.searchTest?.addEventListener('click', testSearch);
   els.knowledgeUpload?.addEventListener('click', uploadKnowledge);
+  els.kbSearchEnabled?.addEventListener('change', markDirty);
   const syncKnowledgeScope = () => {
     screen.renderKnowledgeInto(document, elements(), state.view, {
       disabled: state.busy || !state.view?.ready,

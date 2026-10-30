@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -1432,7 +1432,36 @@ function renderSearchInto(doc, els, current, options = {}) {
   renderSearchDirty(els, options.dirty === true);
 }
 
+function renderKbToolsInto(els, current, options = {}) {
+  if (!els?.kbSearchEnabled && !els?.kbSearchLabel && !els?.kbToolsMeta) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const tools = normalizeTools(current?.tools);
+  const stats = normalizeKbStats(current?.kbStats);
+  if (els.kbSearchEnabled) {
+    els.kbSearchEnabled.checked = tools.kb_search_enabled === true;
+    els.kbSearchEnabled.disabled = disabled;
+  }
+  if (els.kbSearchLabel) setText(els.kbSearchLabel, LLM_KB_SEARCH_LABEL);
+  if (els.kbSearchHelp) setText(els.kbSearchHelp, LLM_KB_SEARCH_HELP);
+  if (els.kbToolsMaxUses) setText(els.kbToolsMaxUses, `每轮最多 ${tools.kb_max_uses} 次`);
+  if (els.kbStatsOk) setText(els.kbStatsOk, `命中 ${stats.ok}`);
+  if (els.kbStatsEmpty) setText(els.kbStatsEmpty, `空 ${stats.empty}`);
+  if (els.kbStatsFail) setText(els.kbStatsFail, `失败 ${stats.fail}`);
+  if (els.kbToolsMeta) {
+    els.kbToolsMeta.setAttribute('title', kbToolsMetaLine(tools, stats));
+    els.kbToolsMeta.dataset.ok = String(stats.ok);
+    els.kbToolsMeta.dataset.empty = String(stats.empty);
+    els.kbToolsMeta.dataset.fail = String(stats.fail);
+    els.kbToolsMeta.dataset.maxUses = String(tools.kb_max_uses);
+  }
+  if (els.kbToolsSince) {
+    setText(els.kbToolsSince, '自进程启动起累计，重启清零');
+    setHidden(els.kbToolsSince, false);
+  }
+}
+
 function renderKnowledgeInto(doc, els, current, options = {}) {
+  renderKbToolsInto(els, current, options);
   if (!els?.knowledgeList) return;
   const disabled = options.disabled === true || current?.ready !== true;
   const docs = Array.isArray(current?.knowledge) ? current.knowledge : normalizeKnowledgeDocs(current?.knowledge);
@@ -1835,6 +1864,7 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderSearchControls,
     renderSearchProviders,
     renderKnowledgeInto,
+    renderKbToolsInto,
     renderPacksInto,
     renderMemoryKnobsInto,
     renderDecideInto,
@@ -1887,6 +1917,8 @@ export const renderSearchProviders = (doc, els, current, options = {}) =>
   once('renderSearchProviders')(doc, els, current, options);
 export const renderKnowledgeInto = (doc, els, current, options = {}) =>
   once('renderKnowledgeInto')(doc, els, current, options);
+export const renderKbToolsInto = (els, current, options = {}) =>
+  once('renderKbToolsInto')(els, current, options);
 export const renderPacksInto = (doc, els, current, options = {}) =>
   once('renderPacksInto')(doc, els, current, options);
 export const renderMemoryKnobsInto = (doc, els, current, options = {}) =>

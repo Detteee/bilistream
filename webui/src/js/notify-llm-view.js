@@ -66,6 +66,9 @@ export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
 export const LLM_PACKS_PATH = '/api/notify/llm/packs';
 export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
 export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
+export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
+export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
+export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
 export const LLM_MEMORY_LAYER_ORDER = Object.freeze(['short_ring', 'episode', 'profile']);
 export const LLM_MEMORY_LAYER_LABELS = Object.freeze({
   short_ring: '短对话环 (Memory ring)',
@@ -415,6 +418,15 @@ export const IDS = {
   memoryExtractEveryK: 'notify-llm-memory-extract-every-k',
   memoryExtractMaxFacts: 'notify-llm-memory-extract-max-facts',
   memoryKnobsHelp: 'notify-llm-memory-knobs-help',
+  kbSearchEnabled: 'notify-llm-kb-search-enabled',
+  kbSearchLabel: 'notify-llm-kb-search-label',
+  kbSearchHelp: 'notify-llm-kb-search-help',
+  kbToolsMeta: 'notify-llm-kb-tools-meta',
+  kbToolsMaxUses: 'notify-llm-kb-tools-max-uses',
+  kbStatsOk: 'notify-llm-kb-stats-ok',
+  kbStatsEmpty: 'notify-llm-kb-stats-empty',
+  kbStatsFail: 'notify-llm-kb-stats-fail',
+  kbToolsSince: 'notify-llm-kb-tools-since',
 };
 
 export function llmElements(doc = document) {
@@ -987,6 +999,8 @@ export function llmView(data) {
       memoryKnobs: normalizeMemoryKnobs(null),
       memoryLayers: memoryLayerLabelsSafe(null),
       memorySummaryStats: normalizeMemorySummaryStats(null),
+      tools: normalizeTools(null),
+      kbStats: normalizeKbStats(null),
       packs: [],
       packsErrors: 0,
       memberProfiles: [],
@@ -1044,6 +1058,8 @@ export function llmView(data) {
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
     memorySummaryStats: normalizeMemorySummaryStats(root.llm?.memory_summary_stats),
+    tools: normalizeTools(root.llm?.tools ?? llm.tools),
+    kbStats: normalizeKbStats(root.llm?.kb_stats),
     assistantGroups: normalizeAssistantGroups(root.groups),
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
@@ -1434,6 +1450,55 @@ export function memoryLayersLegend(layers) {
 }
 
 /** Product copy must never call RoomLog the short ring. */
+
+// ---------- 纯函数：知识库工具 kb_search（tool registry light panel） ----------
+
+/** View shape for llm.tools — kb_max_uses is the resolved budget (0→1, cap 2). */
+export function normalizeTools(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  let uses = Number(source.kb_max_uses);
+  if (!Number.isFinite(uses) || uses <= 0) uses = LLM_KB_TOOLS_DEFAULTS.kb_max_uses;
+  uses = Math.min(2, Math.max(1, Math.round(uses)));
+  return {
+    kb_search_enabled: source.kb_search_enabled === true,
+    kb_max_uses: uses,
+  };
+}
+
+/** Process-local kb_search counters from GET llm.kb_stats (restart clears). */
+export function normalizeKbStats(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const n = (value) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+  };
+  return { ok: n(source.ok), empty: n(source.empty), fail: n(source.fail) };
+}
+
+/** PUT body for config.llm.tools — only the toggle; omit unused fields so deep-merge keeps kb_max_uses / search. */
+export function toolsPatch(form = {}, fallback = null) {
+  const base = normalizeTools(fallback);
+  const source = form && typeof form === 'object' ? form : {};
+  const enabled = source.kb_search_enabled === undefined
+    ? base.kb_search_enabled
+    : source.kb_search_enabled === true;
+  return { kb_search_enabled: enabled };
+}
+
+export function toolsMatches(patch, saved) {
+  const left = toolsPatch(patch, null);
+  const right = normalizeTools(saved);
+  return left.kb_search_enabled === right.kb_search_enabled;
+}
+
+/** Quiet one-liner: resolved uses + soak-ish counters. */
+export function kbToolsMetaLine(tools, stats) {
+  const t = normalizeTools(tools);
+  const s = normalizeKbStats(stats);
+  return `每轮最多 ${t.kb_max_uses} 次 · 命中 ${s.ok} · 空 ${s.empty} · 失败 ${s.fail}`;
+}
+
+
 export function memoryLayerLabelsSafe(legend) {
   const layers = memoryLayersLegend(legend);
   const joined = `${layers.short_ring} ${layers.episode} ${layers.profile} ${layers.note}`;
@@ -1781,6 +1846,10 @@ export function llmPatch(input) {
   if (source.memory && typeof source.memory === 'object') {
     patch.memory = memoryKnobsPatch(source.memory, source.memoryFallback || null);
   }
+  // tools 同理：只有显式带上才写入，避免旧保存路径抹掉后端默认；省略字段靠 deep-merge 保 search。
+  if (source.tools && typeof source.tools === 'object') {
+    patch.tools = toolsPatch(source.tools, source.toolsFallback || null);
+  }
   return patch;
 }
 
@@ -1802,6 +1871,7 @@ export function llmPatchMatches(patch, savedLlm) {
   if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
   if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
+  if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
   return true;
 }
 

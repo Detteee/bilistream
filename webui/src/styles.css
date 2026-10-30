@@ -7019,3 +7019,46 @@ html.light-theme .analytics {
   display: block;
   margin: calc(var(--sp-1) * -0.25) 0 var(--sp-1);
 }
+
+/* Knowledge-plane kb_search tool toggle (P1-a+b light; near knowledge knobs). */
+.notify-settings .notify-llm-kb-tools {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-2) 0;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+}
+
+.notify-settings #notify-llm-kb-search-help {
+  display: block;
+  margin: 0;
+  color: var(--muted);
+}
+
+.notify-settings .notify-llm-kb-tools-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+
+.notify-settings .notify-llm-kb-tools-max {
+  font-weight: 650;
+  color: var(--text-dim, var(--muted));
+}
+
+.notify-settings .notify-llm-kb-tools-meta .cluster-badge {
+  font-size: var(--fs-xs);
+  font-weight: 650;
+}
+
+.notify-settings .notify-llm-kb-tools-since {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
