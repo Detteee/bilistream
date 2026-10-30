@@ -1220,7 +1220,7 @@ function searchProviderRows(doc, providers, activeId, options = {}) {
     active.value = key;
     active.checked = key === activeId || (!activeId && providers[0] && searchProviderKey(providers[0]) === key);
     active.disabled = options.disabled === true || options.editing === true;
-    active.setAttribute('aria-label', '设为当前搜索源');
+    active.setAttribute('aria-label', '设为当前优先搜索源（其它已启用源作备用）');
     active.addEventListener('change', () => handlers.setSearchActive?.(key));
 
     const ready = searchProviderReady(provider);
@@ -1240,6 +1240,28 @@ function searchProviderRows(doc, providers, activeId, options = {}) {
     tag.className = 'cluster-badge notify-llm-provider-tag';
     tag.textContent = LLM_SEARCH_KIND_LABELS[provider.kind] || provider.kind;
     info.append(active, dot, name, tag);
+    // Role badge: radio = primary; other ready sources are failover standby.
+    const isActive = key === activeId || (!activeId && providers[0] && searchProviderKey(providers[0]) === key);
+    const role = doc.createElement('span');
+    role.className = 'cluster-badge notify-llm-search-role';
+    if (provider.enabled === false) {
+      role.textContent = '未启用';
+      role.dataset.role = 'off';
+    } else if (ready && isActive) {
+      role.textContent = '当前';
+      role.dataset.role = 'active';
+    } else if (ready) {
+      role.textContent = '备用';
+      role.dataset.role = 'standby';
+      role.title = '当前源失败时会再试这个';
+    } else if (searchKindNeedsKey(provider.kind) && !provider.key_set) {
+      role.textContent = '缺密钥';
+      role.dataset.role = 'no-key';
+    } else {
+      role.textContent = '未就绪';
+      role.dataset.role = 'not-ready';
+    }
+    info.append(role);
     if (searchKindNeedsKey(provider.kind) && !provider.key_set) {
       const muted = doc.createElement('span');
       muted.className = 'settings-help-text notify-llm-search-not-ready';
@@ -1326,9 +1348,13 @@ function searchProviderEditor(doc, provider, options = {}) {
   const url = textInput(doc, `notify-llm-search-provider-url-${key}`, 'notify-mono', provider.base_url, '留空用默认地址');
   url.inputMode = 'url';
   url.disabled = disabled;
+  const enabledHelp = doc.createElement('small');
+  enabledHelp.className = 'settings-help-text';
+  enabledHelp.textContent = '可同时启用多个；失败时按列表再试下一个就绪源。左侧单选只定「当前」优先源。';
   fields.append(
-    field(doc, kind.id, '搜索服务', kind, '免 Key：Bing / DuckDuckGo；其余需密钥。'),
+    field(doc, kind.id, '搜索服务', kind, '免 Key：Bing / DuckDuckGo；其余需密钥。切换类型后密钥栏会跟着开/关。'),
     enabledRow,
+    enabledHelp,
     field(doc, url.id, '搜索地址（可选）', url, '代理或自建镜像填这里，必须是 https。'),
   );
   editor.append(fields);
@@ -1346,30 +1372,48 @@ function searchProviderEditor(doc, provider, options = {}) {
   keyInput.placeholder = '留空使用已保存凭据';
   keyInput.autocomplete = 'new-password';
   keyInput.spellcheck = false;
-  keyInput.disabled = disabled || !searchKindNeedsKey(provider.kind);
   const keyHint = doc.createElement('small');
   keyHint.className = 'settings-help-text';
   keyHint.id = `notify-llm-search-provider-key-hint-${key}`;
   const staged = state.searchProviderKeys.get(key);
-  if (staged === null) keyHint.textContent = '保存后会清除已保存的密钥。';
-  else if (state.searchProviderKeys.has(key)) keyHint.textContent = '已输入新 Key（不会回显），保存搜索设置后生效。';
-  else if (provider.key_set) keyHint.textContent = '已配置：密钥只写不读，与中转提供商相同。留空 = 保留；重新输入 = 替换。';
-  else if (searchKindNeedsKey(provider.kind)) keyHint.textContent = '未配置密钥，此源未就绪。';
-  else keyHint.textContent = '此服务无需密钥。';
   keyField.append(keyLabel, keyInput, keyHint);
-  if ((provider.key_set || staged === null) && searchKindNeedsKey(provider.kind)) {
-    const clear = doc.createElement('button');
-    clear.type = 'button';
-    clear.id = `notify-llm-search-provider-clear-key-${key}`;
-    clear.className = 'btn-ghost compact-btn btn-danger';
-    clear.textContent = '清除已保存的密钥';
-    clear.disabled = disabled;
-    clear.addEventListener('click', () => {
+  // Keep a clear button node when a saved/cleared key exists; sync() toggles it with kind.
+  let clearBtn = null;
+  if (provider.key_set || staged === null) {
+    clearBtn = doc.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.id = `notify-llm-search-provider-clear-key-${key}`;
+    clearBtn.className = 'btn-ghost compact-btn btn-danger';
+    clearBtn.textContent = '清除已保存的密钥';
+    clearBtn.disabled = disabled;
+    clearBtn.addEventListener('click', () => {
       state.searchProviderKeys.set(key, null);
       handlers.refreshSearchProviders?.();
     });
-    keyField.append(clear);
+    keyField.append(clearBtn);
   }
+  const syncSearchKeyUi = () => {
+    const needsKey = searchKindNeedsKey(kind.value);
+    keyInput.disabled = disabled || !needsKey;
+    keyInput.placeholder = needsKey ? '留空使用已保存凭据' : '此服务无需密钥';
+    if (staged === null) keyHint.textContent = '保存后会清除已保存的密钥。';
+    else if (state.searchProviderKeys.has(key)) keyHint.textContent = '已输入新 Key（不会回显），保存搜索设置后生效。';
+    else if (provider.key_set) keyHint.textContent = '已配置：密钥只写不读，与中转提供商相同。留空 = 保留；重新输入 = 替换。';
+    else if (needsKey) keyHint.textContent = '未配置密钥，此源未就绪。';
+    else keyHint.textContent = '此服务无需密钥。';
+    if (clearBtn) clearBtn.hidden = disabled || !needsKey;
+  };
+  let previousKind = kind.value;
+  kind.addEventListener('change', () => {
+    const next = kind.value;
+    const prevLabel = LLM_SEARCH_KIND_LABELS[previousKind] || previousKind;
+    const nextLabel = LLM_SEARCH_KIND_LABELS[next] || next;
+    if (!name.value.trim() || name.value.trim() === prevLabel) name.value = nextLabel;
+    name.placeholder = nextLabel || '搜索源';
+    previousKind = next;
+    syncSearchKeyUi();
+  });
+  syncSearchKeyUi();
   editor.append(keyField);
   return editor;
 }

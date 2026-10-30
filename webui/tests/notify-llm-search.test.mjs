@@ -334,6 +334,100 @@ test('searchDirty 与 searchErrorMessage 的边界', () => {
   assert.equal(searchProviderPayload({ id: 's1', name: 'X', kind: 'bing', enabled: true }, undefined).kind, 'bing');
 });
 
+
+test('首次添加：切换搜索类型会即时开/关密钥栏', async () => {
+  await withPanel({ enabled: true, active_id: '', max_uses: 2, providers: [] }, async ({ doc, panel, els }) => {
+    assert.equal(els.searchProviderAdd.disabled, false);
+    els.searchProviderAdd.click();
+    assert.equal(panel.state.editingSearchProvider, '__new_search__');
+    const kind = doc.getElementById('notify-llm-search-provider-kind-__new_search__');
+    const keyInput = doc.getElementById('notify-llm-search-provider-key-__new_search__');
+    const keyHint = doc.getElementById('notify-llm-search-provider-key-hint-__new_search__');
+    const name = doc.getElementById('notify-llm-search-provider-name-__new_search__');
+    assert.ok(kind && keyInput && keyHint && name);
+    assert.equal(kind.value, 'bing');
+    assert.equal(keyInput.disabled, true, '默认 Bing 免 Key，密钥栏应禁用');
+    assert.match(keyHint.textContent, /无需密钥/);
+
+    kind.value = 'tavily';
+    kind.dispatch('change');
+    assert.equal(keyInput.disabled, false, '切到 Tavily 后应能输入 API Key');
+    assert.match(keyHint.textContent, /未配置密钥/);
+    assert.equal(name.value, 'Tavily', '名称仍是默认标签时应跟着类型走');
+
+    keyInput.value = 'tvly-test';
+    kind.value = 'bing';
+    kind.dispatch('change');
+    assert.equal(keyInput.disabled, true, '切回免 Key 源应再次禁用');
+    assert.match(keyHint.textContent, /无需密钥/);
+    assert.equal(name.value, 'Bing');
+
+    kind.value = 'brave';
+    kind.dispatch('change');
+    assert.equal(keyInput.disabled, false);
+    assert.equal(name.value, 'Brave');
+  });
+});
+
+test('多源启用：两个 enabled 源一并保存，单选只改 active_id', async () => {
+  const two = {
+    enabled: true,
+    active_id: 's1',
+    max_uses: 2,
+    providers: [
+      { id: 's1', name: 'Bing', kind: 'bing', base_url: '', enabled: true, key_set: false },
+      { id: 's2', name: 'Exa', kind: 'exa', base_url: '', enabled: false, key_set: true },
+    ],
+  };
+  await withPanel(two, async ({ doc, panel, els, calls }) => {
+    const card1 = doc.getElementById('notify-llm-search-provider-card-s1');
+    const card2 = doc.getElementById('notify-llm-search-provider-card-s2');
+    assert.match(card1.textContent, /当前/);
+    assert.match(card2.textContent, /未启用/);
+
+    // Enable s2 via editor → Apply → Save
+    doc.getElementById('notify-llm-search-provider-edit-s2').click();
+    const enabled = doc.getElementById('notify-llm-search-provider-enabled-s2');
+    assert.equal(enabled.checked, false);
+    enabled.checked = true;
+    doc.getElementById('notify-llm-search-provider-apply-s2').click();
+    assert.equal(panel.state.editingSearchProvider, null);
+    assert.equal(panel.state.searchProviderDraft.find(p => p.id === 's2').enabled, true);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s2').textContent, /备用/, '就绪且非当前 → 备用');
+
+    // Switch active to s2; s1 should remain enabled
+    doc.getElementById('notify-llm-search-active-s2').checked = true;
+    doc.getElementById('notify-llm-search-active-s2').dispatch('change');
+    await els.searchSave.click();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, LLM_SEARCH_PATH);
+    assert.equal(calls[0].body.active_id, 's2');
+    assert.equal(calls[0].body.providers.length, 2);
+    assert.equal(calls[0].body.providers[0].enabled, true, 's1 stays enabled');
+    assert.equal(calls[0].body.providers[1].enabled, true, 's2 enabled persists');
+    assert.equal(calls[0].body.providers[1].kind, 'exa');
+  });
+});
+
+test('编辑中不能再点添加；完成后再添加（非 bug，防并发草稿）', async () => {
+  await withPanel(EXA, async ({ doc, panel, els }) => {
+    els.searchProviderAdd.click();
+    assert.equal(panel.state.editingSearchProvider, '__new_search__');
+    assert.equal(els.searchProviderAdd.disabled, true, '编辑未完成时 Add 应禁用');
+    assert.equal(els.searchSave.disabled, true, '编辑未完成时 Save 应禁用');
+    doc.getElementById('notify-llm-search-provider-cancel-__new_search__').click();
+    assert.equal(panel.state.editingSearchProvider, null);
+    assert.equal(els.searchProviderAdd.disabled, false);
+  });
+});
+
+test('HTML 帮助说明多源备用与先完成再保存', async () => {
+  const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
+  assert.match(html, /可添加多个搜索源/);
+  assert.match(html, /再试下一个/);
+  assert.match(html, /先点「完成」/);
+});
+
 test('知识库：normalize / reject / scope 查询', () => {
   const docs = normalizeKnowledgeDocs([
     { id: 'd1', title: 'A', filename: 'a.md', bytes: 12, chunk_count: 1, scope: { all_assistant_groups: true }, scope_summary: '全部助手群' },
