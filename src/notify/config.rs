@@ -268,9 +268,9 @@ impl PeriodicExtract {
 
 /// Tiny tool-registry knobs (web tools stay under [`LlmSearch`]).
 ///
-/// `kb_search` is **default-off**: ops must flip the switch. Standard OperatorDocs
-/// inject does **not** depend on this. Reserved future ids (`meme_lookup`,
-/// `live_status`) are not knobs here — they are unmounted allowlist slots.
+/// `kb_search` / meme glossary / `meme_lookup` are **default-off**: ops must flip
+/// each switch. Standard OperatorDocs inject does **not** depend on kb. Reserved
+/// future id `live_status` is not a knob here — unmounted allowlist slot only.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct LlmTools {
@@ -278,6 +278,10 @@ pub struct LlmTools {
     pub kb_search_enabled: bool,
     /// How many `kb_search` calls one reply may spend. Zero means the default.
     pub kb_max_uses: u8,
+    /// Capped local MemeGlossary inject when the line looks like a meme ask.
+    pub meme_glossary_enabled: bool,
+    /// Mount `meme_lookup` (local → cnmeme when lookup is on; no third bool).
+    pub meme_lookup_enabled: bool,
 }
 
 impl LlmTools {
@@ -293,6 +297,8 @@ impl LlmTools {
         Self {
             kb_search_enabled: self.kb_search_enabled,
             kb_max_uses: self.kb_uses(),
+            meme_glossary_enabled: self.meme_glossary_enabled,
+            meme_lookup_enabled: self.meme_lookup_enabled,
         }
     }
 }
@@ -344,7 +350,7 @@ pub struct LlmConfig {
     /// group's chatter leaving the machine is the operator's call, not ours.
     #[serde(default)]
     pub search: LlmSearch,
-    /// Allowlisted tool knobs (`kb_search` default-off). Web search stays in `search`.
+    /// Allowlisted tool knobs (`kb_search` / meme knobs default-off). Web search stays in `search`.
     #[serde(default)]
     pub tools: LlmTools,
     /// The decision model: a small yes/no judge that reads an unaddressed line
@@ -1354,20 +1360,26 @@ mod tests {
         assert!(!llm.tools.kb_search_enabled);
         assert_eq!(llm.tools.kb_max_uses, 0);
         assert_eq!(llm.tools.kb_uses(), DEFAULT_KB_USES);
+        assert!(!llm.tools.meme_glossary_enabled);
+        assert!(!llm.tools.meme_lookup_enabled);
         let capped = LlmTools {
             kb_search_enabled: true,
             kb_max_uses: 9,
+            ..LlmTools::default()
         };
         assert_eq!(capped.kb_uses(), MAX_KB_USES);
         let zero = LlmTools {
             kb_search_enabled: false,
             kb_max_uses: 0,
+            ..LlmTools::default()
         };
         assert_eq!(zero.kb_uses(), DEFAULT_KB_USES);
         // Missing fields deserialize as default-off.
         let parsed: LlmConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(!parsed.tools.kb_search_enabled);
         assert_eq!(parsed.tools.kb_max_uses, 0);
+        assert!(!parsed.tools.meme_glossary_enabled);
+        assert!(!parsed.tools.meme_lookup_enabled);
     }
 
     #[test]

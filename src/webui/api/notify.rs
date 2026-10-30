@@ -203,8 +203,12 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "tools": {
             "kb_search_enabled": llm_config.tools.kb_search_enabled,
             "kb_max_uses": llm_config.tools.kb_uses(),
+            "meme_glossary_enabled": llm_config.tools.meme_glossary_enabled,
+            "meme_lookup_enabled": llm_config.tools.meme_lookup_enabled,
         },
         "kb_stats": crate::notify::llm::tools::kb_stats::view(),
+        "meme_stats": crate::notify::llm::tools::meme_stats::view(),
+        "memes": crate::notify::llm::meme::list_view(store),
         "knowledge": crate::notify::llm::knowledge::list_view(store),
         "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
@@ -2668,16 +2672,64 @@ mod tests {
     #[test]
     fn tools_kb_search_default_off_in_settings_view() {
         crate::notify::llm::tools::kb_stats::reset_for_tests();
+        crate::notify::llm::tools::meme_stats::reset_for_tests();
         let (_root, store) = temp_store();
         let view = settings_view_for_tests(&store).unwrap();
         assert_eq!(view["llm"]["tools"]["kb_search_enabled"], false);
         assert_eq!(view["llm"]["tools"]["kb_max_uses"], 1);
+        assert_eq!(view["llm"]["tools"]["meme_glossary_enabled"], false);
+        assert_eq!(view["llm"]["tools"]["meme_lookup_enabled"], false);
         assert_eq!(view["llm"]["kb_stats"]["ok"], 0);
         assert_eq!(view["llm"]["kb_stats"]["empty"], 0);
         assert_eq!(view["llm"]["kb_stats"]["fail"], 0);
+        assert_eq!(view["llm"]["meme_stats"]["ok"], 0);
+        assert_eq!(view["llm"]["meme_stats"]["empty"], 0);
+        assert_eq!(view["llm"]["meme_stats"]["fail"], 0);
+        assert!(view["llm"]["memes"].as_array().unwrap().is_empty());
         let text = view.to_string();
         assert!(!text.contains("api_key"));
-        assert!(!text.contains("meme_lookup"));
+        // Keys name meme_lookup_enabled; the tool is not offered by default.
+        assert!(text.contains("meme_lookup_enabled"));
+        assert_eq!(view["llm"]["tools"]["meme_lookup_enabled"], false);
+    }
+
+    #[test]
+    fn saving_meme_knobs_does_not_clear_search_or_llm_keys() {
+        let (_root, store) = temp_store();
+        let mut cfg = notify::config::NotifyConfig::default();
+        cfg.llm.search.enabled = true;
+        cfg.llm.search.max_uses = 2;
+        cfg.llm.search.active_id = "s1".into();
+        cfg.llm.search.providers = vec![notify::config::SearchProvider {
+            id: "s1".into(),
+            name: "Bing".into(),
+            kind: notify::config::SearchKind::Bing,
+            base_url: String::new(),
+            enabled: true,
+        }];
+        cfg.llm.model = "keep-me".into();
+        cfg.llm.tools.kb_search_enabled = true;
+        store::save_config(&store, &cfg, None).unwrap();
+        let (current, _) = store::load_config(&store).unwrap();
+        let parsed = updated_config(
+            &store,
+            &current,
+            &json!({
+                "llm": {
+                    "tools": {
+                        "meme_glossary_enabled": true,
+                        "meme_lookup_enabled": true
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(parsed.llm.tools.meme_glossary_enabled);
+        assert!(parsed.llm.tools.meme_lookup_enabled);
+        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive meme save");
+        assert!(parsed.llm.search.enabled, "search must survive meme save");
+        assert_eq!(parsed.llm.search.active_id, "s1");
+        assert_eq!(parsed.llm.model, "keep-me");
     }
 
     #[test]

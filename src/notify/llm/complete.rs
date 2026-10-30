@@ -215,8 +215,8 @@ pub async fn chat(
 ///
 /// The loop is bounded by [`TurnTools::max_steps`] (≤4) plus per-tool caps:
 /// web_search/read share `web_uses` (from `LlmSearch::uses`); read ≤1;
-/// kb_search uses `kb_uses`. When the budget is gone the next call is made
-/// without tools, so the model has to answer from what it has.
+/// kb_search uses `kb_uses`; meme_lookup ≤1. When the budget is gone the next
+/// call is made without tools, so the model has to answer from what it has.
 async fn talk(
     http: &reqwest::Client,
     url: &str,
@@ -229,6 +229,7 @@ async fn talk(
     let mut spent = 0u8;
     let mut web_spent = 0u8;
     let mut kb_spent = 0u8;
+    let mut meme_spent = 0u8;
     let mut extra: Vec<Value> = Vec::new();
     // A model that asks the same thing twice is looping, not learning: the
     // answer is already in the context, so say so instead of paying again.
@@ -238,7 +239,7 @@ async fn talk(
     let mut seen_urls: Vec<String> = Vec::new();
     let mut pages_read = 0u8;
     loop {
-        let offer = tools.is_some_and(|t| t.can_offer(spent, web_spent, kb_spent));
+        let offer = tools.is_some_and(|t| t.can_offer(spent, web_spent, kb_spent, meme_spent));
         let schemas: &[Value] = tools.map(|t| t.schemas.as_slice()).unwrap_or(&[]);
         let round = Round {
             messages,
@@ -255,7 +256,7 @@ async fn talk(
                 };
                 let mut asked = false;
                 for call in calls {
-                    if !tools.can_offer(spent, web_spent, kb_spent) {
+                    if !tools.can_offer(spent, web_spent, kb_spent, meme_spent) {
                         break;
                     }
                     // A repeated call still costs a round trip, so it consumes
@@ -333,6 +334,18 @@ async fn talk(
                                     "知识库查询次数用完了，用已经查到的内容回答。".to_string()
                                 }
                                 Some(kb) => tools::run_kb(kb, &call.arg),
+                            }
+                        }
+                        search::Tool::Meme => {
+                            meme_spent += 1;
+                            match tools.meme.as_ref() {
+                                None => tools::refuse_unknown(call.name()),
+                                Some(_) if meme_spent > tools.meme_uses => {
+                                    "查梗次数用完了，用已经查到的内容回答。".to_string()
+                                }
+                                Some(meme) => {
+                                    tools::run_meme(meme, http, &call.arg).await
+                                }
                             }
                         }
                     };

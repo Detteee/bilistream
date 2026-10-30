@@ -1543,6 +1543,165 @@ pub(crate) async fn delete_llm_knowledge(
     }
 }
 
+
+// ── MemeGlossary (independent plane ≠ knowledge / packs) ─────────────────
+
+#[derive(Deserialize)]
+pub(crate) struct MemeBody {
+    pub term: String,
+    pub meaning: String,
+    #[serde(default)]
+    pub how_to_reply: String,
+    /// `all` or comma-separated local_ids (same spirit as knowledge upload).
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn parse_meme_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "all" {
+        return crate::notify::llm::knowledge::Scope::all();
+    }
+    let ids: Vec<u32> = raw
+        .split(',')
+        .filter_map(|part| part.trim().parse().ok())
+        .collect();
+    if ids.is_empty() {
+        crate::notify::llm::knowledge::Scope::all()
+    } else {
+        crate::notify::llm::knowledge::Scope::local_ids(ids)
+    }
+}
+
+fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
+    let status = match &error {
+        crate::notify::llm::meme::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        crate::notify::llm::meme::Error::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let code = error.code();
+    if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND {
+        reply(
+            status,
+            Some(json!({"code": code, "field": "meme"})),
+            error.to_string(),
+        )
+    } else {
+        reply(status, None, error.to_string())
+    }
+}
+
+/// `GET /api/notify/llm/meme` — list glossary entries (no openid / secrets).
+pub(crate) async fn list_llm_meme() -> Response {
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::llm::meme::list(&store) {
+        Ok(entries) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "memes": entries.iter().map(crate::notify::llm::meme::meta_json).collect::<Vec<_>>(),
+            })),
+            "",
+        ),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+    }
+}
+
+/// `POST /api/notify/llm/meme` — create one glossary entry.
+pub(crate) async fn create_llm_meme(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<MemeBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let scope = parse_meme_scope(&body.scope);
+    match crate::notify::llm::meme::create(
+        &store,
+        &body.term,
+        &body.meaning,
+        &body.how_to_reply,
+        scope,
+        body.enabled,
+    ) {
+        Ok(entry) => reply(
+            StatusCode::OK,
+            Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
+            "",
+        ),
+        Err(error) => meme_error_reply(error),
+    }
+}
+
+/// `PUT /api/notify/llm/meme/{id}` — update one glossary entry.
+pub(crate) async fn update_llm_meme(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<MemeBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let scope = parse_meme_scope(&body.scope);
+    match crate::notify::llm::meme::update(
+        &store,
+        &id,
+        &body.term,
+        &body.meaning,
+        &body.how_to_reply,
+        scope,
+        body.enabled,
+    ) {
+        Ok(entry) => reply(
+            StatusCode::OK,
+            Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
+            "",
+        ),
+        Err(error) => meme_error_reply(error),
+    }
+}
+
+/// `DELETE /api/notify/llm/meme/{id}`.
+pub(crate) async fn delete_llm_meme(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match crate::notify::llm::meme::delete(&store, &id) {
+        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
+        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这条梗"),
+        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+    }
+}
+
 // ── Local knowledge packs ────────────────────────────────────────────────
 
 /// `GET /api/notify/llm/packs` — list local pack manifests (no file bodies).

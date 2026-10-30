@@ -21,6 +21,7 @@ pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod decide;
 pub(crate) mod knowledge;
+pub(crate) mod meme;
 pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod packs;
@@ -581,6 +582,13 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     } else {
         Vec::new()
     };
+    // MemeGlossary inject: local-only, gated by ask-like heuristic (Q3).
+    let meme_hits = if job.tools_cfg.meme_glossary_enabled {
+        meme::inject_hits(&job.store, &job.user_text, local_id)
+    } else {
+        Vec::new()
+    };
+    let meme_lines = meme::render_inject_lines(&meme_hits);
     let snapshot = snapshot().await;
     let context = prompt::Context {
         snapshot: snapshot.as_deref(),
@@ -588,6 +596,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         recalled: &recalled,
         member: member.as_deref(),
         knowledge: &knowledge,
+        memes: &meme_lines,
         room: &job.room,
         brief: job.brief.as_ref(),
         stickers: &job.stickers,

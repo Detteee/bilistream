@@ -211,6 +211,14 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/knowledge/{id}",
             delete(api::delete_llm_knowledge),
         )
+        .route(
+            "/notify/llm/meme",
+            get(api::list_llm_meme).post(api::create_llm_meme),
+        )
+        .route(
+            "/notify/llm/meme/{id}",
+            put(api::update_llm_meme).delete(api::delete_llm_meme),
+        )
         .route("/notify/llm/packs", get(api::list_llm_packs))
         .route("/notify/llm/packs/import", post(api::import_llm_pack))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))

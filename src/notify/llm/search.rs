@@ -65,14 +65,15 @@ fn remember(key: &str, hits: &[Hit], now: Instant) {
 
 /// Which tool the model called.
 ///
-/// `Kb` is the optional OperatorDocs tool; `Unknown` covers anything outside
-/// the allowlist (including reserved-but-unmounted ids like `meme_lookup`) so
+/// `Kb` is OperatorDocs; `Meme` is MemeGlossary; `Unknown` covers anything
+/// outside the allowlist (including reserved-but-unmounted `live_status`) so
 /// we can refuse without inventing an executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
     Search,
     Read,
     Kb,
+    Meme,
     Unknown,
 }
 
@@ -82,6 +83,7 @@ impl Tool {
             "web_search" => Self::Search,
             "read_page" => Self::Read,
             "kb_search" => Self::Kb,
+            "meme_lookup" => Self::Meme,
             _ => Self::Unknown,
         }
     }
@@ -91,6 +93,7 @@ impl Tool {
             Self::Search => "web_search",
             Self::Read => "read_page",
             Self::Kb => "kb_search",
+            Self::Meme => "meme_lookup",
             // Call::name overrides this with the raw id for Unknown.
             Self::Unknown => "unknown",
         }
@@ -98,7 +101,7 @@ impl Tool {
 
     fn field(self) -> Option<&'static str> {
         match self {
-            Self::Search | Self::Kb => Some("query"),
+            Self::Search | Self::Kb | Self::Meme => Some("query"),
             Self::Read => Some("url"),
             Self::Unknown => None,
         }
@@ -111,14 +114,14 @@ impl Tool {
 pub(crate) struct Call {
     pub id: String,
     pub tool: Tool,
-    /// The query for Search/Kb, the link for Read, or the raw name for Unknown.
+    /// The query for Search/Kb/Meme, the link for Read, or the raw name for Unknown.
     pub arg: String,
 }
 
 impl Call {
     /// Parse one tool call. Unknown names are kept so the turn can refuse them.
     /// Empty `web_search` / `read_page` args are still dropped (today's contract);
-    /// empty `kb_search` is kept so the executor can return a short refuse.
+    /// empty `kb_search` / `meme_lookup` are kept so the executor can return a short refuse.
     pub fn new(id: &str, name: &str, arguments: &serde_json::Value) -> Option<Self> {
         let tool = Tool::parse(name);
         if tool == Tool::Unknown {
@@ -164,13 +167,14 @@ impl Call {
         }
     }
 
-    /// Used to spot a model asking the same thing twice. Search/Kb are
+    /// Used to spot a model asking the same thing twice. Search/Kb/Meme are
     /// case-insensitive; a URL is not, so its exact spelling is the key.
     pub fn key(&self) -> String {
         match self.tool {
             Tool::Search => format!("search:{}", self.arg.to_lowercase()),
             Tool::Read => format!("read:{}", self.arg),
             Tool::Kb => format!("kb:{}", self.arg.to_lowercase()),
+            Tool::Meme => format!("meme:{}", self.arg.to_lowercase()),
             Tool::Unknown => format!("unknown:{}", self.arg),
         }
     }
