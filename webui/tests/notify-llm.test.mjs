@@ -40,6 +40,12 @@ const {
   modelsMeta,
   normalizeMemberProfiles,
   normalizeParticipation,
+  groupReasonsByLayer,
+  decisionStripRow,
+  resolveParticipationReasonId,
+  participationLayerLabel,
+  PARTICIPATION_LAYER_ORDER,
+  PARTICIPATION_REASON_ALIASES,
   normalizeStickers,
   notifyLlmUpdate,
   normalizeProvider,
@@ -99,8 +105,8 @@ const IDS = [
   'notify-llm-sticker-upload', 'notify-llm-sticker-name', 'notify-llm-sticker-tags',
   'notify-llm-sticker-file', 'notify-llm-sticker-add', 'notify-llm-sticker-error',
   'notify-llm-participation-groups', 'notify-llm-participation-count',
-  'notify-llm-participation-empty', 'notify-llm-participation-decisions',
-  'notify-llm-participation-error',
+  'notify-llm-participation-empty', 'notify-llm-participation-legend',
+  'notify-llm-participation-decisions', 'notify-llm-participation-error',
 ];
 
 class FakeElement {
@@ -748,6 +754,13 @@ test('接话状态渲染静音、指标与最近的决策', () => {
       continue_share: 0.5,
       judge_pass_rate: 2 / 3,
     }],
+    reasons: [
+      { reason: 'auto_off', reason_zh: '自动接话关闭', layer: 'hard' },
+      { reason: 'wake_miss', reason_zh: '未命中唤醒', layer: 'wake' },
+      { reason: 'budget_soon', reason_zh: '过于频繁', layer: 'rate' },
+      { reason: 'judge_no', reason_zh: '判定不接', layer: 'jev' },
+      { reason: 'sent', reason_zh: '已发送', layer: 'reply' },
+    ],
     decisions: [{
       local_id: 1,
       label: '甲群',
@@ -758,12 +771,18 @@ test('接话状态渲染静音、指标与最近的决策', () => {
       intent: 'asking_the_bot',
       outcome: 'sent',
       outcome_label: '已发送',
+      reason: 'sent',
+      reason_zh: '已发送',
+      layer: 'reply',
     }],
   };
   const normalized = normalizeParticipation(participation);
   assert.equal(normalized.available, true);
   assert.equal(normalized.groups[0].muted_until, 1200);
   assert.equal(normalized.decisions[0].probability, 800);
+  assert.equal(normalized.decisions[0].why, '已发送');
+  assert.equal(normalized.decisions[0].send_label, '已发');
+  assert.equal(normalized.layers.map(col => col.layer).join(','), 'hard,wake,rate,jev,reply');
 
   const data = notifyData({});
   data.llm = { participation };
@@ -776,8 +795,14 @@ test('接话状态渲染静音、指标与最近的决策', () => {
   assert.match(groups[0].textContent, /回复 2（20\.0\/百条）/);
   assert.equal(findByClass(els.participationGroups, 'notify-llm-participation-unmute').length, 1);
   assert.match(els.participationDecisions.textContent, /甲群/);
+  assert.match(els.participationDecisions.textContent, /已发/);
   assert.match(els.participationDecisions.textContent, /已发送/);
   assert.match(els.participationDecisions.textContent, /判定 80%/);
+  assert.match(els.participationLegend.textContent, /硬过滤/);
+  assert.match(els.participationLegend.textContent, /自动接话关闭/);
+  assert.match(els.participationLegend.textContent, /快判/);
+  const cols = findByClass(els.participationLegend, 'notify-llm-gate-col');
+  assert.deepEqual(cols.map(col => col.dataset.layer), ['hard', 'wake', 'rate', 'jev', 'reply']);
 });
 
 test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
@@ -1007,10 +1032,11 @@ test('自动接话是已接线的开关，文案讲清触发与节奏', async ()
   const auto = LLM_SWITCHES.find(item => item.key === 'auto');
   assert.ok(auto, '必须有自动接话这一项');
   assert.equal(auto.pending, undefined, '后端接线完成后不该再置灰');
-  // 人格卡可以是任何人，名字必须可配，所以文案不能写死「大肥鱼」。
-  assert.match(auto.help, /它的名字/, '要指向可配置的名字');
+  // NameHit 需 auto；@ / 引用仍可直接答。名字不能写死「大肥鱼」。
+  assert.match(auto.help, /名字/, '要提到名字命中');
   assert.doesNotMatch(auto.help, /大肥鱼/, '名字跟人格卡走，不能写死');
-  assert.match(auto.help, /引用/, '引用也是触发之一');
+  assert.match(auto.help, /@/, '@ 豁免自动接话');
+  assert.match(auto.help, /引用/, '引用也豁免');
   assert.match(auto.help, /四十五秒/, '节奏要写出来');
   assert.match(auto.help, /消息范围/, '要提醒群里得先放开消息范围');
 });
@@ -1036,7 +1062,8 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="notify-llm-aliases"/);
   assert.match(html, /id="notify-llm-aliases-count"/);
-  assert.match(html, /人格卡换了记得改这里/);
+  assert.match(html, /换卡记得改这里|人格卡换了记得改这里/);
+  assert.match(html, /关掉自动接话后名字命中也不再接/);
 });
 
 test('群助手三页签与底部保存条：工作区可切换，保存入口常驻', async () => {

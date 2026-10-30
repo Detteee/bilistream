@@ -109,7 +109,7 @@ export const LLM_SWITCHES = [
   {
     key: 'auto',
     label: '自动接话',
-    help: '不 @ 也能接一句：群里提到「它的名字」里配的任意一个名字，或者有人引用机器人说过的话。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员在群设置里放开机器人可读的消息范围，否则收不到群消息，这个开关就等于没开。',
+    help: '打开后才跑名字/话题/概率/判定接话；@ 与引用机器人原话仍可直接答。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员放开机器人可读消息范围，否则收不到群消息。',
   },
   {
     key: 'direct',
@@ -326,6 +326,7 @@ export const IDS = {
   participationGroups: 'notify-llm-participation-groups',
   participationCount: 'notify-llm-participation-count',
   participationEmpty: 'notify-llm-participation-empty',
+  participationLegend: 'notify-llm-participation-legend',
   participationDecisions: 'notify-llm-participation-decisions',
   participationError: 'notify-llm-participation-error',
   personaDefault: 'notify-llm-persona-default',
@@ -550,6 +551,139 @@ export function modelsMeta(provider) {
   return preset && sameModels(preset.models, p.models) ? '预设默认' : '已自定义';
 }
 
+
+/** Fail-closed ladder order = strip legend columns left→right. */
+export const PARTICIPATION_LAYER_ORDER = ['hard', 'wake', 'rate', 'jev', 'reply'];
+
+export const PARTICIPATION_LAYER_LABELS = {
+  hard: '硬过滤',
+  wake: '唤醒',
+  rate: '限流',
+  jev: '快判',
+  reply: '发送',
+};
+
+/** Legacy drop ids → current Reason ids (mirrors pipeline::Reason::from_id). */
+export const PARTICIPATION_REASON_ALIASES = {
+  disabled: 'auto_off',
+  already_answered: 'already_asked',
+  judge_error: 'judge_fail',
+  burst: 'judged_burst',
+  sticker: 'sticker_streak',
+  low_attention: 'attention_low',
+};
+
+export function resolveParticipationReasonId(id) {
+  const raw = String(id ?? '').trim();
+  if (!raw) return '';
+  return PARTICIPATION_REASON_ALIASES[raw] || raw;
+}
+
+export function participationLayerLabel(layer) {
+  const key = String(layer ?? '').trim();
+  return PARTICIPATION_LAYER_LABELS[key] || key || '—';
+}
+
+/** Group catalog rows by ladder layer; unknown layers append after reply. */
+export function groupReasonsByLayer(reasons) {
+  const rows = Array.isArray(reasons) ? reasons : [];
+  const buckets = Object.fromEntries(PARTICIPATION_LAYER_ORDER.map(id => [id, []]));
+  const extra = [];
+  for (const item of rows) {
+    const row = item && typeof item === 'object' ? item : {};
+    const reason = resolveParticipationReasonId(row.reason);
+    if (!reason) continue;
+    const layer = String(row.layer ?? '').trim();
+    const entry = {
+      reason,
+      reason_zh: String(row.reason_zh ?? reason),
+      layer: PARTICIPATION_LAYER_ORDER.includes(layer) ? layer : layer,
+    };
+    if (buckets[entry.layer]) buckets[entry.layer].push(entry);
+    else extra.push(entry);
+  }
+  const columns = PARTICIPATION_LAYER_ORDER.map(id => ({
+    layer: id,
+    label: PARTICIPATION_LAYER_LABELS[id],
+    reasons: buckets[id],
+  }));
+  if (extra.length) {
+    columns.push({ layer: 'other', label: '其他', reasons: extra });
+  }
+  return columns;
+}
+
+/**
+ * Map one decision row into observation-strip fields.
+ * why uses reason_zh only (same vocabulary as logs). Pending may lack reason.
+ */
+export function decisionStripRow(decision, catalog = []) {
+  const row = decision && typeof decision === 'object' ? decision : {};
+  const catalogList = Array.isArray(catalog) ? catalog : [];
+  const byId = new Map(
+    catalogList.map(item => {
+      const id = resolveParticipationReasonId(item?.reason);
+      return [id, item];
+    }).filter(([id]) => id),
+  );
+
+  let reason = row.reason == null || row.reason === '' ? null : resolveParticipationReasonId(row.reason);
+  let reasonZh = row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh);
+  let layer = row.layer == null || row.layer === '' ? null : String(row.layer);
+
+  // If API only sent a legacy id / outcome label, prefer catalog zh + layer.
+  if (reason && byId.has(reason)) {
+    const hit = byId.get(reason);
+    if (!reasonZh) reasonZh = String(hit.reason_zh ?? reason);
+    if (!layer) layer = String(hit.layer ?? '');
+  } else if (!reason && row.outcome && row.outcome !== 'pending' && row.outcome !== 'sent') {
+    // Older payloads used outcome = drop id.
+    const mapped = resolveParticipationReasonId(row.outcome);
+    if (byId.has(mapped)) {
+      reason = mapped;
+      const hit = byId.get(mapped);
+      reasonZh = reasonZh || String(hit.reason_zh ?? mapped);
+      layer = layer || String(hit.layer ?? '');
+    } else if (mapped) {
+      reason = mapped;
+    }
+  }
+
+  const outcome = String(row.outcome ?? '');
+  const pending = outcome === 'pending' || (outcome === '' && reason == null && !reasonZh);
+  const sent = outcome === 'sent' || reason === 'sent';
+  let sendLabel = '未发';
+  if (pending) sendLabel = '等待中';
+  else if (sent) sendLabel = '已发';
+
+  let judgeLabel = '—';
+  if (row.judged === true) judgeLabel = '判';
+  else if (pending && String(row.trigger ?? '') === 'judged') judgeLabel = '判中';
+  else if (row.judged === false && (outcome || reason)) judgeLabel = '未判';
+
+  return {
+    local_id: row.local_id,
+    label: String(row.label ?? ''),
+    at: row.at,
+    trigger: row.trigger ? String(row.trigger) : '',
+    judged: row.judged === true,
+    probability: row.probability === null || row.probability === undefined ? null : row.probability,
+    intent: row.intent ? String(row.intent) : '',
+    outcome,
+    outcome_label: String(row.outcome_label ?? ''),
+    reason,
+    reason_zh: reasonZh,
+    layer: layer || null,
+    pending,
+    sent,
+    trigger_label: null, // filled by renderer with PARTICIPATION_TRIGGERS
+    judge_label: judgeLabel,
+    send_label: sendLabel,
+    why: reasonZh || (pending ? '…' : '—'),
+    layer_label: participationLayerLabel(layer),
+  };
+}
+
 export function normalizeParticipation(value) {
   const raw = value && typeof value === 'object' ? value : {};
   const groups = (Array.isArray(raw.groups) ? raw.groups : []).flatMap(item => {
@@ -570,11 +704,22 @@ export function normalizeParticipation(value) {
       judge_pass_rate: Number(row.judge_pass_rate) || 0,
     }];
   });
+  const reasons = (Array.isArray(raw.reasons) ? raw.reasons : []).flatMap(item => {
+    const row = item && typeof item === 'object' ? item : {};
+    const reason = resolveParticipationReasonId(row.reason);
+    if (!reason) return [];
+    const layer = String(row.layer ?? '').trim();
+    return [{
+      reason,
+      reason_zh: String(row.reason_zh ?? reason),
+      layer: PARTICIPATION_LAYER_ORDER.includes(layer) ? layer : layer,
+    }];
+  });
   const decisions = (Array.isArray(raw.decisions) ? raw.decisions : []).flatMap(item => {
     const row = item && typeof item === 'object' ? item : {};
     const localId = intOr(row.local_id, null);
     if (localId === null) return [];
-    return [{
+    const base = {
       local_id: localId,
       label: String(row.label ?? ''),
       at: intOr(row.at, 0),
@@ -584,9 +729,20 @@ export function normalizeParticipation(value) {
       intent: row.intent ? String(row.intent) : '',
       outcome: String(row.outcome ?? ''),
       outcome_label: String(row.outcome_label ?? row.outcome ?? ''),
-    }];
+      reason: row.reason == null || row.reason === '' ? null : resolveParticipationReasonId(row.reason),
+      reason_zh: row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh),
+      layer: row.layer == null || row.layer === '' ? null : String(row.layer),
+    };
+    return [decisionStripRow(base, reasons)];
   });
-  return { available: raw.available === true, now: intOr(raw.now, 0), groups, decisions };
+  return {
+    available: raw.available === true,
+    now: intOr(raw.now, 0),
+    groups,
+    decisions,
+    reasons,
+    layers: groupReasonsByLayer(reasons),
+  };
 }
 
 export function normalizeMemory(memory) {

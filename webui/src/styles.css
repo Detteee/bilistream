@@ -6760,3 +6760,72 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-decision-probability {
   color: var(--muted);
 }
+
+
+.notify-settings .notify-llm-gate-legend {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--sp-2);
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 8px);
+  background: var(--surface-2, var(--panel, transparent));
+}
+.notify-settings .notify-llm-gate-col {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.notify-settings .notify-llm-gate-col-title {
+  font-size: var(--fs-xs);
+  color: var(--text);
+}
+.notify-settings .notify-llm-gate-reasons {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+}
+.notify-settings .notify-llm-gate-reason {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-gate-reason.is-empty {
+  opacity: 0.5;
+}
+.notify-settings .notify-llm-decisions-legend {
+  margin: var(--sp-1) 0 0;
+  color: var(--muted);
+}
+.notify-settings .notify-llm-decision-why {
+  font-weight: 600;
+  color: var(--text);
+}
+.notify-settings .notify-llm-decision-layer {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-decision[data-layer="hard"] .notify-llm-decision-why,
+.notify-settings .notify-llm-decision[data-layer="wake"] .notify-llm-decision-why,
+.notify-settings .notify-llm-decision[data-layer="rate"] .notify-llm-decision-why,
+.notify-settings .notify-llm-decision[data-layer="jev"] .notify-llm-decision-why {
+  color: var(--warn, var(--text));
+}
+.notify-settings .notify-llm-decision[data-sent="1"] .notify-llm-decision-why {
+  color: var(--ok, var(--text));
+}
+.notify-settings .notify-llm-decision[data-pending="1"] .notify-llm-decision-why {
+  color: var(--muted);
+}
+.notify-settings .notify-llm-gate-col[data-layer="hard"],
+.notify-settings .notify-llm-decision[data-layer="hard"] .notify-llm-decision-layer {
+  border-top-color: var(--line);
+}
+@media (max-width: 720px) {
+  .notify-settings .notify-llm-gate-legend {
+    grid-template-columns: 1fr;
+  }
+}

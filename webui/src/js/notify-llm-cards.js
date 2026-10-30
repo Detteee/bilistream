@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -754,69 +754,139 @@ const PARTICIPATION_TRIGGERS = {
   mention: '@', reply: '引用', name: '名字', topic: '话题', chance: '概率', continue: '接着聊', judged: '判定',
 };
 
+function renderParticipationLegend(doc, els, layers) {
+  if (!els?.participationLegend) return;
+  const columns = Array.isArray(layers) && layers.length
+    ? layers
+    : groupReasonsByLayer([]);
+  els.participationLegend.replaceChildren(...columns.filter(col => PARTICIPATION_LAYER_ORDER.includes(col.layer)).map(col => {
+    const column = doc.createElement('div');
+    column.className = 'notify-llm-gate-col';
+    column.setAttribute('role', 'listitem');
+    column.dataset.layer = col.layer;
+    const title = doc.createElement('strong');
+    title.className = 'notify-llm-gate-col-title';
+    title.textContent = col.label || participationLayerLabel(col.layer);
+    const list = doc.createElement('ul');
+    list.className = 'notify-llm-gate-reasons';
+    const reasons = Array.isArray(col.reasons) ? col.reasons : [];
+    if (reasons.length === 0) {
+      const empty = doc.createElement('li');
+      empty.className = 'notify-llm-gate-reason is-empty';
+      empty.textContent = '—';
+      list.append(empty);
+    } else {
+      for (const item of reasons) {
+        const li = doc.createElement('li');
+        li.className = 'notify-llm-gate-reason';
+        li.dataset.reason = item.reason;
+        li.textContent = item.reason_zh || item.reason;
+        list.append(li);
+      }
+    }
+    column.append(title, list);
+    return column;
+  }));
+}
+
 function renderParticipationInto(doc, els, participation, options = {}) {
-  if (!els?.participationGroups) return;
+  if (!els?.participationGroups && !els?.participationDecisions && !els?.participationLegend) return;
   const view = participation && typeof participation === 'object' ? participation : {};
   const groups = Array.isArray(view.groups) ? view.groups : [];
   const decisions = Array.isArray(view.decisions) ? view.decisions : [];
+  const reasons = Array.isArray(view.reasons) ? view.reasons : [];
+  const layers = Array.isArray(view.layers) && view.layers.length
+    ? view.layers
+    : groupReasonsByLayer(reasons);
   const now = Number.isInteger(view.now) ? view.now : Math.floor(Date.now() / 1000);
   setText(els.participationCount, `${groups.length} 个群 · ${decisions.length} 条决策`);
 
-  els.participationGroups.replaceChildren(...groups.map(group => {
-    const row = doc.createElement('div');
-    row.className = 'notify-llm-participation-group';
-    row.dataset.localId = String(group.local_id);
+  renderParticipationLegend(doc, els, layers);
 
-    const head = doc.createElement('div');
-    head.className = 'notify-llm-participation-head';
-    const label = doc.createElement('strong');
-    label.textContent = group.label || `群 ${group.local_id}`;
-    const muted = group.muted_until > now;
-    const state = doc.createElement('span');
-    state.className = muted ? 'cluster-badge is-active' : 'cluster-badge';
-    state.textContent = muted ? `静音到 ${formatUtc8(group.muted_until)}` : '未静音';
-    head.append(label, state);
-    if (muted) {
-      const resume = doc.createElement('button');
-      resume.type = 'button';
-      resume.className = 'btn-ghost compact-btn notify-llm-participation-unmute';
-      resume.textContent = '恢复';
-      resume.disabled = options.disabled === true;
-      resume.addEventListener('click', () => options.handlers?.unmuteGroup?.(group.local_id));
-      head.append(resume);
-    }
+  if (els.participationGroups) {
+    els.participationGroups.replaceChildren(...groups.map(group => {
+      const row = doc.createElement('div');
+      row.className = 'notify-llm-participation-group';
+      row.dataset.localId = String(group.local_id);
 
-    const metrics = doc.createElement('div');
-    metrics.className = 'notify-llm-participation-metrics';
-    const judgedRate = group.judged === 0 ? 0 : group.judged_passed / group.judged;
-    metrics.textContent = `${group.messages} 条消息 · 回复 ${group.replies}（${Number(group.replies_per_100 || 0).toFixed(1)}/百条）`
-      + ` · Continue ${Math.round(Number(group.continue_share || 0) * 100)}%`
-      + ` · 判定 ${group.judged_passed}/${group.judged}（${Math.round(judgedRate * 100)}%）`;
-    row.append(head, metrics);
-    return row;
-  }));
+      const head = doc.createElement('div');
+      head.className = 'notify-llm-participation-head';
+      const label = doc.createElement('strong');
+      label.textContent = group.label || `群 ${group.local_id}`;
+      const muted = group.muted_until > now;
+      const state = doc.createElement('span');
+      state.className = muted ? 'cluster-badge is-active' : 'cluster-badge';
+      state.textContent = muted ? `静音到 ${formatUtc8(group.muted_until)}` : '未静音';
+      head.append(label, state);
+      if (muted) {
+        const resume = doc.createElement('button');
+        resume.type = 'button';
+        resume.className = 'btn-ghost compact-btn notify-llm-participation-unmute';
+        resume.textContent = '恢复';
+        resume.disabled = options.disabled === true;
+        resume.addEventListener('click', () => options.handlers?.unmuteGroup?.(group.local_id));
+        head.append(resume);
+      }
 
-  if (els.participationEmpty) els.participationEmpty.hidden = groups.length > 0;
+      const metrics = doc.createElement('div');
+      metrics.className = 'notify-llm-participation-metrics';
+      const judgedRate = group.judged === 0 ? 0 : group.judged_passed / group.judged;
+      metrics.textContent = `${group.messages} 条消息 · 回复 ${group.replies}（${Number(group.replies_per_100 || 0).toFixed(1)}/百条）`
+        + ` · Continue ${Math.round(Number(group.continue_share || 0) * 100)}%`
+        + ` · 判定 ${group.judged_passed}/${group.judged}（${Math.round(judgedRate * 100)}%）`;
+      row.append(head, metrics);
+      return row;
+    }));
+  }
+
+  if (els.participationEmpty) els.participationEmpty.hidden = groups.length > 0 || decisions.length > 0;
   if (els.participationDecisions) {
     els.participationDecisions.replaceChildren(...decisions.map(item => {
+      const strip = item.why != null
+        ? item
+        : decisionStripRow(item, reasons);
       const row = doc.createElement('li');
       row.className = 'notify-llm-decision';
+      if (strip.layer) row.dataset.layer = strip.layer;
+      if (strip.reason) row.dataset.reason = strip.reason;
+      if (strip.pending) row.dataset.pending = '1';
+      if (strip.sent) row.dataset.sent = '1';
+
       const time = doc.createElement('time');
-      time.textContent = formatUtc8(item.at);
+      time.textContent = formatUtc8(strip.at);
+
       const who = doc.createElement('span');
       who.className = 'notify-llm-decision-group';
-      who.textContent = item.label || `群 ${item.local_id}`;
+      who.textContent = strip.label || `群 ${strip.local_id}`;
+
       const trigger = doc.createElement('span');
-      trigger.className = 'cluster-badge';
-      trigger.textContent = PARTICIPATION_TRIGGERS[item.trigger] || item.trigger || '—';
-      const outcome = doc.createElement('span');
-      outcome.className = item.outcome === 'sent' ? 'cluster-badge is-active' : 'cluster-badge';
-      outcome.textContent = item.outcome_label || item.outcome;
-      row.append(time, who, trigger, outcome);
-      if (Number.isInteger(item.probability)) {
+      trigger.className = 'cluster-badge notify-llm-decision-trigger';
+      trigger.textContent = PARTICIPATION_TRIGGERS[strip.trigger] || strip.trigger || '—';
+
+      const judge = doc.createElement('span');
+      judge.className = 'cluster-badge notify-llm-decision-judge';
+      judge.textContent = strip.judge_label || '—';
+
+      const send = doc.createElement('span');
+      send.className = strip.sent
+        ? 'cluster-badge is-active notify-llm-decision-send'
+        : 'cluster-badge notify-llm-decision-send';
+      send.textContent = strip.send_label || '未发';
+
+      const why = doc.createElement('span');
+      why.className = 'notify-llm-decision-why';
+      why.textContent = strip.why || '—';
+
+      const layer = doc.createElement('span');
+      layer.className = 'notify-llm-decision-layer';
+      layer.textContent = strip.layer ? participationLayerLabel(strip.layer) : '';
+      layer.hidden = !strip.layer;
+
+      row.append(time, who, trigger, judge, send, why, layer);
+      if (Number.isInteger(strip.probability)) {
         const probability = doc.createElement('span');
         probability.className = 'notify-llm-decision-probability';
-        probability.textContent = `判定 ${Math.round(item.probability / 10)}%`;
+        probability.textContent = `判定 ${Math.round(strip.probability / 10)}%`;
         row.append(probability);
       }
       return row;

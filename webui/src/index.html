@@ -2944,6 +2944,22 @@
                   <p class="settings-help-text">同一个群里、私聊里看到的是同一句：这句话只为一条通知生成一次。它可能会为此查一次网。关掉就只发通知本身。</p>
                   <p class="settings-help-text">赶上就拼在同一条通知里，赶不上就先发通知、评论过一会儿单独补一条。0 表示通知从不等待。</p>
                 </section>
+
+                <section class="notify-section" aria-labelledby="notify-llm-participation-title" id="notify-llm-participation">
+                  <h3 class="subsection-title" id="notify-llm-participation-title">
+                    <span>接话闸门</span>
+                    <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
+                  </h3>
+                  <p class="settings-help-text" id="notify-llm-participation-help">消息按左→右过闸：硬过滤 → 唤醒 → 限流 → 快判 → 发送。观察条的「为什么」与日志共用同一套中文原因；静音到期会自动恢复，也可点「恢复」立即解除。</p>
+                  <div class="notify-llm-gate-legend" id="notify-llm-participation-legend" role="list" aria-label="接话闸门图例"></div>
+                  <div class="notify-llm-participation-groups" id="notify-llm-participation-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-participation-empty">还没有接话记录。群助手收到消息并做出决定后，这里会出现每群的数字与最近决策。</p>
+                  <h4 class="subsection-title notify-llm-decisions-title" id="notify-llm-decisions-title">最近决策</h4>
+                  <p class="settings-help-text notify-llm-decisions-legend" id="notify-llm-decisions-legend">触发 → 判? → 发/没发 → 为什么</p>
+                  <ol class="notify-llm-decisions" id="notify-llm-participation-decisions"></ol>
+                  <small class="settings-help-text is-invalid" id="notify-llm-participation-error" role="alert" hidden></small>
+                </section>
+
               </div>
 
               <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" role="tabpanel" aria-labelledby="notify-llm-tab-persona" tabindex="0" hidden>
@@ -3011,7 +3027,7 @@
                   <div class="control-group">
                     <label for="notify-llm-aliases">群里怎么叫它</label>
                     <textarea id="notify-llm-aliases" rows="3" spellcheck="false" aria-describedby="notify-llm-aliases-help"></textarea>
-                    <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。自动接话时，群里提到其中任意一个就算在叫它；名字跟人格卡走，人格卡换了记得改这里。留空则不按名字接话，只认 @ 和引用。</small>
+                    <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。打开「自动接话」时，群里提到其中任意一个就算在叫它；关掉自动接话后名字命中也不再接，只认 @ 和引用。名字跟人格卡走，换卡记得改这里。</small>
                   </div>
                 </section>
 
@@ -3028,19 +3044,6 @@
                     <button type="button" class="btn-ghost compact-btn" id="notify-llm-memory-clear">清空全部</button>
                     <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
                   </div>
-                </section>
-
-                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-participation-title">
-                  <h3 class="subsection-title" id="notify-llm-participation-title">
-                    <span>接话状态</span>
-                    <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
-                  </h3>
-                  <p class="settings-help-text">每群的静音截止、回复/百条、Continue 占比与判定通过率；最近 20 条决策会显示判定结果和预算原因。静音到期自动恢复，也可以点「恢复」立即解除。</p>
-                  <div class="notify-llm-participation-groups" id="notify-llm-participation-groups"></div>
-                  <p class="settings-help-text notify-watch-empty" id="notify-llm-participation-empty">还没有接话记录。群助手收到消息并做出决定后，这里会出现每群的数字。</p>
-                  <h4 class="subsection-title notify-llm-decisions-title">最近决策</h4>
-                  <ol class="notify-llm-decisions" id="notify-llm-participation-decisions"></ol>
-                  <small class="settings-help-text is-invalid" id="notify-llm-participation-error" role="alert" hidden></small>
                 </section>
 
                 <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
