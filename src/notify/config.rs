@@ -266,6 +266,37 @@ impl PeriodicExtract {
     }
 }
 
+/// Tiny tool-registry knobs (web tools stay under [`LlmSearch`]).
+///
+/// `kb_search` is **default-off**: ops must flip the switch. Standard OperatorDocs
+/// inject does **not** depend on this. Reserved future ids (`meme_lookup`,
+/// `live_status`) are not knobs here — they are unmounted allowlist slots.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LlmTools {
+    /// Offer the agentic `kb_search` tool (OperatorDocs FTS only).
+    pub kb_search_enabled: bool,
+    /// How many `kb_search` calls one reply may spend. Zero means the default.
+    pub kb_max_uses: u8,
+}
+
+impl LlmTools {
+    /// Resolved kb budget: 0 → default 1; hard cap 2.
+    pub fn kb_uses(&self) -> u8 {
+        match self.kb_max_uses {
+            0 => DEFAULT_KB_USES,
+            other => other.min(MAX_KB_USES),
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        Self {
+            kb_search_enabled: self.kb_search_enabled,
+            kb_max_uses: self.kb_uses(),
+        }
+    }
+}
+
 /// 群助手 (design §llm). Every switch is here so one record decides what the
 /// helper may do; `enabled` is the master switch and defaults off.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -313,6 +344,9 @@ pub struct LlmConfig {
     /// group's chatter leaving the machine is the operator's call, not ours.
     #[serde(default)]
     pub search: LlmSearch,
+    /// Allowlisted tool knobs (`kb_search` default-off). Web search stays in `search`.
+    #[serde(default)]
+    pub tools: LlmTools,
     /// The decision model: a small yes/no judge that reads an unaddressed line
     /// with the room's last few turns and says whether the bot should answer.
     /// Separate from the reply providers because it returns a probability, not
@@ -354,6 +388,7 @@ impl Default for LlmConfig {
             aliases: default_aliases(),
             providers: Vec::new(),
             search: LlmSearch::default(),
+            tools: LlmTools::default(),
             wake: Wake::default(),
             memory: LlmMemory::default(),
             post_bot_judge_secs: default_post_bot_judge_secs(),
@@ -599,6 +634,12 @@ pub const MAX_DECIDE_PER_HOUR: u32 = 600;
 /// cost, not about politeness.
 pub const MAX_SEARCH_USES: u8 = 3;
 pub const DEFAULT_SEARCH_USES: u8 = 2;
+/// Agentic kb_search uses per reply (0 in config → this).
+pub const DEFAULT_KB_USES: u8 = 1;
+/// Hard cap on kb_search uses per reply.
+pub const MAX_KB_USES: u8 = 2;
+/// Single-reply total tool steps (web + read + kb).
+pub const MAX_TOOL_STEPS: u8 = 4;
 pub const MAX_WAKE_PERMILLE: u16 = 200;
 pub const MAX_WAKE_KEYWORDS: usize = 12;
 pub const WAKE_KEYWORD_MAX_CHARS: usize = 16;
@@ -988,6 +1029,11 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if llm.search.active_id.trim().chars().count() > 16 {
         return Err("搜索 active_id 应为 1–16 字".to_string());
     }
+    // kb_max_uses is sanitized on read (0→1, cap 2); no extra panel error needed
+    // beyond the bool+u8 shape. Reject absurd raw values that survive serde.
+    if llm.tools.kb_max_uses > 8 {
+        return Err("知识库工具次数过多".to_string());
+    }
     if llm.pins.len() > LLM_MAX_PINS {
         return Err(format!("置顶最多 {LLM_MAX_PINS} 条"));
     }
@@ -1300,6 +1346,28 @@ mod tests {
         assert_eq!(llm.post_bot_judge_secs, 120);
         assert_eq!(llm.post_bot_judge_secs(), 120);
         assert!(validate_llm(&llm).is_ok());
+    }
+
+    #[test]
+    fn tools_kb_search_default_off_and_uses_sanitize() {
+        let llm = LlmConfig::default();
+        assert!(!llm.tools.kb_search_enabled);
+        assert_eq!(llm.tools.kb_max_uses, 0);
+        assert_eq!(llm.tools.kb_uses(), DEFAULT_KB_USES);
+        let capped = LlmTools {
+            kb_search_enabled: true,
+            kb_max_uses: 9,
+        };
+        assert_eq!(capped.kb_uses(), MAX_KB_USES);
+        let zero = LlmTools {
+            kb_search_enabled: false,
+            kb_max_uses: 0,
+        };
+        assert_eq!(zero.kb_uses(), DEFAULT_KB_USES);
+        // Missing fields deserialize as default-off.
+        let parsed: LlmConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(!parsed.tools.kb_search_enabled);
+        assert_eq!(parsed.tools.kb_max_uses, 0);
     }
 
     #[test]

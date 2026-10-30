@@ -64,18 +64,25 @@ fn remember(key: &str, hits: &[Hit], now: Instant) {
 }
 
 /// Which tool the model called.
+///
+/// `Kb` is the optional OperatorDocs tool; `Unknown` covers anything outside
+/// the allowlist (including reserved-but-unmounted ids like `meme_lookup`) so
+/// we can refuse without inventing an executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
     Search,
     Read,
+    Kb,
+    Unknown,
 }
 
 impl Tool {
-    fn from_name(name: &str) -> Option<Self> {
+    fn parse(name: &str) -> Self {
         match name {
-            "web_search" => Some(Self::Search),
-            "read_page" => Some(Self::Read),
-            _ => None,
+            "web_search" => Self::Search,
+            "read_page" => Self::Read,
+            "kb_search" => Self::Kb,
+            _ => Self::Unknown,
         }
     }
 
@@ -83,13 +90,17 @@ impl Tool {
         match self {
             Self::Search => "web_search",
             Self::Read => "read_page",
+            Self::Kb => "kb_search",
+            // Call::name overrides this with the raw id for Unknown.
+            Self::Unknown => "unknown",
         }
     }
 
-    fn field(self) -> &'static str {
+    fn field(self) -> Option<&'static str> {
         match self {
-            Self::Search => "query",
-            Self::Read => "url",
+            Self::Search | Self::Kb => Some("query"),
+            Self::Read => Some("url"),
+            Self::Unknown => None,
         }
     }
 }
@@ -100,22 +111,30 @@ impl Tool {
 pub(crate) struct Call {
     pub id: String,
     pub tool: Tool,
-    /// The query for [`Tool::Search`], the link for [`Tool::Read`].
+    /// The query for Search/Kb, the link for Read, or the raw name for Unknown.
     pub arg: String,
 }
 
 impl Call {
-    /// Read the one argument out of whatever shape the dialect used: a JSON
-    /// object, a JSON string holding one, or a nested value. A call without a
-    /// usable argument is dropped rather than run as an empty request.
+    /// Parse one tool call. Unknown names are kept so the turn can refuse them.
+    /// Empty `web_search` / `read_page` args are still dropped (today's contract);
+    /// empty `kb_search` is kept so the executor can return a short refuse.
     pub fn new(id: &str, name: &str, arguments: &serde_json::Value) -> Option<Self> {
-        let tool = Tool::from_name(name)?;
+        let tool = Tool::parse(name);
+        if tool == Tool::Unknown {
+            return Some(Self {
+                id: id.to_string(),
+                tool,
+                arg: name.to_string(),
+            });
+        }
         let value: serde_json::Value = match arguments {
             serde_json::Value::String(text) => serde_json::from_str(text).ok()?,
             other => other.clone(),
         };
-        let arg = value[tool.field()].as_str()?.trim().to_string();
-        if arg.is_empty() {
+        let field = tool.field()?;
+        let arg = value[field].as_str().unwrap_or("").trim().to_string();
+        if arg.is_empty() && matches!(tool, Tool::Search | Tool::Read) {
             return None;
         }
         Some(Self {
@@ -125,26 +144,34 @@ impl Call {
         })
     }
 
-    pub fn name(&self) -> &'static str {
-        self.tool.name()
+    pub fn name(&self) -> &str {
+        match self.tool {
+            Tool::Unknown => self.arg.as_str(),
+            other => other.name(),
+        }
     }
 
     /// The arguments as the dialect wants them on the way back: a JSON string
     /// for Chat Completions / Responses, an object for Anthropic.
     pub fn arguments(&self) -> String {
-        json!({ self.tool.field(): self.arg }).to_string()
+        self.arguments_value().to_string()
     }
 
     pub fn arguments_value(&self) -> serde_json::Value {
-        json!({ self.tool.field(): self.arg })
+        match self.tool.field() {
+            Some(field) => json!({ field: self.arg }),
+            None => json!({}),
+        }
     }
 
-    /// Used to spot a model asking the same thing twice. Search is
+    /// Used to spot a model asking the same thing twice. Search/Kb are
     /// case-insensitive; a URL is not, so its exact spelling is the key.
     pub fn key(&self) -> String {
         match self.tool {
             Tool::Search => format!("search:{}", self.arg.to_lowercase()),
             Tool::Read => format!("read:{}", self.arg),
+            Tool::Kb => format!("kb:{}", self.arg.to_lowercase()),
+            Tool::Unknown => format!("unknown:{}", self.arg),
         }
     }
 }
@@ -224,6 +251,7 @@ pub(crate) struct ReadyProvider {
 
 /// A configured search router. Built from the panel's provider list; keys are
 /// only ever held here, in zeroizing strings.
+#[derive(Clone)]
 pub(crate) struct Search {
     /// Failover order: primary first, then at most the next ready provider
     /// after it in list order (no wrap).

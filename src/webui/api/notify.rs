@@ -200,6 +200,11 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
         "search": llm_api::search_view(&llm_config.search, &search_keys),
+        "tools": {
+            "kb_search_enabled": llm_config.tools.kb_search_enabled,
+            "kb_max_uses": llm_config.tools.kb_uses(),
+        },
+        "kb_stats": crate::notify::llm::tools::kb_stats::view(),
         "knowledge": crate::notify::llm::knowledge::list_view(store),
         "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
@@ -2616,10 +2621,16 @@ mod tests {
         assert_eq!(stats["by_reason"]["timeout"], 0);
         assert!(stats["since_boot_unix"].as_u64().is_some());
         let text = view.to_string();
-        assert!(!text.contains(openid), "openid must not appear in settings view");
+        assert!(
+            !text.contains(openid),
+            "openid must not appear in settings view"
+        );
         assert!(!text.contains("api_key"));
         // knobs still default-off
-        assert_eq!(view["llm"]["memory_knobs"]["window_summary"]["enabled"], false);
+        assert_eq!(
+            view["llm"]["memory_knobs"]["window_summary"]["enabled"],
+            false
+        );
     }
 
     #[test]
@@ -2652,5 +2663,58 @@ mod tests {
         );
         assert_eq!(parsed.llm.memory.window_summary.summary_provider_id, "p1");
         assert!(parsed.llm.memory.window_summary.enabled);
+    }
+
+    #[test]
+    fn tools_kb_search_default_off_in_settings_view() {
+        crate::notify::llm::tools::kb_stats::reset_for_tests();
+        let (_root, store) = temp_store();
+        let view = settings_view_for_tests(&store).unwrap();
+        assert_eq!(view["llm"]["tools"]["kb_search_enabled"], false);
+        assert_eq!(view["llm"]["tools"]["kb_max_uses"], 1);
+        assert_eq!(view["llm"]["kb_stats"]["ok"], 0);
+        assert_eq!(view["llm"]["kb_stats"]["empty"], 0);
+        assert_eq!(view["llm"]["kb_stats"]["fail"], 0);
+        let text = view.to_string();
+        assert!(!text.contains("api_key"));
+        assert!(!text.contains("meme_lookup"));
+    }
+
+    #[test]
+    fn saving_tools_kb_knobs_does_not_clear_search_or_llm_shape() {
+        let (_root, store) = temp_store();
+        let mut cfg = notify::config::NotifyConfig::default();
+        cfg.llm.search.enabled = true;
+        cfg.llm.search.max_uses = 2;
+        cfg.llm.search.active_id = "s1".into();
+        cfg.llm.search.providers = vec![notify::config::SearchProvider {
+            id: "s1".into(),
+            name: "Bing".into(),
+            kind: notify::config::SearchKind::Bing,
+            base_url: String::new(),
+            enabled: true,
+        }];
+        cfg.llm.model = "keep-me".into();
+        store::save_config(&store, &cfg, None).unwrap();
+        let (current, _) = store::load_config(&store).unwrap();
+        let parsed = updated_config(
+            &store,
+            &current,
+            &json!({
+                "llm": {
+                    "tools": {
+                        "kb_search_enabled": true,
+                        "kb_max_uses": 2
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert!(parsed.llm.tools.kb_search_enabled);
+        assert_eq!(parsed.llm.tools.kb_max_uses, 2);
+        assert!(parsed.llm.search.enabled, "search must survive tools save");
+        assert_eq!(parsed.llm.search.active_id, "s1");
+        assert_eq!(parsed.llm.search.providers.len(), 1);
+        assert_eq!(parsed.llm.model, "keep-me");
     }
 }

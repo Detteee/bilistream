@@ -124,8 +124,10 @@ pub(crate) async fn live(
     ];
     // Search is off the table unless the panel turned it on: the model may ask
     // for one lookup when it does not know the channel, and the relay answers
-    // inside the same deadline.
-    let reply = complete::chat(http, routes, &messages, search)
+    // inside the same deadline. Caption path never mounts kb_search.
+    let turn_tools =
+        search.map(|s| super::tools::TurnTools::web_only(std::sync::Arc::new(s.clone())));
+    let reply = complete::chat(http, routes, &messages, turn_tools.as_ref())
         .await
         .map_err(Miss::Relay)?;
     clean(&reply).ok_or(Miss::Unusable)

@@ -28,10 +28,11 @@ pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;
 pub(crate) mod search;
+pub(crate) mod tools;
 
 use std::sync::{Arc, Mutex};
 
-use crate::notify::config::{LlmConfig, LlmMemory};
+use crate::notify::config::{LlmConfig, LlmMemory, LlmTools};
 use crate::notify::format;
 use crate::notify::group_send;
 use crate::notify::outbound;
@@ -416,9 +417,12 @@ pub(crate) struct Job {
     /// is byte-for-byte what it was before.
     pub(crate) brief: Option<brief::Brief>,
     pub(crate) stickers: Vec<String>,
-    /// The lookup tool, when the operator turned it on and its key (if any) is
-    /// present. `None` means the model is told nothing about searching.
+    /// The web lookup tool, when the operator turned it on and its key (if any)
+    /// is present. `None` means no web_search/read_page this turn.
     pub(crate) search: Option<Arc<search::Search>>,
+    /// Allowlist knobs for this turn (`kb_search` default-off). Copied so a
+    /// panel save mid-reply cannot change what this reply may offer.
+    pub(crate) tools_cfg: LlmTools,
     pub(crate) now: u64,
     /// ChatMemory knobs for this turn (short ring / window summary / extract).
     pub(crate) memory_cfg: LlmMemory,
@@ -561,6 +565,10 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         Some(openid) if job.members => memory::profile(&job.store, scope, openid),
         _ => None,
     };
+    let local_id = match job.scope {
+        memory::Scope::Group(id) => Some(id),
+        _ => None,
+    };
     let knowledge = if job.knowledge {
         let static_hits = memory::lock(&job.memory).knowledge(&job.store, &job.user_text);
         let query = job
@@ -569,10 +577,6 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             .map(|b| b.search_query.trim())
             .filter(|q| !q.is_empty())
             .unwrap_or(job.user_text.as_str());
-        let local_id = match job.scope {
-            memory::Scope::Group(id) => Some(id),
-            _ => None,
-        };
         knowledge::retrieve(&job.store, query, local_id, static_hits)
     } else {
         Vec::new()
@@ -602,8 +606,9 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         turn.image = Some(image);
     }
 
-    let text = match complete::chat(&job.http, &job.routes, &messages, job.search.as_deref()).await
-    {
+    let turn_tools =
+        tools::TurnTools::for_turn(job.search.clone(), &job.tools_cfg, &job.store, local_id);
+    let text = match complete::chat(&job.http, &job.routes, &messages, turn_tools.as_ref()).await {
         Ok(text) => text,
         Err(fail) => {
             tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
@@ -952,7 +957,6 @@ fn card(store: &Store) -> String {
     }
 }
 
-
 /// Process-local soak counters for window summary (P0-b). Restart clears.
 ///
 /// Reuses `memory.window_summary_ok` / `_failed` log names; this is only the
@@ -963,13 +967,8 @@ pub(crate) mod window_summary_stats {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    pub(crate) const REASONS: &[&str] = &[
-        "no_route",
-        "empty_or_rejected",
-        "store",
-        "relay",
-        "timeout",
-    ];
+    pub(crate) const REASONS: &[&str] =
+        &["no_route", "empty_or_rejected", "store", "relay", "timeout"];
 
     struct Counters {
         ok: AtomicU64,
@@ -1062,9 +1061,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
     let dropping =
         { memory::lock(&job.memory).preview_drop(scope, user, assistant, job.now, budgets) };
     let enabled = cfg.window_summary.enabled;
-    let want_summary = enabled
-        && !dropping.is_empty()
-        && matches!(scope, memory::Scope::Group(_));
+    let want_summary = enabled && !dropping.is_empty() && matches!(scope, memory::Scope::Group(_));
     if !want_summary {
         // Soak: count skip only when enabled + Group but dropping empty.
         // Disabled path stays quiet (no counter noise).
@@ -1409,7 +1406,6 @@ impl std::fmt::Debug for Image {
     }
 }
 
-
 #[cfg(test)]
 mod window_summary_stats_tests {
     use super::memory::Scope;
@@ -1453,7 +1449,11 @@ mod window_summary_stats_tests {
     fn window_summary_prompt_unchanged_for_soak() {
         // D4: no soak rewrite. Snapshot the landed pack-memory prompt.
         let messages = prompt::window_summary(&[("在播吗".into(), "在播".into())]);
-        let joined: String = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        let joined: String = messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined.contains("≤200字"), "keep short ZH budget");
         assert!(joined.contains("不要发明细节"), "keep no-invention");
         assert!(joined.contains("Memory ring"), "keep Memory plane");
