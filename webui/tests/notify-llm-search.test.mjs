@@ -11,16 +11,21 @@ const {
   LLM_KNOWLEDGE_REJECT,
   LLM_SEARCH_KINDS,
   LLM_SEARCH_PATH,
+  LLM_SEARCH_PRIORITY_HELP,
+  LLM_SEARCH_ROLE_PRIOR_TITLE,
   knowledgeClientReject,
   knowledgeScopeQuery,
   llmElements,
+  moveSearchProviderInList,
   normalizeAssistantGroups,
   normalizeKnowledgeDocs,
   normalizeSearch,
+  searchActiveIndex,
   searchDirty,
   searchErrorMessage,
   searchPatch,
   searchProviderPayload,
+  searchProviderRole,
 } = await import('../src/js/notify-llm-view.js');
 
 class FakeElement {
@@ -421,11 +426,15 @@ test('编辑中不能再点添加；完成后再添加（非 bug，防并发草�
   });
 });
 
-test('HTML 帮助说明多源备用与先完成再保存', async () => {
+test('HTML 帮助说明优先级 failover 与先完成再保存', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /可添加多个搜索源/);
-  assert.match(html, /再试下一个/);
+  assert.match(html, /列表顺序是优先级/);
+  assert.match(html, /仅当网络失败或服务端 5xx/);
+  assert.match(html, /空结果或 4xx 不切换/);
+  assert.match(html, /不会合并多个源的结果/);
   assert.match(html, /先点「完成」/);
+  assert.equal(html.includes('再试下一个'), false, '旧 singular hop 文案应去掉');
+  assert.match(LLM_SEARCH_PRIORITY_HELP, /列表顺序是优先级/);
 });
 
 test('知识库：normalize / reject / scope 查询', () => {
@@ -500,6 +509,115 @@ test('知识库：空列表文案与 HTML 骨架', async () => {
   const knowledge = html.indexOf('id="notify-llm-knowledge-title"');
   const dock = html.indexOf('class="notify-save-dock"');
   assert.ok(judge < search && search < knowledge && knowledge < dock, '搜索在前、知识库在后、都在判定页签内');
+});
+
+// ---------- 搜索源优先级 ↑↓ / 备用·前序 ----------
+
+test('searchProviderRole：备用仅 after active；前序 before；不回绕', () => {
+  const rows = [
+    { id: 's1', name: 'A', kind: 'bing', enabled: true, key_set: false },
+    { id: 's2', name: 'B', kind: 'exa', enabled: true, key_set: true },
+    { id: 's3', name: 'C', kind: 'brave', enabled: true, key_set: true },
+    { id: 's4', name: 'D', kind: 'tavily', enabled: false, key_set: true },
+  ];
+  assert.equal(searchActiveIndex(rows, 's2'), 1);
+  assert.equal(searchProviderRole(rows[0], 0, 1).text, '前序');
+  assert.equal(searchProviderRole(rows[0], 0, 1).title, LLM_SEARCH_ROLE_PRIOR_TITLE);
+  assert.equal(searchProviderRole(rows[1], 1, 1).text, '当前');
+  assert.equal(searchProviderRole(rows[2], 2, 1).text, '备用');
+  assert.equal(searchProviderRole(rows[2], 2, 1).role, 'standby');
+  assert.equal(searchProviderRole(rows[3], 3, 1).text, '未启用');
+  // ready-before must NEVER be labeled 备用
+  assert.notEqual(searchProviderRole(rows[0], 0, 1).text, '备用');
+});
+
+test('moveSearchProviderInList：id 稳定换位；越界 null', () => {
+  const rows = [
+    { id: 's1', name: 'A', kind: 'bing', enabled: true, key_set: false },
+    { id: 's2', name: 'B', kind: 'exa', enabled: true, key_set: true },
+    { id: 's3', name: 'C', kind: 'brave', enabled: true, key_set: true },
+  ];
+  const down = moveSearchProviderInList(rows, 's1', 1);
+  assert.deepEqual(down.map(r => r.id), ['s2', 's1', 's3']);
+  assert.equal(down[1].name, 'A');
+  assert.equal(down[1].kind, 'bing');
+  assert.equal(moveSearchProviderInList(rows, 's1', -1), null);
+  assert.equal(moveSearchProviderInList(rows, 's3', 1), null);
+  assert.equal(moveSearchProviderInList(rows, 'missing', 1), null);
+  // original untouched
+  assert.deepEqual(rows.map(r => r.id), ['s1', 's2', 's3']);
+});
+
+test('↑↓ 重排：改 providers 序 + dirty；保存 payload 保留 id/key_set', async () => {
+  const three = {
+    enabled: true,
+    active_id: 's1',
+    max_uses: 2,
+    providers: [
+      { id: 's1', name: 'Bing', kind: 'bing', base_url: '', enabled: true, key_set: false },
+      { id: 's2', name: 'Exa', kind: 'exa', base_url: '', enabled: true, key_set: true },
+      { id: 's3', name: 'Brave', kind: 'brave', base_url: '', enabled: true, key_set: true },
+    ],
+  };
+  await withPanel(three, async ({ doc, panel, els, calls }) => {
+    assert.equal(doc.getElementById('notify-llm-search-provider-up-s1').disabled, true);
+    assert.equal(doc.getElementById('notify-llm-search-provider-down-s3').disabled, true);
+    assert.equal(doc.getElementById('notify-llm-search-provider-down-s1').disabled, false);
+
+    doc.getElementById('notify-llm-search-provider-down-s1').click();
+    assert.deepEqual(panel.state.searchProviderDraft.map(p => p.id), ['s2', 's1', 's3']);
+    assert.equal(els.searchResult.textContent, '有未保存的改动');
+    // After move: active still s1 → now index 1; s2 is 前序; s3 备用
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s1').textContent, /当前/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s2').textContent, /前序/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s3').textContent, /备用/);
+    assert.equal(doc.getElementById('notify-llm-search-provider-card-s2').textContent.includes('备用'), false);
+
+    await els.searchSave.click();
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].body.providers.map(p => p.id), ['s2', 's1', 's3']);
+    assert.equal(calls[0].body.active_id, 's1');
+    assert.equal('api_key' in calls[0].body.providers[0], false, '未改 Key 不移植');
+    assert.equal(calls[0].body.providers[0].kind, 'exa');
+    assert.equal(calls[0].body.providers[1].kind, 'bing');
+  });
+});
+
+test('↑↓ 编辑中禁用；切 active 刷新 备用/前序', async () => {
+  const three = {
+    enabled: true,
+    active_id: 's2',
+    max_uses: 2,
+    providers: [
+      { id: 's1', name: 'Bing', kind: 'bing', base_url: '', enabled: true, key_set: false },
+      { id: 's2', name: 'Exa', kind: 'exa', base_url: '', enabled: true, key_set: true },
+      { id: 's3', name: 'Brave', kind: 'brave', base_url: '', enabled: true, key_set: true },
+    ],
+  };
+  await withPanel(three, async ({ doc, panel }) => {
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s1').textContent, /前序/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s2').textContent, /当前/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s3').textContent, /备用/);
+
+    doc.getElementById('notify-llm-search-provider-edit-s2').click();
+    assert.equal(panel.state.editingSearchProvider, 's2');
+    assert.equal(doc.getElementById('notify-llm-search-provider-up-s1').disabled, true);
+    assert.equal(doc.getElementById('notify-llm-search-provider-down-s1').disabled, true);
+    assert.equal(doc.getElementById('notify-llm-search-provider-up-s3').disabled, true);
+    // editor help uses priority copy
+    const editor = doc.getElementById('notify-llm-search-provider-card-s2');
+    assert.match(editor.textContent, /列表顺序是优先级/);
+    assert.match(editor.textContent, /不会合并多个源的结果/);
+    doc.getElementById('notify-llm-search-provider-cancel-s2').click();
+
+    // Switch active to s1 → s2 and s3 become 备用; no 前序
+    doc.getElementById('notify-llm-search-active-s1').checked = true;
+    doc.getElementById('notify-llm-search-active-s1').dispatch('change');
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s1').textContent, /当前/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s2').textContent, /备用/);
+    assert.match(doc.getElementById('notify-llm-search-provider-card-s3').textContent, /备用/);
+    assert.equal(doc.getElementById('notify-llm-search-provider-card-s2').textContent.includes('前序'), false);
+  });
 });
 
 // ---------- 开播通知（沿用共用保存路径） ----------

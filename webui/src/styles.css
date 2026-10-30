@@ -4659,6 +4659,10 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-search-role[data-role="standby"] {
   color: var(--text-dim);
 }
+.notify-settings .notify-llm-search-role[data-role="prior"] {
+  color: var(--text-dim);
+  opacity: 0.9;
+}
 .notify-settings .notify-llm-search-role[data-role="off"],
 .notify-settings .notify-llm-search-role[data-role="no-key"],
 .notify-settings .notify-llm-search-role[data-role="not-ready"] {
@@ -4812,7 +4816,12 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-provider-actions {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: var(--sp-1);
+}
+.notify-settings .notify-llm-search-provider-card .notify-llm-provider-actions {
+  max-width: 100%;
 }
 .notify-settings .notify-llm-provider-delete {
   color: var(--danger);

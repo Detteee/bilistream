@@ -57,6 +57,9 @@ export const LLM_SEARCH_KIND_LABELS = {
   serper: 'Serper',
 };
 export const LLM_SEARCH_FREE_KINDS = Object.freeze(['bing', 'duckduckgo']);
+export const LLM_SEARCH_PRIORITY_HELP = '列表顺序是优先级。当前选中的源先搜；仅当网络失败或服务端 5xx 时按向下顺序换下一个已启用且就绪的源。空结果或 4xx 不切换。不会合并多个源的结果。';
+export const LLM_SEARCH_ROLE_PRIOR_TITLE = '本次不回绕';
+export const LLM_SEARCH_ROLE_STANDBY_TITLE = '当前源不可达时按优先级换到此源';
 export const LLM_MAX_SEARCH_PROVIDERS = 8;
 export const LLM_KNOWLEDGE_PATH = '/api/notify/llm/knowledge';
 export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
@@ -992,6 +995,52 @@ export function searchProviderReady(provider) {
   if (!p.enabled) return false;
   if (searchKindNeedsKey(p.kind) && !p.key_set) return false;
   return true;
+}
+
+/// Active index in providers[]: explicit active_id, else first row (implicit primary).
+export function searchActiveIndex(providers, activeId) {
+  const list = Array.isArray(providers) ? providers : [];
+  const want = String(activeId ?? '');
+  if (want) {
+    const idx = list.findIndex(p => searchProviderKey(p) === want);
+    if (idx >= 0) return idx;
+  }
+  return list.length ? 0 : -1;
+}
+
+/// Role badge for one search-provider card (failover truth: 备用 = ready after active only).
+export function searchProviderRole(provider, index, activeIndex) {
+  const p = normalizeSearchProvider(provider);
+  const ready = searchProviderReady(p);
+  if (p.enabled === false) {
+    return { text: '未启用', role: 'off', title: '' };
+  }
+  if (ready && index === activeIndex) {
+    return { text: '当前', role: 'active', title: '' };
+  }
+  if (ready && activeIndex >= 0 && index > activeIndex) {
+    return { text: '备用', role: 'standby', title: LLM_SEARCH_ROLE_STANDBY_TITLE };
+  }
+  if (ready && activeIndex >= 0 && index < activeIndex) {
+    return { text: '前序', role: 'prior', title: LLM_SEARCH_ROLE_PRIOR_TITLE };
+  }
+  if (searchKindNeedsKey(p.kind) && !p.key_set) {
+    return { text: '缺密钥', role: 'no-key', title: '' };
+  }
+  return { text: '未就绪', role: 'not-ready', title: '' };
+}
+
+/// Id-stable reorder of draft providers[] (swap with neighbour). Returns new array or null if no-op.
+export function moveSearchProviderInList(providers, key, delta) {
+  const list = Array.isArray(providers) ? providers.map(cloneSearchProvider) : [];
+  const idx = list.findIndex(p => searchProviderKey(p) === key);
+  if (idx < 0) return null;
+  const next = idx + Number(delta || 0);
+  if (!Number.isInteger(next) || next < 0 || next >= list.length || next === idx) return null;
+  const row = list[idx];
+  list[idx] = list[next];
+  list[next] = row;
+  return list;
 }
 
 function legacySearchProviders(source) {
