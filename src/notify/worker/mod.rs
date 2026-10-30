@@ -322,6 +322,9 @@ pub struct Worker {
     gateway_state: (&'static str, u64, Option<String>),
     gateway_tx: mpsc::Sender<GatewayEvent>,
     gateway_rx: mpsc::Receiver<GatewayEvent>,
+    /// Coalesced follow-ups ready to re-enter the ladder after J/R-flight.
+    inflight_drain_tx: mpsc::Sender<events::InflightDrain>,
+    inflight_drain_rx: mpsc::Receiver<events::InflightDrain>,
     authority: Authority,
     gateway_owner: bool,
     owner_hint: Option<String>,

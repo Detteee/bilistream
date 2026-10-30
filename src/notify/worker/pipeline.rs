@@ -62,6 +62,9 @@ pub(crate) enum Reason {
     PostBotArmed,
     PostBotJev,
     PostBotExpired,
+    InflightCoalesce,
+    InflightSupersede,
+    InflightExpired,
 }
 
 impl Reason {
@@ -97,6 +100,9 @@ impl Reason {
             Self::PostBotArmed => "post_bot_armed",
             Self::PostBotJev => "post_bot_jev",
             Self::PostBotExpired => "post_bot_expired",
+            Self::InflightCoalesce => "inflight_coalesce",
+            Self::InflightSupersede => "inflight_supersede",
+            Self::InflightExpired => "inflight_expired",
         }
     }
 
@@ -132,6 +138,9 @@ impl Reason {
             Self::PostBotArmed => "出站后待判",
             Self::PostBotJev => "出站后快判",
             Self::PostBotExpired => "出站待判已过期",
+            Self::InflightCoalesce => "生成中已记下句",
+            Self::InflightSupersede => "更新飞行中续话",
+            Self::InflightExpired => "续话已过期",
         }
     }
 
@@ -142,7 +151,10 @@ impl Reason {
             | Self::StickerStreak
             | Self::AttentionLow
             | Self::PostBotArmed
-            | Self::PostBotExpired => Layer::Wake,
+            | Self::PostBotExpired
+            | Self::InflightCoalesce
+            | Self::InflightSupersede
+            | Self::InflightExpired => Layer::Wake,
             Self::Density | Self::JudgedBurst | Self::BudgetSoon | Self::BudgetHourly => {
                 Layer::Rate
             }
@@ -199,6 +211,9 @@ impl Reason {
             "post_bot_armed" => Self::PostBotArmed,
             "post_bot_jev" => Self::PostBotJev,
             "post_bot_expired" => Self::PostBotExpired,
+            "inflight_coalesce" => Self::InflightCoalesce,
+            "inflight_supersede" => Self::InflightSupersede,
+            "inflight_expired" => Self::InflightExpired,
             _ => return None,
         })
     }
@@ -214,7 +229,7 @@ pub(crate) fn reason_catalog() -> &'static [Reason] {
     Reason::all()
 }
 
-const ALL_REASONS: [Reason; 30] = [
+const ALL_REASONS: [Reason; 33] = [
     Reason::Muted,
     Reason::StopPhrase,
     Reason::StickerStreak,
@@ -245,6 +260,9 @@ const ALL_REASONS: [Reason; 30] = [
     Reason::PostBotArmed,
     Reason::PostBotJev,
     Reason::PostBotExpired,
+    Reason::InflightCoalesce,
+    Reason::InflightSupersede,
+    Reason::InflightExpired,
 ];
 
 /// Which hourly bucket a door spends.

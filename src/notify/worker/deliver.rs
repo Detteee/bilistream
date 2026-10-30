@@ -249,6 +249,7 @@ impl Worker {
     pub fn new(store: Arc<Store>, node_id: String) -> Self {
         let mut persisted = store::load_state(&store);
         let (gateway_tx, gateway_rx) = mpsc::channel(GATEWAY_EVENTS);
+        let (inflight_drain_tx, inflight_drain_rx) = mpsc::channel(GATEWAY_EVENTS);
         let now = now_secs();
         persisted.ledger.clamp_future(now);
         persisted.ledger.local = node_id.clone();
@@ -284,6 +285,8 @@ impl Worker {
             gateway_state: ("off", now, None),
             gateway_tx,
             gateway_rx,
+            inflight_drain_tx,
+            inflight_drain_rx,
             authority: Authority::None,
             gateway_owner: false,
             owner_hint: None,

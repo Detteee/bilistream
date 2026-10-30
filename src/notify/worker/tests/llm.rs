@@ -2139,6 +2139,10 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
         .handle_gateway_event(at("<@!BOTID> 在吗", "judge-at", now))
         .await;
     wait_messages(&mock, 1).await;
+    // Let the reply lease drop and pump any coalesced follow-up drain before
+    // the next inbound (direct handler tests skip the supervisor select).
+    settle().await;
+    worker.pump_inflight_drains();
 
     // The judge declines this one; it is still part of the transcript.
     worker
@@ -2146,6 +2150,7 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
         .await;
     wait_judge(&judge, 1).await;
     settle().await;
+    worker.pump_inflight_drains();
     assert_eq!(mock.messages().len(), 1, "a declined line gets no reply");
     assert_eq!(relay.calls(), 1);
 

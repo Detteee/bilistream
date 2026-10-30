@@ -87,6 +87,7 @@ struct DecisionNote<'a> {
     probability: Option<u32>,
     intent: Option<&'a str>,
     post_bot_next: bool,
+    inflight_followup: bool,
 }
 
 impl<'a> DecisionNote<'a> {
@@ -97,6 +98,7 @@ impl<'a> DecisionNote<'a> {
             probability: None,
             intent: None,
             post_bot_next: false,
+            inflight_followup: false,
         }
     }
 
@@ -107,6 +109,7 @@ impl<'a> DecisionNote<'a> {
             probability,
             intent,
             post_bot_next: false,
+            inflight_followup: false,
         }
     }
 
@@ -117,12 +120,82 @@ impl<'a> DecisionNote<'a> {
             probability: None,
             intent: None,
             post_bot_next: false,
+            inflight_followup: false,
         }
     }
 
     fn with_post_bot(mut self) -> Self {
         self.post_bot_next = true;
         self
+    }
+
+    fn with_inflight(mut self) -> Self {
+        self.inflight_followup = true;
+        self
+    }
+}
+
+/// Payload for the dedicated in-flight follow-up drain queue (not a wire event).
+pub(super) struct InflightDrain {
+    pub(super) openid: String,
+    pub(super) msg_id: String,
+    pub(super) author: Option<String>,
+    pub(super) content: String,
+    pub(super) attachment: Option<gateway::Attachment>,
+    pub(super) signal: participation::Signal,
+    pub(super) at: u64,
+}
+
+/// Take a non-expired follow-up as a drain payload (caller sends it).
+fn take_inflight_drain(
+    book: &mut participation::ParticipationBook,
+    openid: &str,
+    now: u64,
+    ttl: u64,
+) -> Option<InflightDrain> {
+    match book.take_followup(openid, now, ttl) {
+        Err(()) => {
+            log_reason(
+                super::pipeline::Reason::InflightExpired,
+                "生成中续话已过期，不再快判",
+            );
+            None
+        }
+        Ok(None) => None,
+        Ok(Some(slot)) => {
+            let attachment = match (slot.attachment_content_type, slot.attachment_url) {
+                (Some(content_type), Some(url)) => Some(gateway::Attachment {
+                    content_type,
+                    url,
+                    asr: None,
+                }),
+                _ => None,
+            };
+            Some(InflightDrain {
+                openid: openid.to_string(),
+                msg_id: slot.msg_id,
+                author: slot.author,
+                content: slot.text,
+                attachment,
+                signal: slot.signal,
+                at: now,
+            })
+        }
+    }
+}
+
+/// Sync enqueue (worker thread / early judge exits). Drops on a full queue.
+fn enqueue_inflight_drain(
+    book: &mut participation::ParticipationBook,
+    tx: &tokio::sync::mpsc::Sender<InflightDrain>,
+    openid: &str,
+    now: u64,
+    ttl: u64,
+) {
+    if let Some(drain) = take_inflight_drain(book, openid, now, ttl) {
+        if tx.try_send(drain).is_err() {
+            tracing::debug!("生成中续话未能入队排水，已放弃");
+        }
     }
 }
 
@@ -240,6 +313,272 @@ impl Worker {
         }
     }
 
+    /// J-flight (PendingJudge) or R-flight (reply lease) for this conversation.
+    fn conversation_inflight(&self, openid: &str) -> bool {
+        let j_flight = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .judge_inflight(openid);
+        if j_flight {
+            return true;
+        }
+        let Some((local_id, _)) = self.roster.assistant_target(openid) else {
+            return false;
+        };
+        let scope = super::super::llm::memory::Scope::Group(local_id);
+        super::super::llm::memory::Memory::scope_busy(&self.llm_memory, scope)
+    }
+
+    /// Write the latest-one follow-up slot. Never consumes `post_bot_next` (D2).
+    #[allow(clippy::too_many_arguments)]
+    fn coalesce_inbound(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        signal: participation::Signal,
+        author: Option<&str>,
+        attachment: Option<&gateway::Attachment>,
+        now: u64,
+    ) {
+        let (ctype, url) = match attachment {
+            Some(a) => (Some(a.content_type.as_str()), Some(a.url.as_str())),
+            None => (None, None),
+        };
+        let supersede = self
+            .participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .capture_followup(openid, now, msg_id, content, signal, author, ctype, url);
+        let reason = if supersede {
+            super::pipeline::Reason::InflightSupersede
+        } else {
+            super::pipeline::Reason::InflightCoalesce
+        };
+        self.note_decision(
+            openid,
+            now,
+            msg_id,
+            DecisionNote::dropped().with_inflight(),
+            participation::DecisionOutcome::Dropped(reason.id()),
+        );
+        log_reason(
+            reason,
+            if supersede {
+                "生成中续话已更新为最新一句"
+            } else {
+                "生成中已记下句，落地后再判"
+            },
+        );
+    }
+
+    /// Apply one drained follow-up from the dedicated queue.
+    pub(super) fn apply_inflight_drain(&mut self, drain: InflightDrain) {
+        self.note_arrival(Chat::Group, &drain.openid, &drain.msg_id, drain.at);
+        self.drain_inflight_followup(
+            &drain.openid,
+            &drain.msg_id,
+            &drain.content,
+            drain.attachment.as_ref(),
+            drain.author.as_deref(),
+            drain.signal,
+            drain.at,
+        );
+    }
+
+    /// Test helper: pump pending drain payloads (direct handle_gateway_event
+    /// tests do not run the supervisor select loop).
+    #[cfg(test)]
+    pub(super) fn pump_inflight_drains(&mut self) {
+        while let Ok(drain) = self.inflight_drain_rx.try_recv() {
+            self.apply_inflight_drain(drain);
+        }
+    }
+
+    /// Drain path for a coalesced follow-up (dedicated drain queue).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drain_inflight_followup(
+        &mut self,
+        openid: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        author: Option<&str>,
+        signal: participation::Signal,
+        now: u64,
+    ) {
+        if !self.cfg.enabled || !self.gateway_owner {
+            return;
+        }
+        // Line is already in the transcript from the capture-time entry().
+        if signal.addressed() {
+            // D3/D8: Answer + clear post_bot; never cancelled the R-flight.
+            {
+                let mut book = self
+                    .participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = book.plan(
+                    openid,
+                    now,
+                    signal,
+                    self.cfg.llm.auto,
+                    self.judge_ready(),
+                    self.cfg.llm.post_bot_judge_secs(),
+                );
+            }
+            let trigger = signal
+                .trigger()
+                .unwrap_or(super::super::llm::Trigger::Mention);
+            self.note_decision(
+                openid,
+                now,
+                msg_id,
+                DecisionNote::planned(trigger).with_inflight(),
+                participation::DecisionOutcome::Pending,
+            );
+            self.shared_tail(
+                Asked {
+                    openid,
+                    msg_id,
+                    content,
+                    attachment,
+                    author,
+                    brief: None,
+                },
+                trigger,
+                now,
+            );
+            return;
+        }
+        // Non-@: Force-Jev even if post_bot was consumed by the flight msg (D3).
+        {
+            let mut book = self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.arm_force_jev_once(openid, now);
+        }
+        let judge_ready = self.judge_ready();
+        let post_bot_ttl = self.cfg.llm.post_bot_judge_secs();
+        let (plan, post_bot_armed_at, inflight) = {
+            let mut book = self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let armed_at = book.post_bot_armed_at(openid);
+            let plan = book.plan(
+                openid,
+                now,
+                signal,
+                self.cfg.llm.auto,
+                judge_ready,
+                post_bot_ttl,
+            );
+            let armed_for_jev = match &plan {
+                participation::Plan::AskJudge(_) => armed_at,
+                _ => None,
+            };
+            (plan, armed_for_jev, true)
+        };
+        let _ = inflight;
+        match plan {
+            participation::Plan::Ignore(reason) => {
+                if !matches!(signal, participation::Signal::Skip) {
+                    self.drop_decision(openid, now, msg_id, ignore_reason(reason));
+                }
+                self.log_plan_ignore(reason);
+            }
+            participation::Plan::AskJudge(snapshot) => {
+                // Q3: reuse post_bot_jev id when armed; otherwise judge path
+                // reasons; always stamp inflight_followup flag.
+                if post_bot_armed_at.is_some() {
+                    log_reason(
+                        super::pipeline::Reason::PostBotJev,
+                        "续话快判（出站武装仍有效）",
+                    );
+                } else {
+                    log_reason(
+                        super::pipeline::Reason::PostBotJev,
+                        "续话快判（飞行句已耗武装，仍 Force-Jev）",
+                    );
+                }
+                if let Err(reason) = self.judge_preflight(openid, content, snapshot.now) {
+                    if let Some(armed_at) = post_bot_armed_at {
+                        self.participation
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .consume_post_bot_at(openid, armed_at);
+                    }
+                    let note = if post_bot_armed_at.is_some() {
+                        DecisionNote::dropped().with_post_bot().with_inflight()
+                    } else {
+                        DecisionNote::dropped().with_inflight()
+                    };
+                    self.note_decision(
+                        openid,
+                        now,
+                        msg_id,
+                        note,
+                        participation::DecisionOutcome::Dropped(reason.id()),
+                    );
+                    log_reason(reason, "续话快判预检未过");
+                    return;
+                }
+                let note = if post_bot_armed_at.is_some() {
+                    DecisionNote::judged(None, None)
+                        .with_post_bot()
+                        .with_inflight()
+                } else {
+                    DecisionNote::judged(None, None).with_inflight()
+                };
+                self.note_decision(
+                    openid,
+                    now,
+                    msg_id,
+                    note,
+                    participation::DecisionOutcome::Pending,
+                );
+                self.participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_judge_inflight(openid, now, true);
+                self.spawn_judge(
+                    openid,
+                    msg_id,
+                    content,
+                    snapshot,
+                    attachment,
+                    author,
+                    post_bot_armed_at,
+                );
+            }
+            participation::Plan::Answer(answer) => {
+                // Force-Jev should not Answer; if plan somehow did, still reply.
+                self.note_decision(
+                    openid,
+                    now,
+                    msg_id,
+                    DecisionNote::planned(answer.trigger).with_inflight(),
+                    participation::DecisionOutcome::Pending,
+                );
+                self.answer_group_line(
+                    Asked {
+                        openid,
+                        msg_id,
+                        content,
+                        attachment,
+                        author,
+                        brief: None,
+                    },
+                    answer.trigger,
+                    now,
+                );
+            }
+        }
+    }
+
     /// The panel's decision ledger. One row per candidate line, updated in
     /// place as it moves from planned to judged to sent/dropped.
     fn note_decision(
@@ -263,6 +602,7 @@ impl Worker {
                 note.intent,
                 outcome,
                 note.post_bot_next,
+                note.inflight_followup,
             );
     }
 
@@ -290,15 +630,22 @@ impl Worker {
         budget: Option<ReplyBudgetCommit>,
     ) {
         let book = Arc::clone(&self.participation);
+        let tx = self.inflight_drain_tx.clone();
+        let ttl = self.cfg.llm.post_bot_judge_secs();
         let group = group.to_string();
         let msg_id = msg_id.to_string();
         tokio::spawn(async move {
+            let settle =
+                |book: &mut participation::ParticipationBook, now: u64| -> Option<InflightDrain> {
+                    take_inflight_drain(book, &group, now, ttl)
+                };
             let Some(text) = super::super::llm::run(job).await else {
-                book.lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .note_decision(
+                let now = super::now_secs();
+                let event = {
+                    let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    book.note_decision(
                         &group,
-                        super::now_secs(),
+                        now,
                         &msg_id,
                         None,
                         false,
@@ -308,26 +655,40 @@ impl Worker {
                             super::pipeline::Reason::SendFailed.id(),
                         ),
                         false,
+                        false,
                     );
+                    settle(&mut book, now)
+                };
+                if let Some(drain) = event {
+                    let _ = tx.send(drain).await;
+                }
                 return;
             };
             if let Some((map, openid, reserved_at)) = budget {
                 let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 map.entry(openid).or_default().commit(reserved_at);
             }
-            let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            book.note_sent(&group, super::now_secs(), trigger, &text);
-            book.note_decision(
-                &group,
-                super::now_secs(),
-                &msg_id,
-                Some(trigger),
-                false,
-                None,
-                None,
-                participation::DecisionOutcome::Sent,
-                false,
-            );
+            let now = super::now_secs();
+            let event = {
+                let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                book.note_sent(&group, now, trigger, &text);
+                book.note_decision(
+                    &group,
+                    now,
+                    &msg_id,
+                    Some(trigger),
+                    false,
+                    None,
+                    None,
+                    participation::DecisionOutcome::Sent,
+                    false,
+                    false,
+                );
+                settle(&mut book, now)
+            };
+            if let Some(drain) = event {
+                let _ = tx.send(drain).await;
+            }
         });
     }
 
@@ -384,6 +745,19 @@ impl Worker {
         author: Option<&str>,
         now: u64,
     ) {
+        // D8: @ during J/R-flight does not cancel the flight — coalesce, drain Answer.
+        if self.conversation_inflight(openid) {
+            self.coalesce_inbound(
+                openid,
+                msg_id,
+                content,
+                participation::Signal::Addressed,
+                author,
+                attachment,
+                now,
+            );
+            return;
+        }
         self.shared_tail(
             Asked {
                 openid,
@@ -783,6 +1157,15 @@ impl Worker {
             };
             (plan, armed_for_jev)
         };
+        // P0-a: while J/R-flight, coalesce Answer|AskJudge instead of parallel spawn.
+        if matches!(
+            plan,
+            participation::Plan::AskJudge(_) | participation::Plan::Answer(_)
+        ) && self.conversation_inflight(openid)
+        {
+            self.coalesce_inbound(openid, msg_id, &content, signal, author, attachment, now);
+            return;
+        }
         match plan {
             participation::Plan::Ignore(reason) => {
                 // A line nobody addressed and no rule caught is not a
@@ -832,6 +1215,10 @@ impl Worker {
                     note,
                     participation::DecisionOutcome::Pending,
                 );
+                self.participation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_judge_inflight(openid, now, true);
                 self.spawn_judge(
                     openid,
                     msg_id,
@@ -990,10 +1377,14 @@ impl Worker {
         post_bot_armed_at: Option<u64>,
     ) {
         let post_bot = post_bot_armed_at.is_some();
-        let consume_arm = |book: &mut participation::ParticipationBook| {
+        let ttl = self.cfg.llm.post_bot_judge_secs();
+        let tx_early = self.inflight_drain_tx.clone();
+        let settle_early = |book: &mut participation::ParticipationBook, now: u64| {
             if let Some(armed_at) = post_bot_armed_at {
                 book.consume_post_bot_at(openid, armed_at);
             }
+            book.set_judge_inflight(openid, now, false);
+            enqueue_inflight_drain(book, &tx_early, openid, now, ttl);
         };
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
@@ -1002,7 +1393,7 @@ impl Worker {
                     .participation
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                consume_arm(&mut book);
+                settle_early(&mut book, snapshot.now);
             }
             let note = if post_bot {
                 DecisionNote::dropped().with_post_bot()
@@ -1027,7 +1418,7 @@ impl Worker {
                     .participation
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                consume_arm(&mut book);
+                settle_early(&mut book, snapshot.now);
             }
             let note = if post_bot {
                 DecisionNote::dropped().with_post_bot()
@@ -1050,7 +1441,7 @@ impl Worker {
                     .participation
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                consume_arm(&mut book);
+                settle_early(&mut book, snapshot.now);
             }
             let note = if post_bot {
                 DecisionNote::dropped().with_post_bot()
@@ -1081,7 +1472,7 @@ impl Worker {
                         .participation
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    consume_arm(&mut book);
+                    settle_early(&mut book, snapshot.now);
                 }
                 let note = if post_bot {
                     DecisionNote::dropped().with_post_bot()
@@ -1106,7 +1497,7 @@ impl Worker {
                         .participation
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    consume_arm(&mut book);
+                    settle_early(&mut book, snapshot.now);
                 }
                 let note = if post_bot {
                     DecisionNote::dropped().with_post_bot()
@@ -1126,10 +1517,14 @@ impl Worker {
                 return;
             }
         }
-        self.participation
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note_judge_started(openid);
+        {
+            let mut book = self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            book.note_judge_started(openid);
+            book.set_judge_inflight(openid, snapshot.now, true);
+        }
         let at = snapshot.now;
         let book = Arc::clone(&self.participation);
         // The book already built the transcript, including the line being
@@ -1148,10 +1543,12 @@ impl Worker {
             line: candidate.clone(),
         };
         let tx = self.gateway_tx.clone();
+        let drain_tx = self.inflight_drain_tx.clone();
         let openid = openid.to_string();
         let msg_id = msg_id.to_string();
         let author = author.map(str::to_string);
         let attachment = attachment.cloned();
+        let ttl = self.cfg.llm.post_bot_judge_secs();
         tokio::spawn(async move {
             let finish = |book: &mut participation::ParticipationBook,
                           outcome: participation::DecisionOutcome,
@@ -1160,6 +1557,7 @@ impl Worker {
                 if let Some(armed_at) = post_bot_armed_at {
                     book.consume_post_bot_at(&openid, armed_at);
                 }
+                book.set_judge_inflight(&openid, at, false);
                 book.note_decision(
                     &openid,
                     at,
@@ -1170,6 +1568,7 @@ impl Worker {
                     intent,
                     outcome,
                     post_bot,
+                    false,
                 );
             };
             match judge.ask(&situation).await {
@@ -1220,8 +1619,18 @@ impl Worker {
                                 super::pipeline::Reason::QueueClosed.id(),
                             ),
                             post_bot,
+                            false,
                         );
                         tracing::warn!("接话判定结果没能送回工作队列");
+                    }
+                    // Drain after Judged is queued so the yes-path reply
+                    // claims the lease first; follow-up Force-Jev follows.
+                    let drain = {
+                        let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        take_inflight_drain(&mut book, &openid, super::now_secs(), ttl)
+                    };
+                    if let Some(drain) = drain {
+                        let _ = drain_tx.send(drain).await;
                     }
                 }
                 Ok(verdict) => {
@@ -1230,30 +1639,42 @@ impl Worker {
                         intent = %verdict.intent,
                         "接话判定：建议不接"
                     );
-                    let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    // Decline = judge_no + post_bot_next flag (Q4) — no new id.
-                    finish(
-                        &mut book,
-                        participation::DecisionOutcome::Dropped(
-                            super::pipeline::Reason::JudgeNo.id(),
-                        ),
-                        Some(u32::from(verdict.probability)),
-                        Some(&verdict.intent),
-                    );
+                    let drain = {
+                        let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        // Decline = judge_no + post_bot_next flag (Q4) — no new id.
+                        finish(
+                            &mut book,
+                            participation::DecisionOutcome::Dropped(
+                                super::pipeline::Reason::JudgeNo.id(),
+                            ),
+                            Some(u32::from(verdict.probability)),
+                            Some(&verdict.intent),
+                        );
+                        take_inflight_drain(&mut book, &openid, super::now_secs(), ttl)
+                    };
+                    if let Some(drain) = drain {
+                        let _ = drain_tx.send(drain).await;
+                    }
                 }
                 // Fail closed: a judge that cannot answer must not make the
                 // bot chattier than it was before the judge existed.
                 Err(error) => {
                     tracing::warn!(code = error.code(), "接话判定失败，按不接处理");
-                    let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    finish(
-                        &mut book,
-                        participation::DecisionOutcome::Dropped(
-                            super::pipeline::Reason::JudgeFail.id(),
-                        ),
-                        None,
-                        None,
-                    );
+                    let drain = {
+                        let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        finish(
+                            &mut book,
+                            participation::DecisionOutcome::Dropped(
+                                super::pipeline::Reason::JudgeFail.id(),
+                            ),
+                            None,
+                            None,
+                        );
+                        take_inflight_drain(&mut book, &openid, super::now_secs(), ttl)
+                    };
+                    if let Some(drain) = drain {
+                        let _ = drain_tx.send(drain).await;
+                    }
                 }
             }
         });
@@ -1380,8 +1801,17 @@ impl Worker {
             }
         }
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
-            self.drop_decision(openid, now, msg_id, Reason::Busy.id());
-            log_reason(Reason::Busy, "QQ 群助手已有回复在跑，已忽略");
+            // Lease fallback: write follow-up slot (never consume post_bot).
+            // Prefer coalesce over Busy-as-only-path (R4).
+            let signal = match trigger {
+                super::super::llm::Trigger::Mention => participation::Signal::Addressed,
+                super::super::llm::Trigger::ReplyToBot => participation::Signal::ReplyToBot,
+                super::super::llm::Trigger::NameHit => participation::Signal::NameHit,
+                super::super::llm::Trigger::TopicHit => participation::Signal::TopicHit,
+                super::super::llm::Trigger::Chance => participation::Signal::Chance,
+                _ => participation::Signal::Skip,
+            };
+            self.coalesce_inbound(openid, msg_id, content, signal, author, attachment, now);
             return;
         };
         let Some(sender) = self.group_sender() else {

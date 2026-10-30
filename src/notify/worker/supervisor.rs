@@ -35,6 +35,9 @@ impl Worker {
                 Some(event) = self.gateway_rx.recv() => {
                     self.handle_gateway_event(event).await;
                 }
+                Some(drain) = self.inflight_drain_rx.recv() => {
+                    self.apply_inflight_drain(drain);
+                }
                 Some(event) = events.recv() => {
                     if let Some(signal) = super::super::bus::map(&event) {
                         self.on_live_signal(signal, event.at);
@@ -170,6 +173,7 @@ impl Worker {
             // events. A fresh channel also rejects later sends from that
             // old task; draining alone would leave that race open.
             (self.gateway_tx, self.gateway_rx) = mpsc::channel(GATEWAY_EVENTS);
+            (self.inflight_drain_tx, self.inflight_drain_rx) = mpsc::channel(GATEWAY_EVENTS);
             self.gateway_state = ("off", now_secs(), None);
             self.binder.cancel();
             self.passive = None;

@@ -107,6 +107,8 @@ pub(crate) fn participation_view(
             "muted_until": group.mute_until,
             "post_bot_next": group.post_bot_next,
             "post_bot_armed_at": group.post_bot_armed_at,
+            "inflight_followup": group.inflight_followup,
+            "inflight_captured_at": group.inflight_captured_at,
             "messages": m.messages,
             "replies": m.replies,
             "continues": m.continues,
@@ -140,6 +142,7 @@ pub(crate) fn participation_view(
                 },
                 "layer": row.layer_id(),
                 "post_bot_next": row.post_bot_next,
+                "inflight_followup": row.inflight_followup,
             }))
         })
         .collect::<Vec<_>>();
@@ -3032,6 +3035,7 @@ mod probe_tests {
             None,
             None,
             DecisionOutcome::Sent,
+            false,
             false,
         );
         let view = participation_view(

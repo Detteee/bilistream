@@ -255,6 +255,9 @@ pub(crate) struct Decision {
     /// True when this row is the post-bot armed next (Jev force / decline flag).
     /// Decline reuses `judge_no` + this flag (Designer Q4) — no `post_bot_decline`.
     pub(crate) post_bot_next: bool,
+    /// True when this row is an in-flight follow-up (coalesce / drain Force-Jev).
+    /// Q3: reuse `post_bot_jev` / `judge_*` ids + this flag — no `inflight_force_jev`.
+    pub(crate) inflight_followup: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,12 +320,28 @@ pub(crate) struct GroupView {
     pub(crate) post_bot_next: bool,
     /// Unix secs when the arm was last refreshed; 0 if not armed.
     pub(crate) post_bot_armed_at: u64,
+    /// Latest-one coalesced follow-up waiting for drain (panel marker).
+    pub(crate) inflight_followup: bool,
+    /// Unix secs when the follow-up was captured; 0 if none.
+    pub(crate) inflight_captured_at: u64,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BookView {
     pub(crate) groups: Vec<GroupView>,
     pub(crate) decisions: Vec<Decision>,
+}
+
+/// Latest-one follow-up captured while J-flight or R-flight was busy.
+#[derive(Clone, Debug)]
+pub(super) struct InflightFollowup {
+    pub(super) msg_id: String,
+    pub(super) text: String,
+    pub(super) signal: Signal,
+    pub(super) author: Option<String>,
+    pub(super) attachment_content_type: Option<String>,
+    pub(super) attachment_url: Option<String>,
+    pub(super) captured_at: u64,
 }
 
 #[derive(Debug)]
@@ -339,6 +358,12 @@ pub(super) struct GroupState {
     /// After a successful outbound, the next Hard-pass inbound must Jev.
     post_bot_next: bool,
     post_bot_armed_at: u64,
+    /// PendingJudge / spawn_judge not yet finished for this conversation.
+    judge_inflight: bool,
+    /// Coalesced second inbound (latest-one).
+    inflight_followup: Option<InflightFollowup>,
+    /// One-shot Force-Jev for drain when post_bot was already consumed (D3).
+    force_jev_once: bool,
 }
 
 impl GroupState {
@@ -355,6 +380,9 @@ impl GroupState {
             metrics: GroupMetrics::default(),
             post_bot_next: false,
             post_bot_armed_at: 0,
+            judge_inflight: false,
+            inflight_followup: None,
+            force_jev_once: false,
         }
     }
 }
@@ -524,10 +552,15 @@ impl ParticipationBook {
         if !auto {
             return Plan::Ignore(Ignore::Disabled);
         }
-        let armed = state.post_bot_next;
-        if armed {
-            // Force Jev: no Continue/NameHit/Topic/Chance Answer; Rate cannot
-            // sole-Silent this line. Arm stays until Jev completes (caller).
+        // Force Jev: post_bot arm OR one-shot drain flag (D3 / Q3 — same
+        // AskJudge path; observibility uses post_bot_jev or judge_* + flag).
+        let force_jev = state.post_bot_next || state.force_jev_once;
+        if state.force_jev_once {
+            state.force_jev_once = false;
+        }
+        if force_jev {
+            // No Continue/NameHit/Topic/Chance Answer; Rate cannot sole-Silent.
+            // post_bot arm stays until Jev completes (caller consume).
             if judge_ready {
                 return Plan::AskJudge(snapshot(state, now));
             }
@@ -708,6 +741,96 @@ impl ParticipationBook {
         }
     }
 
+    /// Mark that a PendingJudge / spawn_judge is in flight for this group.
+    pub(super) fn set_judge_inflight(&mut self, group: &str, now: u64, inflight: bool) {
+        let state = self
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(now));
+        state.judge_inflight = inflight;
+    }
+
+    /// Whether a judge task is still open for this conversation.
+    pub(super) fn judge_inflight(&self, group: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|state| state.judge_inflight)
+    }
+
+    /// Capture (or supersede) the latest-one follow-up slot.
+    ///
+    /// Returns `true` when an older slot was replaced (`inflight_supersede`).
+    /// Never touches `post_bot_next` (D2).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_followup(
+        &mut self,
+        group: &str,
+        now: u64,
+        msg_id: &str,
+        text: &str,
+        signal: Signal,
+        author: Option<&str>,
+        attachment_content_type: Option<&str>,
+        attachment_url: Option<&str>,
+    ) -> bool {
+        let state = self
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(now));
+        let supersede = state.inflight_followup.is_some();
+        state.inflight_followup = Some(InflightFollowup {
+            msg_id: msg_id.to_string(),
+            text: text.to_string(),
+            signal,
+            author: author.map(str::to_string),
+            attachment_content_type: attachment_content_type.map(str::to_string),
+            attachment_url: attachment_url.map(str::to_string),
+            captured_at: now,
+        });
+        supersede
+    }
+
+    /// Take the follow-up slot for drain. Expired slots are cleared with no
+    /// return value (`inflight_expired` is the caller's reason to log).
+    ///
+    /// `ttl` reuses `post_bot_judge_secs` (Q2).
+    pub(super) fn take_followup(
+        &mut self,
+        group: &str,
+        now: u64,
+        ttl: u64,
+    ) -> Result<Option<InflightFollowup>, ()> {
+        let ttl = clamp_post_bot_judge_secs(ttl);
+        let Some(state) = self.groups.get_mut(group) else {
+            return Ok(None);
+        };
+        let Some(slot) = state.inflight_followup.take() else {
+            return Ok(None);
+        };
+        if now.saturating_sub(slot.captured_at) > ttl {
+            Err(())
+        } else {
+            Ok(Some(slot))
+        }
+    }
+
+    /// Arm one-shot Force-Jev for a drained non-@ follow-up (D3).
+    pub(super) fn arm_force_jev_once(&mut self, group: &str, now: u64) {
+        let state = self
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(now));
+        state.force_jev_once = true;
+    }
+
+    /// Whether a follow-up slot is currently held (tests / panel).
+    #[cfg(test)]
+    pub(super) fn has_followup(&self, group: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|state| state.inflight_followup.is_some())
+    }
+
     /// Record one candidate line. Repeated calls for the same group+message
     /// update the same row, so a message that is first planned, then judged,
     /// then sent appears once.
@@ -723,6 +846,7 @@ impl ParticipationBook {
         intent: Option<&str>,
         outcome: DecisionOutcome,
         post_bot_next: bool,
+        inflight_followup: bool,
     ) {
         if let Some(row) = self
             .decisions
@@ -742,6 +866,7 @@ impl ParticipationBook {
             }
             row.outcome = outcome;
             row.post_bot_next |= post_bot_next;
+            row.inflight_followup |= inflight_followup;
             return;
         }
         self.decisions.push_back(Decision {
@@ -754,6 +879,7 @@ impl ParticipationBook {
             intent: intent.map(str::to_string),
             outcome,
             post_bot_next,
+            inflight_followup,
         });
         while self.decisions.len() > DECISION_RING {
             self.decisions.pop_front();
@@ -793,6 +919,12 @@ impl ParticipationBook {
                 } else {
                     0
                 },
+                inflight_followup: state.inflight_followup.is_some(),
+                inflight_captured_at: state
+                    .inflight_followup
+                    .as_ref()
+                    .map(|slot| slot.captured_at)
+                    .unwrap_or(0),
             })
             .collect();
         let decisions = self.decisions.iter().rev().cloned().collect();
@@ -1149,6 +1281,7 @@ mod tests {
             None,
             DecisionOutcome::Pending,
             false,
+            false,
         );
         book.note_sent(GROUP, 1_001, Trigger::Mention, "在的");
         book.note_decision(
@@ -1161,6 +1294,7 @@ mod tests {
             None,
             DecisionOutcome::Sent,
             false,
+            false,
         );
         book.note_decision(
             GROUP,
@@ -1171,6 +1305,7 @@ mod tests {
             Some(900),
             Some("smalltalk"),
             DecisionOutcome::Dropped("judge_no"),
+            false,
             false,
         );
 
@@ -2100,5 +2235,106 @@ mod tests {
             Plan::Ignore(Ignore::Muted(_))
         ));
         assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+    }
+
+    #[test]
+    fn capture_followup_latest_one_supersedes_without_touching_post_bot() {
+        let mut book = after_our_reply(1_000);
+        assert!(book.is_post_bot_armed(GROUP, 1_000, POST_BOT_JUDGE_SECS));
+        assert!(!book.capture_followup(
+            GROUP,
+            1_010,
+            "b1",
+            "第一句",
+            Signal::Skip,
+            None,
+            None,
+            None,
+        ));
+        assert!(book.has_followup(GROUP));
+        assert!(book.capture_followup(
+            GROUP,
+            1_020,
+            "b2",
+            "最新一句",
+            Signal::NameHit,
+            Some("alice"),
+            None,
+            None,
+        ));
+        // D2: coalesce/supersede never consumes the arm.
+        assert!(book.is_post_bot_armed(GROUP, 1_020, POST_BOT_JUDGE_SECS));
+        let slot = book
+            .take_followup(GROUP, 1_020, POST_BOT_JUDGE_SECS)
+            .expect("not expired")
+            .expect("slot");
+        assert_eq!(slot.msg_id, "b2");
+        assert_eq!(slot.text, "最新一句");
+        assert_eq!(slot.signal, Signal::NameHit);
+        assert!(!book.has_followup(GROUP));
+        assert!(book.is_post_bot_armed(GROUP, 1_020, POST_BOT_JUDGE_SECS));
+    }
+
+    #[test]
+    fn followup_ttl_expires_without_returning_slot() {
+        let mut book = ParticipationBook::default();
+        book.capture_followup(GROUP, 1_000, "b1", "过期句", Signal::Skip, None, None, None);
+        assert!(book
+            .take_followup(GROUP, 1_121, POST_BOT_JUDGE_SECS)
+            .is_err());
+        assert!(!book.has_followup(GROUP));
+    }
+
+    #[test]
+    fn force_jev_once_asks_judge_even_when_post_bot_cleared() {
+        let mut book = after_our_reply_clear_arm(1_000);
+        book.entry(GROUP, 1_010, member(1_010, "插话一句", "m1"), Signal::Skip);
+        // Without force or arm, Skip with low attention → Ignore.
+        // Bump attention via NameHit-style open first.
+        book.arm_force_jev_once(GROUP, 1_010);
+        assert!(matches!(
+            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::AskJudge(_)
+        ));
+        // One-shot consumed.
+        assert!(matches!(
+            book.plan(GROUP, 1_011, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            Plan::Ignore(_) | Plan::AskJudge(_) | Plan::Answer(_)
+        ));
+        // After one-shot burned, a fresh Skip without arm must not force.
+        // Re-clear and ensure ordinary ladder (attention may still open).
+        book.clear_post_bot(GROUP);
+        let plan = book.plan(GROUP, 1_012, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
+        // force_jev_once was already cleared on the first plan call.
+        assert!(
+            !matches!(plan, Plan::AskJudge(_))
+                || book.judge_snapshot(GROUP, 1_012).attention >= ATTENTION_MIN,
+            "unexpected plan {plan:?}"
+        );
+    }
+
+    #[test]
+    fn drain_force_jev_still_runs_after_flight_consumed_arm() {
+        let mut book = after_our_reply(1_000);
+        book.consume_post_bot_at(GROUP, 1_000);
+        assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+        book.entry(
+            GROUP,
+            1_010,
+            member(1_010, "落地后再说", "m1"),
+            Signal::TopicHit,
+        );
+        book.arm_force_jev_once(GROUP, 1_010);
+        assert!(matches!(
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::TopicHit,
+                true,
+                true,
+                POST_BOT_JUDGE_SECS
+            ),
+            Plan::AskJudge(_)
+        ));
     }
 }

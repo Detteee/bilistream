@@ -284,6 +284,13 @@ impl Memory {
         })
     }
 
+    /// Peek whether this scope already holds a reply lease (R-flight).
+    /// Does not consult the global cap — coalesce only cares about this room.
+    pub(crate) fn scope_busy(memory: &Arc<Mutex<Self>>, scope: Scope) -> bool {
+        let held = lock(memory);
+        held.inflight.get(&scope).copied().unwrap_or(0) >= SCOPE_LIMIT
+    }
+
     /// Record a turn that the group actually saw. Only a successful passive
     /// reply gets here, so a query, a failure line, or a refusal never pollutes
     /// the history the next turn is built from.
