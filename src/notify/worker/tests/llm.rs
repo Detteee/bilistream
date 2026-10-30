@@ -327,6 +327,7 @@ fn judged<'a>(
         attachment: None,
         author: None,
         brief,
+        force_followup: false,
     }
 }
 

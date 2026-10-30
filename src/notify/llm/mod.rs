@@ -422,6 +422,9 @@ pub(crate) struct Job {
     pub(crate) now: u64,
     /// ChatMemory knobs for this turn (short ring / window summary / extract).
     pub(crate) memory_cfg: LlmMemory,
+    /// Reply came from a Force-Jev / post_bot / inflight-drain yes. Shapes the
+    /// 【怎么聊】 force line in the reply prompt; false on every other door.
+    pub(crate) force_followup: bool,
 }
 
 /// The lookup tool this reply may use, if the operator turned it on.
@@ -587,6 +590,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),
         continuing: matches!(job.trigger, Trigger::Continue),
+        force_followup: job.force_followup,
         search: job.search.is_some(),
     };
 

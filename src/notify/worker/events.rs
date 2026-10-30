@@ -76,6 +76,8 @@ pub(super) struct Asked<'a> {
     /// What the judge thought the reply should say. Only the judged door has
     /// one, and only that door should pass it.
     pub(super) brief: Option<&'a super::super::llm::brief::Brief>,
+    /// Force-Jev / post_bot / inflight arm produced this reply: shapes 【怎么聊】.
+    pub(super) force_followup: bool,
 }
 
 /// The decision fields that move independently of its outcome. Bundled so
@@ -446,6 +448,7 @@ impl Worker {
                     attachment,
                     author,
                     brief: None,
+                    force_followup: false,
                 },
                 trigger,
                 now,
@@ -552,6 +555,8 @@ impl Worker {
                     attachment,
                     author,
                     post_bot_armed_at,
+                    true,
+                    Some("inflight_drain"),
                 );
             }
             participation::Plan::Answer(answer) => {
@@ -571,6 +576,7 @@ impl Worker {
                         attachment,
                         author,
                         brief: None,
+                        force_followup: false,
                     },
                     answer.trigger,
                     now,
@@ -766,6 +772,7 @@ impl Worker {
                 attachment,
                 author,
                 brief: None,
+                force_followup: false,
             },
             super::super::llm::Trigger::Mention,
             now,
@@ -961,6 +968,7 @@ impl Worker {
             stickers: self.sticker_names(),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
+            force_followup: false,
         };
         tokio::spawn(super::super::llm::run(job));
     }
@@ -1219,6 +1227,7 @@ impl Worker {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .set_judge_inflight(openid, now, true);
+                let followup_arm = post_bot_armed_at.is_some();
                 self.spawn_judge(
                     openid,
                     msg_id,
@@ -1227,6 +1236,8 @@ impl Worker {
                     attachment,
                     author,
                     post_bot_armed_at,
+                    followup_arm,
+                    followup_arm.then_some("force_jev"),
                 );
             }
             participation::Plan::Answer(answer) => {
@@ -1245,6 +1256,7 @@ impl Worker {
                         attachment,
                         author,
                         brief: None,
+                        force_followup: false,
                     },
                     answer.trigger,
                     now,
@@ -1375,6 +1387,8 @@ impl Worker {
         attachment: Option<&gateway::Attachment>,
         author: Option<&str>,
         post_bot_armed_at: Option<u64>,
+        followup_arm: bool,
+        trigger_reason: Option<&'static str>,
     ) {
         let post_bot = post_bot_armed_at.is_some();
         let ttl = self.cfg.llm.post_bot_judge_secs();
@@ -1541,6 +1555,8 @@ impl Worker {
             unasked_streak: snapshot.unasked_streak,
             burst: snapshot.burst,
             line: candidate.clone(),
+            followup_arm,
+            trigger_reason,
         };
         let tx = self.gateway_tx.clone();
         let drain_tx = self.inflight_drain_tx.clone();
@@ -1601,6 +1617,7 @@ impl Worker {
                             content: candidate,
                             attachment,
                             brief,
+                            force_followup: followup_arm,
                             at,
                         })
                         .await
@@ -1743,6 +1760,7 @@ impl Worker {
             attachment,
             author,
             brief,
+            force_followup,
         } = asked;
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
             return;
@@ -1861,6 +1879,7 @@ impl Worker {
             stickers: self.sticker_names(),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
+            force_followup,
         };
         self.spawn_reply(
             openid,

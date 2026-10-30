@@ -1007,6 +1007,8 @@ pub(crate) async fn test_llm_decide(
         fatigue: 0.2,
         unasked_streak: 1,
         burst: 0,
+            followup_arm: false,
+            trigger_reason: None,
     };
     let started = std::time::Instant::now();
     match judge.ask(&situation).await {

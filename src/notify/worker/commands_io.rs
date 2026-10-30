@@ -348,6 +348,7 @@ impl Worker {
                 content,
                 attachment,
                 brief,
+                force_followup,
                 at,
             } => {
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
@@ -359,6 +360,7 @@ impl Worker {
                         attachment: attachment.as_ref(),
                         author: author.as_deref(),
                         brief: brief.as_ref(),
+                        force_followup,
                     },
                     at,
                 );

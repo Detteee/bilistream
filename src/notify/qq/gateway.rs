@@ -139,6 +139,9 @@ pub enum GatewayEvent {
         /// produce one. Carried with the verdict rather than re-asked, so the
         /// decision and the reply see the same room.
         brief: Option<crate::notify::llm::brief::Brief>,
+        /// Judge call was on a Force-Jev / post_bot / inflight arm: reply prompt
+        /// gets the force 【怎么聊】 line.
+        force_followup: bool,
         at: u64,
     },
     /// GROUP_DEL_ROBOT: the bot was removed or the group stopped accepting.
@@ -303,6 +306,7 @@ impl std::fmt::Debug for GatewayEvent {
                 content: _,
                 attachment,
                 brief,
+                force_followup,
                 at,
             } => f
                 .debug_struct("Judged")
@@ -313,6 +317,7 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("attachment", &attachment)
                 // The brief is model text: log whether it exists, not what it says.
                 .field("brief", &brief.is_some())
+                .field("force_followup", force_followup)
                 .field("at", at)
                 .finish(),
         }

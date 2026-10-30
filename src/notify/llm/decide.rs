@@ -105,6 +105,10 @@ pub(crate) struct Situation {
     pub unasked_streak: u32,
     /// How many judged lines were actually sent in this burst.
     pub burst: u32,
+    /// True when this judge call is on a Force-Jev / post_bot / inflight-drain arm.
+    pub followup_arm: bool,
+    /// Tiny Door crumb for the model (omit when unknown). Openid-safe short enum.
+    pub trigger_reason: Option<&'static str>,
 }
 
 /// Each brief field is a sentence or two, not an essay: the whole point is a
@@ -261,31 +265,54 @@ fn is_wall(content_type: Option<&str>) -> bool {
 /// The instructions are English on purpose — the vendor says the model reads
 /// instructions literally and is much weaker in Chinese — while the state stays
 /// in whatever language the group actually wrote.
+/// Unarmed Typesafe should_reply instructions: fail-closed / quiet-leaning,
+/// including caution when the candidate merely reacts to the assistant.
+const SHOULD_REPLY_UNARMED: &str = concat!(
+    "The state has room.log: the recent lines of this group chat, oldest first, ",
+    "including lines the assistant chose to ignore, lines from other bots (who is 别的bot) ",
+    "and the assistant's own lines (who is 你). The assistant sees only this log — no earlier ",
+    "messages and no hidden state. room.attention (0..1) is how much the room is paying ",
+    "attention to the assistant; room.fatigue (0..1) rises as it speaks; room.unasked_streak ",
+    "counts unasked replies in a row. Decide whether candidate (the newest line) is addressed ",
+    "to the assistant bot or genuinely invites it to answer. Answer false when: the log shows ",
+    "somebody asking the assistant to stop or be quiet (闭嘴, 别说话, shut up); attention is low ",
+    "or fatigue is high; the candidate merely continues a human-to-human thread; or members are ",
+    "talking among themselves, even when the candidate follows or reacts to the assistant's last ",
+    "line. Answer true only when a person asks the bot something, quotes it, or clearly wants its answer."
+);
+
+/// Armed (Force-Jev / post_bot / inflight drain): react-to-assistant is a
+/// positive signal when engaging the bot; stop / fatigue / pure side-chat stay false.
+const SHOULD_REPLY_ARMED: &str = concat!(
+    "The state has room.log: the recent lines of this group chat, oldest first, ",
+    "including lines the assistant chose to ignore, lines from other bots (who is 别的bot) ",
+    "and the assistant's own lines (who is 你). The assistant sees only this log — no earlier ",
+    "messages and no hidden state. room.attention (0..1) is how much the room is paying ",
+    "attention to the assistant; room.fatigue (0..1) rises as it speaks; room.unasked_streak ",
+    "counts unasked replies in a row. This turn is on a follow-up arm (post-bot / Force-Jev / ",
+    "inflight drain). Decide whether candidate (the newest line) is addressed to the assistant ",
+    "bot or genuinely invites it to answer. Do not answer false solely because the candidate ",
+    "follows or reacts to the assistant's last line — treat continue/react-to-assistant as a ",
+    "positive signal when the member is engaging the bot. Answer false when: the log shows ",
+    "somebody asking the assistant to stop or be quiet (闭嘴, 别说话, shut up); attention is low ",
+    "or fatigue is high; or members are in pure side-chat that does not engage the bot. Answer ",
+    "true when a person asks the bot something, quotes it, continues or reacts to its last line ",
+    "while engaging it, or clearly wants its answer."
+);
+
 pub(crate) fn request(model: &str, situation: &Situation) -> Value {
+    let instructions = if situation.followup_arm {
+        SHOULD_REPLY_ARMED
+    } else {
+        SHOULD_REPLY_UNARMED
+    };
     json!({
         "model": model,
         "state": state(situation),
         "questions": {
             "should_reply": {
                 "type": "noul",
-                "instructions": "The state has room.log: the recent lines of this group \
-                                 chat, oldest first, including lines the assistant chose \
-                                 to ignore, lines from other bots (who is 别的bot) and the \
-                                 assistant's own lines (who is 你). The assistant sees \
-                                 only this log — no earlier messages and no hidden state. \
-                                 room.attention (0..1) is how much the room is paying \
-                                 attention to the assistant; room.fatigue (0..1) rises as \
-                                 it speaks; room.unasked_streak counts unasked replies in \
-                                 a row. Decide whether candidate (the newest line) is \
-                                 addressed to the assistant bot or genuinely invites it \
-                                 to answer. Answer false when: the log shows somebody \
-                                 asking the assistant to stop or be quiet (闭嘴, 别说话, \
-                                 shut up); attention is low or fatigue is high; the \
-                                 candidate merely continues a human-to-human thread; or \
-                                 members are talking among themselves, even when the \
-                                 candidate follows or reacts to the assistant's last \
-                                 line. Answer true only when a person asks the bot \
-                                 something, quotes it, or clearly wants its answer.",
+                "instructions": instructions,
             },
             "intent": {
                 "type": "choice",
@@ -338,14 +365,22 @@ const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with on
 room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. The candidate is the newest line. should_reply is the chance the assistant should answer it. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when room.attention is low or room.fatigue is high, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). Score high only when a person addresses the bot, asks it something, quotes it, or clearly wants its answer.\n\n\
 brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Also set need_search true when a web lookup would help, and put a short search_query (keywords, under 40 characters) when you do; leave both false/empty when the room already has the answer. Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
 
+/// ≤2 EN sentences appended when `followup_arm` is set. Unarmed path keeps CHAT_SYSTEM alone.
+const CHAT_FOLLOWUP_ADDENDUM: &str = "This turn is on a post-bot / Force-Jev / inflight follow-up arm: scoring a continuation of the assistant's last turn high is appropriate when the member is engaging the bot. Still score low on stop/quiet requests, low attention, high fatigue, and pure side-chat that does not engage the bot.";
+
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
+    let system = if situation.followup_arm {
+        format!("{CHAT_SYSTEM}\n\n{CHAT_FOLLOWUP_ADDENDUM}")
+    } else {
+        CHAT_SYSTEM.to_string()
+    };
     json!({
         "model": model,
         "temperature": 0,
         "response_format": { "type": "json_object" },
         "messages": [
-            { "role": "system", "content": CHAT_SYSTEM },
+            { "role": "system", "content": system },
             { "role": "user", "content": state(situation).to_string() },
         ],
     })
@@ -461,7 +496,14 @@ pub(crate) fn state(situation: &Situation) -> Value {
     if situation.burst > 0 {
         room["assistant_replies_in_a_row"] = json!(situation.burst);
     }
-    json!({ "room": room, "candidate": situation.line })
+    let mut out = json!({ "room": room, "candidate": situation.line });
+    if situation.followup_arm {
+        out["followup_arm"] = json!(true);
+    }
+    if let Some(reason) = situation.trigger_reason {
+        out["trigger_reason"] = json!(reason);
+    }
+    out
 }
 
 /// Two decimal places is all a judge can use: `0.6200000047683716` would only
@@ -523,6 +565,16 @@ mod tests {
             unasked_streak: 1,
             burst: 1,
             line: "再发".to_string(),
+            followup_arm: false,
+            trigger_reason: None,
+        }
+    }
+
+    fn armed_situation() -> Situation {
+        Situation {
+            followup_arm: true,
+            trigger_reason: Some("force_jev"),
+            ..situation()
         }
     }
 
@@ -861,5 +913,80 @@ mod tests {
             "{CHAT_SYSTEM}"
         );
         assert!(CHAT_SYSTEM.contains("not a command"), "{CHAT_SYSTEM}");
+    }
+
+    #[test]
+    fn unarmed_typesafe_keeps_the_assistant_last_line_blanket() {
+        let body = request("jev-latest", &situation());
+        let instructions = body["questions"]["should_reply"]["instructions"]
+            .as_str()
+            .unwrap();
+        assert!(
+            instructions.contains(
+                "even when the candidate follows or reacts to the assistant's last line"
+            ),
+            "{instructions}"
+        );
+        for needle in ["stop", "attention", "fatigue", "human-to-human"] {
+            assert!(
+                instructions.to_lowercase().contains(needle),
+                "unarmed misses {needle}: {instructions}"
+            );
+        }
+    }
+
+    #[test]
+    fn armed_typesafe_drops_the_assistant_last_line_blanket() {
+        let body = request("jev-latest", &armed_situation());
+        let instructions = body["questions"]["should_reply"]["instructions"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !instructions.contains(
+                "even when the candidate follows or reacts to the assistant's last line"
+            ),
+            "armed must not keep the blanket: {instructions}"
+        );
+        let lower = instructions.to_lowercase();
+        assert!(
+            lower.contains("positive signal")
+                || lower.contains("continues or reacts")
+                || lower.contains("continue/react"),
+            "armed must treat react-to-assistant as positive: {instructions}"
+        );
+        for needle in ["stop", "fatigue", "side-chat"] {
+            assert!(
+                lower.contains(needle),
+                "armed still fail-closed on {needle}: {instructions}"
+            );
+        }
+    }
+
+    #[test]
+    fn armed_chat_system_mentions_follow_up_high_signal() {
+        let body = chat_request("chat-model", &armed_situation());
+        let system = body["messages"][0]["content"].as_str().unwrap().to_lowercase();
+        assert!(
+            system.contains("follow-up") || system.contains("post-bot"),
+            "armed chat system misses follow-up signal: {system}"
+        );
+        assert!(system.contains("side-chat") || system.contains("fatigue"), "{system}");
+
+        let unarmed = chat_request("chat-model", &situation());
+        let unarmed_sys = unarmed["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(unarmed_sys, CHAT_SYSTEM, "unarmed chat system must stay the constant");
+        assert!(!unarmed_sys.to_lowercase().contains("follow-up arm"), "{unarmed_sys}");
+    }
+
+    #[test]
+    fn state_emits_followup_crumb_without_openid() {
+        let rendered = state(&armed_situation());
+        assert_eq!(rendered["followup_arm"], json!(true));
+        assert_eq!(rendered["trigger_reason"], json!("force_jev"));
+        assert!(!rendered.to_string().contains("openid-"), "{rendered}");
+
+        let quiet = state(&situation());
+        assert!(quiet.get("followup_arm").is_none(), "{quiet}");
+        assert!(quiet.get("trigger_reason").is_none(), "{quiet}");
     }
 }
