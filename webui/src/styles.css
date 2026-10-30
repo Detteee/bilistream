@@ -6800,6 +6800,18 @@ html.light-theme .analytics {
   margin: var(--sp-1) 0 0;
   color: var(--muted);
 }
+.notify-settings .notify-llm-gate-footnote {
+  margin: calc(var(--sp-1) * -1) 0 var(--sp-2);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-participation-armed,
+.notify-settings .notify-llm-decision-post-bot {
+  font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-decision[data-post-bot-next="1"] .notify-llm-decision-why {
+  color: var(--warn, var(--text));
+}
 .notify-settings .notify-llm-decision-why {
   font-weight: 600;
   color: var(--text);

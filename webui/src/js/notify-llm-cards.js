@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -759,6 +759,10 @@ function renderParticipationLegend(doc, els, layers) {
   const columns = Array.isArray(layers) && layers.length
     ? layers
     : groupReasonsByLayer([]);
+  if (els.participationFootnote) {
+    els.participationFootnote.textContent = PARTICIPATION_POST_BOT_FOOTNOTE;
+    els.participationFootnote.hidden = false;
+  }
   els.participationLegend.replaceChildren(...columns.filter(col => PARTICIPATION_LAYER_ORDER.includes(col.layer)).map(col => {
     const column = doc.createElement('div');
     column.className = 'notify-llm-gate-col';
@@ -818,6 +822,12 @@ function renderParticipationInto(doc, els, participation, options = {}) {
       state.className = muted ? 'cluster-badge is-active' : 'cluster-badge';
       state.textContent = muted ? `静音到 ${formatUtc8(group.muted_until)}` : '未静音';
       head.append(label, state);
+      if (group.post_bot_next === true) {
+        const armed = doc.createElement('span');
+        armed.className = 'cluster-badge is-active notify-llm-participation-armed';
+        armed.textContent = '出站待判';
+        head.append(armed);
+      }
       if (muted) {
         const resume = doc.createElement('button');
         resume.type = 'button';
@@ -851,6 +861,7 @@ function renderParticipationInto(doc, els, participation, options = {}) {
       if (strip.reason) row.dataset.reason = strip.reason;
       if (strip.pending) row.dataset.pending = '1';
       if (strip.sent) row.dataset.sent = '1';
+      if (strip.post_bot_next) row.dataset.postBotNext = '1';
 
       const time = doc.createElement('time');
       time.textContent = formatUtc8(strip.at);
@@ -883,6 +894,13 @@ function renderParticipationInto(doc, els, participation, options = {}) {
       layer.hidden = !strip.layer;
 
       row.append(time, who, trigger, judge, send, why, layer);
+      // judge_no + post_bot_next keeps reason id; badge carries post-bot decline context.
+      if (strip.post_bot_next) {
+        const mark = doc.createElement('span');
+        mark.className = 'cluster-badge notify-llm-decision-post-bot';
+        mark.textContent = strip.reason === 'judge_no' ? '出站后不接' : '出站后';
+        row.append(mark);
+      }
       if (Number.isInteger(strip.probability)) {
         const probability = doc.createElement('span');
         probability.className = 'notify-llm-decision-probability';

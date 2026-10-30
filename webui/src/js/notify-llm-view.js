@@ -348,6 +348,7 @@ export const IDS = {
   participationCount: 'notify-llm-participation-count',
   participationEmpty: 'notify-llm-participation-empty',
   participationLegend: 'notify-llm-participation-legend',
+  participationFootnote: 'notify-llm-participation-footnote',
   participationDecisions: 'notify-llm-participation-decisions',
   participationError: 'notify-llm-participation-error',
   personaDefault: 'notify-llm-persona-default',
@@ -607,6 +608,29 @@ export const PARTICIPATION_LAYER_LABELS = {
   reply: '发送',
 };
 
+/** Client fallback for post-bot reasons; API reason/reason_zh/layer win when present. */
+export const PARTICIPATION_POST_BOT_CATALOG = [
+  { reason: 'post_bot_armed', reason_zh: '出站后待判', layer: 'wake' },
+  { reason: 'post_bot_jev', reason_zh: '出站后快判', layer: 'jev' },
+  { reason: 'post_bot_expired', reason_zh: '出站待判已过期', layer: 'wake' },
+];
+
+/** Legend footnote under the five-layer gate (order unchanged). */
+export const PARTICIPATION_POST_BOT_FOOTNOTE =
+  '机器人刚发过消息/通知时，下一句（除 @/引用）必经快判。';
+
+/** TTL for armed post-bot next (mirrors llm.post_bot_judge_secs clamp). */
+export const POST_BOT_JUDGE_SECS_DEFAULT = 120;
+export const POST_BOT_JUDGE_SECS_MIN = 60;
+export const POST_BOT_JUDGE_SECS_MAX = 300;
+
+export function clampPostBotJudgeSecs(value, fallback = POST_BOT_JUDGE_SECS_DEFAULT) {
+  const n = intOr(value, fallback);
+  if (n < POST_BOT_JUDGE_SECS_MIN) return POST_BOT_JUDGE_SECS_MIN;
+  if (n > POST_BOT_JUDGE_SECS_MAX) return POST_BOT_JUDGE_SECS_MAX;
+  return n;
+}
+
 /** Legacy drop ids → current Reason ids (mirrors pipeline::Reason::from_id). */
 export const PARTICIPATION_REASON_ALIASES = {
   disabled: 'auto_off',
@@ -660,20 +684,22 @@ export function groupReasonsByLayer(reasons) {
 /**
  * Map one decision row into observation-strip fields.
  * why uses reason_zh only (same vocabulary as logs). Pending may lack reason.
+ * Decline after post-bot arm stays reason=judge_no + post_bot_next (no new id).
  */
 export function decisionStripRow(decision, catalog = []) {
   const row = decision && typeof decision === 'object' ? decision : {};
   const catalogList = Array.isArray(catalog) ? catalog : [];
-  const byId = new Map(
-    catalogList.map(item => {
-      const id = resolveParticipationReasonId(item?.reason);
-      return [id, item];
-    }).filter(([id]) => id),
-  );
+  // API catalog preferred; client post-bot rows fill gaps for older payloads / tests.
+  const byId = new Map();
+  for (const item of [...PARTICIPATION_POST_BOT_CATALOG, ...catalogList]) {
+    const id = resolveParticipationReasonId(item?.reason);
+    if (id) byId.set(id, item);
+  }
 
   let reason = row.reason == null || row.reason === '' ? null : resolveParticipationReasonId(row.reason);
   let reasonZh = row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh);
   let layer = row.layer == null || row.layer === '' ? null : String(row.layer);
+  const postBotNext = row.post_bot_next === true;
 
   // If API only sent a legacy id / outcome label, prefer catalog zh + layer.
   if (reason && byId.has(reason)) {
@@ -705,6 +731,15 @@ export function decisionStripRow(decision, catalog = []) {
   else if (pending && String(row.trigger ?? '') === 'judged') judgeLabel = '判中';
   else if (row.judged === false && (outcome || reason)) judgeLabel = '未判';
 
+  // Armed pending without a reason id yet → strip shows 出站后快判 (jev).
+  if (postBotNext && pending && !reason && !reasonZh) {
+    const hit = byId.get('post_bot_jev');
+    if (hit) {
+      reasonZh = String(hit.reason_zh ?? '出站后快判');
+      layer = layer || String(hit.layer ?? 'jev');
+    }
+  }
+
   return {
     local_id: row.local_id,
     label: String(row.label ?? ''),
@@ -718,6 +753,7 @@ export function decisionStripRow(decision, catalog = []) {
     reason,
     reason_zh: reasonZh,
     layer: layer || null,
+    post_bot_next: postBotNext,
     pending,
     sent,
     trigger_label: null, // filled by renderer with PARTICIPATION_TRIGGERS
@@ -746,6 +782,8 @@ export function normalizeParticipation(value) {
       replies_per_100: Number(row.replies_per_100) || 0,
       continue_share: Number(row.continue_share) || 0,
       judge_pass_rate: Number(row.judge_pass_rate) || 0,
+      post_bot_next: row.post_bot_next === true,
+      post_bot_armed_at: intOr(row.post_bot_armed_at, 0),
     }];
   });
   const reasons = (Array.isArray(raw.reasons) ? raw.reasons : []).flatMap(item => {
@@ -776,6 +814,7 @@ export function normalizeParticipation(value) {
       reason: row.reason == null || row.reason === '' ? null : resolveParticipationReasonId(row.reason),
       reason_zh: row.reason_zh == null || row.reason_zh === '' ? null : String(row.reason_zh),
       layer: row.layer == null || row.layer === '' ? null : String(row.layer),
+      post_bot_next: row.post_bot_next === true,
     };
     return [decisionStripRow(base, reasons)];
   });
@@ -919,6 +958,7 @@ export function llmView(data) {
       decide: normalizeDecide(null),
       commentLive: false,
       commentGrace: LLM_COMMENT_GRACE_DEFAULT,
+      postBotJudgeSecs: POST_BOT_JUDGE_SECS_DEFAULT,
       personas: normalizePersonas(null),
       revision: 0,
       secretRevision: null,
@@ -966,6 +1006,8 @@ export function llmView(data) {
     commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
     // 等评论的秒数也是普通配置字段，回读视图里没有时就落在 config 快照上。
     commentGrace: clampCommentGrace(root.llm?.comment_grace_secs ?? llm.comment_grace_secs),
+    // Read-only TTL for post-bot arm (backend knob); no panel control this chunk.
+    postBotJudgeSecs: clampPostBotJudgeSecs(root.llm?.post_bot_judge_secs ?? llm.post_bot_judge_secs),
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
