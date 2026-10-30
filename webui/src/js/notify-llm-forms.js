@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeMemoryKnobs, memoryKnobsPatch, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -812,6 +812,98 @@ async function deleteKnowledge(id, label) {
   }
 }
 
+function readPacksScope() {
+  const els = elements();
+  const all = els.packsScopeAll?.checked !== false && els.packsScopeGroups?.checked !== true;
+  if (all) return 'all';
+  const ids = [];
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const input of document.querySelectorAll('.notify-llm-packs-scope-id')) {
+      if (input.checked) ids.push(input.value);
+    }
+  }
+  return knowledgeScopeQuery(false, ids);
+}
+
+function selectedPackPaths() {
+  const byPack = new Map();
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return byPack;
+  for (const input of document.querySelectorAll('.notify-llm-pack-file-input:checked')) {
+    const packId = String(input.dataset.packId || '').trim();
+    const path = String(input.value || '').trim();
+    if (!packId || !path) continue;
+    if (!byPack.has(packId)) byPack.set(packId, []);
+    byPack.get(packId).push(path);
+  }
+  return byPack;
+}
+
+async function importPacks() {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.packsError);
+  setText(els.packsResult, '');
+  const selected = selectedPackPaths();
+  if (!selected.size) {
+    showError(els.packsError, '先勾选要导入的文件。');
+    return;
+  }
+  const scope = readPacksScope();
+  state.busy = true;
+  setBusy(true);
+  const summaries = [];
+  let anyImported = false;
+  try {
+    for (const [packId, paths] of selected) {
+      const body = packImportPayload(packId, paths, scope);
+      const result = await postJson(LLM_PACKS_IMPORT_PATH, body);
+      const data = result?.data || result;
+      summaries.push(packImportSummary(data));
+      if (Array.isArray(data?.imported) && data.imported.some(item => item?.ok !== false)) {
+        anyImported = true;
+      }
+    }
+    setText(els.packsResult, summaries.join(' '));
+    if (anyImported) {
+      showNotification('知识包已导入', 'success');
+      await reloadPanel();
+    } else {
+      setBusy(false);
+      screen.renderPacksInto(document, elements(), state.view, { disabled: false });
+    }
+  } catch (error) {
+    setBusy(false);
+    showError(els.packsError, packsErrorMessage(error));
+  }
+}
+
+function readMemoryKnobsForm() {
+  const els = elements();
+  return {
+    short_turns: els.memoryShortTurns?.value,
+    short_chars: els.memoryShortChars?.value,
+    idle_secs: els.memoryIdleSecs?.value,
+    window_summary: {
+      enabled: els.memoryWindowSummary?.checked === true,
+      summary_provider_id: els.memorySummaryProvider?.value ?? '',
+    },
+    extract: {
+      enabled: els.memoryExtract?.checked === true,
+      every_k: els.memoryExtractEveryK?.value,
+      max_facts: els.memoryExtractMaxFacts?.value,
+    },
+  };
+}
+
+function syncMemoryKnobDisabled() {
+  const els = elements();
+  const summaryOn = els.memoryWindowSummary?.checked === true;
+  const extractOn = els.memoryExtract?.checked === true;
+  if (els.memorySummaryProvider) els.memorySummaryProvider.disabled = state.busy || !state.view?.ready || !summaryOn;
+  if (els.memoryExtractEveryK) els.memoryExtractEveryK.disabled = state.busy || !state.view?.ready || !extractOn;
+  if (els.memoryExtractMaxFacts) els.memoryExtractMaxFacts.disabled = state.busy || !state.view?.ready || !extractOn;
+}
+
 function readDecideForm() {
   const els = elements();
   const form = {};
@@ -936,6 +1028,8 @@ async function saveConfig() {
     pins: parsePins(els.pins?.value),
     aliases: parseAliases(els.aliases?.value),
     wake,
+    memory: readMemoryKnobsForm(),
+    memoryFallback: state.view.memoryKnobs,
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
@@ -1513,6 +1607,26 @@ function wire() {
   };
   els.knowledgeScopeAll?.addEventListener('change', syncKnowledgeScope);
   els.knowledgeScopeGroups?.addEventListener('change', syncKnowledgeScope);
+  els.packsImport?.addEventListener('click', importPacks);
+  const syncPacksScope = () => {
+    screen.renderPacksInto(document, elements(), state.view, {
+      disabled: state.busy || !state.view?.ready,
+    });
+  };
+  els.packsScopeAll?.addEventListener('change', syncPacksScope);
+  els.packsScopeGroups?.addEventListener('change', syncPacksScope);
+  const memoryKnobChanged = () => {
+    syncMemoryKnobDisabled();
+    markDirty();
+  };
+  els.memoryShortTurns?.addEventListener('input', memoryKnobChanged);
+  els.memoryShortChars?.addEventListener('input', memoryKnobChanged);
+  els.memoryIdleSecs?.addEventListener('input', memoryKnobChanged);
+  els.memoryWindowSummary?.addEventListener('change', memoryKnobChanged);
+  els.memorySummaryProvider?.addEventListener('input', memoryKnobChanged);
+  els.memoryExtract?.addEventListener('change', memoryKnobChanged);
+  els.memoryExtractEveryK?.addEventListener('input', memoryKnobChanged);
+  els.memoryExtractMaxFacts?.addEventListener('input', memoryKnobChanged);
   els.knowledgeFile?.addEventListener('change', () => {
     hideError(els.knowledgeError);
     const file = els.knowledgeFile?.files?.[0];

@@ -63,6 +63,27 @@ export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
 export const LLM_KNOWLEDGE_REJECT = '只接受 .md / .txt，且不超过 512 KiB。';
 export const LLM_KNOWLEDGE_EMPTY = '还没有文档。';
 export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
+export const LLM_PACKS_PATH = '/api/notify/llm/packs';
+export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
+export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
+export const LLM_MEMORY_LAYER_ORDER = Object.freeze(['short_ring', 'episode', 'profile']);
+export const LLM_MEMORY_LAYER_LABELS = Object.freeze({
+  short_ring: '短对话环 (Memory ring)',
+  episode: 'Episode',
+  profile: 'Profile',
+});
+export const LLM_MEMORY_LAYER_NOTE = '社交 RoomLog 不是短轮次；窗口摘要只接线 Memory ring。摘要失败只截断旧轮，不会让接话「接不上」。';
+export const LLM_MEMORY_DEFAULTS = Object.freeze({
+  short_turns: 6,
+  short_chars: 4096,
+  idle_secs: 1800,
+  episodes_per_group: 40,
+  episodes_total: 200,
+  importance_default: 3,
+  fresh_half_days: 14,
+  window_summary: Object.freeze({ enabled: false, summary_provider_id: '', timeout_secs: 8 }),
+  extract: Object.freeze({ enabled: false, every_k: 10, max_facts: 3 }),
+});
 export const NEW_SEARCH_PROVIDER_ID = '__new_search__';
 // 兼容旧导入名。
 export const LLM_SEARCH_BACKENDS = LLM_SEARCH_KINDS;
@@ -345,6 +366,25 @@ export const IDS = {
   personaDirty: 'notify-llm-persona-dirty',
   personaResult: 'notify-llm-persona-result',
   personaError: 'notify-llm-persona-error',
+  packsList: 'notify-llm-packs-list',
+  packsCount: 'notify-llm-packs-count',
+  packsEmpty: 'notify-llm-packs-empty',
+  packsImport: 'notify-llm-packs-import',
+  packsResult: 'notify-llm-packs-result',
+  packsError: 'notify-llm-packs-error',
+  packsScopeAll: 'notify-llm-packs-scope-all',
+  packsScopeGroups: 'notify-llm-packs-scope-groups',
+  packsScopeList: 'notify-llm-packs-scope-list',
+  memoryLayers: 'notify-llm-memory-layers',
+  memoryShortTurns: 'notify-llm-memory-short-turns',
+  memoryShortChars: 'notify-llm-memory-short-chars',
+  memoryIdleSecs: 'notify-llm-memory-idle-secs',
+  memoryWindowSummary: 'notify-llm-memory-window-summary',
+  memorySummaryProvider: 'notify-llm-memory-summary-provider',
+  memoryExtract: 'notify-llm-memory-extract',
+  memoryExtractEveryK: 'notify-llm-memory-extract-every-k',
+  memoryExtractMaxFacts: 'notify-llm-memory-extract-max-facts',
+  memoryKnobsHelp: 'notify-llm-memory-knobs-help',
 };
 
 export function llmElements(doc = document) {
@@ -859,6 +899,10 @@ export function llmView(data) {
       switches: { episodic: true, knowledge: true, members: true, auto: false, direct: true, stickers: true },
       providers: [],
       memory: [],
+      memoryKnobs: normalizeMemoryKnobs(null),
+      memoryLayers: memoryLayerLabelsSafe(null),
+      packs: [],
+      packsErrors: 0,
       memberProfiles: [],
       stickerItems: [],
       model: '',
@@ -908,6 +952,10 @@ export function llmView(data) {
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
     knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
+    packs: normalizePacks(root.llm?.packs).packs,
+    packsErrors: normalizePacks(root.llm?.packs).errors,
+    memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
+    memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
     assistantGroups: normalizeAssistantGroups(root.groups),
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
@@ -1041,7 +1089,18 @@ export function normalizeKnowledgeDoc(doc = {}) {
     chunk_count: intOr(raw.chunk_count, 0),
     scope,
     scope_summary: String(raw.scope_summary ?? (scope.all_assistant_groups ? '全部助手群' : `${scope.local_ids.length} 个群`)),
+    source_pack: String(raw.source_pack ?? '').trim(),
+    source_path: String(raw.source_path ?? '').trim(),
+    pack_version: String(raw.pack_version ?? '').trim(),
   };
+}
+
+/** Provenance badge for knowledge list — never rewrite the title. */
+export function knowledgeProvenanceLabel(doc) {
+  const pack = String(doc?.source_pack ?? '').trim();
+  if (!pack) return '';
+  const version = String(doc?.pack_version ?? '').trim();
+  return version ? `包:${pack} / ${version}` : `包:${pack}`;
 }
 
 export function normalizeKnowledgeDocs(raw) {
@@ -1108,6 +1167,197 @@ export function knowledgeErrorMessage(error) {
     return LLM_KNOWLEDGE_REJECT;
   }
   return body.message || data.message || error?.message || '上传失败，请稍后重试。';
+}
+
+// ---------- 纯函数：本地知识包 ----------
+
+export function packFileSelectable(file) {
+  const raw = file && typeof file === 'object' ? file : {};
+  const skip = String(raw.skip_reason ?? '').trim();
+  return raw.uploadable === true && !skip;
+}
+
+export function normalizePackFile(file = {}) {
+  const raw = file && typeof file === 'object' ? file : {};
+  const skip = String(raw.skip_reason ?? '').trim();
+  const uploadable = raw.uploadable === true;
+  return {
+    path: String(raw.path ?? '').trim(),
+    title: String(raw.title ?? '').trim(),
+    bytes: intOr(raw.bytes, 0),
+    uploadable,
+    priority: intOr(raw.priority, 0),
+    suggested_scope: String(raw.suggested_scope ?? '').trim(),
+    skip_reason: skip,
+    selectable: uploadable && !skip,
+  };
+}
+
+export function normalizePack(pack = {}) {
+  const raw = pack && typeof pack === 'object' ? pack : {};
+  const files = (Array.isArray(raw.files) ? raw.files : []).map(normalizePackFile)
+    .filter(file => file.path)
+    .sort((a, b) => (b.priority - a.priority) || a.path.localeCompare(b.path));
+  const id = String(raw.id ?? '').trim();
+  return {
+    id,
+    title: String(raw.title ?? '').trim() || id,
+    version: String(raw.version ?? '0').trim() || '0',
+    description: String(raw.description ?? '').trim(),
+    tags: Array.isArray(raw.tags) ? raw.tags.map(tag => String(tag ?? '').trim()).filter(Boolean) : [],
+    suggested_scope: String(raw.suggested_scope ?? '').trim(),
+    attribution: String(raw.attribution ?? '').trim(),
+    file_count: intOr(raw.file_count, files.length),
+    uploadable_count: intOr(raw.uploadable_count, files.filter(file => file.selectable).length),
+    files,
+  };
+}
+
+export function normalizePacks(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.packs) ? raw.packs : []);
+  const packs = list.map(normalizePack).filter(pack => pack.id);
+  packs.sort((a, b) => a.id.localeCompare(b.id));
+  const errors = intOr(raw?.errors, 0);
+  return { packs, errors: errors < 0 ? 0 : errors };
+}
+
+/** Default-checked paths: selectable files, higher priority first. */
+export function defaultPackSelection(pack) {
+  const files = Array.isArray(pack?.files) ? pack.files : [];
+  return files.filter(packFileSelectable).map(file => file.path);
+}
+
+export function packImportPayload(packId, paths, scope = 'all') {
+  const ids = (Array.isArray(paths) ? paths : [])
+    .map(path => String(path ?? '').trim())
+    .filter(Boolean);
+  return {
+    pack_id: String(packId ?? '').trim(),
+    paths: ids,
+    scope: String(scope || 'all'),
+  };
+}
+
+export function packImportSummary(result) {
+  const raw = result && typeof result === 'object' ? result : {};
+  const imported = Array.isArray(raw.imported) ? raw.imported : [];
+  const skipped = Array.isArray(raw.skipped) ? raw.skipped : [];
+  const ok = imported.filter(item => item?.ok !== false).length;
+  const skip = skipped.length + imported.filter(item => item?.ok === false).length;
+  if (!ok && !skip) return '没有可导入的文件。';
+  if (skip) return `已导入 ${ok} 个，跳过 ${skip} 个。`;
+  return `已导入 ${ok} 个。`;
+}
+
+export function packsErrorMessage(error) {
+  const body = error?.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  return body.message || data.message || error?.message || '知识包导入失败，请稍后重试。';
+}
+
+// ---------- 纯函数：记忆 knobs（短轮 Memory ring / Episode / Profile） ----------
+
+function clampInt(value, min, max, fallback) {
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
+    return fallback;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function normalizeMemoryKnobs(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const d = LLM_MEMORY_DEFAULTS;
+  const windowRaw = source.window_summary && typeof source.window_summary === 'object'
+    ? source.window_summary
+    : {};
+  const extractRaw = source.extract && typeof source.extract === 'object'
+    ? source.extract
+    : {};
+  return {
+    short_turns: clampInt(source.short_turns, 1, 24, d.short_turns),
+    short_chars: clampInt(source.short_chars, 512, 16384, d.short_chars),
+    idle_secs: clampInt(source.idle_secs, 60, 86400, d.idle_secs),
+    episodes_per_group: clampInt(source.episodes_per_group, 1, 200, d.episodes_per_group),
+    episodes_total: clampInt(source.episodes_total, 1, 1000, d.episodes_total),
+    importance_default: clampInt(source.importance_default, 1, 5, d.importance_default),
+    fresh_half_days: clampInt(source.fresh_half_days, 1, 365, d.fresh_half_days),
+    window_summary: {
+      enabled: windowRaw.enabled === true,
+      summary_provider_id: String(windowRaw.summary_provider_id ?? '').trim().slice(0, 16),
+      timeout_secs: clampInt(windowRaw.timeout_secs, 1, 30, d.window_summary.timeout_secs),
+    },
+    extract: {
+      enabled: extractRaw.enabled === true,
+      every_k: clampInt(extractRaw.every_k, 3, 30, d.extract.every_k),
+      max_facts: clampInt(extractRaw.max_facts, 1, 8, d.extract.max_facts),
+    },
+  };
+}
+
+export function memoryLayersLegend(layers) {
+  const raw = layers && typeof layers === 'object' ? layers : {};
+  return {
+    short_ring: String(raw.short_ring ?? LLM_MEMORY_LAYER_LABELS.short_ring),
+    episode: String(raw.episode ?? LLM_MEMORY_LAYER_LABELS.episode),
+    profile: String(raw.profile ?? LLM_MEMORY_LAYER_LABELS.profile),
+    note: String(raw.note ?? LLM_MEMORY_LAYER_NOTE),
+  };
+}
+
+/** Product copy must never call RoomLog the short ring. */
+export function memoryLayerLabelsSafe(legend) {
+  const layers = memoryLayersLegend(legend);
+  const joined = `${layers.short_ring} ${layers.episode} ${layers.profile} ${layers.note}`;
+  if (/短轮次\s*[(（]?\s*RoomLog/i.test(joined) || /RoomLog\s*是短/.test(joined)) {
+    return memoryLayersLegend(null);
+  }
+  // short_ring label must not be just "RoomLog"
+  if (/^RoomLog$/i.test(String(layers.short_ring).trim())) {
+    return memoryLayersLegend(null);
+  }
+  return layers;
+}
+
+export function memoryKnobsPatch(form = {}, fallback = null) {
+  const base = normalizeMemoryKnobs(fallback);
+  const source = form && typeof form === 'object' ? form : {};
+  const windowForm = source.window_summary && typeof source.window_summary === 'object'
+    ? source.window_summary
+    : source;
+  const extractForm = source.extract && typeof source.extract === 'object'
+    ? source.extract
+    : source;
+  return normalizeMemoryKnobs({
+    short_turns: source.short_turns ?? base.short_turns,
+    short_chars: source.short_chars ?? base.short_chars,
+    idle_secs: source.idle_secs ?? base.idle_secs,
+    episodes_per_group: source.episodes_per_group ?? base.episodes_per_group,
+    episodes_total: source.episodes_total ?? base.episodes_total,
+    importance_default: source.importance_default ?? base.importance_default,
+    fresh_half_days: source.fresh_half_days ?? base.fresh_half_days,
+    window_summary: {
+      enabled: windowForm.enabled ?? source.window_summary_enabled ?? base.window_summary.enabled,
+      summary_provider_id: windowForm.summary_provider_id
+        ?? source.summary_provider_id
+        ?? base.window_summary.summary_provider_id,
+      timeout_secs: windowForm.timeout_secs ?? base.window_summary.timeout_secs,
+    },
+    extract: {
+      enabled: extractForm.enabled ?? source.extract_enabled ?? base.extract.enabled,
+      every_k: extractForm.every_k ?? source.every_k ?? base.extract.every_k,
+      max_facts: extractForm.max_facts ?? source.max_facts ?? base.extract.max_facts,
+    },
+  });
+}
+
+export function memoryKnobsMatches(patch, saved) {
+  if (!patch || typeof patch !== 'object') return true;
+  if (!saved || typeof saved !== 'object') return false;
+  return JSON.stringify(normalizeMemoryKnobs(patch)) === JSON.stringify(normalizeMemoryKnobs(saved));
 }
 
 // ---------- 纯函数：接话判定 ----------
@@ -1402,6 +1652,10 @@ export function llmPatch(input) {
   };
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
   if (source.wake && typeof source.wake === 'object') patch.wake = normalizeWake(source.wake);
+  // memory knobs 同理：只有显式带上才写入，避免旧保存路径抹掉后端默认。
+  if (source.memory && typeof source.memory === 'object') {
+    patch.memory = memoryKnobsPatch(source.memory, source.memoryFallback || null);
+  }
   return patch;
 }
 
@@ -1421,7 +1675,9 @@ export function llmPatchMatches(patch, savedLlm) {
   if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
   const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
   if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
-  return patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake);
+  if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
+  if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
+  return true;
 }
 
 // ---------- 纯函数：什么时候能插话（wake） ----------

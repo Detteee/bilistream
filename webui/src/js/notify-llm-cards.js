@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -1445,7 +1445,8 @@ function renderKnowledgeInto(doc, els, current, options = {}) {
     title.textContent = docItem.title || docItem.filename || docItem.id;
     const meta = doc.createElement('span');
     meta.className = 'settings-help-text';
-    meta.textContent = `${docItem.filename || ''} · ${docItem.bytes} 字节 · ${docItem.chunk_count} 段 · ${docItem.scope_summary}`;
+    const provenance = knowledgeProvenanceLabel(docItem);
+    meta.textContent = `${docItem.filename || ''} · ${docItem.bytes} 字节 · ${docItem.chunk_count} 段 · ${docItem.scope_summary}${provenance ? ` · ${provenance}` : ''}`;
     info.append(title, meta);
     const remove = doc.createElement('button');
     remove.type = 'button';
@@ -1456,6 +1457,170 @@ function renderKnowledgeInto(doc, els, current, options = {}) {
     row.append(info, remove);
     return row;
   }));
+}
+
+function renderPacksInto(doc, els, current, options = {}) {
+  if (!els?.packsList) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const packs = Array.isArray(current?.packs) ? current.packs : normalizePacks(current?.packs).packs;
+  const groups = Array.isArray(current?.assistantGroups) ? current.assistantGroups : [];
+  setText(els.packsCount, String(packs.length));
+  setText(els.packsEmpty, LLM_PACKS_EMPTY);
+  setHidden(els.packsEmpty, packs.length > 0);
+  if (els.packsImport) els.packsImport.disabled = disabled || packs.length === 0;
+  if (els.packsScopeAll) els.packsScopeAll.disabled = disabled;
+  if (els.packsScopeGroups) els.packsScopeGroups.disabled = disabled;
+
+  if (els.packsScopeList) {
+    const scopeGroups = els.packsScopeGroups?.checked === true;
+    setHidden(els.packsScopeList, !scopeGroups);
+    els.packsScopeList.replaceChildren(...groups.map(group => {
+      const row = doc.createElement('label');
+      row.className = 'notify-llm-check-row notify-llm-packs-scope-item';
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      input.value = String(group.local_id);
+      input.disabled = disabled;
+      input.className = 'notify-llm-packs-scope-id';
+      input.setAttribute('data-local-id', String(group.local_id));
+      const span = doc.createElement('span');
+      span.textContent = group.label || `群 ${group.local_id}`;
+      row.append(input, span);
+      return row;
+    }));
+    if (!groups.length && scopeGroups) {
+      const empty = doc.createElement('p');
+      empty.className = 'settings-help-text';
+      empty.textContent = '还没有启用助手的群。';
+      els.packsScopeList.append(empty);
+    }
+  }
+
+  const previous = new Set();
+  if (typeof els.packsList.querySelectorAll === 'function') {
+    for (const input of els.packsList.querySelectorAll('.notify-llm-pack-file-input:checked')) {
+      previous.add(`${input.dataset.packId}::${input.value}`);
+    }
+  }
+
+  els.packsList.replaceChildren(...packs.map(pack => {
+    const card = doc.createElement('article');
+    card.className = 'notify-llm-pack';
+    card.dataset.packId = pack.id;
+    const head = doc.createElement('header');
+    head.className = 'notify-llm-pack-head';
+    const title = doc.createElement('strong');
+    title.className = 'notify-llm-pack-title';
+    title.textContent = pack.title || pack.id;
+    const meta = doc.createElement('span');
+    meta.className = 'settings-help-text notify-llm-pack-meta';
+    const bits = [`v${pack.version}`, `${pack.uploadable_count}/${pack.file_count} 可导入`];
+    if (pack.attribution) bits.push(pack.attribution);
+    meta.textContent = bits.join(' · ');
+    head.append(title, meta);
+    if (pack.description) {
+      const desc = doc.createElement('p');
+      desc.className = 'settings-help-text notify-llm-pack-desc';
+      desc.textContent = pack.description;
+      head.append(desc);
+    }
+    const list = doc.createElement('div');
+    list.className = 'notify-llm-pack-files';
+    const defaults = new Set(defaultPackSelection(pack));
+    for (const file of pack.files) {
+      const selectable = packFileSelectable(file);
+      const row = doc.createElement(selectable ? 'label' : 'div');
+      row.className = 'notify-llm-pack-file' + (selectable ? '' : ' is-skipped');
+      if (!selectable) row.setAttribute('aria-disabled', 'true');
+      if (selectable) {
+        const input = doc.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'notify-llm-pack-file-input';
+        input.value = file.path;
+        input.dataset.packId = pack.id;
+        input.disabled = disabled;
+        const key = `${pack.id}::${file.path}`;
+        input.checked = previous.has(key) || (!previous.size && defaults.has(file.path));
+        row.append(input);
+      }
+      const body = doc.createElement('span');
+      body.className = 'notify-llm-pack-file-body';
+      const name = doc.createElement('span');
+      name.className = 'notify-llm-pack-file-name';
+      name.textContent = file.title || file.path;
+      const detail = doc.createElement('span');
+      detail.className = 'settings-help-text';
+      detail.textContent = selectable
+        ? `${file.path} · ${file.bytes} 字节`
+        : `${file.path} · ${file.skip_reason || '不可导入'}`;
+      body.append(name, detail);
+      row.append(body);
+      list.append(row);
+    }
+    card.append(head, list);
+    return card;
+  }));
+}
+
+function renderMemoryKnobsInto(doc, els, current, options = {}) {
+  if (!els?.memoryLayers && !els?.memoryShortTurns) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const layers = memoryLayerLabelsSafe(current?.memoryLayers);
+  const knobs = normalizeMemoryKnobs(current?.memoryKnobs);
+  if (els.memoryLayers) {
+    els.memoryLayers.replaceChildren(...LLM_MEMORY_LAYER_ORDER.map((id, index) => {
+      const item = doc.createElement('li');
+      item.className = 'notify-llm-memory-layer';
+      item.dataset.layer = id;
+      const mark = doc.createElement('span');
+      mark.className = 'notify-llm-memory-layer-index';
+      mark.textContent = String(index + 1);
+      const label = doc.createElement('span');
+      label.className = 'notify-llm-memory-layer-label';
+      label.textContent = layers[id] || id;
+      item.append(mark, label);
+      return item;
+    }));
+  }
+  if (els.memoryKnobsHelp) {
+    // Keep author help; append note from API when present and different.
+    const note = layers.note;
+    if (note && !String(els.memoryKnobsHelp.textContent || '').includes('摘要失败')) {
+      // leave static HTML help
+    }
+  }
+  if (els.memoryShortTurns) {
+    els.memoryShortTurns.value = String(knobs.short_turns);
+    els.memoryShortTurns.disabled = disabled;
+  }
+  if (els.memoryShortChars) {
+    els.memoryShortChars.value = String(knobs.short_chars);
+    els.memoryShortChars.disabled = disabled;
+  }
+  if (els.memoryIdleSecs) {
+    els.memoryIdleSecs.value = String(knobs.idle_secs);
+    els.memoryIdleSecs.disabled = disabled;
+  }
+  if (els.memoryWindowSummary) {
+    els.memoryWindowSummary.checked = knobs.window_summary.enabled === true;
+    els.memoryWindowSummary.disabled = disabled;
+  }
+  if (els.memorySummaryProvider) {
+    els.memorySummaryProvider.value = knobs.window_summary.summary_provider_id || '';
+    els.memorySummaryProvider.disabled = disabled || !knobs.window_summary.enabled;
+  }
+  if (els.memoryExtract) {
+    els.memoryExtract.checked = knobs.extract.enabled === true;
+    els.memoryExtract.disabled = disabled;
+  }
+  if (els.memoryExtractEveryK) {
+    els.memoryExtractEveryK.value = String(knobs.extract.every_k);
+    els.memoryExtractEveryK.disabled = disabled || !knobs.extract.enabled;
+  }
+  if (els.memoryExtractMaxFacts) {
+    els.memoryExtractMaxFacts.value = String(knobs.extract.max_facts);
+    els.memoryExtractMaxFacts.disabled = disabled || !knobs.extract.enabled;
+  }
 }
 
 function renderDecideThreshold(els) {
@@ -1559,8 +1724,10 @@ function renderLlmInto(doc, els, current, options = {}) {
   updateAliasesCount(els);
   renderSearchInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderKnowledgeInto(doc, els, current, { disabled: disabled });
+  renderPacksInto(doc, els, current, { disabled: disabled });
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
+  renderMemoryKnobsInto(doc, els, current, { disabled: disabled });
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderParticipationInto(doc, els, current?.participation, { disabled, handlers });
   renderMembersInto(doc, els, current?.memberProfiles || [], disabled);
@@ -1586,6 +1753,8 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderSearchControls,
     renderSearchProviders,
     renderKnowledgeInto,
+    renderPacksInto,
+    renderMemoryKnobsInto,
     renderDecideInto,
     renderDecideControls,
     renderDecideDirty,
@@ -1632,6 +1801,10 @@ export const renderSearchProviders = (doc, els, current, options = {}) =>
   once('renderSearchProviders')(doc, els, current, options);
 export const renderKnowledgeInto = (doc, els, current, options = {}) =>
   once('renderKnowledgeInto')(doc, els, current, options);
+export const renderPacksInto = (doc, els, current, options = {}) =>
+  once('renderPacksInto')(doc, els, current, options);
+export const renderMemoryKnobsInto = (doc, els, current, options = {}) =>
+  once('renderMemoryKnobsInto')(doc, els, current, options);
 export const renderDecideInto = (doc, els, current, options = {}) =>
   once('renderDecideInto')(doc, els, current, options);
 export const renderDecideControls = (els, current, options = {}) =>

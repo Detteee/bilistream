@@ -3031,6 +3031,52 @@
                   </div>
                 </section>
 
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-knobs-title">
+                  <h3 class="subsection-title" id="notify-llm-memory-knobs-title">
+                    <span>记忆层</span>
+                    <span class="notify-save-mode" data-mode="dock" title="随「保存群助手设置」一起提交">应用后生效</span>
+                  </h3>
+                  <p class="settings-help-text" id="notify-llm-memory-knobs-help">三层分开调：短对话环 (Memory ring)、Episode、Profile。社交 RoomLog 不是短轮次。窗口摘要失败只截断旧轮，不会让接话「接不上」。</p>
+                  <ol class="notify-llm-memory-layers" id="notify-llm-memory-layers" aria-label="记忆三层"></ol>
+                  <div class="notify-llm-memory-knobs">
+                    <div class="control-group">
+                      <label for="notify-llm-memory-short-turns">短对话环 · 轮数</label>
+                      <input type="number" id="notify-llm-memory-short-turns" min="1" max="24" step="1" inputmode="numeric">
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-memory-short-chars">短对话环 · 字符</label>
+                      <input type="number" id="notify-llm-memory-short-chars" min="512" max="16384" step="1" inputmode="numeric">
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-memory-idle-secs">短对话环 · 空闲清空（秒）</label>
+                      <input type="number" id="notify-llm-memory-idle-secs" min="60" max="86400" step="1" inputmode="numeric">
+                    </div>
+                    <label class="notify-llm-check-row" for="notify-llm-memory-window-summary">
+                      <input type="checkbox" id="notify-llm-memory-window-summary">
+                      <span>窗口摘要（丢轮前浓缩成 Episode；默认关）</span>
+                    </label>
+                    <div class="control-group">
+                      <label for="notify-llm-memory-summary-provider">摘要提供商 id <span class="notify-llm-search-optional">可选</span></label>
+                      <input type="text" id="notify-llm-memory-summary-provider" placeholder="空 = 跟当前接话路由" autocomplete="off" spellcheck="false">
+                      <small class="settings-help-text">摘要失败只截断，不重试、不挡回复。</small>
+                    </div>
+                    <label class="notify-llm-check-row" for="notify-llm-memory-extract">
+                      <input type="checkbox" id="notify-llm-memory-extract">
+                      <span>周期抽取耐久事实（P1b，默认关）</span>
+                    </label>
+                    <div class="notify-llm-memory-extract-knobs" id="notify-llm-memory-extract-knobs">
+                      <div class="control-group">
+                        <label for="notify-llm-memory-extract-every-k">每 K 次成功回复</label>
+                        <input type="number" id="notify-llm-memory-extract-every-k" min="3" max="30" step="1" inputmode="numeric">
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-memory-extract-max-facts">每次最多事实数</label>
+                        <input type="number" id="notify-llm-memory-extract-max-facts" min="1" max="8" step="1" inputmode="numeric">
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
                 <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
                   <h3 class="subsection-title" id="notify-llm-memory-title">
                     <span>情景记忆</span>
@@ -3192,6 +3238,32 @@
                       <p class="settings-help-text" id="notify-llm-knowledge-result" role="status" aria-live="polite"></p>
                     </div>
                     <small class="settings-help-text is-invalid" id="notify-llm-knowledge-error" role="alert" hidden></small>
+                  </div>
+                  <div class="notify-llm-packs" id="notify-llm-packs" aria-labelledby="notify-llm-packs-title">
+                    <h4 class="notify-llm-packs-title" id="notify-llm-packs-title">
+                      <span>从本地知识包导入</span>
+                      <span class="cluster-badge" id="notify-llm-packs-count" role="status">0</span>
+                    </h4>
+                    <p class="settings-help-text">扫描本机 <code class="notify-mono">knowledge-packs/</code>。可多选可上传文件；灰色项带跳过原因。导入进知识库 FTS，标题不改，来源写在 meta。</p>
+                    <div class="notify-llm-packs-list" id="notify-llm-packs-list"></div>
+                    <p class="settings-help-text notify-watch-empty" id="notify-llm-packs-empty">本机还没有知识包。</p>
+                    <fieldset class="notify-llm-knowledge-scope notify-llm-packs-scope">
+                      <legend>导入范围</legend>
+                      <label class="notify-llm-check-row" for="notify-llm-packs-scope-all">
+                        <input type="radio" name="notify-llm-packs-scope" id="notify-llm-packs-scope-all" value="all" checked>
+                        <span>全部助手群</span>
+                      </label>
+                      <label class="notify-llm-check-row" for="notify-llm-packs-scope-groups">
+                        <input type="radio" name="notify-llm-packs-scope" id="notify-llm-packs-scope-groups" value="groups">
+                        <span>指定助手群</span>
+                      </label>
+                      <div class="notify-llm-knowledge-scope-list" id="notify-llm-packs-scope-list" hidden></div>
+                    </fieldset>
+                    <div class="notify-llm-actions">
+                      <button type="button" class="btn-primary compact-btn" id="notify-llm-packs-import">导入所选</button>
+                      <p class="settings-help-text" id="notify-llm-packs-result" role="status" aria-live="polite"></p>
+                    </div>
+                    <small class="settings-help-text is-invalid" id="notify-llm-packs-error" role="alert" hidden></small>
                   </div>
                   <div class="notify-llm-knowledge-list" id="notify-llm-knowledge-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-knowledge-empty">还没有文档。</p>
