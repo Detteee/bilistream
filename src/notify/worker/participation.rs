@@ -85,10 +85,11 @@ pub(crate) enum Signal {
 }
 
 impl Signal {
-    /// Direct calls: these bypass the attention gate and never count as the
-    /// assistant joining a conversation it was not invited to.
+    /// True `@` / quote-of-bot: exempt from 自动接话 and stop-phrase addressed.
+    /// NameHit is a wake door that still needs auto (Open #1 = B); it is not
+    /// "addressed" here so auto_off and the panel stay honest.
     pub(super) fn addressed(self) -> bool {
-        matches!(self, Self::Addressed | Self::ReplyToBot | Self::NameHit)
+        matches!(self, Self::Addressed | Self::ReplyToBot)
     }
 
     /// The trigger this signal answers as, when it answers at all.
@@ -263,8 +264,32 @@ impl Decision {
     pub(crate) fn label(&self) -> &'static str {
         match self.outcome {
             DecisionOutcome::Pending => "等待中",
-            DecisionOutcome::Sent => "已发送",
-            DecisionOutcome::Dropped(reason) => reason,
+            DecisionOutcome::Sent => super::pipeline::Reason::Sent.zh(),
+            DecisionOutcome::Dropped(reason) => super::pipeline::Reason::from_id(reason)
+                .map(|r| r.zh())
+                .unwrap_or(reason),
+        }
+    }
+
+    pub(crate) fn reason_id(&self) -> Option<&'static str> {
+        match self.outcome {
+            DecisionOutcome::Sent => Some(super::pipeline::Reason::Sent.id()),
+            DecisionOutcome::Dropped(reason) => Some(
+                super::pipeline::Reason::from_id(reason)
+                    .map(|r| r.id())
+                    .unwrap_or(reason),
+            ),
+            DecisionOutcome::Pending => None,
+        }
+    }
+
+    pub(crate) fn layer_id(&self) -> Option<&'static str> {
+        match self.outcome {
+            DecisionOutcome::Sent => Some(super::pipeline::Reason::Sent.layer().id()),
+            DecisionOutcome::Dropped(reason) => {
+                super::pipeline::Reason::from_id(reason).map(|r| r.layer().id())
+            }
+            DecisionOutcome::Pending => None,
         }
     }
 }
@@ -446,8 +471,7 @@ impl ParticipationBook {
         let Some(line) = state.log.last() else {
             return Plan::Ignore(Ignore::Disabled);
         };
-        // A direct call is a person asking. No attention, fatigue or switch
-        // stands between them and an answer.
+        // Layer 2 wake + hard auto: `@` / ReplyToBot always answer.
         if signal.addressed() {
             let Some(trigger) = signal.trigger() else {
                 return Plan::Ignore(Ignore::Disabled);
@@ -458,11 +482,18 @@ impl ParticipationBook {
         if line.sticker && state.sticker_streak > 1 {
             return Plan::Ignore(Ignore::Sticker);
         }
+        // NameHit / Topic / Chance / Continue / Judged need 自动接话.
         if !auto {
             return Plan::Ignore(Ignore::Disabled);
         }
+        // NameHit: auto on, bypass attention (DoorPolicy).
+        if signal == Signal::NameHit {
+            return Plan::Answer(Answer {
+                trigger: Trigger::NameHit,
+            });
+        }
         // Continue is still the automatic door: with auto off only a person
-        // who called the bot may get an answer.
+        // who `@` / quoted the bot may get an answer.
         if continue_ready(state, now, line, signal) {
             return Plan::Answer(Answer {
                 trigger: Trigger::Continue,
@@ -697,15 +728,9 @@ fn existing_stop(log: &RoomLog, msg_id: &str) -> bool {
         .is_some_and(|line| line.stop)
 }
 
-/// Whether this trigger is the bot joining a conversation nobody opened for it.
-/// Only these count in the density window and the unasked streak: an `@`, a
-/// quote or a name is a direct call even though [`Trigger::unasked`] folds
-/// them together with the dice.
+/// Density / unasked streak: table-driven ([`super::pipeline::DoorPolicy`]).
 fn proactive(trigger: Trigger) -> bool {
-    matches!(
-        trigger,
-        Trigger::Continue | Trigger::TopicHit | Trigger::Chance | Trigger::Judged
-    )
+    super::pipeline::DoorPolicy::for_trigger(trigger).counts_density
 }
 
 /// The mute, after dropping one that has expired. `now >= until` ends it.
@@ -1111,10 +1136,10 @@ mod tests {
 
     #[test]
     fn a_direct_call_answers_even_with_the_automatic_door_off() {
+        // Open #1 = B: only `@` / ReplyToBot are exempt from 自动接话.
         for (signal, trigger) in [
             (Signal::Addressed, Trigger::Mention),
             (Signal::ReplyToBot, Trigger::ReplyToBot),
-            (Signal::NameHit, Trigger::NameHit),
         ] {
             let mut book = ParticipationBook::default();
             book.entry(GROUP, 1_000, member(1_000, "文字", "m1"), signal);
@@ -1122,6 +1147,25 @@ mod tests {
                 Plan::Answer(answer) => assert_eq!(answer.trigger, trigger),
                 other => panic!("{signal:?} should answer, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn name_hit_needs_automatic_door() {
+        let mut book = ParticipationBook::default();
+        book.entry(
+            GROUP,
+            1_000,
+            member(1_000, "肥鱼在吗", "m1"),
+            Signal::NameHit,
+        );
+        assert!(matches!(
+            book.plan(GROUP, 1_000, Signal::NameHit, false, false),
+            Plan::Ignore(Ignore::Disabled)
+        ));
+        match book.plan(GROUP, 1_000, Signal::NameHit, true, false) {
+            Plan::Answer(answer) => assert_eq!(answer.trigger, Trigger::NameHit),
+            other => panic!("NameHit with auto on should answer, got {other:?}"),
         }
     }
 

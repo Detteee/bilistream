@@ -21,19 +21,48 @@ fn is_sticker(content: &str, attachment: Option<&gateway::Attachment>) -> bool {
         || (content.trim().is_empty() && attachment.is_some_and(gateway::Attachment::is_sticker))
 }
 
-/// Stable, panel-facing name for why the social layer said no.
+/// Stable Reason id for why the social layer said no (legacy Ignore → Reason).
 fn ignore_reason(reason: participation::Ignore) -> &'static str {
+    use super::pipeline::Reason;
     use participation::Ignore;
     match reason {
-        Ignore::Disabled => "disabled",
-        Ignore::Muted(_) => "muted",
-        Ignore::LowAttention => "low_attention",
-        Ignore::JudgeOff => "judge_off",
-        Ignore::Sticker => "sticker",
-        Ignore::Density => "density",
-        Ignore::Burst => "burst",
+        Ignore::Disabled => Reason::AutoOff.id(),
+        Ignore::Muted(_) => Reason::Muted.id(),
+        Ignore::LowAttention => Reason::AttentionLow.id(),
+        Ignore::JudgeOff => Reason::JudgeOff.id(),
+        Ignore::Sticker => Reason::StickerStreak.id(),
+        Ignore::Density => Reason::Density.id(),
+        Ignore::Burst => Reason::JudgedBurst.id(),
     }
 }
+
+fn log_reason(reason: super::pipeline::Reason, detail: &str) {
+    let layer = reason.layer().id();
+    let id = reason.id();
+    let zh = reason.zh();
+    match reason {
+        super::pipeline::Reason::Sent
+        | super::pipeline::Reason::JudgeNo
+        | super::pipeline::Reason::JudgeFail
+        | super::pipeline::Reason::StopPhrase
+        | super::pipeline::Reason::BudgetHourly
+        | super::pipeline::Reason::JudgeHourly
+        | super::pipeline::Reason::JudgedBurst
+        | super::pipeline::Reason::StickerStreak => {
+            tracing::info!(layer, reason = id, reason_zh = zh, "{detail}");
+        }
+        _ => {
+            tracing::debug!(layer, reason = id, reason_zh = zh, "{detail}");
+        }
+    }
+}
+
+/// Reply-budget commit handle handed to [`Worker::spawn_reply`] (H3).
+type ReplyBudgetCommit = (
+    Arc<std::sync::Mutex<std::collections::HashMap<String, super::budget::Budget>>>,
+    String,
+    u64,
+);
 
 /// One group line the assistant is about to answer: what came in, and how it
 /// got here. Bundling the tail keeps the shared door from taking eight
@@ -239,15 +268,16 @@ impl Worker {
 
     /// The one exit every assistant reply goes through. `llm::run` is the
     /// authority on whether anything was actually sent; only then does the
-    /// book learn about it (transcript, density, fatigue, judged burst). A
-    /// budget or gate drop returns before spawning, so it never grows those
-    /// numbers.
+    /// book learn about it (transcript, density, fatigue, judged burst) and
+    /// the reply budget commit (H3). A budget try or gate drop returns before
+    /// spawning, so it never grows those numbers.
     fn spawn_reply(
         &self,
         group: &str,
         msg_id: &str,
         trigger: super::super::llm::Trigger,
         job: super::super::llm::Job,
+        budget: Option<ReplyBudgetCommit>,
     ) {
         let book = Arc::clone(&self.participation);
         let group = group.to_string();
@@ -264,10 +294,16 @@ impl Worker {
                         false,
                         None,
                         None,
-                        participation::DecisionOutcome::Dropped("send_failed"),
+                        participation::DecisionOutcome::Dropped(
+                            super::pipeline::Reason::SendFailed.id(),
+                        ),
                     );
                 return;
             };
+            if let Some((map, openid, reserved_at)) = budget {
+                let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                map.entry(openid).or_default().commit(reserved_at);
+            }
             let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             book.note_sent(&group, super::now_secs(), trigger, &text);
             book.note_decision(
@@ -324,10 +360,8 @@ impl Worker {
         });
     }
 
-    /// A non-query @ in a group that ticked the assistant: one relay reply, or
-    /// silence. Silence covers every "not our problem" case — unticked group,
-    /// no relay configured, over budget, two replies already running — because
-    /// a queue would answer a question the group has moved past.
+    /// A non-query @ in a group that ticked the assistant: thin wrapper over
+    /// [`Self::shared_tail`] so `@` and non-`@` cannot drift (H4).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn answer_group_chat(
         &mut self,
@@ -338,100 +372,18 @@ impl Worker {
         author: Option<&str>,
         now: u64,
     ) {
-        let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
-            return;
-        };
-        if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
-            self.drop_decision(openid, now, msg_id, "not_ready");
-            return;
-        }
-        let scope = super::super::llm::memory::Scope::Group(local_id);
-        self.note_decision(
-            openid,
+        self.shared_tail(
+            Asked {
+                openid,
+                msg_id,
+                content,
+                attachment,
+                author,
+                brief: None,
+            },
+            super::super::llm::Trigger::Mention,
             now,
-            msg_id,
-            DecisionNote::planned(super::super::llm::Trigger::Mention),
-            participation::DecisionOutcome::Pending,
         );
-        // The same message may arrive twice: once as its own `@` event and
-        // once as a full group message. Whoever gets here second must stay
-        // quiet; the first one already spent the reply.
-        if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
-            self.drop_decision(openid, now, msg_id, "already_answered");
-            tracing::debug!("这条消息已经回答过，不再重复");
-            return;
-        }
-        match self
-            .llm_queries
-            .entry(openid.to_string())
-            .or_default()
-            .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR)
-        {
-            super::budget::Allowed::Ok => {}
-            super::budget::Allowed::TooSoon => {
-                self.drop_decision(openid, now, msg_id, "budget_soon");
-                tracing::debug!("QQ 群助手过于频繁，已忽略");
-                return;
-            }
-            super::budget::Allowed::Hourly => {
-                self.drop_decision(openid, now, msg_id, "budget_hourly");
-                tracing::debug!("QQ 群助手过于频繁，已忽略");
-                return;
-            }
-        }
-        let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
-            self.drop_decision(openid, now, msg_id, "busy");
-            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
-            return;
-        };
-        let Some(sender) = self.group_sender() else {
-            self.drop_decision(openid, now, msg_id, "no_sender");
-            return;
-        };
-        let mut image_url = attachment
-            .filter(|attachment| attachment.is_image())
-            .map(|attachment| attachment.url.clone());
-        let routes = self.routes_for(&mut image_url);
-        if routes.is_empty() {
-            self.drop_decision(openid, now, msg_id, "no_route");
-            return;
-        }
-        let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
-            self.drop_decision(openid, now, msg_id, "outbound");
-            return;
-        };
-        // Remember the id before the job runs: the same message also arrives
-        // as a `GROUP_MESSAGE_CREATE`, and the auto path must not answer it a
-        // second time.
-        super::super::llm::memory::lock(&self.llm_memory).note_asked(scope, msg_id);
-        let job = super::super::llm::Job {
-            sender,
-            http: self.llm_http.clone(),
-            routes,
-            search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
-            store: Arc::clone(&self.store),
-            memory: Arc::clone(&self.llm_memory),
-            lease,
-            scope,
-            openid: openid.to_string(),
-            reply,
-            gate: Arc::clone(&self.gate),
-            user_text: content.to_string(),
-            trigger: super::super::llm::Trigger::Mention,
-            speaker: author.map(str::to_string),
-            members: self.cfg.llm.members,
-            image_url,
-            pins: self.cfg.llm.pins.clone(),
-            episodic: self.cfg.llm.episodic,
-            knowledge: self.cfg.llm.knowledge,
-            room: self.room_excerpt(openid, msg_id),
-            // The `@` door never asks the judge, so there is no brief: its
-            // prompt stays exactly what it was.
-            brief: None,
-            stickers: self.sticker_names(),
-            now,
-        };
-        self.spawn_reply(openid, msg_id, super::super::llm::Trigger::Mention, job);
     }
 
     /// The assistant answering the admin in private chat.
@@ -805,6 +757,12 @@ impl Worker {
                 self.log_plan_ignore(reason);
             }
             participation::Plan::AskJudge(snapshot) => {
+                // Preflight before PendingJudge (P0): short / off / key / rate.
+                if let Err(reason) = self.judge_preflight(openid, &content, snapshot.now) {
+                    self.drop_decision(openid, now, msg_id, reason.id());
+                    log_reason(reason, "接话判定预检未过");
+                    return;
+                }
                 self.note_decision(
                     openid,
                     now,
@@ -913,6 +871,36 @@ impl Worker {
         }
     }
 
+    /// Local judge preflight: fail-closed before `PendingJudge` is recorded.
+    /// Does not book the judge budget — [`Self::spawn_judge`] still `allow`s
+    /// (spawn-commit) so a storm of yes still pays the gap.
+    fn judge_preflight(
+        &self,
+        openid: &str,
+        content: &str,
+        now: u64,
+    ) -> Result<(), super::pipeline::Reason> {
+        use super::pipeline::Reason;
+        let cfg = &self.cfg.llm.decide;
+        if !cfg.enabled {
+            return Err(Reason::JudgeOff);
+        }
+        if content.trim().chars().count() < 2 {
+            return Err(Reason::JudgeShort);
+        }
+        if super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key).is_none() {
+            return Err(Reason::JudgeOff);
+        }
+        let hourly = super::super::llm::decide::Judge::hourly(cfg);
+        // Peek without booking; spawn_judge commits.
+        let mut peek = self.judge_calls.get(openid).cloned().unwrap_or_default();
+        match peek.try_allow(now, JUDGE_MIN_SECS, hourly) {
+            super::budget::Allowed::Ok => Ok(()),
+            super::budget::Allowed::TooSoon => Err(Reason::JudgeSoon),
+            super::budget::Allowed::Hourly => Err(Reason::JudgeHourly),
+        }
+    }
+
     /// Ask the decision model about one unaddressed line, off the event loop.
     ///
     /// Only the lines every cheap door refused get here. The judgement runs in
@@ -931,19 +919,34 @@ impl Worker {
     ) {
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
-            self.drop_decision(openid, snapshot.now, msg_id, "judge_off");
+            self.drop_decision(
+                openid,
+                snapshot.now,
+                msg_id,
+                super::pipeline::Reason::JudgeOff.id(),
+            );
             tracing::debug!("接话判定没跑：判定开关关着");
             return;
         }
         // A picture with no words is a sticker, and a one-character reply is
         // usually a laugh: neither is worth a paid lookup.
         if content.trim().chars().count() < 2 {
-            self.drop_decision(openid, snapshot.now, msg_id, "judge_short");
+            self.drop_decision(
+                openid,
+                snapshot.now,
+                msg_id,
+                super::pipeline::Reason::JudgeShort.id(),
+            );
             tracing::debug!("接话判定没跑：消息太短，不值得花一次请求");
             return;
         }
         let Some(judge) = super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key) else {
-            self.drop_decision(openid, snapshot.now, msg_id, "judge_off");
+            self.drop_decision(
+                openid,
+                snapshot.now,
+                msg_id,
+                super::pipeline::Reason::JudgeOff.id(),
+            );
             tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
         };
@@ -956,12 +959,22 @@ impl Worker {
         match allowed {
             super::budget::Allowed::Ok => {}
             super::budget::Allowed::TooSoon => {
-                self.drop_decision(openid, snapshot.now, msg_id, "judge_soon");
+                self.drop_decision(
+                    openid,
+                    snapshot.now,
+                    msg_id,
+                    super::pipeline::Reason::JudgeSoon.id(),
+                );
                 tracing::debug!("接话判定没跑：两条判定之间至少隔 {JUDGE_MIN_SECS} 秒");
                 return;
             }
             super::budget::Allowed::Hourly => {
-                self.drop_decision(openid, snapshot.now, msg_id, "judge_hourly");
+                self.drop_decision(
+                    openid,
+                    snapshot.now,
+                    msg_id,
+                    super::pipeline::Reason::JudgeHourly.id(),
+                );
                 tracing::info!("接话判定没跑：这一小时的判定额度已用完");
                 return;
             }
@@ -1042,7 +1055,9 @@ impl Worker {
                                 true,
                                 None,
                                 None,
-                                participation::DecisionOutcome::Dropped("queue_closed"),
+                                participation::DecisionOutcome::Dropped(
+                                    super::pipeline::Reason::QueueClosed.id(),
+                                ),
                             );
                         tracing::warn!("接话判定结果没能送回工作队列");
                     }
@@ -1063,7 +1078,9 @@ impl Worker {
                             true,
                             Some(u32::from(verdict.probability)),
                             Some(&verdict.intent),
-                            participation::DecisionOutcome::Dropped("judge_no"),
+                            participation::DecisionOutcome::Dropped(
+                                super::pipeline::Reason::JudgeNo.id(),
+                            ),
                         );
                 }
                 // Fail closed: a judge that cannot answer must not make the
@@ -1080,7 +1097,9 @@ impl Worker {
                             true,
                             None,
                             None,
-                            participation::DecisionOutcome::Dropped("judge_error"),
+                            participation::DecisionOutcome::Dropped(
+                                super::pipeline::Reason::JudgeFail.id(),
+                            ),
                         );
                 }
             }
@@ -1128,16 +1147,21 @@ impl Worker {
         self.answer_group_line(asked, super::super::llm::Trigger::Judged, now);
     }
 
-    /// The one tail every group line shares, whichever door opened it: the
-    /// relay is ready, the budgets are paid, the job is spawned. Keeping it
-    /// in one place is what stops `@`, a name hit, a follow-up and a judged
-    /// line from drifting apart in what they check.
+    /// Shared reply tail for every door (`@`, name, continue, judged, …).
+    /// Fixes H1 (`note_asked`), H2 (stickers), H3 (try≠commit), H4 (one path).
     fn answer_group_line(
         &mut self,
         asked: Asked<'_>,
         trigger: super::super::llm::Trigger,
         now: u64,
     ) {
+        self.shared_tail(asked, trigger, now);
+    }
+
+    /// Layer 5: note_asked → try_budget → lease → stickers → send; budget
+    /// commit only on real send inside [`Self::spawn_reply`].
+    fn shared_tail(&mut self, asked: Asked<'_>, trigger: super::super::llm::Trigger, now: u64) {
+        use super::pipeline::{BudgetBucket, DoorPolicy, Reason};
         let Asked {
             openid,
             msg_id,
@@ -1158,72 +1182,76 @@ impl Worker {
             participation::DecisionOutcome::Pending,
         );
         if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
-            self.drop_decision(openid, now, msg_id, "already_answered");
-            tracing::debug!("这条消息已经回答过，不再重复");
+            self.drop_decision(openid, now, msg_id, Reason::AlreadyAsked.id());
+            log_reason(Reason::AlreadyAsked, "这条消息已经回答过，不再重复");
             return;
         }
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
-            self.drop_decision(openid, now, msg_id, "not_ready");
+            self.drop_decision(openid, now, msg_id, Reason::NotReady.id());
+            log_reason(Reason::NotReady, "QQ 群助手线路未就绪");
             return;
         }
-        // The social gates (mute, attention, density, judged burst) already
-        // ran inside the book, before the worker paid anything. What is left
-        // here is the hard rate limit: a direct call rides the answered-reply
-        // budget, everything else the rare automatic one. A drop is silence,
-        // not a sent line, so it must not reach `note_sent`.
-        let allowed = match trigger {
-            super::super::llm::Trigger::Mention
-            | super::super::llm::Trigger::ReplyToBot
-            | super::super::llm::Trigger::Continue => self
-                .llm_queries
-                .entry(openid.to_string())
-                .or_default()
-                .allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR),
-            super::super::llm::Trigger::NameHit
-            | super::super::llm::Trigger::TopicHit
-            | super::super::llm::Trigger::Chance
-            | super::super::llm::Trigger::Judged => self
-                .llm_auto
-                .entry(openid.to_string())
-                .or_default()
-                .allow(now, LLM_AUTO_MIN_SECS, LLM_AUTO_PER_HOUR),
+        let door = DoorPolicy::for_trigger(trigger);
+        let (budget_map, min_secs, per_hour) = match door.budget {
+            BudgetBucket::At => (
+                Arc::clone(&self.llm_queries),
+                LLM_AT_MIN_SECS,
+                LLM_AT_PER_HOUR,
+            ),
+            BudgetBucket::Auto => (
+                Arc::clone(&self.llm_auto),
+                LLM_AUTO_MIN_SECS,
+                LLM_AUTO_PER_HOUR,
+            ),
         };
-        match allowed {
-            super::budget::Allowed::Ok => {}
-            super::budget::Allowed::TooSoon => {
-                self.drop_decision(openid, now, msg_id, "budget_soon");
-                tracing::debug!("QQ 群助手过于频繁，已忽略");
-                return;
-            }
-            super::budget::Allowed::Hourly => {
-                self.drop_decision(openid, now, msg_id, "budget_hourly");
-                tracing::info!("QQ 群助手这一小时的回复额度已用完，已忽略");
-                return;
+        {
+            let mut map = budget_map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map
+                .entry(openid.to_string())
+                .or_default()
+                .try_allow(now, min_secs, per_hour)
+            {
+                super::budget::Allowed::Ok => {}
+                super::budget::Allowed::TooSoon => {
+                    self.drop_decision(openid, now, msg_id, Reason::BudgetSoon.id());
+                    log_reason(Reason::BudgetSoon, "QQ 群助手过于频繁，已忽略");
+                    return;
+                }
+                super::budget::Allowed::Hourly => {
+                    self.drop_decision(openid, now, msg_id, Reason::BudgetHourly.id());
+                    log_reason(Reason::BudgetHourly, "QQ 群助手额度已用完，已忽略");
+                    return;
+                }
             }
         }
         let Some(lease) = super::super::llm::memory::Memory::begin(&self.llm_memory, scope) else {
-            self.drop_decision(openid, now, msg_id, "busy");
-            tracing::debug!("QQ 群助手已有回复在跑，已忽略");
+            self.drop_decision(openid, now, msg_id, Reason::Busy.id());
+            log_reason(Reason::Busy, "QQ 群助手已有回复在跑，已忽略");
             return;
         };
         let Some(sender) = self.group_sender() else {
-            self.drop_decision(openid, now, msg_id, "no_sender");
+            self.drop_decision(openid, now, msg_id, Reason::NoSender.id());
+            log_reason(Reason::NoSender, "QQ 群助手无发送身份");
             return;
         };
-        // An unasked answer may still be about a picture: the group sent one
-        // and the message mentioned us by name.
         let mut image_url = attachment
             .filter(|attachment| attachment.is_image())
             .map(|attachment| attachment.url.clone());
         let routes = self.routes_for(&mut image_url);
         if routes.is_empty() {
-            self.drop_decision(openid, now, msg_id, "no_route");
+            self.drop_decision(openid, now, msg_id, Reason::NoRoute.id());
+            log_reason(Reason::NoRoute, "QQ 群助手无可用线路");
             return;
         }
         let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
-            self.drop_decision(openid, now, msg_id, "outbound");
+            self.drop_decision(openid, now, msg_id, Reason::Outbound.id());
+            log_reason(Reason::Outbound, "QQ 群助手出站繁忙");
             return;
         };
+        // H1: mark before spawn so a twin event cannot double-answer.
+        super::super::llm::memory::lock(&self.llm_memory).note_asked(scope, msg_id);
         let job = super::super::llm::Job {
             sender,
             http: self.llm_http.clone(),
@@ -1246,9 +1274,16 @@ impl Worker {
             knowledge: self.cfg.llm.knowledge,
             room: self.room_excerpt(openid, msg_id),
             brief: brief.cloned(),
-            stickers: Vec::new(),
+            // H2: every door sees the sticker catalog.
+            stickers: self.sticker_names(),
             now,
         };
-        self.spawn_reply(openid, msg_id, trigger, job);
+        self.spawn_reply(
+            openid,
+            msg_id,
+            trigger,
+            job,
+            Some((Arc::clone(&budget_map), openid.to_string(), now)),
+        );
     }
 }

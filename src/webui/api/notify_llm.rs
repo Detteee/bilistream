@@ -131,10 +131,32 @@ pub(crate) fn participation_view(
                 "intent": row.intent,
                 "outcome": row.outcome.label(),
                 "outcome_label": row.label(),
+                "reason": row.reason_id(),
+                "reason_zh": match row.outcome {
+                    crate::notify::worker::participation::DecisionOutcome::Pending => None,
+                    _ => Some(row.label()),
+                },
+                "layer": row.layer_id(),
             }))
         })
         .collect::<Vec<_>>();
-    json!({"available": true, "now": now, "groups": groups_out, "decisions": decisions})
+    let reasons = crate::notify::worker::pipeline::reason_catalog()
+        .iter()
+        .map(|r| {
+            json!({
+                "reason": r.id(),
+                "reason_zh": r.zh(),
+                "layer": r.layer().id(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "available": true,
+        "now": now,
+        "groups": groups_out,
+        "decisions": decisions,
+        "reasons": reasons,
+    })
 }
 
 /// `PUT /api/notify/llm/unmute` with `{ "local_id": N }`: drop an early mute.
@@ -2955,6 +2977,12 @@ mod probe_tests {
         assert_eq!(view["groups"][0]["messages"], 1);
         assert_eq!(view["decisions"][0]["trigger"], "mention");
         assert_eq!(view["decisions"][0]["outcome"], "sent");
+        assert_eq!(view["decisions"][0]["reason"], "sent");
+        assert_eq!(view["decisions"][0]["reason_zh"], "已发送");
+        assert_eq!(view["decisions"][0]["layer"], "reply");
+        assert!(view["reasons"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|r| r["reason"] == "budget_hourly" && r["reason_zh"] == "额度已用完")));
         assert!(!view.to_string().contains("group-openid-1"));
 
         let empty = participation_view(None, &[], 1);

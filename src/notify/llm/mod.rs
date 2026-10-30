@@ -353,10 +353,13 @@ impl Trigger {
         }
     }
 
-    /// Whether this turn is the bot joining a conversation it was not addressed
-    /// in. Those replies get a tighter budget: the group did not ask for them.
+    /// Whether this turn counts as density-proactive (DoorPolicy). Matches the
+    /// unasked streak / density window; `@` / quote / name are direct calls.
     pub(crate) fn unasked(self) -> bool {
-        !matches!(self, Self::Mention)
+        matches!(
+            self,
+            Self::Continue | Self::TopicHit | Self::Chance | Self::Judged
+        )
     }
 }
 

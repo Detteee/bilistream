@@ -18,20 +18,19 @@ pub(super) enum Allowed {
 /// `min_secs`, and at most `per_hour` inside any hour. One struct for the four
 /// tables (查询 / 助手 @ / 自动搭话 / 私聊) because the arithmetic is identical
 /// and four copies would drift apart.
-#[derive(Debug, Default)]
+///
+/// Reply paths use [`Self::try_allow`] then [`Self::commit`] only on a real
+/// send (H3). Judge / query / direct still use [`Self::allow`] (check+commit
+/// at the call site) so a storm of judge spawns still pays the gap.
+#[derive(Clone, Debug, Default)]
 pub(super) struct Budget {
     sent: VecDeque<u64>,
 }
 
 impl Budget {
-    pub(super) fn allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
-        while self
-            .sent
-            .front()
-            .is_some_and(|at| now.saturating_sub(*at) >= 3600)
-        {
-            self.sent.pop_front();
-        }
+    /// Check without booking. Pair with [`Self::commit`] on real send.
+    pub(super) fn try_allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
+        self.prune(now);
         if self.sent.len() >= per_hour as usize {
             return Allowed::Hourly;
         }
@@ -42,8 +41,43 @@ impl Budget {
         {
             return Allowed::TooSoon;
         }
-        self.sent.push_back(now);
         Allowed::Ok
+    }
+
+    /// Book one use after a real send (or after a judge spawn — see callers).
+    pub(super) fn commit(&mut self, now: u64) {
+        self.prune(now);
+        self.sent.push_back(now);
+    }
+
+    /// Check and book in one step. Prefer for judge/query; reply tails use
+    /// try+commit so lease/outbound failure leaves no false Hourly/TooSoon.
+    pub(super) fn allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
+        match self.try_allow(now, min_secs, per_hour) {
+            Allowed::Ok => {
+                self.commit(now);
+                Allowed::Ok
+            }
+            other => other,
+        }
+    }
+
+    /// Undo a same-`now` booking if a later gate failed before spawn/send.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn rollback(&mut self, now: u64) {
+        if self.sent.back().copied() == Some(now) {
+            self.sent.pop_back();
+        }
+    }
+
+    fn prune(&mut self, now: u64) {
+        while self
+            .sent
+            .front()
+            .is_some_and(|at| now.saturating_sub(*at) >= 3600)
+        {
+            self.sent.pop_front();
+        }
     }
 
     /// When the last reply was let through, for tests and diagnostics.
@@ -90,5 +124,25 @@ mod tests {
         assert_eq!(budget.allow(3_100, 0, 3), Allowed::Hourly);
         assert_eq!(budget.allow(4_001, 0, 3), Allowed::Hourly);
         assert_eq!(budget.allow(4_601, 0, 3), Allowed::Ok);
+    }
+
+    #[test]
+    fn try_allow_does_not_book_until_commit() {
+        let mut budget = Budget::default();
+        assert_eq!(budget.try_allow(1_000, 45, 10), Allowed::Ok);
+        assert_eq!(budget.count(), 0);
+        assert_eq!(budget.try_allow(1_000, 45, 10), Allowed::Ok);
+        budget.commit(1_000);
+        assert_eq!(budget.count(), 1);
+        assert_eq!(budget.try_allow(1_010, 45, 10), Allowed::TooSoon);
+    }
+
+    #[test]
+    fn rollback_clears_a_same_instant_booking() {
+        let mut budget = Budget::default();
+        assert_eq!(budget.allow(1_000, 45, 10), Allowed::Ok);
+        budget.rollback(1_000);
+        assert_eq!(budget.count(), 0);
+        assert_eq!(budget.allow(1_000, 45, 10), Allowed::Ok);
     }
 }

@@ -42,6 +42,7 @@ mod commands_io;
 mod deliver;
 mod events;
 pub(crate) mod participation;
+pub(crate) mod pipeline;
 
 mod supervisor;
 
@@ -369,7 +370,7 @@ pub struct Worker {
     group_queries: HashMap<String, Budget>,
     /// The assistant's own budget, kept apart so chatter can never eat the
     /// 3 s window a 查询 needs.
-    llm_queries: HashMap<String, Budget>,
+    llm_queries: std::sync::Arc<std::sync::Mutex<HashMap<String, Budget>>>,
     /// Every assistant reply passes here first: QQ lends at most four passive
     /// replies per message, and a throttled call pauses all of them.
     gate: Arc<std::sync::Mutex<Gate>>,
@@ -379,7 +380,7 @@ pub struct Worker {
     /// Unasked replies, per group and on their own budget: the full-message
     /// stream can be busy, so a slow group must not be starved by a chatty one
     /// and one chatty group must not starve itself.
-    llm_auto: HashMap<String, Budget>,
+    llm_auto: std::sync::Arc<std::sync::Mutex<HashMap<String, Budget>>>,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,

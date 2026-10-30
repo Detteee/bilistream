@@ -589,7 +589,10 @@ async fn a_query_still_wins_and_never_reaches_the_relay() {
         1,
         "the query took its own budget"
     );
-    assert!(worker.llm_queries.is_empty(), "and none of the assistant's");
+    assert!(
+        worker.llm_queries.lock().unwrap().is_empty(),
+        "and none of the assistant's"
+    );
     assert_eq!(
         relay.calls(),
         0,
@@ -660,7 +663,7 @@ async fn an_unticked_group_is_silent_and_costs_nothing() {
     assert_eq!(relay.calls(), 0);
     assert!(mock.messages().is_empty());
     assert!(
-        worker.llm_queries.is_empty(),
+        worker.llm_queries.lock().unwrap().is_empty(),
         "an unticked group must not grow a budget entry"
     );
 }
@@ -682,7 +685,7 @@ async fn a_disabled_assistant_is_silent_even_for_a_ticked_group() {
     settle().await;
     assert_eq!(relay.calls(), 0);
     assert!(mock.messages().is_empty());
-    assert!(worker.llm_queries.is_empty());
+    assert!(worker.llm_queries.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2258,11 +2261,17 @@ async fn a_dropped_reply_does_not_grow_the_judged_burst() {
     // The rare budget already has one send; the judged reply must be dropped
     // before the model, and the burst must stay at zero because nothing went out.
     assert!(matches!(
-        worker.llm_auto.entry(GROUP.to_string()).or_default().allow(
-            now,
-            super::super::LLM_AUTO_MIN_SECS,
-            super::super::LLM_AUTO_PER_HOUR
-        ),
+        worker
+            .llm_auto
+            .lock()
+            .unwrap()
+            .entry(GROUP.to_string())
+            .or_default()
+            .allow(
+                now,
+                super::super::LLM_AUTO_MIN_SECS,
+                super::super::LLM_AUTO_PER_HOUR,
+            ),
         super::super::budget::Allowed::Ok
     ));
     worker.answer_group_judged(judged("burst-budget", "你们在聊啥呢", None), now);
