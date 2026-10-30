@@ -23,6 +23,7 @@ pub(crate) mod decide;
 pub(crate) mod knowledge;
 pub(crate) mod memory;
 pub(crate) mod models;
+pub(crate) mod packs;
 pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;
@@ -30,7 +31,7 @@ pub(crate) mod search;
 
 use std::sync::{Arc, Mutex};
 
-use crate::notify::config::LlmConfig;
+use crate::notify::config::{LlmConfig, LlmMemory};
 use crate::notify::format;
 use crate::notify::group_send;
 use crate::notify::outbound;
@@ -419,6 +420,8 @@ pub(crate) struct Job {
     /// present. `None` means the model is told nothing about searching.
     pub(crate) search: Option<Arc<search::Search>>,
     pub(crate) now: u64,
+    /// ChatMemory knobs for this turn (short ring / window summary / extract).
+    pub(crate) memory_cfg: LlmMemory,
 }
 
 /// The lookup tool this reply may use, if the operator turned it on.
@@ -654,12 +657,11 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             Some(name) => format!("{text}\n[[sticker:{name}]]"),
             None => text.clone(),
         };
-        let mut memory = memory::lock(&job.memory);
-        memory.remember(scope, &job.user_text, &remembered, job.now);
+        remember_after_send(&job, scope, &job.user_text, &remembered).await;
         // Keep the id QQ gave us so a later message quoting it can be answered
         // without an `@`. A missing id costs only that trigger.
         if let (Some(id), memory::Scope::Group(_)) = (outcome.id.as_deref(), scope) {
-            memory.note_said(scope, id);
+            memory::lock(&job.memory).note_said(scope, id);
         }
     }
     // Private chat keeps the short-term ring and nothing more: what the admin
@@ -668,6 +670,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     if (job.episodic || job.members) && matches!(scope, memory::Scope::Group(_)) {
         distill(&job, &text);
     }
+    maybe_periodic_extract(&job);
     Some(text)
 }
 
@@ -943,6 +946,124 @@ fn card(store: &Store) -> String {
             String::new()
         }
     }
+}
+
+/// Remember the turn that just reached the group, optionally sealing a window
+/// summary when the short Memory ring would drop unsealed turns.
+///
+/// Fail-closed: timeout / empty routes / model errors truncate like today and
+/// never surface as a user-visible「接不上」 (the reply already sent).
+async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assistant: &str) {
+    let budgets = memory::RingBudgets::from_config(&job.memory_cfg);
+    let cfg = job.memory_cfg.sanitized();
+    let dropping =
+        { memory::lock(&job.memory).preview_drop(scope, user, assistant, job.now, budgets) };
+    let want_summary = cfg.window_summary.enabled
+        && !dropping.is_empty()
+        && matches!(scope, memory::Scope::Group(_));
+    if !want_summary {
+        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
+        return;
+    }
+    let memory::Scope::Group(local_id) = scope else {
+        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
+        return;
+    };
+    let routes = summary_routes(job);
+    if routes.is_empty() {
+        tracing::info!(
+            group_local_id = local_id,
+            reason = "no_route",
+            "memory.window_summary_failed"
+        );
+        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
+        return;
+    }
+    let messages = prompt::window_summary(&dropping);
+    let timeout = std::time::Duration::from_secs(cfg.window_summary.timeout_secs);
+    let started = std::time::Instant::now();
+    let outcome =
+        tokio::time::timeout(timeout, complete::chat(&job.http, &routes, &messages, None)).await;
+    match outcome {
+        Ok(Ok(raw)) => {
+            match memory::seal_window_summary(
+                &job.store,
+                local_id,
+                &raw,
+                job.now,
+                cfg.importance_default,
+            ) {
+                Ok(Some(ep)) => {
+                    tracing::info!(
+                        group_local_id = local_id,
+                        dropped_turns = dropping.len(),
+                        episode_id = %format!("{}:{}", ep.local_id, ep.at),
+                        ms = started.elapsed().as_millis() as u64,
+                        "memory.window_summary_ok"
+                    );
+                }
+                Ok(None) => {
+                    tracing::info!(
+                        group_local_id = local_id,
+                        reason = "empty_or_rejected",
+                        "memory.window_summary_failed"
+                    );
+                }
+                Err(_) => {
+                    tracing::info!(
+                        group_local_id = local_id,
+                        reason = "store",
+                        "memory.window_summary_failed"
+                    );
+                }
+            }
+        }
+        Ok(Err(_)) => {
+            tracing::info!(
+                group_local_id = local_id,
+                reason = "relay",
+                "memory.window_summary_failed"
+            );
+        }
+        Err(_) => {
+            tracing::info!(
+                group_local_id = local_id,
+                reason = "timeout",
+                "memory.window_summary_failed"
+            );
+        }
+    }
+    memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
+}
+
+fn summary_routes(job: &Job) -> Vec<Route> {
+    let id = job.memory_cfg.window_summary.summary_provider_id.trim();
+    if id.is_empty() {
+        return job.routes.clone();
+    }
+    job.routes
+        .iter()
+        .filter(|route| route.provider.id == id)
+        .cloned()
+        .collect()
+}
+
+/// P1b periodic extract. Default off — no call when disabled.
+fn maybe_periodic_extract(job: &Job) {
+    let extract = job.memory_cfg.extract.sanitized();
+    if !extract.enabled {
+        return;
+    }
+    let memory::Scope::Group(local_id) = job.scope else {
+        return;
+    };
+    tracing::debug!(
+        group_local_id = local_id,
+        every_k = extract.every_k,
+        max_facts = extract.max_facts,
+        reason = "not_implemented_yet",
+        "memory.extract_skip"
+    );
 }
 
 /// Distil the turn just answered into episodic memory, off the reply path.

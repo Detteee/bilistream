@@ -70,3 +70,6 @@ youtube_quota.json
 
 # history rename-aside of a corrupt database, anywhere in the repo
 *.sqlite.corrupt
+
+# Local curated knowledge packs (never commit bodies)
+knowledge-packs/

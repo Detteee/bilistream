@@ -766,6 +766,33 @@ fn one_line(text: &str) -> String {
 /// The one-shot extraction prompt. Two messages, no history: the caller keeps
 /// nothing from a distillation run, so the model must not depend on context it
 /// will not get next time.
+/// Cheap window-summary prompt for turns leaving the short Memory ring.
+///
+/// Never used for RoomLog. The model must return plain prose, not JSON.
+pub(crate) fn window_summary(dropped: &[(String, String)]) -> Vec<super::Message> {
+    let mut body = String::from(
+        "把下面即将离开短轮 Memory ring 的对话总结成一段中文短文（≤200字）。
+只写群里已经说过的事，不要发明细节，不要提 openid/密钥/链接。
+直接输出摘要正文，不要标题。
+
+",
+    );
+    for (i, (user, assistant)) in dropped.iter().enumerate() {
+        body.push_str(&format!(
+            "[{}] 群友：{}
+助手：{}
+",
+            i + 1,
+            user,
+            assistant
+        ));
+    }
+    vec![
+        super::Message::system("你是群聊记忆浓缩助手。"),
+        super::Message::user(body),
+    ]
+}
+
 pub(crate) fn distill(user: &str, assistant: &str) -> Vec<Message> {
     vec![
         Message::system(DISTILL_SYSTEM),

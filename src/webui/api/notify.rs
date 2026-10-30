@@ -188,10 +188,18 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     view["llm"] = json!({
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
         "memory": llm_api::memory_view(store, &group_names),
+        "memory_knobs": llm_config.memory.sanitized(),
+        "memory_layers": {
+            "short_ring": "短轮 Memory ring",
+            "episode": "Episode",
+            "profile": "Profile",
+            "note": "社交 RoomLog 不是短轮次，窗口摘要只接线 Memory ring",
+        },
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
         "search": llm_api::search_view(&llm_config.search, &search_keys),
         "knowledge": crate::notify::llm::knowledge::list_view(store),
+        "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "comment_live": llm_config.comment_live,
         "comment_grace_secs": llm_config.comment_grace_secs,

@@ -1535,6 +1535,70 @@ pub(crate) async fn delete_llm_knowledge(
     }
 }
 
+// ── Local knowledge packs ────────────────────────────────────────────────
+
+/// `GET /api/notify/llm/packs` — list local pack manifests (no file bodies).
+pub(crate) async fn list_llm_packs() -> Response {
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let view = crate::notify::llm::packs::list_view(&store);
+    reply(StatusCode::OK, Some(view), "")
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ImportPackBody {
+    pub pack_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// `all` or comma-separated local_ids (same as knowledge upload).
+    #[serde(default)]
+    pub scope: String,
+}
+
+/// `POST /api/notify/llm/packs/import` — import selected uploadable files.
+pub(crate) async fn import_llm_pack(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<ImportPackBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let scope = parse_knowledge_scope(&body.scope);
+    match crate::notify::llm::packs::import_paths(&store, &body.pack_id, &body.paths, scope) {
+        Ok(result) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "pack_id": result.pack_id,
+                "pack_version": result.pack_version,
+                "imported": result.imported,
+                "skipped": result.skipped,
+            })),
+            "",
+        ),
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
+                crate::notify::llm::packs::Error::BadPath
+                | crate::notify::llm::packs::Error::BadManifest(_) => StatusCode::BAD_REQUEST,
+                crate::notify::llm::packs::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            reply(
+                status,
+                Some(json!({"code": error.code(), "field": "packs"})),
+                error.to_string(),
+            )
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct MemoryQuery {
     /// Which group's episodes to drop. Absent clears every group.

@@ -74,6 +74,18 @@ pub struct DocMeta {
     pub bytes: u64,
     pub chunk_count: u32,
     pub scope: Scope,
+    /// Pack provenance (empty for panel uploads). Authoritative for "from pack".
+    pub source_pack: String,
+    pub source_path: String,
+    pub pack_version: String,
+}
+
+/// Provenance stamped on pack imports. Empty fields mean a plain panel upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackMeta {
+    pub source_pack: String,
+    pub source_path: String,
+    pub pack_version: String,
 }
 
 #[derive(Debug)]
@@ -144,6 +156,18 @@ fn open(store: &Store) -> Result<Connection, Error> {
          );",
     )
     .map_err(Error::Db)?;
+    // Provenance columns for pack imports (idempotent).
+    for col in [
+        "ALTER TABLE docs ADD COLUMN source_pack TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE docs ADD COLUMN source_path TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE docs ADD COLUMN pack_version TEXT NOT NULL DEFAULT ''",
+    ] {
+        match conn.execute_batch(col) {
+            Ok(()) => {}
+            Err(error) if error.to_string().contains("duplicate column") => {}
+            Err(error) => return Err(Error::Db(error)),
+        }
+    }
     Ok(conn)
 }
 
@@ -218,6 +242,19 @@ pub fn upload(
     body: &[u8],
     scope: Scope,
 ) -> Result<DocMeta, Error> {
+    upload_with_meta(store, filename, title, body, scope, PackMeta::default())
+}
+
+/// Same as [`upload`], with optional pack provenance. Same `(source_pack,
+/// source_path)` replaces the previous document (chunks rebuilt).
+pub fn upload_with_meta(
+    store: &Store,
+    filename: &str,
+    title: &str,
+    body: &[u8],
+    scope: Scope,
+    meta: PackMeta,
+) -> Result<DocMeta, Error> {
     if !extension_ok(filename) {
         return Err(Error::BadExt);
     }
@@ -233,7 +270,6 @@ pub fn upload(
     if chunks.is_empty() {
         return Err(Error::Empty);
     }
-    let id = new_id();
     let title = {
         let t = title.trim();
         if t.is_empty() {
@@ -246,12 +282,38 @@ pub fn upload(
     let created_at = now_secs();
     let bytes = text.len() as u64;
     let chunk_count = chunks.len() as u32;
+    let source_pack = meta.source_pack.trim().to_string();
+    let source_path = meta.source_path.trim().replace('\\', "/");
+    let pack_version = meta.pack_version.trim().to_string();
 
     let mut conn = open(store)?;
     let tx = conn.transaction().map_err(Error::Db)?;
+    // Same pack+path → replace (delete old doc + fts), never silent duplicates.
+    if !source_pack.is_empty() && !source_path.is_empty() {
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM docs WHERE source_pack = ?1 AND source_path = ?2")
+                .map_err(Error::Db)?;
+            let rows = stmt
+                .query_map(params![source_pack, source_path], |row| row.get(0))
+                .map_err(Error::Db)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(Error::Db)?);
+            }
+            ids
+        };
+        for old_id in existing {
+            tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![old_id])
+                .map_err(Error::Db)?;
+            tx.execute("DELETE FROM docs WHERE id = ?1", params![old_id])
+                .map_err(Error::Db)?;
+        }
+    }
+    let id = new_id();
     tx.execute(
-        "INSERT INTO docs (id, title, filename, created_at, bytes, chunk_count, body, scope_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO docs (id, title, filename, created_at, bytes, chunk_count, body, scope_json, source_pack, source_path, pack_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             title,
@@ -260,7 +322,10 @@ pub fn upload(
             bytes as i64,
             chunk_count as i64,
             text,
-            scope_json
+            scope_json,
+            source_pack,
+            source_path,
+            pack_version
         ],
     )
     .map_err(Error::Db)?;
@@ -273,7 +338,6 @@ pub fn upload(
         let rowid: i64 = tx
             .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
             .map_err(Error::Db)?;
-        // App-layer FTS sync (no triggers).
         tx.execute(
             "INSERT INTO chunks_fts(rowid, text, doc_id) VALUES (?1, ?2, ?3)",
             params![rowid, chunk, id],
@@ -289,6 +353,9 @@ pub fn upload(
         bytes,
         chunk_count,
         scope,
+        source_pack,
+        source_path,
+        pack_version,
     })
 }
 
@@ -296,7 +363,8 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
     let conn = open(store)?;
     let mut stmt = conn
         .prepare(
-            "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json
+            "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json,
+                    source_pack, source_path, pack_version
              FROM docs ORDER BY created_at DESC",
         )
         .map_err(Error::Db)?;
@@ -312,6 +380,9 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
                 bytes: row.get::<_, i64>(4)? as u64,
                 chunk_count: row.get::<_, i64>(5)? as u32,
                 scope,
+                source_pack: row.get(7)?,
+                source_path: row.get(8)?,
+                pack_version: row.get(9)?,
             })
         })
         .map_err(Error::Db)?;
@@ -433,6 +504,9 @@ pub fn meta_json(doc: &DocMeta) -> serde_json::Value {
         "chunk_count": doc.chunk_count,
         "scope": doc.scope,
         "scope_summary": doc.scope.summary(),
+        "source_pack": doc.source_pack,
+        "source_path": doc.source_path,
+        "pack_version": doc.pack_version,
     })
 }
 

@@ -573,6 +573,7 @@ impl Worker {
             room: Vec::new(),
             brief: None,
             stickers: self.sticker_names(),
+            memory_cfg: self.cfg.llm.memory.clone(),
             now,
         };
         tokio::spawn(super::super::llm::run(job));
@@ -1276,6 +1277,7 @@ impl Worker {
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.
             stickers: self.sticker_names(),
+            memory_cfg: self.cfg.llm.memory.clone(),
             now,
         };
         self.spawn_reply(

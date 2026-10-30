@@ -41,6 +41,35 @@ const SHORT_TURNS: usize = 6;
 const SHORT_CHARS: usize = 4 * 1024;
 const IDLE_SECS: u64 = 1800;
 
+/// Operator-tunable short-ring budgets. Defaults match the historical constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RingBudgets {
+    pub turns: usize,
+    pub chars: usize,
+    pub idle_secs: u64,
+}
+
+impl Default for RingBudgets {
+    fn default() -> Self {
+        Self {
+            turns: SHORT_TURNS,
+            chars: SHORT_CHARS,
+            idle_secs: IDLE_SECS,
+        }
+    }
+}
+
+impl RingBudgets {
+    pub(crate) fn from_config(mem: &crate::notify::config::LlmMemory) -> Self {
+        let s = mem.sanitized();
+        Self {
+            turns: s.short_turns as usize,
+            chars: s.short_chars as usize,
+            idle_secs: s.idle_secs,
+        }
+    }
+}
+
 /// One reply at a time per conversation, two at a time across the process.
 const SCOPE_LIMIT: u32 = 1;
 const GLOBAL_LIMIT: u32 = 2;
@@ -258,23 +287,32 @@ impl Memory {
     /// Record a turn that the group actually saw. Only a successful passive
     /// reply gets here, so a query, a failure line, or a refusal never pollutes
     /// the history the next turn is built from.
+    #[allow(dead_code)]
     pub(crate) fn remember(&mut self, scope: Scope, user: &str, assistant: &str, now: u64) {
+        let _ = self.remember_with(scope, user, assistant, now, RingBudgets::default());
+    }
+
+    /// Record a turn under explicit short-ring budgets. Returns the turns the
+    /// budget dropped (oldest first) so a window-summary step can seal them.
+    pub(crate) fn remember_with(
+        &mut self,
+        scope: Scope,
+        user: &str,
+        assistant: &str,
+        now: u64,
+        budgets: RingBudgets,
+    ) -> Vec<(String, String)> {
         let user = user.trim();
         let assistant = assistant.trim();
         if user.is_empty() || assistant.is_empty() {
-            return;
+            return Vec::new();
         }
         if is_rejected(user) || is_rejected(assistant) {
-            // No text in the log: the whole point of dropping it is that it is
-            // not ours to repeat.
             tracing::debug!("LLM 助手：短期记忆跳过一条疑似含密钥或链接的对话");
-            return;
+            return Vec::new();
         }
         let ring = self.short.entry(scope).or_default();
-        if !ring.fresh(now) && ring.last_at != 0 {
-            // Idle long enough that the turns are no longer the conversation
-            // the group is having; keeping them would make the next reply
-            // answer a stale question.
+        if !ring.fresh_with(now, budgets.idle_secs) && ring.last_at != 0 {
             ring.clear();
         }
         ring.turns.push_back(Turn {
@@ -284,21 +322,90 @@ impl Memory {
         ring.chars += user.chars().count() + assistant.chars().count();
         ring.last_at = now;
         ring.pending = ring.pending.saturating_add(1);
-        while ring.turns.len() > SHORT_TURNS {
-            ring.drop_oldest();
+        let mut dropped = Vec::new();
+        while ring.turns.len() > budgets.turns {
+            if let Some(turn) = ring.take_oldest() {
+                dropped.push((turn.user, turn.assistant));
+            } else {
+                break;
+            }
         }
-        while ring.chars > SHORT_CHARS && !ring.turns.is_empty() {
-            ring.drop_oldest();
+        while ring.chars > budgets.chars && !ring.turns.is_empty() {
+            if let Some(turn) = ring.take_oldest() {
+                dropped.push((turn.user, turn.assistant));
+            } else {
+                break;
+            }
         }
+        dropped
+    }
+
+    /// Preview which existing turns would be dropped if `user`/`assistant`
+    /// were remembered under `budgets` (does not mutate).
+    pub(crate) fn preview_drop(
+        &self,
+        scope: Scope,
+        user: &str,
+        assistant: &str,
+        now: u64,
+        budgets: RingBudgets,
+    ) -> Vec<(String, String)> {
+        let user = user.trim();
+        let assistant = assistant.trim();
+        if user.is_empty() || assistant.is_empty() {
+            return Vec::new();
+        }
+        let Some(ring) = self.short.get(&scope) else {
+            return Vec::new();
+        };
+        if !ring.fresh_with(now, budgets.idle_secs) {
+            return Vec::new();
+        }
+        let mut turns: VecDeque<Turn> = ring.turns.iter().cloned().collect();
+        let mut chars = ring.chars;
+        turns.push_back(Turn {
+            user: user.to_owned(),
+            assistant: assistant.to_owned(),
+        });
+        chars += user.chars().count() + assistant.chars().count();
+        let mut dropped = Vec::new();
+        while turns.len() > budgets.turns {
+            if let Some(turn) = turns.pop_front() {
+                chars = chars
+                    .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
+                dropped.push((turn.user, turn.assistant));
+            } else {
+                break;
+            }
+        }
+        while chars > budgets.chars && !turns.is_empty() {
+            if let Some(turn) = turns.pop_front() {
+                chars = chars
+                    .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
+                dropped.push((turn.user, turn.assistant));
+            } else {
+                break;
+            }
+        }
+        dropped
     }
 
     /// The turns to replay, oldest first. A stale bucket reads as empty without
     /// being cleared, so a reader never needs the write side of the lock.
     pub(crate) fn turns(&self, scope: Scope, now: u64) -> Vec<(String, String)> {
+        self.turns_with(scope, now, RingBudgets::default())
+    }
+
+    pub(crate) fn turns_with(
+        &self,
+        scope: Scope,
+        now: u64,
+        budgets: RingBudgets,
+    ) -> Vec<(String, String)> {
         let Some(ring) = self.short.get(&scope) else {
             return Vec::new();
         };
-        if !ring.fresh(now) {
+        if !ring.fresh_with(now, budgets.idle_secs) {
             return Vec::new();
         }
         ring.turns
@@ -421,10 +528,14 @@ impl Memory {
     /// would be one request per turn, which is the cost this gate exists to
     /// avoid.
     pub(crate) fn wants_distill(&self, scope: Scope, now: u64) -> bool {
+        self.wants_distill_with(scope, now, RingBudgets::default())
+    }
+
+    pub(crate) fn wants_distill_with(&self, scope: Scope, now: u64, budgets: RingBudgets) -> bool {
         let Some(ring) = self.short.get(&scope) else {
             return false;
         };
-        if !ring.fresh(now) || ring.turns.is_empty() {
+        if !ring.fresh_with(now, budgets.idle_secs) || ring.turns.is_empty() {
             return false;
         }
         if ring.pending >= PENDING_DISTILL {
@@ -432,7 +543,7 @@ impl Memory {
         }
         let kept = ring.turns.len();
         let pending = ring.pending as usize;
-        pending > kept || (kept >= SHORT_TURNS && pending >= kept)
+        pending > kept || (kept >= budgets.turns && pending >= kept)
     }
 
     /// The ring was distilled: whatever this bucket had pending is now in the
@@ -1047,6 +1158,7 @@ fn has_id(rings: &HashMap<Scope, VecDeque<String>>, scope: Scope, id: &str) -> b
             .is_some_and(|ring| ring.iter().any(|held| held == id))
 }
 
+#[derive(Clone)]
 struct Turn {
     user: String,
     assistant: String,
@@ -1066,8 +1178,13 @@ struct Ring {
 }
 
 impl Ring {
+    #[allow(dead_code)]
     fn fresh(&self, now: u64) -> bool {
-        self.last_at != 0 && now.saturating_sub(self.last_at) <= IDLE_SECS
+        self.fresh_with(now, IDLE_SECS)
+    }
+
+    fn fresh_with(&self, now: u64, idle_secs: u64) -> bool {
+        self.last_at != 0 && now.saturating_sub(self.last_at) <= idle_secs
     }
 
     fn clear(&mut self) {
@@ -1076,12 +1193,17 @@ impl Ring {
         self.pending = 0;
     }
 
+    #[allow(dead_code)]
     fn drop_oldest(&mut self) {
-        if let Some(turn) = self.turns.pop_front() {
-            self.chars = self
-                .chars
-                .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
-        }
+        let _ = self.take_oldest();
+    }
+
+    fn take_oldest(&mut self) -> Option<Turn> {
+        let turn = self.turns.pop_front()?;
+        self.chars = self
+            .chars
+            .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
+        Some(turn)
     }
 }
 
@@ -1340,6 +1462,53 @@ fn has_long_credential(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Fixed episode body prefix for Memory-ring window summaries (never RoomLog).
+pub(crate) const WINDOW_SUMMARY_PREFIX: &str = "这段群聊摘要：";
+
+/// Seal a successful window summary as one mid-importance episode.
+pub(crate) fn seal_window_summary(
+    store: &Store,
+    local_id: u32,
+    summary: &str,
+    now: u64,
+    importance: u8,
+) -> std::io::Result<Option<Episode>> {
+    let summary = summary.trim();
+    if summary.is_empty() || is_rejected(summary) {
+        return Ok(None);
+    }
+    let text = if summary.starts_with(WINDOW_SUMMARY_PREFIX) {
+        summary.chars().take(400).collect::<String>()
+    } else {
+        format!(
+            "{}{}",
+            WINDOW_SUMMARY_PREFIX,
+            summary.chars().take(360).collect::<String>()
+        )
+    };
+    let episode = Episode {
+        local_id,
+        text,
+        at: now,
+        importance: importance.clamp(1, IMPORTANCE_MAX),
+        expires_at: 0,
+    };
+    let mut episodes = load_episodes(store)?;
+    // Reuse merge path with a one-shot distilled row.
+    merge_episodes(
+        &mut episodes,
+        local_id,
+        vec![DistilledEpisode {
+            text: episode.text.clone(),
+            importance: episode.importance,
+            days: 0,
+        }],
+        now,
+    );
+    save_episodes(store, &episodes)?;
+    Ok(Some(episode))
 }
 
 #[cfg(test)]
@@ -2207,5 +2376,56 @@ mod tests {
             members.iter().any(|m| m.local_id == 8),
             "别的群不受这一群的上限影响"
         );
+    }
+
+    #[test]
+    fn preview_drop_lists_turns_the_budget_would_evict() {
+        let mut memory = Memory::new();
+        let scope = Scope::Group(1);
+        let budgets = RingBudgets {
+            turns: 2,
+            chars: 4096,
+            idle_secs: 1800,
+        };
+        memory.remember_with(scope, "一", "答一", 100, budgets);
+        memory.remember_with(scope, "二", "答二", 101, budgets);
+        let dropped = memory.preview_drop(scope, "三", "答三", 102, budgets);
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].0, "一");
+    }
+
+    #[test]
+    fn window_summary_seal_writes_prefixed_episode() {
+        let dir = tempfile_dir();
+        let store = Store::open(dir.join("data"), dir.join("keys/master.key")).unwrap();
+        let episode = seal_window_summary(&store, 7, "大家聊了开播时间", 1_700_000_000, 3)
+            .unwrap()
+            .expect("sealed");
+        assert!(episode.text.starts_with(WINDOW_SUMMARY_PREFIX));
+        let loaded = load_episodes(&store).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].local_id, 7);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_summary_prompt_never_mentions_roomlog() {
+        let messages =
+            crate::notify::llm::prompt::window_summary(&[("在播吗".into(), "在播".into())]);
+        let blob: String = messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(blob.contains("Memory ring"));
+        assert!(!blob.to_ascii_lowercase().contains("roomlog"));
+        assert!(!blob.contains("RoomLog"));
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "bilistream-mem-{}",
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
     }
 }

@@ -144,6 +144,128 @@ impl QqNotifyConfig {
     }
 }
 
+/// ChatMemory knobs (短轮 Memory ring / Episode / Profile). Never RoomLog.
+///
+/// Product labels stay 短轮 Memory ring / Episode / Profile — the social
+/// RoomLog in `room.rs` is a separate transcript and is not configured here.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct LlmMemory {
+    /// Short-ring turn cap (default 6).
+    pub short_turns: u32,
+    /// Short-ring character cap (default 4096).
+    pub short_chars: u32,
+    /// Idle clear for the short ring, seconds (default 1800).
+    pub idle_secs: u64,
+    /// Soft per-group episode ceiling (default 40).
+    pub episodes_per_group: u32,
+    /// Soft total episode ceiling (default 200).
+    pub episodes_total: u32,
+    /// Default importance for unranked / summary episodes (1..=5, default 3).
+    pub importance_default: u8,
+    /// Freshness half-life in days (default 14).
+    pub fresh_half_days: u64,
+    /// P1 window summary → sealed episode.
+    pub window_summary: WindowSummary,
+    /// P1b periodic extract (default off).
+    pub extract: PeriodicExtract,
+}
+
+impl Default for LlmMemory {
+    fn default() -> Self {
+        Self {
+            short_turns: 6,
+            short_chars: 4096,
+            idle_secs: 1800,
+            episodes_per_group: 40,
+            episodes_total: 200,
+            importance_default: 3,
+            fresh_half_days: 14,
+            window_summary: WindowSummary::default(),
+            extract: PeriodicExtract::default(),
+        }
+    }
+}
+
+impl LlmMemory {
+    /// Clamp panel values into the safe ranges the ring and scorer honour.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            short_turns: self.short_turns.clamp(1, 24),
+            short_chars: self.short_chars.clamp(512, 16 * 1024),
+            idle_secs: self.idle_secs.clamp(60, 24 * 3600),
+            episodes_per_group: self.episodes_per_group.clamp(1, 200),
+            episodes_total: self.episodes_total.clamp(1, 1000),
+            importance_default: self.importance_default.clamp(1, 5),
+            fresh_half_days: self.fresh_half_days.clamp(1, 365),
+            window_summary: self.window_summary.sanitized(),
+            extract: self.extract.sanitized(),
+        }
+    }
+}
+
+/// LLM window summary before short-ring eviction (fail-closed; default off).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowSummary {
+    pub enabled: bool,
+    /// Empty → active reply provider. Never a secret.
+    pub summary_provider_id: String,
+    /// Hard cap for the summary call, seconds (default 8).
+    pub timeout_secs: u64,
+}
+
+impl Default for WindowSummary {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            summary_provider_id: String::new(),
+            timeout_secs: 8,
+        }
+    }
+}
+
+impl WindowSummary {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            summary_provider_id: self.summary_provider_id.trim().chars().take(16).collect(),
+            timeout_secs: self.timeout_secs.clamp(1, 30),
+        }
+    }
+}
+
+/// Optional periodic fact extract (P1b). Default off.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeriodicExtract {
+    pub enabled: bool,
+    /// Trigger every K successful replies (default 10, range 3..=30).
+    pub every_k: u32,
+    /// At most N facts per extract (default 3).
+    pub max_facts: u32,
+}
+
+impl Default for PeriodicExtract {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            every_k: 10,
+            max_facts: 3,
+        }
+    }
+}
+
+impl PeriodicExtract {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            every_k: self.every_k.clamp(3, 30),
+            max_facts: self.max_facts.clamp(1, 8),
+        }
+    }
+}
+
 /// 群助手 (design §llm). Every switch is here so one record decides what the
 /// helper may do; `enabled` is the master switch and defaults off.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -205,6 +327,9 @@ pub struct LlmConfig {
     /// the operator is the one who knows which.
     #[serde(default)]
     pub wake: Wake,
+    /// 短轮 Memory ring / Episode / Profile knobs (not RoomLog).
+    #[serde(default)]
+    pub memory: LlmMemory,
 }
 
 impl Default for LlmConfig {
@@ -226,6 +351,7 @@ impl Default for LlmConfig {
             providers: Vec::new(),
             search: LlmSearch::default(),
             wake: Wake::default(),
+            memory: LlmMemory::default(),
         }
     }
 }
@@ -777,6 +903,47 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
             return Err(format!("话题词最多 {WAKE_KEYWORD_MAX_CHARS} 个字"));
         }
     }
+    let mem = &llm.memory;
+    if !(1..=24).contains(&mem.short_turns) {
+        return Err("短轮 Memory ring 轮数应在 1–24".to_string());
+    }
+    if !(512..=16 * 1024).contains(&mem.short_chars) {
+        return Err("短轮 Memory ring 字符上限应在 512–16384".to_string());
+    }
+    if !(60..=24 * 3600).contains(&mem.idle_secs) {
+        return Err("短轮空闲秒数应在 60–86400".to_string());
+    }
+    if !(1..=200).contains(&mem.episodes_per_group) {
+        return Err("每群 Episode 上限应在 1–200".to_string());
+    }
+    if !(1..=1000).contains(&mem.episodes_total) {
+        return Err("Episode 总数上限应在 1–1000".to_string());
+    }
+    if !(1..=5).contains(&mem.importance_default) {
+        return Err("Episode 默认重要度应在 1–5".to_string());
+    }
+    if !(1..=365).contains(&mem.fresh_half_days) {
+        return Err("Episode 半衰期天数应在 1–365".to_string());
+    }
+    if mem
+        .window_summary
+        .summary_provider_id
+        .trim()
+        .chars()
+        .count()
+        > 16
+    {
+        return Err("摘要中转 id 应为 1–16 字".to_string());
+    }
+    if !(1..=30).contains(&mem.window_summary.timeout_secs) {
+        return Err("窗口摘要超时应在 1–30 秒".to_string());
+    }
+    if !(3..=30).contains(&mem.extract.every_k) {
+        return Err("周期抽取间隔 K 应在 3–30".to_string());
+    }
+    if !(1..=8).contains(&mem.extract.max_facts) {
+        return Err("周期抽取条数 N 应在 1–8".to_string());
+    }
     if llm.search.providers.len() > LLM_MAX_SEARCH_PROVIDERS {
         return Err(format!("最多 {LLM_MAX_SEARCH_PROVIDERS} 个搜索源"));
     }
@@ -1108,6 +1275,18 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn memory_knobs_default_off_window_summary_and_extract() {
+        let llm = LlmConfig::default();
+        assert!(!llm.memory.window_summary.enabled);
+        assert!(llm.memory.window_summary.summary_provider_id.is_empty());
+        assert!(!llm.memory.extract.enabled);
+        assert_eq!(llm.memory.short_turns, 6);
+        assert_eq!(llm.memory.short_chars, 4096);
+        assert_eq!(llm.memory.idle_secs, 1800);
+        assert!(validate_llm(&llm).is_ok());
+    }
+
     fn llm_config_defaults_to_off_and_a_stale_selection_falls_back() {
         assert!(!LlmConfig::default().enabled, "助手默认关");
         assert!(LlmConfig::default().selected().is_none());
