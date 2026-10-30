@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -18,6 +18,9 @@ export function createCardsState() {
     expandedModels: new Set(),
     providerDraft: null,
     editingProvider: null,
+    searchProviderKeys: new Map(),
+    searchProviderDraft: null,
+    editingSearchProvider: null,
     personaEditor: { open: false, mode: 'card', id: '' },
     personaDraftDefault: null,
   };
@@ -1088,25 +1091,215 @@ function renderPersonaInto(doc, els, personas, options = {}) {
 
 // ---------- 联网搜索 ----------
 
-// 搜索设置走单独的保存接口：这里只管控件可用性。后端选「关闭」时仍保留
-// 控件（用户要能看见自己关了什么），只是把密钥与次数置灰。下拉还没保存时，
-// options.backend 可以让置灰状态跟着用户的选择走。
+function searchProviderRows(doc, providers, activeId, options = {}) {
+  return providers.map(provider => {
+    const key = searchProviderKey(provider);
+    const editingHere = options.editing === true && key === options.editingKey;
+    const card = doc.createElement('div');
+    card.className = 'notify-llm-provider-card notify-llm-search-provider-card';
+    card.id = `notify-llm-search-provider-card-${key}`;
+    card.dataset.searchProviderId = key;
+    card.setAttribute('data-search-provider-id', key);
+
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-provider-head';
+    const info = doc.createElement('div');
+    info.className = 'notify-llm-provider-info';
+
+    const active = doc.createElement('input');
+    active.type = 'radio';
+    active.name = 'notify-llm-search-active';
+    active.id = `notify-llm-search-active-${key}`;
+    active.className = 'notify-llm-search-active';
+    active.value = key;
+    active.checked = key === activeId || (!activeId && providers[0] && searchProviderKey(providers[0]) === key);
+    active.disabled = options.disabled === true || options.editing === true;
+    active.setAttribute('aria-label', '设为当前搜索源');
+    active.addEventListener('change', () => handlers.setSearchActive?.(key));
+
+    const ready = searchProviderReady(provider);
+    const dot = doc.createElement('span');
+    dot.className = ready ? 'notify-llm-provider-dot is-set' : 'notify-llm-provider-dot';
+    dot.setAttribute('role', 'img');
+    const readyLabel = ready
+      ? '已就绪'
+      : (searchKindNeedsKey(provider.kind) && !provider.key_set ? '未配置密钥，此源未就绪' : '未启用');
+    dot.setAttribute('title', readyLabel);
+    dot.setAttribute('aria-label', readyLabel);
+
+    const name = doc.createElement('strong');
+    name.className = 'notify-llm-provider-name';
+    name.textContent = searchProviderLabel(provider);
+    const tag = doc.createElement('span');
+    tag.className = 'cluster-badge notify-llm-provider-tag';
+    tag.textContent = LLM_SEARCH_KIND_LABELS[provider.kind] || provider.kind;
+    info.append(active, dot, name, tag);
+    if (searchKindNeedsKey(provider.kind) && !provider.key_set) {
+      const muted = doc.createElement('span');
+      muted.className = 'settings-help-text notify-llm-search-not-ready';
+      muted.textContent = '未配置密钥，此源未就绪';
+      info.append(muted);
+    }
+
+    const actions = doc.createElement('div');
+    actions.className = 'notify-llm-provider-actions';
+    const edit = doc.createElement('button');
+    edit.type = 'button';
+    edit.id = `notify-llm-search-provider-edit-${key}`;
+    edit.className = 'btn-ghost compact-btn notify-llm-search-provider-edit';
+    edit.textContent = '编辑';
+    edit.disabled = options.disabled === true || options.editing === true;
+    edit.addEventListener('click', () => handlers.beginSearchProviderEdit?.(key));
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.id = `notify-llm-search-provider-delete-${key}`;
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-search-provider-delete';
+    remove.textContent = '删除';
+    remove.disabled = options.disabled === true || options.editing === true;
+    remove.addEventListener('click', () => handlers.deleteSearchProvider?.(key));
+    actions.append(edit, remove);
+    head.append(info, actions);
+    card.append(head);
+    if (editingHere) card.append(searchProviderEditor(doc, provider, options));
+    return card;
+  });
+}
+
+function searchProviderEditor(doc, provider, options = {}) {
+  const key = searchProviderKey(provider);
+  const disabled = options.disabled === true;
+  const editor = doc.createElement('div');
+  editor.className = 'notify-llm-provider-editor notify-llm-search-provider-editor';
+
+  const head = doc.createElement('div');
+  head.className = 'notify-llm-provider-editor-head';
+  const nameField = doc.createElement('div');
+  nameField.className = 'control-group notify-llm-provider-name-field';
+  const nameLabel = doc.createElement('label');
+  nameLabel.setAttribute('for', `notify-llm-search-provider-name-${key}`);
+  nameLabel.textContent = '名称';
+  const name = textInput(doc, `notify-llm-search-provider-name-${key}`, '', provider.name, LLM_SEARCH_KIND_LABELS[provider.kind] || '搜索源');
+  name.maxLength = 40;
+  name.disabled = disabled;
+  nameField.append(nameLabel, name);
+  const actions = doc.createElement('div');
+  actions.className = 'notify-llm-provider-editor-actions';
+  const cancel = doc.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn-ghost compact-btn';
+  cancel.id = `notify-llm-search-provider-cancel-${key}`;
+  cancel.textContent = '取消';
+  cancel.disabled = disabled;
+  cancel.addEventListener('click', () => handlers.cancelSearchProviderEdit?.());
+  const save = doc.createElement('button');
+  save.type = 'button';
+  save.className = 'btn-primary compact-btn';
+  save.id = `notify-llm-search-provider-apply-${key}`;
+  save.textContent = '完成';
+  save.disabled = disabled;
+  save.addEventListener('click', () => handlers.applySearchProviderEditor?.(key));
+  actions.append(cancel, save);
+  head.append(nameField, actions);
+  editor.append(head);
+
+  const fields = doc.createElement('div');
+  fields.className = 'cluster-settings-fields notify-llm-provider-fields';
+  const kind = selectInput(doc, `notify-llm-search-provider-kind-${key}`, '', LLM_SEARCH_KINDS, LLM_SEARCH_KIND_LABELS, provider.kind);
+  kind.disabled = disabled;
+  const enabled = doc.createElement('input');
+  enabled.type = 'checkbox';
+  enabled.id = `notify-llm-search-provider-enabled-${key}`;
+  enabled.checked = provider.enabled !== false;
+  enabled.disabled = disabled;
+  const enabledRow = doc.createElement('label');
+  enabledRow.className = 'notify-llm-check-row';
+  enabledRow.setAttribute('for', enabled.id);
+  const enabledSpan = doc.createElement('span');
+  enabledSpan.textContent = '启用此源';
+  enabledRow.append(enabled, enabledSpan);
+  const url = textInput(doc, `notify-llm-search-provider-url-${key}`, 'notify-mono', provider.base_url, '留空用默认地址');
+  url.inputMode = 'url';
+  url.disabled = disabled;
+  fields.append(
+    field(doc, kind.id, '搜索服务', kind, '免 Key：Bing / DuckDuckGo；其余需密钥。'),
+    enabledRow,
+    field(doc, url.id, '搜索地址（可选）', url, '代理或自建镜像填这里，必须是 https。'),
+  );
+  editor.append(fields);
+
+  const keyField = doc.createElement('div');
+  keyField.className = 'control-group notify-llm-provider-key-field';
+  const keyLabel = doc.createElement('label');
+  keyLabel.setAttribute('for', `notify-llm-search-provider-key-${key}`);
+  keyLabel.textContent = '服务密钥';
+  const keyInput = doc.createElement('input');
+  keyInput.type = 'password';
+  keyInput.id = `notify-llm-search-provider-key-${key}`;
+  keyInput.className = 'notify-llm-search-provider-key';
+  keyInput.value = '';
+  keyInput.placeholder = '留空使用已保存凭据';
+  keyInput.autocomplete = 'new-password';
+  keyInput.spellcheck = false;
+  keyInput.disabled = disabled || !searchKindNeedsKey(provider.kind);
+  const keyHint = doc.createElement('small');
+  keyHint.className = 'settings-help-text';
+  keyHint.id = `notify-llm-search-provider-key-hint-${key}`;
+  const staged = state.searchProviderKeys.get(key);
+  if (staged === null) keyHint.textContent = '保存后会清除已保存的密钥。';
+  else if (state.searchProviderKeys.has(key)) keyHint.textContent = '已输入新 Key（不会回显），保存搜索设置后生效。';
+  else if (provider.key_set) keyHint.textContent = '已配置：密钥只写不读，与中转提供商相同。留空 = 保留；重新输入 = 替换。';
+  else if (searchKindNeedsKey(provider.kind)) keyHint.textContent = '未配置密钥，此源未就绪。';
+  else keyHint.textContent = '此服务无需密钥。';
+  keyField.append(keyLabel, keyInput, keyHint);
+  if ((provider.key_set || staged === null) && searchKindNeedsKey(provider.kind)) {
+    const clear = doc.createElement('button');
+    clear.type = 'button';
+    clear.id = `notify-llm-search-provider-clear-key-${key}`;
+    clear.className = 'btn-ghost compact-btn btn-danger';
+    clear.textContent = '清除已保存的密钥';
+    clear.disabled = disabled;
+    clear.addEventListener('click', () => {
+      state.searchProviderKeys.set(key, null);
+      handlers.refreshSearchProviders?.();
+    });
+    keyField.append(clear);
+  }
+  editor.append(keyField);
+  return editor;
+}
+
+function renderSearchProviders(doc, els, current, options = {}) {
+  if (!els?.searchProviderList) return;
+  const disabled = options.disabled === true;
+  const editing = options.editing === true;
+  const search = editing
+    ? normalizeSearch({ ...(current?.search || {}), providers: state.searchProviderDraft || [] })
+    : normalizeSearch(current?.search);
+  const providers = search.providers;
+  const activeId = options.activeId ?? search.active_id;
+  els.searchProviderList.replaceChildren(...searchProviderRows(doc, providers, activeId, {
+    disabled,
+    editing,
+    editingKey: state.editingSearchProvider,
+  }));
+  setText(els.searchProviderCount, `${providers.length} / ${LLM_MAX_SEARCH_PROVIDERS}`);
+  setHidden(els.searchProviderEmpty, providers.length > 0 || editing);
+  if (els.searchProviderAdd) {
+    els.searchProviderAdd.disabled = disabled || editing || providers.length >= LLM_MAX_SEARCH_PROVIDERS;
+  }
+}
+
 function renderSearchControls(els, current, options = {}) {
-  if (!els?.searchBackend) return;
-  const search = normalizeSearch(current?.search);
+  if (!els?.searchEnabled) return;
   const disabled = options.busy === true || current?.ready !== true;
-  const off = (options.backend ?? search.backend) === 'off';
   if (els.searchEnabled) els.searchEnabled.disabled = disabled;
-  if (els.searchBackend) els.searchBackend.disabled = disabled;
-  if (els.searchEndpoint) els.searchEndpoint.disabled = disabled;
-  if (els.searchUses) els.searchUses.disabled = disabled || off;
-  if (els.searchKey) els.searchKey.disabled = disabled || off;
-  // 「清除已保存的密钥」与后端无关：关掉搜索也可能想删掉之前存的 Key，
-  // 所以不随 off 置灰，否则勾上之后切到关闭就没法取消了。
-  if (els.searchClear) els.searchClear.disabled = disabled;
-  setHidden(els.searchClearWrap, !search.key_set);
-  // 保存按钮不受 backend=off 影响：先关搜索、再保存也是合法操作。
-  if (els.searchSave) els.searchSave.disabled = disabled;
+  if (els.searchUses) els.searchUses.disabled = disabled;
+  if (els.searchSave) els.searchSave.disabled = disabled || state.editingSearchProvider !== null;
+  if (els.searchTest) els.searchTest.disabled = disabled || state.editingSearchProvider !== null;
+  if (els.searchProviderAdd) {
+    const count = (state.searchProviderDraft || current?.search?.providers || []).length;
+    els.searchProviderAdd.disabled = disabled || state.editingSearchProvider !== null || count >= LLM_MAX_SEARCH_PROVIDERS;
+  }
 }
 
 function renderSearchDirty(els, dirty) {
@@ -1115,24 +1308,83 @@ function renderSearchDirty(els, dirty) {
 }
 
 function renderSearchInto(doc, els, current, options = {}) {
-  if (!els?.searchBackend) return;
+  if (!els?.searchEnabled) return;
   const search = normalizeSearch(current?.search);
-  els.searchBackend.replaceChildren(...selectOptions(doc, LLM_SEARCH_BACKENDS, LLM_SEARCH_BACKEND_LABELS, search.backend));
-  els.searchBackend.value = search.backend;
   if (els.searchEnabled) els.searchEnabled.checked = search.enabled;
-  if (els.searchEndpoint) els.searchEndpoint.value = search.endpoint;
   if (els.searchUses) els.searchUses.value = String(search.max_uses);
-  // 密钥从不回显；每次重画都清空输入框，状态只看 key_set。
-  if (els.searchKey) els.searchKey.value = '';
-  if (els.searchClear) els.searchClear.checked = false;
-  setText(els.searchKeyStatus, search.key_set ? '已配置' : '未配置');
-  if (els.searchKeyStatus) els.searchKeyStatus.className = search.key_set ? 'cluster-badge is-active' : 'cluster-badge';
   if (els.searchError) {
     els.searchError.hidden = true;
     els.searchError.textContent = '';
   }
+  renderSearchProviders(doc, els, current, {
+    disabled: options.busy === true || current?.ready !== true,
+    editing: state.editingSearchProvider !== null,
+    activeId: options.activeId ?? search.active_id,
+  });
   renderSearchControls(els, current, options);
   renderSearchDirty(els, options.dirty === true);
+}
+
+function renderKnowledgeInto(doc, els, current, options = {}) {
+  if (!els?.knowledgeList) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const docs = Array.isArray(current?.knowledge) ? current.knowledge : normalizeKnowledgeDocs(current?.knowledge);
+  const groups = Array.isArray(current?.assistantGroups) ? current.assistantGroups : [];
+  setText(els.knowledgeCount, String(docs.length));
+  setText(els.knowledgeEmpty, LLM_KNOWLEDGE_EMPTY);
+  setHidden(els.knowledgeEmpty, docs.length > 0);
+  if (els.knowledgeTitle) els.knowledgeTitle.disabled = disabled;
+  if (els.knowledgeFile) els.knowledgeFile.disabled = disabled;
+  if (els.knowledgeUpload) els.knowledgeUpload.disabled = disabled;
+  if (els.knowledgeScopeAll) els.knowledgeScopeAll.disabled = disabled;
+  if (els.knowledgeScopeGroups) els.knowledgeScopeGroups.disabled = disabled;
+
+  if (els.knowledgeScopeList) {
+    const scopeGroups = els.knowledgeScopeGroups?.checked === true;
+    setHidden(els.knowledgeScopeList, !scopeGroups);
+    els.knowledgeScopeList.replaceChildren(...groups.map(group => {
+      const row = doc.createElement('label');
+      row.className = 'notify-llm-check-row notify-llm-knowledge-scope-item';
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      input.value = String(group.local_id);
+      input.disabled = disabled;
+      input.className = 'notify-llm-knowledge-scope-id';
+      input.setAttribute('data-local-id', String(group.local_id));
+      const span = doc.createElement('span');
+      span.textContent = group.label || `群 ${group.local_id}`;
+      row.append(input, span);
+      return row;
+    }));
+    if (!groups.length && scopeGroups) {
+      const empty = doc.createElement('p');
+      empty.className = 'settings-help-text';
+      empty.textContent = '还没有启用助手的群。';
+      els.knowledgeScopeList.append(empty);
+    }
+  }
+
+  els.knowledgeList.replaceChildren(...docs.map(docItem => {
+    const row = doc.createElement('div');
+    row.className = 'notify-llm-knowledge-row';
+    row.dataset.docId = docItem.id;
+    const info = doc.createElement('div');
+    info.className = 'notify-llm-knowledge-info';
+    const title = doc.createElement('strong');
+    title.textContent = docItem.title || docItem.filename || docItem.id;
+    const meta = doc.createElement('span');
+    meta.className = 'settings-help-text';
+    meta.textContent = `${docItem.filename || ''} · ${docItem.bytes} 字节 · ${docItem.chunk_count} 段 · ${docItem.scope_summary}`;
+    info.append(title, meta);
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-knowledge-delete';
+    remove.textContent = '删除';
+    remove.disabled = disabled;
+    remove.addEventListener('click', () => handlers.deleteKnowledge?.(docItem.id, docItem.title || docItem.filename));
+    row.append(info, remove);
+    return row;
+  }));
 }
 
 function renderDecideThreshold(els) {
@@ -1235,6 +1487,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   updatePinsCount(els);
   updateAliasesCount(els);
   renderSearchInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
+  renderKnowledgeInto(doc, els, current, { disabled: disabled });
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
   renderMemoryInto(doc, els, current?.memory || [], disabled);
@@ -1260,6 +1513,8 @@ function renderLlmInto(doc, els, current, options = {}) {
     updateAliasesCount,
     renderSearchInto,
     renderSearchControls,
+    renderSearchProviders,
+    renderKnowledgeInto,
     renderDecideInto,
     renderDecideControls,
     renderDecideDirty,
@@ -1302,6 +1557,10 @@ export const renderSearchInto = (doc, els, current, options = {}) =>
 export const renderSearchControls = (els, current, options = {}) =>
   once('renderSearchControls')(els, current, options);
 export const renderSearchDirty = (els, dirty) => once('renderSearchDirty')(els, dirty);
+export const renderSearchProviders = (doc, els, current, options = {}) =>
+  once('renderSearchProviders')(doc, els, current, options);
+export const renderKnowledgeInto = (doc, els, current, options = {}) =>
+  once('renderKnowledgeInto')(doc, els, current, options);
 export const renderDecideInto = (doc, els, current, options = {}) =>
   once('renderDecideInto')(doc, els, current, options);
 export const renderDecideControls = (els, current, options = {}) =>

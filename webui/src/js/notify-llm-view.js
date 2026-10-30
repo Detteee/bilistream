@@ -45,16 +45,28 @@ export const WAKE_MAX_PERMILLE = 200;
 export const WAKE_DEFAULT_KEYWORDS = Object.freeze(['直播', '开播', '下播', '播什么', '几点开', '在看什么']);
 export const WAKE_DEFAULT = Object.freeze({ name: true, topic: false, permille: 0, keywords: WAKE_DEFAULT_KEYWORDS });
 
-// 值必须和 src/notify/config.rs 的 SearchBackend serde 表示一致。
-export const LLM_SEARCH_BACKENDS = ['off', 'bing', 'duckduckgo', 'tavily', 'brave', 'bocha'];
-export const LLM_SEARCH_BACKEND_LABELS = {
-  off: '关闭',
-  bing: '必应（免 Key）',
-  duckduckgo: 'DuckDuckGo（免 Key）',
-  tavily: 'Tavily（需 Key）',
-  brave: 'Brave（需 Key）',
-  bocha: '博查（需 Key）',
+// 值必须和 src/notify/config.rs 的 SearchKind serde 表示一致（无 Off）。
+export const LLM_SEARCH_KINDS = ['bing', 'duckduckgo', 'tavily', 'brave', 'bocha', 'exa', 'serper'];
+export const LLM_SEARCH_KIND_LABELS = {
+  bing: 'Bing',
+  duckduckgo: 'DuckDuckGo',
+  tavily: 'Tavily',
+  brave: 'Brave',
+  bocha: '博查',
+  exa: 'Exa',
+  serper: 'Serper',
 };
+export const LLM_SEARCH_FREE_KINDS = Object.freeze(['bing', 'duckduckgo']);
+export const LLM_MAX_SEARCH_PROVIDERS = 8;
+export const LLM_KNOWLEDGE_PATH = '/api/notify/llm/knowledge';
+export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
+export const LLM_KNOWLEDGE_REJECT = '只接受 .md / .txt，且不超过 512 KiB。';
+export const LLM_KNOWLEDGE_EMPTY = '还没有文档。';
+export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
+export const NEW_SEARCH_PROVIDER_ID = '__new_search__';
+// 兼容旧导入名。
+export const LLM_SEARCH_BACKENDS = LLM_SEARCH_KINDS;
+export const LLM_SEARCH_BACKEND_LABELS = LLM_SEARCH_KIND_LABELS;
 
 // 值必须和 src/notify/config.rs 的 serde 表示一致，别按界面文案猜。
 export const LLM_PROTOCOLS = ['chat_completions', 'responses', 'anthropic_messages'];
@@ -252,18 +264,27 @@ export const IDS = {
   aliases: 'notify-llm-aliases',
   aliasesCount: 'notify-llm-aliases-count',
   searchEnabled: 'notify-llm-search-enabled',
-  searchBackend: 'notify-llm-search-backend',
-  searchEndpoint: 'notify-llm-search-endpoint',
-  searchKey: 'notify-llm-search-key',
-  searchKeyStatus: 'notify-llm-search-key-status',
-  searchClear: 'notify-llm-search-clear',
-  searchClearWrap: 'notify-llm-search-clear-wrap',
   searchUses: 'notify-llm-search-uses',
+  searchProviderList: 'notify-llm-search-provider-list',
+  searchProviderCount: 'notify-llm-search-provider-count',
+  searchProviderEmpty: 'notify-llm-search-provider-empty',
+  searchProviderAdd: 'notify-llm-search-provider-add',
   searchSave: 'notify-llm-search-save',
   searchResult: 'notify-llm-search-result',
   searchTest: 'notify-llm-search-test',
   searchTestResult: 'notify-llm-search-test-result',
   searchError: 'notify-llm-search-error',
+  knowledgeList: 'notify-llm-knowledge-list',
+  knowledgeCount: 'notify-llm-knowledge-count',
+  knowledgeEmpty: 'notify-llm-knowledge-empty',
+  knowledgeTitle: 'notify-llm-knowledge-title-input',
+  knowledgeFile: 'notify-llm-knowledge-file',
+  knowledgeScopeAll: 'notify-llm-knowledge-scope-all',
+  knowledgeScopeGroups: 'notify-llm-knowledge-scope-groups',
+  knowledgeScopeList: 'notify-llm-knowledge-scope-list',
+  knowledgeUpload: 'notify-llm-knowledge-upload',
+  knowledgeError: 'notify-llm-knowledge-error',
+  knowledgeResult: 'notify-llm-knowledge-result',
   decideEnabled: 'notify-llm-decide-enabled',
   decideEndpoint: 'notify-llm-decide-endpoint',
   decideModel: 'notify-llm-decide-model',
@@ -586,15 +607,80 @@ export function normalizeMemory(memory) {
   });
 }
 
+export function searchKindNeedsKey(kind) {
+  return !LLM_SEARCH_FREE_KINDS.includes(String(kind ?? ''));
+}
+
+export function normalizeSearchKind(value) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (raw === 'ddg' || raw === 'duck_duck_go') return 'duckduckgo';
+  return LLM_SEARCH_KINDS.includes(raw) ? raw : 'bing';
+}
+
+export function normalizeSearchProvider(provider = {}) {
+  const raw = provider && typeof provider === 'object' ? provider : {};
+  return {
+    id: String(raw.id ?? ''),
+    name: String(raw.name ?? ''),
+    kind: normalizeSearchKind(raw.kind),
+    base_url: String(raw.base_url ?? raw.endpoint ?? ''),
+    enabled: raw.enabled !== false,
+    key_set: raw.key_set === true || raw.api_key_set === true,
+  };
+}
+
+export function searchProviderKey(provider) {
+  const raw = provider && typeof provider === 'object' ? provider : {};
+  return String(raw.id || NEW_SEARCH_PROVIDER_ID);
+}
+
+export function searchProviderLabel(provider) {
+  const p = normalizeSearchProvider(provider);
+  return p.name.trim() || LLM_SEARCH_KIND_LABELS[p.kind] || p.kind || '未命名搜索源';
+}
+
+export function cloneSearchProvider(provider) {
+  return { ...normalizeSearchProvider(provider) };
+}
+
+export function searchProviderReady(provider) {
+  const p = normalizeSearchProvider(provider);
+  if (!p.enabled) return false;
+  if (searchKindNeedsKey(p.kind) && !p.key_set) return false;
+  return true;
+}
+
+function legacySearchProviders(source) {
+  const backend = String(source.backend ?? 'off');
+  if (!backend || backend === 'off') return [];
+  const kind = normalizeSearchKind(backend);
+  return [{
+    id: 's1',
+    name: LLM_SEARCH_KIND_LABELS[kind] || kind,
+    kind,
+    base_url: String(source.endpoint ?? ''),
+    enabled: true,
+    key_set: source.key_set === true,
+  }];
+}
+
 export function normalizeSearch(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const uses = intOr(source.max_uses, LLM_SEARCH_DEFAULT_USES);
+  let providers;
+  if (Array.isArray(source.providers)) {
+    providers = source.providers.slice(0, LLM_MAX_SEARCH_PROVIDERS).map(normalizeSearchProvider);
+  } else {
+    providers = legacySearchProviders(source).slice(0, LLM_MAX_SEARCH_PROVIDERS);
+  }
+  let activeId = String(source.active_id ?? '');
+  if (activeId && !providers.some(p => p.id === activeId)) activeId = '';
+  if (!activeId && providers.length) activeId = providers[0].id || '';
   return {
     enabled: source.enabled === true,
-    backend: LLM_SEARCH_BACKENDS.includes(source.backend) ? source.backend : 'off',
-    endpoint: String(source.endpoint ?? ''),
+    active_id: activeId,
     max_uses: clampSearchUses(uses),
-    key_set: source.key_set === true,
+    providers,
   };
 }
 
@@ -624,6 +710,8 @@ export function llmView(data) {
       aliases: [],
       wake: normalizeWake(null),
       search: normalizeSearch(null),
+      knowledge: [],
+      assistantGroups: [],
       decide: normalizeDecide(null),
       commentLive: false,
       commentGrace: LLM_COMMENT_GRACE_DEFAULT,
@@ -663,6 +751,8 @@ export function llmView(data) {
     wake: wakeFromView(root),
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
+    knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
+    assistantGroups: normalizeAssistantGroups(root.groups),
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
     commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
@@ -674,40 +764,81 @@ export function llmView(data) {
   };
 }
 
-// ---------- 纯函数：联网搜索 ----------
+// ---------- 纯函数：联网搜索（多源） ----------
 
-// 表单 → PUT /api/notify/llm/search 的请求体。api_key 是三态：有输入就替换；
-// 勾了「清除」就送空串；否则字段完全不出现，保留服务器上已存的密钥。
+export function searchProviderPayload(provider, key = undefined) {
+  const p = normalizeSearchProvider(provider);
+  const payload = {
+    id: p.id,
+    name: p.name.trim() || LLM_SEARCH_KIND_LABELS[p.kind] || p.kind,
+    kind: p.kind,
+    base_url: p.base_url.trim(),
+    enabled: p.enabled === true,
+  };
+  if (key === null) payload.api_key = '';
+  else if (key !== undefined) {
+    const apiKey = String(key ?? '').trim();
+    if (apiKey) payload.api_key = apiKey;
+  }
+  return payload;
+}
+
+export function searchProvidersPayload(providers, keys = {}) {
+  const list = Array.isArray(providers) ? providers : [];
+  const lookup = keys instanceof Map ? null : (keys && typeof keys === 'object' ? keys : {});
+  return list.map(provider => {
+    const keyName = searchProviderKey(provider);
+    let key;
+    if (keys instanceof Map) key = keys.has(keyName) ? keys.get(keyName) : undefined;
+    else if (lookup && Object.prototype.hasOwnProperty.call(lookup, keyName)) key = lookup[keyName];
+    else key = undefined;
+    return searchProviderPayload(provider, key);
+  });
+}
+
+// 表单 → PUT /api/notify/llm/search。providers[].api_key 三态：缺省保留 / "" 清空 / 有值替换。
 export function searchPatch(view, form = {}) {
   const saved = normalizeSearch(view?.search);
+  const providers = Array.isArray(form.providers) ? form.providers : saved.providers;
+  const keys = form.keys instanceof Map || (form.keys && typeof form.keys === 'object')
+    ? form.keys
+    : {};
   const patch = {
     expected_revision: intOr(view?.revision, 0),
     enabled: form.enabled === true,
-    backend: LLM_SEARCH_BACKENDS.includes(form.backend) ? form.backend : saved.backend,
-    endpoint: String(form.endpoint ?? '').trim(),
-    max_uses: searchUses(form.maxUses, saved.max_uses),
+    active_id: String(form.activeId ?? form.active_id ?? saved.active_id ?? ''),
+    max_uses: searchUses(form.maxUses ?? form.max_uses, saved.max_uses),
+    providers: searchProvidersPayload(providers, keys),
   };
-  // 没有 secret_revision 的旧视图不发这个字段；Number(null) 是 0，不能直接 intOr。
   if (Number.isSafeInteger(view?.secretRevision)) patch.expected_secret_revision = view.secretRevision;
-  const apiKey = String(form.apiKey ?? '').trim();
-  if (apiKey) patch.api_key = apiKey;
-  else if (form.clearKey === true) patch.api_key = '';
   return patch;
 }
 
-// 表单是否偏离服务器上的搜索设置。输入的密钥本身也算改动，因为它还没保存。
-export function searchDirty(saved, form = {}) {
-  const base = normalizeSearch(saved);
-  const backend = LLM_SEARCH_BACKENDS.includes(form.backend) ? form.backend : 'off';
-  return (form.enabled === true) !== base.enabled
-    || backend !== base.backend
-    || String(form.endpoint ?? '').trim() !== base.endpoint.trim()
-    || searchUses(form.maxUses, base.max_uses) !== base.max_uses
-    || String(form.apiKey ?? '').trim() !== ''
-    || form.clearKey === true;
+function searchProvidersEqual(a, b) {
+  const shape = list => JSON.stringify((list || []).map(p => {
+    const n = normalizeSearchProvider(p);
+    return { id: n.id, name: n.name, kind: n.kind, base_url: n.base_url, enabled: n.enabled };
+  }));
+  return shape(a) === shape(b);
 }
 
-// PUT 的回包已经带回 search 与两个 revision，直接采纳，不再额外 GET。
+function searchKeysDirty(keys) {
+  if (keys instanceof Map) return keys.size > 0;
+  if (keys && typeof keys === 'object') return Object.keys(keys).length > 0;
+  return false;
+}
+
+export function searchDirty(saved, form = {}) {
+  const base = normalizeSearch(saved);
+  const providers = Array.isArray(form.providers) ? form.providers.map(normalizeSearchProvider) : base.providers;
+  const activeId = String(form.activeId ?? form.active_id ?? base.active_id ?? '');
+  return (form.enabled === true) !== base.enabled
+    || activeId !== base.active_id
+    || searchUses(form.maxUses ?? form.max_uses, base.max_uses) !== base.max_uses
+    || !searchProvidersEqual(providers, base.providers)
+    || searchKeysDirty(form.keys);
+}
+
 export function searchFromResponse(result) {
   const root = result && typeof result === 'object' ? result : null;
   const payload = root && root.data && typeof root.data === 'object' && !Array.isArray(root.data)
@@ -729,6 +860,95 @@ export function searchErrorMessage(error) {
   const message = error?.body?.message || data.message || error?.message || '保存失败，请稍后重试。';
   if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
   return message;
+}
+
+// ---------- 纯函数：知识库 ----------
+
+export function normalizeKnowledgeScope(scope) {
+  const raw = scope && typeof scope === 'object' ? scope : {};
+  if (raw.all_assistant_groups === true) return { all_assistant_groups: true, local_ids: [] };
+  const ids = Array.isArray(raw.local_ids)
+    ? raw.local_ids.map(id => intOr(id, null)).filter(id => id !== null)
+    : [];
+  return { all_assistant_groups: false, local_ids: ids };
+}
+
+export function normalizeKnowledgeDoc(doc = {}) {
+  const raw = doc && typeof doc === 'object' ? doc : {};
+  const scope = normalizeKnowledgeScope(raw.scope);
+  return {
+    id: String(raw.id ?? ''),
+    title: String(raw.title ?? ''),
+    filename: String(raw.filename ?? ''),
+    created_at: intOr(raw.created_at, 0),
+    bytes: intOr(raw.bytes, 0),
+    chunk_count: intOr(raw.chunk_count, 0),
+    scope,
+    scope_summary: String(raw.scope_summary ?? (scope.all_assistant_groups ? '全部助手群' : `${scope.local_ids.length} 个群`)),
+  };
+}
+
+export function normalizeKnowledgeDocs(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.docs) ? raw.docs : []);
+  return list.map(normalizeKnowledgeDoc).filter(doc => doc.id);
+}
+
+export function normalizeAssistantGroups(groups) {
+  if (!Array.isArray(groups)) return [];
+  return groups.flatMap(item => {
+    const raw = item && typeof item === 'object' ? item : {};
+    const localId = intOr(raw.local_id, null);
+    if (localId === null) return [];
+    if (raw.assistant !== true) return [];
+    const name = String(raw.name ?? '').trim();
+    return [{
+      local_id: localId,
+      label: name || `群 ${localId}`,
+      enabled: raw.enabled === true,
+      present: raw.present !== false,
+      active: raw.active !== false,
+    }];
+  });
+}
+
+export function knowledgeUploadPath(filename, title = '', scope = 'all') {
+  const params = new URLSearchParams();
+  params.set('filename', String(filename ?? ''));
+  if (title) params.set('title', String(title));
+  params.set('scope', String(scope || 'all'));
+  return `${LLM_KNOWLEDGE_PATH}?${params.toString()}`;
+}
+
+export function knowledgeDeletePath(id) {
+  return `${LLM_KNOWLEDGE_PATH}/${encodeURIComponent(String(id ?? ''))}`;
+}
+
+export function knowledgeClientReject(file) {
+  if (!file) return LLM_KNOWLEDGE_REJECT;
+  const name = String(file.name ?? '').toLowerCase();
+  if (!name.endsWith('.md') && !name.endsWith('.txt')) return LLM_KNOWLEDGE_REJECT;
+  if (Number(file.size) > LLM_KNOWLEDGE_MAX_BYTES) return LLM_KNOWLEDGE_REJECT;
+  return '';
+}
+
+export function knowledgeScopeQuery(scopeAll, localIds) {
+  if (scopeAll) return 'all';
+  const ids = (Array.isArray(localIds) ? localIds : [])
+    .map(id => intOr(id, null))
+    .filter(id => id !== null);
+  return ids.length ? ids.join(',') : 'all';
+}
+
+export function knowledgeErrorMessage(error) {
+  const body = error?.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  const code = data.code || body.code;
+  if (code === 'too_large' || code === 'bad_ext' || code === 'empty' || code === 'not_utf8') {
+    return LLM_KNOWLEDGE_REJECT;
+  }
+  return body.message || data.message || error?.message || '上传失败，请稍后重试。';
 }
 
 // ---------- 纯函数：接话判定 ----------

@@ -4646,6 +4646,57 @@ html.light-theme .analytics {
   margin: 0;
 }
 /* 搜索/开播通知的内联开关，以及搜索表单的两列密度。 */
+.notify-settings .notify-llm-search-provider-list,
+.notify-settings .notify-llm-knowledge-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-search-not-ready {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+.notify-settings .notify-llm-knowledge-upload {
+  display: grid;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+.notify-settings .notify-llm-knowledge-scope {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  padding: var(--sp-3);
+  margin: 0;
+}
+.notify-settings .notify-llm-knowledge-scope > legend {
+  padding: 0 var(--sp-1);
+  font-weight: 650;
+}
+.notify-settings .notify-llm-knowledge-scope-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.notify-settings .notify-llm-knowledge-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-1);
+}
+.notify-settings .notify-llm-knowledge-info {
+  display: grid;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.notify-settings .notify-llm-search-provider-card .notify-llm-search-active {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
 .notify-settings .notify-llm-search-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchPatch, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -154,6 +154,8 @@ function errorMessage(error) {
     addPickedModels, deleteMemory, deleteMember, deleteSticker, unmuteGroup, editStickerTags,
     editPersona, editBuiltinPersona, copyBuiltinPersona, restoreBuiltinPersona,
     setDefaultPersona, deletePersona,
+    beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
+    applySearchProviderEditor, setSearchActive, refreshSearchProviders, deleteKnowledge,
   };
   const screen = bindCards(state, handlers);
 
@@ -511,43 +513,157 @@ function readWakeForm() {
   return form;
 }
 
-// ---------- 联网搜索 ----------
+// ---------- 联网搜索（多源） ----------
+
+function ensureSearchDraft() {
+  if (!state.searchProviderDraft) {
+    state.searchProviderDraft = normalizeSearch(state.view?.search).providers.map(cloneSearchProvider);
+  }
+  return state.searchProviderDraft;
+}
+
+function currentSearchActiveId() {
+  const draft = state.searchProviderDraft;
+  const saved = normalizeSearch(state.view?.search);
+  if (state._searchActiveId) return state._searchActiveId;
+  return saved.active_id;
+}
 
 function readSearchForm() {
   const els = elements();
+  const providers = state.searchProviderDraft
+    ? state.searchProviderDraft.map(cloneSearchProvider)
+    : normalizeSearch(state.view?.search).providers.map(cloneSearchProvider);
   return {
     enabled: els.searchEnabled?.checked === true,
-    backend: els.searchBackend?.value || 'off',
-    endpoint: els.searchEndpoint?.value ?? '',
     maxUses: els.searchUses?.value ?? '',
-    apiKey: els.searchKey?.value ?? '',
-    clearKey: els.searchClear?.checked === true,
+    activeId: currentSearchActiveId(),
+    providers,
+    keys: state.searchProviderKeys,
   };
+}
+
+function refreshSearchProviders() {
+  const els = elements();
+  screen.renderSearchProviders(document, els, state.view, {
+    disabled: state.searchBusy || !state.view?.ready,
+    editing: state.editingSearchProvider !== null,
+    activeId: currentSearchActiveId(),
+  });
+  screen.renderSearchControls(els, state.view, { busy: state.searchBusy });
+  refreshSearchDirty();
 }
 
 function refreshSearchDirty() {
   const els = elements();
   const form = readSearchForm();
-  screen.renderSearchControls(els, state.view, { busy: state.searchBusy, backend: form.backend });
+  screen.renderSearchControls(els, state.view, { busy: state.searchBusy });
   screen.renderSearchDirty(els, searchDirty(state.view?.search, form));
+}
+
+function beginSearchProviderAdd() {
+  if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
+  const draft = ensureSearchDraft();
+  if (draft.length >= LLM_MAX_SEARCH_PROVIDERS) {
+    showError(elements().searchError, `最多 ${LLM_MAX_SEARCH_PROVIDERS} 个搜索源。`);
+    return;
+  }
+  const next = normalizeSearchProvider({
+    id: '',
+    name: 'Bing',
+    kind: 'bing',
+    base_url: '',
+    enabled: true,
+    key_set: false,
+  });
+  draft.push(next);
+  state.editingSearchProvider = NEW_SEARCH_PROVIDER_ID;
+  hideError(elements().searchError);
+  refreshSearchProviders();
+}
+
+function beginSearchProviderEdit(key) {
+  if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
+  ensureSearchDraft();
+  state.editingSearchProvider = key;
+  hideError(elements().searchError);
+  refreshSearchProviders();
+}
+
+function cancelSearchProviderEdit() {
+  if (state.editingSearchProvider === NEW_SEARCH_PROVIDER_ID) {
+    state.searchProviderDraft = (state.searchProviderDraft || []).filter(p => searchProviderKey(p) !== NEW_SEARCH_PROVIDER_ID);
+  } else {
+    // 恢复到服务器快照，丢掉未应用的草稿编辑。
+    state.searchProviderDraft = normalizeSearch(state.view?.search).providers.map(cloneSearchProvider);
+    state.searchProviderKeys = new Map();
+  }
+  state.editingSearchProvider = null;
+  refreshSearchProviders();
+}
+
+function collectSearchProviderDom(key) {
+  const draft = ensureSearchDraft();
+  const provider = draft.find(item => searchProviderKey(item) === key);
+  if (!provider) return null;
+  const name = document.getElementById(`notify-llm-search-provider-name-${key}`);
+  if (name) provider.name = name.value.trim();
+  const kind = document.getElementById(`notify-llm-search-provider-kind-${key}`);
+  if (kind) provider.kind = kind.value;
+  const enabled = document.getElementById(`notify-llm-search-provider-enabled-${key}`);
+  if (enabled) provider.enabled = enabled.checked === true;
+  const url = document.getElementById(`notify-llm-search-provider-url-${key}`);
+  if (url) provider.base_url = url.value.trim();
+  const keyInput = document.getElementById(`notify-llm-search-provider-key-${key}`);
+  if (keyInput && keyInput.value.trim()) state.searchProviderKeys.set(key, keyInput.value);
+  return provider;
+}
+
+function applySearchProviderEditor(key) {
+  const provider = collectSearchProviderDom(key);
+  if (!provider) return;
+  if (!provider.name.trim()) provider.name = LLM_SEARCH_KIND_LABELS[provider.kind] || provider.kind;
+  state.editingSearchProvider = null;
+  refreshSearchProviders();
+}
+
+function deleteSearchProvider(key) {
+  if (state.searchBusy || state.editingSearchProvider !== null) return;
+  const draft = ensureSearchDraft();
+  state.searchProviderDraft = draft.filter(item => searchProviderKey(item) !== key);
+  state.searchProviderKeys.delete(key);
+  if (state._searchActiveId === key) state._searchActiveId = state.searchProviderDraft[0] ? searchProviderKey(state.searchProviderDraft[0]) : '';
+  refreshSearchProviders();
+}
+
+function setSearchActive(key) {
+  state._searchActiveId = key;
+  refreshSearchDirty();
 }
 
 async function testSearch() {
   const els = elements();
-  if (state.searchBusy || !state.view?.ready) return;
+  if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
   hideError(els.searchError);
   setHidden(els.searchTestResult, true);
   state.searchBusy = true;
   screen.renderSearchControls(els, state.view, { busy: true });
   const form = readSearchForm();
+  const active = form.providers.find(p => searchProviderKey(p) === form.activeId) || form.providers[0];
   try {
-    const body = { backend: form.backend };
-    if (form.endpoint) body.endpoint = form.endpoint;
-    if (form.apiKey) body.api_key = form.apiKey;
+    const body = {};
+    if (active) {
+      if (active.id) body.id = active.id;
+      body.kind = active.kind;
+      if (active.base_url) body.base_url = active.base_url;
+      const staged = state.searchProviderKeys.get(searchProviderKey(active));
+      if (typeof staged === 'string' && staged.trim()) body.api_key = staged.trim();
+    }
     const result = await postJsonApi(LLM_SEARCH_TEST_PATH, body);
     const data = result?.data || {};
     const titles = Array.isArray(data.titles) ? data.titles.filter(Boolean) : [];
-    const head = `让 ${data.backend || form.backend} 查「${data.query || ''}」：`;
+    const label = data.backend || data.provider_id || active?.kind || 'search';
+    const head = `让 ${label} 查「${data.query || ''}」：`;
     const line = data.hits
       ? `${head}${data.hits} 条${titles.length ? `，第一条「${titles[0]}」` : ''}（${data.elapsed_ms ?? 0}ms）`
       : `${head}0 条。后端通了，但这次没结果。`;
@@ -561,18 +677,27 @@ async function testSearch() {
     setHidden(els.searchError, false);
   } finally {
     state.searchBusy = false;
-    screen.renderSearchControls(elements(), state.view, { busy: false, backend: form.backend });
+    screen.renderSearchControls(elements(), state.view, { busy: false });
   }
 }
 
 async function saveSearch() {
-  if (state.searchBusy || !state.view?.ready) return;
+  if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
   const els = elements();
   hideError(els.searchError);
   state.searchBusy = true;
   screen.renderSearchControls(els, state.view, { busy: true });
   try {
-    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, readSearchForm())));
+    const form = readSearchForm();
+    // 新行 id 为空，让服务端发号；searchProviderKey('') === NEW_SEARCH_PROVIDER_ID，与 keys Map 对齐。
+    form.providers = form.providers.map(provider => {
+      const next = cloneSearchProvider(provider);
+      if (!next.id || next.id === NEW_SEARCH_PROVIDER_ID) next.id = '';
+      return next;
+    });
+    form.keys = state.searchProviderKeys;
+    if (form.activeId === NEW_SEARCH_PROVIDER_ID) form.activeId = '';
+    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, form)));
     if (saved?.search) {
       state.view = {
         ...state.view,
@@ -581,21 +706,104 @@ async function saveSearch() {
         secretRevision: saved.secretRevision ?? state.view.secretRevision,
       };
     }
+    state.searchProviderDraft = null;
+    state.searchProviderKeys = new Map();
+    state.editingSearchProvider = null;
+    state._searchActiveId = null;
     state.searchBusy = false;
     const next = elements();
     screen.renderSearchInto(document, next, state.view, { busy: false, dirty: false });
-    // renderSearchInto 会清空 result，先重画再写「已保存」。
     setText(next.searchResult, '已保存');
     showNotification('搜索设置已保存', 'success');
   } catch (error) {
-    // 409 时先刷新到服务器的新版本，「重试」才有意义；重画会清掉错误提示，
-    // 所以错误消息最后再写。
     if (isConflict(error)) await reloadPanel();
     state.searchBusy = false;
     const next = elements();
     screen.renderSearchControls(next, state.view, { busy: false });
     showError(next.searchError, searchErrorMessage(error));
     refreshSearchDirty();
+  }
+}
+
+// ---------- 知识库 ----------
+
+function readKnowledgeScope() {
+  const els = elements();
+  const all = els.knowledgeScopeAll?.checked !== false && els.knowledgeScopeGroups?.checked !== true;
+  if (all) return 'all';
+  const ids = [];
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const input of document.querySelectorAll('.notify-llm-knowledge-scope-id')) {
+      if (input.checked) ids.push(input.value);
+    }
+  }
+  return knowledgeScopeQuery(false, ids);
+}
+
+async function uploadKnowledge() {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.knowledgeError);
+  const file = els.knowledgeFile?.files?.[0] || null;
+  const reject = knowledgeClientReject(file);
+  if (reject) {
+    showError(els.knowledgeError, reject);
+    return;
+  }
+  const title = String(els.knowledgeTitle?.value ?? '').trim();
+  const scope = readKnowledgeScope();
+  state.busy = true;
+  setBusy(true);
+  try {
+    const result = await fetchWithWebUiAuth(
+      knowledgeUploadPath(file.name, title, scope),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: file,
+      },
+      readJsonApiResponse,
+    );
+    const doc = normalizeKnowledgeDoc(result?.data?.doc);
+    if (!doc.id) throw new Error('服务器没有返回文档信息。');
+    state.view = {
+      ...state.view,
+      knowledge: [doc, ...(state.view.knowledge || []).filter(item => item.id !== doc.id)],
+    };
+    if (els.knowledgeTitle) els.knowledgeTitle.value = '';
+    if (els.knowledgeFile) els.knowledgeFile.value = '';
+    setText(els.knowledgeResult, '已上传');
+    showNotification('知识库文档已上传', 'success');
+    setBusy(false);
+    screen.renderKnowledgeInto(document, elements(), state.view, { disabled: false });
+  } catch (error) {
+    setBusy(false);
+    showError(els.knowledgeError, knowledgeErrorMessage(error));
+  }
+}
+
+async function deleteKnowledge(id, label) {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.knowledgeError);
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(`${LLM_KNOWLEDGE_DELETE_CONFIRM}
+删除「${label || id}」？`)) return;
+  }
+  state.busy = true;
+  setBusy(true);
+  try {
+    await deleteJson(knowledgeDeletePath(id));
+    state.view = {
+      ...state.view,
+      knowledge: (state.view.knowledge || []).filter(item => item.id !== id),
+    };
+    showNotification('知识库文档已删除', 'success');
+    setBusy(false);
+    screen.renderKnowledgeInto(document, elements(), state.view, { disabled: false });
+  } catch (error) {
+    setBusy(false);
+    showError(els.knowledgeError, knowledgeErrorMessage(error));
   }
 }
 
@@ -1286,15 +1494,31 @@ function wire() {
     markDirty();
   });
   els.model?.addEventListener('change', markDirty);
-  // 搜索设置单独保存：只要有改动就提示，保存按钮不看 backend 是否为关闭。
+  // 搜索设置单独保存（多源列表 + 总开关 / 次数）。
   els.searchEnabled?.addEventListener('change', refreshSearchDirty);
-  els.searchBackend?.addEventListener('change', refreshSearchDirty);
-  els.searchEndpoint?.addEventListener('input', refreshSearchDirty);
   els.searchUses?.addEventListener('input', refreshSearchDirty);
-  els.searchKey?.addEventListener('input', refreshSearchDirty);
-  els.searchClear?.addEventListener('change', refreshSearchDirty);
+  els.searchProviderAdd?.addEventListener('click', beginSearchProviderAdd);
   els.searchSave?.addEventListener('click', saveSearch);
   els.searchTest?.addEventListener('click', testSearch);
+  els.knowledgeUpload?.addEventListener('click', uploadKnowledge);
+  const syncKnowledgeScope = () => {
+    screen.renderKnowledgeInto(document, elements(), state.view, {
+      disabled: state.busy || !state.view?.ready,
+    });
+  };
+  els.knowledgeScopeAll?.addEventListener('change', syncKnowledgeScope);
+  els.knowledgeScopeGroups?.addEventListener('change', syncKnowledgeScope);
+  els.knowledgeFile?.addEventListener('change', () => {
+    hideError(els.knowledgeError);
+    const file = els.knowledgeFile?.files?.[0];
+    if (!file) return;
+    const reject = knowledgeClientReject(file);
+    if (reject) showError(els.knowledgeError, reject);
+    if (!String(els.knowledgeTitle?.value ?? '').trim() && els.knowledgeTitle) {
+      const stem = String(file.name || '').replace(/\.[^.]+$/, '');
+      els.knowledgeTitle.value = stem;
+    }
+  });
   // 判定设置单独保存；滑杆 input 时同步百分比，密钥输入才算碰过。
   els.decideEnabled?.addEventListener('change', refreshDecideDirty);
   els.decideEndpoint?.addEventListener('input', refreshDecideDirty);
@@ -1372,6 +1596,10 @@ function wire() {
     state.view = llmView(data);
     state.dirty = false;
     state.searchBusy = false;
+    state.searchProviderDraft = null;
+    state.searchProviderKeys = new Map();
+    state.editingSearchProvider = null;
+    state._searchActiveId = null;
     state.decideBusy = false;
     state.decideKeyTouched = false;
     state.decideThresholdTouched = false;
