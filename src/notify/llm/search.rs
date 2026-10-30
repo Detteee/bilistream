@@ -257,10 +257,12 @@ pub(crate) struct ReadyProvider {
 /// only ever held here, in zeroizing strings.
 #[derive(Clone)]
 pub(crate) struct Search {
-    /// Failover order: primary first, then at most the next ready provider
-    /// after it in list order (no wrap).
+    /// Failover order: primary first, then the full ready tail after it in
+    /// `providers[]` order (try-in-order on Unreachable). Never wraps to rows
+    /// before primary; never merges hits across providers.
     pub candidates: Vec<ReadyProvider>,
     /// How many lookups one reply may spend, already resolved from settings.
+    /// Each failover hop (lookup attempt) counts 1 toward this budget.
     pub uses: u8,
 }
 
@@ -279,19 +281,15 @@ impl Search {
             .iter()
             .position(|p| p.id == settings.active_id)
             .unwrap_or(0);
-        // Primary first, then the single next ready after it (no wrap).
-        let mut candidates = vec![ready[primary_idx].clone()];
-        if let Some(next) = ready.get(primary_idx + 1) {
-            candidates.push(next.clone());
-        }
+        // Primary + entire remaining ready tail (no wrap to pre-primary rows).
+        let candidates = ready[primary_idx..].to_vec();
         Some(Self {
             candidates,
             uses: settings.uses(),
         })
     }
 
-    /// Build from an already-ordered candidate list (tests / probes).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Build from an already-ordered candidate list (tests / single-row probes).
     pub fn from_candidates(candidates: Vec<ReadyProvider>, uses: u8) -> Option<Self> {
         if candidates.is_empty() {
             return None;
@@ -381,55 +379,90 @@ impl Search {
         Ok(clip(text, PAGE_CHARS))
     }
 
-    /// Run one query against the primary provider; on transport/5xx only, try
-    /// the next ready provider once. Empty hits and 4xx do not failover.
+    /// Run one query try-in-order across [`Self::candidates`].
+    ///
+    /// Only transport / HTTP 5xx (`Unreachable`) continues to the next
+    /// candidate. `Ok` (including empty hits) and `Refused` (4xx) stop the
+    /// chain. Hits are never merged across providers. Cache keys include the
+    /// provider id; only the successful hop is written.
+    ///
+    /// Convenience wrapper: budget = [`Self::uses`] (full reply allowance).
+    /// Prefer [`Self::run_with_budget`] from the tool loop so each hop counts
+    /// toward the shared `max_uses` without double-debit.
     pub async fn run(&self, http: &reqwest::Client, query: &str) -> Result<Vec<Hit>, Error> {
+        self.run_with_budget(http, query, self.uses).await.0
+    }
+
+    /// Like [`Self::run`], but stop after `budget` lookup attempts (each hop
+    /// counts 1). Returns `(outcome, hops_attempted)`. Empty query and primary
+    /// cache hits perform 0 lookups (`hops == 0`).
+    pub async fn run_with_budget(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+    ) -> (Result<Vec<Hit>, Error>, u8) {
         let query = query.trim();
         if query.is_empty() {
-            return Ok(Vec::new());
+            return (Ok(Vec::new()), 0);
+        }
+        if budget == 0 || self.candidates.is_empty() {
+            return (Err(Error::Unreachable), 0);
         }
         let primary = &self.candidates[0];
-        let cache_key = format!(
+        let primary_cache_key = format!(
             "{}|{:?}|{}|{}",
             primary.id,
             primary.kind,
             primary.endpoint,
             query.to_lowercase()
         );
-        if let Some(hits) = cached(&cache_key, Instant::now()) {
-            return Ok(hits);
+        if let Some(hits) = cached(&primary_cache_key, Instant::now()) {
+            return (Ok(hits), 0);
         }
-        match self.lookup(http, primary, query).await {
-            Ok(hits) => {
-                let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
-                if hits.is_empty() {
-                    tracing::info!(query, provider = primary.kind.label(), "搜索没有结果");
-                }
-                remember(&cache_key, &hits, Instant::now());
-                Ok(hits)
+        let mut last_err = Error::Unreachable;
+        let mut hops: u8 = 0;
+        for (i, provider) in self.candidates.iter().enumerate() {
+            if hops >= budget {
+                break;
             }
-            Err(Error::Refused) => {
-                // 4xx: no failover.
-                Err(Error::Refused)
-            }
-            Err(Error::Unreachable) => {
-                // Transport or 5xx: one next ready, no wrap.
-                if let Some(next) = self.candidates.get(1) {
-                    tracing::info!(
-                        query,
-                        primary = primary.kind.label(),
-                        failover = next.kind.label(),
-                        "主搜索源不可达，换备用源一次"
-                    );
-                    let hits = self.lookup(http, next, query).await?;
+            hops = hops.saturating_add(1);
+            let cache_key = format!(
+                "{}|{:?}|{}|{}",
+                provider.id,
+                provider.kind,
+                provider.endpoint,
+                query.to_lowercase()
+            );
+            match self.lookup(http, provider, query).await {
+                Ok(hits) => {
                     let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
+                    if hits.is_empty() {
+                        tracing::info!(query, provider = provider.kind.label(), "搜索没有结果");
+                    }
+                    // Write the successful hop's key only — never cache A as B.
                     remember(&cache_key, &hits, Instant::now());
-                    Ok(hits)
-                } else {
-                    Err(Error::Unreachable)
+                    return (Ok(hits), hops);
+                }
+                Err(Error::Refused) => {
+                    // 4xx: stop; paid 4xx must not fall through to free engines.
+                    return (Err(Error::Refused), hops);
+                }
+                Err(Error::Unreachable) => {
+                    if i + 1 < self.candidates.len() && hops < budget {
+                        tracing::info!(
+                            query,
+                            primary = provider.kind.label(),
+                            next = self.candidates[i + 1].kind.label(),
+                            hop = i,
+                            "搜索源不可达，按优先级切换下一源"
+                        );
+                    }
+                    last_err = Error::Unreachable;
                 }
             }
         }
+        (Err(last_err), hops)
     }
 
     /// One request against one provider, parsed into hits.
@@ -640,7 +673,7 @@ async fn fetch(reply: reqwest::Response) -> Result<String, Error> {
         .await
         .map_err(|_| Error::Unreachable)?;
     // Only a plain 200 is an answer. 5xx (and transport errors above) may
-    // failover once; 4xx and DuckDuckGo's 202 challenge must not.
+    // continue try-in-order failover; 4xx and DuckDuckGo's 202 challenge must not.
     if status == 200 {
         return Ok(String::from_utf8_lossy(&bytes).to_string());
     }
@@ -1208,6 +1241,8 @@ pub(crate) fn clip(text: String, limit: usize) -> String {
 #[cfg(test)]
 mod failover_tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
     fn provider(id: &str, kind: SearchKind, enabled: bool) -> SearchProvider {
         SearchProvider {
@@ -1224,6 +1259,10 @@ mod failover_tests {
             .iter()
             .map(|(id, key)| ((*id).to_string(), Zeroizing::new((*key).to_string())))
             .collect()
+    }
+
+    fn candidate_ids(search: &Search) -> Vec<&str> {
+        search.candidates.iter().map(|p| p.id.as_str()).collect()
     }
 
     #[test]
@@ -1244,7 +1283,8 @@ mod failover_tests {
     }
 
     #[test]
-    fn active_id_selects_primary_and_failover_is_the_next_ready() {
+    fn active_id_selects_primary_and_full_ready_tail() {
+        // Mid active: candidates = [s2, s3] — excludes prior s1 (no wrap).
         let settings = LlmSearch {
             enabled: true,
             active_id: "s2".into(),
@@ -1256,8 +1296,60 @@ mod failover_tests {
             ],
         };
         let search = Search::new(&settings, &keys(&[("s3", "k")])).unwrap();
-        assert_eq!(search.candidates[0].id, "s2");
-        assert_eq!(search.candidates.get(1).map(|p| p.id.as_str()), Some("s3"));
+        assert_eq!(candidate_ids(&search), ["s2", "s3"]);
+    }
+
+    #[test]
+    fn active_first_ready_yields_full_three_tail() {
+        let settings = LlmSearch {
+            enabled: true,
+            active_id: "s1".into(),
+            max_uses: 3,
+            providers: vec![
+                provider("s1", SearchKind::Bing, true),
+                provider("s2", SearchKind::DuckDuckGo, true),
+                provider("s3", SearchKind::Brave, true),
+            ],
+        };
+        let search = Search::new(&settings, &keys(&[("s3", "k")])).unwrap();
+        assert_eq!(candidate_ids(&search), ["s1", "s2", "s3"]);
+        assert_eq!(search.candidates.len(), 3);
+    }
+
+    #[test]
+    fn active_last_ready_has_no_failover_tail() {
+        let settings = LlmSearch {
+            enabled: true,
+            active_id: "s2".into(),
+            max_uses: 2,
+            providers: vec![
+                provider("s1", SearchKind::Bing, true),
+                provider("s2", SearchKind::DuckDuckGo, true),
+            ],
+        };
+        let search = Search::new(&settings, &BTreeMap::new()).unwrap();
+        assert_eq!(candidate_ids(&search), ["s2"]);
+    }
+
+    #[test]
+    fn reorder_providers_changes_candidate_order() {
+        let mut settings = LlmSearch {
+            enabled: true,
+            active_id: "s1".into(),
+            max_uses: 3,
+            providers: vec![
+                provider("s1", SearchKind::Bing, true),
+                provider("s2", SearchKind::DuckDuckGo, true),
+                provider("s3", SearchKind::Brave, true),
+            ],
+        };
+        let before = Search::new(&settings, &keys(&[("s3", "k")])).unwrap();
+        assert_eq!(candidate_ids(&before), ["s1", "s2", "s3"]);
+        // Stylist ↑↓ mutates providers[] order (= priority).
+        settings.providers.swap(0, 2);
+        settings.active_id = "s3".into();
+        let after = Search::new(&settings, &keys(&[("s3", "k")])).unwrap();
+        assert_eq!(candidate_ids(&after), ["s3", "s2", "s1"]);
     }
 
     #[test]
@@ -1271,6 +1363,377 @@ mod failover_tests {
         let search = Search::new(&settings, &BTreeMap::new()).unwrap();
         assert_eq!(search.candidates[0].id, "s1");
         assert_eq!(search.candidates.len(), 1);
+    }
+
+    #[test]
+    fn enabled_false_or_no_ready_is_none() {
+        let off = LlmSearch {
+            enabled: false,
+            active_id: "s1".into(),
+            max_uses: 2,
+            providers: vec![provider("s1", SearchKind::Bing, true)],
+        };
+        assert!(Search::new(&off, &BTreeMap::new()).is_none());
+        let no_key = LlmSearch {
+            enabled: true,
+            active_id: "s1".into(),
+            max_uses: 2,
+            providers: vec![provider("s1", SearchKind::Tavily, true)],
+        };
+        assert!(Search::new(&no_key, &BTreeMap::new()).is_none());
+    }
+
+    /// Serve a fixed status (+ optional Bing RSS body) on `/search` forever.
+    async fn serve_bing(status: u16, body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                    body,
+                )
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (format!("http://{addr}/search"), handle)
+    }
+
+    const BING_HIT: &str = r#"<?xml version="1.0"?><rss><channel>
+        <item><title>命中标题</title><link>https://live.bilibili.com/42</link>
+        <description>摘要</description></item>
+    </channel></rss>"#;
+
+    const BING_EMPTY: &str = r#"<?xml version="1.0"?><rss><channel></channel></rss>"#;
+
+    fn http() -> reqwest::Client {
+        crate::install_crypto_provider();
+        // Prefer the shared notify client (same TLS/redirect policy as production).
+        crate::notify::llm::complete::client()
+    }
+
+    #[tokio::test]
+    async fn unreachable_twice_reaches_third_ok() {
+        let (e1, h1) = serve_bing(503, "").await;
+        let (e2, h2) = serve_bing(503, "").await;
+        let (e3, h3) = serve_bing(200, BING_HIT).await;
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s3".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e3,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            3,
+        )
+        .unwrap();
+        let (outcome, hops) = search.run_with_budget(&http(), "vtuber", 3).await;
+        let hits = outcome.expect("third source should answer");
+        assert_eq!(hops, 3);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "命中标题");
+        assert_eq!(hits[0].url, "https://live.bilibili.com/42");
+        h1.abort();
+        h2.abort();
+        h3.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_4xx_does_not_hop() {
+        let hits_log = Arc::new(Mutex::new(0u8));
+        let (e1, h1) = serve_bing(401, "").await;
+        let hits_log2 = hits_log.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let hits_log2 = hits_log2.clone();
+                async move {
+                    *hits_log2.lock().await += 1;
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        BING_HIT,
+                    )
+                }
+            }),
+        );
+        let h2 = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let e2 = format!("http://{addr}/search");
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "paid".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "free".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let (outcome, hops) = search.run_with_budget(&http(), "query", 2).await;
+        assert!(matches!(outcome, Err(Error::Refused)));
+        assert_eq!(hops, 1);
+        assert_eq!(*hits_log.lock().await, 0, "must not fall through to standby");
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_hits_do_not_hop() {
+        let called = Arc::new(Mutex::new(0u8));
+        let (e1, h1) = serve_bing(200, BING_EMPTY).await;
+        let called2 = called.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let called2 = called2.clone();
+                async move {
+                    *called2.lock().await += 1;
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        BING_HIT,
+                    )
+                }
+            }),
+        );
+        let h2 = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let e2 = format!("http://{addr}/search");
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let (outcome, hops) = search.run_with_budget(&http(), "query", 2).await;
+        let hits = outcome.expect("empty is Ok");
+        assert!(hits.is_empty());
+        assert_eq!(hops, 1);
+        assert_eq!(*called.lock().await, 0, "empty must not failover");
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn max_uses_one_blocks_second_hop() {
+        let (e1, h1) = serve_bing(503, "").await;
+        let called = Arc::new(Mutex::new(0u8));
+        let called2 = called.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let called2 = called2.clone();
+                async move {
+                    *called2.lock().await += 1;
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        BING_HIT,
+                    )
+                }
+            }),
+        );
+        let h2 = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let e2 = format!("http://{addr}/search");
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            1,
+        )
+        .unwrap();
+        // Q3: max_uses=1 + primary Unreachable → no 2nd hop.
+        let (outcome, hops) = search.run_with_budget(&http(), "query", 1).await;
+        assert!(matches!(outcome, Err(Error::Unreachable)));
+        assert_eq!(hops, 1);
+        assert_eq!(*called.lock().await, 0);
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn max_uses_two_allows_one_hop() {
+        let (e1, h1) = serve_bing(503, "").await;
+        let (e2, h2) = serve_bing(200, BING_HIT).await;
+        let (e3, h3) = serve_bing(200, BING_HIT).await;
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s3".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e3,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        // Q3: max_uses=2 → one hop allowed (primary + standby); s3 untouched.
+        let (outcome, hops) = search.run_with_budget(&http(), "query", 2).await;
+        let hits = outcome.expect("second source");
+        assert_eq!(hops, 2);
+        assert_eq!(hits.len(), 1);
+        h1.abort();
+        h2.abort();
+        h3.abort();
+    }
+
+    #[tokio::test]
+    async fn successful_failover_caches_under_successful_provider_not_primary() {
+        let (e1, h1) = serve_bing(503, "").await;
+        let (e2, h2) = serve_bing(200, BING_HIT).await;
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1.clone(),
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2.clone(),
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let (outcome, _) = search.run_with_budget(&http(), "cache-key-q", 2).await;
+        assert!(outcome.is_ok());
+        // Primary key must NOT hold s2's hits (would look like merge / mis-attr).
+        let primary_key = format!("s1|{:?}|{}|{}", SearchKind::Bing, e1, "cache-key-q");
+        let standby_key = format!("s2|{:?}|{}|{}", SearchKind::Bing, e2, "cache-key-q");
+        assert!(cached(&primary_key, Instant::now()).is_none());
+        let cached_hits = cached(&standby_key, Instant::now()).expect("s2 key");
+        assert_eq!(cached_hits.len(), 1);
+        assert_eq!(cached_hits[0].title, "命中标题");
+        h1.abort();
+        h2.abort();
+    }
+
+    #[tokio::test]
+    async fn first_ok_stops_without_calling_later_providers() {
+        let (e1, h1) = serve_bing(200, BING_HIT).await;
+        let called = Arc::new(Mutex::new(0u8));
+        let called2 = called.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/search",
+            axum::routing::get(move || {
+                let called2 = called2.clone();
+                async move {
+                    *called2.lock().await += 1;
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/rss+xml")],
+                        BING_HIT,
+                    )
+                }
+            }),
+        );
+        let h2 = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let e2 = format!("http://{addr}/search");
+        let search = Search::from_candidates(
+            vec![
+                ReadyProvider {
+                    id: "s1".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e1,
+                    key: Zeroizing::new(String::new()),
+                },
+                ReadyProvider {
+                    id: "s2".into(),
+                    kind: SearchKind::Bing,
+                    endpoint: e2,
+                    key: Zeroizing::new(String::new()),
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let (outcome, hops) = search.run_with_budget(&http(), "q", 2).await;
+        assert_eq!(outcome.unwrap().len(), 1);
+        assert_eq!(hops, 1);
+        assert_eq!(*called.lock().await, 0, "no merge / no extra hop on Ok");
+        h1.abort();
+        h2.abort();
     }
 }
 

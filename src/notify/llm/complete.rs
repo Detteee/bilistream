@@ -214,9 +214,11 @@ pub async fn chat(
 /// One relay, including the lookups it asks for in between.
 ///
 /// The loop is bounded by [`TurnTools::max_steps`] (≤4) plus per-tool caps:
-/// web_search/read share `web_uses` (from `LlmSearch::uses`); read ≤1;
-/// kb_search uses `kb_uses`; meme_lookup ≤1. When the budget is gone the next
-/// call is made without tools, so the model has to answer from what it has.
+/// web_search/read share `web_uses` (from `LlmSearch::uses`); each search
+/// failover hop counts 1 toward `web_uses` (single-point debit in this loop);
+/// read ≤1; kb_search uses `kb_uses`; meme_lookup ≤1. When the budget is gone
+/// the next call is made without tools, so the model has to answer from what
+/// it has.
 async fn talk(
     http: &reqwest::Client,
     url: &str,
@@ -277,26 +279,37 @@ async fn talk(
                     let text = match call.tool {
                         search::Tool::Unknown => tools::refuse_unknown(call.name()),
                         search::Tool::Search => {
-                            web_spent += 1;
+                            // Single-point debit: each failover hop (lookup
+                            // attempt) counts 1 toward max_uses. Do NOT also
+                            // pre-increment here — run_with_budget reports hops.
                             match tools.search.as_deref() {
                                 None => tools::refuse_unknown(call.name()),
-                                Some(_) if web_spent > tools.web_uses => {
+                                Some(_) if web_spent >= tools.web_uses => {
                                     "搜索次数用完了，用已经查到的内容回答。".to_string()
                                 }
-                                Some(search) => match search.run(http, &call.arg).await {
-                                    Ok(hits) => {
-                                        for hit in &hits {
-                                            if !hit.url.is_empty() && !seen_urls.contains(&hit.url)
-                                            {
-                                                seen_urls.push(hit.url.clone());
+                                Some(search) => {
+                                    let budget = tools.web_uses.saturating_sub(web_spent);
+                                    let (outcome, hops) =
+                                        search.run_with_budget(http, &call.arg, budget).await;
+                                    // Empty/cache (0 hops) still consume one
+                                    // use for the tool invocation itself.
+                                    web_spent = web_spent.saturating_add(hops.max(1));
+                                    match outcome {
+                                        Ok(hits) => {
+                                            for hit in &hits {
+                                                if !hit.url.is_empty()
+                                                    && !seen_urls.contains(&hit.url)
+                                                {
+                                                    seen_urls.push(hit.url.clone());
+                                                }
                                             }
+                                            search::render(&hits)
                                         }
-                                        search::render(&hits)
+                                        Err(error) => {
+                                            format!("{}（{}）", error.message(), error.code())
+                                        }
                                     }
-                                    Err(error) => {
-                                        format!("{}（{}）", error.message(), error.code())
-                                    }
-                                },
+                                }
                             }
                         }
                         search::Tool::Read => {

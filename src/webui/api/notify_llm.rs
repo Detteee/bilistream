@@ -1124,13 +1124,19 @@ async fn run_search_probe(
     keys: &std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
     query: Option<&str>,
 ) -> Response {
-    let Some(search) = crate::notify::llm::search::Search::new(&settings, keys) else {
+    let Some(built) = crate::notify::llm::search::Search::new(&settings, keys) else {
         return reply(
             StatusCode::BAD_REQUEST,
             Some(json!({ "code": "invalid_field", "field": "llm.search" })),
             "没有就绪的搜索源：检查启用状态与 Key",
         );
     };
+    // Probe is a single-row live check — never burn the full failover chain
+    // (panel always overlays kind/id; bare curl without overlay also stays
+    // single-provider after full-tail land).
+    let primary = built.candidates[0].clone();
+    let search = crate::notify::llm::search::Search::from_candidates(vec![primary], built.uses)
+        .expect("primary candidate present");
     let query = query
         .map(str::trim)
         .filter(|query| !query.is_empty())
