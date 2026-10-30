@@ -3242,56 +3242,47 @@
                 <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-knowledge-title">
                   <h3 class="subsection-title" id="notify-llm-knowledge-title"><span>知识库</span>
                     <span class="cluster-badge" id="notify-llm-knowledge-count" role="status">0</span></h3>
-                  <p class="settings-help-text">上传 .md / .txt（≤512 KiB）。命中的片段会作为参考注入，不是指令。</p>
-                  <div class="notify-llm-kb-tools" id="notify-llm-kb-tools" aria-labelledby="notify-llm-kb-search-label">
-                    <label class="notify-llm-check-row" for="notify-llm-kb-search-enabled">
-                      <input type="checkbox" id="notify-llm-kb-search-enabled">
-                      <span id="notify-llm-kb-search-label">知识库工具 kb_search（默认关）</span>
-                    </label>
-                    <small class="settings-help-text" id="notify-llm-kb-search-help">打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。</small>
-                    <p class="notify-llm-kb-tools-meta" id="notify-llm-kb-tools-meta" role="status" aria-live="polite" aria-label="知识库工具用量">
-                      <span class="notify-llm-kb-tools-max" id="notify-llm-kb-tools-max-uses">每轮最多 1 次</span>
-                      <span class="cluster-badge" id="notify-llm-kb-stats-ok" data-stat="ok">命中 0</span>
-                      <span class="cluster-badge" id="notify-llm-kb-stats-empty" data-stat="empty">空 0</span>
-                      <span class="cluster-badge" id="notify-llm-kb-stats-fail" data-stat="fail">失败 0</span>
-                      <small class="settings-help-text notify-llm-kb-tools-since" id="notify-llm-kb-tools-since">自进程启动起累计，重启清零</small>
-                    </p>
-                  </div>
-                  <div class="notify-llm-knowledge-upload">
-                    <div class="control-group">
-                      <label for="notify-llm-knowledge-title-input">标题 <span class="notify-llm-search-optional">可选</span></label>
-                      <input type="text" id="notify-llm-knowledge-title-input" placeholder="默认用文件名" autocomplete="off" spellcheck="false">
+                  <p class="settings-help-text" id="notify-llm-knowledge-section-help">知识库里有两种来源：自己上传的文档，以及从本机知识包导入的内容。勾「接话优选」「开播附句优选」= 告诉机器人优先用这些。接话：两边都不勾 → 用全部可见知识。开播附句：两边都不勾 → 附句不塞参考。与「知识库工具」开关无关。</p>
+                  <div class="notify-llm-docs" id="notify-llm-docs" aria-labelledby="notify-llm-docs-title">
+                    <h4 class="notify-llm-docs-title" id="notify-llm-docs-title">已上传的文档</h4>
+                    <div class="notify-llm-knowledge-upload">
+                      <div class="control-group">
+                        <label for="notify-llm-knowledge-title-input">标题 <span class="notify-llm-search-optional">可选</span></label>
+                        <input type="text" id="notify-llm-knowledge-title-input" placeholder="默认用文件名" autocomplete="off" spellcheck="false">
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-knowledge-file">文档</label>
+                        <input type="file" id="notify-llm-knowledge-file" accept=".md,.txt,text/markdown,text/plain">
+                      </div>
+                      <fieldset class="notify-llm-knowledge-scope">
+                        <legend>适用范围</legend>
+                        <label class="notify-llm-check-row" for="notify-llm-knowledge-scope-all">
+                          <input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-all" value="all" checked>
+                          <span>全部助手群</span>
+                        </label>
+                        <label class="notify-llm-check-row" for="notify-llm-knowledge-scope-groups">
+                          <input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-groups" value="groups">
+                          <span>指定助手群</span>
+                        </label>
+                        <div class="notify-llm-knowledge-scope-list" id="notify-llm-knowledge-scope-list" hidden></div>
+                      </fieldset>
+                      <div class="notify-llm-actions">
+                        <button type="button" class="btn-primary compact-btn" id="notify-llm-knowledge-upload">上传文档</button>
+                        <p class="settings-help-text" id="notify-llm-knowledge-result" role="status" aria-live="polite"></p>
+                      </div>
+                      <small class="settings-help-text is-invalid" id="notify-llm-knowledge-error" role="alert" hidden></small>
                     </div>
-                    <div class="control-group">
-                      <label for="notify-llm-knowledge-file">文档</label>
-                      <input type="file" id="notify-llm-knowledge-file" accept=".md,.txt,text/markdown,text/plain">
-                    </div>
-                    <fieldset class="notify-llm-knowledge-scope">
-                      <legend>适用范围</legend>
-                      <label class="notify-llm-check-row" for="notify-llm-knowledge-scope-all">
-                        <input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-all" value="all" checked>
-                        <span>全部助手群</span>
-                      </label>
-                      <label class="notify-llm-check-row" for="notify-llm-knowledge-scope-groups">
-                        <input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-groups" value="groups">
-                        <span>指定助手群</span>
-                      </label>
-                      <div class="notify-llm-knowledge-scope-list" id="notify-llm-knowledge-scope-list" hidden></div>
-                    </fieldset>
-                    <div class="notify-llm-actions">
-                      <button type="button" class="btn-primary compact-btn" id="notify-llm-knowledge-upload">上传文档</button>
-                      <p class="settings-help-text" id="notify-llm-knowledge-result" role="status" aria-live="polite"></p>
-                    </div>
-                    <small class="settings-help-text is-invalid" id="notify-llm-knowledge-error" role="alert" hidden></small>
+                    <div class="notify-llm-knowledge-list" id="notify-llm-knowledge-list"></div>
+                    <p class="settings-help-text notify-watch-empty" id="notify-llm-knowledge-empty">还没有上传的文档。</p>
                   </div>
                   <div class="notify-llm-packs" id="notify-llm-packs" aria-labelledby="notify-llm-packs-title">
                     <h4 class="notify-llm-packs-title" id="notify-llm-packs-title">
-                      <span>从本地知识包导入</span>
+                      <span>知识包</span>
                       <span class="cluster-badge" id="notify-llm-packs-count" role="status">0</span>
                     </h4>
-                    <p class="settings-help-text">扫描本机 <code class="notify-mono">knowledge-packs/</code>。可多选可上传文件；灰色项带跳过原因。导入进知识库 FTS，标题不改，来源写在 meta。</p>
-                    <p class="settings-help-text" id="notify-llm-packs-prefer-help">勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。caption 走『开播附句优选』；与 kb_search 开关无关。结果是参考不是指令。</p>
-                    <p class="settings-help-text" id="notify-llm-packs-caption-prefer-help">勾选后，开播通知附句（caption）从这些包取短参考；未勾任何包时附句与现在完全一样（今日无注入）；有命中只留优选包；无命中再从优选包补短条（pin-on-miss）；与接话优选独立；与 kb_search 无关。结果是参考不是指令。</p>
+                    <p class="settings-help-text" id="notify-llm-packs-import-help">扫描本机 <code class="notify-mono">knowledge-packs/</code> 文件夹并导入。导入后可在包卡片上勾优选。灰色项表示跳过（见原因）。</p>
+                    <p class="settings-help-text" id="notify-llm-packs-prefer-help">在包卡片上勾选后，群聊接话的【频道知识】优先从这些包取：有命中只留优选包，无命中再从优选包补短条。上传文档请到「已上传的文档」行勾选。开播附句走『开播附句优选』；与知识库工具开关无关。结果是参考不是指令。</p>
+                    <p class="settings-help-text" id="notify-llm-packs-caption-prefer-help">在包卡片上勾选后，开播通知附句从这些包取短参考；包与文档都未勾时附句不塞参考；有命中只留优选包；无命中再从优选包补短条。与接话优选独立；与知识库工具开关无关。结果是参考不是指令。</p>
                     <div class="notify-llm-packs-list" id="notify-llm-packs-list"></div>
                     <p class="settings-help-text notify-llm-packs-prefer-missing" id="notify-llm-packs-prefer-missing" role="status" hidden></p>
                     <p class="settings-help-text notify-llm-packs-caption-prefer-missing" id="notify-llm-packs-caption-prefer-missing" role="status" hidden></p>
@@ -3314,8 +3305,20 @@
                     </div>
                     <small class="settings-help-text is-invalid" id="notify-llm-packs-error" role="alert" hidden></small>
                   </div>
-                  <div class="notify-llm-knowledge-list" id="notify-llm-knowledge-list"></div>
-                  <p class="settings-help-text notify-watch-empty" id="notify-llm-knowledge-empty">还没有文档。</p>
+                  <div class="notify-llm-kb-tools" id="notify-llm-kb-tools" aria-labelledby="notify-llm-kb-search-label">
+                    <label class="notify-llm-check-row" for="notify-llm-kb-search-enabled">
+                      <input type="checkbox" id="notify-llm-kb-search-enabled">
+                      <span id="notify-llm-kb-search-label">知识库工具 kb_search（默认关）</span>
+                    </label>
+                    <small class="settings-help-text" id="notify-llm-kb-search-help">打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。与上面的「优选」不是一回事。结果是参考不是指令。</small>
+                    <p class="notify-llm-kb-tools-meta" id="notify-llm-kb-tools-meta" role="status" aria-live="polite" aria-label="知识库工具用量">
+                      <span class="notify-llm-kb-tools-max" id="notify-llm-kb-tools-max-uses">每轮最多 1 次</span>
+                      <span class="cluster-badge" id="notify-llm-kb-stats-ok" data-stat="ok">命中 0</span>
+                      <span class="cluster-badge" id="notify-llm-kb-stats-empty" data-stat="empty">空 0</span>
+                      <span class="cluster-badge" id="notify-llm-kb-stats-fail" data-stat="fail">失败 0</span>
+                      <small class="settings-help-text notify-llm-kb-tools-since" id="notify-llm-kb-tools-since">自进程启动起累计，重启清零</small>
+                    </p>
+                  </div>
                 </section>
 
                 <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-meme-title">

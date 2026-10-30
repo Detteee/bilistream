@@ -106,15 +106,16 @@ const SAMPLE_PACKS = [
   },
 ];
 
-test('prefer help copy covers 接话 / pin-on-miss / ≠ caption ≠ kb_search', () => {
+test('prefer help copy covers 接话 / pin-on-miss / ≠ caption ≠ 知识库工具; points to doc rows', () => {
   assert.equal(LLM_KNOWLEDGE_PREFER_LABEL, '接话优选');
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /【频道知识】/);
-  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /优先|仅从这些包/);
+  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /优先|这些包/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /有命中/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /无命中|补短条/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /caption|开播附句优选/);
+  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /已上传的文档|上传文档/);
   assert.doesNotMatch(LLM_KNOWLEDGE_PREFER_HELP, /不注入/);
-  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /kb_search/);
+  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /知识库工具|kb_search/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /参考不是指令|不是指令/);
   assert.equal(LLM_KNOWLEDGE_PREFER_MISSING, '未导入');
 });

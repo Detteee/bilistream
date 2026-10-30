@@ -4691,18 +4691,60 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-knowledge-row {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-3);
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface-1);
 }
+.notify-settings .notify-llm-knowledge-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  width: 100%;
+}
 .notify-settings .notify-llm-knowledge-info {
   display: grid;
   gap: var(--sp-1);
   min-width: 0;
+}
+.notify-settings .notify-llm-doc-prefer-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-top: 0;
+  align-items: center;
+  width: 100%;
+}
+.notify-settings .notify-llm-doc-prefer,
+.notify-settings .notify-llm-doc-caption-prefer {
+  margin-top: 0;
+  font-size: var(--fs-sm);
+}
+.notify-settings .notify-llm-knowledge-missing {
+  border-style: dashed;
+  opacity: 0.85;
+}
+.notify-settings .notify-llm-doc-missing-badge {
+  margin-left: var(--sp-2);
+  width: fit-content;
+}
+.notify-settings .notify-llm-docs-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0 var(--sp-2);
+  font-size: var(--fs-md);
+  font-weight: 650;
+  color: var(--text);
+}
+.notify-settings .notify-llm-docs {
+  display: grid;
+  gap: var(--sp-2);
 }
 .notify-settings .notify-llm-search-provider-card .notify-llm-search-active {
   flex: 0 0 auto;

@@ -64,19 +64,21 @@ export const LLM_MAX_SEARCH_PROVIDERS = 8;
 export const LLM_KNOWLEDGE_PATH = '/api/notify/llm/knowledge';
 export const LLM_KNOWLEDGE_MAX_BYTES = 512 * 1024;
 export const LLM_KNOWLEDGE_REJECT = '只接受 .md / .txt，且不超过 512 KiB。';
-export const LLM_KNOWLEDGE_EMPTY = '还没有文档。';
+export const LLM_KNOWLEDGE_EMPTY = '还没有上传的文档。';
 export const LLM_KNOWLEDGE_DELETE_CONFIRM = '删除后无法恢复。';
 export const LLM_PACKS_PATH = '/api/notify/llm/packs';
 export const LLM_PACKS_IMPORT_PATH = '/api/notify/llm/packs/import';
 export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir/knowledge-packs/<id>/ 后再刷新。';
 export const LLM_KNOWLEDGE_PREFER_LABEL = '接话优选';
-export const LLM_KNOWLEDGE_PREFER_HELP = '勾选后，群聊接话的【频道知识】优先/仅从这些包取：有命中只留优选包，无命中再从优选包补短条。caption 走『开播附句优选』；与 kb_search 开关无关。结果是参考不是指令。';
+export const LLM_KNOWLEDGE_PREFER_HELP = '在包卡片上勾选后，群聊接话的【频道知识】优先从这些包取：有命中只留优选包，无命中再从优选包补短条。上传文档请到「已上传的文档」行勾选。开播附句走『开播附句优选』；与知识库工具开关无关。结果是参考不是指令。';
 export const LLM_KNOWLEDGE_PREFER_MISSING = '未导入';
 export const LLM_KNOWLEDGE_PREFER_MAX = 32;
 export const LLM_KNOWLEDGE_PREFER_ID_CHARS = 64;
 export const LLM_CAPTION_PREFER_LABEL = '开播附句优选';
-export const LLM_CAPTION_PREFER_HELP = '勾选后，开播通知附句（caption）从这些包取短参考；未勾任何包时附句与现在完全一样（今日无注入）；有命中只留优选包；无命中再从优选包补短条（pin-on-miss）；与接话优选独立；与 kb_search 无关。结果是参考不是指令。';
+export const LLM_CAPTION_PREFER_HELP = '在包卡片上勾选后，开播通知附句从这些包取短参考；包与文档都未勾时附句不塞参考；有命中只留优选包；无命中再从优选包补短条。与接话优选独立；与知识库工具开关无关。结果是参考不是指令。';
 export const LLM_CAPTION_PREFER_MISSING = '未导入';
+export const LLM_KNOWLEDGE_SECTION_HELP = '知识库里有两种来源：自己上传的文档，以及从本机知识包导入的内容。勾「接话优选」「开播附句优选」= 告诉机器人优先用这些。接话：两边都不勾 → 用全部可见知识。开播附句：两边都不勾 → 附句不塞参考。与「知识库工具」开关无关。';
+export const LLM_PACKS_IMPORT_HELP = '扫描本机 knowledge-packs/ 文件夹并导入。导入后可在包卡片上勾优选。灰色项表示跳过（见原因）。';
 export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
 export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
@@ -349,6 +351,9 @@ export const IDS = {
   knowledgeUpload: 'notify-llm-knowledge-upload',
   knowledgeError: 'notify-llm-knowledge-error',
   knowledgeResult: 'notify-llm-knowledge-result',
+  knowledgeSectionHelp: 'notify-llm-knowledge-section-help',
+  docsTitle: 'notify-llm-docs-title',
+  packsImportHelp: 'notify-llm-packs-import-help',
   decideEnabled: 'notify-llm-decide-enabled',
   decideEndpoint: 'notify-llm-decide-endpoint',
   decideModel: 'notify-llm-decide-model',
@@ -1107,6 +1112,8 @@ export function llmView(data) {
       packsErrors: 0,
       knowledgePreferPacks: [],
       captionPreferPacks: [],
+      knowledgePreferDocs: [],
+      captionPreferDocs: [],
       memberProfiles: [],
       stickerItems: [],
       model: '',
@@ -1164,6 +1171,12 @@ export function llmView(data) {
     ),
     captionPreferPacks: normalizeCaptionPreferPacks(
       root.llm?.caption_prefer_packs ?? llm.caption_prefer_packs,
+    ),
+    knowledgePreferDocs: normalizeKnowledgePreferDocs(
+      root.llm?.knowledge_prefer_docs ?? llm.knowledge_prefer_docs,
+    ),
+    captionPreferDocs: normalizeCaptionPreferDocs(
+      root.llm?.caption_prefer_docs ?? llm.caption_prefer_docs,
     ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
@@ -1566,6 +1579,60 @@ export function captionPreferPacksPatch(form, fallback = null) {
 export function captionPreferPacksMatches(patchList, savedList) {
   return knowledgePreferPacksMatches(patchList, savedList);
 }
+
+// ---------- 纯函数：上传文档优选（独立于 pack 优选；同一套 sanitize 上限） ----------
+
+export function normalizeKnowledgePreferDocs(raw) {
+  return normalizeKnowledgePreferPacks(raw);
+}
+
+export function normalizeCaptionPreferDocs(raw) {
+  return normalizeKnowledgePreferPacks(raw);
+}
+
+/** Prefer doc ids in config that are not present in the current knowledge list(). */
+export function knowledgePreferDocsMissing(prefer, docs) {
+  const preferIds = normalizeKnowledgePreferDocs(prefer);
+  const have = new Set(
+    (Array.isArray(docs) ? docs : []).map(doc => String(doc?.id ?? '').trim()).filter(Boolean),
+  );
+  return preferIds.filter(id => !have.has(id));
+}
+
+export function captionPreferDocsMissing(prefer, docs) {
+  return knowledgePreferDocsMissing(prefer, docs);
+}
+
+export function mergeKnowledgePreferDocsOrder(previous, checkedIds, appendOrder = []) {
+  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
+}
+
+export function mergeCaptionPreferDocsOrder(previous, checkedIds, appendOrder = []) {
+  return mergeKnowledgePreferOrder(previous, checkedIds, appendOrder);
+}
+
+export function knowledgePreferDocsPatch(form, fallback = null) {
+  if (form === undefined || form === null) {
+    return normalizeKnowledgePreferDocs(fallback);
+  }
+  return normalizeKnowledgePreferDocs(form);
+}
+
+export function captionPreferDocsPatch(form, fallback = null) {
+  if (form === undefined || form === null) {
+    return normalizeCaptionPreferDocs(fallback);
+  }
+  return normalizeCaptionPreferDocs(form);
+}
+
+export function knowledgePreferDocsMatches(patchList, savedList) {
+  return knowledgePreferPacksMatches(patchList, savedList);
+}
+
+export function captionPreferDocsMatches(patchList, savedList) {
+  return knowledgePreferPacksMatches(patchList, savedList);
+}
+
 
 // ---------- 纯函数：记忆 knobs（短轮 Memory ring / Episode / Profile） ----------
 
@@ -2155,6 +2222,19 @@ export function llmPatch(input) {
       source.captionPreferPacksFallback || null,
     );
   }
+  // prefer docs 独立：不得与 prefer packs 或 knowledge+caption docs 共用一个控件。
+  if (source.knowledgePreferDocs !== undefined) {
+    patch.knowledge_prefer_docs = knowledgePreferDocsPatch(
+      source.knowledgePreferDocs,
+      source.knowledgePreferDocsFallback || null,
+    );
+  }
+  if (source.captionPreferDocs !== undefined) {
+    patch.caption_prefer_docs = captionPreferDocsPatch(
+      source.captionPreferDocs,
+      source.captionPreferDocsFallback || null,
+    );
+  }
   return patch;
 }
 
@@ -2186,6 +2266,18 @@ export function llmPatchMatches(patch, savedLlm) {
   if (
     patch.caption_prefer_packs !== undefined
     && !captionPreferPacksMatches(patch.caption_prefer_packs, savedLlm.caption_prefer_packs)
+  ) {
+    return false;
+  }
+  if (
+    patch.knowledge_prefer_docs !== undefined
+    && !knowledgePreferDocsMatches(patch.knowledge_prefer_docs, savedLlm.knowledge_prefer_docs)
+  ) {
+    return false;
+  }
+  if (
+    patch.caption_prefer_docs !== undefined
+    && !captionPreferDocsMatches(patch.caption_prefer_docs, savedLlm.caption_prefer_docs)
   ) {
     return false;
   }

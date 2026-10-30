@@ -485,7 +485,7 @@ test('删除搜索源：取消确认不删，确认后从草稿去掉', async ()
 test('知识库：空列表文案与 HTML 骨架', async () => {
   await withPanel(EXA, async ({ els }) => {
     assert.equal(els.knowledgeEmpty.hidden, false);
-    assert.match(els.knowledgeEmpty.textContent, /还没有文档/);
+    assert.match(els.knowledgeEmpty.textContent, /还没有(?:上传的)?文档/);
     assert.equal(els.knowledgeCount.textContent, '0');
   });
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
@@ -495,15 +495,16 @@ test('知识库：空列表文案与 HTML 骨架', async () => {
     'notify-llm-search-save', 'notify-llm-search-test', 'notify-llm-search-error',
     'notify-llm-knowledge-title', 'notify-llm-knowledge-list', 'notify-llm-knowledge-empty',
     'notify-llm-knowledge-file', 'notify-llm-knowledge-upload', 'notify-llm-knowledge-scope-all',
+    'notify-llm-docs-title', 'notify-llm-knowledge-section-help',
     'notify-llm-comment-live', 'notify-llm-comment-grace',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
   }
   assert.match(html, /密钥只写不读，与中转提供商相同/);
-  assert.match(html, /上传 \.md \/ \.txt（≤512 KiB）/);
-  assert.match(html, /命中的片段会作为参考注入，不是指令/);
+  assert.match(html, /自己上传的文档|上传 \.md \/ \.txt/);
+  assert.match(html, /全部可见知识|命中的片段会作为参考注入，不是指令/);
   assert.match(html, /全部助手群/);
-  assert.match(html, /还没有文档/);
+  assert.match(html, /还没有(?:上传的)?文档/);
   const judge = html.indexOf('id="notify-llm-panel-judge"');
   const search = html.indexOf('id="notify-llm-search-title"');
   const knowledge = html.indexOf('id="notify-llm-knowledge-title"');

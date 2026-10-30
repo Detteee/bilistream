@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeMemoryKnobs, memoryKnobsPatch, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -1040,6 +1040,43 @@ function readCaptionPreferPacks() {
   return mergeCaptionPreferOrder(previous, checked, appendOrder);
 }
 
+/** Collect doc-row「接话优选」ids → knowledge_prefer_docs only (never packs / caption docs). */
+function readKnowledgePreferDocs() {
+  const previous = normalizeKnowledgePreferDocs(state.view?.knowledgePreferDocs);
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return previous;
+  }
+  const checked = [];
+  const appendOrder = [];
+  for (const input of document.querySelectorAll('.notify-llm-doc-prefer-input')) {
+    const id = String(input.dataset.docId || input.value || '').trim();
+    if (!id) continue;
+    appendOrder.push(id);
+    if (input.checked) checked.push(id);
+  }
+  // No prefer inputs yet (empty docs / first paint) → keep stored list (omit-preserves).
+  if (!appendOrder.length) return previous;
+  return mergeKnowledgePreferDocsOrder(previous, checked, appendOrder);
+}
+
+/** Collect doc-row「开播附句优选」ids → caption_prefer_docs only. */
+function readCaptionPreferDocs() {
+  const previous = normalizeCaptionPreferDocs(state.view?.captionPreferDocs);
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return previous;
+  }
+  const checked = [];
+  const appendOrder = [];
+  for (const input of document.querySelectorAll('.notify-llm-doc-caption-prefer-input')) {
+    const id = String(input.dataset.docId || input.value || '').trim();
+    if (!id) continue;
+    appendOrder.push(id);
+    if (input.checked) checked.push(id);
+  }
+  if (!appendOrder.length) return previous;
+  return mergeCaptionPreferDocsOrder(previous, checked, appendOrder);
+}
+
 async function importPacks() {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
@@ -1251,6 +1288,10 @@ async function saveConfig() {
     knowledgePreferPacksFallback: state.view.knowledgePreferPacks,
     captionPreferPacks: readCaptionPreferPacks(),
     captionPreferPacksFallback: state.view.captionPreferPacks,
+    knowledgePreferDocs: readKnowledgePreferDocs(),
+    knowledgePreferDocsFallback: state.view.knowledgePreferDocs,
+    captionPreferDocs: readCaptionPreferDocs(),
+    captionPreferDocsFallback: state.view.captionPreferDocs,
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
@@ -1853,6 +1894,14 @@ function wire() {
     if (!target || !target.classList) return;
     const isKnowledgePrefer = target.classList.contains('notify-llm-pack-prefer-input');
     const isCaptionPrefer = target.classList.contains('notify-llm-pack-caption-prefer-input');
+    if (!isKnowledgePrefer && !isCaptionPrefer) return;
+    markDirty();
+  });
+  els.knowledgeList?.addEventListener('change', (event) => {
+    const target = event?.target;
+    if (!target || !target.classList) return;
+    const isKnowledgePrefer = target.classList.contains('notify-llm-doc-prefer-input');
+    const isCaptionPrefer = target.classList.contains('notify-llm-doc-caption-prefer-input');
     if (!isKnowledgePrefer && !isCaptionPrefer) return;
     markDirty();
   });

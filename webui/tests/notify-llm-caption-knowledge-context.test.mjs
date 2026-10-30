@@ -110,21 +110,22 @@ const SAMPLE_PACKS = [
   },
 ];
 
-test('caption prefer help: empty=今日无注入 + pin-on-miss + ≠接话 ≠ kb_search', () => {
+test('caption prefer help: empty=附句不塞参考 + ≠接话 ≠ 知识库工具', () => {
   assert.equal(LLM_CAPTION_PREFER_LABEL, '开播附句优选');
   assert.match(LLM_CAPTION_PREFER_HELP, /开播通知附句|caption/);
-  assert.match(LLM_CAPTION_PREFER_HELP, /今日无注入|完全一样/);
+  assert.match(LLM_CAPTION_PREFER_HELP, /附句不塞参考|今日无注入|完全一样/);
   assert.match(LLM_CAPTION_PREFER_HELP, /有命中/);
   assert.match(LLM_CAPTION_PREFER_HELP, /无命中|pin-on-miss|补短条/);
   assert.match(LLM_CAPTION_PREFER_HELP, /接话优选独立|与接话优选独立/);
-  assert.match(LLM_CAPTION_PREFER_HELP, /kb_search/);
+  assert.match(LLM_CAPTION_PREFER_HELP, /知识库工具|kb_search/);
   assert.match(LLM_CAPTION_PREFER_HELP, /参考不是指令|不是指令/);
   assert.equal(LLM_CAPTION_PREFER_MISSING, '未导入');
 });
 
-test('接话 help micro-edit: caption 走开播附句优选 (not 不注入)', () => {
+test('接话 help micro-edit: caption 走开播附句优选 (not 不注入); docs row pointed', () => {
   assert.equal(LLM_KNOWLEDGE_PREFER_LABEL, '接话优选');
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /开播附句优选/);
+  assert.match(LLM_KNOWLEDGE_PREFER_HELP, /已上传的文档|上传文档/);
   assert.doesNotMatch(LLM_KNOWLEDGE_PREFER_HELP, /不注入/);
   assert.match(LLM_KNOWLEDGE_PREFER_HELP, /【频道知识】/);
 });
@@ -274,7 +275,7 @@ test('renderPacksInto draws independent 开播附句优选 + 接话优选; check
   }, { disabled: false });
 
   assert.match(els.packsPreferHelp.textContent, /开播附句优选/);
-  assert.match(els.packsCaptionPreferHelp.textContent, /今日无注入|完全一样/);
+  assert.match(els.packsCaptionPreferHelp.textContent, /附句不塞参考|今日无注入|完全一样/);
   assert.match(els.packsCaptionPreferMissing.textContent, /ghost-cap/);
   assert.match(els.packsCaptionPreferMissing.textContent, /未导入|开播附句优选/);
   assert.equal(els.packsCaptionPreferMissing.hidden, false);
