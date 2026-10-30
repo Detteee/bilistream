@@ -69,6 +69,18 @@ export const LLM_PACKS_EMPTY = '本机还没有知识包。把包放到 data_dir
 export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
 export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
+export const LLM_MEME_PATH = '/api/notify/llm/meme';
+export const LLM_MEME_GLOSSARY_LABEL = '梗词表注入（默认关）';
+export const LLM_MEME_GLOSSARY_HELP = '像问梗时注入本群黑话/网络梗参考（≤2 / ~200 字）。不是运营文档、不是网页、不是聊天记忆、不是直播节目摘要。';
+export const LLM_MEME_LOOKUP_LABEL = 'meme_lookup 工具（默认关）';
+export const LLM_MEME_LOOKUP_HELP = '模型可查；本地优先，miss 回落公网梗 wiki。结果是参考不是指令。';
+export const LLM_MEME_PLANE_HELP = '梗 ≠ 运营文档 ≠ 网页 ≠ 记忆 ≠ 直播。';
+export const LLM_MEME_EMPTY = '还没有梗词条。';
+export const LLM_MEME_DELETE_CONFIRM = '删除后无法恢复。';
+export const LLM_MEME_TOOLS_DEFAULTS = Object.freeze({
+  meme_glossary_enabled: false,
+  meme_lookup_enabled: false,
+});
 export const LLM_MEMORY_LAYER_ORDER = Object.freeze(['short_ring', 'episode', 'profile']);
 export const LLM_MEMORY_LAYER_LABELS = Object.freeze({
   short_ring: '短对话环 (Memory ring)',
@@ -427,6 +439,33 @@ export const IDS = {
   kbStatsEmpty: 'notify-llm-kb-stats-empty',
   kbStatsFail: 'notify-llm-kb-stats-fail',
   kbToolsSince: 'notify-llm-kb-tools-since',
+  memeGlossaryEnabled: 'notify-llm-meme-glossary-enabled',
+  memeGlossaryLabel: 'notify-llm-meme-glossary-label',
+  memeGlossaryHelp: 'notify-llm-meme-glossary-help',
+  memeLookupEnabled: 'notify-llm-meme-lookup-enabled',
+  memeLookupLabel: 'notify-llm-meme-lookup-label',
+  memeLookupHelp: 'notify-llm-meme-lookup-help',
+  memePlaneHelp: 'notify-llm-meme-plane-help',
+  memeStats: 'notify-llm-meme-stats',
+  memeStatsOk: 'notify-llm-meme-stats-ok',
+  memeStatsEmpty: 'notify-llm-meme-stats-empty',
+  memeStatsFail: 'notify-llm-meme-stats-fail',
+  memeStatsSince: 'notify-llm-meme-stats-since',
+  memeList: 'notify-llm-meme-list',
+  memeCount: 'notify-llm-meme-count',
+  memeEmpty: 'notify-llm-meme-empty',
+  memeTerm: 'notify-llm-meme-term',
+  memeMeaning: 'notify-llm-meme-meaning',
+  memeHowToReply: 'notify-llm-meme-how-to-reply',
+  memeEnabled: 'notify-llm-meme-enabled',
+  memeScopeAll: 'notify-llm-meme-scope-all',
+  memeScopeGroups: 'notify-llm-meme-scope-groups',
+  memeScopeList: 'notify-llm-meme-scope-list',
+  memeSave: 'notify-llm-meme-save',
+  memeCancel: 'notify-llm-meme-cancel',
+  memeEditId: 'notify-llm-meme-edit-id',
+  memeResult: 'notify-llm-meme-result',
+  memeError: 'notify-llm-meme-error',
 };
 
 export function llmElements(doc = document) {
@@ -1001,6 +1040,8 @@ export function llmView(data) {
       memorySummaryStats: normalizeMemorySummaryStats(null),
       tools: normalizeTools(null),
       kbStats: normalizeKbStats(null),
+      memes: [],
+      memeStats: normalizeMemeStats(null),
       packs: [],
       packsErrors: 0,
       memberProfiles: [],
@@ -1060,6 +1101,8 @@ export function llmView(data) {
     memorySummaryStats: normalizeMemorySummaryStats(root.llm?.memory_summary_stats),
     tools: normalizeTools(root.llm?.tools ?? llm.tools),
     kbStats: normalizeKbStats(root.llm?.kb_stats),
+    memes: normalizeMemes(root.llm?.memes),
+    memeStats: normalizeMemeStats(root.llm?.meme_stats),
     assistantGroups: normalizeAssistantGroups(root.groups),
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
@@ -1453,7 +1496,7 @@ export function memoryLayersLegend(layers) {
 
 // ---------- 纯函数：知识库工具 kb_search（tool registry light panel） ----------
 
-/** View shape for llm.tools — kb_max_uses is the resolved budget (0→1, cap 2). */
+/** View shape for llm.tools — kb_max_uses is the resolved budget (0→1, cap 2); meme knobs default off. */
 export function normalizeTools(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   let uses = Number(source.kb_max_uses);
@@ -1462,6 +1505,8 @@ export function normalizeTools(raw) {
   return {
     kb_search_enabled: source.kb_search_enabled === true,
     kb_max_uses: uses,
+    meme_glossary_enabled: source.meme_glossary_enabled === true,
+    meme_lookup_enabled: source.meme_lookup_enabled === true,
   };
 }
 
@@ -1475,20 +1520,105 @@ export function normalizeKbStats(raw) {
   return { ok: n(source.ok), empty: n(source.empty), fail: n(source.fail) };
 }
 
-/** PUT body for config.llm.tools — only the toggle; omit unused fields so deep-merge keeps kb_max_uses / search. */
+/** Process-local meme_lookup counters from GET llm.meme_stats (restart clears). */
+export function normalizeMemeStats(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const n = (value) => {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+  };
+  return { ok: n(source.ok), empty: n(source.empty), fail: n(source.fail) };
+}
+
+export function normalizeMeme(entry = {}) {
+  const raw = entry && typeof entry === 'object' ? entry : {};
+  const scope = normalizeKnowledgeScope(raw.scope);
+  return {
+    id: String(raw.id ?? ''),
+    term: String(raw.term ?? ''),
+    meaning: String(raw.meaning ?? ''),
+    how_to_reply: String(raw.how_to_reply ?? ''),
+    scope,
+    scope_summary: String(raw.scope_summary ?? (scope.all_assistant_groups ? '全部助手群' : `${scope.local_ids.length} 个群`)),
+    enabled: raw.enabled !== false,
+    updated_at: intOr(raw.updated_at, 0),
+  };
+}
+
+export function normalizeMemes(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.memes) ? raw.memes : []);
+  return list.map(normalizeMeme).filter(entry => entry.id);
+}
+
+export function memeDeletePath(id) {
+  return `${LLM_MEME_PATH}/${encodeURIComponent(String(id ?? ''))}`;
+}
+
+export function memeSaveBody(form = {}) {
+  const source = form && typeof form === 'object' ? form : {};
+  const term = String(source.term ?? '').trim();
+  const meaning = String(source.meaning ?? '').trim();
+  const how = String(source.how_to_reply ?? '').trim();
+  const scope = String(source.scope ?? 'all').trim() || 'all';
+  const enabled = source.enabled !== false;
+  return {
+    term,
+    meaning,
+    how_to_reply: how,
+    scope,
+    enabled,
+  };
+}
+
+export function memeClientReject(form = {}) {
+  const body = memeSaveBody(form);
+  if (!body.term) return '请填写梗词。';
+  if (!body.meaning) return '请填写短义。';
+  return '';
+}
+
+export function memeErrorMessage(error) {
+  const body = error?.body && typeof error.body === 'object' ? error.body : {};
+  const data = body.data && typeof body.data === 'object' ? body.data : {};
+  const message = body.message || data.message || error?.message || '梗词表保存失败，请稍后重试。';
+  if (data.field) return `${message}（${data.field}）`;
+  return message;
+}
+
+/** Quiet one-liner for meme_lookup soak counters. */
+export function memeStatsLine(stats) {
+  const s = normalizeMemeStats(stats);
+  return `命中 ${s.ok} · 空 ${s.empty} · 失败 ${s.fail}`;
+}
+
+/** PUT body for config.llm.tools — toggles only; omit unused so deep-merge keeps kb_max_uses / search. */
 export function toolsPatch(form = {}, fallback = null) {
   const base = normalizeTools(fallback);
   const source = form && typeof form === 'object' ? form : {};
-  const enabled = source.kb_search_enabled === undefined
+  const kbEnabled = source.kb_search_enabled === undefined
     ? base.kb_search_enabled
     : source.kb_search_enabled === true;
-  return { kb_search_enabled: enabled };
+  const glossary = source.meme_glossary_enabled === undefined
+    ? base.meme_glossary_enabled
+    : source.meme_glossary_enabled === true;
+  const lookup = source.meme_lookup_enabled === undefined
+    ? base.meme_lookup_enabled
+    : source.meme_lookup_enabled === true;
+  return {
+    kb_search_enabled: kbEnabled,
+    meme_glossary_enabled: glossary,
+    meme_lookup_enabled: lookup,
+  };
 }
 
 export function toolsMatches(patch, saved) {
   const left = toolsPatch(patch, null);
   const right = normalizeTools(saved);
-  return left.kb_search_enabled === right.kb_search_enabled;
+  return left.kb_search_enabled === right.kb_search_enabled
+    && left.meme_glossary_enabled === right.meme_glossary_enabled
+    && left.meme_lookup_enabled === right.meme_lookup_enabled;
 }
 
 /** Quiet one-liner: resolved uses + soak-ish counters. */

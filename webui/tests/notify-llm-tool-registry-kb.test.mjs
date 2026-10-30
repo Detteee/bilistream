@@ -93,6 +93,8 @@ test('normalizeTools defaults off and resolves kb_max_uses 0→1 cap 2', () => {
   const empty = normalizeTools(null);
   assert.equal(empty.kb_search_enabled, false);
   assert.equal(empty.kb_max_uses, 1);
+  assert.equal(empty.meme_glossary_enabled, false);
+  assert.equal(empty.meme_lookup_enabled, false);
 
   assert.equal(normalizeTools({ kb_search_enabled: true, kb_max_uses: 0 }).kb_max_uses, 1);
   assert.equal(normalizeTools({ kb_search_enabled: true, kb_max_uses: 2 }).kb_max_uses, 2);
@@ -107,13 +109,21 @@ test('normalizeKbStats always fills ok/empty/fail', () => {
   assert.deepEqual(normalizeKbStats({ ok: 'x', empty: -1, fail: 1.7 }), { ok: 0, empty: 0, fail: 1 });
 });
 
-test('toolsPatch only sends kb_search_enabled (omit unused fields)', () => {
+test('toolsPatch sends kb toggle (+ meme defaults); omit unused fields', () => {
   const on = toolsPatch({ kb_search_enabled: true }, { kb_search_enabled: false, kb_max_uses: 2 });
-  assert.deepEqual(on, { kb_search_enabled: true });
+  assert.deepEqual(on, {
+    kb_search_enabled: true,
+    meme_glossary_enabled: false,
+    meme_lookup_enabled: false,
+  });
   assert.equal('kb_max_uses' in on, false);
 
-  const keep = toolsPatch({}, { kb_search_enabled: true, kb_max_uses: 2 });
-  assert.deepEqual(keep, { kb_search_enabled: true });
+  const keep = toolsPatch({}, { kb_search_enabled: true, kb_max_uses: 2, meme_glossary_enabled: true });
+  assert.deepEqual(keep, {
+    kb_search_enabled: true,
+    meme_glossary_enabled: true,
+    meme_lookup_enabled: false,
+  });
 
   assert.equal(toolsMatches({ kb_search_enabled: true }, { kb_search_enabled: true, kb_max_uses: 2 }), true);
   assert.equal(toolsMatches({ kb_search_enabled: true }, { kb_search_enabled: false }), false);
@@ -160,7 +170,11 @@ test('llmPatch tools is opt-in and does not invent search/provider keys', () => 
     tools: { kb_search_enabled: true },
     toolsFallback: { kb_search_enabled: false, kb_max_uses: 2 },
   });
-  assert.deepEqual(withTools.tools, { kb_search_enabled: true });
+  assert.deepEqual(withTools.tools, {
+    kb_search_enabled: true,
+    meme_glossary_enabled: false,
+    meme_lookup_enabled: false,
+  });
   assert.equal('kb_max_uses' in withTools.tools, false);
   assert.equal('search' in withTools, false);
   assert.equal(llmPatchMatches(withTools, { ...withTools, tools: { kb_search_enabled: true, kb_max_uses: 2 } }), true);
@@ -202,7 +216,10 @@ test('知识库 HTML: kb_search toggle+help ids; no new tab / marketplace / meme
   assert.match(html, /不是梗/);
   assert.match(html, /【频道知识】/);
   assert.doesNotMatch(html, /id="notify-llm-tab-tools"/);
-  assert.doesNotMatch(html, /工具市场|meme_lookup|live_status/);
+  assert.doesNotMatch(html, /工具市场|live_status/);
+  // kb_search block itself must not host meme_lookup UI (meme plane is a sibling section).
+  const kbBlock = html.slice(html.indexOf('id="notify-llm-kb-tools"'), html.indexOf('id="notify-llm-knowledge-upload"'));
+  assert.doesNotMatch(kbBlock, /meme_lookup|notify-llm-meme/);
   // Still on the judge/search page — knowledge section exists, no extra llm tab.
   assert.match(html, /data-llm-tab="judge"/);
   const tabMatches = html.match(/class="notify-llm-tab"/g) || [];

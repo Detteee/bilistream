@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -1460,6 +1460,130 @@ function renderKbToolsInto(els, current, options = {}) {
   }
 }
 
+function renderMemeToolsInto(els, current, options = {}) {
+  if (!els?.memeGlossaryEnabled && !els?.memeLookupEnabled && !els?.memePlaneHelp) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const tools = normalizeTools(current?.tools);
+  const stats = normalizeMemeStats(current?.memeStats);
+  if (els.memeGlossaryEnabled) {
+    els.memeGlossaryEnabled.checked = tools.meme_glossary_enabled === true;
+    els.memeGlossaryEnabled.disabled = disabled;
+  }
+  if (els.memeLookupEnabled) {
+    els.memeLookupEnabled.checked = tools.meme_lookup_enabled === true;
+    els.memeLookupEnabled.disabled = disabled;
+  }
+  if (els.memeGlossaryLabel) setText(els.memeGlossaryLabel, LLM_MEME_GLOSSARY_LABEL);
+  if (els.memeGlossaryHelp) setText(els.memeGlossaryHelp, LLM_MEME_GLOSSARY_HELP);
+  if (els.memeLookupLabel) setText(els.memeLookupLabel, LLM_MEME_LOOKUP_LABEL);
+  if (els.memeLookupHelp) setText(els.memeLookupHelp, LLM_MEME_LOOKUP_HELP);
+  if (els.memePlaneHelp) setText(els.memePlaneHelp, LLM_MEME_PLANE_HELP);
+  if (els.memeStatsOk) setText(els.memeStatsOk, `命中 ${stats.ok}`);
+  if (els.memeStatsEmpty) setText(els.memeStatsEmpty, `空 ${stats.empty}`);
+  if (els.memeStatsFail) setText(els.memeStatsFail, `失败 ${stats.fail}`);
+  if (els.memeStats) {
+    els.memeStats.setAttribute('title', memeStatsLine(stats));
+    els.memeStats.dataset.ok = String(stats.ok);
+    els.memeStats.dataset.empty = String(stats.empty);
+    els.memeStats.dataset.fail = String(stats.fail);
+  }
+  if (els.memeStatsSince) {
+    setText(els.memeStatsSince, '自进程启动起累计，重启清零');
+    setHidden(els.memeStatsSince, false);
+  }
+}
+
+function renderMemesInto(doc, els, current, options = {}) {
+  renderMemeToolsInto(els, current, options);
+  if (!els?.memeList) return;
+  const disabled = options.disabled === true || current?.ready !== true;
+  const memes = Array.isArray(current?.memes) ? current.memes : normalizeMemes(current?.memes);
+  const groups = Array.isArray(current?.assistantGroups) ? current.assistantGroups : [];
+  const editingId = String(options.editingId ?? els.memeEditId?.value ?? '').trim();
+  setText(els.memeCount, String(memes.length));
+  setText(els.memeEmpty, LLM_MEME_EMPTY);
+  setHidden(els.memeEmpty, memes.length > 0);
+  for (const key of ['memeTerm', 'memeMeaning', 'memeHowToReply', 'memeEnabled', 'memeScopeAll', 'memeScopeGroups', 'memeSave']) {
+    if (els[key]) els[key].disabled = disabled;
+  }
+  if (els.memeCancel) {
+    els.memeCancel.disabled = disabled;
+    setHidden(els.memeCancel, !editingId);
+  }
+  if (els.memeSave) setText(els.memeSave, editingId ? '保存修改' : '添加梗词');
+
+  if (els.memeScopeList) {
+    const scopeGroups = els.memeScopeGroups?.checked === true;
+    setHidden(els.memeScopeList, !scopeGroups);
+    const selected = new Set();
+    if (typeof els.memeScopeList.querySelectorAll === 'function') {
+      for (const input of els.memeScopeList.querySelectorAll('.notify-llm-meme-scope-id:checked')) {
+        selected.add(String(input.value));
+      }
+    }
+    // Prefer options.scopeIds when re-rendering for edit fill.
+    if (Array.isArray(options.scopeIds)) {
+      selected.clear();
+      for (const id of options.scopeIds) selected.add(String(id));
+    }
+    els.memeScopeList.replaceChildren(...groups.map(group => {
+      const row = doc.createElement('label');
+      row.className = 'notify-llm-check-row notify-llm-meme-scope-item';
+      const input = doc.createElement('input');
+      input.type = 'checkbox';
+      input.value = String(group.local_id);
+      input.disabled = disabled;
+      input.className = 'notify-llm-meme-scope-id';
+      input.setAttribute('data-local-id', String(group.local_id));
+      input.checked = selected.has(String(group.local_id));
+      const span = doc.createElement('span');
+      span.textContent = group.label || `群 ${group.local_id}`;
+      row.append(input, span);
+      return row;
+    }));
+    if (!groups.length && scopeGroups) {
+      const empty = doc.createElement('p');
+      empty.className = 'settings-help-text';
+      empty.textContent = '还没有启用助手的群。';
+      els.memeScopeList.append(empty);
+    }
+  }
+
+  els.memeList.replaceChildren(...memes.map(entry => {
+    const row = doc.createElement('div');
+    row.className = 'notify-llm-meme-row' + (entry.enabled ? '' : ' is-disabled');
+    row.dataset.memeId = entry.id;
+    const info = doc.createElement('div');
+    info.className = 'notify-llm-meme-info';
+    const title = doc.createElement('strong');
+    title.textContent = entry.term || entry.id;
+    const meta = doc.createElement('span');
+    meta.className = 'settings-help-text';
+    const bits = [entry.meaning || '', entry.scope_summary || ''];
+    if (entry.how_to_reply) bits.push(`怎么接：${entry.how_to_reply}`);
+    bits.push(entry.enabled ? '启用' : '停用');
+    meta.textContent = bits.filter(Boolean).join(' · ');
+    info.append(title, meta);
+    const actions = doc.createElement('div');
+    actions.className = 'notify-llm-meme-actions';
+    const edit = doc.createElement('button');
+    edit.type = 'button';
+    edit.className = 'btn-ghost compact-btn notify-llm-meme-edit';
+    edit.textContent = '编辑';
+    edit.disabled = disabled;
+    edit.addEventListener('click', () => handlers.editMeme?.(entry));
+    const remove = doc.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-meme-delete';
+    remove.textContent = '删除';
+    remove.disabled = disabled;
+    remove.addEventListener('click', () => handlers.deleteMeme?.(entry.id, entry.term || entry.id));
+    actions.append(edit, remove);
+    row.append(info, actions);
+    return row;
+  }));
+}
+
 function renderKnowledgeInto(doc, els, current, options = {}) {
   renderKbToolsInto(els, current, options);
   if (!els?.knowledgeList) return;
@@ -1835,6 +1959,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderSearchInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderKnowledgeInto(doc, els, current, { disabled: disabled });
   renderPacksInto(doc, els, current, { disabled: disabled });
+  renderMemesInto(doc, els, current, { disabled: disabled, editingId: options.memeEditId });
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
   renderMemoryKnobsInto(doc, els, current, { disabled: disabled });
@@ -1866,6 +1991,8 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderKnowledgeInto,
     renderKbToolsInto,
     renderPacksInto,
+    renderMemeToolsInto,
+    renderMemesInto,
     renderMemoryKnobsInto,
     renderDecideInto,
     renderDecideControls,
@@ -1921,6 +2048,10 @@ export const renderKbToolsInto = (els, current, options = {}) =>
   once('renderKbToolsInto')(els, current, options);
 export const renderPacksInto = (doc, els, current, options = {}) =>
   once('renderPacksInto')(doc, els, current, options);
+export const renderMemeToolsInto = (els, current, options = {}) =>
+  once('renderMemeToolsInto')(els, current, options);
+export const renderMemesInto = (doc, els, current, options = {}) =>
+  once('renderMemesInto')(doc, els, current, options);
 export const renderMemoryKnobsInto = (doc, els, current, options = {}) =>
   once('renderMemoryKnobsInto')(doc, els, current, options);
 export const renderDecideInto = (doc, els, current, options = {}) =>

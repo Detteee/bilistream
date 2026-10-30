@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeMemoryKnobs, memoryKnobsPatch, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeMemoryKnobs, memoryKnobsPatch, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -156,6 +156,7 @@ function errorMessage(error) {
     setDefaultPersona, deletePersona,
     beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
     applySearchProviderEditor, setSearchActive, refreshSearchProviders, deleteKnowledge,
+    editMeme, deleteMeme,
   };
   const screen = bindCards(state, handlers);
 
@@ -809,6 +810,139 @@ async function deleteKnowledge(id, label) {
   }
 }
 
+// ---------- 梗词表 ----------
+
+function readMemeScope() {
+  const els = elements();
+  const all = els.memeScopeAll?.checked !== false && els.memeScopeGroups?.checked !== true;
+  if (all) return 'all';
+  const ids = [];
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const input of document.querySelectorAll('.notify-llm-meme-scope-id')) {
+      if (input.checked) ids.push(input.value);
+    }
+  }
+  return knowledgeScopeQuery(false, ids);
+}
+
+function clearMemeEditor() {
+  const els = elements();
+  if (els.memeEditId) els.memeEditId.value = '';
+  if (els.memeTerm) els.memeTerm.value = '';
+  if (els.memeMeaning) els.memeMeaning.value = '';
+  if (els.memeHowToReply) els.memeHowToReply.value = '';
+  if (els.memeEnabled) els.memeEnabled.checked = true;
+  if (els.memeScopeAll) els.memeScopeAll.checked = true;
+  if (els.memeScopeGroups) els.memeScopeGroups.checked = false;
+  setText(els.memeResult, '');
+  hideError(els.memeError);
+}
+
+function refreshMemes(extra = {}) {
+  screen.renderMemesInto(document, elements(), state.view, {
+    disabled: state.busy || !state.view?.ready,
+    ...extra,
+  });
+}
+
+function editMeme(entry) {
+  if (state.busy || !state.view?.ready || !entry) return;
+  const els = elements();
+  hideError(els.memeError);
+  const meme = normalizeMeme(entry);
+  if (els.memeEditId) els.memeEditId.value = meme.id;
+  if (els.memeTerm) els.memeTerm.value = meme.term;
+  if (els.memeMeaning) els.memeMeaning.value = meme.meaning;
+  if (els.memeHowToReply) els.memeHowToReply.value = meme.how_to_reply;
+  if (els.memeEnabled) els.memeEnabled.checked = meme.enabled !== false;
+  const all = meme.scope?.all_assistant_groups !== false && !(meme.scope?.local_ids || []).length;
+  if (els.memeScopeAll) els.memeScopeAll.checked = all;
+  if (els.memeScopeGroups) els.memeScopeGroups.checked = !all;
+  setText(els.memeResult, '');
+  refreshMemes({
+    editingId: meme.id,
+    scopeIds: all ? [] : (meme.scope?.local_ids || []),
+  });
+}
+
+function cancelMemeEdit() {
+  clearMemeEditor();
+  refreshMemes({ editingId: '' });
+}
+
+async function saveMeme() {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.memeError);
+  const form = {
+    term: els.memeTerm?.value,
+    meaning: els.memeMeaning?.value,
+    how_to_reply: els.memeHowToReply?.value,
+    scope: readMemeScope(),
+    enabled: els.memeEnabled?.checked !== false,
+  };
+  const reject = memeClientReject(form);
+  if (reject) {
+    showError(els.memeError, reject);
+    return;
+  }
+  const body = memeSaveBody(form);
+  const editId = String(els.memeEditId?.value ?? '').trim();
+  state.busy = true;
+  setBusy(true);
+  try {
+    const result = editId
+      ? await putJson(memeDeletePath(editId), body)
+      : await postJson(LLM_MEME_PATH, body);
+    const meme = normalizeMeme(result?.data?.meme ?? result?.meme);
+    if (!meme.id) throw new Error('服务器没有返回梗词信息。');
+    const prev = Array.isArray(state.view.memes) ? state.view.memes : [];
+    let next;
+    if (editId) {
+      next = prev.some(item => item.id === meme.id)
+        ? prev.map(item => (item.id === meme.id ? meme : item))
+        : [meme, ...prev];
+    } else {
+      next = [meme, ...prev.filter(item => item.id !== meme.id)];
+    }
+    state.view = { ...state.view, memes: next };
+    clearMemeEditor();
+    setText(els.memeResult, editId ? '已保存' : '已添加');
+    showNotification(editId ? '梗词已更新' : '梗词已添加', 'success');
+    setBusy(false);
+    refreshMemes({ editingId: '' });
+  } catch (error) {
+    setBusy(false);
+    showError(els.memeError, memeErrorMessage(error));
+  }
+}
+
+async function deleteMeme(id, label) {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.memeError);
+  if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+    if (!window.confirm(`${LLM_MEME_DELETE_CONFIRM}
+删除「${label || id}」？`)) return;
+  }
+  state.busy = true;
+  setBusy(true);
+  try {
+    await deleteJson(memeDeletePath(id));
+    state.view = {
+      ...state.view,
+      memes: (state.view.memes || []).filter(item => item.id !== id),
+    };
+    if (String(els.memeEditId?.value ?? '') === String(id)) clearMemeEditor();
+    showNotification('梗词已删除', 'success');
+    setBusy(false);
+    refreshMemes({ editingId: String(els.memeEditId?.value ?? '') });
+  } catch (error) {
+    setBusy(false);
+    showError(els.memeError, memeErrorMessage(error));
+  }
+}
+
 function readPacksScope() {
   const els = elements();
   const all = els.packsScopeAll?.checked !== false && els.packsScopeGroups?.checked !== true;
@@ -878,6 +1012,8 @@ function readToolsForm() {
   const els = elements();
   return {
     kb_search_enabled: els.kbSearchEnabled?.checked === true,
+    meme_glossary_enabled: els.memeGlossaryEnabled?.checked === true,
+    meme_lookup_enabled: els.memeLookupEnabled?.checked === true,
   };
 }
 
@@ -1611,6 +1747,17 @@ function wire() {
   els.searchTest?.addEventListener('click', testSearch);
   els.knowledgeUpload?.addEventListener('click', uploadKnowledge);
   els.kbSearchEnabled?.addEventListener('change', markDirty);
+  els.memeGlossaryEnabled?.addEventListener('change', markDirty);
+  els.memeLookupEnabled?.addEventListener('change', markDirty);
+  els.memeSave?.addEventListener('click', saveMeme);
+  els.memeCancel?.addEventListener('click', cancelMemeEdit);
+  const syncMemeScope = () => {
+    refreshMemes({
+      editingId: String(elements().memeEditId?.value ?? ''),
+    });
+  };
+  els.memeScopeAll?.addEventListener('change', syncMemeScope);
+  els.memeScopeGroups?.addEventListener('change', syncMemeScope);
   const syncKnowledgeScope = () => {
     screen.renderKnowledgeInto(document, elements(), state.view, {
       disabled: state.busy || !state.view?.ready,

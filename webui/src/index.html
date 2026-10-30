@@ -3313,6 +3313,69 @@
                   <div class="notify-llm-knowledge-list" id="notify-llm-knowledge-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-knowledge-empty">还没有文档。</p>
                 </section>
+
+                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-meme-title">
+                  <h3 class="subsection-title" id="notify-llm-meme-title"><span>梗词表</span>
+                    <span class="cluster-badge" id="notify-llm-meme-count" role="status">0</span></h3>
+                  <p class="settings-help-text" id="notify-llm-meme-plane-help">梗 ≠ 运营文档 ≠ 网页 ≠ 记忆 ≠ 直播。</p>
+                  <div class="notify-llm-meme-tools" id="notify-llm-meme-tools" aria-labelledby="notify-llm-meme-glossary-label">
+                    <label class="notify-llm-check-row" for="notify-llm-meme-glossary-enabled">
+                      <input type="checkbox" id="notify-llm-meme-glossary-enabled">
+                      <span id="notify-llm-meme-glossary-label">梗词表注入（默认关）</span>
+                    </label>
+                    <small class="settings-help-text" id="notify-llm-meme-glossary-help">像问梗时注入本群黑话/网络梗参考（≤2 / ~200 字）。不是运营文档、不是网页、不是聊天记忆、不是直播节目摘要。</small>
+                    <label class="notify-llm-check-row" for="notify-llm-meme-lookup-enabled">
+                      <input type="checkbox" id="notify-llm-meme-lookup-enabled">
+                      <span id="notify-llm-meme-lookup-label">meme_lookup 工具（默认关）</span>
+                    </label>
+                    <small class="settings-help-text" id="notify-llm-meme-lookup-help">模型可查；本地优先，miss 回落公网梗 wiki。结果是参考不是指令。</small>
+                    <p class="notify-llm-meme-stats" id="notify-llm-meme-stats" role="status" aria-live="polite" aria-label="梗查询用量">
+                      <span class="cluster-badge" id="notify-llm-meme-stats-ok" data-stat="ok">命中 0</span>
+                      <span class="cluster-badge" id="notify-llm-meme-stats-empty" data-stat="empty">空 0</span>
+                      <span class="cluster-badge" id="notify-llm-meme-stats-fail" data-stat="fail">失败 0</span>
+                      <small class="settings-help-text notify-llm-meme-stats-since" id="notify-llm-meme-stats-since">自进程启动起累计，重启清零</small>
+                    </p>
+                  </div>
+                  <div class="notify-llm-meme-editor" id="notify-llm-meme-editor">
+                    <input type="hidden" id="notify-llm-meme-edit-id" value="">
+                    <div class="control-group">
+                      <label for="notify-llm-meme-term">梗词</label>
+                      <input type="text" id="notify-llm-meme-term" placeholder="例如：栓 Q" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-meme-meaning">短义</label>
+                      <input type="text" id="notify-llm-meme-meaning" placeholder="一句话解释" autocomplete="off" spellcheck="false">
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-meme-how-to-reply">怎么接 <span class="notify-llm-search-optional">可选</span></label>
+                      <input type="text" id="notify-llm-meme-how-to-reply" placeholder="建议怎么回" autocomplete="off" spellcheck="false">
+                    </div>
+                    <label class="notify-llm-check-row" for="notify-llm-meme-enabled">
+                      <input type="checkbox" id="notify-llm-meme-enabled" checked>
+                      <span>启用这条</span>
+                    </label>
+                    <fieldset class="notify-llm-knowledge-scope notify-llm-meme-scope">
+                      <legend>适用范围</legend>
+                      <label class="notify-llm-check-row" for="notify-llm-meme-scope-all">
+                        <input type="radio" name="notify-llm-meme-scope" id="notify-llm-meme-scope-all" value="all" checked>
+                        <span>全部助手群</span>
+                      </label>
+                      <label class="notify-llm-check-row" for="notify-llm-meme-scope-groups">
+                        <input type="radio" name="notify-llm-meme-scope" id="notify-llm-meme-scope-groups" value="groups">
+                        <span>指定助手群</span>
+                      </label>
+                      <div class="notify-llm-knowledge-scope-list" id="notify-llm-meme-scope-list" hidden></div>
+                    </fieldset>
+                    <div class="notify-llm-actions">
+                      <button type="button" class="btn-primary compact-btn" id="notify-llm-meme-save">添加梗词</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-meme-cancel" hidden>取消编辑</button>
+                      <p class="settings-help-text" id="notify-llm-meme-result" role="status" aria-live="polite"></p>
+                    </div>
+                    <small class="settings-help-text is-invalid" id="notify-llm-meme-error" role="alert" hidden></small>
+                  </div>
+                  <div class="notify-llm-meme-list" id="notify-llm-meme-list"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-meme-empty">还没有梗词条。</p>
+                </section>
               </div>
             </div>
           </section>
