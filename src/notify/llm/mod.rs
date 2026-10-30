@@ -952,6 +952,105 @@ fn card(store: &Store) -> String {
     }
 }
 
+
+/// Process-local soak counters for window summary (P0-b). Restart clears.
+///
+/// Reuses `memory.window_summary_ok` / `_failed` log names; this is only the
+/// panel/settings_view aggregate. No openid, no summary body, no api_key.
+pub(crate) mod window_summary_stats {
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) const REASONS: &[&str] = &[
+        "no_route",
+        "empty_or_rejected",
+        "store",
+        "relay",
+        "timeout",
+    ];
+
+    struct Counters {
+        ok: AtomicU64,
+        fail: AtomicU64,
+        skipped: AtomicU64,
+        by_reason: Mutex<BTreeMap<&'static str, u64>>,
+        since_boot_unix: u64,
+    }
+
+    fn counters() -> &'static Counters {
+        static C: OnceLock<Counters> = OnceLock::new();
+        C.get_or_init(|| Counters {
+            ok: AtomicU64::new(0),
+            fail: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            by_reason: Mutex::new(BTreeMap::new()),
+            since_boot_unix: crate::storage::now(),
+        })
+    }
+
+    pub(crate) fn record_ok() {
+        counters().ok.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_fail(reason: &'static str) {
+        let c = counters();
+        c.fail.fetch_add(1, Ordering::Relaxed);
+        if REASONS.contains(&reason) {
+            let mut map = c.by_reason.lock().unwrap_or_else(|e| e.into_inner());
+            *map.entry(reason).or_insert(0) += 1;
+        }
+    }
+
+    pub(crate) fn record_skipped() {
+        counters().skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read-only shape for `llm.memory_summary_stats` (full by_reason map).
+    pub(crate) fn view() -> Value {
+        let c = counters();
+        let held = c.by_reason.lock().unwrap_or_else(|e| e.into_inner());
+        let mut by_reason = serde_json::Map::new();
+        for &reason in REASONS {
+            by_reason.insert(
+                reason.to_string(),
+                json!(held.get(reason).copied().unwrap_or(0)),
+            );
+        }
+        json!({
+            "ok": c.ok.load(Ordering::Relaxed),
+            "fail": c.fail.load(Ordering::Relaxed),
+            "skipped": c.skipped.load(Ordering::Relaxed),
+            "by_reason": by_reason,
+            "since_boot_unix": c.since_boot_unix,
+        })
+    }
+
+    /// Count a skip when enabled + Group but nothing to summarize.
+    pub(crate) fn maybe_count_skip(
+        enabled: bool,
+        scope: super::memory::Scope,
+        dropping_empty: bool,
+    ) {
+        if enabled && dropping_empty && matches!(scope, super::memory::Scope::Group(_)) {
+            record_skipped();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_for_tests() {
+        let c = counters();
+        c.ok.store(0, Ordering::Relaxed);
+        c.fail.store(0, Ordering::Relaxed);
+        c.skipped.store(0, Ordering::Relaxed);
+        c.by_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
 /// Remember the turn that just reached the group, optionally sealing a window
 /// summary when the short Memory ring would drop unsealed turns.
 ///
@@ -962,10 +1061,14 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
     let cfg = job.memory_cfg.sanitized();
     let dropping =
         { memory::lock(&job.memory).preview_drop(scope, user, assistant, job.now, budgets) };
-    let want_summary = cfg.window_summary.enabled
+    let enabled = cfg.window_summary.enabled;
+    let want_summary = enabled
         && !dropping.is_empty()
         && matches!(scope, memory::Scope::Group(_));
     if !want_summary {
+        // Soak: count skip only when enabled + Group but dropping empty.
+        // Disabled path stays quiet (no counter noise).
+        window_summary_stats::maybe_count_skip(enabled, scope, dropping.is_empty());
         memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
         return;
     }
@@ -980,6 +1083,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
             reason = "no_route",
             "memory.window_summary_failed"
         );
+        window_summary_stats::record_fail("no_route");
         memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
         return;
     }
@@ -1005,6 +1109,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
                         ms = started.elapsed().as_millis() as u64,
                         "memory.window_summary_ok"
                     );
+                    window_summary_stats::record_ok();
                 }
                 Ok(None) => {
                     tracing::info!(
@@ -1012,6 +1117,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
                         reason = "empty_or_rejected",
                         "memory.window_summary_failed"
                     );
+                    window_summary_stats::record_fail("empty_or_rejected");
                 }
                 Err(_) => {
                     tracing::info!(
@@ -1019,6 +1125,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
                         reason = "store",
                         "memory.window_summary_failed"
                     );
+                    window_summary_stats::record_fail("store");
                 }
             }
         }
@@ -1028,6 +1135,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
                 reason = "relay",
                 "memory.window_summary_failed"
             );
+            window_summary_stats::record_fail("relay");
         }
         Err(_) => {
             tracing::info!(
@@ -1035,6 +1143,7 @@ async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assist
                 reason = "timeout",
                 "memory.window_summary_failed"
             );
+            window_summary_stats::record_fail("timeout");
         }
     }
     memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
@@ -1297,6 +1406,66 @@ impl std::fmt::Debug for Image {
             .field("media_type", &self.media_type)
             .field("bytes", &(self.base64.len() * 3 / 4))
             .finish()
+    }
+}
+
+
+#[cfg(test)]
+mod window_summary_stats_tests {
+    use super::memory::Scope;
+    use super::prompt;
+    use super::window_summary_stats;
+
+    #[test]
+    fn stats_increment_on_injected_ok_and_fail_and_skipped() {
+        window_summary_stats::reset_for_tests();
+        window_summary_stats::record_ok();
+        window_summary_stats::record_ok();
+        window_summary_stats::record_fail("timeout");
+        window_summary_stats::record_fail("empty_or_rejected");
+        window_summary_stats::record_fail("empty_or_rejected");
+        window_summary_stats::maybe_count_skip(true, Scope::Group(7), true);
+        window_summary_stats::maybe_count_skip(true, Scope::Group(7), false);
+        window_summary_stats::maybe_count_skip(false, Scope::Group(7), true);
+        window_summary_stats::maybe_count_skip(true, Scope::Direct, true);
+        let view = window_summary_stats::view();
+        assert_eq!(view["ok"], 2);
+        assert_eq!(view["fail"], 3);
+        assert_eq!(view["skipped"], 1);
+        assert_eq!(view["by_reason"]["timeout"], 1);
+        assert_eq!(view["by_reason"]["empty_or_rejected"], 2);
+        assert_eq!(view["by_reason"]["no_route"], 0);
+        assert_eq!(view["by_reason"]["store"], 0);
+        assert_eq!(view["by_reason"]["relay"], 0);
+        assert!(view["since_boot_unix"].as_u64().unwrap() > 0);
+        let obj = view.as_object().unwrap();
+        for key in ["ok", "fail", "skipped", "by_reason", "since_boot_unix"] {
+            assert!(obj.contains_key(key), "missing {key}");
+        }
+        assert_eq!(obj.len(), 5);
+        let text = view.to_string();
+        assert!(!text.contains("openid"));
+        assert!(!text.contains("api_key"));
+        assert!(!text.contains("这段群聊摘要"));
+    }
+
+    #[test]
+    fn window_summary_prompt_unchanged_for_soak() {
+        // D4: no soak rewrite. Snapshot the landed pack-memory prompt.
+        let messages = prompt::window_summary(&[("在播吗".into(), "在播".into())]);
+        let joined: String = messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("≤200字"), "keep short ZH budget");
+        assert!(joined.contains("不要发明细节"), "keep no-invention");
+        assert!(joined.contains("Memory ring"), "keep Memory plane");
+        assert!(!joined.to_lowercase().contains("roomlog"));
+        // Prompt may forbid mentioning openid; it must not ask to emit one.
+        assert!(!joined.contains("输出openid") && !joined.contains("填写openid"));
+        assert!(
+            !joined.contains('{'),
+            "no forced JSON shape in window_summary"
+        );
+        assert_eq!(messages[0].role, super::Role::System);
+        assert_eq!(messages[0].content, "你是群聊记忆浓缩助手。");
     }
 }
 
