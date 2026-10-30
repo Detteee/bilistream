@@ -6985,3 +6985,37 @@ html.light-theme .analytics {
     grid-template-columns: 1fr;
   }
 }
+
+/* Window-summary soak counters (D3 light; near memory knobs). */
+.notify-settings .notify-llm-memory-summary-soak {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  margin: 0;
+  padding: var(--sp-1) 0;
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+
+.notify-settings .notify-llm-memory-summary-soak-prefix {
+  font-weight: 650;
+  color: var(--text-dim, var(--muted));
+}
+
+.notify-settings .notify-llm-memory-summary-soak .cluster-badge {
+  font-size: var(--fs-xs);
+  font-weight: 650;
+}
+
+.notify-settings .notify-llm-memory-summary-soak-since {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+
+.notify-settings #notify-llm-memory-window-summary-help {
+  display: block;
+  margin: calc(var(--sp-1) * -0.25) 0 var(--sp-1);
+}

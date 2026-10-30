@@ -3076,12 +3076,20 @@
                     </div>
                     <label class="notify-llm-check-row" for="notify-llm-memory-window-summary">
                       <input type="checkbox" id="notify-llm-memory-window-summary">
-                      <span>窗口摘要（丢轮前浓缩成 Episode；默认关）</span>
+                      <span id="notify-llm-memory-window-summary-label">窗口摘要（实验性 · 默认关）— Memory ring 丢轮前浓缩成 Episode</span>
                     </label>
+                    <small class="settings-help-text" id="notify-llm-memory-window-summary-help">显式打开后才会调用摘要模型；失败只截断旧轮、不挡接话；社交 RoomLog 不做摘要。soak 期间看下方计数与情景记忆列表。</small>
+                    <div class="notify-llm-memory-summary-soak" id="notify-llm-memory-summary-soak" role="status" aria-live="polite" aria-label="窗口摘要 soak 计数">
+                      <span class="notify-llm-memory-summary-soak-prefix">摘要 soak</span>
+                      <span class="cluster-badge" id="notify-llm-memory-summary-ok" data-stat="ok">成功 0</span>
+                      <span class="cluster-badge" id="notify-llm-memory-summary-fail" data-stat="fail">失败 0</span>
+                      <span class="cluster-badge" id="notify-llm-memory-summary-skipped" data-stat="skipped">跳过 0</span>
+                      <small class="settings-help-text notify-llm-memory-summary-soak-since" id="notify-llm-memory-summary-soak-since">自进程启动起累计，重启清零</small>
+                    </div>
                     <div class="control-group">
                       <label for="notify-llm-memory-summary-provider">摘要提供商 id <span class="notify-llm-search-optional">可选</span></label>
                       <input type="text" id="notify-llm-memory-summary-provider" placeholder="空 = 跟当前接话路由" autocomplete="off" spellcheck="false">
-                      <small class="settings-help-text">摘要失败只截断，不重试、不挡回复。</small>
+                      <small class="settings-help-text">可选便宜摘要路由；空则跟当前接话。失败只截断，不重试、不挡回复。</small>
                     </div>
                     <label class="notify-llm-check-row" for="notify-llm-memory-extract">
                       <input type="checkbox" id="notify-llm-memory-extract">

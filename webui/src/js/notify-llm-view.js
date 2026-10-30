@@ -73,6 +73,23 @@ export const LLM_MEMORY_LAYER_LABELS = Object.freeze({
   profile: 'Profile',
 });
 export const LLM_MEMORY_LAYER_NOTE = '社交 RoomLog 不是短轮次；窗口摘要只接线 Memory ring。摘要失败只截断旧轮，不会让接话「接不上」。';
+/** Experimental window-summary switch copy (D3 soak; default off). */
+export const LLM_MEMORY_WINDOW_SUMMARY_LABEL = '窗口摘要（实验性 · 默认关）— Memory ring 丢轮前浓缩成 Episode';
+export const LLM_MEMORY_WINDOW_SUMMARY_HELP = '显式打开后才会调用摘要模型；失败只截断旧轮、不挡接话；社交 RoomLog 不做摘要。soak 期间看下方计数与情景记忆列表。';
+export const MEMORY_SUMMARY_REASON_KEYS = Object.freeze([
+  'no_route',
+  'empty_or_rejected',
+  'store',
+  'relay',
+  'timeout',
+]);
+export const MEMORY_SUMMARY_REASON_LABELS = Object.freeze({
+  no_route: '无路由',
+  empty_or_rejected: '空/拒',
+  store: '存储',
+  relay: '中继',
+  timeout: '超时',
+});
 export const LLM_MEMORY_DEFAULTS = Object.freeze({
   short_turns: 6,
   short_chars: 4096,
@@ -386,7 +403,14 @@ export const IDS = {
   memoryEpisodesPerGroup: 'notify-llm-memory-episodes-per-group',
   memoryEpisodesTotal: 'notify-llm-memory-episodes-total',
   memoryWindowSummary: 'notify-llm-memory-window-summary',
+  memoryWindowSummaryLabel: 'notify-llm-memory-window-summary-label',
+  memoryWindowSummaryHelp: 'notify-llm-memory-window-summary-help',
   memorySummaryProvider: 'notify-llm-memory-summary-provider',
+  memorySummarySoak: 'notify-llm-memory-summary-soak',
+  memorySummaryOk: 'notify-llm-memory-summary-ok',
+  memorySummaryFail: 'notify-llm-memory-summary-fail',
+  memorySummarySkipped: 'notify-llm-memory-summary-skipped',
+  memorySummarySoakSince: 'notify-llm-memory-summary-soak-since',
   memoryExtract: 'notify-llm-memory-extract',
   memoryExtractEveryK: 'notify-llm-memory-extract-every-k',
   memoryExtractMaxFacts: 'notify-llm-memory-extract-max-facts',
@@ -962,6 +986,7 @@ export function llmView(data) {
       memory: [],
       memoryKnobs: normalizeMemoryKnobs(null),
       memoryLayers: memoryLayerLabelsSafe(null),
+      memorySummaryStats: normalizeMemorySummaryStats(null),
       packs: [],
       packsErrors: 0,
       memberProfiles: [],
@@ -1018,6 +1043,7 @@ export function llmView(data) {
     packsErrors: normalizePacks(root.llm?.packs).errors,
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
     memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
+    memorySummaryStats: normalizeMemorySummaryStats(root.llm?.memory_summary_stats),
     assistantGroups: normalizeAssistantGroups(root.groups),
     decide: decideFromView(root),
     // 开播通知的一句话开关是普通配置字段，回读视图里没有时就落在 config 快照上。
@@ -1360,6 +1386,41 @@ export function normalizeMemoryKnobs(raw) {
       max_facts: clampInt(extractRaw.max_facts, 1, 8, d.extract.max_facts),
     },
   };
+}
+
+/** Process-local window-summary soak counters from GET llm.memory_summary_stats. */
+export function normalizeMemorySummaryStats(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const byRaw = source.by_reason && typeof source.by_reason === 'object' ? source.by_reason : {};
+  const by_reason = {};
+  for (const key of MEMORY_SUMMARY_REASON_KEYS) {
+    by_reason[key] = clampInt(byRaw[key], 0, Number.MAX_SAFE_INTEGER, 0);
+  }
+  const since = Number(source.since_boot_unix);
+  return {
+    ok: clampInt(source.ok, 0, Number.MAX_SAFE_INTEGER, 0),
+    fail: clampInt(source.fail, 0, Number.MAX_SAFE_INTEGER, 0),
+    skipped: clampInt(source.skipped, 0, Number.MAX_SAFE_INTEGER, 0),
+    by_reason,
+    since_boot_unix: Number.isFinite(since) && since > 0 ? Math.floor(since) : 0,
+  };
+}
+
+/** One-line soak totals: 摘要 soak：成功 N · 失败 M · 跳过 K */
+export function memorySummarySoakLine(stats) {
+  const s = normalizeMemorySummaryStats(stats);
+  return `摘要 soak：成功 ${s.ok} · 失败 ${s.fail} · 跳过 ${s.skipped}`;
+}
+
+/** Hover/small-print fail reasons; empty when all zero. */
+export function memorySummaryReasonTitle(stats) {
+  const s = normalizeMemorySummaryStats(stats);
+  const parts = [];
+  for (const key of MEMORY_SUMMARY_REASON_KEYS) {
+    const n = s.by_reason[key];
+    if (n > 0) parts.push(`${MEMORY_SUMMARY_REASON_LABELS[key] || key} ${n}`);
+  }
+  return parts.length ? `失败明细：${parts.join(' · ')}` : '';
 }
 
 export function memoryLayersLegend(layers) {
