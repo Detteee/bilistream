@@ -35,6 +35,15 @@ const CAPTION_PIN_LIMIT: usize = 2;
 const STATIC_LIMIT: usize = 2;
 const STATIC_CHARS: usize = 240;
 
+/// MATCH budget: at most this many terms, this many term chars in total.
+const QUERY_TERMS: usize = 8;
+const QUERY_CHARS: usize = 64;
+/// What a question puts after the thing it asks about (「OTBN是指」「X是什么意思」).
+/// No entry is a suffix of another, so stripping is order-independent.
+const QUESTION_TAILS: &[&str] = &[
+    "是", "是指", "什么", "啥", "谁", "意思", "的", "吗", "呢", "啊", "呀", "吧", "嘛",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Scope {
@@ -221,28 +230,69 @@ fn extension_ok(filename: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".txt")
 }
 
-/// Escape a user query for FTS5 MATCH. Trigram wants a substring; wrap it
-/// in double quotes so hyphens and spaces are not parsed as FTS operators.
+/// Build an FTS5 MATCH from a chat line: `"t1" OR "t2" …`.
+///
+/// A chat line is a question, not a phrase from the document: quoting it whole
+/// (「oreapo是啥」) matches nothing. Each term is quoted on its own so hyphens
+/// and FTS keywords stay literal.
 pub(crate) fn fts_query(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| match c {
-            '"' | '*' | '(' | ')' | '{' | '}' | '[' | ']' | ':' | '^' => ' ',
-            other => other,
-        })
-        .collect();
-    let flat: String = cleaned
-        .split_whitespace()
-        .take(8)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect();
-    if flat.is_empty() {
-        return String::new();
+    let mut terms: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    for term in match_terms(raw) {
+        if terms.len() >= QUERY_TERMS {
+            break;
+        }
+        let len = term.chars().count();
+        if chars + len > QUERY_CHARS || terms.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
+            continue;
+        }
+        chars += len;
+        terms.push(term);
     }
-    format!("\"{flat}\"")
+    terms
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+/// Terms a trigram index can match, in line order.
+///
+/// Splits on anything that is not a letter, digit, `-` or `_`, and where Latin
+/// meets CJK (`hinano的CP是谁` → `hinano` · `的` · `CP` · `是谁`). Question tails
+/// come off the end of a run; whatever is shorter than a trigram is dropped,
+/// since it can never match.
+fn match_terms(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut run_cjk = false;
+    for c in raw.chars() {
+        let joiner = c == '-' || c == '_';
+        if !(c.is_alphanumeric() || joiner) {
+            push_term(&mut out, &mut run);
+            continue;
+        }
+        let cjk = if joiner { run_cjk } else { is_cjk(c) };
+        if cjk != run_cjk {
+            push_term(&mut out, &mut run);
+        }
+        run_cjk = cjk;
+        run.push(c);
+    }
+    push_term(&mut out, &mut run);
+    out
+}
+
+fn push_term(out: &mut Vec<String>, run: &mut String) {
+    let mut term = run.as_str();
+    while let Some(rest) = QUESTION_TAILS.iter().find_map(|t| term.strip_suffix(t)) {
+        term = rest;
+    }
+    let term = term.trim_matches(|c| c == '-' || c == '_');
+    if term.chars().count() >= 3 {
+        out.push(term.to_string());
+    }
+    run.clear();
 }
 
 pub fn upload(
@@ -774,10 +824,20 @@ fn pin_from_docs(
     out
 }
 
+/// Han, kana and hangul letters: the scripts written without spaces between
+/// words. Letters only (not ・ or ゛), so this never widens `is_alphanumeric`.
 fn is_cjk(c: char) -> bool {
     matches!(
         c,
-        '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}'
+        '\u{4e00}'..='\u{9fff}'
+            | '\u{3400}'..='\u{4dbf}'
+            | '\u{f900}'..='\u{faff}'
+            | '\u{3005}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{309d}'..='\u{309f}'
+            | '\u{30a1}'..='\u{30fa}'
+            | '\u{30fc}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7a3}'
     )
 }
 
@@ -808,6 +868,8 @@ pub fn render_tool_hits(hits: &[String]) -> String {
     out
 }
 
+/// Best-ranked visible chunks, ≤[`FTS_LIMIT`]. The query ORs its terms, so the
+/// bm25 order is what decides which chunks make the cut.
 fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<FtsHit>, Error> {
     let match_q = fts_query(query);
     if match_q.is_empty() {
@@ -820,6 +882,7 @@ fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<F
              FROM chunks_fts
              JOIN docs ON docs.id = chunks_fts.doc_id
              WHERE chunks_fts MATCH ?1
+             ORDER BY chunks_fts.rank
              LIMIT 16",
         )
         .map_err(Error::Db)?;
@@ -962,6 +1025,91 @@ mod tests {
         assert!(q.contains("world"));
         assert_eq!(fts_query("知识库"), "\"知识库\"");
         assert_eq!(fts_query("global-kb-marker"), "\"global-kb-marker\"");
+        // FTS keywords are quoted like any other term, never operators.
+        assert_eq!(fts_query("NOT NEAR"), "\"NOT\" OR \"NEAR\"");
+    }
+
+    #[test]
+    fn fts_query_cuts_question_lines_into_terms() {
+        // The 2026-10-31 quiz lines: each used to be one phrase with 0 hits.
+        assert_eq!(fts_query("oreapo是啥"), "\"oreapo\"");
+        assert_eq!(fts_query("OTBN 是指？"), "\"OTBN\"");
+        assert_eq!(fts_query("那 はなばな 是指？"), "\"はなばな\"");
+        assert_eq!(fts_query("hinano的CP是谁"), "\"hinano\"");
+        assert_eq!(fts_query("橘ひなの是什么意思"), "\"橘ひなの\"");
+        assert_eq!(fts_query("OreApo和OTBN"), "\"OreApo\" OR \"OTBN\"");
+        // Case-folded duplicates collapse; trigram matching ignores case anyway.
+        assert_eq!(fts_query("oreapo OreApo 是啥"), "\"oreapo\"");
+        // Nothing a trigram could match → empty, which search_fts skips.
+        assert_eq!(fts_query("是啥？？"), "");
+        assert_eq!(fts_query("CP吗"), "");
+        assert_eq!(fts_query(""), "");
+    }
+
+    #[test]
+    fn fts_query_keeps_its_budget() {
+        let many = "aaa bbb ccc ddd eee fff ggg hhh iii jjj";
+        assert_eq!(fts_query(many).matches(" OR ").count(), QUERY_TERMS - 1);
+        // One overlong run is skipped, not allowed to crowd out the real term.
+        let long = format!("{} oreapo", "x".repeat(QUERY_CHARS + 1));
+        assert_eq!(fts_query(&long), "\"oreapo\"");
+    }
+
+    #[test]
+    fn question_lines_reach_the_uploaded_doc() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        upload(
+            store,
+            "vspo-relationships.md",
+            "VSPO! relationships pack",
+            "- \"OreApo\" (おれあぽ) - Hinano and Kamito.\n\
+             - \"OTBN\" - Uruha, Tachibana Hinano and Yakumo Beni.\n\
+             - \"Hanabana\" (はなばな) - Hinano and Hanabusa Lisa."
+                .as_bytes(),
+            Scope::all(),
+        )
+        .unwrap();
+        for line in ["oreapo是啥", "OTBN 是指？", "那 はなばな 是指？"] {
+            let hits = retrieve(store, line, Some(1), Vec::new(), &[], &[]);
+            assert!(
+                hits.iter().any(|h| h.contains("Hinano")),
+                "{line}: {hits:?}"
+            );
+            assert!(
+                !tool_search(store, line, Some(1)).unwrap().is_empty(),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn or_terms_rank_the_specific_chunk_first() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        // Three docs that only share the common term, uploaded first so they
+        // win on rowid order; the one that answers the question comes last.
+        for n in 0..3 {
+            let body = format!("Hinano streamed Apex ranked, part {n}.");
+            upload(
+                store,
+                &format!("filler{n}.md"),
+                "",
+                body.as_bytes(),
+                Scope::all(),
+            )
+            .unwrap();
+        }
+        upload(
+            store,
+            "duo.md",
+            "",
+            "OreApo is Hinano and Kamito. OreApo celebrated its anniversary.".as_bytes(),
+            Scope::all(),
+        )
+        .unwrap();
+        let hits = search_fts(store, "hinano和oreapo", None).unwrap();
+        assert!(hits[0].line.contains("Kamito"), "{hits:?}");
     }
 
     #[test]
