@@ -108,12 +108,35 @@ pub(crate) fn priced(permille: u16, bare_picture: bool) -> u16 {
 /// Whether the message is about streams without naming the bot. Only the words
 /// the operator listed count: guessing by topic would fire on every sentence
 /// that happens to contain 「播」.
-fn asks_about_stream(content: &str, keywords: &[String]) -> bool {
+pub(crate) fn asks_about_stream(content: &str, keywords: &[String]) -> bool {
     let squeezed = squeeze(content);
     keywords.iter().any(|keyword| {
         let keyword = squeeze(keyword);
         !keyword.is_empty() && squeezed.contains(&keyword)
     })
+}
+
+/// Cheap evidence for sampling, rather than a verdict that the bot should answer.
+pub(crate) fn reads_as_question(text: &str) -> bool {
+    let text = text.trim();
+    text.ends_with(['?', '？', '吗', '么'])
+        || [
+            "怎么",
+            "为什么",
+            "几点",
+            "谁",
+            "什么时候",
+            "是不是",
+            "有没有",
+            "哪里",
+            "哪个",
+            "哪儿",
+            "哪天",
+            "多少",
+            "啥",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 /// Lower-case, whitespace-free text: the same shape [`calls_bot`] compares in,

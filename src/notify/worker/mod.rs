@@ -88,9 +88,7 @@ const GROUP_QUERY_PER_HOUR: u32 = 20;
 /// The assistant's own @ budget. Same floor as 查询 and the same hourly cap:
 /// a group that talks a lot must not spend more than it would on queries.
 const LLM_AT_MIN_SECS: u64 = 3;
-/// Two judgements of the same group within five seconds is one conversation,
-/// not two questions: the second would only spend quota. The burst ceiling
-/// itself belongs to [`ParticipationBook`], which knows what was actually sent.
+/// Two judgements of the same group within five seconds share one conversation.
 const JUDGE_MIN_SECS: u64 = 5;
 const LLM_AT_PER_HOUR: u32 = 20;
 /// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
@@ -98,11 +96,8 @@ const LLM_AT_PER_HOUR: u32 = 20;
 /// there is only one of them, so the hourly cap is the real guard.
 const LLM_DIRECT_MIN_SECS: u64 = 5;
 const LLM_DIRECT_PER_HOUR: u32 = 60;
-/// Unasked replies (the bot's name came up, or someone quoted it): one per 45 s
-/// and at most 10 an hour per group. Deliberately the tightest of the three —
-/// a group that did not address the bot hears from it at most once a minute.
-const LLM_AUTO_MIN_SECS: u64 = 45;
-const LLM_AUTO_PER_HOUR: u32 = 10;
+/// Commit-on-send floor. The book applies the preset's cold-line gap and caps.
+const LLM_AUTO_FLOOR_SECS: u64 = 3;
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -392,6 +387,8 @@ pub struct Worker {
     llm_decide_key: zeroize::Zeroizing<String>,
     /// How many lines this group has asked the judge about, per hour.
     judge_calls: HashMap<String, budget::Budget>,
+    #[cfg(test)]
+    sample_roll: Option<f32>,
     /// Go-live captions already rendered or in flight, keyed by episode: the
     /// private notice and the group fan-out share one line, not two calls.
     captions: Arc<caption::Captions>,
@@ -401,7 +398,7 @@ pub struct Worker {
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
     /// Every social fact about a group: transcript, attention, fatigue, mute,
-    /// sticker streak, unasked streak, density and judged burst. Held only for
+    /// sticker streak, unasked streak, heard rate and talk budget. Held only for
     /// short synchronous blocks, never across an await.
     pub(super) participation: std::sync::Arc<std::sync::Mutex<participation::ParticipationBook>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without

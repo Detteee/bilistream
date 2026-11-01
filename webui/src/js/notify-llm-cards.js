@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -689,6 +689,16 @@ function updateWakeKeywordCount(els) {
   els.wakeKeywordCount.dataset.tone = over ? 'warn' : '';
 }
 
+function renderTalkInto(els, talk, disabled) {
+  const selected = normalizeTalk(talk);
+  for (const [value, radio] of [['quiet', els.talkQuiet], ['normal', els.talkNormal], ['chatty', els.talkChatty]]) {
+    if (!radio) continue;
+    radio.checked = value === selected;
+    radio.disabled = disabled;
+  }
+  setText(els.talkBudget, talkBudgetLine(selected));
+}
+
 function renderWakeInto(doc, els, wake, disabled = false) {
   if (!els?.wakeName) return;
   const value = normalizeWake(wake);
@@ -994,6 +1004,12 @@ function renderParticipationInto(doc, els, participation, options = {}) {
         mark.className = 'cluster-badge notify-llm-decision-inflight';
         mark.textContent = '生成中续话';
         row.append(mark);
+      }
+      if (Number.isInteger(strip.sampled_permille)) {
+        const sampling = doc.createElement('span');
+        sampling.className = 'notify-llm-decision-probability';
+        sampling.textContent = `抽样 p=${(strip.sampled_permille / 1000).toFixed(2)}`;
+        row.append(sampling);
       }
       if (Number.isInteger(strip.probability)) {
         const probability = doc.createElement('span');
@@ -2377,6 +2393,8 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderMemesInto(doc, els, current, { disabled: disabled, editingId: options.memeEditId });
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
+  renderTalkInto(els, current?.talk, disabled);
+  setText(els.postBotNote, `机器人发言或开播通知后，${current?.postBotJudgeSecs ?? POST_BOT_JUDGE_SECS_DEFAULT} 秒内的下一句都交给 Jev；仍受话量额度限制，群友引用别人时照样按他们之间的对话理解。`);
   renderMemoryKnobsInto(doc, els, current, { disabled: disabled });
   renderMemoryInto(doc, els, current?.memory || [], disabled);
   renderParticipationInto(doc, els, current?.participation, { disabled, handlers });

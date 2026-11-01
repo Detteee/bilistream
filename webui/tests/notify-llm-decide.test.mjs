@@ -467,8 +467,8 @@ test('接话判定在判定页签内，id、默认值与关键文案齐全', asy
   }
 
   assert.match(html, /<span>接话判定<\/span>/);
-  assert.match(html, /用判定模型决定要不要接话/);
-  assert.match(html, /关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。/);
+  assert.match(html, /用 Jev 判断要不要接话/);
+  assert.match(html, /先判断这句话在对谁说/);
   assert.match(html, /把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。/);
   assert.match(html, /每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。/);
   assert.match(html, /placeholder="https:\/\/api\.example\.com\/v1"/);

@@ -13,6 +13,12 @@ const {
   groupReasonsByLayer,
   decisionStripRow,
   normalizeParticipation,
+  normalizeTalk,
+  talkBudgetLine,
+  TALK_PRESETS,
+  llmPatch,
+  llmPatchMatches,
+  llmView,
 } = await import('../src/js/notify-llm-view.js');
 
 const CATALOG = [
@@ -22,9 +28,8 @@ const CATALOG = [
   { reason: 'stop_phrase', reason_zh: '停止词', layer: 'hard' },
   { reason: 'wake_miss', reason_zh: '未命中唤醒', layer: 'wake' },
   { reason: 'sticker_streak', reason_zh: '连续表情跳过', layer: 'wake' },
-  { reason: 'attention_low', reason_zh: '注意力不足', layer: 'wake' },
-  { reason: 'density', reason_zh: '回复密度已满', layer: 'rate' },
-  { reason: 'judged_burst', reason_zh: '判定连发上限', layer: 'rate' },
+  { reason: 'sampled_out', reason_zh: '本句未被抽中', layer: 'wake' },
+  { reason: 'budget', reason_zh: '话量限制', layer: 'rate' },
   { reason: 'budget_soon', reason_zh: '过于频繁', layer: 'rate' },
   { reason: 'budget_hourly', reason_zh: '额度已用完', layer: 'rate' },
   { reason: 'judge_off', reason_zh: '判定未启用', layer: 'jev' },
@@ -52,13 +57,16 @@ test('legacy reason aliases resolve to current ids', () => {
   assert.equal(resolveParticipationReasonId('disabled'), 'auto_off');
   assert.equal(resolveParticipationReasonId('already_answered'), 'already_asked');
   assert.equal(resolveParticipationReasonId('judge_error'), 'judge_fail');
-  assert.equal(resolveParticipationReasonId('burst'), 'judged_burst');
+  assert.equal(resolveParticipationReasonId('burst'), 'budget');
+  assert.equal(resolveParticipationReasonId('density'), 'budget');
+  assert.equal(resolveParticipationReasonId('judged_burst'), 'budget');
   assert.equal(resolveParticipationReasonId('sticker'), 'sticker_streak');
-  assert.equal(resolveParticipationReasonId('low_attention'), 'attention_low');
+  assert.equal(resolveParticipationReasonId('low_attention'), 'sampled_out');
+  assert.equal(resolveParticipationReasonId('attention_low'), 'sampled_out');
   assert.equal(resolveParticipationReasonId('budget_hourly'), 'budget_hourly');
   assert.deepEqual(
     Object.keys(PARTICIPATION_REASON_ALIASES).sort(),
-    ['already_answered', 'burst', 'disabled', 'judge_error', 'low_attention', 'sticker'],
+    ['already_answered', 'attention_low', 'burst', 'density', 'disabled', 'judge_error', 'judged_burst', 'low_attention', 'sticker'],
   );
 });
 
@@ -169,4 +177,32 @@ test('normalizeParticipation folds catalog + strip fields', () => {
   assert.equal(view.decisions[0].layer_label, '硬过滤');
   assert.equal(view.decisions[1].pending, true);
   assert.equal(view.decisions[1].why, '…');
+});
+
+
+test('talk presets survive view, patch and save readback with old-config defaults', () => {
+  for (const [talk, budget] of Object.entries(TALK_PRESETS)) {
+    const view = llmView({ config: { llm: { talk } } });
+    assert.equal(view.talk, talk);
+    const patch = llmPatch({ talk: view.talk });
+    assert.equal(patch.talk, talk);
+    assert.equal(llmPatchMatches(patch, { ...patch, talk }), true);
+    assert.match(talkBudgetLine(talk), new RegExp(`最多 ${budget.per5min} 句`));
+    assert.match(talkBudgetLine(talk), new RegExp(`隔 ${budget.minGap} 秒`));
+    assert.match(talkBudgetLine(talk), new RegExp(`每小时最多 ${budget.perHour} 句`));
+  }
+  for (const value of [null, undefined, 'loud', {}]) assert.equal(normalizeTalk(value), 'normal');
+  assert.equal(llmView({ config: { llm: {} } }).talk, 'normal');
+  const patch = llmPatch({ talk: 'quiet' });
+  assert.equal(llmPatchMatches(patch, { ...patch, talk: 'normal' }), false);
+});
+
+test('sampled-out decisions retain p separately from the judge probability', () => {
+  const view = normalizeParticipation({ decisions: [{ local_id: 1, sampled_permille: 80, outcome: 'sampled_out' }] });
+  assert.equal(view.decisions[0].sampled_permille, 80);
+  assert.equal(view.decisions[0].probability, null);
+  const approved = decisionStripRow({ sampled_permille: 600, probability: 850, judged: true, outcome: 'sent' });
+  assert.equal(approved.sampled_permille, 600);
+  assert.equal(approved.probability, 850);
+  assert.equal(decisionStripRow({}).sampled_permille, null);
 });

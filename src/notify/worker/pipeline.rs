@@ -35,9 +35,8 @@ pub(crate) enum Reason {
     Muted,
     StopPhrase,
     StickerStreak,
-    AttentionLow,
-    Density,
-    JudgedBurst,
+    SampledOut,
+    Budget,
     AutoOff,
     WakeMiss,
     JudgeOff,
@@ -73,9 +72,8 @@ impl Reason {
             Self::Muted => "muted",
             Self::StopPhrase => "stop_phrase",
             Self::StickerStreak => "sticker_streak",
-            Self::AttentionLow => "attention_low",
-            Self::Density => "density",
-            Self::JudgedBurst => "judged_burst",
+            Self::SampledOut => "sampled_out",
+            Self::Budget => "budget",
             Self::AutoOff => "auto_off",
             Self::WakeMiss => "wake_miss",
             Self::JudgeOff => "judge_off",
@@ -111,9 +109,8 @@ impl Reason {
             Self::Muted => "静音中",
             Self::StopPhrase => "停止词",
             Self::StickerStreak => "连续表情跳过",
-            Self::AttentionLow => "注意力不足",
-            Self::Density => "回复密度已满",
-            Self::JudgedBurst => "判定连发上限",
+            Self::SampledOut => "本句未被抽中",
+            Self::Budget => "话量限制",
             Self::AutoOff => "自动接话关闭",
             Self::WakeMiss => "未命中唤醒",
             Self::JudgeOff => "判定未启用",
@@ -149,15 +146,13 @@ impl Reason {
             Self::Muted | Self::StopPhrase | Self::AutoOff | Self::OtherBot => Layer::Hard,
             Self::WakeMiss
             | Self::StickerStreak
-            | Self::AttentionLow
+            | Self::SampledOut
             | Self::PostBotArmed
             | Self::PostBotExpired
             | Self::InflightCoalesce
             | Self::InflightSupersede
             | Self::InflightExpired => Layer::Wake,
-            Self::Density | Self::JudgedBurst | Self::BudgetSoon | Self::BudgetHourly => {
-                Layer::Rate
-            }
+            Self::Budget | Self::BudgetSoon | Self::BudgetHourly => Layer::Rate,
             Self::JudgeOff
             | Self::JudgeShort
             | Self::JudgeSoon
@@ -184,9 +179,8 @@ impl Reason {
             "muted" => Self::Muted,
             "stop_phrase" => Self::StopPhrase,
             "sticker_streak" | "sticker" => Self::StickerStreak,
-            "attention_low" | "low_attention" => Self::AttentionLow,
-            "density" => Self::Density,
-            "judged_burst" | "burst" => Self::JudgedBurst,
+            "sampled_out" | "attention_low" | "low_attention" => Self::SampledOut,
+            "budget" | "density" | "judged_burst" | "burst" => Self::Budget,
             "auto_off" | "disabled" => Self::AutoOff,
             "wake_miss" => Self::WakeMiss,
             "judge_off" => Self::JudgeOff,
@@ -229,13 +223,12 @@ pub(crate) fn reason_catalog() -> &'static [Reason] {
     Reason::all()
 }
 
-const ALL_REASONS: [Reason; 33] = [
+const ALL_REASONS: [Reason; 32] = [
     Reason::Muted,
     Reason::StopPhrase,
     Reason::StickerStreak,
-    Reason::AttentionLow,
-    Reason::Density,
-    Reason::JudgedBurst,
+    Reason::SampledOut,
+    Reason::Budget,
     Reason::AutoOff,
     Reason::WakeMiss,
     Reason::JudgeOff,
@@ -268,9 +261,9 @@ const ALL_REASONS: [Reason; 33] = [
 /// Which hourly bucket a door spends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BudgetBucket {
-    /// `@` / ReplyToBot / Continue — answered-reply budget.
+    /// `@` / ReplyToBot — addressed-reply budget.
     At,
-    /// NameHit / Topic / Chance / Judged — automatic budget.
+    /// Every unaddressed reply, including Continue — automatic budget.
     Auto,
 }
 
@@ -278,10 +271,9 @@ pub(crate) enum BudgetBucket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DoorPolicy {
     pub(crate) needs_auto: bool,
-    pub(crate) bypass_attention: bool,
     pub(crate) budget: BudgetBucket,
-    /// Counts toward density + the unasked streak (prompt `unasked` matches).
-    pub(crate) counts_density: bool,
+    /// Every unaddressed send spends the shared speaking budget.
+    pub(crate) spends_talk: bool,
 }
 
 impl DoorPolicy {
@@ -289,27 +281,17 @@ impl DoorPolicy {
         match trigger {
             Trigger::Mention | Trigger::ReplyToBot => Self {
                 needs_auto: false,
-                bypass_attention: true,
                 budget: BudgetBucket::At,
-                counts_density: false,
+                spends_talk: false,
             },
-            Trigger::NameHit => Self {
+            Trigger::NameHit
+            | Trigger::Continue
+            | Trigger::TopicHit
+            | Trigger::Chance
+            | Trigger::Judged => Self {
                 needs_auto: true,
-                bypass_attention: true,
                 budget: BudgetBucket::Auto,
-                counts_density: false,
-            },
-            Trigger::Continue => Self {
-                needs_auto: true,
-                bypass_attention: true,
-                budget: BudgetBucket::At,
-                counts_density: true,
-            },
-            Trigger::TopicHit | Trigger::Chance | Trigger::Judged => Self {
-                needs_auto: true,
-                bypass_attention: false,
-                budget: BudgetBucket::Auto,
-                counts_density: true,
+                spends_talk: true,
             },
         }
     }
@@ -378,18 +360,27 @@ mod tests {
             Some(Reason::AlreadyAsked)
         );
         assert_eq!(Reason::from_id("judge_error"), Some(Reason::JudgeFail));
-        assert_eq!(Reason::from_id("burst"), Some(Reason::JudgedBurst));
+        assert_eq!(Reason::from_id("burst"), Some(Reason::Budget));
+        assert_eq!(Reason::from_id("density"), Some(Reason::Budget));
+        assert_eq!(Reason::from_id("judged_burst"), Some(Reason::Budget));
         assert_eq!(Reason::from_id("sticker"), Some(Reason::StickerStreak));
-        assert_eq!(Reason::from_id("low_attention"), Some(Reason::AttentionLow));
+        assert_eq!(Reason::from_id("low_attention"), Some(Reason::SampledOut));
     }
 
     #[test]
-    fn name_hit_needs_auto_and_skips_density() {
-        let door = DoorPolicy::for_trigger(Trigger::NameHit);
-        assert!(door.needs_auto);
-        assert!(door.bypass_attention);
-        assert!(!door.counts_density);
-        assert_eq!(door.budget, BudgetBucket::Auto);
+    fn every_unaddressed_door_spends_talk() {
+        for trigger in [
+            Trigger::NameHit,
+            Trigger::Continue,
+            Trigger::TopicHit,
+            Trigger::Chance,
+            Trigger::Judged,
+        ] {
+            let door = DoorPolicy::for_trigger(trigger);
+            assert!(door.needs_auto);
+            assert!(door.spends_talk);
+            assert_eq!(door.budget, BudgetBucket::Auto);
+        }
     }
 
     #[test]
@@ -397,7 +388,7 @@ mod tests {
         for trigger in [Trigger::Mention, Trigger::ReplyToBot] {
             let door = DoorPolicy::for_trigger(trigger);
             assert!(!door.needs_auto);
-            assert!(!door.counts_density);
+            assert!(!door.spends_talk);
             assert_eq!(door.budget, BudgetBucket::At);
         }
     }

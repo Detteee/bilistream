@@ -320,6 +320,8 @@ impl Worker {
             llm_search_keys: std::collections::BTreeMap::new(),
             llm_decide_key: zeroize::Zeroizing::new(String::new()),
             judge_calls: HashMap::new(),
+            #[cfg(test)]
+            sample_roll: None,
             llm_memory: std::sync::Arc::new(std::sync::Mutex::new(
                 super::super::llm::memory::Memory::new(),
             )),

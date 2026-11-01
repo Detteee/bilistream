@@ -3,18 +3,20 @@
 //!
 //! One [`ParticipationBook`] owns every social fact about a group: the recent
 //! transcript, attention and fatigue, the mute a stop request opens, the
-//! sticker streak, the "already answered unasked" streak and the replies that
-//! really reached the group. The worker keeps only the pure rate limits.
+//! sticker streak, sampling rate and the replies that really reached the group.
+//! The worker keeps only the pure rate limits.
 //!
 //! The distinction this module exists for is the one the old worker missed: a
 //! decision is not a send. [`ParticipationBook::plan`] says whether a line may
 //! be considered, [`ParticipationBook::can_answer_judged`] re-checks the
 //! ceiling when the judge comes back, and only
-//! [`ParticipationBook::note_sent`] — called after a real send — moves density,
-//! the judged window, the streak or the bot's own transcript line.
+//! [`ParticipationBook::note_sent`] — called after a real send — spends the talk
+//! budget, moves the streak or appends the bot's own transcript line.
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::notify::config::Talk;
+use crate::notify::llm::decide::Hints;
 use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, TranscriptBudget};
 use crate::notify::llm::Trigger;
 
@@ -31,19 +33,10 @@ pub(super) const ATTENTION_BASELINE: f32 = 0.15;
 pub(super) const ATTENTION_HALF_LIFE_SECS: f32 = 240.0;
 /// Fatigue halves every five minutes.
 pub(super) const FATIGUE_HALF_LIFE_SECS: f32 = 300.0;
-/// An unaddressed line may reach the judge only above this attention.
-pub(super) const ATTENTION_MIN: f32 = 0.28;
-/// …and only below this fatigue.
-pub(super) const FATIGUE_MAX: f32 = 0.60;
-/// How far back the "the group already heard enough" window looks.
-const DENSITY_WINDOW_SECS: u64 = 300;
-/// Replies inside [`DENSITY_WINDOW_SECS`] that close the automatic door.
-const DENSITY_MAX: usize = 3;
-
-/// The window that caps judged replies in a row.
-pub(super) const JUDGED_WINDOW_SECS: u64 = 300;
-/// At most this many judged replies inside the window.
-pub(super) const JUDGED_MAX: usize = 2;
+const TALK_WINDOW_SECS: u64 = 300;
+const HOUR_SECS: u64 = 3600;
+const HEARD_WINDOW_SECS: u64 = 600;
+const HEARD_CAP: usize = 600;
 /// How many recent decisions the panel can see.
 pub(crate) const DECISION_RING: usize = 20;
 /// Default TTL for post-bot force-Jev arm (seconds). Aligns peer immersive/GCP.
@@ -144,22 +137,63 @@ pub(super) struct Answer {
 }
 
 /// Why a line is not answered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Ignore {
     /// The automatic door is off (or no line was recorded at all).
     Disabled,
     /// The group is muted until the given second.
     Muted(u64),
-    /// Not enough attention, or too much fatigue.
-    LowAttention,
+    /// This ordinary line did not pass sampling.
+    Sampled(f32),
     /// The judge is off and no cheap door opened.
     JudgeOff,
     /// The sticker streak is already being answered.
     Sticker,
-    /// The group has already heard enough from us in the last five minutes.
-    Density,
-    /// The judge already said yes twice in a row.
-    Burst,
+    /// The speaking cap or the cold-line gap has been reached.
+    Budget,
+}
+
+/// Inputs to one participation decision. Wake switches only select no-Jev doors.
+pub(super) struct Gate {
+    pub(super) auto: bool,
+    pub(super) judge_ready: bool,
+    pub(super) post_bot_ttl: u64,
+    pub(super) talk: Talk,
+    pub(super) target: u32,
+    pub(super) hints: Hints,
+    pub(super) roll: f32,
+}
+
+#[cfg(test)]
+impl Gate {
+    pub(super) fn test(auto: bool, judge_ready: bool, post_bot_ttl: u64) -> Self {
+        Self {
+            auto,
+            judge_ready,
+            post_bot_ttl,
+            talk: Talk::Normal,
+            target: 60,
+            hints: Hints::default(),
+            roll: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pull {
+    Plain,
+    Lifted,
+    Certain,
+}
+
+fn sample(pull: Pull, rate: usize, fatigue: f32, talk: Talk, target: u32) -> f32 {
+    let base = (talk.budget().share * target as f32 / rate.max(30) as f32).clamp(0.03, 0.5)
+        * (1.0 - fatigue.clamp(0.0, 1.0) / 2.0);
+    match pull {
+        Pull::Certain => 1.0,
+        Pull::Lifted => base.max(0.6),
+        Pull::Plain => base,
+    }
 }
 
 /// What the worker should do with an unaddressed line.
@@ -181,7 +215,10 @@ pub(super) struct JudgeSnapshot {
     pub(super) attention: f32,
     pub(super) fatigue: f32,
     pub(super) unasked_streak: u32,
-    pub(super) burst: u32,
+    pub(super) budget_left: u32,
+    pub(super) recent_share: f32,
+    pub(super) sampled_p: f32,
+    pub(super) hints: Hints,
 }
 
 /// Attention and fatigue in one value, because they always move together: a
@@ -223,11 +260,6 @@ impl Attention {
         self.level = (self.level - ATTENTION_PAY).max(ATTENTION_BASELINE);
         self.fatigue = (self.fatigue + FATIGUE_PAY).min(1.0);
     }
-
-    /// May an unaddressed line reach the judge?
-    fn open(self) -> bool {
-        self.level >= ATTENTION_MIN && self.fatigue < FATIGUE_MAX
-    }
 }
 
 /// Everything the book knows about one group.
@@ -250,6 +282,7 @@ pub(crate) struct Decision {
     pub(crate) trigger: Option<Trigger>,
     pub(crate) judged: bool,
     pub(crate) probability: Option<u32>,
+    pub(crate) sampled_permille: Option<u32>,
     pub(crate) intent: Option<String>,
     pub(crate) outcome: DecisionOutcome,
     /// True when this row is the post-bot armed next (Jev force / decline flag).
@@ -352,8 +385,8 @@ pub(super) struct GroupState {
     sticker_streak: u32,
     unasked_streak: u32,
     last_reply_at: Option<u64>,
-    density: VecDeque<u64>,
-    judged: VecDeque<u64>,
+    spoken: VecDeque<u64>,
+    heard: VecDeque<u64>,
     metrics: GroupMetrics,
     /// After a successful outbound, the next Hard-pass inbound must Jev.
     post_bot_next: bool,
@@ -375,8 +408,8 @@ impl GroupState {
             sticker_streak: 0,
             unasked_streak: 0,
             last_reply_at: None,
-            density: VecDeque::new(),
-            judged: VecDeque::new(),
+            spoken: VecDeque::new(),
+            heard: VecDeque::new(),
             metrics: GroupMetrics::default(),
             post_bot_next: false,
             post_bot_armed_at: 0,
@@ -432,6 +465,11 @@ impl ParticipationBook {
         let inserted = state.log.push(line);
         if inserted {
             state.metrics.messages = state.metrics.messages.saturating_add(1);
+            prune(&mut state.heard, now, HEARD_WINDOW_SECS);
+            state.heard.push_back(now);
+            while state.heard.len() > HEARD_CAP {
+                state.heard.pop_front();
+            }
         }
         if inserted && !already_muted {
             if sticker {
@@ -474,7 +512,7 @@ impl ParticipationBook {
 
     /// The bot posted an automated go-live notice. It enters the transcript
     /// (so memory recall and the judge can see what the group was told) but it
-    /// is not a reply: no density, no attention, no judged count, no streak.
+    /// is not a reply and spends no talk budget.
     pub(super) fn note_notice(
         &mut self,
         group: &str,
@@ -503,22 +541,10 @@ impl ParticipationBook {
 
     /// Decide what an already-recorded line may do next.
     ///
-    /// `post_bot_ttl` is the armed-window length (already clamped by the
-    /// caller). When `post_bot_next` is set and not expired, Continue / NameHit
-    /// / Topic / Chance cannot direct-Answer, and Rate cannot sole-Silent
-    /// (density / attention_low / judged_burst); the line must AskJudge.
-    /// Mention / ReplyToBot still Answer and consume the arm (D3). Muted
-    /// inbounds never reach here with a consume — `entry` stops first (R10).
-    pub(super) fn plan(
-        &mut self,
-        group: &str,
-        now: u64,
-        signal: Signal,
-        auto: bool,
-        judge_ready: bool,
-        post_bot_ttl: u64,
-    ) -> Plan {
-        let post_bot_ttl = clamp_post_bot_judge_secs(post_bot_ttl);
+    /// Addressed lines answer directly. With Jev ready, every other door feeds
+    /// sampling; the talk budget is checked before a paid judgement.
+    pub(super) fn plan(&mut self, group: &str, now: u64, signal: Signal, gate: Gate) -> Plan {
+        let post_bot_ttl = clamp_post_bot_judge_secs(gate.post_bot_ttl);
         let state = self
             .groups
             .entry(group.to_string())
@@ -549,7 +575,7 @@ impl ParticipationBook {
         }
         // NameHit / Topic / Chance / Continue / Judged need 自动接话.
         // auto_off: do not burn Jev; do not consume the arm (R13).
-        if !auto {
+        if !gate.auto {
             return Plan::Ignore(Ignore::Disabled);
         }
         // Force Jev: post_bot arm OR one-shot drain flag (D3 / Q3 — same
@@ -558,57 +584,57 @@ impl ParticipationBook {
         if state.force_jev_once {
             state.force_jev_once = false;
         }
-        if force_jev {
-            // No Continue/NameHit/Topic/Chance Answer; Rate cannot sole-Silent.
-            // post_bot arm stays until Jev completes (caller consume).
-            if judge_ready {
-                return Plan::AskJudge(snapshot(state, now));
-            }
+        let continuing = continue_ready(state, now, line, signal);
+        let warm = force_jev || gate.hints.named || signal == Signal::NameHit || continuing;
+        let trigger = match signal {
+            Signal::NameHit => Some(Trigger::NameHit),
+            Signal::TopicHit => Some(Trigger::TopicHit),
+            Signal::Chance => Some(Trigger::Chance),
+            _ if continuing => Some(Trigger::Continue),
+            _ => None,
+        };
+        if !gate.judge_ready && trigger.is_none() {
             return Plan::Ignore(Ignore::JudgeOff);
         }
-        // NameHit: auto on, bypass attention (DoorPolicy).
-        if signal == Signal::NameHit {
-            return Plan::Answer(Answer {
-                trigger: Trigger::NameHit,
-            });
+        if !talk_check(state, now, gate.talk, warm) {
+            return Plan::Ignore(Ignore::Budget);
         }
-        // Continue is still the automatic door: with auto off only a person
-        // who `@` / quoted the bot may get an answer.
-        if continue_ready(state, now, line, signal) {
-            return Plan::Answer(Answer {
-                trigger: Trigger::Continue,
-            });
-        }
-        if !state.attention.open() {
-            return Plan::Ignore(Ignore::LowAttention);
-        }
-        // A group that already heard three replies in five minutes does not
-        // need a fourth, and does not need a paid judge call to say so.
-        if density_recent(state, now) >= DENSITY_MAX {
-            return Plan::Ignore(Ignore::Density);
-        }
-        if judge_ready {
-            if judged_recent(state, now) >= JUDGED_MAX {
-                return Plan::Ignore(Ignore::Burst);
+        if gate.judge_ready {
+            let pull = if warm {
+                Pull::Certain
+            } else if gate.hints.topic
+                || gate.hints.question
+                || !gate.hints.memes.is_empty()
+                || signal == Signal::TopicHit
+            {
+                Pull::Lifted
+            } else {
+                Pull::Plain
+            };
+            let rate = recent(&state.heard, now, HEARD_WINDOW_SECS) * 6;
+            let p = sample(pull, rate, state.attention.fatigue, gate.talk, gate.target);
+            if !gate.roll.is_finite() || gate.roll >= p {
+                return Plan::Ignore(Ignore::Sampled(p));
             }
-            return Plan::AskJudge(snapshot(state, now));
+            let mut view = snapshot(state, now, gate.talk);
+            view.sampled_p = p;
+            view.hints = gate.hints;
+            return Plan::AskJudge(view);
         }
-        // Judge off: the cheap doors may still answer, but a bare `Skip` has
-        // nothing left to open it.
-        match signal {
-            Signal::TopicHit => Plan::Answer(Answer {
-                trigger: Trigger::TopicHit,
-            }),
-            Signal::Chance => Plan::Answer(Answer {
-                trigger: Trigger::Chance,
-            }),
-            _ => Plan::Ignore(Ignore::JudgeOff),
+        match trigger {
+            Some(trigger) => Plan::Answer(Answer { trigger }),
+            None => Plan::Ignore(Ignore::JudgeOff),
         }
     }
 
     /// The judge said yes. Re-check everything that could have changed while
     /// it was thinking; nothing is consumed here, only [`Self::note_sent`] is.
-    pub(super) fn can_answer_judged(&mut self, group: &str, now: u64) -> Result<Answer, Ignore> {
+    pub(super) fn can_answer_judged(
+        &mut self,
+        group: &str,
+        now: u64,
+        talk: Talk,
+    ) -> Result<Answer, Ignore> {
         let state = self
             .groups
             .entry(group.to_string())
@@ -617,20 +643,8 @@ impl ParticipationBook {
         if let Some(until) = muted_until(state, now) {
             return Err(Ignore::Muted(until));
         }
-        prune(&mut state.density, now, DENSITY_WINDOW_SECS);
-        prune(&mut state.judged, now, JUDGED_WINDOW_SECS);
-        // Density and burst come first: they describe what the group already
-        // heard, which is the more useful reason to log.
-        if state.density.len() >= DENSITY_MAX {
-            return Err(Ignore::Density);
-        }
-        if state.judged.len() >= JUDGED_MAX {
-            return Err(Ignore::Burst);
-        }
-        // The judge took time to think; attention and fatigue may have moved
-        // below the gate in the meantime.
-        if !state.attention.open() {
-            return Err(Ignore::LowAttention);
+        if !talk_check(state, now, talk, true) {
+            return Err(Ignore::Budget);
         }
         Ok(Answer {
             trigger: Trigger::Judged,
@@ -653,7 +667,7 @@ impl ParticipationBook {
         state.last_reply_at = Some(now);
         if proactive(trigger) {
             state.unasked_streak = state.unasked_streak.saturating_add(1);
-            state.density.push_back(now);
+            state.spoken.push_back(now);
         } else {
             state.unasked_streak = 0;
         }
@@ -661,11 +675,7 @@ impl ParticipationBook {
         if matches!(trigger, Trigger::Continue) {
             state.metrics.continues = state.metrics.continues.saturating_add(1);
         }
-        if matches!(trigger, Trigger::Judged) {
-            state.judged.push_back(now);
-        }
-        prune(&mut state.density, now, DENSITY_WINDOW_SECS);
-        prune(&mut state.judged, now, JUDGED_WINDOW_SECS);
+        prune(&mut state.spoken, now, HOUR_SECS);
         arm_post_bot(state, now);
     }
 
@@ -876,6 +886,7 @@ impl ParticipationBook {
             trigger,
             judged,
             probability,
+            sampled_permille: None,
             intent: intent.map(str::to_string),
             outcome,
             post_bot_next,
@@ -883,6 +894,16 @@ impl ParticipationBook {
         });
         while self.decisions.len() > DECISION_RING {
             self.decisions.pop_front();
+        }
+    }
+
+    pub(super) fn note_sampled(&mut self, group: &str, msg_id: &str, p: f32) {
+        if let Some(row) = self
+            .decisions
+            .iter_mut()
+            .find(|row| row.group == group && row.msg_id == msg_id)
+        {
+            row.sampled_permille = Some((p.clamp(0.0, 1.0) * 1000.0).round() as u32);
         }
     }
 
@@ -935,8 +956,8 @@ impl ParticipationBook {
     #[cfg(test)]
     pub(super) fn judge_snapshot(&self, group: &str, now: u64) -> JudgeSnapshot {
         match self.groups.get(group) {
-            Some(state) => snapshot(state, now),
-            None => snapshot(&GroupState::new(now), now),
+            Some(state) => snapshot(state, now, Talk::Normal),
+            None => snapshot(&GroupState::new(now), now, Talk::Normal),
         }
     }
 
@@ -991,9 +1012,9 @@ fn existing_stop(log: &RoomLog, msg_id: &str) -> bool {
         .is_some_and(|line| line.stop)
 }
 
-/// Density / unasked streak: table-driven ([`super::pipeline::DoorPolicy`]).
+/// Unaddressed sends: table-driven ([`super::pipeline::DoorPolicy`]).
 fn proactive(trigger: Trigger) -> bool {
-    super::pipeline::DoorPolicy::for_trigger(trigger).counts_density
+    super::pipeline::DoorPolicy::for_trigger(trigger).spends_talk
 }
 
 /// The mute, after dropping one that has expired. `now >= until` ends it.
@@ -1036,6 +1057,7 @@ fn expire_post_bot(state: &mut GroupState, now: u64, ttl: u64) -> bool {
 fn continue_ready(state: &GroupState, now: u64, line: &LogLine, signal: Signal) -> bool {
     signal == Signal::Skip
         && !line.sticker
+        && line.quote.as_ref().is_none_or(|quote| quote.ours)
         && line.text.chars().count() <= SHORT_LINE_CHARS
         && state
             .log
@@ -1045,34 +1067,55 @@ fn continue_ready(state: &GroupState, now: u64, line: &LogLine, signal: Signal) 
             .last_reply_at
             .is_some_and(|at| now.saturating_sub(at) <= CONTINUE_SECS)
         && state.unasked_streak == 0
-        && density_recent(state, now) < DENSITY_MAX
 }
 
-fn snapshot(state: &GroupState, now: u64) -> JudgeSnapshot {
+fn snapshot(state: &GroupState, now: u64, talk: Talk) -> JudgeSnapshot {
     let mut attention = state.attention;
     attention.decay(now);
     let (ours, ours_age_secs) = match state.log.last_ours() {
         Some((text, at)) => (Some(text), Some(now.saturating_sub(at))),
         None => (None, None),
     };
+    let log = state.log.judge_view();
+    let bot_lines = log
+        .iter()
+        .filter(|line| line.speaker == Speaker::Bot)
+        .count();
+    let recent_share = bot_lines as f32 / log.len().max(1) as f32;
     JudgeSnapshot {
         now,
-        log: state.log.judge_view(),
+        log,
         ours,
         ours_age_secs,
         attention: attention.level,
         fatigue: attention.fatigue,
         unasked_streak: state.unasked_streak,
-        burst: judged_recent(state, now) as u32,
+        budget_left: talk_left(state, now, talk),
+        recent_share,
+        sampled_p: 0.0,
+        hints: Hints::default(),
     }
 }
 
-fn density_recent(state: &GroupState, now: u64) -> usize {
-    recent(&state.density, now, DENSITY_WINDOW_SECS)
+fn talk_left(state: &GroupState, now: u64, talk: Talk) -> u32 {
+    let budget = talk.budget();
+    budget
+        .per_5min
+        .saturating_sub(recent(&state.spoken, now, TALK_WINDOW_SECS))
+        .min(
+            budget
+                .per_hour
+                .saturating_sub(recent(&state.spoken, now, HOUR_SECS)),
+        ) as u32
 }
 
-fn judged_recent(state: &GroupState, now: u64) -> usize {
-    recent(&state.judged, now, JUDGED_WINDOW_SECS)
+fn talk_check(state: &GroupState, now: u64, talk: Talk, warm: bool) -> bool {
+    talk_left(state, now, talk) > 0
+        && (warm
+            || state
+                .spoken
+                .back()
+                .is_none_or(|at| now.saturating_sub(*at) >= talk.budget().min_gap_secs))
 }
 
 fn recent(times: &VecDeque<u64>, now: u64, window: u64) -> usize {
@@ -1211,14 +1254,12 @@ mod tests {
                 GROUP,
                 1_100,
                 Signal::Addressed,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::Ignore(Ignore::Muted(1_600))
         ));
         assert!(matches!(
-            book.can_answer_judged(GROUP, 1_100),
+            book.can_answer_judged(GROUP, 1_100, Talk::Normal),
             Err(Ignore::Muted(1_600))
         ));
     }
@@ -1266,9 +1307,7 @@ mod tests {
                 GROUP,
                 1_600,
                 Signal::Addressed,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(_)
         ));
@@ -1395,66 +1434,39 @@ mod tests {
     }
 
     #[test]
-    fn the_attention_gate_keeps_an_unaddressed_line_away_from_the_judge() {
+    fn a_quiet_room_samples_without_an_attention_wall() {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, 1_000, member(1_000, "随便说说", "m1"), Signal::Skip);
-        assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
-            Plan::Ignore(Ignore::LowAttention)
-        ));
-
-        // One topic hit lifts it over the line.
-        let mut book = ParticipationBook::default();
-        book.entry(
-            GROUP,
-            1_000,
-            member(1_000, "今晚直播", "m1"),
-            Signal::TopicHit,
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.49;
+        let Plan::AskJudge(view) = book.plan(GROUP, 1_000, Signal::Skip, gate) else {
+            panic!("a quiet room should be considered with low attention");
+        };
+        assert!(close(view.sampled_p, 0.5));
+        assert!(close(view.attention, ATTENTION_BASELINE));
+        assert_eq!(view.budget_left, 3);
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.5;
+        assert!(
+            matches!(book.plan(GROUP, 1_000, Signal::Skip, gate), Plan::Ignore(Ignore::Sampled(p)) if close(p, 0.5))
         );
-        assert!(matches!(
-            book.plan(
-                GROUP,
-                1_000,
-                Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
-            ),
-            Plan::AskJudge(_)
-        ));
     }
 
     #[test]
-    fn fatigue_above_the_ceiling_closes_the_gate_even_at_full_attention() {
-        let mut book = ParticipationBook::default();
-        // Three direct calls and three replies: attention stays high, fatigue
-        // reaches exactly the 0.60 ceiling.
-        book.entry(GROUP, 1_020, member(1_020, "在吗", "a"), Signal::Addressed);
-        book.note_sent(GROUP, 1_020, Trigger::Mention, "在");
-        book.entry(GROUP, 1_020, member(1_020, "再来", "b"), Signal::Addressed);
-        book.note_sent(GROUP, 1_020, Trigger::Mention, "好");
-        book.entry(GROUP, 1_020, member(1_020, "还来", "c"), Signal::Addressed);
-        book.note_sent(GROUP, 1_020, Trigger::Mention, "嗯");
-        assert!(close(fatigue_of(&book, 1_020), FATIGUE_MAX));
-        book.entry(
-            GROUP,
-            1_020,
-            member(1_020, "这个话题", "d"),
-            Signal::TopicHit,
-        );
-        // note_sent arms post_bot; clear so this asserts the fatigue gate alone.
-        book.clear_post_bot(GROUP);
-        assert!(matches!(
-            book.plan(
-                GROUP,
-                1_020,
-                Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
-            ),
-            Plan::Ignore(Ignore::LowAttention)
+    fn fatigue_scales_sampling_and_hints_lift_it() {
+        assert!(close(sample(Pull::Plain, 30, 0.6, Talk::Normal, 60), 0.35));
+        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Normal, 60), 0.1));
+        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Quiet, 60), 0.05));
+        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Chatty, 60), 0.2));
+        assert!(close(
+            sample(Pull::Plain, 6000, 1.0, Talk::Normal, 60),
+            0.015
         ));
+        assert!(close(
+            sample(Pull::Lifted, 6000, 1.0, Talk::Normal, 60),
+            0.6
+        ));
+        assert_eq!(sample(Pull::Certain, 6000, 1.0, Talk::Quiet, 60), 1.0);
     }
 
     #[test]
@@ -1466,7 +1478,12 @@ mod tests {
         ] {
             let mut book = ParticipationBook::default();
             book.entry(GROUP, 1_000, member(1_000, "文字", "m1"), signal);
-            match book.plan(GROUP, 1_000, signal, false, false, POST_BOT_JUDGE_SECS) {
+            match book.plan(
+                GROUP,
+                1_000,
+                signal,
+                Gate::test(false, false, POST_BOT_JUDGE_SECS),
+            ) {
                 Plan::Answer(answer) => assert_eq!(answer.trigger, trigger),
                 other => panic!("{signal:?} should answer, got {other:?}"),
             }
@@ -1487,9 +1504,7 @@ mod tests {
                 GROUP,
                 1_000,
                 Signal::NameHit,
-                false,
-                false,
-                POST_BOT_JUDGE_SECS
+                Gate::test(false, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Ignore(Ignore::Disabled)
         ));
@@ -1497,9 +1512,7 @@ mod tests {
             GROUP,
             1_000,
             Signal::NameHit,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS,
+            Gate::test(true, false, POST_BOT_JUDGE_SECS),
         ) {
             Plan::Answer(answer) => assert_eq!(answer.trigger, Trigger::NameHit),
             other => panic!("NameHit with auto on should answer, got {other:?}"),
@@ -1514,9 +1527,7 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
 
         // A long line is a new thought, not the second half of ours.
@@ -1531,9 +1542,7 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1568,9 +1577,7 @@ mod tests {
             GROUP,
             1_011,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1584,9 +1591,7 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1598,9 +1603,7 @@ mod tests {
             GROUP,
             1_120,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
 
         let mut book = after_our_reply_clear_arm(1_000);
@@ -1609,9 +1612,7 @@ mod tests {
             GROUP,
             1_121,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1623,9 +1624,7 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
         book.note_sent(GROUP, 1_010, Trigger::Continue, "可爱");
         book.entry(GROUP, 1_020, member(1_020, "再发", "m2"), Signal::Skip);
@@ -1633,9 +1632,7 @@ mod tests {
             GROUP,
             1_020,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1649,9 +1646,7 @@ mod tests {
             GROUP,
             1_001,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
 
         // A sticker is never a continuation even after our own line.
@@ -1661,10 +1656,65 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
+    }
+
+    #[test]
+    fn a_short_reply_to_a_third_party_is_not_a_continuation_of_the_bot() {
+        let mut book = after_our_reply_clear_arm(1_000);
+        let line = member(1_010, "你也太菜", "m1").quoting(Some(Quoted {
+            text: "我打得不错".into(),
+            ours: false,
+        }));
+        book.entry(GROUP, 1_010, line, Signal::Skip);
+        assert!(matches!(
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Skip,
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
+            ),
+            Plan::Ignore(Ignore::JudgeOff)
+        ));
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.9;
+        assert!(
+            matches!(book.plan(GROUP, 1_010, Signal::Skip, gate), Plan::Ignore(Ignore::Sampled(p)) if p < 1.0)
+        );
+    }
+
+    #[test]
+    fn a_cold_line_waits_for_the_preset_gap_but_a_name_hit_does_not() {
+        for talk in [Talk::Quiet, Talk::Normal, Talk::Chatty] {
+            let mut book = ParticipationBook::default();
+            book.note_sent(GROUP, 1_000, Trigger::Judged, "前一句");
+            book.clear_post_bot(GROUP);
+            let gap = talk.budget().min_gap_secs;
+            book.entry(
+                GROUP,
+                1_000 + gap - 1,
+                member(1_000 + gap - 1, "普通的一条很长的群聊消息", "m1"),
+                Signal::Skip,
+            );
+            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+            gate.talk = talk;
+            assert!(matches!(
+                book.plan(GROUP, 1_000 + gap - 1, Signal::Skip, gate),
+                Plan::Ignore(Ignore::Budget)
+            ));
+            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+            gate.talk = talk;
+            assert!(matches!(
+                book.plan(GROUP, 1_000 + gap, Signal::Skip, gate),
+                Plan::AskJudge(_)
+            ));
+            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+            gate.talk = talk;
+            assert!(
+                matches!(book.plan(GROUP, 1_010, Signal::NameHit, gate), Plan::AskJudge(view) if view.sampled_p == 1.0)
+            );
+        }
     }
 
     #[test]
@@ -1674,19 +1724,34 @@ mod tests {
         book.entry(GROUP, 1_001, sticker(1_001, "s1"), Signal::Skip);
         // The first sticker is not suppressed by the streak itself.
         assert!(!matches!(
-            book.plan(GROUP, 1_001, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_001,
+                Signal::Skip,
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
+            ),
             Plan::Ignore(Ignore::Sticker)
         ));
         book.entry(GROUP, 1_002, sticker(1_002, "s2"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_002, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_002,
+                Signal::Skip,
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
+            ),
             Plan::Ignore(Ignore::Sticker)
         ));
         // An addressed sticker is a new joke and resets the run.
         book.entry(GROUP, 1_003, sticker(1_003, "s3"), Signal::Addressed);
         book.entry(GROUP, 1_004, sticker(1_004, "s4"), Signal::Skip);
         assert!(!matches!(
-            book.plan(GROUP, 1_004, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_004,
+                Signal::Skip,
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
+            ),
             Plan::Ignore(Ignore::Sticker)
         ));
     }
@@ -1701,9 +1766,7 @@ mod tests {
                 GROUP,
                 1_010,
                 Signal::Skip,
-                false,
-                false,
-                POST_BOT_JUDGE_SECS
+                Gate::test(false, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Ignore(Ignore::Disabled)
         ));
@@ -1711,9 +1774,7 @@ mod tests {
             GROUP,
             1_010,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1732,9 +1793,7 @@ mod tests {
                 GROUP,
                 1_001,
                 Signal::TopicHit,
-                false,
-                true,
-                POST_BOT_JUDGE_SECS
+                Gate::test(false, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::Ignore(Ignore::Disabled)
         ));
@@ -1754,9 +1813,7 @@ mod tests {
                 GROUP,
                 1_000,
                 Signal::TopicHit,
-                true,
-                false,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
                 trigger: Trigger::TopicHit
@@ -1771,9 +1828,7 @@ mod tests {
                 GROUP,
                 1_001,
                 Signal::Chance,
-                true,
-                false,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
                 trigger: Trigger::Chance
@@ -1785,7 +1840,12 @@ mod tests {
         book.entry(GROUP, 1_000, member(1_000, "@bot", "m0"), Signal::Addressed);
         book.entry(GROUP, 1_001, member(1_001, "随便说说", "m1"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_001, Signal::Skip, true, false, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_001,
+                Signal::Skip,
+                Gate::test(true, false, POST_BOT_JUDGE_SECS)
+            ),
             Plan::Ignore(Ignore::JudgeOff)
         ));
     }
@@ -1806,7 +1866,7 @@ mod tests {
         assert_eq!(snapshot.ours.as_deref(), Some("在"));
         assert_eq!(snapshot.ours_age_secs, Some(8));
         assert_eq!(snapshot.unasked_streak, 0);
-        assert_eq!(snapshot.burst, 0);
+        assert_eq!(snapshot.budget_left, 3);
     }
 
     #[test]
@@ -1822,9 +1882,7 @@ mod tests {
             GROUP,
             1_002,
             Signal::Skip,
-            true,
-            false,
-            POST_BOT_JUDGE_SECS
+            Gate::test(true, false, POST_BOT_JUDGE_SECS)
         )));
     }
 
@@ -1874,11 +1932,16 @@ mod tests {
                 "{entry:?}"
             );
         }
-        // At expiry the gate is still closed: nobody new invited the bot.
-        let plan = book.plan(GROUP, 1_600, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
+        assert!(attention_of(&book, 1_599) < ATTENTION_BASELINE);
+        let plan = book.plan(
+            GROUP,
+            1_600,
+            Signal::Skip,
+            Gate::test(true, true, POST_BOT_JUDGE_SECS),
+        );
         assert!(
-            matches!(plan, Plan::Ignore(Ignore::LowAttention)),
-            "{plan:?}"
+            matches!(plan, Plan::AskJudge(_)),
+            "mute expiry allows sampling: {plan:?}"
         );
     }
 
@@ -1931,7 +1994,7 @@ mod tests {
         let before = book.judge_snapshot(GROUP, 1_000);
         assert_eq!(before.log.len(), 1);
         assert_eq!(before.ours, None);
-        assert!(book.can_answer_judged(GROUP, 1_000).is_ok());
+        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
         // Deciding still has not written a line of ours.
         assert_eq!(book.judge_snapshot(GROUP, 1_000).log.len(), 1);
 
@@ -1946,116 +2009,84 @@ mod tests {
     }
 
     #[test]
-    fn only_proactive_sends_count_as_density() {
-        let mut book = ParticipationBook::default();
-        book.note_sent(GROUP, 1_000, Trigger::Mention, "在");
-        book.note_sent(GROUP, 1_000, Trigger::ReplyToBot, "哦");
-        book.note_sent(GROUP, 1_000, Trigger::NameHit, "嗯");
-        // Direct calls do not fill the window a fourth unprompted line needs.
-        assert!(book.groups.get(GROUP).unwrap().density.is_empty());
-
-        for step in 0..DENSITY_MAX as u64 {
-            book.note_sent(GROUP, 1_000 + step, Trigger::Continue, "嗯");
+    fn every_unaddressed_send_spends_talk_but_addressed_sends_do_not() {
+        for trigger in [
+            Trigger::NameHit,
+            Trigger::Continue,
+            Trigger::TopicHit,
+            Trigger::Chance,
+            Trigger::Judged,
+        ] {
+            let mut book = ParticipationBook::default();
+            book.note_sent(GROUP, 1_000, Trigger::Mention, "在");
+            book.note_sent(GROUP, 1_000, Trigger::ReplyToBot, "哦");
+            assert_eq!(book.judge_snapshot(GROUP, 1_000).budget_left, 3);
+            book.note_sent(GROUP, 1_000, trigger, "嗯");
+            assert_eq!(
+                book.judge_snapshot(GROUP, 1_000).budget_left,
+                2,
+                "{trigger:?}"
+            );
         }
-        assert!(matches!(
-            book.can_answer_judged(GROUP, 1_000 + 10),
-            Err(Ignore::Density)
-        ));
     }
 
     #[test]
-    fn the_judged_ceiling_counts_real_sends_only() {
+    fn the_talk_cap_counts_sends_and_reopens_on_the_window_boundary() {
         let mut book = ParticipationBook::default();
-        // A direct call lifts attention above the gate.
-        book.entry(GROUP, 1_000, member(1_000, "@bot", "m0"), Signal::Addressed);
-        // Asking the question twice consumes nothing.
-        assert!(book.can_answer_judged(GROUP, 1_000).is_ok());
-        assert!(book.can_answer_judged(GROUP, 1_001).is_ok());
-        book.note_sent(GROUP, 1_000, Trigger::Judged, "一");
-        assert!(book.can_answer_judged(GROUP, 1_010).is_ok());
-        book.note_sent(GROUP, 1_010, Trigger::Judged, "二");
-        assert!(matches!(
-            book.can_answer_judged(GROUP, 1_020),
-            Err(Ignore::Burst)
-        ));
-        // Five minutes after the first, the window is empty again. A new
-        // addressed line supplies the attention the gate wants.
-        book.entry(GROUP, 1_320, member(1_320, "@bot", "m2"), Signal::Addressed);
-        assert!(book.can_answer_judged(GROUP, 1_320).is_ok());
-        assert_eq!(book.judge_snapshot(GROUP, 1_320).burst, 0);
-    }
-
-    #[test]
-    fn a_full_density_or_burst_stops_the_judge_before_it_spends_a_call() {
-        let mut book = ParticipationBook::default();
-        for step in 0..DENSITY_MAX as u64 {
-            book.note_sent(GROUP, 1_000 + step, Trigger::Continue, "嗯");
+        for at in [1_000, 1_001] {
+            assert!(book.can_answer_judged(GROUP, at, Talk::Normal).is_ok());
         }
-        book.entry(
-            GROUP,
-            1_010,
-            member(1_010, "今晚直播", "m1"),
-            Signal::TopicHit,
+        for step in 0..3 {
+            book.note_sent(GROUP, 1_000 + step * 10, Trigger::Judged, "嗯");
+        }
+        assert_eq!(
+            book.can_answer_judged(GROUP, 1_030, Talk::Normal),
+            Err(Ignore::Budget)
         );
-        book.clear_post_bot(GROUP);
-        assert!(matches!(
-            book.plan(
-                GROUP,
-                1_010,
-                Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
-            ),
-            Plan::Ignore(Ignore::Density)
-        ));
-
-        let mut book = ParticipationBook::default();
-        book.note_sent(GROUP, 1_000, Trigger::Judged, "一");
-        book.note_sent(GROUP, 1_001, Trigger::Judged, "二");
-        book.entry(
-            GROUP,
-            1_010,
-            member(1_010, "今晚直播", "m1"),
-            Signal::TopicHit,
-        );
-        book.clear_post_bot(GROUP);
-        assert!(matches!(
-            book.plan(
-                GROUP,
-                1_010,
-                Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
-            ),
-            Plan::Ignore(Ignore::Burst)
-        ));
+        assert!(book.can_answer_judged(GROUP, 1_300, Talk::Normal).is_ok());
+        assert_eq!(book.judge_snapshot(GROUP, 1_300).budget_left, 1);
+        assert_eq!(book.judge_snapshot(GROUP, 1_320).budget_left, 3);
     }
 
     #[test]
-    fn a_denied_plan_does_not_consume_the_judged_ceiling() {
+    fn spent_caps_stop_the_judge_even_on_a_warm_line() {
+        for talk in [Talk::Quiet, Talk::Normal, Talk::Chatty] {
+            let mut book = ParticipationBook::default();
+            for step in 0..talk.budget().per_5min as u64 {
+                book.note_sent(GROUP, 1_000 + step * 3, Trigger::Judged, "嗯");
+            }
+            book.entry(
+                GROUP,
+                1_030,
+                member(1_030, "今晚直播", "m1"),
+                Signal::TopicHit,
+            );
+            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+            gate.talk = talk;
+            assert!(matches!(
+                book.plan(GROUP, 1_030, Signal::TopicHit, gate),
+                Plan::Ignore(Ignore::Budget)
+            ));
+        }
+    }
+
+    #[test]
+    fn sampling_and_judgements_do_not_spend_talk() {
         let mut book = ParticipationBook::default();
         book.entry(GROUP, 1_000, member(1_000, "随便说说", "m1"), Signal::Skip);
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 1.0;
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
-            Plan::Ignore(Ignore::LowAttention)
+            book.plan(GROUP, 1_000, Signal::Skip, gate),
+            Plan::Ignore(Ignore::Sampled(_))
         ));
-        // Still nothing recorded: the denied plan cost no ceiling.
-        assert!(matches!(
-            book.can_answer_judged(GROUP, 1_000),
-            Err(Ignore::LowAttention)
-        ));
-        assert!(book.groups.get(GROUP).unwrap().density.is_empty());
-        assert!(book.groups.get(GROUP).unwrap().judged.is_empty());
-        // An addressed line opens the gate and the judge is still available.
-        book.entry(GROUP, 1_000, member(1_000, "@bot", "m0"), Signal::Addressed);
-        assert!(book.can_answer_judged(GROUP, 1_000).is_ok());
-        assert_eq!(book.judge_snapshot(GROUP, 1_000).burst, 0);
+        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
+        assert!(book.groups.get(GROUP).unwrap().spoken.is_empty());
+        assert_eq!(book.judge_snapshot(GROUP, 1_000).budget_left, 3);
     }
 
     #[test]
-    fn a_judged_yes_is_rechecked_against_decayed_attention() {
+    fn a_judged_yes_rechecks_caps_and_mutes_but_not_decayed_attention() {
         let mut book = ParticipationBook::default();
         book.entry(
             GROUP,
@@ -2063,12 +2094,24 @@ mod tests {
             member(1_000, "今晚直播", "m1"),
             Signal::TopicHit,
         );
-        // Open when the judge is asked…
-        assert!(book.can_answer_judged(GROUP, 1_000).is_ok());
-        // …closed by the time the answer comes back four minutes later.
+        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
+        assert!(book.can_answer_judged(GROUP, 1_240, Talk::Normal).is_ok());
+        for step in 0..3 {
+            book.note_sent(GROUP, 1_240 + step * 3, Trigger::Judged, "嗯");
+        }
+        assert_eq!(
+            book.can_answer_judged(GROUP, 1_250, Talk::Normal),
+            Err(Ignore::Budget)
+        );
+        book.entry(
+            GROUP,
+            1_251,
+            member(1_251, "闭嘴", "stop"),
+            Signal::Addressed,
+        );
         assert!(matches!(
-            book.can_answer_judged(GROUP, 1_240),
-            Err(Ignore::LowAttention)
+            book.can_answer_judged(GROUP, 1_251, Talk::Normal),
+            Err(Ignore::Muted(_))
         ));
     }
 
@@ -2098,7 +2141,7 @@ mod tests {
         assert!(close(snapshot.attention, ATTENTION_BASELINE));
         assert_eq!(snapshot.fatigue, 0.0);
         assert_eq!(snapshot.unasked_streak, 0);
-        assert_eq!(snapshot.burst, 0);
+        assert_eq!(snapshot.budget_left, 3);
     }
 
     #[test]
@@ -2112,7 +2155,12 @@ mod tests {
             Signal::Skip,
         );
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Skip,
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
+            ),
             Plan::AskJudge(_)
         ));
         // Arm still set until Jev completes (caller consumes).
@@ -2128,7 +2176,12 @@ mod tests {
         assert!(book.is_post_bot_armed(GROUP, 1_000, POST_BOT_JUDGE_SECS));
         book.entry(GROUP, 1_010, member(1_010, "今晚看吗", "m1"), Signal::Skip);
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Skip,
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
+            ),
             Plan::AskJudge(_)
         ));
     }
@@ -2137,7 +2190,12 @@ mod tests {
     fn continue_when_armed_does_not_direct_answer() {
         let mut book = after_our_reply(1_000);
         book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
-        let plan = book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
+        let plan = book.plan(
+            GROUP,
+            1_010,
+            Signal::Skip,
+            Gate::test(true, true, POST_BOT_JUDGE_SECS),
+        );
         assert!(
             matches!(plan, Plan::AskJudge(_)),
             "armed Continue must AskJudge, got {plan:?}"
@@ -2146,27 +2204,24 @@ mod tests {
     }
 
     #[test]
-    fn density_full_when_armed_still_reaches_jev() {
-        let mut book = ParticipationBook::default();
-        for step in 0..DENSITY_MAX as u64 {
-            book.note_sent(GROUP, 1_000 + step, Trigger::Continue, "嗯");
-        }
-        book.entry(
-            GROUP,
-            1_010,
-            member(1_010, "今晚直播", "m1"),
-            Signal::TopicHit,
+    fn a_post_bot_arm_skips_the_cold_gap_but_not_the_cap() {
+        let mut book = after_our_reply(1_000);
+        book.note_sent(GROUP, 1_000, Trigger::Judged, "第一句");
+        book.entry(GROUP, 1_010, member(1_010, "这是什么", "m1"), Signal::Skip);
+        assert!(
+            matches!(book.plan(GROUP, 1_010, Signal::Skip, Gate::test(true, true, POST_BOT_JUDGE_SECS)), Plan::AskJudge(view) if view.sampled_p == 1.0)
         );
+        book.note_sent(GROUP, 1_010, Trigger::Continue, "第二句");
+        book.note_sent(GROUP, 1_020, Trigger::NameHit, "第三句");
+        book.entry(GROUP, 1_030, member(1_030, "再说", "m2"), Signal::NameHit);
         assert!(matches!(
             book.plan(
                 GROUP,
-                1_010,
-                Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
+                1_030,
+                Signal::NameHit,
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
-            Plan::AskJudge(_)
+            Plan::Ignore(Ignore::Budget)
         ));
     }
 
@@ -2184,9 +2239,7 @@ mod tests {
                 GROUP,
                 1_010,
                 Signal::Addressed,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
                 trigger: Trigger::Mention
@@ -2209,10 +2262,11 @@ mod tests {
             member(1_500, "随便说说吧", "m1"),
             Signal::Skip,
         );
-        assert!(matches!(
-            book.plan(GROUP, 1_500, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
-            Plan::Ignore(Ignore::LowAttention)
-        ));
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.99;
+        assert!(
+            matches!(book.plan(GROUP, 1_500, Signal::Skip, gate), Plan::Ignore(Ignore::Sampled(p)) if p < 1.0)
+        );
     }
 
     #[test]
@@ -2243,7 +2297,12 @@ mod tests {
         assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
         // plan while muted still does not clear (and returns Muted).
         assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
+            book.plan(
+                GROUP,
+                1_010,
+                Signal::Skip,
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
+            ),
             Plan::Ignore(Ignore::Muted(_))
         ));
         assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
@@ -2298,30 +2357,24 @@ mod tests {
     }
 
     #[test]
-    fn force_jev_once_asks_judge_even_when_post_bot_cleared() {
+    fn force_jev_once_asks_judge_and_then_returns_to_sampling() {
         let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_010, member(1_010, "插话一句", "m1"), Signal::Skip);
-        // Without force or arm, Skip with low attention → Ignore.
-        // Bump attention via NameHit-style open first.
+        book.entry(
+            GROUP,
+            1_010,
+            member(1_010, "这是一条超过八字的普通消息", "m1"),
+            Signal::Skip,
+        );
         book.arm_force_jev_once(GROUP, 1_010);
-        assert!(matches!(
-            book.plan(GROUP, 1_010, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
-            Plan::AskJudge(_)
-        ));
-        // One-shot consumed.
-        assert!(matches!(
-            book.plan(GROUP, 1_011, Signal::Skip, true, true, POST_BOT_JUDGE_SECS),
-            Plan::Ignore(_) | Plan::AskJudge(_) | Plan::Answer(_)
-        ));
-        // After one-shot burned, a fresh Skip without arm must not force.
-        // Re-clear and ensure ordinary ladder (attention may still open).
-        book.clear_post_bot(GROUP);
-        let plan = book.plan(GROUP, 1_012, Signal::Skip, true, true, POST_BOT_JUDGE_SECS);
-        // force_jev_once was already cleared on the first plan call.
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.9;
         assert!(
-            !matches!(plan, Plan::AskJudge(_))
-                || book.judge_snapshot(GROUP, 1_012).attention >= ATTENTION_MIN,
-            "unexpected plan {plan:?}"
+            matches!(book.plan(GROUP, 1_010, Signal::Skip, gate), Plan::AskJudge(view) if view.sampled_p == 1.0)
+        );
+        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        gate.roll = 0.9;
+        assert!(
+            matches!(book.plan(GROUP, 1_011, Signal::Skip, gate), Plan::Ignore(Ignore::Sampled(p)) if p < 1.0)
         );
     }
 
@@ -2342,9 +2395,7 @@ mod tests {
                 GROUP,
                 1_010,
                 Signal::TopicHit,
-                true,
-                true,
-                POST_BOT_JUDGE_SECS
+                Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::AskJudge(_)
         ));

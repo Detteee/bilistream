@@ -1037,7 +1037,8 @@ test('自动接话是已接线的开关，文案讲清触发与节奏', async ()
   assert.doesNotMatch(auto.help, /大肥鱼/, '名字跟人格卡走，不能写死');
   assert.match(auto.help, /@/, '@ 豁免自动接话');
   assert.match(auto.help, /引用/, '引用也豁免');
-  assert.match(auto.help, /四十五秒/, '节奏要写出来');
+  assert.match(auto.help, /话量/, '自动回复的节奏由话量选择');
+  assert.match(auto.help, /抽样/, '普通消息按活跃度抽样');
   assert.match(auto.help, /消息范围/, '要提醒群里得先放开消息范围');
 });
 

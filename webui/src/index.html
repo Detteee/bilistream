@@ -2906,14 +2906,24 @@
                   </h3>
                   <ol class="notify-llm-pipeline" aria-label="一条群消息怎么走">
                     <li class="notify-llm-pipeline-step is-must"><strong>@ / 引用它</strong><span>必回</span></li>
-                    <li class="notify-llm-pipeline-step"><strong>叫名字 / 接着它的话</strong><span>直接回</span></li>
-                    <li class="notify-llm-pipeline-step"><strong>其他消息</strong><span>交给 Jev 判断</span></li>
+                    <li class="notify-llm-pipeline-step"><strong>叫名字 / 接着它的话</strong><span>交给 Jev</span></li>
+                    <li class="notify-llm-pipeline-step"><strong>其他消息</strong><span>抽样 → Jev</span></li>
                     <li class="notify-llm-pipeline-step is-limit"><strong>说话额度</strong><span>用完就不说</span></li>
                   </ol>
                   <div class="notify-llm-switches" id="notify-llm-switches-gate"></div>
+                  <fieldset class="notify-llm-talk" aria-describedby="notify-llm-talk-budget">
+                    <legend>话量</legend>
+                    <div class="notify-llm-talk-options">
+                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-quiet" value="quiet"><span>话少</span></label>
+                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-normal" value="normal" checked><span>适中</span></label>
+                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-chatty" value="chatty"><span>话多</span></label>
+                    </div>
+                    <p class="settings-help-text" id="notify-llm-talk-budget">每 5 分钟最多 3 句 · 普通消息至少隔 45 秒 · 每小时最多 10 句</p>
+                    <small class="settings-help-text">点名、续话也计入话量；@ 和引用机器人的话另有额度。</small>
+                  </fieldset>
                   <div class="notify-llm-wake">
-                    <h4 class="notify-llm-wake-title">什么时候能插话</h4>
-                    <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">这三项只在「自动接话」开着时生效。</p>
+                    <h4 class="notify-llm-wake-title">没有 Jev 时</h4>
+                    <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">Jev 关闭时按这些规则插话；开启后由 Jev 判断，名字和话题词只作线索。</p>
                     <div class="notify-llm-wake-grid">
                       <div class="control-group">
                         <label class="notify-llm-check-row" for="notify-llm-wake-name">
@@ -2939,7 +2949,7 @@
                           <span class="cluster-badge" id="notify-llm-wake-keyword-count" role="status">6/12</span>
                         </div>
                         <textarea id="notify-llm-wake-keywords" rows="4" spellcheck="false" aria-label="话题词" aria-describedby="notify-llm-wake-topic-help" placeholder="直播&#10;开播&#10;下播&#10;播什么&#10;几点开&#10;在看什么"></textarea>
-                        <small class="settings-help-text" id="notify-llm-wake-topic-help">消息里出现这些词也算在叫它；关掉就不看词表。</small>
+                        <small class="settings-help-text" id="notify-llm-wake-topic-help">Jev 开启时这些词帮助它理解话题；关闭时勾选后才按词接话。</small>
                       </div>
                     </div>
                     <small class="settings-help-text is-invalid" id="notify-llm-wake-error" role="alert" hidden></small>
@@ -2961,10 +2971,10 @@
                 <section class="notify-section" aria-labelledby="notify-llm-decide-title">
                   <h3 class="subsection-title" id="notify-llm-decide-title"><span>接话判定</span>
                     <span class="notify-save-mode" data-mode="single" title="「保存判定设置」只提交判定卡">单独保存</span></h3>
-                  <p class="settings-help-text">关掉就还用原来的规则：@、提到名字、引用它的话、以及接着它的上一条。</p>
+                  <p class="settings-help-text">先判断这句话在对谁说，再决定要不要接；群友引用别人时默认是他们之间的对话。</p>
                   <label class="notify-llm-check-row" for="notify-llm-decide-enabled">
                     <input type="checkbox" id="notify-llm-decide-enabled">
-                    <span>用判定模型决定要不要接话（需先打开「随机搭话」）</span>
+                    <span>用 Jev 判断要不要接话（需先打开「自动搭话」）</span>
                   </label>
                   <div class="notify-llm-decide-grid">
                     <div class="control-group notify-llm-decide-wide">
@@ -3011,6 +3021,10 @@
                     <p class="settings-help-text" id="notify-llm-decide-test-result" role="status" aria-live="polite" hidden></p>
                   </div>
                   <small class="settings-help-text is-invalid" id="notify-llm-decide-error" role="alert" hidden></small>
+                </section>
+                <section class="notify-section" aria-labelledby="notify-llm-post-bot-title">
+                  <h3 class="subsection-title" id="notify-llm-post-bot-title"><span>说完以后</span></h3>
+                  <p class="settings-help-text" id="notify-llm-post-bot-note">机器人发言或开播通知后，120 秒内的下一句都交给 Jev；仍受话量额度限制，群友引用别人时照样按他们之间的对话理解。</p>
                 </section>
               </div>
 

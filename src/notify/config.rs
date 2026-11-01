@@ -417,6 +417,9 @@ pub struct LlmConfig {
     /// the operator is the one who knows which.
     #[serde(default)]
     pub wake: Wake,
+    /// 话量: the unaddressed speaking budget and how many lines the judge sees.
+    #[serde(default)]
+    pub talk: Talk,
     /// 短轮 Memory ring / Episode / Profile knobs (not RoomLog).
     #[serde(default)]
     pub memory: LlmMemory,
@@ -450,6 +453,7 @@ impl Default for LlmConfig {
             search: LlmSearch::default(),
             tools: LlmTools::default(),
             wake: Wake::default(),
+            talk: Talk::default(),
             memory: LlmMemory::default(),
             post_bot_judge_secs: default_post_bot_judge_secs(),
         }
@@ -766,6 +770,69 @@ impl Wake {
     /// new plumbing: it is what the bot already did.
     pub fn expands(&self) -> bool {
         self.topic || self.permille > 0
+    }
+}
+
+/// 话量: how much the bot may say in a group that did not address it. One
+/// preset instead of four numbers, because the numbers only make sense
+/// together. `@` and quotes of the bot have their own budget and ignore this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Talk {
+    Quiet,
+    #[default]
+    Normal,
+    Chatty,
+}
+
+/// What a [`Talk`] preset allows, per group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TalkBudget {
+    /// Scales how many ordinary lines are sampled for the judge.
+    pub share: f32,
+    /// Unaddressed replies inside any five minutes.
+    pub per_5min: usize,
+    /// Seconds between two unaddressed replies nobody asked for.
+    pub min_gap_secs: u64,
+    /// Unaddressed replies inside any hour.
+    pub per_hour: usize,
+}
+
+impl Talk {
+    pub fn budget(self) -> TalkBudget {
+        match self {
+            Self::Quiet => TalkBudget {
+                share: 0.5,
+                per_5min: 2,
+                min_gap_secs: 90,
+                per_hour: 6,
+            },
+            Self::Normal => TalkBudget {
+                share: 1.0,
+                per_5min: 3,
+                min_gap_secs: 45,
+                per_hour: 10,
+            },
+            Self::Chatty => TalkBudget {
+                share: 2.0,
+                per_5min: 5,
+                min_gap_secs: 20,
+                per_hour: 20,
+            },
+        }
+    }
+}
+
+/// A hand-edited or future value reads as the default instead of failing the
+/// whole notify record.
+impl<'de> Deserialize<'de> for Talk {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim() {
+            "quiet" => Self::Quiet,
+            "chatty" => Self::Chatty,
+            _ => Self::Normal,
+        })
     }
 }
 
@@ -1482,6 +1549,35 @@ mod tests {
         let mut llm = LlmConfig::default();
         llm.memory.room_lines = 5;
         assert!(validate_llm(&llm).is_err());
+    }
+
+    #[test]
+    fn old_configs_talk_normally_and_an_unknown_preset_does_too() {
+        let old: LlmConfig = serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
+        assert_eq!(old.talk, Talk::Normal);
+        let odd: LlmConfig = serde_json::from_value(serde_json::json!({"talk": "loud"})).unwrap();
+        assert_eq!(odd.talk, Talk::Normal);
+        let null: LlmConfig = serde_json::from_value(serde_json::json!({"talk": null})).unwrap();
+        assert_eq!(null.talk, Talk::Normal);
+        let quiet: LlmConfig =
+            serde_json::from_value(serde_json::json!({"talk": "quiet"})).unwrap();
+        assert_eq!(quiet.talk, Talk::Quiet);
+        assert_eq!(serde_json::to_value(Talk::Chatty).unwrap(), "chatty");
+        let normal = Talk::Normal.budget();
+        assert_eq!(
+            (normal.per_5min, normal.min_gap_secs, normal.per_hour),
+            (3, 45, 10)
+        );
+        let quiet = Talk::Quiet.budget();
+        assert_eq!(
+            (quiet.per_5min, quiet.min_gap_secs, quiet.per_hour),
+            (2, 90, 6)
+        );
+        let chatty = Talk::Chatty.budget();
+        assert_eq!(
+            (chatty.per_5min, chatty.min_gap_secs, chatty.per_hour),
+            (5, 20, 20)
+        );
     }
 
     #[test]

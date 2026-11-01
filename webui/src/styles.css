@@ -5992,6 +5992,61 @@ html.light-theme .analytics {
 }
 
 /* 何时说话：一条群消息怎么走，四步一排。 */
+#view-notify .notify-llm-talk {
+  margin: var(--sp-4) 0;
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+#view-notify .notify-llm-talk legend {
+  padding: 0 var(--sp-2);
+  font-weight: 600;
+}
+
+#view-notify .notify-llm-talk-options {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+#view-notify .notify-llm-talk-options label {
+  position: relative;
+  flex: 1;
+  max-width: 8rem;
+  min-width: 4rem;
+  cursor: pointer;
+}
+
+#view-notify .notify-llm-talk-options input {
+  position: absolute;
+  opacity: 0;
+}
+
+#view-notify .notify-llm-talk-options span {
+  display: block;
+  padding: var(--sp-2) var(--sp-3);
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+#view-notify .notify-llm-talk-options input:checked + span {
+  color: var(--brand);
+  border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 8%, var(--surface));
+}
+
+#view-notify .notify-llm-talk-options input:focus-visible + span {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+#view-notify .notify-llm-talk-options input:disabled + span {
+  opacity: 0.5;
+}
+
 #view-notify .notify-llm-pipeline {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

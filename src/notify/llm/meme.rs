@@ -490,6 +490,11 @@ fn format_hit_line(hit: &MemeHit) -> String {
     }
 }
 
+/// Sampling hint interface; the window matcher is supplied by llm-meme-context.
+pub(crate) fn terms_in(_store: &Store, _text: &str, _local_id: Option<u32>) -> Vec<String> {
+    Vec::new()
+}
+
 /// Gated local pre-lookup for prompt inject. Public cnmeme is **not** on this path.
 pub fn inject_hits(store: &Store, user_text: &str, local_id: Option<u32>) -> Vec<MemeHit> {
     if !looks_like_meme_ask(user_text) {

@@ -211,3 +211,21 @@ fn a_picture_with_no_words_costs_double_at_the_probability_door() {
     assert_eq!(super::priced(0, true), 0);
     assert_eq!(super::priced(1, true), 0);
 }
+
+#[test]
+fn question_shapes_are_hints_even_without_a_topic_word() {
+    for text in [
+        "  还在？ ",
+        "anyone?",
+        "今天播吗",
+        "可以么",
+        "几点开始",
+        "这是谁",
+        "哪个频道",
+    ] {
+        assert!(reads_as_question(text), "{text}");
+    }
+    for text in ["", " ", "今晚看直播", "么么哒", "今天不错"] {
+        assert!(!reads_as_question(text), "{text}");
+    }
+}

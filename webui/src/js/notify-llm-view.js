@@ -190,7 +190,7 @@ export const LLM_SWITCHES = [
     key: 'auto',
     home: 'gate',
     label: '自动接话',
-    help: '打开后才跑名字/话题/概率/判定接话；@ 与引用机器人原话仍可直接答。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员放开机器人可读消息范围，否则收不到群消息。',
+    help: '名字命中、续话交给 Jev；其他消息按活跃度抽样。话量限制自动搭话的次数，@ 与引用机器人原话仍可直接答。需要 QQ 群管理员放开机器人可读消息范围。',
   },
   {
     key: 'direct',
@@ -333,6 +333,11 @@ export const IDS = {
   wakeChance: 'notify-llm-wake-chance',
   wakeError: 'notify-llm-wake-error',
   wakeNote: 'notify-llm-wake-note',
+  talkQuiet: 'notify-llm-talk-quiet',
+  talkNormal: 'notify-llm-talk-normal',
+  talkChatty: 'notify-llm-talk-chatty',
+  talkBudget: 'notify-llm-talk-budget',
+  postBotNote: 'notify-llm-post-bot-note',
   providerList: 'notify-llm-provider-list',
   providerCount: 'notify-llm-provider-count',
   providerEmpty: 'notify-llm-provider-empty',
@@ -768,9 +773,12 @@ export const PARTICIPATION_REASON_ALIASES = {
   disabled: 'auto_off',
   already_answered: 'already_asked',
   judge_error: 'judge_fail',
-  burst: 'judged_burst',
+  burst: 'budget',
+  judged_burst: 'budget',
+  density: 'budget',
   sticker: 'sticker_streak',
-  low_attention: 'attention_low',
+  low_attention: 'sampled_out',
+  attention_low: 'sampled_out',
 };
 
 export function resolveParticipationReasonId(id) {
@@ -881,6 +889,7 @@ export function decisionStripRow(decision, catalog = []) {
     trigger: row.trigger ? String(row.trigger) : '',
     judged: row.judged === true,
     probability: row.probability === null || row.probability === undefined ? null : row.probability,
+    sampled_permille: row.sampled_permille == null ? null : Math.max(0, Math.min(1000, intOr(row.sampled_permille, 0))),
     intent: row.intent ? String(row.intent) : '',
     outcome,
     outcome_label: String(row.outcome_label ?? ''),
@@ -945,6 +954,7 @@ export function normalizeParticipation(value) {
       trigger: row.trigger ? String(row.trigger) : '',
       judged: row.judged === true,
       probability: row.probability === null || row.probability === undefined ? null : intOr(row.probability, null),
+      sampled_permille: row.sampled_permille == null ? null : intOr(row.sampled_permille, null),
       intent: row.intent ? String(row.intent) : '',
       outcome: String(row.outcome ?? ''),
       outcome_label: String(row.outcome_label ?? row.outcome ?? ''),
@@ -1234,6 +1244,7 @@ export function llmView(data) {
       pins: [],
       aliases: [],
       wake: normalizeWake(null),
+      talk: 'normal',
       search: normalizeSearch(null),
       knowledge: [],
       assistantGroups: [],
@@ -1275,6 +1286,7 @@ export function llmView(data) {
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
     wake: wakeFromView(root),
+    talk: normalizeTalk(llm.talk),
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
     knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
@@ -2295,6 +2307,21 @@ export function modelCatalogErrorMessage(error) {
   return body.message || error?.message || '获取可用模型失败，请稍后重试。';
 }
 
+export const TALK_PRESETS = {
+  quiet: { label: '话少', per5min: 2, minGap: 90, perHour: 6 },
+  normal: { label: '适中', per5min: 3, minGap: 45, perHour: 10 },
+  chatty: { label: '话多', per5min: 5, minGap: 20, perHour: 20 },
+};
+
+export function normalizeTalk(value) {
+  return typeof value === 'string' && Object.hasOwn(TALK_PRESETS, value) ? value : 'normal';
+}
+
+export function talkBudgetLine(value) {
+  const budget = TALK_PRESETS[normalizeTalk(value)];
+  return `每 5 分钟最多 ${budget.per5min} 句 · 普通消息至少隔 ${budget.minGap} 秒 · 每小时最多 ${budget.perHour} 句`;
+}
+
 export function llmPatch(input) {
   const source = input && typeof input === 'object' ? input : {};
   const switches = source.switches && typeof source.switches === 'object' ? source.switches : {};
@@ -2314,6 +2341,7 @@ export function llmPatch(input) {
   };
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
   if (source.wake && typeof source.wake === 'object') patch.wake = normalizeWake(source.wake);
+  if (source.talk !== undefined) patch.talk = normalizeTalk(source.talk);
   // memory knobs 同理：只有显式带上才写入，避免旧保存路径抹掉后端默认。
   if (source.memory && typeof source.memory === 'object') {
     patch.memory = memoryKnobsPatch(source.memory, source.memoryFallback || null);
@@ -2369,6 +2397,7 @@ export function llmPatchMatches(patch, savedLlm) {
   const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
   if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
   if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
+  if (patch.talk !== undefined && normalizeTalk(savedLlm.talk) !== patch.talk) return false;
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
   if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
   if (

@@ -117,6 +117,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     knowledge: true,
     members: true,
     auto: true,
+    talk: 'normal',
     direct: true,
     stickers: true,
     model: '',
@@ -125,6 +126,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
     comment_live: true,
     personas: llmPersonas(),
+    ...config.llm,
   });
   const llmReadback = () => ({
     providers: [{
@@ -140,12 +142,12 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     memory: [],
     members: [],
     stickers: [],
-    selection: '',
+    selection: llmConfig().model,
     personas: llmPersonas(),
     search: { enabled: true, backend: 'tavily', endpoint: '', max_uses: 2, key_set: true },
     decide: { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, style: 'chat', key_set: true },
     comment_live: true,
-    wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
+    wake: llmConfig().wake,
     participation: {
       available: true,
       now: now(),
@@ -155,7 +157,8 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       ],
       decisions: [
         { local_id: 1, label: '示例群 001', at: now() - 90, trigger: 'mention', outcome: 'sent', outcome_label: '已发送', reason: 'sent', reason_zh: '已发送', layer: 'reply' },
-        { local_id: 2, label: '示例群 002', at: now() - 400, trigger: 'judged', judged: true, probability: 640, outcome: 'judge_no', outcome_label: '判定不接', reason: 'judge_no', reason_zh: '判定不接', layer: 'jev' },
+        { local_id: 2, label: '示例群 002', at: now() - 400, trigger: 'judged', judged: true, sampled_permille: 600, probability: 640, outcome: 'judge_no', outcome_label: '判定不接', reason: 'judge_no', reason_zh: '判定不接', layer: 'jev' },
+        { local_id: 1, label: '示例群 001', at: now() - 450, judged: false, sampled_permille: 80, outcome: 'sampled_out', outcome_label: '本句未被抽中', reason: 'sampled_out', reason_zh: '本句未被抽中', layer: 'wake' },
       ],
       reasons: [],
       // Section names, sizes and counts only, the same shape the backend sends.

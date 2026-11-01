@@ -40,11 +40,10 @@ fn ignore_reason(reason: participation::Ignore) -> &'static str {
     match reason {
         Ignore::Disabled => Reason::AutoOff.id(),
         Ignore::Muted(_) => Reason::Muted.id(),
-        Ignore::LowAttention => Reason::AttentionLow.id(),
+        Ignore::Sampled(_) => Reason::SampledOut.id(),
         Ignore::JudgeOff => Reason::JudgeOff.id(),
         Ignore::Sticker => Reason::StickerStreak.id(),
-        Ignore::Density => Reason::Density.id(),
-        Ignore::Burst => Reason::JudgedBurst.id(),
+        Ignore::Budget => Reason::Budget.id(),
     }
 }
 
@@ -59,7 +58,6 @@ fn log_reason(reason: super::pipeline::Reason, detail: &str) {
         | super::pipeline::Reason::StopPhrase
         | super::pipeline::Reason::BudgetHourly
         | super::pipeline::Reason::JudgeHourly
-        | super::pipeline::Reason::JudgedBurst
         | super::pipeline::Reason::StickerStreak => {
             tracing::info!(layer, reason = id, reason_zh = zh, "{detail}");
         }
@@ -99,6 +97,7 @@ struct DecisionNote<'a> {
     trigger: Option<super::super::llm::Trigger>,
     judged: bool,
     probability: Option<u32>,
+    sampled_p: Option<f32>,
     intent: Option<&'a str>,
     post_bot_next: bool,
     inflight_followup: bool,
@@ -110,6 +109,7 @@ impl<'a> DecisionNote<'a> {
             trigger: Some(trigger),
             judged: matches!(trigger, super::super::llm::Trigger::Judged),
             probability: None,
+            sampled_p: None,
             intent: None,
             post_bot_next: false,
             inflight_followup: false,
@@ -121,6 +121,7 @@ impl<'a> DecisionNote<'a> {
             trigger: Some(super::super::llm::Trigger::Judged),
             judged: true,
             probability,
+            sampled_p: None,
             intent,
             post_bot_next: false,
             inflight_followup: false,
@@ -132,6 +133,7 @@ impl<'a> DecisionNote<'a> {
             trigger: None,
             judged: false,
             probability: None,
+            sampled_p: None,
             intent: None,
             post_bot_next: false,
             inflight_followup: false,
@@ -140,6 +142,11 @@ impl<'a> DecisionNote<'a> {
 
     fn with_post_bot(mut self) -> Self {
         self.post_bot_next = true;
+        self
+    }
+
+    fn with_sampling(mut self, p: f32) -> Self {
+        self.sampled_p = Some(p);
         self
     }
 
@@ -428,6 +435,7 @@ impl Worker {
             return;
         }
         // Line is already in the transcript from the capture-time entry().
+        let local_id = self.roster.assistant_target(openid).map(|(id, _)| id);
         if signal.addressed() {
             // D3/D8: Answer + clear post_bot; never cancelled the R-flight.
             {
@@ -439,9 +447,7 @@ impl Worker {
                     openid,
                     now,
                     signal,
-                    self.cfg.llm.auto,
-                    self.judge_ready(),
-                    self.cfg.llm.post_bot_judge_secs(),
+                    self.participation_gate(content, local_id),
                 );
             }
             let trigger = signal
@@ -477,22 +483,14 @@ impl Worker {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             book.arm_force_jev_once(openid, now);
         }
-        let judge_ready = self.judge_ready();
-        let post_bot_ttl = self.cfg.llm.post_bot_judge_secs();
+        let gate = self.participation_gate(content, local_id);
         let (plan, post_bot_armed_at, inflight) = {
             let mut book = self
                 .participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let armed_at = book.post_bot_armed_at(openid);
-            let plan = book.plan(
-                openid,
-                now,
-                signal,
-                self.cfg.llm.auto,
-                judge_ready,
-                post_bot_ttl,
-            );
+            let plan = book.plan(openid, now, signal, gate);
             let armed_for_jev = match &plan {
                 participation::Plan::AskJudge(_) => armed_at,
                 _ => None,
@@ -502,12 +500,38 @@ impl Worker {
         let _ = inflight;
         match plan {
             participation::Plan::Ignore(reason) => {
-                if !matches!(signal, participation::Signal::Skip) {
-                    self.drop_decision(openid, now, msg_id, ignore_reason(reason));
+                if signal != participation::Signal::Skip
+                    || matches!(
+                        reason,
+                        participation::Ignore::Sampled(_) | participation::Ignore::Budget
+                    )
+                {
+                    let note = match reason {
+                        participation::Ignore::Sampled(p) => {
+                            DecisionNote::dropped().with_sampling(p)
+                        }
+                        _ => DecisionNote::dropped(),
+                    };
+                    self.note_decision(
+                        openid,
+                        now,
+                        msg_id,
+                        note.with_inflight(),
+                        participation::DecisionOutcome::Dropped(ignore_reason(reason)),
+                    );
                 }
                 self.log_plan_ignore(reason);
             }
             participation::Plan::AskJudge(snapshot) => {
+                self.note_decision(
+                    openid,
+                    now,
+                    msg_id,
+                    DecisionNote::dropped()
+                        .with_sampling(snapshot.sampled_p)
+                        .with_inflight(),
+                    participation::DecisionOutcome::Pending,
+                );
                 // Q3: reuse post_bot_jev id when armed; otherwise judge path
                 // reasons; always stamp inflight_followup flag.
                 if post_bot_armed_at.is_some() {
@@ -609,21 +633,25 @@ impl Worker {
         note: DecisionNote<'_>,
         outcome: participation::DecisionOutcome,
     ) {
-        self.participation
+        let mut book = self
+            .participation
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note_decision(
-                group,
-                now,
-                msg_id,
-                note.trigger,
-                note.judged,
-                note.probability,
-                note.intent,
-                outcome,
-                note.post_bot_next,
-                note.inflight_followup,
-            );
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        book.note_decision(
+            group,
+            now,
+            msg_id,
+            note.trigger,
+            note.judged,
+            note.probability,
+            note.intent,
+            outcome,
+            note.post_bot_next,
+            note.inflight_followup,
+        );
+        if let Some(p) = note.sampled_p {
+            book.note_sampled(group, msg_id, p);
+        }
     }
 
     fn drop_decision(&self, group: &str, now: u64, msg_id: &str, reason: &'static str) {
@@ -1138,6 +1166,7 @@ impl Worker {
         let bare_picture =
             content.trim().is_empty() && attachment.is_some_and(|attachment| attachment.is_image());
         let wake = &self.cfg.llm.wake;
+        let judge_ready = self.judge_ready();
         let (signal, already_answered) = {
             let memory = super::super::llm::memory::lock(&self.llm_memory);
             let heard = super::super::routing::Heard {
@@ -1151,10 +1180,10 @@ impl Worker {
             // The name door can be shut by the operator; the other two are the
             // wider doors and only get consulted when nothing else matched.
             let decided = match decided {
-                super::super::routing::Group::NameHit if !wake.name => {
+                super::super::routing::Group::NameHit if !wake.name && !judge_ready => {
                     super::super::routing::Group::Skip
                 }
-                super::super::routing::Group::Skip if wake.expands() => {
+                super::super::routing::Group::Skip if !judge_ready && wake.expands() => {
                     super::super::routing::unprompted(
                         &content,
                         super::super::routing::Unprompted {
@@ -1199,8 +1228,8 @@ impl Worker {
             tracing::debug!("这条消息已经作为 @ 回答过，不再走自动路径");
             return;
         }
-        let judge_ready = self.judge_ready();
         let post_bot_ttl = self.cfg.llm.post_bot_judge_secs();
+        let gate = self.participation_gate(&content, Some(local_id));
         let (plan, post_bot_armed_at) = {
             let mut book = self
                 .participation
@@ -1213,14 +1242,7 @@ impl Worker {
                 );
             }
             let armed_at = book.post_bot_armed_at(openid);
-            let plan = book.plan(
-                openid,
-                now,
-                signal,
-                self.cfg.llm.auto,
-                judge_ready,
-                post_bot_ttl,
-            );
+            let plan = book.plan(openid, now, signal, gate);
             // D3 Answer may have cleared the arm inside plan; keep the snap
             // only when we still intend to force Jev on this line.
             let armed_for_jev = match &plan {
@@ -1240,15 +1262,36 @@ impl Worker {
         }
         match plan {
             participation::Plan::Ignore(reason) => {
-                // A line nobody addressed and no rule caught is not a
-                // decision the panel needs to see; only lines that had a
-                // real door and were then refused are worth a row.
-                if !matches!(signal, participation::Signal::Skip) {
-                    self.drop_decision(openid, now, msg_id, ignore_reason(reason));
+                if signal != participation::Signal::Skip
+                    || matches!(
+                        reason,
+                        participation::Ignore::Sampled(_) | participation::Ignore::Budget
+                    )
+                {
+                    let note = match reason {
+                        participation::Ignore::Sampled(p) => {
+                            DecisionNote::dropped().with_sampling(p)
+                        }
+                        _ => DecisionNote::dropped(),
+                    };
+                    self.note_decision(
+                        openid,
+                        now,
+                        msg_id,
+                        note,
+                        participation::DecisionOutcome::Dropped(ignore_reason(reason)),
+                    );
                 }
                 self.log_plan_ignore(reason);
             }
             participation::Plan::AskJudge(snapshot) => {
+                self.note_decision(
+                    openid,
+                    now,
+                    msg_id,
+                    DecisionNote::dropped().with_sampling(snapshot.sampled_p),
+                    participation::DecisionOutcome::Pending,
+                );
                 if post_bot_armed_at.is_some() {
                     log_reason(super::pipeline::Reason::PostBotJev, "出站后下一句进入快判");
                 }
@@ -1336,6 +1379,37 @@ impl Worker {
         self.cfg.llm.decide.enabled
     }
 
+    fn participation_gate(&self, content: &str, local_id: Option<u32>) -> participation::Gate {
+        let llm = &self.cfg.llm;
+        participation::Gate {
+            auto: llm.auto,
+            judge_ready: self.judge_ready(),
+            post_bot_ttl: llm.post_bot_judge_secs(),
+            talk: llm.talk,
+            target: super::super::llm::decide::Judge::hourly(&llm.decide),
+            hints: super::super::llm::decide::Hints {
+                named: super::super::routing::calls_bot(content, &llm.aliases),
+                topic: super::super::routing::asks_about_stream(content, &llm.wake.keywords),
+                question: super::super::routing::reads_as_question(content),
+                memes: super::super::llm::meme::terms_in(&self.store, content, local_id),
+            },
+            roll: self.draw_sample(),
+        }
+    }
+
+    fn draw_sample(&self) -> f32 {
+        #[cfg(test)]
+        if let Some(roll) = self.sample_roll {
+            return roll;
+        }
+        let mut bytes = [0u8; 4];
+        if getrandom::fill(&mut bytes).is_err() {
+            return 1.0;
+        }
+        // The high 24 bits fit exactly in f32; even the largest roll stays < 1.
+        (u32::from_le_bytes(bytes) >> 8) as f32 / 16_777_216.0
+    }
+
     /// One line for why the automatic door stayed shut. Kept out of
     /// [`ParticipationBook`] so the decision stays pure and testable.
     fn log_plan_ignore(&self, reason: participation::Ignore) {
@@ -1345,11 +1419,10 @@ impl Worker {
             Ignore::Muted(until) => {
                 tracing::debug!("QQ 群助手静默中（到 {until} 之前），这条不回复");
             }
-            Ignore::LowAttention => tracing::debug!("群里的注意力还不够，先不搭话"),
+            Ignore::Sampled(p) => tracing::debug!(sampled_p = p, "本句未被抽中，先听群里聊"),
             Ignore::JudgeOff => tracing::debug!("没有判定服务，这条不搭话"),
             Ignore::Sticker => tracing::info!("[notify] 群里连着发表情包，这次不接"),
-            Ignore::Density => tracing::debug!("群里刚听过回复，这次不再搭话"),
-            Ignore::Burst => tracing::info!("接话判定连着接了两次，先歇一会儿，等有人叫它再说"),
+            Ignore::Budget => tracing::debug!("话量额度已满或间隔未到，这次不再搭话"),
         }
     }
 
@@ -1423,6 +1496,21 @@ impl Worker {
         }
         if super::super::llm::decide::Judge::new(cfg, &self.llm_decide_key).is_none() {
             return Err(Reason::JudgeOff);
+        }
+        let mut speaking = self
+            .llm_auto
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(openid)
+            .cloned()
+            .unwrap_or_default();
+        if speaking.try_allow(
+            now,
+            LLM_AUTO_FLOOR_SECS,
+            self.cfg.llm.talk.budget().per_hour as u32,
+        ) != super::budget::Allowed::Ok
+        {
+            return Err(Reason::Budget);
         }
         let hourly = super::super::llm::decide::Judge::hourly(cfg);
         // Peek without booking; spawn_judge commits.
@@ -1617,7 +1705,10 @@ impl Worker {
             attention: snapshot.attention,
             fatigue: snapshot.fatigue,
             unasked_streak: snapshot.unasked_streak,
-            burst: snapshot.burst,
+            budget_left: snapshot.budget_left,
+            recent_share: snapshot.recent_share,
+            sampled_p: snapshot.sampled_p,
+            hints: snapshot.hints,
             line: candidate.clone(),
             followup_arm,
             trigger_reason,
@@ -1773,7 +1864,7 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .can_answer_judged(asked.openid, now);
+            .can_answer_judged(asked.openid, now, self.cfg.llm.talk);
         match allowed {
             Ok(_) => {}
             Err(reason) => {
@@ -1785,14 +1876,8 @@ impl Worker {
                     Ignore::Muted(until) => {
                         tracing::debug!("接话判定结果到了，但群里正安静（到 {until}）");
                     }
-                    Ignore::LowAttention => {
-                        tracing::debug!("接话判定结果到了，但群里的注意力已经不够");
-                    }
-                    Ignore::Density => {
-                        tracing::debug!("接话判定结果到了，但群里刚听过回复");
-                    }
-                    Ignore::Burst => {
-                        tracing::info!("接话判定连着接了两次，先歇一会儿，等有人叫它再说");
+                    Ignore::Budget => {
+                        tracing::debug!("接话判定结果到了，但话量额度已经用完");
                     }
                     other => tracing::debug!(?other, "接话判定结果被忽略"),
                 }
@@ -1856,8 +1941,8 @@ impl Worker {
             ),
             BudgetBucket::Auto => (
                 Arc::clone(&self.llm_auto),
-                LLM_AUTO_MIN_SECS,
-                LLM_AUTO_PER_HOUR,
+                LLM_AUTO_FLOOR_SECS,
+                self.cfg.llm.talk.budget().per_hour as u32,
             ),
         };
         {

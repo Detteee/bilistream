@@ -290,14 +290,14 @@ test('页面骨架有 wake 控件、默认占位与关键文案', async () => {
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `页面里必须有 #${id}`);
   }
-  assert.match(html, /什么时候能插话/);
+  assert.match(html, /没有 Jev 时/);
   assert.match(html, /名字命中/);
   assert.match(html, /文本里出现「它的名字」里任一个，就算在叫它。/);
   assert.match(html, /话题命中/);
-  assert.match(html, /消息里出现这些词也算在叫它；关掉就不看词表。/);
+  assert.match(html, /关闭时勾选后才按词接话/);
   assert.match(html, /随机插话/);
   assert.match(html, /每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。/);
-  assert.match(html, /这三项只在「自动接话」开着时生效。/);
+  assert.match(html, /Jev 关闭时按这些规则插话/);
   assert.match(html, /min="0" max="200" step="10"/);
   assert.match(html, />‰</);
   for (const word of WAKE_DEFAULT_KEYWORDS) assert.match(html, new RegExp(word));
