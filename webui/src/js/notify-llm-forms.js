@@ -1295,7 +1295,7 @@ async function saveConfig() {
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
-    activateLlmTab('chat');
+    activateLlmTab('gate');
     showError(els.wakeError, wakeIssue);
     return;
   }

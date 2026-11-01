@@ -146,6 +146,35 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     decide: { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, style: 'chat', key_set: true },
     comment_live: true,
     wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
+    participation: {
+      available: true,
+      now: now(),
+      groups: [
+        { local_id: 1, label: '示例群 001', messages: 120, replies: 9, continues: 3, judged: 14, judged_passed: 4, replies_per_100: 7.5, continue_share: 0.33, judge_pass_rate: 0.29 },
+        { local_id: 2, label: '示例群 002', messages: 36, replies: 2, judged: 3, judged_passed: 1, replies_per_100: 5.6, judge_pass_rate: 0.33 },
+      ],
+      decisions: [
+        { local_id: 1, label: '示例群 001', at: now() - 90, trigger: 'mention', outcome: 'sent', outcome_label: '已发送', reason: 'sent', reason_zh: '已发送', layer: 'reply' },
+        { local_id: 2, label: '示例群 002', at: now() - 400, trigger: 'judged', judged: true, probability: 640, outcome: 'judge_no', outcome_label: '判定不接', reason: 'judge_no', reason_zh: '判定不接', layer: 'jev' },
+      ],
+      reasons: [],
+      // Section names, sizes and counts only, the same shape the backend sends.
+      context: [
+        { local_id: 1, label: '示例群 001', replies: [{ at: now() - 90, trigger: 'mention', total: 3120, sections: [
+          { key: 'snapshot', label: '节目摘要', chars: 260, items: 1 },
+          { key: 'transcript', label: '群聊记录', chars: 1430, items: 14 },
+          { key: 'recall', label: '你记得的', chars: 210, items: 2 },
+          { key: 'memes', label: '梗参考', chars: 120, items: 1 },
+          { key: 'how', label: '怎么聊', chars: 840, items: 1 },
+          { key: 'turn', label: '本轮', chars: 260, items: 1 },
+        ] }] },
+        { local_id: 2, label: '示例群 002', replies: [{ at: now() - 400, trigger: 'judged', total: 1980, sections: [
+          { key: 'transcript', label: '群聊记录', chars: 880, items: 9 },
+          { key: 'knowledge', label: '频道知识', chars: 360, items: 2 },
+          { key: 'how', label: '怎么聊', chars: 740, items: 1 },
+        ] }] },
+      ],
+    },
   });
   const settings = () => ({ pending_live_events: pending(), revision, card_font: cardFont(), config: { ...shownConfig(), llm: llmConfig() }, llm: llmReadback(), secret_revision: 1, openid_revision: 1, credentials_generation: 7, watch_revision: 1, appsecret_set: true, openid_set: true, openid_bound_at: now() - 86400, ...budget(), ...watchFields() });
   const status = () => {

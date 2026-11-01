@@ -220,10 +220,10 @@ test('知识库 HTML: kb_search toggle+help ids; no new tab / marketplace / meme
   // kb_search block itself must not host meme_lookup UI (meme plane is a sibling section).
   const kbBlock = html.slice(html.indexOf('id="notify-llm-kb-tools"'), html.indexOf('id="notify-llm-knowledge-upload"'));
   assert.doesNotMatch(kbBlock, /meme_lookup|notify-llm-meme/);
-  // Still on the judge/search page — knowledge section exists, no extra llm tab.
-  assert.match(html, /data-llm-tab="judge"/);
+  // Still on the 知识与梗 page — knowledge section exists, no extra llm tab.
+  assert.match(html, /data-llm-tab="knowledge"/);
   const tabMatches = html.match(/class="notify-llm-tab"/g) || [];
-  assert.ok(tabMatches.length <= 4, `unexpected extra tabs: ${tabMatches.length}`);
+  assert.ok(tabMatches.length <= 6, `unexpected extra tabs: ${tabMatches.length}`);
 });
 
 test('renderKnowledgeInto still paints docs and kb tools together', () => {

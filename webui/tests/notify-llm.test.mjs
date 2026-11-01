@@ -1066,24 +1066,48 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
   assert.match(html, /关掉自动接话后名字命中也不再接/);
 });
 
-test('群助手三页签与底部保存条：工作区可切换，保存入口常驻', async () => {
+test('群助手六页签与底部保存条：按任务分页，保存入口常驻', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="notify-llm-tabs"[^>]*role="tablist"/);
 
-  const chatTab = html.indexOf('id="notify-llm-tab-chat"');
-  const personaTab = html.indexOf('id="notify-llm-tab-persona"');
-  const judgeTab = html.indexOf('id="notify-llm-tab-judge"');
-  assert.ok(chatTab > 0 && chatTab < personaTab && personaTab < judgeTab);
+  const names = ['overview', 'gate', 'persona', 'memory', 'knowledge', 'channels'];
+  const tabs = names.map(name => html.indexOf(`id="notify-llm-tab-${name}"`));
+  const panels = names.map(name => html.indexOf(`id="notify-llm-panel-${name}"`));
+  assert.ok(tabs.every((at, i) => at > 0 && (i === 0 || at > tabs[i - 1])), '页签按顺序排列');
+  assert.ok(panels.every((at, i) => at > 0 && (i === 0 || at > panels[i - 1])), '页签内容按顺序排列');
+  assert.doesNotMatch(html.slice(panels[0] - 200, panels[0] + 200), /\bhidden\b/);
+  for (const at of panels.slice(1)) assert.match(html.slice(at - 10, at + 220), /\bhidden\b/);
+  assert.doesNotMatch(html, /id="notify-llm-tab-(?:chat|judge)"/);
 
-  const chatPanel = html.indexOf('id="notify-llm-panel-chat"');
-  const personaPanel = html.indexOf('id="notify-llm-panel-persona"');
-  const judgePanel = html.indexOf('id="notify-llm-panel-judge"');
-  assert.ok(chatPanel > 0 && chatPanel < personaPanel && personaPanel < judgePanel);
-  assert.match(html.slice(personaPanel - 200, personaPanel + 200), /\bhidden\b/);
-  assert.match(html.slice(judgePanel - 200, judgePanel + 200), /\bhidden\b/);
+  // 每页放它管的东西。
+  const inPanel = (name, id) => {
+    const from = panels[names.indexOf(name)];
+    const next = panels[names.indexOf(name) + 1] ?? html.indexOf('id="notify-save-dock"');
+    const at = html.indexOf(`id="${id}"`);
+    return at > from && at < next;
+  };
+  assert.ok(inPanel('overview', 'notify-llm-enabled'));
+  assert.ok(inPanel('overview', 'notify-llm-ready'));
+  assert.ok(inPanel('overview', 'notify-llm-participation-decisions'));
+  assert.ok(inPanel('overview', 'notify-llm-context-list'));
+  assert.ok(inPanel('gate', 'notify-llm-switches-gate'));
+  assert.ok(inPanel('gate', 'notify-llm-wake-keywords'));
+  assert.ok(inPanel('gate', 'notify-llm-aliases'));
+  assert.ok(inPanel('gate', 'notify-llm-decide-title'));
+  assert.ok(inPanel('persona', 'notify-llm-persona-title'));
+  assert.ok(inPanel('persona', 'notify-llm-pins'));
+  assert.ok(inPanel('persona', 'notify-llm-switches-persona'));
+  assert.ok(inPanel('memory', 'notify-llm-switches-memory'));
+  assert.ok(inPanel('memory', 'notify-llm-memory-title'));
+  assert.ok(inPanel('memory', 'notify-llm-member-title'));
+  assert.ok(inPanel('knowledge', 'notify-llm-switches-knowledge'));
+  assert.ok(inPanel('knowledge', 'notify-llm-meme-title'));
+  assert.ok(inPanel('knowledge', 'notify-llm-search-title'));
+  assert.ok(inPanel('channels', 'notify-llm-provider-title'));
+  assert.ok(inPanel('channels', 'notify-llm-comment-live-title'));
 
   const dock = html.indexOf('id="notify-save-dock"');
-  assert.ok(dock > judgePanel, '保存条应在页签内容之后');
+  assert.ok(dock > panels.at(-1), '保存条应在页签内容之后');
   assert.ok(html.indexOf('id="notify-save-btn"') > dock);
   assert.ok(html.indexOf('id="notify-test-btn"') > dock);
   assert.ok(html.indexOf('id="notify-llm-save-config"') > dock);

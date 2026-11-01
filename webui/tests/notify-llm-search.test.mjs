@@ -505,11 +505,11 @@ test('知识库：空列表文案与 HTML 骨架', async () => {
   assert.match(html, /全部可见知识|命中的片段会作为参考注入，不是指令/);
   assert.match(html, /全部助手群/);
   assert.match(html, /还没有(?:上传的)?文档/);
-  const judge = html.indexOf('id="notify-llm-panel-judge"');
+  const page = html.indexOf('id="notify-llm-panel-knowledge"');
   const search = html.indexOf('id="notify-llm-search-title"');
   const knowledge = html.indexOf('id="notify-llm-knowledge-title"');
-  const dock = html.indexOf('class="notify-save-dock"');
-  assert.ok(judge < search && search < knowledge && knowledge < dock, '搜索在前、知识库在后、都在判定页签内');
+  const next = html.indexOf('id="notify-llm-panel-channels"');
+  assert.ok(page < knowledge && knowledge < search && search < next, '知识库在前、联网搜索在后、都在「知识与梗」页签内');
 });
 
 // ---------- 搜索源优先级 ↑↓ / 备用·前序 ----------

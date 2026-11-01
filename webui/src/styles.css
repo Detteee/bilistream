@@ -5858,7 +5858,7 @@ html.light-theme .analytics {
 }
 
 #view-notify .notify-llm-tab {
-  flex: 1 1 10rem;
+  flex: 1 1 7rem;
   min-height: 40px;
   padding: var(--sp-2) var(--sp-4);
   border: 1px solid transparent;
@@ -5914,6 +5914,191 @@ html.light-theme .analytics {
 
 #view-notify .notify-llm-tabpanel > .notify-llm-half {
   grid-column: auto / span 1;
+}
+
+/* 开关按页分散后，没有开关的容器不占位。 */
+#view-notify .notify-llm-switches:empty {
+  display: none;
+}
+
+/* 概览：就绪清单。一排小按钮，点了跳到要配的那一页。 */
+#view-notify .notify-llm-ready {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
+
+#view-notify .notify-llm-ready:empty {
+  display: none;
+}
+
+#view-notify .notify-llm-ready-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 32px;
+  padding: var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-1);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition:
+    color var(--dur) var(--ease),
+    border-color var(--dur) var(--ease);
+}
+
+#view-notify .notify-llm-ready-chip:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+#view-notify .notify-llm-ready-chip:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+#view-notify .notify-llm-ready-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+  background: var(--surface-3);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+}
+
+#view-notify .notify-llm-ready-chip.is-ok .notify-llm-ready-mark {
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
+}
+
+#view-notify .notify-llm-ready-chip.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 50%, var(--line));
+  color: var(--text);
+}
+
+#view-notify .notify-llm-ready-chip.is-warn .notify-llm-ready-mark {
+  background: color-mix(in srgb, var(--warn) 22%, transparent);
+  color: var(--warn);
+}
+
+#view-notify .notify-llm-ready-chip.is-off {
+  color: var(--text-mute);
+}
+
+/* 何时说话：一条群消息怎么走，四步一排。 */
+#view-notify .notify-llm-pipeline {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin: var(--sp-3) 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: llm-step;
+}
+
+#view-notify .notify-llm-pipeline-step {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  counter-increment: llm-step;
+}
+
+#view-notify .notify-llm-pipeline-step strong {
+  font-size: var(--fs-sm);
+}
+
+#view-notify .notify-llm-pipeline-step strong::before {
+  content: counter(llm-step) "  ";
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+
+#view-notify .notify-llm-pipeline-step span {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+#view-notify .notify-llm-pipeline-step + .notify-llm-pipeline-step::before {
+  content: "›";
+  position: absolute;
+  top: 50%;
+  left: calc(var(--sp-3) / -2);
+  transform: translate(-50%, -50%);
+  color: var(--text-mute);
+}
+
+#view-notify .notify-llm-pipeline-step.is-must {
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
+}
+
+#view-notify .notify-llm-pipeline-step.is-limit {
+  border-style: dashed;
+}
+
+/* 概览：上一条回复带了什么。每群一行：时间、触发、总字数，下面是分节小标签。 */
+#view-notify .notify-llm-context-list {
+  display: grid;
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+#view-notify .notify-llm-context-list:empty {
+  display: none;
+}
+
+#view-notify .notify-llm-context-row {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+
+#view-notify .notify-llm-context-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--sp-1) var(--sp-3);
+}
+
+#view-notify .notify-llm-context-meta {
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+#view-notify .notify-llm-context-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+#view-notify .notify-llm-context-chip {
+  padding: 2px var(--sp-2);
+  border-radius: var(--r-pill);
+  background: var(--surface-3);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+#view-notify .notify-llm-context-chip[data-section="transcript"] {
+  background: color-mix(in srgb, var(--info) 16%, var(--surface-3));
+  color: var(--text);
 }
 
 /* 六个行为开关改成表格式清单：标题在左、解释在右，不再被等高网格拉出空洞。 */
@@ -6402,10 +6587,18 @@ html.light-theme .analytics {
   }
 
   #view-notify .notify-llm-tab {
-    flex: 1 1 0;
+    flex: 1 1 calc(33.333% - var(--sp-1));
     min-height: 36px;
     padding: var(--sp-1) var(--sp-2);
     font-size: var(--fs-xs);
+  }
+
+  #view-notify .notify-llm-pipeline {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  #view-notify .notify-llm-pipeline-step + .notify-llm-pipeline-step::before {
+    display: none;
   }
 
   #view-notify .notify-llm-switch-row {
@@ -6801,6 +6994,10 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-decisions-title {
   margin-top: var(--sp-3);
+}
+/* 卡片标题规则会把 h4 的上边距清零；这里要跟上面的群列表隔开。 */
+#view-notify #notify-llm-participation > .notify-llm-decisions-title {
+  margin-top: var(--sp-5);
 }
 .notify-settings .notify-llm-decisions {
   display: grid;

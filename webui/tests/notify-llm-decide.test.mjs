@@ -480,10 +480,8 @@ test('接话判定在判定页签内，id、默认值与关键文案齐全', asy
   assert.match(html, /id="notify-llm-decide-per-hour"[^>]*value="60"/);
   assert.match(html, /id="notify-llm-decide-model"[^>]*value="jev-latest"/);
 
-  const judge = html.indexOf('id="notify-llm-panel-judge"');
+  const gate = html.indexOf('id="notify-llm-panel-gate"');
   const decide = html.indexOf('id="notify-llm-decide-title"');
-  const search = html.indexOf('id="notify-llm-search-title"');
-  const dock = html.indexOf('class="notify-save-dock"');
-  assert.ok(judge < decide && decide < search && search < dock,
-    '接话判定与联网搜索同在判定页签内，且在保存条之前');
+  const next = html.indexOf('id="notify-llm-panel-persona"');
+  assert.ok(gate > 0 && gate < decide && decide < next, '接话判定在「何时说话」页签内');
 });

@@ -1,8 +1,10 @@
-// 群助手页签：接话 / 人格与记忆 / 判定与搜索。
+// 群助手页签：概览 / 何时说话 / 人格 / 记忆 / 知识与梗 / 模型与通道。
 //
 // 群助手字段多、保存路径多，一屏铺开会把保存按钮推到很远。这里只做
 // 「显示哪一组卡片」这一件事，不碰表单值，也不产生新的保存路径。
-const TAB_NAMES = ['chat', 'persona', 'judge'];
+import { LLM_TABS } from './notify-llm-view.js';
+
+const TAB_NAMES = LLM_TABS.map(tab => tab.name);
 
 function tabButtons() {
   return [...document.querySelectorAll('#notify-llm-tabs [role="tab"]')];
@@ -38,6 +40,13 @@ export function initLlmTabs() {
     const button = event.target?.closest?.('#notify-llm-tabs [role="tab"]');
     if (!button) return;
     activateLlmTab(button.dataset.llmTab);
+  });
+
+  // 面板里任何带 data-llm-goto 的按钮（概览的就绪清单）都能跳页。
+  document.getElementById('notify-llm')?.addEventListener('click', event => {
+    const goto = event.target?.closest?.('[data-llm-goto]');
+    if (!goto) return;
+    activateLlmTab(goto.dataset.llmGoto, { focus: true });
   });
 
   list.addEventListener('keydown', event => {

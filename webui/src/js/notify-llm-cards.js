@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, LLM_MEMORY_LAYER_ORDER, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, memoryLayerLabelsSafe, normalizeMemoryKnobs, normalizeMemorySummaryStats, memorySummarySoakLine, memorySummaryReasonTitle, LLM_MEMORY_WINDOW_SUMMARY_LABEL, LLM_MEMORY_WINDOW_SUMMARY_HELP, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 export function setHidden(el, hidden) {
@@ -101,10 +101,29 @@ function badge(doc, id, text, className = 'cluster-badge') {
   return span;
 }
 
-function renderSwitches(doc, container, current, disabled) {
-  if (!container) return;
+// 每个开关画进它那一页的容器；某页没有容器（旧页面、测试桩）就落回总表。
+const SWITCH_HOMES = {
+  overview: 'switches',
+  gate: 'switchesGate',
+  persona: 'switchesPersona',
+  memory: 'switchesMemory',
+  knowledge: 'switchesKnowledge',
+};
+
+function renderSwitches(doc, els, current, disabled) {
+  const groups = new Map();
+  for (const item of LLM_SWITCHES) {
+    const container = els?.[SWITCH_HOMES[item.home]] || els?.switches;
+    if (!container) continue;
+    if (!groups.has(container)) groups.set(container, []);
+    groups.get(container).push(item);
+  }
+  for (const [container, items] of groups) renderSwitchRows(doc, container, items, current, disabled);
+}
+
+function renderSwitchRows(doc, container, items, current, disabled) {
   const switches = current?.switches || {};
-  container.replaceChildren(...LLM_SWITCHES.map(item => {
+  container.replaceChildren(...items.map(item => {
     const row = doc.createElement('label');
     row.className = 'notify-llm-switch-row';
     const control = doc.createElement('span');
@@ -797,7 +816,64 @@ function renderParticipationLegend(doc, els, layers) {
   }));
 }
 
+// 概览的就绪清单：一排小按钮，点了跳到要配的那一页。
+function renderReadiness(doc, els, current) {
+  if (!els?.ready) return;
+  if (current?.ready !== true) {
+    els.ready.replaceChildren();
+    return;
+  }
+  els.ready.replaceChildren(...llmReadiness(current).map(item => {
+    const chip = doc.createElement('button');
+    chip.type = 'button';
+    chip.className = `notify-llm-ready-chip is-${item.state}`;
+    chip.dataset.readyKey = item.key;
+    chip.dataset.llmGoto = item.tab;
+    const mark = doc.createElement('span');
+    mark.className = 'notify-llm-ready-mark';
+    mark.setAttribute('aria-hidden', 'true');
+    mark.textContent = item.state === 'ok' ? '✓' : item.state === 'warn' ? '!' : '·';
+    const text = doc.createElement('span');
+    text.textContent = item.text;
+    chip.append(mark, text);
+    return chip;
+  }));
+}
+
+// 「上一条回复带了什么」：每个群最近一次回复的参考分节与大小。
+function renderContextInto(doc, els, context) {
+  if (!els?.contextList) return;
+  const rows = contextRows(context);
+  if (els.contextEmpty) els.contextEmpty.hidden = rows.length > 0;
+  els.contextList.replaceChildren(...rows.map(row => {
+    const item = doc.createElement('li');
+    item.className = 'notify-llm-context-row';
+    item.dataset.localId = String(row.localId);
+    const head = doc.createElement('div');
+    head.className = 'notify-llm-context-head';
+    const label = doc.createElement('strong');
+    label.textContent = row.label;
+    const meta = doc.createElement('span');
+    meta.className = 'notify-llm-context-meta';
+    const trigger = PARTICIPATION_TRIGGERS[row.trigger] || row.trigger || '—';
+    meta.textContent = `${formatUtc8(row.at)} · ${trigger} · 共 ${shortChars(row.total)} 字`;
+    head.append(label, meta);
+    const chips = doc.createElement('div');
+    chips.className = 'notify-llm-context-chips';
+    chips.replaceChildren(...row.chips.map(chip => {
+      const span = doc.createElement('span');
+      span.className = 'notify-llm-context-chip';
+      span.dataset.section = chip.key;
+      span.textContent = chip.text;
+      return span;
+    }));
+    item.append(head, chips);
+    return item;
+  }));
+}
+
 function renderParticipationInto(doc, els, participation, options = {}) {
+  renderContextInto(doc, els, participation?.context);
   if (!els?.participationGroups && !els?.participationDecisions && !els?.participationLegend) return;
   const view = participation && typeof participation === 'object' ? participation : {};
   const groups = Array.isArray(view.groups) ? view.groups : [];
@@ -2275,7 +2351,8 @@ function renderLlmInto(doc, els, current, options = {}) {
     els.commentGrace.value = String(current?.commentGrace ?? 30);
     els.commentGrace.disabled = disabled;
   }
-  renderSwitches(doc, els.switches, current, disabled);
+  renderSwitches(doc, els, current, disabled);
+  renderReadiness(doc, els, current);
   renderProviders(doc, els, current, { disabled, editing: state.editingProvider !== null });
   renderModelSelect(
     doc,

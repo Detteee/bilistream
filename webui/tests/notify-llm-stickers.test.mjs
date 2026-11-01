@@ -321,18 +321,20 @@ test('stickers 开关不再是 pending，关闭会进 PUT patch', () => {
   const doc = makeDocument();
   const els = llmElements(doc);
   renderLlmInto(doc, els, llmView(notifyData([])), { busy: false });
-  const input = collect(els.switches).find(node => node.id === 'notify-llm-switch-stickers');
+  // 表情包开关画在「人格」页的开关容器里（没有那个容器时落回总表）。
+  const input = collect(els.switchesPersona || els.switches).find(node => node.id === 'notify-llm-switch-stickers');
   assert.ok(input, '缺少 stickers 开关');
   assert.equal(input.disabled, false);
   assert.equal(input.checked, true);
 });
 
-test('页面骨架：区块在成员档案与保存按钮之间，属性与空态齐全', async () => {
+test('页面骨架：区块在「人格」页签内、保存按钮之前，属性与空态齐全', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  const members = html.indexOf('id="notify-llm-members"');
+  const persona = html.indexOf('id="notify-llm-panel-persona"');
+  const memory = html.indexOf('id="notify-llm-panel-memory"');
   const stickers = html.indexOf('id="notify-llm-stickers"');
   const save = html.indexOf('id="notify-llm-save-config"');
-  assert.ok(members > 0 && stickers > members, '表情包区块要在成员档案之后');
+  assert.ok(persona > 0 && stickers > persona && stickers < memory, '表情包区块在「人格」页签内');
   assert.ok(save > stickers, '表情包区块要在保存按钮之前');
 
   for (const id of [

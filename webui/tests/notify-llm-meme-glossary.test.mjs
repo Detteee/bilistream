@@ -333,6 +333,6 @@ test('HTML: meme toggles + CRUD ids; no new tab / AGPL / 表情包 manager', () 
   assert.doesNotMatch(html, /工具市场|AGPL|表情包管理/);
   assert.doesNotMatch(html, /live_status/);
   const tabMatches = html.match(/class="notify-llm-tab"/g) || [];
-  assert.ok(tabMatches.length <= 4, `unexpected extra tabs: ${tabMatches.length}`);
-  assert.match(html, /data-llm-tab="judge"/);
+  assert.ok(tabMatches.length <= 6, `unexpected extra tabs: ${tabMatches.length}`);
+  assert.match(html, /data-llm-tab="knowledge"/);
 });

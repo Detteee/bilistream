@@ -161,34 +161,52 @@ export const THINKING_LABELS = {
 // 标了 `pending: true` 的开关会渲染成只读，并在说明里讲明，避免 admin 以为
 // 打开它就有效果；它们仍然带着 GET 读到的原值提交，因为 `config.llm` 是整块
 // merge-patch 的。
+// 群助手页签：按一条消息走过的四步排（何时说话 → 人格 → 记忆 → 知识与梗），
+// 前面是概览，最后是模型与通道这类一次性配置。
+export const LLM_TABS = [
+  { name: 'overview', label: '概览' },
+  { name: 'gate', label: '何时说话' },
+  { name: 'persona', label: '人格' },
+  { name: 'memory', label: '记忆' },
+  { name: 'knowledge', label: '知识与梗' },
+  { name: 'channels', label: '模型与通道' },
+];
+
+// 每个开关放在它管的那一页；`home` 是那一页里开关列表的容器。
 export const LLM_SWITCHES = [
   {
     key: 'episodic',
+    home: 'memory',
     label: '情景记忆',
     help: '后台把群聊蒸馏成情景记忆；每个群单独存放，私聊不建。',
   },
   {
     key: 'members',
+    home: 'memory',
     label: '成员档案',
     help: '蒸馏时顺手记下每个发言人的稳定信息（身份、喜好、忌讳）；这个人下次说话时只注入他自己那一份，别人的档案不出现。Key 是加盐哈希，面板与日志都看不到 openid。',
   },
   {
     key: 'auto',
+    home: 'gate',
     label: '自动接话',
     help: '打开后才跑名字/话题/概率/判定接话；@ 与引用机器人原话仍可直接答。每群四十五秒一条、每小时最多十条。需要 QQ 群管理员放开机器人可读消息范围，否则收不到群消息。',
   },
   {
     key: 'direct',
+    home: 'overview',
     label: 'admin 私聊',
     help: '只有「QQ 通知」里绑定的那个 admin QQ 号私聊机器人才回（五秒一条、每小时六十条）；QQ 群里的群主/管理员不算，群内也不受影响。私聊会记住上下文，但不写进任何群的情景记忆。',
   },
   {
     key: 'knowledge',
+    home: 'knowledge',
     label: '频道知识',
     help: '标准【频道知识】注入：把命中的运营文档片段注入群聊接话上下文。不是开播通知附句（caption），不是 kb_search 工具。',
   },
   {
     key: 'stickers',
+    home: 'persona',
     label: '表情包',
     help: '图库为空时等于关；关了之后提示词里不出现名字，也不会发图。',
   },
@@ -301,6 +319,13 @@ export const IDS = {
   summary: 'notify-llm-summary',
   enabled: 'notify-llm-enabled',
   switches: 'notify-llm-switches',
+  switchesGate: 'notify-llm-switches-gate',
+  switchesPersona: 'notify-llm-switches-persona',
+  switchesMemory: 'notify-llm-switches-memory',
+  switchesKnowledge: 'notify-llm-switches-knowledge',
+  ready: 'notify-llm-ready',
+  contextList: 'notify-llm-context-list',
+  contextEmpty: 'notify-llm-context-empty',
   wakeName: 'notify-llm-wake-name',
   wakeTopic: 'notify-llm-wake-topic',
   wakeKeywordCount: 'notify-llm-wake-keyword-count',
@@ -938,7 +963,96 @@ export function normalizeParticipation(value) {
     decisions,
     reasons,
     layers: groupReasonsByLayer(reasons),
+    context: normalizeContext(raw.context),
   };
+}
+
+// 每次回复带了哪些参考分节、各多大：只有名字、字数和条数，没有正文。
+export function normalizeContext(value) {
+  return (Array.isArray(value) ? value : []).flatMap(item => {
+    const row = item && typeof item === 'object' ? item : {};
+    const localId = intOr(row.local_id, null);
+    if (localId === null) return [];
+    const replies = (Array.isArray(row.replies) ? row.replies : []).map(reply => {
+      const r = reply && typeof reply === 'object' ? reply : {};
+      return {
+        at: intOr(r.at, 0),
+        trigger: String(r.trigger ?? ''),
+        total: intOr(r.total, 0),
+        sections: (Array.isArray(r.sections) ? r.sections : []).map(section => ({
+          key: String(section?.key ?? ''),
+          label: String(section?.label ?? section?.key ?? ''),
+          chars: intOr(section?.chars, 0),
+          items: intOr(section?.items, 0),
+        })),
+      };
+    });
+    return [{ local_id: localId, label: String(row.label ?? ''), replies }];
+  });
+}
+
+// 字数写成「1.9k」这种短样子：这里只是让人看出大小，不是记账。
+export function shortChars(chars) {
+  const n = Math.max(0, Math.trunc(Number(chars) || 0));
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+}
+
+// 「上一条回复带了什么」：每个群最近一条，按时间新的在前。
+export function contextRows(context) {
+  return normalizeContext(context)
+    .flatMap(group => group.replies.length ? [{ group, reply: group.replies[0] }] : [])
+    .sort((a, b) => b.reply.at - a.reply.at)
+    .map(({ group, reply }) => ({
+      localId: group.local_id,
+      label: group.label || `群 ${group.local_id}`,
+      at: reply.at,
+      trigger: reply.trigger,
+      total: reply.total,
+      chips: reply.sections.map(section => {
+        const count = section.key === 'transcript' ? `${section.items} 行` : section.items > 1 ? `${section.items} 条` : '';
+        return {
+          key: section.key,
+          text: [section.label, count, shortChars(section.chars)].filter(Boolean).join(' · '),
+        };
+      }),
+    }));
+}
+
+// 概览的就绪清单：哪一块还没配好，点一下跳到那一页。只看回读视图，不发请求。
+export function llmReadiness(current) {
+  const view = current && typeof current === 'object' ? current : {};
+  const providers = Array.isArray(view.providers) ? view.providers : [];
+  const usable = providers.filter(provider => provider?.set === true && Array.isArray(provider.models) && provider.models.length);
+  const decide = view.decide && typeof view.decide === 'object' ? view.decide : {};
+  const search = view.search && typeof view.search === 'object' ? view.search : {};
+  const searchReady = (Array.isArray(search.providers) ? search.providers : []).some(searchProviderReady);
+  const auto = view.switches?.auto === true;
+  return [
+    {
+      key: 'model',
+      tab: 'channels',
+      state: usable.length ? 'ok' : 'warn',
+      text: usable.length ? '回话模型' : '回话模型：还没有带密钥的提供商',
+    },
+    {
+      key: 'auto',
+      tab: 'gate',
+      state: auto ? 'ok' : 'off',
+      text: auto ? '自动搭话' : '自动搭话 关',
+    },
+    {
+      key: 'judge',
+      tab: 'gate',
+      state: !decide.enabled ? 'off' : decide.key_set ? 'ok' : 'warn',
+      text: !decide.enabled ? 'Jev 关' : decide.key_set ? 'Jev' : 'Jev：缺密钥',
+    },
+    {
+      key: 'search',
+      tab: 'knowledge',
+      state: search.enabled !== true ? 'off' : searchReady ? 'ok' : 'warn',
+      text: search.enabled !== true ? '联网搜索 关' : searchReady ? '联网搜索' : '联网搜索：没有可用的源',
+    },
+  ];
 }
 
 export function normalizeMemory(memory) {
