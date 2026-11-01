@@ -712,13 +712,19 @@ impl Worker {
         });
     }
 
-    /// The member-only room excerpt for the reply prompt. The current message
-    /// is already the last user turn, so it is left out of the reference block.
-    fn room_excerpt(&self, group: &str, msg_id: &str) -> Vec<super::super::llm::room::LogLine> {
+    /// The room transcript for the reply prompt. The current message is
+    /// already the last user turn, so it is left out of the reference block.
+    fn transcript_for(
+        &self,
+        group: &str,
+        msg_id: &str,
+        now: u64,
+    ) -> super::super::llm::room::Transcript {
+        let budget = super::super::llm::room::TranscriptBudget::from_config(&self.cfg.llm.memory);
         self.participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .reply_excerpt(group, msg_id)
+            .transcript(group, msg_id, now, budget)
     }
 
     /// What the line that opened this turn quoted. Read back from the
@@ -1016,7 +1022,7 @@ impl Worker {
             knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
             knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
             // Private chat has no room transcript, and no judge behind it.
-            room: Vec::new(),
+            transcript: super::super::llm::room::Transcript::default(),
             quote: None,
             brief: None,
             stickers: self.sticker_names(),
@@ -1934,7 +1940,7 @@ impl Worker {
             knowledge: self.cfg.llm.knowledge,
             knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
             knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
-            room: self.room_excerpt(openid, msg_id),
+            transcript: self.transcript_for(openid, msg_id, now),
             quote: self.quote_of(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.

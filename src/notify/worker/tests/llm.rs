@@ -443,9 +443,84 @@ async fn a_group_reply_carries_the_lines_it_did_not_answer() {
         .await;
     wait_messages(&mock, 1).await;
     let body = relay.seen.lock().unwrap()[0].1.to_string();
-    assert!(body.contains("【最近群聊】"), "{body}");
+    assert!(body.contains("【群聊记录】"), "{body}");
     assert!(body.contains("今天外面天气真不错"), "{body}");
     assert!(!body.contains("openid"), "{body}");
+}
+
+/// The second question in a group sees the first exchange as transcript lines
+/// (our answer labelled 你), not as a replayed chat turn: one user turn only.
+#[tokio::test]
+async fn a_group_reply_reads_its_own_earlier_answer_from_the_transcript() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("在的")), (200, answer("八点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("<@!BOTID> 在吗", "g-two-1", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    wait_turns(&worker, memory::Scope::Group(1), now, 1).await;
+    settle().await;
+    worker
+        .handle_gateway_event(at("<@!BOTID> 今晚几点", "g-two-2", now + 10))
+        .await;
+    wait_messages(&mock, 2).await;
+    let requests = relay.requests();
+    let (_, body) = requests.last().expect("second call");
+    let messages = body["messages"].as_array().expect("messages");
+    let roles: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(roles, ["system", "system", "user"], "{body}");
+    let tail = messages[1]["content"].as_str().unwrap_or_default();
+    assert!(tail.contains("【群聊记录】"), "{tail}");
+    assert!(tail.contains("- 你: 在的"), "{tail}");
+    assert!(tail.contains("在吗（对你说的）"), "{tail}");
+    assert!(
+        !tail.contains("今晚几点"),
+        "the current line is the user turn: {tail}"
+    );
+}
+
+/// Private chat has no room, so its ring is still the conversation.
+#[tokio::test]
+async fn private_chat_still_replays_its_turns() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("八点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    // The private door rate-limits on the wall clock, so the earlier round is
+    // seeded instead of sent.
+    worker
+        .llm_memory
+        .lock()
+        .unwrap()
+        .remember(memory::Scope::Direct, "在吗", "在的", now);
+
+    worker
+        .handle_gateway_event(private("今晚几点", "c-two-2", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    let requests = relay.requests();
+    let (_, body) = requests.last().expect("relay was called");
+    let messages = body["messages"].as_array().expect("messages");
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "assistant" && message["content"] == "在的"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -491,7 +566,7 @@ async fn recall_reads_what_the_room_was_talking_about() {
 }
 
 #[tokio::test]
-async fn a_live_notice_feeds_the_memory_lookup_but_stays_out_of_the_reply_excerpt() {
+async fn a_live_notice_feeds_the_memory_lookup_and_the_transcript() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("记得，Kamito 那场"))]).await;
@@ -529,8 +604,8 @@ async fn a_live_notice_feeds_the_memory_lookup_but_stays_out_of_the_reply_excerp
         "the notice gives the memory query a topic: {body}"
     );
     assert!(
-        !body.contains("【最近群聊】"),
-        "the notice is not a member line and must not enter the reply excerpt: {body}"
+        body.contains("你（开播通知）: 🟢 Kamito 开播了"),
+        "the notice is what the group was just told: {body}"
     );
 }
 
@@ -1026,7 +1101,7 @@ async fn the_bound_admin_gets_an_answer_in_private_chat() {
     assert_eq!(relay.calls(), 1);
     let body = relay.seen.lock().unwrap()[0].1.to_string();
     assert!(
-        !body.contains("【最近群聊】"),
+        !body.contains("【群聊记录】"),
         "private chat has no room transcript: {body}"
     );
     assert_eq!(

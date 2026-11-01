@@ -19,6 +19,7 @@
 pub mod brief;
 pub(crate) mod comment;
 pub(crate) mod complete;
+pub(crate) mod context;
 pub(crate) mod decide;
 pub(crate) mod knowledge;
 pub(crate) mod meme;
@@ -414,9 +415,9 @@ pub(crate) struct Job {
     pub(crate) knowledge_prefer_packs: Vec<String>,
     /// OperatorDocs prefer doc ids for this turn (sanitized; OR with packs).
     pub(crate) knowledge_prefer_docs: Vec<String>,
-    /// The member-only slice of the room transcript, already capped by
-    /// [`room::RoomLog::reply_excerpt`]. Empty in private chat.
-    pub(crate) room: Vec<room::LogLine>,
+    /// The room as one transcript, already capped by
+    /// [`room::RoomLog::transcript`]. Empty in private chat.
+    pub(crate) transcript: room::Transcript,
     /// The message the member quoted, when the line that opened this turn was
     /// a QQ quote. `None` in private chat. Kept beside [`Self::user_text`],
     /// never inside it: 查询, the emoji check and history still read only what
@@ -566,8 +567,21 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         _ => None,
     };
 
-    let history = replay(memory::lock(&job.memory).turns(scope, job.now), scope);
-    let recalled = recall(&job);
+    // A group's transcript already holds the exchange, our side included;
+    // replaying the answered-turn ring on top of it would tell the model the
+    // same conversation twice, under two different names. A private chat has
+    // no room, so its ring is the conversation.
+    let history = match scope {
+        memory::Scope::Group(_) => Vec::new(),
+        memory::Scope::Direct => replay(memory::lock(&job.memory).turns(scope, job.now), scope),
+    };
+    let asked = context::Asked::new(
+        &job.user_text,
+        job.quote.as_ref(),
+        &job.transcript,
+        job.brief.as_ref(),
+    );
+    let recalled = recall(&job, &asked);
     // Only the speaker's own profile, and only in the group it belongs to: the
     // lookup is keyed by the salted hash of the openid, so "somebody else's
     // dossier" is not a mistake this call can make.
@@ -579,31 +593,15 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         memory::Scope::Group(id) => Some(id),
         _ => None,
     };
-    // What the member is asking about: their words, then the words they
-    // quoted. 「真的吗」 under a quoted claim matches nothing on its own.
-    let asked = match job
-        .quote
-        .as_ref()
-        .filter(|quote| !quote.text.trim().is_empty())
-    {
-        Some(quote) => format!("{} {}", job.user_text, quote.text),
-        None => job.user_text.clone(),
-    };
     let knowledge = {
         let static_hits = if job.knowledge {
-            memory::lock(&job.memory).knowledge(&job.store, &asked)
+            memory::lock(&job.memory).knowledge(&job.store, &asked.focus())
         } else {
             Vec::new()
         };
-        let query = job
-            .brief
-            .as_ref()
-            .map(|b| b.search_query.trim())
-            .filter(|q| !q.is_empty())
-            .unwrap_or(asked.as_str());
         knowledge::reply_knowledge(
             &job.store,
-            query,
+            &asked.knowledge_query(),
             local_id,
             static_hits,
             job.knowledge,
@@ -619,6 +617,12 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     };
     let meme_lines = meme::render_inject_lines(&meme_hits);
     let snapshot = snapshot().await;
+    let speaker = match (scope, job.speaker.as_deref()) {
+        (memory::Scope::Group(_), Some(openid)) => {
+            Some(room::Speaker::Member(room::member_label(Some(openid))))
+        }
+        _ => None,
+    };
     let context = prompt::Context {
         snapshot: snapshot.as_deref(),
         pins: &job.pins,
@@ -626,7 +630,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         member: member.as_deref(),
         knowledge: &knowledge,
         memes: &meme_lines,
-        room: &job.room,
+        room: prompt::RoomView::of(&job.transcript, speaker),
         brief: job.brief.as_ref(),
         stickers: &job.stickers,
         picture: image.as_ref().map(|picture| picture.picture),
@@ -636,7 +640,23 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         search: job.search.is_some(),
     };
 
-    let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
+    let (mut messages, sections) =
+        prompt::assemble_with_sections(&card(&job.store), &history, &job.user_text, &context);
+    if let Some(local_id) = local_id {
+        let manifest = context::Manifest::new(job.now, job.trigger.label(), sections);
+        tracing::debug!(
+            group_local_id = local_id,
+            trigger = manifest.trigger,
+            total = manifest.total,
+            sections = ?manifest
+                .sections
+                .iter()
+                .map(|section| (section.key, section.chars, section.items))
+                .collect::<Vec<_>>(),
+            "llm.context"
+        );
+        context::record(local_id, manifest);
+    }
     // The quote joins the member's turn after assembly: the blank / emoji-only
     // rules in the reference block are about what the member typed.
     if let (Some(quote), Some(turn)) = (job.quote.as_ref(), messages.last_mut()) {
@@ -858,60 +878,19 @@ impl Job {
 /// The query is the message plus the tail of the room transcript: 「那你还记得
 /// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
 /// A broken sealed record costs the episodes, not the reply.
-fn recall(job: &Job) -> Vec<String> {
+fn recall(job: &Job, asked: &context::Asked) -> Vec<String> {
     match memory::load_episodes(&job.store) {
         // The scope goes in, not a pre-filtered slice: making the boundary a
         // parameter of `recall` is what stops a future caller from injecting
         // another group's history by forgetting to filter.
-        Ok(episodes) => memory::Memory::recall(
-            &episodes,
-            job.scope,
-            &job.user_text,
-            &recall_context(job),
-            job.now,
-        ),
+        Ok(episodes) => {
+            memory::Memory::recall(&episodes, job.scope, &asked.focus(), &asked.window, job.now)
+        }
         Err(_) => {
             tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
             Vec::new()
         }
     }
-}
-
-/// How much of the room goes into the recall query. Pure keyword matching has
-/// no embedding to fall back on, so context is the only thing that turns
-/// 「还记得吗」 into a lookup; a few lines are enough and keep the query well
-/// inside [`memory::QUERY_TERMS`]' budget.
-const RECALL_CONTEXT_LINES: usize = 6;
-const RECALL_CONTEXT_CHARS: usize = 240;
-const RECALL_LINE_CHARS: usize = 40;
-
-/// What the room was talking about just before this turn, oldest first. Pure
-/// keyword matching has no embedding to fall back on, so context is the only
-/// thing that turns 「还记得吗」 into a lookup; a few lines are enough.
-fn recall_context(job: &Job) -> String {
-    let mut context: Vec<String> = Vec::with_capacity(RECALL_CONTEXT_LINES);
-    let mut used = 0usize;
-    for line in job.room.iter().rev() {
-        if context.len() >= RECALL_CONTEXT_LINES || used >= RECALL_CONTEXT_CHARS {
-            break;
-        }
-        // Humans are the main evidence of a topic. A go-live notice is the
-        // other one: it is what the group was just told about, so asking
-        // "还记得那个台吗" must be able to find it. Our own chatter and the
-        // other bot's lines stay out.
-        let topical = matches!(line.speaker, room::Speaker::Member(_)) || line.notice;
-        if !topical || line.sticker {
-            continue;
-        }
-        let text = line.text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let text: String = text.chars().take(RECALL_LINE_CHARS).collect();
-        used += text.chars().count();
-        context.push(text);
-    }
-    context.iter().rev().cloned().collect::<Vec<_>>().join(" ")
 }
 
 /// W: what is on air, from the same snapshot the `/查询` picture uses, so the

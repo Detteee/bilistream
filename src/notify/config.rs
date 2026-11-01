@@ -144,10 +144,8 @@ impl QqNotifyConfig {
     }
 }
 
-/// ChatMemory knobs (短轮 Memory ring / Episode / Profile). Never RoomLog.
-///
-/// Product labels stay 短轮 Memory ring / Episode / Profile — the social
-/// RoomLog in `room.rs` is a separate transcript and is not configured here.
+/// Memory knobs: the group transcript the reply reads, the direct-chat ring,
+/// and the distilled episodes.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmMemory {
@@ -155,8 +153,14 @@ pub struct LlmMemory {
     pub short_turns: u32,
     /// Short-ring character cap (default 4096).
     pub short_chars: u32,
-    /// Idle clear for the short ring, seconds (default 1800).
+    /// Idle clear for the short ring, seconds (default 1800). The group
+    /// transcript stops rendering lines older than this too.
     pub idle_secs: u64,
+    /// Group transcript lines one reply may read (default 16).
+    pub room_lines: u32,
+    /// Group transcript characters one reply may read, labels included
+    /// (default 2400).
+    pub room_chars: u32,
     /// Soft per-group episode ceiling (default 40).
     pub episodes_per_group: u32,
     /// Soft total episode ceiling (default 200).
@@ -177,6 +181,8 @@ impl Default for LlmMemory {
             short_turns: 6,
             short_chars: 4096,
             idle_secs: 1800,
+            room_lines: 16,
+            room_chars: 2400,
             episodes_per_group: 40,
             episodes_total: 200,
             importance_default: 3,
@@ -194,6 +200,8 @@ impl LlmMemory {
             short_turns: self.short_turns.clamp(1, 24),
             short_chars: self.short_chars.clamp(512, 16 * 1024),
             idle_secs: self.idle_secs.clamp(60, 24 * 3600),
+            room_lines: self.room_lines.clamp(6, 40),
+            room_chars: self.room_chars.clamp(800, 4000),
             episodes_per_group: self.episodes_per_group.clamp(1, 200),
             episodes_total: self.episodes_total.clamp(1, 1000),
             importance_default: self.importance_default.clamp(1, 5),
@@ -1040,6 +1048,12 @@ fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
     if !(60..=24 * 3600).contains(&mem.idle_secs) {
         return Err("短轮空闲秒数应在 60–86400".to_string());
     }
+    if !(6..=40).contains(&mem.room_lines) {
+        return Err("群聊记录行数应在 6–40".to_string());
+    }
+    if !(800..=4000).contains(&mem.room_chars) {
+        return Err("群聊记录字数应在 800–4000".to_string());
+    }
     if !(1..=200).contains(&mem.episodes_per_group) {
         return Err("每群 Episode 上限应在 1–200".to_string());
     }
@@ -1447,9 +1461,27 @@ mod tests {
         assert_eq!(llm.memory.short_turns, 6);
         assert_eq!(llm.memory.short_chars, 4096);
         assert_eq!(llm.memory.idle_secs, 1800);
+        assert_eq!(llm.memory.room_lines, 16);
+        assert_eq!(llm.memory.room_chars, 2400);
         assert_eq!(llm.post_bot_judge_secs, 120);
         assert_eq!(llm.post_bot_judge_secs(), 120);
         assert!(validate_llm(&llm).is_ok());
+    }
+
+    #[test]
+    fn the_transcript_budget_is_bounded_and_old_configs_get_the_default() {
+        let old: LlmMemory = serde_json::from_value(serde_json::json!({"short_turns": 6})).unwrap();
+        assert_eq!((old.room_lines, old.room_chars), (16, 2400));
+        let wild = LlmMemory {
+            room_lines: 500,
+            room_chars: 10,
+            ..LlmMemory::default()
+        };
+        let clamped = wild.sanitized();
+        assert_eq!((clamped.room_lines, clamped.room_chars), (40, 800));
+        let mut llm = LlmConfig::default();
+        llm.memory.room_lines = 5;
+        assert!(validate_llm(&llm).is_err());
     }
 
     #[test]

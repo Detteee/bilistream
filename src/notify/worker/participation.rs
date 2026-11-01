@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker};
+use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, TranscriptBudget};
 use crate::notify::llm::Trigger;
 
 /// A stop request mutes the group for this long.
@@ -940,11 +940,17 @@ impl ParticipationBook {
         }
     }
 
-    /// The member-only excerpt the reply prompt may see.
-    pub(super) fn reply_excerpt(&self, group: &str, skip_msg_id: &str) -> Vec<LogLine> {
+    /// The room transcript the reply prompt reads.
+    pub(super) fn transcript(
+        &self,
+        group: &str,
+        skip_msg_id: &str,
+        now: u64,
+        budget: TranscriptBudget,
+    ) -> Transcript {
         match self.groups.get(group) {
-            Some(state) => state.log.reply_excerpt(skip_msg_id),
-            None => Vec::new(),
+            Some(state) => state.log.transcript(skip_msg_id, now, budget),
+            None => Transcript::default(),
         }
     }
 
@@ -1045,19 +1051,13 @@ fn continue_ready(state: &GroupState, now: u64, line: &LogLine, signal: Signal) 
 fn snapshot(state: &GroupState, now: u64) -> JudgeSnapshot {
     let mut attention = state.attention;
     attention.decay(now);
-    // `lines()` is a plain forward iterator; the last match is the newest one.
-    let ours = state
-        .log
-        .lines()
-        .filter(|line| line.speaker == Speaker::Bot && !line.notice)
-        .last();
-    let (ours, ours_age_secs) = match ours {
-        Some(line) => (Some(line.text.clone()), Some(now.saturating_sub(line.at))),
+    let (ours, ours_age_secs) = match state.log.last_ours() {
+        Some((text, at)) => (Some(text), Some(now.saturating_sub(at))),
         None => (None, None),
     };
     JudgeSnapshot {
         now,
-        log: state.log.lines().cloned().collect(),
+        log: state.log.judge_view(),
         ours,
         ours_age_secs,
         attention: attention.level,

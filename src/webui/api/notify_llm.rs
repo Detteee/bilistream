@@ -162,7 +162,44 @@ pub(crate) fn participation_view(
         "groups": groups_out,
         "decisions": decisions,
         "reasons": reasons,
+        "context": context_view(groups),
     })
+}
+
+/// What the last few replies per group were given: section names, sizes and
+/// counts. Only groups in the roster; never text.
+fn context_view(groups: &[(String, u32, String)]) -> Vec<Value> {
+    let labels: HashMap<u32, &str> = groups
+        .iter()
+        .map(|(_, local_id, label)| (*local_id, label.as_str()))
+        .collect();
+    crate::notify::llm::context::recent()
+        .into_iter()
+        .filter_map(|(local_id, manifests)| {
+            let label = labels.get(&local_id)?;
+            let replies = manifests
+                .iter()
+                .map(|manifest| {
+                    json!({
+                        "at": manifest.at,
+                        "trigger": manifest.trigger,
+                        "total": manifest.total,
+                        "sections": manifest
+                            .sections
+                            .iter()
+                            .map(|section| json!({
+                                "key": section.key,
+                                "label": crate::notify::llm::context::section_label(section.key),
+                                "chars": section.chars,
+                                "items": section.items,
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Some(json!({ "local_id": local_id, "label": label, "replies": replies }))
+        })
+        .collect()
 }
 
 /// `PUT /api/notify/llm/unmute` with `{ "local_id": N }`: drop an early mute.
@@ -1007,8 +1044,8 @@ pub(crate) async fn test_llm_decide(
         fatigue: 0.2,
         unasked_streak: 1,
         burst: 0,
-            followup_arm: false,
-            trigger_reason: None,
+        followup_arm: false,
+        trigger_reason: None,
     };
     let started = std::time::Instant::now();
     match judge.ask(&situation).await {
@@ -1548,7 +1585,6 @@ pub(crate) async fn delete_llm_knowledge(
         Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
     }
 }
-
 
 // ── MemeGlossary (independent plane ≠ knowledge / packs) ─────────────────
 
@@ -3227,5 +3263,40 @@ mod probe_tests {
         let empty = participation_view(None, &[], 1);
         assert_eq!(empty["available"], false);
         assert_eq!(empty["groups"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[test]
+    fn the_context_view_lists_sections_for_rostered_groups_only() {
+        use crate::notify::llm::context::{record, Manifest};
+        use crate::notify::llm::prompt::Section;
+        let sections = vec![
+            Section {
+                key: "transcript",
+                chars: 420,
+                items: 9,
+            },
+            Section {
+                key: "knowledge",
+                chars: 180,
+                items: 1,
+            },
+        ];
+        record(70_707, Manifest::new(2_000, "judged", sections.clone()));
+        record(70_708, Manifest::new(2_001, "mention", sections));
+        let view = context_view(&[("group-openid-x".to_string(), 70_707, "乙群".to_string())]);
+        let mine: Vec<&Value> = view
+            .iter()
+            .filter(|row| row["local_id"] == 70_707 || row["local_id"] == 70_708)
+            .collect();
+        assert_eq!(mine.len(), 1, "{view:?}");
+        let reply = &mine[0]["replies"][0];
+        assert_eq!(mine[0]["label"], "乙群");
+        assert_eq!(reply["trigger"], "judged");
+        assert_eq!(reply["total"], 600);
+        assert_eq!(reply["sections"][0]["label"], "群聊记录");
+        assert_eq!(reply["sections"][1]["items"], 1);
+        assert!(!Value::Array(view.clone())
+            .to_string()
+            .contains("group-openid-x"));
     }
 }

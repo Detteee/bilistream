@@ -1,9 +1,15 @@
 //! The recent group transcript.
 //!
-//! Two readers share it. The participation judge gets the full room, including
-//! other bots and the sentence somebody used to ask the bot to stop. The reply
-//! prompt gets a smaller, member-only excerpt: what the group said while the
-//! bot was quiet, capped so it cannot crowd out the actual conversation.
+//! Two readers share it. The participation judge gets a short, tightly clamped
+//! view of the whole room ([`RoomLog::judge_view`]), including other bots and
+//! the sentence somebody used to ask the bot to stop. The reply prompt gets the
+//! room as one chronological transcript ([`RoomLog::transcript`]): members, the
+//! bot's own lines and its notices in the order the group saw them, so the
+//! model never has to stitch two histories back together.
+//!
+//! Lines are stored at nearly full length and clamped when they are rendered:
+//! the judge's caps describe what a judge prompt can afford, not what the room
+//! said.
 //!
 //! Raw openids never leave this module. A member is a short stable tag derived
 //! from the openid, so both readers can follow one person across lines without
@@ -19,20 +25,55 @@ pub(crate) const LOG_LINES: usize = 24;
 /// One line of chat is clamped to this many characters before it reaches the
 /// judge. A pasted essay is not more informative than its first sentence.
 pub(crate) const LOG_TEXT_CHARS: usize = 120;
-/// A second cap, on the whole transcript. A room of 24 long lines would
+/// A second cap, on the judge's whole view. A room of 24 long lines would
 /// otherwise grow the judge prompt without bound.
 pub(crate) const LOG_TOTAL_CHARS: usize = 2 * 1024;
-/// How many member lines the reply prompt borrows from the room. The reply
-/// already carries six of its own turns; ten more lines are enough to hear the
-/// conversation the bot was not part of without turning the prompt into a log
-/// dump.
-pub(crate) const REPLY_LINES: usize = 10;
-/// The reply excerpt's own character cap, labels included. Kept well under the
-/// 4 KB history budget so it can never push the actual exchange out.
-pub(crate) const REPLY_CHARS: usize = 600;
+/// What one stored line may hold. A reply the group saw is up to 500
+/// characters; keeping most of it is what lets the next reply know what it
+/// said.
+const STORE_TEXT_CHARS: usize = 400;
+/// Storage bounds. Wider than any reader's budget so a reader can always
+/// choose, and still small: the log lives in RAM per group.
+const STORE_LINES: usize = 40;
+const STORE_CHARS: usize = 8 * 1024;
+/// Rendered caps for the reply transcript: a member line, one of ours, and the
+/// quote a line carries. Our own lines get more room because a follow-up is
+/// usually about what we just said.
+const TRANSCRIPT_MEMBER_CHARS: usize = 200;
+const TRANSCRIPT_BOT_CHARS: usize = 400;
+const TRANSCRIPT_QUOTE_CHARS: usize = 40;
+/// A silence this long between two lines is worth telling the model about:
+/// the conversation before it is probably a different one.
+pub(crate) const GAP_SECS: u64 = 600;
 /// A quote counts as one of our lines by its words alone only from this many
 /// characters up: 「哈哈哈哈」 is something anyone could have said.
 const QUOTE_MATCH_CHARS: usize = 6;
+
+/// How much of the room one reply may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TranscriptBudget {
+    pub(crate) lines: usize,
+    pub(crate) chars: usize,
+    /// Lines older than this are a past conversation, not context.
+    pub(crate) idle_secs: u64,
+}
+
+impl Default for TranscriptBudget {
+    fn default() -> Self {
+        Self::from_config(&crate::notify::config::LlmMemory::default())
+    }
+}
+
+impl TranscriptBudget {
+    pub(crate) fn from_config(mem: &crate::notify::config::LlmMemory) -> Self {
+        let mem = mem.sanitized();
+        Self {
+            lines: mem.room_lines as usize,
+            chars: mem.room_chars as usize,
+            idle_secs: mem.idle_secs,
+        }
+    }
+}
 
 /// Who said a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +159,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Member(member_label(author)),
-            text: clamp_text(text.into()),
+            text: store_text(text.into()),
             addressed,
             stop: false,
             sticker,
@@ -131,7 +172,7 @@ impl LogLine {
     /// The same line, quoting `quote`.
     pub(crate) fn quoting(mut self, quote: Option<Quoted>) -> Self {
         self.quote = quote.map(|quote| Quoted {
-            text: clamp_text(quote.text),
+            text: store_text(quote.text),
             ..quote
         });
         self
@@ -141,7 +182,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Bot,
-            text: clamp_text(text.into()),
+            text: store_text(text.into()),
             addressed: false,
             stop: false,
             sticker: false,
@@ -158,7 +199,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Bot,
-            text: clamp_text(text.into()),
+            text: store_text(text.into()),
             addressed: false,
             stop: false,
             sticker: false,
@@ -172,7 +213,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::OtherBot,
-            text: clamp_text(text.into()),
+            text: store_text(text.into()),
             addressed: false,
             stop: false,
             sticker: false,
@@ -212,13 +253,135 @@ impl RoomLog {
             }
         }
         self.lines.push_back(line);
-        while self.lines.len() > LOG_LINES {
+        while self.lines.len() > STORE_LINES {
             self.lines.pop_front();
         }
-        while self.chars() > LOG_TOTAL_CHARS && self.lines.len() > 1 {
+        while self.chars() > STORE_CHARS && self.lines.len() > 1 {
             self.lines.pop_front();
         }
         true
+    }
+
+    /// Our newest reply (not a notice), clamped for the judge, and when it was
+    /// said.
+    pub(crate) fn last_ours(&self) -> Option<(String, u64)> {
+        self.lines
+            .iter()
+            .rev()
+            .find(|line| line.speaker == Speaker::Bot && !line.notice)
+            .map(|line| (clip(&line.text, LOG_TEXT_CHARS), line.at))
+    }
+
+    /// What the judge reads: the newest lines under the judge's own caps, each
+    /// line and quote clamped again, oldest first. The judge prompt is paid on
+    /// every unaddressed message, so it gets the room's gist, not its essays.
+    pub(crate) fn judge_view(&self) -> Vec<LogLine> {
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for line in self.lines.iter().rev() {
+            if kept.len() == LOG_LINES {
+                break;
+            }
+            let mut line = line.clone();
+            line.text = clip(&line.text, LOG_TEXT_CHARS);
+            if let Some(quote) = line.quote.as_mut() {
+                quote.text = clip(&quote.text, LOG_TEXT_CHARS);
+            }
+            let cost = line_cost(&line);
+            // The newest line is the candidate itself: it always goes in.
+            if !kept.is_empty() && used + cost > LOG_TOTAL_CHARS {
+                break;
+            }
+            used += cost;
+            kept.push(line);
+        }
+        kept.reverse();
+        kept
+    }
+
+    /// The room as the reply prompt reads it: one transcript, oldest first.
+    ///
+    /// Members, our own lines, our notices and other bots keep the order the
+    /// group saw them in. Left out: the line that opened this turn (it is the
+    /// user turn), stickers and empty lines (noise to a text model), and
+    /// anything older than the idle window (a past conversation). Newest lines
+    /// win the budget; our own newest line is kept even when it falls outside
+    /// it, because a follow-up is usually about it, and the lines dropped
+    /// between it and the rest are counted so the prompt can say so.
+    pub(crate) fn transcript(
+        &self,
+        skip_msg_id: &str,
+        now: u64,
+        budget: TranscriptBudget,
+    ) -> Transcript {
+        let eligible: Vec<&LogLine> = self
+            .lines
+            .iter()
+            .rev()
+            .filter(|line| {
+                line.msg_id != skip_msg_id
+                    && !line.sticker
+                    && !line.text.trim().is_empty()
+                    && now.saturating_sub(line.at) <= budget.idle_secs
+            })
+            .collect();
+        let rendered: Vec<LogLine> = eligible.iter().map(|line| for_transcript(line)).collect();
+        let mut take = 0usize;
+        let mut used = 0usize;
+        for line in &rendered {
+            let cost = line_cost(line);
+            if take == budget.lines || used + cost > budget.chars {
+                break;
+            }
+            used += cost;
+            take += 1;
+        }
+        let ours = rendered
+            .iter()
+            .position(|line| line.speaker == Speaker::Bot && !line.notice);
+        let mut kept: Vec<Said> = rendered[..take]
+            .iter()
+            .cloned()
+            .map(|line| Said {
+                line,
+                gap_before_secs: None,
+                skipped_before: 0,
+            })
+            .collect();
+        if let Some(index) = ours.filter(|index| *index >= take) {
+            let line = rendered[index].clone();
+            let cost = line_cost(&line);
+            let mut dropped = 0usize;
+            while !kept.is_empty() && (used + cost > budget.chars || kept.len() >= budget.lines) {
+                if let Some(oldest) = kept.pop() {
+                    used = used.saturating_sub(line_cost(&oldest.line));
+                    dropped += 1;
+                }
+            }
+            if let Some(oldest_kept) = kept.last_mut() {
+                oldest_kept.skipped_before = (index - take + dropped) as u32;
+            }
+            kept.push(Said {
+                line,
+                gap_before_secs: None,
+                skipped_before: 0,
+            });
+        }
+        kept.reverse();
+        for index in 1..kept.len() {
+            let gap = kept[index].line.at.saturating_sub(kept[index - 1].line.at);
+            if gap >= GAP_SECS && kept[index].skipped_before == 0 {
+                kept[index].gap_before_secs = Some(gap);
+            }
+        }
+        let quiet_for = kept
+            .last()
+            .map(|said| now.saturating_sub(said.line.at))
+            .filter(|quiet| *quiet >= GAP_SECS);
+        Transcript {
+            said: kept,
+            quiet_for,
+        }
     }
 
     pub(crate) fn lines(&self) -> impl Iterator<Item = &LogLine> {
@@ -244,13 +407,16 @@ impl RoomLog {
     /// Whether `text` is, word for word, one of our own recent lines: the
     /// fallback for a quote whose message we never got a handle on. Notices
     /// count — a quote of a go-live notice is a question about it.
+    ///
+    /// Compared on the first [`LOG_TEXT_CHARS`] characters: what QQ hands back
+    /// as the quoted text and what we stored may be clipped at different
+    /// lengths, and agreeing on that much is already word for word.
     pub(crate) fn said_by_bot(&self, text: &str) -> bool {
-        let text = clamp_text(text.to_string());
+        let text = clip(&store_text(text.to_string()), LOG_TEXT_CHARS);
         text.chars().count() >= QUOTE_MATCH_CHARS
-            && self
-                .lines
-                .iter()
-                .any(|line| line.speaker == Speaker::Bot && line.text == text)
+            && self.lines.iter().any(|line| {
+                line.speaker == Speaker::Bot && clip(&line.text, LOG_TEXT_CHARS) == text
+            })
     }
 
     /// What the line `msg_id` quoted, while that line is still in the log.
@@ -261,37 +427,6 @@ impl RoomLog {
             .find(|line| line.msg_id == msg_id)?
             .quote
             .clone()
-    }
-
-    /// The member-only excerpt the reply prompt may see.
-    ///
-    /// This is deliberately narrower than the judge's view: no bot lines (the
-    /// history already replays those), no other bots, no stickers, and never
-    /// the member line that opened this turn — that one is already the current
-    /// user message. Newest lines win when the budget runs out.
-    pub(crate) fn reply_excerpt(&self, skip_msg_id: &str) -> Vec<LogLine> {
-        let mut kept = Vec::new();
-        let mut used = 0usize;
-        for line in self.lines.iter().rev() {
-            if line.msg_id == skip_msg_id
-                || !matches!(line.speaker, Speaker::Member(_))
-                || line.sticker
-                || line.text.trim().is_empty()
-            {
-                continue;
-            }
-            let cost = line.text.chars().count() + line.speaker.label().chars().count() + 2;
-            if used + cost > REPLY_CHARS {
-                break;
-            }
-            used += cost;
-            kept.push(line.clone());
-            if kept.len() == REPLY_LINES {
-                break;
-            }
-        }
-        kept.reverse();
-        kept
     }
 
     /// For tests and debug logs; the judge reads the structured lines.
@@ -317,26 +452,74 @@ impl RoomLog {
     }
 
     fn chars(&self) -> usize {
-        self.lines
-            .iter()
-            .map(|line| {
-                let quoted = line
-                    .quote
-                    .as_ref()
-                    .map_or(0, |quote| quote.text.chars().count());
-                line.text.chars().count() + quoted + 8
-            })
-            .sum()
+        self.lines.iter().map(line_cost).sum()
     }
 }
 
-fn clamp_text(text: String) -> String {
-    let flat = text.replace(['\r', '\n'], " ");
-    let flat = flat.trim();
-    if flat.chars().count() <= LOG_TEXT_CHARS {
-        return flat.to_string();
+/// One reply-transcript line: the line as rendered, plus what the prompt needs
+/// to say about the silence or the cut before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub(crate) line: LogLine,
+    /// Seconds of silence since the previous kept line, when worth saying.
+    pub(crate) gap_before_secs: Option<u64>,
+    /// Lines left out between the previous kept line and this one.
+    pub(crate) skipped_before: u32,
+}
+
+/// The reply prompt's view of the room.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Transcript {
+    pub(crate) said: Vec<Said>,
+    /// Seconds since the newest kept line, when the room has been quiet long
+    /// enough that the current message probably starts something new.
+    pub(crate) quiet_for: Option<u64>,
+}
+
+#[cfg(test)]
+impl Transcript {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.said.is_empty()
     }
-    let mut clipped: String = flat.chars().take(LOG_TEXT_CHARS).collect();
+}
+
+/// A line clamped for the reply transcript.
+fn for_transcript(line: &LogLine) -> LogLine {
+    let cap = if line.speaker == Speaker::Bot {
+        TRANSCRIPT_BOT_CHARS
+    } else {
+        TRANSCRIPT_MEMBER_CHARS
+    };
+    let mut line = line.clone();
+    line.text = clip(&line.text, cap);
+    if let Some(quote) = line.quote.as_mut() {
+        quote.text = clip(&quote.text, TRANSCRIPT_QUOTE_CHARS);
+    }
+    line
+}
+
+/// What a line costs once rendered: label, words, quote, and the punctuation
+/// around them. Shared by every budget so they agree on what "full" means.
+fn line_cost(line: &LogLine) -> usize {
+    let quoted = line
+        .quote
+        .as_ref()
+        .map_or(0, |quote| quote.text.chars().count());
+    line.speaker.label().chars().count() + line.text.chars().count() + quoted + 8
+}
+
+/// Flatten to one line and keep at most [`STORE_TEXT_CHARS`] characters.
+fn store_text(text: String) -> String {
+    let flat = text.replace(['\r', '\n'], " ");
+    clip(flat.trim(), STORE_TEXT_CHARS)
+}
+
+/// The first `cap` characters, with an ellipsis when something was cut.
+fn clip(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(cap).collect();
     clipped.push('…');
     clipped
 }
@@ -406,7 +589,7 @@ mod tests {
     #[test]
     fn the_log_keeps_only_the_newest_lines() {
         let mut log = RoomLog::default();
-        for index in 0..(LOG_LINES + 5) {
+        for index in 0..(STORE_LINES + 5) {
             log.push(LogLine::member(
                 index as u64,
                 Some("speaker"),
@@ -416,8 +599,8 @@ mod tests {
                 format!("id-{index}"),
             ));
         }
-        assert_eq!(log.len(), LOG_LINES);
-        assert_eq!(log.last().map(|line| line.text.as_str()), Some("line 28"));
+        assert_eq!(log.len(), STORE_LINES);
+        assert_eq!(log.last().map(|line| line.text.as_str()), Some("line 44"));
     }
 
     #[test]
@@ -472,57 +655,151 @@ mod tests {
         assert_eq!(log.penultimate().map(|line| line.text.as_str()), Some("二"));
     }
 
+    fn member(at: u64, who: &str, text: &str, id: &str) -> LogLine {
+        LogLine::member(at, Some(who), text, false, false, id)
+    }
+
+    fn texts(transcript: &Transcript) -> Vec<String> {
+        transcript
+            .said
+            .iter()
+            .map(|said| said.line.text.clone())
+            .collect()
+    }
+
     #[test]
-    fn the_reply_excerpt_is_members_only_and_skips_the_current_line() {
+    fn the_transcript_keeps_everyone_in_order_and_skips_the_current_line() {
         let mut log = RoomLog::default();
-        log.push(LogLine::member(
-            1,
-            Some("a"),
-            "刚才那波团战",
-            false,
-            false,
-            "m1",
-        ));
+        log.push(member(1, "a", "刚才那波团战", "m1"));
         log.push(LogLine::bot(2, "我觉得能打", "b1"));
         log.push(LogLine::other_bot(3, "别的 bot 在说话", "o1"));
         log.push(LogLine::member(4, Some("b"), "", false, true, "s1"));
+        log.push(LogLine::notice(5, "某某开播了", "n1"));
         log.push(LogLine::member(
-            5,
+            6,
             Some("c"),
             "大肥鱼你觉得呢",
             true,
             false,
             "m2",
         ));
-        let excerpt = log.reply_excerpt("m2");
-        assert_eq!(excerpt.len(), 1);
-        assert_eq!(excerpt[0].text, "刚才那波团战");
-        assert!(matches!(excerpt[0].speaker, Speaker::Member(_)));
+        let transcript = log.transcript("m2", 10, TranscriptBudget::default());
+        assert_eq!(
+            texts(&transcript),
+            [
+                "刚才那波团战",
+                "我觉得能打",
+                "别的 bot 在说话",
+                "某某开播了"
+            ]
+        );
+        assert_eq!(transcript.said[1].line.speaker, Speaker::Bot);
+        assert!(transcript.said[3].line.notice);
+        assert_eq!(transcript.quiet_for, None);
     }
 
     #[test]
-    fn the_reply_excerpt_is_bounded_by_lines_and_characters() {
+    fn the_transcript_drops_a_past_conversation() {
         let mut log = RoomLog::default();
-        for index in 0..20 {
-            log.push(LogLine::member(
-                index as u64,
-                Some("speaker"),
-                "这是一条足够长的群聊消息，用来把字数预算撑满。",
-                false,
-                false,
-                format!("id-{index}"),
+        log.push(member(100, "a", "昨天的话题", "m1"));
+        log.push(member(5_000, "b", "现在的话题", "m2"));
+        log.push(member(5_010, "c", "当前这句", "m3"));
+        let budget = TranscriptBudget::default();
+        let transcript = log.transcript("m3", 5_010, budget);
+        assert_eq!(texts(&transcript), ["现在的话题"]);
+        let empty = log.transcript("m3", 5_010 + budget.idle_secs + 1, budget);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn the_transcript_marks_a_long_silence() {
+        let mut log = RoomLog::default();
+        log.push(member(100, "a", "早上好", "m1"));
+        log.push(member(100 + GAP_SECS + 60, "b", "下午好", "m2"));
+        log.push(member(100 + GAP_SECS + 70, "c", "当前", "m3"));
+        let transcript = log.transcript("m3", 100 + GAP_SECS + 70, TranscriptBudget::default());
+        assert_eq!(transcript.said[0].gap_before_secs, None);
+        assert_eq!(transcript.said[1].gap_before_secs, Some(GAP_SECS + 60));
+        let quiet = log.transcript("m3", 100 + 3 * GAP_SECS, TranscriptBudget::default());
+        assert!(quiet.quiet_for.is_some());
+    }
+
+    #[test]
+    fn the_transcript_keeps_our_last_line_when_the_room_was_busy() {
+        let mut log = RoomLog::default();
+        log.push(LogLine::bot(1, "OreApo 是两个人的组合", "b1"));
+        for index in 0..30 {
+            log.push(member(
+                2 + index,
+                "a",
+                &format!("闲聊 {index}"),
+                &format!("m{index}"),
             ));
         }
-        let excerpt = log.reply_excerpt("id-19");
-        assert_eq!(excerpt.len(), REPLY_LINES);
-        let chars: usize = excerpt
+        log.push(member(40, "b", "你刚才说的组合是谁", "cur"));
+        let budget = TranscriptBudget {
+            lines: 6,
+            chars: 2400,
+            idle_secs: 1800,
+        };
+        let transcript = log.transcript("cur", 40, budget);
+        assert_eq!(transcript.said.len(), 6);
+        assert_eq!(transcript.said[0].line.text, "OreApo 是两个人的组合");
+        assert_eq!(transcript.said[1].skipped_before, 25);
+        assert_eq!(transcript.said[5].line.text, "闲聊 29");
+    }
+
+    #[test]
+    fn the_transcript_is_bounded_and_clamps_lines_for_the_prompt() {
+        let mut log = RoomLog::default();
+        let long = "长".repeat(STORE_TEXT_CHARS + 50);
+        for index in 0..20 {
+            log.push(member(index, "a", &long, &format!("id-{index}")));
+        }
+        let budget = TranscriptBudget::default();
+        let transcript = log.transcript("id-19", 20, budget);
+        let used: usize = transcript
+            .said
             .iter()
-            .map(|line| line.text.chars().count() + line.speaker.label().chars().count() + 2)
+            .map(|said| line_cost(&said.line))
             .sum();
-        assert!(chars <= REPLY_CHARS, "{chars}");
+        assert!(used <= budget.chars, "{used}");
+        assert!(transcript
+            .said
+            .iter()
+            .all(|said| said.line.text.chars().count() == TRANSCRIPT_MEMBER_CHARS + 1));
         assert_eq!(
-            excerpt.last().map(|line| line.msg_id.as_str()),
+            transcript.said.last().map(|said| said.line.msg_id.as_str()),
             Some("id-18")
         );
+    }
+
+    #[test]
+    fn stored_lines_are_long_but_the_judge_still_sees_short_ones() {
+        let mut log = RoomLog::default();
+        let long = "字".repeat(300);
+        log.push(LogLine::bot(1, long.clone(), "b1"));
+        assert_eq!(log.last().map(|line| line.text.chars().count()), Some(300));
+        for index in 0..30 {
+            log.push(member(2 + index, "a", &long, &format!("m{index}")));
+        }
+        let view = log.judge_view();
+        assert!(view.len() <= LOG_LINES);
+        assert!(view
+            .iter()
+            .all(|line| line.text.chars().count() <= LOG_TEXT_CHARS + 1));
+        let total: usize = view.iter().map(line_cost).sum();
+        assert!(total <= LOG_TOTAL_CHARS, "{total}");
+        assert_eq!(view.last().map(|line| line.msg_id.as_str()), Some("m29"));
+    }
+
+    #[test]
+    fn a_quote_of_a_long_reply_is_still_ours() {
+        let mut log = RoomLog::default();
+        let reply = "这是一段很长的回答，".repeat(30);
+        log.push(LogLine::bot(1, reply.clone(), "b1"));
+        assert!(log.said_by_bot(&reply));
+        let head: String = reply.chars().take(LOG_TEXT_CHARS + 30).collect();
+        assert!(log.said_by_bot(&head));
     }
 }
