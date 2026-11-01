@@ -81,6 +81,90 @@ impl Attachment {
     }
 }
 
+/// QQ's `message_type` for a message that quotes another one.
+const MSG_TYPE_QUOTE: i64 = 103;
+
+/// The message a group line quotes, as QQ pushed it.
+///
+/// QQ has no `reply` object: a quote is `message_type` 103, with the quoted
+/// message itself in `msg_elements[0]` and its index in `msg_elements[0].msg_idx`
+/// or as `ref_msg_idx=…` in `message_scene.ext`. That index is the
+/// `ext_info.ref_idx` the send response gave the quoted message, which is how
+/// a quote of the bot is recognised. Text is user speech: the manual `Debug`
+/// leaves it out.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Quote {
+    /// Every handle the frame gave for the quoted message, deduplicated.
+    pub ids: Vec<String>,
+    /// The quoted message's raw text, capped like [`content_of`].
+    pub content: String,
+    /// Its first attachment. Only its kind is used: a quoted picture is not
+    /// fetched.
+    pub attachment: Option<Attachment>,
+}
+
+impl std::fmt::Debug for Quote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Quote")
+            .field("ids", &self.ids)
+            .field("content", &"[redacted]")
+            .field("attachment", &self.attachment)
+            .finish()
+    }
+}
+
+impl Quote {
+    /// `None` when the frame quotes nothing, or quotes something QQ gave us no
+    /// handle on at all.
+    fn of(data: &serde_json::Value) -> Option<Self> {
+        let element = data
+            .get("msg_elements")
+            .and_then(|elements| elements.as_array())
+            .and_then(|elements| elements.first());
+        let quoted =
+            data.get("message_type").and_then(|kind| kind.as_i64()) == Some(MSG_TYPE_QUOTE);
+        let mut ids = Vec::new();
+        let mut keep = |id: Option<String>| {
+            if let Some(id) = id.filter(|id| !ids.contains(id)) {
+                ids.push(id);
+            }
+        };
+        if quoted {
+            keep(element.and_then(|element| text(element, "msg_idx")));
+        }
+        keep(scene_ext(data, "ref_msg_idx"));
+        keep(
+            data.get("message_reference")
+                .and_then(|reference| text(reference, "message_id")),
+        );
+        let (content, attachment) = match element.filter(|_| quoted) {
+            Some(element) => (content_of(element), Attachment::first(element)),
+            None => (String::new(), None),
+        };
+        if ids.is_empty() && content.trim().is_empty() && attachment.is_none() {
+            return None;
+        }
+        Some(Self {
+            ids,
+            content,
+            attachment,
+        })
+    }
+}
+
+/// One `key=value` entry of `message_scene.ext`.
+fn scene_ext(data: &serde_json::Value, key: &str) -> Option<String> {
+    data.get("message_scene")?
+        .get("ext")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .filter_map(|entry| entry.split_once('='))
+        .find(|(name, _)| name.trim() == key)
+        .map(|(_, value)| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// `Debug` is manual: openids and message text (which may be the pairing
 /// code) never reach a log or panic message.
 #[derive(Clone, PartialEq, Eq)]
@@ -167,6 +251,9 @@ pub enum GatewayEvent {
         /// `attachments[0]`, if any. Nothing else is kept: the URL is fetched
         /// by us and dropped, never forwarded to a relay.
         attachment: Option<Attachment>,
+        /// The message this one quotes. QQ adds the `@` of the quoted author by
+        /// default, so a quote of the bot usually arrives here.
+        quote: Option<Quote>,
         at: u64,
     },
     /// GROUP_MESSAGE_CREATE: any message in a group whose owner widened the
@@ -182,9 +269,9 @@ pub enum GatewayEvent {
         /// `author.bot`: our own messages and other bots'. Dropped at the
         /// worker's door, before any matching.
         author_bot: bool,
-        /// `reply.id`, when this message quotes another one. A quote of our own
-        /// message is the second way to get a reply without an `@`.
-        reply_id: Option<String>,
+        /// The message this one quotes. A quote of our own message is the
+        /// second way to get a reply without an `@`.
+        quote: Option<Quote>,
         /// `attachments[0]`: a picture or a voice note in a full message. Only
         /// used once the message is known to address the bot.
         attachment: Option<Attachment>,
@@ -265,6 +352,7 @@ impl std::fmt::Debug for GatewayEvent {
                 author,
                 content: _,
                 attachment,
+                quote,
                 at,
             } => f
                 .debug_struct("GroupAt")
@@ -273,6 +361,7 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("author", &author.as_ref().map(|_| REDACTED))
                 .field("content", &REDACTED)
                 .field("attachment", &attachment)
+                .field("quote", quote)
                 .field("at", at)
                 .finish(),
             Self::GroupMessage {
@@ -281,7 +370,7 @@ impl std::fmt::Debug for GatewayEvent {
                 author,
                 content: _,
                 author_bot,
-                reply_id,
+                quote,
                 attachment,
                 mentions_bot,
                 at,
@@ -293,8 +382,8 @@ impl std::fmt::Debug for GatewayEvent {
                 .field("content", &REDACTED)
                 .field("author_bot", author_bot)
                 // A quoted id is an id, not a secret: it is already logged
-                // beside the message that answered it.
-                .field("reply_id", reply_id)
+                // beside the message that answered it. The quoted text is not.
+                .field("quote", quote)
                 .field("attachment", &attachment)
                 .field("mentions_bot", mentions_bot)
                 .field("at", at)
@@ -429,6 +518,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             author: member_of(data),
             content: content_of(data),
             attachment: Attachment::first(data),
+            quote: Quote::of(data),
             at: now,
         }),
         // Only delivered once the group's owner widens the message range. The
@@ -445,12 +535,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
                 .and_then(|author| author.get("bot"))
                 .and_then(|bot| bot.as_bool())
                 .unwrap_or(false),
-            reply_id: data
-                .get("reply")
-                .and_then(|reply| reply.get("id"))
-                .and_then(|id| id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned),
+            quote: Quote::of(data),
             at: now,
         }),
         _ => None,
@@ -1053,14 +1138,21 @@ mod tests {
             "group_openid": "G1A2B3C4D5E6F708192A3B4C5D6E7F80",
             "content": " 大肥鱼 在吗 ",
             "author": {"id": "a1", "member_openid": "M1", "bot": false},
-            "reply": {"id": "bot-msg-7"},
+            "message_type": 103,
+            "message_scene": {"source": "default", "ext": ["msg_idx=REFIDX_self", "ref_msg_idx=REFIDX_bot7"]},
+            "msg_elements": [{
+                "msg_idx": "REFIDX_bot7",
+                "message_type": 0,
+                "content": "今晚八点开播",
+                "attachments": [{"content_type": "image/png", "url": "https://img.example/q.png"}],
+            }],
         });
         let Some(GatewayEvent::GroupMessage {
             openid,
             msg_id,
             content,
             author_bot,
-            reply_id,
+            quote,
             ..
         }) = parse_dispatch("GROUP_MESSAGE_CREATE", &data, 7)
         else {
@@ -1070,7 +1162,62 @@ mod tests {
         assert_eq!(msg_id, "g-msg-3");
         assert_eq!(content, " 大肥鱼 在吗 ");
         assert!(!author_bot);
-        assert_eq!(reply_id.as_deref(), Some("bot-msg-7"));
+        let quote = quote.expect("103 是引用消息");
+        assert_eq!(
+            quote.ids,
+            vec!["REFIDX_bot7".to_string()],
+            "两处给的是同一个索引，只留一份"
+        );
+        assert_eq!(quote.content, "今晚八点开播");
+        assert!(quote.attachment.as_ref().is_some_and(Attachment::is_image));
+        let logged = format!("{quote:?}");
+        assert!(
+            !logged.contains("今晚八点"),
+            "引用原文是群友说的话，不进日志：{logged}"
+        );
+        assert!(logged.contains("REFIDX_bot7"), "{logged}");
+    }
+
+    #[test]
+    fn an_at_that_quotes_carries_the_quoted_text() {
+        let data = serde_json::json!({
+            "id": "at-quote-1",
+            "group_openid": "G1",
+            "content": " 真的吗",
+            "author": {"member_openid": "M1"},
+            "message_type": 103,
+            "message_reference": {"message_id": "ROBOT1.0_quoted"},
+            "msg_elements": [{"content": "OreApo 是 Hololive 的组合"}],
+        });
+        let Some(GatewayEvent::GroupAt { content, quote, .. }) =
+            parse_dispatch("GROUP_AT_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupAt");
+        };
+        assert_eq!(content, " 真的吗", "群友自己打的字不掺引用");
+        let quote = quote.expect("103 是引用消息");
+        assert_eq!(quote.ids, vec!["ROBOT1.0_quoted".to_string()]);
+        assert_eq!(quote.content, "OreApo 是 Hololive 的组合");
+    }
+
+    #[test]
+    fn a_quote_index_in_the_scene_alone_still_counts() {
+        // No 103 and no element: the index is still a handle on our message.
+        let data = serde_json::json!({
+            "id": "g-msg-5",
+            "group_openid": "G1",
+            "content": "嗯",
+            "message_scene": {"ext": ["msg_idx=REFIDX_self", " ref_msg_idx = REFIDX_bot8 "]},
+            "msg_elements": [{"content": "不是 103 就不是被引用的原文"}],
+        });
+        let Some(GatewayEvent::GroupMessage { quote, .. }) =
+            parse_dispatch("GROUP_MESSAGE_CREATE", &data, 7)
+        else {
+            panic!("expected one GroupMessage");
+        };
+        let quote = quote.expect("ref_msg_idx 也是引用");
+        assert_eq!(quote.ids, vec!["REFIDX_bot8".to_string()]);
+        assert!(quote.content.is_empty());
     }
 
     #[test]
@@ -1081,9 +1228,7 @@ mod tests {
             "content": "hello",
         });
         let Some(GatewayEvent::GroupMessage {
-            author_bot,
-            reply_id,
-            ..
+            author_bot, quote, ..
         }) = parse_dispatch("GROUP_MESSAGE_CREATE", &data, 7)
         else {
             panic!("expected one GroupMessage");
@@ -1092,7 +1237,7 @@ mod tests {
             !author_bot,
             "没有 author.bot 字段时按真人处理：缺一个标志不该连带把消息丢掉"
         );
-        assert!(reply_id.is_none());
+        assert!(quote.is_none());
     }
 
     #[test]

@@ -303,6 +303,7 @@ impl Worker {
                 author,
                 content,
                 attachment,
+                quote,
                 at,
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
@@ -313,6 +314,7 @@ impl Worker {
                     &msg_id,
                     &heard,
                     attachment.as_ref(),
+                    quote.as_ref(),
                     author.as_deref(),
                     at,
                 );
@@ -323,7 +325,7 @@ impl Worker {
                 author,
                 content,
                 author_bot,
-                reply_id,
+                quote,
                 attachment,
                 mentions_bot,
                 at,
@@ -334,7 +336,7 @@ impl Worker {
                     &msg_id,
                     &content,
                     author_bot,
-                    reply_id.as_deref(),
+                    quote.as_ref(),
                     attachment.as_ref(),
                     mentions_bot,
                     author.as_deref(),

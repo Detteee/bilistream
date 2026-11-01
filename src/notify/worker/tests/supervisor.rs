@@ -2849,6 +2849,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
             author: None,
             content: "<@!BOTID>/查询".into(),
             attachment: None,
+            quote: None,
             at: now,
         })
         .await;
@@ -2868,6 +2869,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
             author: None,
             content: "hello".into(),
             attachment: None,
+            quote: None,
             at: now + 10,
         })
         .await;

@@ -417,6 +417,11 @@ pub(crate) struct Job {
     /// The member-only slice of the room transcript, already capped by
     /// [`room::RoomLog::reply_excerpt`]. Empty in private chat.
     pub(crate) room: Vec<room::LogLine>,
+    /// The message the member quoted, when the line that opened this turn was
+    /// a QQ quote. `None` in private chat. Kept beside [`Self::user_text`],
+    /// never inside it: 查询, the emoji check and history still read only what
+    /// the member typed.
+    pub(crate) quote: Option<room::Quoted>,
     /// How the decision model suggested answering this line. Only the judged
     /// path fills it in; every other door leaves it `None` and the reply prompt
     /// is byte-for-byte what it was before.
@@ -574,9 +579,19 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         memory::Scope::Group(id) => Some(id),
         _ => None,
     };
+    // What the member is asking about: their words, then the words they
+    // quoted. 「真的吗」 under a quoted claim matches nothing on its own.
+    let asked = match job
+        .quote
+        .as_ref()
+        .filter(|quote| !quote.text.trim().is_empty())
+    {
+        Some(quote) => format!("{} {}", job.user_text, quote.text),
+        None => job.user_text.clone(),
+    };
     let knowledge = {
         let static_hits = if job.knowledge {
-            memory::lock(&job.memory).knowledge(&job.store, &job.user_text)
+            memory::lock(&job.memory).knowledge(&job.store, &asked)
         } else {
             Vec::new()
         };
@@ -585,7 +600,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             .as_ref()
             .map(|b| b.search_query.trim())
             .filter(|q| !q.is_empty())
-            .unwrap_or(job.user_text.as_str());
+            .unwrap_or(asked.as_str());
         knowledge::reply_knowledge(
             &job.store,
             query,
@@ -622,6 +637,11 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     };
 
     let mut messages = prompt::assemble(&card(&job.store), &history, &job.user_text, &context);
+    // The quote joins the member's turn after assembly: the blank / emoji-only
+    // rules in the reference block are about what the member typed.
+    if let (Some(quote), Some(turn)) = (job.quote.as_ref(), messages.last_mut()) {
+        turn.content = prompt::quoted_turn(quote, &job.user_text);
+    }
     // Whether the picture actually reached the turn, not merely whether one was
     // planned: a failed download leaves a blank text turn behind.
     let picture_seen = image.is_some();
@@ -690,10 +710,18 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             None => text.clone(),
         };
         remember_after_send(&job, scope, &job.user_text, &remembered).await;
-        // Keep the id QQ gave us so a later message quoting it can be answered
-        // without an `@`. A missing id costs only that trigger.
-        if let (Some(id), memory::Scope::Group(_)) = (outcome.id.as_deref(), scope) {
-            memory::lock(&job.memory).note_said(scope, id);
+        // Keep the handles QQ gave us so a later message quoting it can be
+        // answered without an `@`. A quote names the message by `ref_idx`; the
+        // id is kept too in case a frame carries `message_reference` instead.
+        // A missing handle costs only that trigger.
+        if matches!(scope, memory::Scope::Group(_)) {
+            let mut memory = memory::lock(&job.memory);
+            for id in [outcome.id.as_deref(), outcome.ref_idx.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                memory.note_said(scope, id);
+            }
         }
     }
     // Private chat keeps the short-term ring and nothing more: what the admin

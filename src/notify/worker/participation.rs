@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::notify::llm::room::{LogLine, RoomLog, Speaker};
+use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker};
 use crate::notify::llm::Trigger;
 
 /// A stop request mutes the group for this long.
@@ -946,6 +946,18 @@ impl ParticipationBook {
             Some(state) => state.log.reply_excerpt(skip_msg_id),
             None => Vec::new(),
         }
+    }
+
+    /// What the line `msg_id` quoted, if it is still in the transcript.
+    pub(super) fn quote_of(&self, group: &str, msg_id: &str) -> Option<Quoted> {
+        self.groups.get(group)?.log.quote_of(msg_id)
+    }
+
+    /// Whether `text` is word for word one of our recent lines in this group.
+    pub(super) fn said_by_bot(&self, group: &str, text: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|state| state.log.said_by_bot(text))
     }
 }
 

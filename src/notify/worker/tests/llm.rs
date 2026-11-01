@@ -377,6 +377,7 @@ fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
         author: None,
         content: content.into(),
         attachment: None,
+        quote: None,
         at: now,
     }
 }
@@ -822,6 +823,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
                 url: "https://multimedia.nt.qq.com.cn/a.png?rkey=x".into(),
                 asr: None,
             }),
+            quote: None,
             at: now,
         })
         .await;
@@ -859,6 +861,7 @@ async fn a_voice_message_reaches_the_relay_as_qqs_transcript() {
                 url: "https://multimedia.nt.qq.com.cn/v.silk?rkey=x".into(),
                 asr: Some("今晚播什么".into()),
             }),
+            quote: None,
             at: now,
         })
         .await;
@@ -893,6 +896,7 @@ async fn a_voice_message_without_a_transcript_says_it_cannot_hear() {
                 url: "https://multimedia.nt.qq.com.cn/v2.silk?rkey=y".into(),
                 asr: None,
             }),
+            quote: None,
             at: now,
         })
         .await;
@@ -964,6 +968,7 @@ async fn two_groups_never_see_each_others_memory() {
             author: None,
             content: "<@!BOTID> 落日飞车怎么样".into(),
             attachment: None,
+            quote: None,
             at: now,
         })
         .await;
@@ -1254,7 +1259,7 @@ fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEven
         author: None,
         content: content.into(),
         author_bot: false,
-        reply_id: None,
+        quote: None,
         attachment: None,
         mentions_bot,
         at,
@@ -1269,7 +1274,7 @@ fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
         author: None,
         content: content.into(),
         author_bot: false,
-        reply_id: None,
+        quote: None,
         attachment: None,
         mentions_bot: false,
         at,
@@ -1340,7 +1345,7 @@ async fn our_own_messages_never_trigger_a_reply() {
             author: None,
             content: "大肥鱼 今天播到几点".into(),
             author_bot: true,
-            reply_id: None,
+            quote: None,
             attachment: None,
             mentions_bot: false,
             at: now,
@@ -1376,11 +1381,46 @@ async fn a_message_already_answered_as_an_at_is_not_answered_twice() {
     assert_eq!(relay.calls(), 1);
 }
 
+/// A routine message that quotes another one, the way QQ pushes it.
+fn quoting(content: &str, msg_id: &str, at: u64, ids: &[&str], quoted: &str) -> GatewayEvent {
+    GatewayEvent::GroupMessage {
+        openid: GROUP.into(),
+        msg_id: msg_id.into(),
+        author: None,
+        content: content.into(),
+        author_bot: false,
+        quote: Some(gateway::Quote {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            content: quoted.into(),
+            attachment: None,
+        }),
+        attachment: None,
+        mentions_bot: false,
+        at,
+    }
+}
+
+/// The text of the last user turn the relay was sent.
+fn last_user_turn(relay: &Relay) -> String {
+    let requests = relay.requests();
+    let (_, body) = requests.last().expect("relay was called");
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().rev().find(|m| m["role"] == "user"))
+        .and_then(|turn| turn["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
 #[tokio::test]
 async fn a_quote_of_our_own_reply_is_a_second_way_in() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
-    let relay = Relay::start([(200, answer("在的")), (200, answer("这个是片头曲"))]).await;
+    let relay = Relay::start([
+        (200, answer("在的，今晚八点")),
+        (200, answer("这个是片头曲")),
+    ])
+    .await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
@@ -1392,27 +1432,62 @@ async fn a_quote_of_our_own_reply_is_a_second_way_in() {
         .handle_gateway_event(at("在吗", "g-quote-1", now))
         .await;
     wait_messages(&mock, 1).await;
-    wait_said(&worker, memory::Scope::Group(1), "msg-1").await;
-    // The mock stamps every accepted send with id `msg-1`; a message quoting it
-    // is a reply to us without an `@`. Five seconds later: the quote pays the
-    // answered-reply budget, which is the same three-second window as the `@`.
+    // The mock answers every accepted send with `ext_info.ref_idx` =
+    // `REFIDX_msg-1`; QQ names the quoted message by that index. Five seconds
+    // later: the quote pays the answered-reply budget, which is the same
+    // three-second window as the `@`.
+    wait_said(&worker, memory::Scope::Group(1), "REFIDX_msg-1").await;
     worker
-        .handle_gateway_event(GatewayEvent::GroupMessage {
-            openid: GROUP.into(),
-            msg_id: "g-quote-2".into(),
-            author: None,
-            content: "这句是啥意思".into(),
-            author_bot: false,
-            reply_id: Some("msg-1".into()),
-            attachment: None,
-            mentions_bot: false,
-            at: now + 5,
-        })
+        .handle_gateway_event(quoting(
+            "这句是啥意思",
+            "g-quote-2",
+            now + 5,
+            &["REFIDX_msg-1"],
+            "在的，今晚八点",
+        ))
         .await;
     let messages = wait_messages(&mock, 2).await;
     assert_eq!(messages.len(), 2, "{messages:?}");
     assert_eq!(messages[1].1["msg_id"], "g-quote-2");
     assert_eq!(relay.calls(), 2);
+    let turn = last_user_turn(&relay);
+    assert!(
+        turn.contains("引用了你之前说的：「在的，今晚八点」") && turn.ends_with("这句是啥意思"),
+        "被引用的那句要和群友的话一起进模型：{turn}"
+    );
+}
+
+#[tokio::test]
+async fn a_quote_of_our_words_counts_without_a_known_handle() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("今晚八点开播")), (200, answer("对，八点"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(at("几点播", "g-quote-4", now))
+        .await;
+    wait_messages(&mock, 1).await;
+    wait_ours(&worker, GROUP, now).await;
+    // A handle we never saw (QQ answered the send without one), but the words
+    // are ours.
+    worker
+        .handle_gateway_event(quoting(
+            "确定吗",
+            "g-quote-5",
+            now + 5,
+            &["REFIDX_unknown"],
+            "今晚八点开播",
+        ))
+        .await;
+    let messages = wait_messages(&mock, 2).await;
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[1].1["msg_id"], "g-quote-5");
 }
 
 #[tokio::test]
@@ -1428,21 +1503,64 @@ async fn a_quote_of_someone_else_stays_silent() {
     let (mut worker, now) = worker_with(&store).await;
 
     worker
-        .handle_gateway_event(GatewayEvent::GroupMessage {
-            openid: GROUP.into(),
-            msg_id: "g-quote-3".into(),
-            author: None,
-            content: "同意楼上".into(),
-            author_bot: false,
-            reply_id: Some("someone-else".into()),
-            attachment: None,
-            mentions_bot: false,
-            at: now,
-        })
+        .handle_gateway_event(quoting(
+            "同意楼上",
+            "g-quote-3",
+            now,
+            &["REFIDX_someone-else"],
+            "我觉得这把能赢",
+        ))
         .await;
     settle().await;
     assert!(mock.messages().is_empty());
     assert_eq!(relay.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_at_that_quotes_a_member_hands_the_quote_to_the_model() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("是 VSPO 的"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "g-quote-6".into(),
+            author: None,
+            content: "<@!BOTID> 这是谁".into(),
+            attachment: None,
+            quote: Some(gateway::Quote {
+                ids: vec!["REFIDX_member".into()],
+                content: "OreApo 今天联动".into(),
+                attachment: Some(gateway::Attachment {
+                    content_type: "image/png".into(),
+                    url: "https://multimedia.nt.qq.com.cn/q.png?rkey=x".into(),
+                    asr: None,
+                }),
+            }),
+            at: now,
+        })
+        .await;
+    wait_messages(&mock, 1).await;
+    let turn = last_user_turn(&relay);
+    assert!(
+        turn.contains("引用了群里一条消息：「OreApo 今天联动[图片]」"),
+        "{turn}"
+    );
+    assert!(
+        !turn.contains("rkey"),
+        "引用里的图不下载、链接不进模型：{turn}"
+    );
+    let body = relay.requests()[0].1.to_string();
+    assert!(
+        !body.contains("引用了你之前说的"),
+        "别人的话不能算成机器人说的：{body}"
+    );
 }
 
 #[tokio::test]
@@ -1512,6 +1630,7 @@ async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
             author: Some(SPEAKER.into()),
             content: "<@!BOTID> 在吗".into(),
             attachment: None,
+            quote: None,
             at: now,
         })
         .await;
@@ -1565,6 +1684,7 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
             author: Some("0A1B2C3D4E5F60718293A4B5C6D7E8F9".into()),
             content: "<@!BOTID> 在吗".into(),
             attachment: None,
+            quote: None,
             at: now,
         })
         .await;
@@ -2164,7 +2284,7 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
             author: None,
             content: "别的机器人说了一句".into(),
             author_bot: true,
-            reply_id: None,
+            quote: None,
             attachment: None,
             mentions_bot: false,
             at: now + 20,

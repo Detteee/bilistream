@@ -273,7 +273,9 @@ const SHOULD_REPLY_UNARMED: &str = concat!(
     "and the assistant's own lines (who is 你). The assistant sees only this log — no earlier ",
     "messages and no hidden state. room.attention (0..1) is how much the room is paying ",
     "attention to the assistant; room.fatigue (0..1) rises as it speaks; room.unasked_streak ",
-    "counts unasked replies in a row. Decide whether candidate (the newest line) is addressed ",
+    "counts unasked replies in a row. A line with quoting is a QQ reply to an earlier message: ",
+    "quoting.said is that message, and quoting.assistant_line is true when it was the assistant's. ",
+    "Decide whether candidate (the newest line) is addressed ",
     "to the assistant bot or genuinely invites it to answer. Answer false when: the log shows ",
     "somebody asking the assistant to stop or be quiet (闭嘴, 别说话, shut up); attention is low ",
     "or fatigue is high; the candidate merely continues a human-to-human thread; or members are ",
@@ -289,7 +291,9 @@ const SHOULD_REPLY_ARMED: &str = concat!(
     "and the assistant's own lines (who is 你). The assistant sees only this log — no earlier ",
     "messages and no hidden state. room.attention (0..1) is how much the room is paying ",
     "attention to the assistant; room.fatigue (0..1) rises as it speaks; room.unasked_streak ",
-    "counts unasked replies in a row. This turn is on a follow-up arm (post-bot / Force-Jev / ",
+    "counts unasked replies in a row. A line with quoting is a QQ reply to an earlier message: ",
+    "quoting.said is that message, and quoting.assistant_line is true when it was the assistant's. ",
+    "This turn is on a follow-up arm (post-bot / Force-Jev / ",
     "inflight drain). Decide whether candidate (the newest line) is addressed to the assistant ",
     "bot or genuinely invites it to answer. Do not answer false solely because the candidate ",
     "follows or reacts to the assistant's last line — treat continue/react-to-assistant as a ",
@@ -480,6 +484,12 @@ pub(crate) fn state(situation: &Situation) -> Value {
             if line.sticker {
                 row["sticker"] = json!(true);
             }
+            if let Some(quote) = &line.quote {
+                row["quoting"] = json!({
+                    "said": quote.text.as_str(),
+                    "assistant_line": quote.ours,
+                });
+            }
             row
         })
         .collect();
@@ -620,6 +630,28 @@ mod tests {
         assert!(who.starts_with("群友"), "{who}");
         // Raw openids never reach the model.
         assert!(!rendered.to_string().contains("openid-"), "{rendered}");
+    }
+
+    #[test]
+    fn a_quoting_line_shows_the_judge_what_it_quoted() {
+        let mut s = situation();
+        s.log = vec![
+            room::LogLine::bot(950, "OreApo 是两个人的组合", "b1"),
+            room::LogLine::member(990, Some("openid-a"), "真的吗", false, false, "m1").quoting(
+                Some(room::Quoted {
+                    text: "OreApo 是两个人的组合".into(),
+                    ours: true,
+                }),
+            ),
+        ];
+        let rendered = state(&s);
+        let log = rendered["room"]["log"].as_array().unwrap();
+        assert!(log[0].get("quoting").is_none(), "没引用的行不多一个字段");
+        assert_eq!(log[1]["quoting"]["said"], "OreApo 是两个人的组合");
+        assert_eq!(log[1]["quoting"]["assistant_line"], true);
+        for wire in [SHOULD_REPLY_UNARMED, SHOULD_REPLY_ARMED] {
+            assert!(wire.contains("quoting.assistant_line"), "{wire}");
+        }
     }
 
     #[test]
@@ -922,9 +954,8 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            instructions.contains(
-                "even when the candidate follows or reacts to the assistant's last line"
-            ),
+            instructions
+                .contains("even when the candidate follows or reacts to the assistant's last line"),
             "{instructions}"
         );
         for needle in ["stop", "attention", "fatigue", "human-to-human"] {
@@ -942,9 +973,8 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(
-            !instructions.contains(
-                "even when the candidate follows or reacts to the assistant's last line"
-            ),
+            !instructions
+                .contains("even when the candidate follows or reacts to the assistant's last line"),
             "armed must not keep the blanket: {instructions}"
         );
         let lower = instructions.to_lowercase();
@@ -965,17 +995,29 @@ mod tests {
     #[test]
     fn armed_chat_system_mentions_follow_up_high_signal() {
         let body = chat_request("chat-model", &armed_situation());
-        let system = body["messages"][0]["content"].as_str().unwrap().to_lowercase();
+        let system = body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
         assert!(
             system.contains("follow-up") || system.contains("post-bot"),
             "armed chat system misses follow-up signal: {system}"
         );
-        assert!(system.contains("side-chat") || system.contains("fatigue"), "{system}");
+        assert!(
+            system.contains("side-chat") || system.contains("fatigue"),
+            "{system}"
+        );
 
         let unarmed = chat_request("chat-model", &situation());
         let unarmed_sys = unarmed["messages"][0]["content"].as_str().unwrap();
-        assert_eq!(unarmed_sys, CHAT_SYSTEM, "unarmed chat system must stay the constant");
-        assert!(!unarmed_sys.to_lowercase().contains("follow-up arm"), "{unarmed_sys}");
+        assert_eq!(
+            unarmed_sys, CHAT_SYSTEM,
+            "unarmed chat system must stay the constant"
+        );
+        assert!(
+            !unarmed_sys.to_lowercase().contains("follow-up arm"),
+            "{unarmed_sys}"
+        );
     }
 
     #[test]

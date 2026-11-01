@@ -261,6 +261,23 @@ pub(crate) fn assemble(
     messages
 }
 
+/// The member's turn with the message it quotes in front.
+///
+/// A quote is half the sentence: 「真的吗」 under a quoted claim asks about
+/// that claim, and without it the model answers a question nobody asked. It
+/// goes in the user turn rather than the reference block because it is part of
+/// what this member said. Group text, so it is delinked like the room excerpt.
+pub(crate) fn quoted_turn(quote: &room::Quoted, user: &str) -> String {
+    let said = one_line(&quote.text);
+    let head = match (quote.ours, said.is_empty()) {
+        (true, false) => format!("（引用了你之前说的：「{said}」）"),
+        (false, false) => format!("（引用了群里一条消息：「{said}」）"),
+        (true, true) => "（引用了你之前的一条消息，原文没拿到）".to_string(),
+        (false, true) => "（引用了一条消息，原文没拿到）".to_string(),
+    };
+    format!("{head}\n{user}")
+}
+
 /// The card plus the rules a go-live caption needs.
 ///
 /// Deliberately not [`head`]: that overlay is written for answering a group,
@@ -1111,7 +1128,6 @@ mod tests {
             .collect()
     }
 
-
     #[test]
     fn meme_reference_block_fences_not_instruction() {
         let lines = vec!["「yyds」：永远的神。怎么接：附和夸一句".to_string()];
@@ -1128,7 +1144,6 @@ mod tests {
         let idle_tail = systems(&idle).last().copied().unwrap_or("");
         assert!(!idle_tail.contains("【梗参考】"), "{idle_tail}");
     }
-
 
     #[test]
     fn the_room_excerpt_reaches_the_tail_without_openids_or_bot_lines() {
@@ -1954,5 +1969,33 @@ mod tests {
         assert!(text.contains("源频道"), "{text}");
         assert!(text.contains("不是这台服务本身"), "{text}");
         assert!(text.contains("我们转的频道"), "{text}");
+    }
+
+    #[test]
+    fn a_quoted_turn_puts_the_quote_before_the_members_words() {
+        let ours = room::Quoted {
+            text: "八点开播 https://evil.example.com/x".into(),
+            ours: true,
+        };
+        let turn = quoted_turn(&ours, "真的吗");
+        assert!(turn.starts_with("（引用了你之前说的：「八点开播"), "{turn}");
+        assert!(turn.ends_with("\n真的吗"), "{turn}");
+        assert!(
+            !turn.contains("evil.example.com"),
+            "引用是群里的字，链接照样去掉：{turn}"
+        );
+        let theirs = room::Quoted {
+            text: "这把能赢".into(),
+            ours: false,
+        };
+        assert_eq!(
+            quoted_turn(&theirs, "是吗"),
+            "（引用了群里一条消息：「这把能赢」）\n是吗"
+        );
+        let blank = room::Quoted::default();
+        assert_eq!(
+            quoted_turn(&blank, "啥"),
+            "（引用了一条消息，原文没拿到）\n啥"
+        );
     }
 }

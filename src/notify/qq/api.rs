@@ -177,19 +177,49 @@ pub async fn send_group_text(
     .await
 }
 
-/// [`send_group_text`], plus the id QQ gave the message it accepted.
+/// The handles QQ gave a group message it accepted.
 ///
-/// The id is what a later message can quote, so it is the only handle that
-/// proves a reply was to us. `None` means QQ took the message but answered
-/// without an id: the reply still happened, the quote simply cannot be
-/// recognised.
+/// A later message that quotes this one names it by `ref_idx` (as
+/// `ref_msg_idx`), so these are the only proof a quote was of us. Both are
+/// `None` when QQ took the message but answered without them: the reply still
+/// happened, the quote simply cannot be recognised by id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SentIds {
+    /// `id`: the message id.
+    pub id: Option<String>,
+    /// `ext_info.ref_idx`: the index a quote of this message carries.
+    pub ref_idx: Option<String>,
+}
+
+impl SentIds {
+    fn of(reply: &ApiReply) -> Self {
+        if !reply.result.ok {
+            return Self::default();
+        }
+        let id = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            id: id(reply.body.get("id")),
+            ref_idx: id(reply
+                .body
+                .get("ext_info")
+                .and_then(|info| info.get("ref_idx"))),
+        }
+    }
+}
+
+/// [`send_group_text`], plus the handles QQ gave the message it accepted.
 pub async fn send_group_text_tracked(
     http: &reqwest::Client,
     api_base: &str,
     token: &AccessToken,
     group_openid: &str,
     message: &GroupMessage<'_>,
-) -> (ApiResult, Option<String>) {
+) -> (ApiResult, SentIds) {
     let reply = post_group_reply(
         http,
         api_base,
@@ -198,19 +228,8 @@ pub async fn send_group_text_tracked(
         &group_text_body(message),
     )
     .await;
-    let id = reply
-        .result
-        .ok
-        .then(|| {
-            reply
-                .body
-                .get("id")
-                .and_then(|id| id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-        .flatten();
-    (reply.result, id)
+    let ids = SentIds::of(&reply);
+    (reply.result, ids)
 }
 
 pub async fn send_group_image(
@@ -231,7 +250,7 @@ pub async fn send_group_image(
     .await
 }
 
-/// [`send_group_image`], plus the id QQ gave the message it accepted.
+/// [`send_group_image`], plus the handles QQ gave the message it accepted.
 pub async fn send_group_image_tracked(
     http: &reqwest::Client,
     api_base: &str,
@@ -239,7 +258,7 @@ pub async fn send_group_image_tracked(
     group_openid: &str,
     file_info: &str,
     message: &GroupMessage<'_>,
-) -> (ApiResult, Option<String>) {
+) -> (ApiResult, SentIds) {
     let reply = post_group_reply(
         http,
         api_base,
@@ -248,19 +267,8 @@ pub async fn send_group_image_tracked(
         &group_media_body(file_info, message),
     )
     .await;
-    let id = reply
-        .result
-        .ok
-        .then(|| {
-            reply
-                .body
-                .get("id")
-                .and_then(|id| id.as_str())
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-        })
-        .flatten();
-    (reply.result, id)
+    let ids = SentIds::of(&reply);
+    (reply.result, ids)
 }
 
 async fn post_group(

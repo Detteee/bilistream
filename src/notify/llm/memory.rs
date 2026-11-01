@@ -124,11 +124,12 @@ const MEMBER_LABEL_CHARS: usize = 24;
 /// duplicate a group would actually notice.
 const ASKED_IDS: usize = 16;
 
-/// How many of our own group message ids are remembered per scope, so a later
-/// message that quotes one can be recognised as a reply to us. Eight is about
-/// one screenful of chat — further back the quote is no longer about this
-/// conversation.
-const BOT_IDS: usize = 8;
+/// How many of our own group message handles are remembered per scope, so a
+/// later message that quotes one can be recognised as a reply to us. Each
+/// message leaves two (its id and its `ref_idx`), so this is our last eight
+/// messages: about one screenful of chat — further back the quote is no longer
+/// about this conversation.
+const BOT_IDS: usize = 16;
 /// Which conversation a turn belongs to. Groups are keyed by their local id so
 /// a group rename cannot split or merge a bucket; private chat is one bucket.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

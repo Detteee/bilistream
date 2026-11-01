@@ -813,9 +813,12 @@ pub(crate) async fn reply_passive(
 pub(crate) struct Outcome {
     /// QQ accepted the message.
     pub sent: bool,
-    /// The id QQ gave it, when the response carried one. This is the only
-    /// handle that lets a later message be recognised as a quote of us.
+    /// The id QQ gave it, when the response carried one.
     pub id: Option<String>,
+    /// `ext_info.ref_idx`: what a later message quoting this one carries as
+    /// `ref_msg_idx`. With [`Self::id`], the only handle that lets a quote be
+    /// recognised as a quote of us.
+    pub ref_idx: Option<String>,
     /// The platform's code, when it refused. Fed to the outbound gate so a
     /// throttle becomes a pause instead of a faster retry.
     pub code: Option<i64>,
@@ -829,6 +832,7 @@ impl Outcome {
         Self {
             sent,
             id: None,
+            ref_idx: None,
             code: None,
             http: 0,
         }
@@ -838,6 +842,7 @@ impl Outcome {
         Self {
             sent: false,
             id: None,
+            ref_idx: None,
             code,
             http,
         }
@@ -911,7 +916,7 @@ pub(crate) async fn reply_sticker(
         );
         return Outcome::refused(upload.result.code, upload.result.http_status);
     };
-    let (result, id) = api::send_group_image_tracked(
+    let (result, ids) = api::send_group_image_tracked(
         &sender.http,
         &sender.api_base,
         &token,
@@ -934,7 +939,8 @@ pub(crate) async fn reply_sticker(
     }
     Outcome {
         sent: result.ok,
-        id,
+        id: ids.id,
+        ref_idx: ids.ref_idx,
         code: result.code,
         http: result.http_status,
     }
@@ -955,7 +961,7 @@ async fn reply_group_text(
     seq: u32,
     content: &str,
 ) -> Outcome {
-    let (result, id) = api::send_group_text_tracked(
+    let (result, ids) = api::send_group_text_tracked(
         &sender.http,
         &sender.api_base,
         token,
@@ -977,7 +983,8 @@ async fn reply_group_text(
     }
     Outcome {
         sent: ok,
-        id,
+        id: ids.id,
+        ref_idx: ids.ref_idx,
         code: result.code,
         http: result.http_status,
     }

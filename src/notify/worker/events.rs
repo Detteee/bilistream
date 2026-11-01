@@ -21,6 +21,18 @@ fn is_sticker(content: &str, attachment: Option<&gateway::Attachment>) -> bool {
         || (content.trim().is_empty() && attachment.is_some_and(gateway::Attachment::is_sticker))
 }
 
+/// What a quoted message said, scrubbed like a line of our own: its text, its
+/// voice transcript when it had no text, and a mark for a picture we do not
+/// fetch.
+fn quoted_text(quote: &gateway::Quote) -> String {
+    let content = super::super::format::plain_text(&quote.content);
+    let heard = super::super::voice::heard(&content, quote.attachment.as_ref());
+    match quote.attachment.as_ref() {
+        Some(attachment) if attachment.is_image() => format!("{heard}[图片]").trim().to_string(),
+        _ => heard,
+    }
+}
+
 /// Stable Reason id for why the social layer said no (legacy Ignore → Reason).
 fn ignore_reason(reason: participation::Ignore) -> &'static str {
     use super::pipeline::Reason;
@@ -258,6 +270,7 @@ impl Worker {
         msg_id: &str,
         content: &str,
         attachment: Option<&gateway::Attachment>,
+        quote: Option<&gateway::Quote>,
         author: Option<&str>,
         now: u64,
     ) {
@@ -274,7 +287,8 @@ impl Worker {
             true,
             is_sticker(&content, attachment),
             msg_id,
-        );
+        )
+        .quoting(self.quoted(openid, quote));
         let entry = self
             .participation
             .lock()
@@ -707,6 +721,42 @@ impl Worker {
             .reply_excerpt(group, msg_id)
     }
 
+    /// What the line that opened this turn quoted. Read back from the
+    /// transcript, so the judged and drained paths get it without carrying it.
+    fn quote_of(&self, group: &str, msg_id: &str) -> Option<super::super::llm::room::Quoted> {
+        self.participation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .quote_of(group, msg_id)
+    }
+
+    /// The quote as the transcript keeps it, and whether it is a quote of us:
+    /// its handle is one QQ gave a message of ours, or, when the handle is
+    /// unknown, its words are one of our recent lines.
+    fn quoted(
+        &self,
+        openid: &str,
+        quote: Option<&gateway::Quote>,
+    ) -> Option<super::super::llm::room::Quoted> {
+        let quote = quote?;
+        let text = quoted_text(quote);
+        let by_id = self
+            .roster
+            .assistant_target(openid)
+            .is_some_and(|(local_id, _)| {
+                let scope = super::super::llm::memory::Scope::Group(local_id);
+                let memory = super::super::llm::memory::lock(&self.llm_memory);
+                quote.ids.iter().any(|id| memory.was_said(scope, id))
+            });
+        let ours = by_id
+            || self
+                .participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .said_by_bot(openid, &text);
+        Some(super::super::llm::room::Quoted { text, ours })
+    }
+
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
     /// per group. The first @ after a find must answer; ticking is for 开播.
     pub(super) fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
@@ -967,6 +1017,7 @@ impl Worker {
             knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
             // Private chat has no room transcript, and no judge behind it.
             room: Vec::new(),
+            quote: None,
             brief: None,
             stickers: self.sticker_names(),
             memory_cfg: self.cfg.llm.memory.clone(),
@@ -991,7 +1042,7 @@ impl Worker {
         msg_id: &str,
         content: &str,
         author_bot: bool,
-        reply_id: Option<&str>,
+        quote: Option<&gateway::Quote>,
         attachment: Option<&gateway::Attachment>,
         mentions_bot: bool,
         author: Option<&str>,
@@ -1021,6 +1072,7 @@ impl Worker {
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
         let sticker = is_sticker(&content, attachment);
+        let quoted = self.quoted(openid, quote);
         if addressed {
             // One observation for the transcript, whether this line came in as
             // an `@` or as a full-message event: the book dedupes by msg id.
@@ -1031,7 +1083,8 @@ impl Worker {
                 true,
                 sticker,
                 msg_id,
-            );
+            )
+            .quoting(quoted);
             let entry = self
                 .participation
                 .lock()
@@ -1063,7 +1116,8 @@ impl Worker {
                 false,
                 sticker,
                 msg_id,
-            );
+            )
+            .quoting(quoted);
             self.participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1085,7 +1139,7 @@ impl Worker {
                 // The same message already arrived as an `@` and was answered
                 // there; answering twice is the one duplicate people notice.
                 answered: memory.was_asked(scope, msg_id),
-                replied_to_bot: reply_id.is_some_and(|id| memory.was_said(scope, id)),
+                replied_to_bot: quoted.as_ref().is_some_and(|quote| quote.ours),
             };
             let decided = super::super::routing::group(&content, heard, &self.cfg.llm.aliases);
             // The name door can be shut by the operator; the other two are the
@@ -1125,7 +1179,8 @@ impl Worker {
             false,
             sticker,
             msg_id,
-        );
+        )
+        .quoting(quoted);
         let entry = self
             .participation
             .lock()
@@ -1880,6 +1935,7 @@ impl Worker {
             knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
             knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
             room: self.room_excerpt(openid, msg_id),
+            quote: self.quote_of(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.
             stickers: self.sticker_names(),

@@ -98,10 +98,10 @@ async fn message(
     let (status, body, delay) = {
         let mut state = state.lock().unwrap();
         state.messages.push((openid, body));
-        let (status, body) = state
-            .replies
-            .pop_front()
-            .unwrap_or((200, json!({"id": "msg-1", "timestamp": 1})));
+        let (status, body) = state.replies.pop_front().unwrap_or((
+            200,
+            json!({"id": "msg-1", "timestamp": 1, "ext_info": {"ref_idx": "REFIDX_msg-1"}}),
+        ));
         (status, body, state.message_delay)
     };
     if !delay.is_zero() {

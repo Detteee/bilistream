@@ -30,6 +30,9 @@ pub(crate) const REPLY_LINES: usize = 10;
 /// The reply excerpt's own character cap, labels included. Kept well under the
 /// 4 KB history budget so it can never push the actual exchange out.
 pub(crate) const REPLY_CHARS: usize = 600;
+/// A quote counts as one of our lines by its words alone only from this many
+/// characters up: 「哈哈哈哈」 is something anyone could have said.
+const QUOTE_MATCH_CHARS: usize = 6;
 
 /// Who said a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +71,16 @@ pub(crate) fn member_label(author: Option<&str>) -> u16 {
     (hasher.finish() & 0x0fff) as u16
 }
 
+/// The message a line quotes, reduced to what a prompt may show.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Quoted {
+    /// The quoted text, scrubbed and clamped like a line, with a mark for a
+    /// picture or a voice note. Empty when QQ sent the handle but not the text.
+    pub(crate) text: String,
+    /// The quoted message was one of ours.
+    pub(crate) ours: bool,
+}
+
 /// One line of the transcript.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LogLine {
@@ -88,6 +101,9 @@ pub(crate) struct LogLine {
     /// The QQ message id, used to merge the `@` event and the ordinary group
     /// event for the same message.
     pub(crate) msg_id: String,
+    /// The message this line quotes. Without it a reply such as 「真的吗」 is
+    /// half a sentence to every reader of the log.
+    pub(crate) quote: Option<Quoted>,
 }
 
 impl LogLine {
@@ -108,7 +124,17 @@ impl LogLine {
             sticker,
             notice: false,
             msg_id: msg_id.into(),
+            quote: None,
         }
+    }
+
+    /// The same line, quoting `quote`.
+    pub(crate) fn quoting(mut self, quote: Option<Quoted>) -> Self {
+        self.quote = quote.map(|quote| Quoted {
+            text: clamp_text(quote.text),
+            ..quote
+        });
+        self
     }
 
     pub(crate) fn bot(at: u64, text: impl Into<String>, msg_id: impl Into<String>) -> Self {
@@ -121,6 +147,7 @@ impl LogLine {
             sticker: false,
             notice: false,
             msg_id: msg_id.into(),
+            quote: None,
         }
     }
 
@@ -137,6 +164,7 @@ impl LogLine {
             sticker: false,
             notice: true,
             msg_id: msg_id.into(),
+            quote: None,
         }
     }
 
@@ -150,6 +178,7 @@ impl LogLine {
             sticker: false,
             notice: false,
             msg_id: msg_id.into(),
+            quote: None,
         }
     }
 }
@@ -172,6 +201,9 @@ impl RoomLog {
                     old.addressed |= line.addressed;
                     old.stop |= line.stop;
                     old.notice |= line.notice;
+                    if old.quote.is_none() {
+                        old.quote = line.quote;
+                    }
                     if old.text.is_empty() {
                         old.text = line.text;
                     }
@@ -207,6 +239,28 @@ impl RoomLog {
 
     pub(crate) fn len(&self) -> usize {
         self.lines.len()
+    }
+
+    /// Whether `text` is, word for word, one of our own recent lines: the
+    /// fallback for a quote whose message we never got a handle on. Notices
+    /// count — a quote of a go-live notice is a question about it.
+    pub(crate) fn said_by_bot(&self, text: &str) -> bool {
+        let text = clamp_text(text.to_string());
+        text.chars().count() >= QUOTE_MATCH_CHARS
+            && self
+                .lines
+                .iter()
+                .any(|line| line.speaker == Speaker::Bot && line.text == text)
+    }
+
+    /// What the line `msg_id` quoted, while that line is still in the log.
+    pub(crate) fn quote_of(&self, msg_id: &str) -> Option<Quoted> {
+        self.lines
+            .iter()
+            .rev()
+            .find(|line| line.msg_id == msg_id)?
+            .quote
+            .clone()
     }
 
     /// The member-only excerpt the reply prompt may see.
@@ -265,7 +319,13 @@ impl RoomLog {
     fn chars(&self) -> usize {
         self.lines
             .iter()
-            .map(|line| line.text.chars().count() + 8)
+            .map(|line| {
+                let quoted = line
+                    .quote
+                    .as_ref()
+                    .map_or(0, |quote| quote.text.chars().count());
+                line.text.chars().count() + quoted + 8
+            })
             .sum()
     }
 }
@@ -293,6 +353,54 @@ mod tests {
         let label = Speaker::Member(a).label();
         assert!(!label.contains("openid-a"), "{label}");
         assert_eq!(Speaker::Member(0).label(), "群友");
+    }
+
+    #[test]
+    fn a_quote_matches_our_words_only_when_they_are_long_enough_to_be_ours() {
+        let mut log = RoomLog::default();
+        log.push(LogLine::bot(1, "在的", "b1"));
+        log.push(LogLine::bot(2, "今晚八点开播，记得来", "b2"));
+        log.push(LogLine::member(
+            3,
+            Some("openid-a"),
+            "我觉得这把能赢",
+            false,
+            false,
+            "m1",
+        ));
+        assert!(log.said_by_bot("今晚八点开播，记得来"));
+        assert!(
+            log.said_by_bot("  今晚八点开播，记得来\n"),
+            "比较前和行一样压空白"
+        );
+        assert!(!log.said_by_bot("在的"), "两个字谁都说过，不算引用我们");
+        assert!(!log.said_by_bot("我觉得这把能赢"), "群友说的话不是我们的");
+        assert!(!log.said_by_bot(""));
+    }
+
+    #[test]
+    fn a_quote_survives_the_second_delivery_of_its_line() {
+        let mut log = RoomLog::default();
+        let quoted = Quoted {
+            text: "原话".into(),
+            ours: false,
+        };
+        // The `@` event came first without the quote, the full event carries it.
+        log.push(LogLine::member(
+            1,
+            Some("openid-a"),
+            "这是谁",
+            true,
+            false,
+            "m1",
+        ));
+        log.push(
+            LogLine::member(1, Some("openid-a"), "这是谁", false, false, "m1")
+                .quoting(Some(quoted.clone())),
+        );
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.quote_of("m1"), Some(quoted));
+        assert_eq!(log.quote_of("m2"), None);
     }
 
     #[test]
