@@ -189,14 +189,6 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
         "memory": llm_api::memory_view(store, &group_names),
         "memory_knobs": llm_config.memory.sanitized(),
-        "memory_layers": {
-            "short_ring": "短轮 Memory ring",
-            "episode": "Episode",
-            "profile": "Profile",
-            "note": "社交 RoomLog 不是短轮次，窗口摘要只接线 Memory ring",
-        },
-        // P0-b soak counters (process-local; restart clears). No openid/body/key.
-        "memory_summary_stats": crate::notify::llm::window_summary_stats::view(),
         "members": llm_api::member_view(store, &group_names),
         "personas": llm_api::personas_view(store),
         "search": llm_api::search_view(&llm_config.search, &search_keys),
@@ -2617,42 +2609,32 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_view_exposes_memory_summary_stats_openid_safe() {
-        crate::notify::llm::window_summary_stats::reset_for_tests();
-        crate::notify::llm::window_summary_stats::record_ok();
-        crate::notify::llm::window_summary_stats::record_fail("relay");
-        crate::notify::llm::window_summary_stats::record_skipped();
+    fn the_settings_view_exposes_real_memory_knobs_without_obsolete_paths() {
         let (_root, store) = temp_store();
         let openid = "SAMPLE0GROUP0OPENID0VALUE0";
         notify::groups::discovered(&store, openid, 100, "node-a").unwrap();
         let view = settings_view_for_tests(&store).unwrap();
-        let stats = &view["llm"]["memory_summary_stats"];
-        assert_eq!(stats["ok"], 1);
-        assert_eq!(stats["fail"], 1);
-        assert_eq!(stats["skipped"], 1);
-        assert_eq!(stats["by_reason"]["relay"], 1);
-        assert_eq!(stats["by_reason"]["timeout"], 0);
-        assert!(stats["since_boot_unix"].as_u64().is_some());
+        let knobs = &view["llm"]["memory_knobs"];
+        assert_eq!(knobs["room_lines"], 16);
+        assert_eq!(knobs["room_chars"], 2400);
+        assert_eq!(knobs["short_turns"], 6);
+        assert!(knobs.get("window_summary").is_none());
+        assert!(knobs.get("extract").is_none());
+        assert!(view["llm"].get("memory_summary_stats").is_none());
         let text = view.to_string();
         assert!(
             !text.contains(openid),
             "openid must not appear in settings view"
         );
         assert!(!text.contains("api_key"));
-        // knobs still default-off
-        assert_eq!(
-            view["llm"]["memory_knobs"]["window_summary"]["enabled"],
-            false
-        );
     }
 
     #[test]
-    fn omitting_window_summary_timeout_secs_preserves_stored_value() {
-        // Form currently omits timeout_secs; deep merge must keep the stored knob.
+    fn old_memory_keys_are_ignored_without_losing_real_stored_knobs() {
         let (_root, store) = temp_store();
         let mut cfg = notify::config::NotifyConfig::default();
-        cfg.llm.memory.window_summary.enabled = true;
-        cfg.llm.memory.window_summary.timeout_secs = 15;
+        cfg.llm.memory.room_lines = 22;
+        cfg.llm.memory.short_turns = 8;
         store::save_config(&store, &cfg, None).unwrap();
         let (current, _) = store::load_config(&store).unwrap();
         let parsed = updated_config(
@@ -2664,18 +2646,20 @@ mod tests {
                         "window_summary": {
                             "enabled": true,
                             "summary_provider_id": "p1"
-                        }
+                        },
+                        "extract": { "enabled": true, "every_k": 3 },
+                        "fresh_half_days": 7
                     }
                 }
             }),
         )
         .unwrap();
-        assert_eq!(
-            parsed.llm.memory.window_summary.timeout_secs, 15,
-            "omit timeout_secs must not destroy the stored value"
-        );
-        assert_eq!(parsed.llm.memory.window_summary.summary_provider_id, "p1");
-        assert!(parsed.llm.memory.window_summary.enabled);
+        assert_eq!(parsed.llm.memory.room_lines, 22);
+        assert_eq!(parsed.llm.memory.short_turns, 8);
+        assert_eq!(parsed.llm.memory.fresh_half_days, 7);
+        let saved = serde_json::to_value(parsed.llm.memory).unwrap();
+        assert!(saved.get("window_summary").is_none());
+        assert!(saved.get("extract").is_none());
     }
 
     #[test]
@@ -2735,7 +2719,10 @@ mod tests {
         .unwrap();
         assert!(parsed.llm.tools.meme_glossary_enabled);
         assert!(parsed.llm.tools.meme_lookup_enabled);
-        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive meme save");
+        assert!(
+            parsed.llm.tools.kb_search_enabled,
+            "kb must survive meme save"
+        );
         assert!(parsed.llm.search.enabled, "search must survive meme save");
         assert_eq!(parsed.llm.search.active_id, "s1");
         assert_eq!(parsed.llm.model, "keep-me");
@@ -2787,13 +2774,14 @@ mod tests {
             vec!["vspo-custom-knowledge".to_string(), "other".to_string()],
             "sanitize trim/dedupe/order"
         );
-        assert!(parsed.llm.tools.kb_search_enabled, "kb must survive prefer save");
+        assert!(
+            parsed.llm.tools.kb_search_enabled,
+            "kb must survive prefer save"
+        );
         assert!(parsed.llm.search.enabled, "search must survive prefer save");
         assert_eq!(parsed.llm.search.active_id, "s1");
         assert_eq!(parsed.llm.model, "keep-me");
     }
-
-
 
     #[test]
     fn caption_prefer_packs_default_empty_in_settings_view() {

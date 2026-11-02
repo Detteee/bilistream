@@ -381,6 +381,7 @@ impl Worker {
                 }
             },
         }
+        self.maybe_consolidate(now);
         let digest = self.digest(now);
         self.publish(now, &digest);
     }

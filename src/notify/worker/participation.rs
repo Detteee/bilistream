@@ -17,6 +17,9 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::notify::config::Talk;
 use crate::notify::llm::decide::Hints;
+use crate::notify::llm::memory::{
+    ConsolidationCounts, ConsolidationWindow, CONSOLIDATION_COOLDOWN_SECS,
+};
 use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, TranscriptBudget};
 use crate::notify::llm::Trigger;
 
@@ -37,6 +40,9 @@ const TALK_WINDOW_SECS: u64 = 300;
 const HOUR_SECS: u64 = 3600;
 const HEARD_WINDOW_SECS: u64 = 600;
 const HEARD_CAP: usize = 600;
+const CONSOLIDATION_LINES: u64 = 20;
+const CONSOLIDATION_IDLE_LINES: u64 = 6;
+const CONSOLIDATION_IDLE_SECS: u64 = 600;
 /// How many recent decisions the panel can see.
 pub(crate) const DECISION_RING: usize = 20;
 /// Default TTL for post-bot force-Jev arm (seconds). Aligns peer immersive/GCP.
@@ -357,6 +363,101 @@ pub(crate) struct GroupView {
     pub(crate) inflight_followup: bool,
     /// Unix secs when the follow-up was captured; 0 if none.
     pub(crate) inflight_captured_at: u64,
+    pub(crate) memory_status: MemoryStatus,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MemoryStatus {
+    pub(crate) at: u64,
+    pub(crate) outcome: Option<&'static str>,
+    pub(crate) counts: ConsolidationCounts,
+    pub(crate) pending: u64,
+}
+
+#[derive(Debug, Default)]
+struct ConsolidationClock {
+    seen: u64,
+    processed: u64,
+    last_member_at: u64,
+    cursor: Option<String>,
+    inflight: bool,
+    attempted_at: u64,
+    next_at: u64,
+    status: MemoryStatus,
+}
+
+struct Identity {
+    openid: Option<String>,
+    addressed: bool,
+}
+
+#[derive(Default)]
+struct Identities(HashMap<String, Identity>);
+
+impl std::fmt::Debug for Identities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identities")
+            .field("entries", &self.0.len())
+            .finish()
+    }
+}
+
+impl Identities {
+    fn record(&mut self, line: &LogLine, signal: Signal, author: Option<&str>) {
+        let Some(author) = author.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let addressed = signal.addressed() || signal == Signal::NameHit;
+        self.0
+            .entry(line.msg_id.clone())
+            .and_modify(|held| {
+                if held.openid.as_deref() != Some(author) {
+                    held.openid = None;
+                }
+                held.addressed |= addressed;
+            })
+            .or_insert_with(|| Identity {
+                openid: Some(author.into()),
+                addressed,
+            });
+    }
+
+    fn eligible(&self, log: &[LogLine]) -> std::collections::BTreeMap<String, String> {
+        let mut resolved = HashMap::<u16, Option<String>>::new();
+        let mut addressed = std::collections::HashSet::new();
+        for line in log {
+            let Speaker::Member(tag) = line.speaker else {
+                continue;
+            };
+            if tag == 0 {
+                continue;
+            }
+            let Some(identity) = self.0.get(&line.msg_id) else {
+                continue;
+            };
+            if identity.addressed {
+                addressed.insert(tag);
+            }
+            resolved
+                .entry(tag)
+                .and_modify(|held| {
+                    if *held != identity.openid {
+                        *held = None;
+                    }
+                })
+                .or_insert_with(|| identity.openid.clone());
+        }
+        resolved
+            .into_iter()
+            .filter_map(|(tag, openid)| {
+                addressed
+                    .contains(&tag)
+                    .then_some(openid)
+                    .flatten()
+                    .map(|openid| (Speaker::Member(tag).label(), openid))
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -387,6 +488,8 @@ pub(super) struct GroupState {
     last_reply_at: Option<u64>,
     spoken: VecDeque<u64>,
     heard: VecDeque<u64>,
+    identities: Identities,
+    consolidation: ConsolidationClock,
     metrics: GroupMetrics,
     /// After a successful outbound, the next Hard-pass inbound must Jev.
     post_bot_next: bool,
@@ -410,6 +513,8 @@ impl GroupState {
             last_reply_at: None,
             spoken: VecDeque::new(),
             heard: VecDeque::new(),
+            identities: Identities::default(),
+            consolidation: ConsolidationClock::default(),
             metrics: GroupMetrics::default(),
             post_bot_next: false,
             post_bot_armed_at: 0,
@@ -434,12 +539,18 @@ pub(crate) struct ParticipationBook {
 impl ParticipationBook {
     /// Observe one message addressed to or seen by the assistant, and say
     /// whether the group is taking part at all.
-    pub(crate) fn entry(
+    #[cfg(test)]
+    pub(crate) fn entry(&mut self, group: &str, now: u64, line: LogLine, signal: Signal) -> Entry {
+        self.entry_from(group, now, line, signal, None)
+    }
+
+    pub(crate) fn entry_from(
         &mut self,
         group: &str,
         now: u64,
         mut line: LogLine,
         signal: Signal,
+        author: Option<&str>,
     ) -> Entry {
         let state = self
             .groups
@@ -462,13 +573,22 @@ impl ParticipationBook {
         // request emptied. Expiry is checked here so the first line after the
         // mute counts normally.
         let already_muted = muted_until(state, now).is_some();
+        state.identities.record(&line, signal, author);
         let inserted = state.log.push(line);
+        state
+            .identities
+            .0
+            .retain(|id, _| state.log.lines().any(|line| &line.msg_id == id));
         if inserted {
             state.metrics.messages = state.metrics.messages.saturating_add(1);
             prune(&mut state.heard, now, HEARD_WINDOW_SECS);
             state.heard.push_back(now);
             while state.heard.len() > HEARD_CAP {
                 state.heard.pop_front();
+            }
+            state.consolidation.last_member_at = now;
+            if !sticker {
+                state.consolidation.seen = state.consolidation.seen.saturating_add(1);
             }
         }
         if inserted && !already_muted {
@@ -946,10 +1066,116 @@ impl ParticipationBook {
                     .as_ref()
                     .map(|slot| slot.captured_at)
                     .unwrap_or(0),
+                memory_status: MemoryStatus {
+                    at: if state.consolidation.inflight {
+                        state.consolidation.attempted_at
+                    } else {
+                        state.consolidation.status.at
+                    },
+                    outcome: if state.consolidation.inflight {
+                        Some("running")
+                    } else {
+                        state.consolidation.status.outcome
+                    },
+                    pending: state
+                        .consolidation
+                        .seen
+                        .saturating_sub(state.consolidation.processed),
+                    ..state.consolidation.status.clone()
+                },
             })
             .collect();
         let decisions = self.decisions.iter().rev().cloned().collect();
         BookView { groups, decisions }
+    }
+
+    pub(super) fn consolidating(&self) -> usize {
+        self.groups
+            .values()
+            .filter(|state| state.consolidation.inflight)
+            .count()
+    }
+
+    pub(super) fn take_consolidation(
+        &mut self,
+        group: &str,
+        now: u64,
+    ) -> Option<ConsolidationWindow> {
+        let state = self.groups.get_mut(group)?;
+        if muted_until(state, now).is_some() {
+            return None;
+        }
+        let clock = &state.consolidation;
+        let pending = clock.seen.saturating_sub(clock.processed);
+        if clock.inflight
+            || now < clock.next_at
+            || !(pending >= CONSOLIDATION_LINES
+                || (pending >= CONSOLIDATION_IDLE_LINES
+                    && now.saturating_sub(clock.last_member_at) >= CONSOLIDATION_IDLE_SECS))
+        {
+            return None;
+        }
+        let lines: Vec<_> = state.log.lines().cloned().collect();
+        let start = clock
+            .cursor
+            .as_ref()
+            .and_then(|id| lines.iter().position(|line| &line.msg_id == id))
+            .map_or(0, |index| index + 1);
+        let log: Vec<_> = lines
+            .into_iter()
+            .skip(start)
+            .filter(|line| !line.sticker)
+            .collect();
+        if log
+            .iter()
+            .filter(|line| matches!(line.speaker, Speaker::Member(_)))
+            .count()
+            < CONSOLIDATION_IDLE_LINES as usize
+        {
+            return None;
+        }
+        let cursor = log.last()?.msg_id.clone();
+        let speakers = state.identities.eligible(&log);
+        state.consolidation.inflight = true;
+        state.consolidation.attempted_at = now;
+        Some(ConsolidationWindow {
+            now,
+            log,
+            speakers,
+            captured: state.consolidation.seen,
+            cursor,
+        })
+    }
+
+    pub(super) fn finish_consolidation(
+        &mut self,
+        group: &str,
+        window: &ConsolidationWindow,
+        result: Result<ConsolidationCounts, &'static str>,
+        now: u64,
+    ) {
+        let Some(state) = self.groups.get_mut(group) else {
+            return;
+        };
+        let clock = &mut state.consolidation;
+        if !clock.inflight || clock.attempted_at != window.now {
+            return;
+        }
+        clock.inflight = false;
+        clock.next_at = now.saturating_add(CONSOLIDATION_COOLDOWN_SECS);
+        clock.status.at = now;
+        match result {
+            Ok(counts) => {
+                clock.processed = window.captured;
+                clock.cursor = Some(window.cursor.clone());
+                clock.status.outcome = Some("ok");
+                clock.status.counts = counts;
+            }
+            Err(_) => {
+                clock.status.outcome = Some("failed");
+                clock.status.counts = ConsolidationCounts::default();
+            }
+        }
     }
 
     /// The judge input for one group, whether or not the group is known.
@@ -2399,5 +2625,126 @@ mod tests {
             ),
             Plan::AskJudge(_)
         ));
+    }
+
+    #[test]
+    fn memory_consolidation_triggers_at_twenty_or_six_after_idle() {
+        let mut book = ParticipationBook::default();
+        for i in 0..19 {
+            book.entry(
+                GROUP,
+                1_000 + i,
+                member(1_000 + i, "新的群聊记录", &format!("m{i}")),
+                Signal::Skip,
+            );
+        }
+        assert!(book.take_consolidation(GROUP, 1_020).is_none());
+        // Duplicate delivery does not spend another line.
+        book.entry(
+            GROUP,
+            1_021,
+            member(1_021, "新的群聊记录", "m18"),
+            Signal::Addressed,
+        );
+        assert!(book.take_consolidation(GROUP, 1_021).is_none());
+        book.entry(GROUP, 1_022, member(1_022, "第二十条", "m19"), Signal::Skip);
+        let window = book.take_consolidation(GROUP, 1_022).unwrap();
+        assert_eq!(window.captured, 20);
+        assert_eq!(book.consolidating(), 1);
+        assert!(book.take_consolidation(GROUP, 2_000).is_none());
+
+        let mut idle = ParticipationBook::default();
+        for i in 0..6 {
+            idle.entry(
+                GROUP,
+                1_000 + i,
+                member(1_000 + i, "新的群聊记录", &format!("i{i}")),
+                Signal::Skip,
+            );
+        }
+        assert!(idle.take_consolidation(GROUP, 1_604).is_none());
+        assert!(idle.take_consolidation(GROUP, 1_605).is_some());
+    }
+
+    #[test]
+    fn failed_consolidation_cools_down_and_success_keeps_new_lines_pending() {
+        let mut book = ParticipationBook::default();
+        for i in 0..20 {
+            book.entry(
+                GROUP,
+                1_000,
+                member(1_000, "新的群聊记录", &format!("m{i}")),
+                Signal::Skip,
+            );
+        }
+        let first = book.take_consolidation(GROUP, 1_000).unwrap();
+        book.finish_consolidation(GROUP, &first, Err("relay"), 1_001);
+        assert_eq!(
+            book.snapshot(1_001).groups[0].memory_status.outcome,
+            Some("failed")
+        );
+        assert!(book.take_consolidation(GROUP, 1_600).is_none());
+        let retry = book.take_consolidation(GROUP, 1_601).unwrap();
+        assert_eq!(retry.log, first.log);
+        for i in 0..6 {
+            book.entry(
+                GROUP,
+                1_602,
+                member(1_602, "整理中到达的新消息", &format!("n{i}")),
+                Signal::Skip,
+            );
+        }
+        book.finish_consolidation(
+            GROUP,
+            &retry,
+            Ok(ConsolidationCounts {
+                episodes: 1,
+                members: 2,
+            }),
+            1_603,
+        );
+        let status = &book.snapshot(1_603).groups[0].memory_status;
+        assert_eq!(status.pending, 6);
+        assert_eq!(status.outcome, Some("ok"));
+        assert_eq!(status.counts.members, 2);
+        assert!(book.take_consolidation(GROUP, 2_202).is_none());
+        let next = book.take_consolidation(GROUP, 2_203).unwrap();
+        assert_eq!(next.log.len(), 6);
+        assert!(next.log.iter().all(|line| line.msg_id.starts_with('n')));
+    }
+
+    #[test]
+    fn consolidation_resolves_only_addressed_unambiguous_member_labels() {
+        let mut book = ParticipationBook::default();
+        let entries = [
+            (1, Some("private-a"), Signal::Addressed),
+            (2, Some("private-b"), Signal::NameHit),
+            (3, Some("private-c"), Signal::Skip),
+            (4, Some("collision-a"), Signal::Addressed),
+            (4, Some("collision-b"), Signal::Skip),
+            (0, None, Signal::Addressed),
+        ];
+        for (i, (tag, author, signal)) in entries.into_iter().enumerate() {
+            let mut line = member(1_000, "只记有依据的事", &format!("m{i}"));
+            line.speaker = Speaker::Member(tag);
+            book.entry_from(GROUP, 1_000, line, signal, author);
+        }
+        let window = book.take_consolidation(GROUP, 1_600).unwrap();
+        assert_eq!(window.speakers.len(), 2);
+        assert_eq!(window.speakers["群友#001"], "private-a");
+        assert_eq!(window.speakers["群友#002"], "private-b");
+        let debug = format!("{window:?} {book:?}");
+        for author in [
+            "private-a",
+            "private-b",
+            "private-c",
+            "collision-a",
+            "collision-b",
+        ] {
+            assert!(
+                !debug.contains(author),
+                "RAM identities must have opaque Debug"
+            );
+        }
     }
 }

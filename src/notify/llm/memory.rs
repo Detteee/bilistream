@@ -4,7 +4,7 @@
 //! the worker) read and write both:
 //!
 //! * one `Arc<Mutex<Memory>>` — the per-scope short-term rings, the reply
-//!   leases, and the distillation clock. The lock is never held across an
+//!   leases and direct-chat history. The lock is never held across an
 //!   `await`: a caller takes it, calls one synchronous method, and lets go.
 //! * one sealed store record, [`MEMORY_RECORD`] — the distilled episodes. It is
 //!   read and written **outside** that lock so a slow database never blocks a
@@ -16,7 +16,7 @@
 //! stored, and losing the RAM half on restart is acceptable because the record
 //! is the durable half.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ring::hmac;
@@ -28,6 +28,38 @@ use crate::storage::Store;
 /// [`crate::storage::NAMES`], which is what keeps it out of the exportable
 /// backups and out of the plaintext whitelist.
 pub(crate) const MEMORY_RECORD: &str = "notify-llm-memory";
+pub(crate) const CONSOLIDATION_COOLDOWN_SECS: u64 = 600;
+
+/// A captured RoomLog window. Identities are RAM-only and never enter Debug or JSON.
+pub(crate) struct ConsolidationWindow {
+    pub(crate) now: u64,
+    pub(crate) log: Vec<super::room::LogLine>,
+    pub(crate) speakers: BTreeMap<String, String>,
+    pub(crate) captured: u64,
+    pub(crate) cursor: String,
+}
+
+impl std::fmt::Debug for ConsolidationWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsolidationWindow")
+            .field("lines", &self.log.len())
+            .field("speakers", &self.speakers.len())
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ConsolidationOptions {
+    pub(crate) episodes: bool,
+    pub(crate) members: bool,
+    pub(crate) policy: crate::notify::config::LlmMemory,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConsolidationCounts {
+    pub(crate) episodes: usize,
+    pub(crate) members: usize,
+}
 
 /// The channel roster `knowledge` reads. Owned by the WebUI; we only borrow the
 /// names out of it.
@@ -74,11 +106,6 @@ impl RingBudgets {
 const SCOPE_LIMIT: u32 = 1;
 const GLOBAL_LIMIT: u32 = 2;
 
-/// Eight undistilled turns are enough to be worth a relay call.
-const PENDING_DISTILL: u32 = 8;
-const DISTILL_SECS: u64 = 60;
-const DISTILL_COOLDOWN: u64 = 600;
-
 /// Recall and knowledge caps. Both are tiny on purpose: the tail `system` block
 /// competes with the conversation, not with itself.
 const RECALL_LIMIT: usize = 4;
@@ -88,7 +115,9 @@ const KNOWLEDGE_CHARS: usize = 240;
 
 /// Episode caps, applied on every write so the sealed record stays small
 /// enough to load per turn.
+#[cfg(test)]
 const EPISODES_PER_GROUP: usize = 40;
+#[cfg(test)]
 const EPISODES_TOTAL: usize = 200;
 
 /// What an episode the model did not rank carries. Three is "worth keeping
@@ -97,12 +126,6 @@ const EPISODES_TOTAL: usize = 200;
 /// beat a fresh ordinary one.
 pub(crate) const IMPORTANCE_DEFAULT: u8 = 3;
 pub(crate) const IMPORTANCE_MAX: u8 = 5;
-
-/// How fast a fact loses value when nobody brings it up: half its freshness
-/// after two weeks. It decays towards zero but never reaches it, so an old
-/// fact that matches the question still beats a recent one that does not —
-/// recency is a weighting, not a gate.
-const FRESH_HALF_DAYS: u64 = 14;
 
 /// Distillation may ask for one of these lifetimes, in days. `0` means the
 /// fact is meant to outlive the month (`他住在杭州`); the rest are the only
@@ -248,7 +271,6 @@ pub(crate) struct Memory {
     short: HashMap<Scope, Ring>,
     inflight: HashMap<Scope, u32>,
     running: u32,
-    distill: HashMap<Scope, Clock>,
     channels: ChannelIndex,
     /// Message ids already answered as an `@`, oldest first.
     asked: HashMap<Scope, VecDeque<String>>,
@@ -295,13 +317,13 @@ impl Memory {
     /// Record a turn that the group actually saw. Only a successful passive
     /// reply gets here, so a query, a failure line, or a refusal never pollutes
     /// the history the next turn is built from.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn remember(&mut self, scope: Scope, user: &str, assistant: &str, now: u64) {
         let _ = self.remember_with(scope, user, assistant, now, RingBudgets::default());
     }
 
     /// Record a turn under explicit short-ring budgets. Returns the turns the
-    /// budget dropped (oldest first) so a window-summary step can seal them.
+    /// budget dropped (oldest first).
     pub(crate) fn remember_with(
         &mut self,
         scope: Scope,
@@ -310,6 +332,9 @@ impl Memory {
         now: u64,
         budgets: RingBudgets,
     ) -> Vec<(String, String)> {
+        if !matches!(scope, Scope::Direct) {
+            return Vec::new();
+        }
         let user = user.trim();
         let assistant = assistant.trim();
         if user.is_empty() || assistant.is_empty() {
@@ -329,7 +354,6 @@ impl Memory {
         });
         ring.chars += user.chars().count() + assistant.chars().count();
         ring.last_at = now;
-        ring.pending = ring.pending.saturating_add(1);
         let mut dropped = Vec::new();
         while ring.turns.len() > budgets.turns {
             if let Some(turn) = ring.take_oldest() {
@@ -348,58 +372,9 @@ impl Memory {
         dropped
     }
 
-    /// Preview which existing turns would be dropped if `user`/`assistant`
-    /// were remembered under `budgets` (does not mutate).
-    pub(crate) fn preview_drop(
-        &self,
-        scope: Scope,
-        user: &str,
-        assistant: &str,
-        now: u64,
-        budgets: RingBudgets,
-    ) -> Vec<(String, String)> {
-        let user = user.trim();
-        let assistant = assistant.trim();
-        if user.is_empty() || assistant.is_empty() {
-            return Vec::new();
-        }
-        let Some(ring) = self.short.get(&scope) else {
-            return Vec::new();
-        };
-        if !ring.fresh_with(now, budgets.idle_secs) {
-            return Vec::new();
-        }
-        let mut turns: VecDeque<Turn> = ring.turns.iter().cloned().collect();
-        let mut chars = ring.chars;
-        turns.push_back(Turn {
-            user: user.to_owned(),
-            assistant: assistant.to_owned(),
-        });
-        chars += user.chars().count() + assistant.chars().count();
-        let mut dropped = Vec::new();
-        while turns.len() > budgets.turns {
-            if let Some(turn) = turns.pop_front() {
-                chars = chars
-                    .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
-                dropped.push((turn.user, turn.assistant));
-            } else {
-                break;
-            }
-        }
-        while chars > budgets.chars && !turns.is_empty() {
-            if let Some(turn) = turns.pop_front() {
-                chars = chars
-                    .saturating_sub(turn.user.chars().count() + turn.assistant.chars().count());
-                dropped.push((turn.user, turn.assistant));
-            } else {
-                break;
-            }
-        }
-        dropped
-    }
-
     /// The turns to replay, oldest first. A stale bucket reads as empty without
     /// being cleared, so a reader never needs the write side of the lock.
+    #[cfg(test)]
     pub(crate) fn turns(&self, scope: Scope, now: u64) -> Vec<(String, String)> {
         self.turns_with(scope, now, RingBudgets::default())
     }
@@ -468,12 +443,31 @@ impl Memory {
     ///
     /// Only the label+summary line is returned: injecting whole bodies would
     /// blow the tail budget and hand the model text nobody vetted.
+    #[cfg(test)]
     pub(crate) fn recall(
         episodes: &[Episode],
         scope: Scope,
         question: &str,
         context: &str,
         now: u64,
+    ) -> Vec<String> {
+        Self::recall_with(
+            episodes,
+            scope,
+            question,
+            context,
+            now,
+            &crate::notify::config::LlmMemory::default(),
+        )
+    }
+
+    pub(crate) fn recall_with(
+        episodes: &[Episode],
+        scope: Scope,
+        question: &str,
+        context: &str,
+        now: u64,
+        policy: &crate::notify::config::LlmMemory,
     ) -> Vec<String> {
         let question_terms = query_terms(question);
         let context_terms = query_terms(context);
@@ -508,7 +502,7 @@ impl Memory {
             if line.is_empty() {
                 continue;
             }
-            let score = score(keywords, episode, now);
+            let score = score(keywords, episode, now, policy.fresh_half_days);
             let slot = best.entry(line).or_insert(0.0);
             if score > *slot {
                 *slot = score;
@@ -523,65 +517,6 @@ impl Memory {
         ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         ranked.truncate(RECALL_LIMIT);
         ranked.into_iter().map(|(_, line)| line).collect()
-    }
-
-    /// Whether undistilled turns are about to be lost.
-    ///
-    /// `pending` counts every turn remembered since the last distillation, kept
-    /// or already dropped, so the two things that make a turn worth keeping are
-    /// both derivable from it: turns that were evicted without being distilled
-    /// (`pending` outgrew the ring), and a ring whose members are all
-    /// undistilled, where the next turn pushes one out. A ring that is merely
-    /// full but fully distilled is *not* a reason to call the relay again — that
-    /// would be one request per turn, which is the cost this gate exists to
-    /// avoid.
-    pub(crate) fn wants_distill(&self, scope: Scope, now: u64) -> bool {
-        self.wants_distill_with(scope, now, RingBudgets::default())
-    }
-
-    pub(crate) fn wants_distill_with(&self, scope: Scope, now: u64, budgets: RingBudgets) -> bool {
-        let Some(ring) = self.short.get(&scope) else {
-            return false;
-        };
-        if !ring.fresh_with(now, budgets.idle_secs) || ring.turns.is_empty() {
-            return false;
-        }
-        if ring.pending >= PENDING_DISTILL {
-            return true;
-        }
-        let kept = ring.turns.len();
-        let pending = ring.pending as usize;
-        pending > kept || (kept >= budgets.turns && pending >= kept)
-    }
-
-    /// The ring was distilled: whatever this bucket had pending is now in the
-    /// record. The turns themselves stay; they are still the conversation.
-    pub(crate) fn mark_distilled(&mut self, scope: Scope, _now: u64) {
-        let ring = self.short.entry(scope).or_default();
-        ring.pending = 0;
-    }
-
-    /// Claim the single distillation slot. Refuses while a run is in flight
-    /// (60 s) or while a failure is still cooling down (10 min); both are what
-    /// keeps a dead relay from being retried once per turn.
-    pub(crate) fn distill_slot(&mut self, scope: Scope, now: u64) -> bool {
-        let clock = self.distill.entry(scope).or_default();
-        if now < clock.until {
-            return false;
-        }
-        if clock.failed_at != 0 && now < clock.failed_at.saturating_add(DISTILL_COOLDOWN) {
-            return false;
-        }
-        clock.until = now.saturating_add(DISTILL_SECS);
-        true
-    }
-
-    /// Release the slot. `ok` is the whole result: a parse failure is a
-    /// failure, because a reply we cannot read taught us nothing.
-    pub(crate) fn distill_done(&mut self, scope: Scope, ok: bool, now: u64) {
-        let clock = self.distill.entry(scope).or_default();
-        clock.until = 0;
-        clock.failed_at = if ok { 0 } else { now };
     }
 
     /// K: the operator's channel roster, matched by the longest alias in the
@@ -701,6 +636,171 @@ impl Memory {
 }
 
 /// Fold freshly distilled episodes into this group's rows.
+/// One model request and one transaction for both kinds of long memory.
+pub(crate) async fn consolidate(
+    store: Arc<Store>,
+    http: &reqwest::Client,
+    routes: &[super::Route],
+    local_id: u32,
+    window: &ConsolidationWindow,
+    options: &ConsolidationOptions,
+) -> Result<ConsolidationCounts, &'static str> {
+    let record = read_record(&store);
+    let log = super::prompt::consolidation_log(&window.log);
+    let mut selected = BTreeMap::new();
+    for line in log.iter().rev() {
+        let tag = line.speaker.label();
+        if let Some(openid) = window.speakers.get(&tag) {
+            selected.entry(tag).or_insert_with(|| openid.clone());
+            if selected.len() == 4 {
+                break;
+            }
+        }
+    }
+    let prior: Vec<(String, String)> = selected
+        .iter()
+        .map(|(tag, openid)| {
+            let previous = record
+                .as_ref()
+                .and_then(|record| {
+                    let key = member_key(&record.salt, Scope::Group(local_id), openid)?;
+                    record
+                        .members
+                        .iter()
+                        .find(|member| member.local_id == local_id && member.key == key)
+                        .map(|member| format!("{}；{}", member.label, member.facts))
+                })
+                .unwrap_or_default();
+            (tag.clone(), previous)
+        })
+        .collect();
+    let messages = super::prompt::consolidate(log, if options.members { &prior } else { &[] });
+    let mut routes = routes.to_vec();
+    for route in &mut routes {
+        route.model.max_tokens = route.model.max_tokens.clamp(768, 2048);
+    }
+    let raw = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        super::complete::chat(http, &routes, &messages, None),
+    )
+    .await
+    .map_err(|_| "timeout")?
+    .map_err(|_| "relay")?;
+    let parsed = super::prompt::parse_consolidation(&raw, options.policy.importance_default)
+        .ok_or("invalid")?;
+    let fresh = if options.episodes {
+        parsed.episodes
+    } else {
+        Vec::new()
+    };
+    let members: Vec<_> = if options.members {
+        parsed
+            .members
+            .into_iter()
+            .filter_map(|(tag, profile)| selected.get(&tag).map(|openid| (openid.clone(), profile)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let now = window.now;
+    let policy = options.policy.sanitized();
+    tokio::task::spawn_blocking(move || {
+        write_consolidation(&store, local_id, fresh, members, now, &policy)
+    })
+    .await
+    .map_err(|_| "store")?
+    .map_err(|_| "store")
+}
+
+fn write_consolidation(
+    store: &Store,
+    local_id: u32,
+    fresh: Vec<DistilledEpisode>,
+    members: Vec<(String, super::prompt::MemberFacts)>,
+    now: u64,
+    policy: &crate::notify::config::LlmMemory,
+) -> std::io::Result<ConsolidationCounts> {
+    let fresh: Vec<_> = fresh
+        .into_iter()
+        .filter(|episode| !episode.text.trim().is_empty() && !is_rejected(&episode.text))
+        .collect();
+    let members: Vec<_> = members
+        .into_iter()
+        .filter(|(openid, member)| {
+            !openid.is_empty() && !member.facts.trim().is_empty() && !is_rejected(&member.facts)
+        })
+        .collect();
+    if fresh.is_empty() && members.is_empty() {
+        return Ok(ConsolidationCounts::default());
+    }
+    let policy = policy.clone();
+    store.transaction(move |tx| {
+        let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
+            Some(document) => {
+                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
+            }
+            None => MemoryRecord::default(),
+        };
+        let keys: std::collections::HashSet<_> = fresh
+            .iter()
+            .map(|episode| episode_key(&episode.text))
+            .collect();
+        merge_episodes(&mut record.episodes, local_id, fresh, now, &policy);
+        let mut member_keys = std::collections::HashSet::new();
+        if !members.is_empty() && record.salt.is_empty() {
+            record.salt = new_salt()?;
+        }
+        for (openid, member) in members {
+            let Some(key) = member_key(&record.salt, Scope::Group(local_id), &openid) else {
+                continue;
+            };
+            let previous = record
+                .members
+                .iter()
+                .find(|held| held.local_id == local_id && held.key == key);
+            let label = if member.label.trim().is_empty() {
+                previous.map(|held| held.label.clone()).unwrap_or_default()
+            } else {
+                crate::notify::format::delink(&clip(member.label.trim(), MEMBER_LABEL_CHARS))
+            };
+            record
+                .members
+                .retain(|held| !(held.local_id == local_id && held.key == key));
+            member_keys.insert(key.clone());
+            record.members.push(Member {
+                local_id,
+                key,
+                label,
+                facts: clip(member.facts.trim(), MEMBER_FACTS_CHARS),
+                at: now,
+            });
+        }
+        cap_members(&mut record.members);
+        let counts = ConsolidationCounts {
+            episodes: record
+                .episodes
+                .iter()
+                .filter(|episode| {
+                    episode.local_id == local_id && keys.contains(&episode_key(&episode.text))
+                })
+                .count(),
+            members: record
+                .members
+                .iter()
+                .filter(|member| member.local_id == local_id && member_keys.contains(&member.key))
+                .count(),
+        };
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = now;
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?,
+        )?;
+        Ok(counts)
+    })
+}
+
+/// Fold newly consolidated episodes into one group's rows.
 ///
 /// Episodes accumulate now: a distillation appends and refreshes, it does not
 /// wipe the group's history the way it used to. The same sentence distilled
@@ -712,6 +812,7 @@ pub(crate) fn merge_episodes(
     local_id: u32,
     fresh: Vec<DistilledEpisode>,
     at: u64,
+    policy: &crate::notify::config::LlmMemory,
 ) {
     for fresh in fresh {
         let (importance, expires_at) = fresh.lifetime(at);
@@ -734,7 +835,7 @@ pub(crate) fn merge_episodes(
             },
         );
     }
-    cap_episodes(existing, at);
+    cap_episodes(existing, at, policy);
 }
 
 /// What "the same episode" means: case, spacing and line breaks folded away so
@@ -752,10 +853,10 @@ fn expired(episode: &Episode, now: u64) -> bool {
 }
 
 /// The share of a fact's pull that is left `now`: half after
-/// [`FRESH_HALF_DAYS`], never exactly zero.
-fn freshness(now: u64, at: u64) -> f32 {
+/// the configured half-life, never exactly zero.
+fn freshness(now: u64, at: u64, half_days: u64) -> f32 {
     let age_days = now.saturating_sub(at) as f32 / 86_400.0;
-    0.5f32.powf(age_days / FRESH_HALF_DAYS as f32)
+    0.5f32.powf(age_days / half_days.clamp(1, 365) as f32)
 }
 
 /// Weighted keyword hits: a match in the label says most, a match in the body
@@ -778,17 +879,17 @@ fn hits(terms: &[String], label: &str, summary: &str, body: &str) -> u32 {
 /// Recall score: keywords pick the candidates, importance and freshness settle
 /// the order. Importance 3 is neutral, so a row from before this field existed
 /// ranks exactly as it did.
-fn score(keywords: u32, episode: &Episode, now: u64) -> f32 {
+fn score(keywords: u32, episode: &Episode, now: u64, half_days: u64) -> f32 {
     let importance =
         f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) / f32::from(IMPORTANCE_DEFAULT);
-    keywords as f32 * importance * freshness(now, episode.at)
+    keywords as f32 * importance * freshness(now, episode.at, half_days)
 }
 
 /// What capping is allowed to forget first: the lowest-value row, where value
 /// is importance discounted by age. A high-importance fact survives a fresh
 /// trivial one; two equal marks fall back to age.
-fn retention(episode: &Episode, now: u64) -> f32 {
-    f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) * freshness(now, episode.at)
+fn retention(episode: &Episode, now: u64, half_days: u64) -> f32 {
+    f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) * freshness(now, episode.at, half_days)
 }
 
 /// Read the sealed record. A corrupt record is an error rather than an empty
@@ -807,6 +908,7 @@ pub(crate) fn load_episodes(store: &Store) -> std::io::Result<Vec<Episode>> {
 /// Merging (rather than replacing) is what lets the caller persist the list it
 /// recalled while a concurrent distillation writes a different group: the two
 /// writes cannot erase each other because they touch different `local_id`s.
+#[cfg(test)]
 pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Result<u64> {
     let incoming = episodes.to_vec();
     let now = crate::storage::now();
@@ -874,6 +976,64 @@ pub(crate) fn clear_episodes(store: &Store) -> std::io::Result<u64> {
     })
 }
 
+pub(crate) fn episode_id(episode: &Episode) -> String {
+    hex_of(
+        ring::digest::digest(&ring::digest::SHA256, episode_key(&episode.text).as_bytes()).as_ref(),
+    )[..16]
+        .to_owned()
+}
+
+pub(crate) fn delete_episode(store: &Store, local_id: u32, id: &str) -> std::io::Result<u64> {
+    let id = id.to_string();
+    store.transaction(move |tx| {
+        let Some(document) = tx.read(MEMORY_RECORD)? else {
+            return Ok(0);
+        };
+        let mut record: MemoryRecord =
+            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+        let before = record.episodes.len();
+        record
+            .episodes
+            .retain(|episode| !(episode.local_id == local_id && episode_id(episode) == id));
+        if before == record.episodes.len() {
+            return Ok(0);
+        }
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
+        )
+    })
+}
+
+/// The unified list's explicit clear action; salt and unrelated groups survive.
+pub(crate) fn clear_long_memory(store: &Store, local_id: Option<u32>) -> std::io::Result<u64> {
+    store.transaction(move |tx| {
+        let Some(document) = tx.read(MEMORY_RECORD)? else {
+            return Ok(0);
+        };
+        let mut record: MemoryRecord =
+            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+        let before = record.episodes.len() + record.members.len();
+        record
+            .episodes
+            .retain(|episode| local_id.is_some_and(|id| episode.local_id != id));
+        record
+            .members
+            .retain(|member| local_id.is_some_and(|id| member.local_id != id));
+        if before == record.episodes.len() + record.members.len() {
+            return Ok(0);
+        }
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = crate::storage::now();
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
+        )
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Member profiles
 
@@ -932,6 +1092,7 @@ pub(crate) fn profile(store: &Store, scope: Scope, openid: &str) -> Option<Strin
 ///
 /// Facts replace rather than append: a profile is what the model should believe
 /// *now*, and appending would turn one chatty regular into the whole tail.
+#[cfg(test)]
 pub(crate) fn save_member(
     store: &Store,
     local_id: u32,
@@ -1172,25 +1333,15 @@ struct Turn {
     assistant: String,
 }
 
-/// One scope's short-term history plus the counters that decide when it is
-/// worth distilling.
+/// The admin's direct-chat history. Group history lives in RoomLog.
 #[derive(Default)]
 struct Ring {
     turns: VecDeque<Turn>,
     chars: usize,
     last_at: u64,
-    /// Turns remembered since the last distillation, kept or already dropped.
-    /// Deriving the two "about to lose something" cases from one counter keeps
-    /// them from disagreeing; see [`Memory::wants_distill`].
-    pending: u32,
 }
 
 impl Ring {
-    #[allow(dead_code)]
-    fn fresh(&self, now: u64) -> bool {
-        self.fresh_with(now, IDLE_SECS)
-    }
-
     fn fresh_with(&self, now: u64, idle_secs: u64) -> bool {
         self.last_at != 0 && now.saturating_sub(self.last_at) <= idle_secs
     }
@@ -1198,12 +1349,6 @@ impl Ring {
     fn clear(&mut self) {
         self.turns.clear();
         self.chars = 0;
-        self.pending = 0;
-    }
-
-    #[allow(dead_code)]
-    fn drop_oldest(&mut self) {
-        let _ = self.take_oldest();
     }
 
     fn take_oldest(&mut self) -> Option<Turn> {
@@ -1215,14 +1360,7 @@ impl Ring {
     }
 }
 
-#[derive(Default)]
-struct Clock {
-    /// Single-flight deadline: while `now < until`, a distillation is running.
-    until: u64,
-    /// When the last failed run ended; 0 means the last run succeeded.
-    failed_at: u64,
-}
-
+/// Revision-cached channel reference data.
 #[derive(Default)]
 struct ChannelIndex {
     /// `None` means "channels.json does not exist right now".
@@ -1282,6 +1420,7 @@ struct MemoryRecord {
 /// The incoming list carries the caller's whole view of the groups it touched,
 /// including the rows it just merged, so replacing those ids is what keeps two
 /// concurrent writers from erasing each other's groups.
+#[cfg(test)]
 fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode], now: u64) {
     for episode in incoming {
         let text = episode.text.trim();
@@ -1303,7 +1442,7 @@ fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode], now: u64) {
             },
         );
     }
-    cap_episodes(existing, now);
+    cap_episodes(existing, now, &crate::notify::config::LlmMemory::default());
 }
 
 /// Fold one row in: refresh the row it repeats, otherwise append it.
@@ -1333,12 +1472,12 @@ fn absorb(existing: &mut Vec<Episode>, episode: Episode) {
 /// repeating something durable does not push it out for this evening's small
 /// talk. `EPISODES_PER_GROUP` stays the hard ceiling the panel's counters
 /// promise.
-fn cap_episodes(episodes: &mut Vec<Episode>, now: u64) {
+fn cap_episodes(episodes: &mut Vec<Episode>, now: u64, policy: &crate::notify::config::LlmMemory) {
     episodes.retain(|episode| !expired(episode, now));
     let mut order: Vec<usize> = (0..episodes.len()).collect();
     order.sort_by(|&left, &right| {
-        retention(&episodes[right], now)
-            .total_cmp(&retention(&episodes[left], now))
+        retention(&episodes[right], now, policy.fresh_half_days)
+            .total_cmp(&retention(&episodes[left], now, policy.fresh_half_days))
             .then_with(|| episodes[right].at.cmp(&episodes[left].at))
             .then_with(|| episodes[right].text.cmp(&episodes[left].text))
     });
@@ -1347,7 +1486,9 @@ fn cap_episodes(episodes: &mut Vec<Episode>, now: u64) {
     let mut kept = 0usize;
     for index in order {
         let count = per_group.entry(episodes[index].local_id).or_insert(0);
-        if *count >= EPISODES_PER_GROUP || kept >= EPISODES_TOTAL {
+        if *count >= policy.episodes_per_group.clamp(1, 200) as usize
+            || kept >= policy.episodes_total.clamp(1, 1000) as usize
+        {
             continue;
         }
         *count += 1;
@@ -1471,54 +1612,6 @@ fn has_long_credential(text: &str) -> bool {
     }
     false
 }
-
-/// Fixed episode body prefix for Memory-ring window summaries (never RoomLog).
-pub(crate) const WINDOW_SUMMARY_PREFIX: &str = "这段群聊摘要：";
-
-/// Seal a successful window summary as one mid-importance episode.
-pub(crate) fn seal_window_summary(
-    store: &Store,
-    local_id: u32,
-    summary: &str,
-    now: u64,
-    importance: u8,
-) -> std::io::Result<Option<Episode>> {
-    let summary = summary.trim();
-    if summary.is_empty() || is_rejected(summary) {
-        return Ok(None);
-    }
-    let text = if summary.starts_with(WINDOW_SUMMARY_PREFIX) {
-        summary.chars().take(400).collect::<String>()
-    } else {
-        format!(
-            "{}{}",
-            WINDOW_SUMMARY_PREFIX,
-            summary.chars().take(360).collect::<String>()
-        )
-    };
-    let episode = Episode {
-        local_id,
-        text,
-        at: now,
-        importance: importance.clamp(1, IMPORTANCE_MAX),
-        expires_at: 0,
-    };
-    let mut episodes = load_episodes(store)?;
-    // Reuse merge path with a one-shot distilled row.
-    merge_episodes(
-        &mut episodes,
-        local_id,
-        vec![DistilledEpisode {
-            text: episode.text.clone(),
-            importance: episode.importance,
-            days: 0,
-        }],
-        now,
-    );
-    save_episodes(store, &episodes)?;
-    Ok(Some(episode))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,31 +1670,31 @@ mod tests {
         let start = 1_000_000;
         for index in 0..8u64 {
             memory.remember(
-                group(),
+                Scope::Direct,
                 &format!("问{index}"),
                 &format!("答{index}"),
                 start + index,
             );
         }
-        let turns = memory.turns(group(), start + 8);
+        let turns = memory.turns(Scope::Direct, start + 8);
         assert_eq!(turns.len(), 6, "只保留最近六轮");
         assert_eq!(turns[0].0, "问2", "最旧的两轮被挤掉");
         assert_eq!(turns[5].1, "答7", "最新一轮在最后");
 
         // 空闲从最后一次写入算起：恰好三十分钟还算新鲜，多一秒就整桶作废。
         assert_eq!(
-            memory.turns(group(), start + 7 + 1_800).len(),
+            memory.turns(Scope::Direct, start + 7 + 1_800).len(),
             6,
             "恰好三十分钟还在窗口内"
         );
         assert!(
-            memory.turns(group(), start + 7 + 1_801).is_empty(),
+            memory.turns(Scope::Direct, start + 7 + 1_801).is_empty(),
             "闲置超过三十分钟，整桶作废"
         );
 
-        memory.remember(group(), "新问", "新答", start + 7 + 1_802);
+        memory.remember(Scope::Direct, "新问", "新答", start + 7 + 1_802);
         assert_eq!(
-            memory.turns(group(), start + 7 + 1_803),
+            memory.turns(Scope::Direct, start + 7 + 1_803),
             vec![("新问".to_string(), "新答".to_string())],
             "闲置后重新开始，而不是接上旧话题"
         );
@@ -1612,9 +1705,9 @@ mod tests {
         let mut memory = Memory::new();
         let bulk = "字".repeat(1_500);
         for index in 0..4u64 {
-            memory.remember(group(), &bulk, &bulk, 5_000 + index);
+            memory.remember(Scope::Direct, &bulk, &bulk, 5_000 + index);
         }
-        let turns = memory.turns(group(), 5_100);
+        let turns = memory.turns(Scope::Direct, 5_100);
         let chars: usize = turns
             .iter()
             .map(|(user, assistant)| user.chars().count() + assistant.chars().count())
@@ -1627,22 +1720,27 @@ mod tests {
     fn a_turn_that_looks_like_a_secret_is_never_stored() {
         let mut memory = Memory::new();
         let at = 7_000;
-        memory.remember(group(), "这个 key 是 sk-live-abcdef", "收到", at);
-        memory.remember(group(), "帮我看看 https://relay.example.com", "不看", at);
-        memory.remember(group(), "api_key=abcdef", "收到", at);
+        memory.remember(Scope::Direct, "这个 key 是 sk-live-abcdef", "收到", at);
         memory.remember(
-            group(),
+            Scope::Direct,
+            "帮我看看 https://relay.example.com",
+            "不看",
+            at,
+        );
+        memory.remember(Scope::Direct, "api_key=abcdef", "收到", at);
+        memory.remember(
+            Scope::Direct,
             "token 是 0123456789abcdef0123456789abcdef",
             "收到",
             at,
         );
         assert!(
-            memory.turns(group(), at).is_empty(),
+            memory.turns(Scope::Direct, at).is_empty(),
             "疑似密钥或链接的一律不写短期记忆"
         );
 
-        memory.remember(group(), "今晚播什么", "播杂谈", at);
-        assert_eq!(memory.turns(group(), at).len(), 1, "正常对话照写");
+        memory.remember(Scope::Direct, "今晚播什么", "播杂谈", at);
+        assert_eq!(memory.turns(Scope::Direct, at).len(), 1, "正常对话照写");
     }
 
     #[test]
@@ -1881,7 +1979,11 @@ mod tests {
                 });
             }
         }
-        cap_episodes(&mut per_group, 2_000);
+        cap_episodes(
+            &mut per_group,
+            2_000,
+            &crate::notify::config::LlmMemory::default(),
+        );
         assert_eq!(per_group.len(), 3 * EPISODES_PER_GROUP);
         for group_id in 0..3u32 {
             let kept = per_group
@@ -1909,7 +2011,11 @@ mod tests {
                 });
             }
         }
-        cap_episodes(&mut total, 2_000);
+        cap_episodes(
+            &mut total,
+            2_000,
+            &crate::notify::config::LlmMemory::default(),
+        );
         assert_eq!(total.len(), EPISODES_TOTAL, "总量上限就是硬上限");
         for group_id in 0..6u32 {
             let kept = total
@@ -1937,6 +2043,7 @@ mod tests {
                 distilled("  ", 3, 0),
             ],
             20,
+            &crate::notify::config::LlmMemory::default(),
         );
         assert_eq!(existing.len(), 2, "旧情景留着，密钥和空串都不写");
         assert_eq!(existing[0].text, "旧情景\n旧摘要", "先写的那条还在");
@@ -1963,6 +2070,7 @@ mod tests {
             3,
             vec![distilled(" 他喜欢美式 ", 5, 30)],
             500,
+            &crate::notify::config::LlmMemory::default(),
         );
         assert_eq!(existing.len(), 1, "同一句话只留一行");
         assert_eq!(existing[0].at, 500, "重提一次就是重新计时");
@@ -1994,7 +2102,11 @@ mod tests {
                 .all(|line| !line.contains("今晚开播")),
             "过期条目不再被召回"
         );
-        cap_episodes(&mut existing, 2_000);
+        cap_episodes(
+            &mut existing,
+            2_000,
+            &crate::notify::config::LlmMemory::default(),
+        );
         assert_eq!(existing.len(), 1, "过期条目在写入时就被丢掉");
         assert_eq!(existing[0].text, "他住杭州\n长期");
     }
@@ -2060,64 +2172,6 @@ mod tests {
             importance,
             days,
         }
-    }
-
-    #[test]
-    fn a_distillation_failure_cools_down_for_ten_minutes() {
-        let mut memory = Memory::new();
-        let at = 50_000;
-        assert!(memory.distill_slot(group(), at), "第一次可以起");
-        assert!(
-            !memory.distill_slot(group(), at + 30),
-            "单飞：六十分钟内第二次不行"
-        );
-        memory.distill_done(group(), false, at + 60);
-        assert!(
-            !memory.distill_slot(group(), at + 60 + 599),
-            "失败冷却十分钟"
-        );
-        assert!(
-            memory.distill_slot(group(), at + 60 + 600),
-            "冷却结束后可以重试"
-        );
-        memory.distill_done(group(), true, at + 700);
-        assert!(memory.distill_slot(group(), at + 701), "成功不留冷却");
-
-        assert!(
-            memory.distill_slot(Scope::Group(9), at + 701),
-            "别的群互不影响"
-        );
-    }
-
-    #[test]
-    fn distillation_is_wanted_only_when_the_ring_has_something_to_lose() {
-        let mut memory = Memory::new();
-        let at = 80_000;
-        assert!(!memory.wants_distill(group(), at), "空桶没什么可蒸的");
-        memory.remember(group(), "问", "答", at);
-        assert!(!memory.wants_distill(group(), at + 1), "一轮还不值得");
-
-        for index in 0..7u64 {
-            memory.remember(group(), "问", "答", at + 2 + index);
-        }
-        assert!(
-            memory.wants_distill(group(), at + 20),
-            "环满了，下一轮就要挤掉最旧的"
-        );
-        memory.mark_distilled(group(), at + 21);
-        assert!(
-            !memory.wants_distill(group(), at + 22),
-            "刚蒸完，还没再丢过轮次"
-        );
-
-        let mut fresh = Memory::new();
-        for index in 0..8u64 {
-            fresh.remember(Scope::Direct, "问", "答", at + index);
-        }
-        assert!(
-            fresh.wants_distill(Scope::Direct, at + 8),
-            "累计八条未蒸馏也要蒸"
-        );
     }
 
     #[test]
@@ -2387,53 +2441,179 @@ mod tests {
     }
 
     #[test]
-    fn preview_drop_lists_turns_the_budget_would_evict() {
+    fn consolidation_writes_both_kinds_once_preserving_salt_and_other_groups() {
+        let store = crate::notify::test_support::TestStore::new("llm-consolidation");
+        save_member(&store.1, 7, "member-a", "阿甲", "喜欢美式", 1_000).unwrap();
+        save_member(&store.1, 9, "member-a", "另一群", "喜欢拿铁", 1_000).unwrap();
+        let before = read_record(&store.1).unwrap();
+        let counts = write_consolidation(
+            &store.1,
+            7,
+            vec![distilled("周五一起看联动", 4, 7)],
+            vec![
+                (
+                    "member-a".into(),
+                    super::super::prompt::MemberFacts {
+                        label: String::new(),
+                        facts: "喜欢美式，也常看联动".into(),
+                    },
+                ),
+                (
+                    "member-b".into(),
+                    super::super::prompt::MemberFacts {
+                        label: "阿乙".into(),
+                        facts: "爱喝茶".into(),
+                    },
+                ),
+            ],
+            1_100,
+            &crate::notify::config::LlmMemory::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            counts,
+            ConsolidationCounts {
+                episodes: 1,
+                members: 2
+            }
+        );
+        let record = read_record(&store.1).unwrap();
+        assert_eq!(
+            record.revision,
+            before.revision + 1,
+            "one atomic record revision for both kinds"
+        );
+        assert_eq!(record.salt, before.salt);
+        assert!(profile(&store.1, Scope::Group(7), "member-a")
+            .unwrap()
+            .starts_with("阿甲：喜欢美式，也常看联动"));
+        assert!(profile(&store.1, Scope::Group(9), "member-a")
+            .unwrap()
+            .contains("喜欢拿铁"));
+        assert_eq!(record.members.len(), 3);
+        let rendered = serde_json::to_string(&record).unwrap();
+        assert!(!rendered.contains("member-a") && !rendered.contains("member-b"));
+    }
+
+    #[test]
+    fn consolidation_and_deletion_preserve_the_record_on_error_and_scope_rows() {
+        let store = crate::notify::test_support::TestStore::new("llm-memory-row-delete");
+        let policy = crate::notify::config::LlmMemory::default();
+        for id in [7, 9] {
+            write_consolidation(
+                &store.1,
+                id,
+                vec![distilled("周五一起看联动", 3, 0)],
+                vec![(
+                    "member-a".into(),
+                    super::super::prompt::MemberFacts {
+                        label: "阿甲".into(),
+                        facts: "爱喝茶".into(),
+                    },
+                )],
+                1_000,
+                &policy,
+            )
+            .unwrap();
+        }
+        let before = read_record(&store.1).unwrap();
+        let id = episode_id(&before.episodes[0]);
+        assert_eq!(id.len(), 16);
+        assert_eq!(delete_episode(&store.1, 11, &id).unwrap(), 0);
+        delete_episode(&store.1, 7, &id).unwrap();
+        let after = read_record(&store.1).unwrap();
+        assert_eq!(after.episodes.len(), 1);
+        assert_eq!(after.episodes[0].local_id, 9);
+        assert_eq!(after.members.len(), 2);
+        clear_long_memory(&store.1, Some(9)).unwrap();
+        let scoped = read_record(&store.1).unwrap();
+        assert!(scoped.episodes.is_empty());
+        assert_eq!(scoped.members.len(), 1);
+        assert_eq!(scoped.members[0].local_id, 7);
+        assert_eq!(scoped.salt, before.salt);
+        clear_long_memory(&store.1, None).unwrap();
+        assert!(load_members(&store.1).unwrap().is_empty());
+        assert_eq!(read_record(&store.1).unwrap().salt, before.salt);
+
+        let bad = serde_json::json!({ "episodes": "invalid old record" });
+        store.1.write(MEMORY_RECORD, bad.clone()).unwrap();
+        assert!(write_consolidation(
+            &store.1,
+            7,
+            vec![distilled("新的约定", 3, 0)],
+            vec![(
+                "member-a".into(),
+                super::super::prompt::MemberFacts {
+                    label: "阿甲".into(),
+                    facts: "爱喝茶".into()
+                }
+            )],
+            1_100,
+            &policy
+        )
+        .is_err());
+        assert_eq!(store.1.read(MEMORY_RECORD).unwrap().unwrap().value, bad);
+    }
+
+    #[test]
+    fn configured_caps_and_freshness_change_which_facts_survive_and_recall() {
+        let mut policy = crate::notify::config::LlmMemory {
+            episodes_per_group: 1,
+            ..Default::default()
+        };
+        let mut entries = vec![];
+        merge_episodes(
+            &mut entries,
+            7,
+            vec![distilled("小事", 1, 0), distilled("重要约定", 5, 0)],
+            100,
+            &policy,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "重要约定");
+        let now = 14 * 86_400;
+        let entries = vec![
+            Episode {
+                local_id: 7,
+                text: "咖啡\n以前常喝美式".into(),
+                at: 0,
+                importance: 5,
+                ..Episode::default()
+            },
+            Episode {
+                local_id: 7,
+                text: "咖啡\n近期换了拿铁".into(),
+                at: now,
+                importance: 1,
+                ..Episode::default()
+            },
+        ];
+        policy.fresh_half_days = 1;
+        assert!(
+            Memory::recall_with(&entries, Scope::Group(7), "咖啡", "", now, &policy)[0]
+                .contains("近期")
+        );
+        policy.fresh_half_days = 365;
+        assert!(
+            Memory::recall_with(&entries, Scope::Group(7), "咖啡", "", now, &policy)[0]
+                .contains("以前")
+        );
+    }
+
+    #[test]
+    fn only_direct_chat_keeps_a_ring_and_its_configured_idle_budget() {
         let mut memory = Memory::new();
-        let scope = Scope::Group(1);
         let budgets = RingBudgets {
             turns: 2,
-            chars: 4096,
-            idle_secs: 1800,
+            chars: 512,
+            idle_secs: 60,
         };
-        memory.remember_with(scope, "一", "答一", 100, budgets);
-        memory.remember_with(scope, "二", "答二", 101, budgets);
-        let dropped = memory.preview_drop(scope, "三", "答三", 102, budgets);
-        assert_eq!(dropped.len(), 1);
-        assert_eq!(dropped[0].0, "一");
-    }
-
-    #[test]
-    fn window_summary_seal_writes_prefixed_episode() {
-        let dir = tempfile_dir();
-        let store = Store::open(dir.join("data"), dir.join("keys/master.key")).unwrap();
-        let episode = seal_window_summary(&store, 7, "大家聊了开播时间", 1_700_000_000, 3)
-            .unwrap()
-            .expect("sealed");
-        assert!(episode.text.starts_with(WINDOW_SUMMARY_PREFIX));
-        let loaded = load_episodes(&store).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].local_id, 7);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn window_summary_prompt_never_mentions_roomlog() {
-        let messages =
-            crate::notify::llm::prompt::window_summary(&[("在播吗".into(), "在播".into())]);
-        let blob: String = messages.iter().map(|m| m.content.as_str()).collect();
-        assert!(blob.contains("Memory ring"));
-        assert!(!blob.to_ascii_lowercase().contains("roomlog"));
-        assert!(!blob.contains("RoomLog"));
-    }
-
-    fn tempfile_dir() -> std::path::PathBuf {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "bilistream-mem-{}",
-            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        for i in 0..3 {
+            memory.remember_with(Scope::Direct, &format!("问{i}"), "答", 100 + i, budgets);
+            memory.remember_with(Scope::Group(7), "群里的问", "群里的答", 100 + i, budgets);
+        }
+        assert_eq!(memory.turns_with(Scope::Direct, 162, budgets).len(), 2);
+        assert!(memory.turns_with(Scope::Direct, 163, budgets).is_empty());
+        assert!(memory.turns(Scope::Group(7), 103).is_empty());
     }
 }

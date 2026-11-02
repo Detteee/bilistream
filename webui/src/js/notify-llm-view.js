@@ -94,40 +94,16 @@ export const LLM_MEME_TOOLS_DEFAULTS = Object.freeze({
   meme_glossary_enabled: false,
   meme_lookup_enabled: false,
 });
-export const LLM_MEMORY_LAYER_ORDER = Object.freeze(['short_ring', 'episode', 'profile']);
-export const LLM_MEMORY_LAYER_LABELS = Object.freeze({
-  short_ring: '短对话环 (Memory ring)',
-  episode: 'Episode',
-  profile: 'Profile',
-});
-export const LLM_MEMORY_LAYER_NOTE = '社交 RoomLog 不是短轮次；窗口摘要只接线 Memory ring。摘要失败只截断旧轮，不会让接话「接不上」。';
-/** Experimental window-summary switch copy (D3 soak; default off). */
-export const LLM_MEMORY_WINDOW_SUMMARY_LABEL = '窗口摘要（实验性 · 默认关）— Memory ring 丢轮前浓缩成 Episode';
-export const LLM_MEMORY_WINDOW_SUMMARY_HELP = '显式打开后才会调用摘要模型；失败只截断旧轮、不挡接话；社交 RoomLog 不做摘要。soak 期间看下方计数与情景记忆列表。';
-export const MEMORY_SUMMARY_REASON_KEYS = Object.freeze([
-  'no_route',
-  'empty_or_rejected',
-  'store',
-  'relay',
-  'timeout',
-]);
-export const MEMORY_SUMMARY_REASON_LABELS = Object.freeze({
-  no_route: '无路由',
-  empty_or_rejected: '空/拒',
-  store: '存储',
-  relay: '中继',
-  timeout: '超时',
-});
 export const LLM_MEMORY_DEFAULTS = Object.freeze({
   short_turns: 6,
   short_chars: 4096,
   idle_secs: 1800,
+  room_lines: 16,
+  room_chars: 2400,
   episodes_per_group: 40,
   episodes_total: 200,
   importance_default: 3,
   fresh_half_days: 14,
-  window_summary: Object.freeze({ enabled: false, summary_provider_id: '', timeout_secs: 8 }),
-  extract: Object.freeze({ enabled: false, every_k: 10, max_facts: 3 }),
 });
 export const NEW_SEARCH_PROVIDER_ID = '__new_search__';
 // 兼容旧导入名。
@@ -177,14 +153,14 @@ export const LLM_SWITCHES = [
   {
     key: 'episodic',
     home: 'memory',
-    label: '情景记忆',
-    help: '后台把群聊蒸馏成情景记忆；每个群单独存放，私聊不建。',
+    label: '群里的事',
+    help: '从群聊记录里整理约定、共同经历和有用事实，下次聊到时想起来。',
   },
   {
     key: 'members',
     home: 'memory',
-    label: '成员档案',
-    help: '蒸馏时顺手记下每个发言人的稳定信息（身份、喜好、忌讳）；这个人下次说话时只注入他自己那一份，别人的档案不出现。Key 是加盐哈希，面板与日志都看不到 openid。',
+    label: '群友备注',
+    help: '只为找过机器人的群友记下有依据的稳定信息；回话时只读取当前群、当前发言人的备注。',
   },
   {
     key: 'auto',
@@ -409,10 +385,6 @@ export const IDS = {
   memoryEmpty: 'notify-llm-memory-empty',
   memoryClear: 'notify-llm-memory-clear',
   memoryError: 'notify-llm-memory-error',
-  memberGroups: 'notify-llm-member-groups',
-  memberCount: 'notify-llm-member-count',
-  memberEmpty: 'notify-llm-member-empty',
-  memberError: 'notify-llm-member-error',
   stickerGroups: 'notify-llm-sticker-groups',
   stickerCount: 'notify-llm-sticker-count',
   stickerEmpty: 'notify-llm-sticker-empty',
@@ -459,7 +431,12 @@ export const IDS = {
   packsPreferMissing: 'notify-llm-packs-prefer-missing',
   packsCaptionPreferHelp: 'notify-llm-packs-caption-prefer-help',
   packsCaptionPreferMissing: 'notify-llm-packs-caption-prefer-missing',
-  memoryLayers: 'notify-llm-memory-layers',
+  memoryRoomLines: 'notify-llm-memory-room-lines',
+  memoryRoomChars: 'notify-llm-memory-room-chars',
+  memoryFilterGroup: 'notify-llm-memory-filter-group',
+  memoryFilterKind: 'notify-llm-memory-filter-kind',
+  memorySearch: 'notify-llm-memory-search',
+  memoryStatus: 'notify-llm-memory-status',
   memoryShortTurns: 'notify-llm-memory-short-turns',
   memoryShortChars: 'notify-llm-memory-short-chars',
   memoryIdleSecs: 'notify-llm-memory-idle-secs',
@@ -467,18 +444,6 @@ export const IDS = {
   memoryFreshHalfDays: 'notify-llm-memory-fresh-half-days',
   memoryEpisodesPerGroup: 'notify-llm-memory-episodes-per-group',
   memoryEpisodesTotal: 'notify-llm-memory-episodes-total',
-  memoryWindowSummary: 'notify-llm-memory-window-summary',
-  memoryWindowSummaryLabel: 'notify-llm-memory-window-summary-label',
-  memoryWindowSummaryHelp: 'notify-llm-memory-window-summary-help',
-  memorySummaryProvider: 'notify-llm-memory-summary-provider',
-  memorySummarySoak: 'notify-llm-memory-summary-soak',
-  memorySummaryOk: 'notify-llm-memory-summary-ok',
-  memorySummaryFail: 'notify-llm-memory-summary-fail',
-  memorySummarySkipped: 'notify-llm-memory-summary-skipped',
-  memorySummarySoakSince: 'notify-llm-memory-summary-soak-since',
-  memoryExtract: 'notify-llm-memory-extract',
-  memoryExtractEveryK: 'notify-llm-memory-extract-every-k',
-  memoryExtractMaxFacts: 'notify-llm-memory-extract-max-facts',
   memoryKnobsHelp: 'notify-llm-memory-knobs-help',
   kbSearchEnabled: 'notify-llm-kb-search-enabled',
   kbSearchLabel: 'notify-llm-kb-search-label',
@@ -930,6 +895,7 @@ export function normalizeParticipation(value) {
       post_bot_armed_at: intOr(row.post_bot_armed_at, 0),
       inflight_followup: row.inflight_followup === true,
       inflight_captured_at: intOr(row.inflight_captured_at, 0),
+      memory: normalizeMemoryStatus(row.memory),
     }];
   });
   const reasons = (Array.isArray(raw.reasons) ? raw.reasons : []).flatMap(item => {
@@ -1074,6 +1040,7 @@ export function normalizeMemory(memory) {
     return [{
       local_id: localId,
       group: String(raw.group ?? ''),
+      id: String(raw.id ?? ''),
       text: String(raw.text ?? ''),
       at: intOr(raw.at, 0),
       // 旧记录没有这两个字段，按“普通、不过期”显示。
@@ -1226,8 +1193,6 @@ export function llmView(data) {
       providers: [],
       memory: [],
       memoryKnobs: normalizeMemoryKnobs(null),
-      memoryLayers: memoryLayerLabelsSafe(null),
-      memorySummaryStats: normalizeMemorySummaryStats(null),
       tools: normalizeTools(null),
       kbStats: normalizeKbStats(null),
       memes: [],
@@ -1305,8 +1270,6 @@ export function llmView(data) {
       root.llm?.caption_prefer_docs ?? llm.caption_prefer_docs,
     ),
     memoryKnobs: normalizeMemoryKnobs(root.llm?.memory_knobs ?? llm.memory),
-    memoryLayers: memoryLayerLabelsSafe(root.llm?.memory_layers),
-    memorySummaryStats: normalizeMemorySummaryStats(root.llm?.memory_summary_stats),
     tools: normalizeTools(root.llm?.tools ?? llm.tools),
     kbStats: normalizeKbStats(root.llm?.kb_stats),
     memes: normalizeMemes(root.llm?.memes),
@@ -1760,7 +1723,7 @@ export function captionPreferDocsMatches(patchList, savedList) {
 }
 
 
-// ---------- 纯函数：记忆 knobs（短轮 Memory ring / Episode / Profile） ----------
+// ---------- 纯函数：上下文与长期记忆设置 ----------
 
 function clampInt(value, min, max, fallback) {
   if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
@@ -1774,79 +1737,37 @@ function clampInt(value, min, max, fallback) {
 export function normalizeMemoryKnobs(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const d = LLM_MEMORY_DEFAULTS;
-  const windowRaw = source.window_summary && typeof source.window_summary === 'object'
-    ? source.window_summary
-    : {};
-  const extractRaw = source.extract && typeof source.extract === 'object'
-    ? source.extract
-    : {};
   return {
     short_turns: clampInt(source.short_turns, 1, 24, d.short_turns),
     short_chars: clampInt(source.short_chars, 512, 16384, d.short_chars),
     idle_secs: clampInt(source.idle_secs, 60, 86400, d.idle_secs),
+    room_lines: clampInt(source.room_lines, 6, 40, d.room_lines),
+    room_chars: clampInt(source.room_chars, 800, 4000, d.room_chars),
     episodes_per_group: clampInt(source.episodes_per_group, 1, 200, d.episodes_per_group),
     episodes_total: clampInt(source.episodes_total, 1, 1000, d.episodes_total),
     importance_default: clampInt(source.importance_default, 1, 5, d.importance_default),
     fresh_half_days: clampInt(source.fresh_half_days, 1, 365, d.fresh_half_days),
-    window_summary: {
-      enabled: windowRaw.enabled === true,
-      summary_provider_id: String(windowRaw.summary_provider_id ?? '').trim().slice(0, 16),
-      timeout_secs: clampInt(windowRaw.timeout_secs, 1, 30, d.window_summary.timeout_secs),
-    },
-    extract: {
-      enabled: extractRaw.enabled === true,
-      every_k: clampInt(extractRaw.every_k, 3, 30, d.extract.every_k),
-      max_facts: clampInt(extractRaw.max_facts, 1, 8, d.extract.max_facts),
-    },
   };
 }
 
-/** Process-local window-summary soak counters from GET llm.memory_summary_stats. */
-export function normalizeMemorySummaryStats(raw) {
+export function normalizeMemoryStatus(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
-  const byRaw = source.by_reason && typeof source.by_reason === 'object' ? source.by_reason : {};
-  const by_reason = {};
-  for (const key of MEMORY_SUMMARY_REASON_KEYS) {
-    by_reason[key] = clampInt(byRaw[key], 0, Number.MAX_SAFE_INTEGER, 0);
-  }
-  const since = Number(source.since_boot_unix);
   return {
-    ok: clampInt(source.ok, 0, Number.MAX_SAFE_INTEGER, 0),
-    fail: clampInt(source.fail, 0, Number.MAX_SAFE_INTEGER, 0),
-    skipped: clampInt(source.skipped, 0, Number.MAX_SAFE_INTEGER, 0),
-    by_reason,
-    since_boot_unix: Number.isFinite(since) && since > 0 ? Math.floor(since) : 0,
+    at: intOr(source.at, 0),
+    outcome: ['running', 'ok', 'failed'].includes(source.outcome) ? source.outcome : null,
+    episodes: Math.max(0, intOr(source.episodes, 0)),
+    members: Math.max(0, intOr(source.members, 0)),
+    pending: Math.max(0, intOr(source.pending, 0)),
   };
 }
 
-/** One-line soak totals: 摘要 soak：成功 N · 失败 M · 跳过 K */
-export function memorySummarySoakLine(stats) {
-  const s = normalizeMemorySummaryStats(stats);
-  return `摘要 soak：成功 ${s.ok} · 失败 ${s.fail} · 跳过 ${s.skipped}`;
+export function memoryStatusLine(status) {
+  const s = normalizeMemoryStatus(status);
+  if (s.outcome === 'running') return '正在整理群聊';
+  if (s.outcome === 'ok') return `已整理 ${s.episodes} 条群里的事 · ${s.members} 份群友备注`;
+  if (s.outcome === 'failed') return '上次整理未完成，稍后自动重试';
+  return `已积累 ${s.pending} 条新消息`;
 }
-
-/** Hover/small-print fail reasons; empty when all zero. */
-export function memorySummaryReasonTitle(stats) {
-  const s = normalizeMemorySummaryStats(stats);
-  const parts = [];
-  for (const key of MEMORY_SUMMARY_REASON_KEYS) {
-    const n = s.by_reason[key];
-    if (n > 0) parts.push(`${MEMORY_SUMMARY_REASON_LABELS[key] || key} ${n}`);
-  }
-  return parts.length ? `失败明细：${parts.join(' · ')}` : '';
-}
-
-export function memoryLayersLegend(layers) {
-  const raw = layers && typeof layers === 'object' ? layers : {};
-  return {
-    short_ring: String(raw.short_ring ?? LLM_MEMORY_LAYER_LABELS.short_ring),
-    episode: String(raw.episode ?? LLM_MEMORY_LAYER_LABELS.episode),
-    profile: String(raw.profile ?? LLM_MEMORY_LAYER_LABELS.profile),
-    note: String(raw.note ?? LLM_MEMORY_LAYER_NOTE),
-  };
-}
-
-/** Product copy must never call RoomLog the short ring. */
 
 // ---------- 纯函数：知识库工具 kb_search（tool registry light panel） ----------
 
@@ -1983,49 +1904,12 @@ export function kbToolsMetaLine(tools, stats) {
 }
 
 
-export function memoryLayerLabelsSafe(legend) {
-  const layers = memoryLayersLegend(legend);
-  const joined = `${layers.short_ring} ${layers.episode} ${layers.profile} ${layers.note}`;
-  if (/短轮次\s*[(（]?\s*RoomLog/i.test(joined) || /RoomLog\s*是短/.test(joined)) {
-    return memoryLayersLegend(null);
-  }
-  // short_ring label must not be just "RoomLog"
-  if (/^RoomLog$/i.test(String(layers.short_ring).trim())) {
-    return memoryLayersLegend(null);
-  }
-  return layers;
-}
-
 export function memoryKnobsPatch(form = {}, fallback = null) {
   const base = normalizeMemoryKnobs(fallback);
   const source = form && typeof form === 'object' ? form : {};
-  const windowForm = source.window_summary && typeof source.window_summary === 'object'
-    ? source.window_summary
-    : source;
-  const extractForm = source.extract && typeof source.extract === 'object'
-    ? source.extract
-    : source;
-  return normalizeMemoryKnobs({
-    short_turns: source.short_turns ?? base.short_turns,
-    short_chars: source.short_chars ?? base.short_chars,
-    idle_secs: source.idle_secs ?? base.idle_secs,
-    episodes_per_group: source.episodes_per_group ?? base.episodes_per_group,
-    episodes_total: source.episodes_total ?? base.episodes_total,
-    importance_default: source.importance_default ?? base.importance_default,
-    fresh_half_days: source.fresh_half_days ?? base.fresh_half_days,
-    window_summary: {
-      enabled: windowForm.enabled ?? source.window_summary_enabled ?? base.window_summary.enabled,
-      summary_provider_id: windowForm.summary_provider_id
-        ?? source.summary_provider_id
-        ?? base.window_summary.summary_provider_id,
-      timeout_secs: windowForm.timeout_secs ?? base.window_summary.timeout_secs,
-    },
-    extract: {
-      enabled: extractForm.enabled ?? source.extract_enabled ?? base.extract.enabled,
-      every_k: extractForm.every_k ?? source.every_k ?? base.extract.every_k,
-      max_facts: extractForm.max_facts ?? source.max_facts ?? base.extract.max_facts,
-    },
-  });
+  const merged = {};
+  for (const key of Object.keys(LLM_MEMORY_DEFAULTS)) merged[key] = source[key] ?? base[key];
+  return normalizeMemoryKnobs(merged);
 }
 
 export function memoryKnobsMatches(patch, saved) {
@@ -2657,9 +2541,32 @@ export function memoryGroups(memory) {
     .sort((a, b) => (b.items[0]?.at ?? 0) - (a.items[0]?.at ?? 0) || a.local_id - b.local_id);
 }
 
-export function memoryDeletePath(localId) {
-  if (localId === null || localId === undefined) return '/api/notify/llm/memory';
-  return `/api/notify/llm/memory?local_id=${encodeURIComponent(localId)}`;
+export function memoryDeletePath(localId, id) {
+  const path = localId === null || localId === undefined
+    ? '/api/notify/llm/memory'
+    : `/api/notify/llm/memory?local_id=${encodeURIComponent(localId)}`;
+  return id ? `${path}&id=${encodeURIComponent(id)}` : path;
+}
+
+export function memoryClearPath(localId) {
+  return `${memoryDeletePath(localId)}${localId == null ? '?' : '&'}all=true`;
+}
+
+/** Both stored kinds share the list, filters and sorting. */
+export function memoryRows(episodes, members, filters = {}) {
+  const rows = [
+    ...normalizeMemory(episodes).map(item => ({ ...item, kind: 'episode', title: '群里的事' })),
+    ...normalizeMemberProfiles(members).map(item => ({
+      ...item, id: item.key, kind: 'member', title: item.label || '群友', text: item.facts,
+    })),
+  ];
+  const query = String(filters.query ?? '').trim().toLowerCase();
+  const group = filters.group == null ? '' : String(filters.group);
+  const kind = String(filters.kind ?? 'all');
+  return rows.filter(row => (!group || String(row.local_id) === group)
+    && (kind === 'all' || row.kind === kind)
+    && (!query || `${row.group} ${row.title} ${row.text}`.toLowerCase().includes(query)))
+    .sort((a, b) => b.at - a.at || a.local_id - b.local_id || a.id.localeCompare(b.id));
 }
 
 // 成员档案：GET 的 llm.members 数组。key 是不透明句柄，只用于删除，不在界面上解释。

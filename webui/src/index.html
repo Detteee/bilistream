@@ -3108,106 +3108,96 @@
               <div class="notify-llm-tabpanel" id="notify-llm-panel-memory" role="tabpanel" aria-labelledby="notify-llm-tab-memory" tabindex="0" hidden>
                 <section class="notify-section" aria-labelledby="notify-llm-memory-knobs-title">
                   <h3 class="subsection-title" id="notify-llm-memory-knobs-title">
-                    <span>记忆层</span>
+                    <span>短期上下文</span>
                     <span class="notify-save-mode" data-mode="dock" title="随「保存群助手设置」一起提交">应用后生效</span>
                   </h3>
-                  <p class="settings-help-text" id="notify-llm-memory-knobs-help">三层分开调：短对话环 (Memory ring)、Episode、Profile。社交 RoomLog 不是短轮次。窗口摘要失败只截断旧轮，不会让接话「接不上」。</p>
-                  <div class="notify-llm-switches" id="notify-llm-switches-memory"></div>
-                  <ol class="notify-llm-memory-layers" id="notify-llm-memory-layers" aria-label="记忆三层"></ol>
+                  <p class="settings-help-text" id="notify-llm-memory-knobs-help">按时间顺序读最近群聊，包括群友的话和机器人自己的话。空闲太久的记录不再带进回复。</p>
                   <div class="notify-llm-memory-knobs">
                     <div class="control-group">
-                      <label for="notify-llm-memory-short-turns">短对话环 · 轮数</label>
-                      <input type="number" id="notify-llm-memory-short-turns" min="1" max="24" step="1" inputmode="numeric">
+                      <label for="notify-llm-memory-room-lines">最近多少条群聊</label>
+                      <input type="number" id="notify-llm-memory-room-lines" min="6" max="40" step="1" inputmode="numeric">
                     </div>
                     <div class="control-group">
-                      <label for="notify-llm-memory-short-chars">短对话环 · 字符</label>
-                      <input type="number" id="notify-llm-memory-short-chars" min="512" max="16384" step="1" inputmode="numeric">
+                      <label for="notify-llm-memory-room-chars">群聊最多带多少字</label>
+                      <input type="number" id="notify-llm-memory-room-chars" min="800" max="4000" step="1" inputmode="numeric">
                     </div>
                     <div class="control-group">
-                      <label for="notify-llm-memory-idle-secs">短对话环 · 空闲清空（秒）</label>
+                      <label for="notify-llm-memory-idle-secs">记录保留多久（秒）</label>
                       <input type="number" id="notify-llm-memory-idle-secs" min="60" max="86400" step="1" inputmode="numeric">
                     </div>
-                    <p class="settings-help-text">Episode：重要度与新鲜度半衰期决定哪些封存段落更常被想起；容量顶是软上限。</p>
-                    <div class="notify-llm-memory-episode-knobs" id="notify-llm-memory-episode-knobs">
+                  </div>
+                  <details class="notify-llm-memory-advanced">
+                    <summary>私聊上下文</summary>
+                    <p class="settings-help-text">私聊保留最近的问答轮次；记录保留时间沿用上面的设置。</p>
+                    <div class="notify-llm-memory-knobs">
                       <div class="control-group">
-                        <label for="notify-llm-memory-importance">Episode · 默认重要度</label>
-                        <input type="number" id="notify-llm-memory-importance" min="1" max="5" step="1" inputmode="numeric" aria-describedby="notify-llm-memory-importance-help">
-                        <small class="settings-help-text" id="notify-llm-memory-importance-help">1–5；摘要写入 Episode 时也用这个默认。</small>
+                        <label for="notify-llm-memory-short-turns">最近多少轮问答</label>
+                        <input type="number" id="notify-llm-memory-short-turns" min="1" max="24" step="1" inputmode="numeric">
                       </div>
                       <div class="control-group">
-                        <label for="notify-llm-memory-fresh-half-days">Episode · 新鲜度半衰期（天）</label>
-                        <input type="number" id="notify-llm-memory-fresh-half-days" min="1" max="365" step="1" inputmode="numeric" aria-describedby="notify-llm-memory-fresh-help">
-                        <small class="settings-help-text" id="notify-llm-memory-fresh-help">越短，旧 Episode 越快淡出召回。</small>
+                        <label for="notify-llm-memory-short-chars">私聊最多带多少字</label>
+                        <input type="number" id="notify-llm-memory-short-chars" min="512" max="16384" step="1" inputmode="numeric">
+                      </div>
+                    </div>
+                  </details>
+                </section>
+
+                <section class="notify-section" aria-labelledby="notify-llm-memory-title">
+                  <h3 class="subsection-title" id="notify-llm-memory-title">
+                    <span>长期记忆</span>
+                    <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 条</span>
+                  </h3>
+                  <div class="notify-llm-switches" id="notify-llm-switches-memory"></div>
+                  <p class="settings-help-text">攒够 20 条新消息，或 6 条后安静 10 分钟，会自动整理；每次整理后间隔至少 10 分钟。每个群单独记，私聊不写长期记忆。</p>
+                  <div class="notify-llm-memory-status" id="notify-llm-memory-status" role="status" aria-live="polite"></div>
+                  <div class="notify-llm-memory-filters">
+                    <div class="control-group">
+                      <label for="notify-llm-memory-filter-group">群聊</label>
+                      <select id="notify-llm-memory-filter-group"><option value="">全部群</option></select>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-memory-filter-kind">类型</label>
+                      <select id="notify-llm-memory-filter-kind">
+                        <option value="all">全部</option>
+                        <option value="episode">群里的事</option>
+                        <option value="member">群友备注</option>
+                      </select>
+                    </div>
+                    <div class="control-group notify-llm-memory-search-field">
+                      <label for="notify-llm-memory-search">查找记忆</label>
+                      <input type="search" id="notify-llm-memory-search" placeholder="内容、群名或群友昵称" autocomplete="off">
+                    </div>
+                  </div>
+                  <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
+                  <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有长期记忆。</p>
+                  <div class="notify-llm-actions">
+                    <button type="button" class="btn-ghost compact-btn btn-danger" id="notify-llm-memory-clear">清空全部</button>
+                    <span class="notify-save-mode" data-mode="instant" title="删除记忆会立即提交">删除即时生效</span>
+                    <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
+                  </div>
+                  <details class="notify-llm-memory-advanced">
+                    <summary>长期记忆的保留规则</summary>
+                    <div class="notify-llm-memory-knobs">
+                      <div class="control-group">
+                        <label for="notify-llm-memory-importance">默认重要度</label>
+                        <input type="number" id="notify-llm-memory-importance" min="1" max="5" step="1" inputmode="numeric">
+                        <small class="settings-help-text">1–5；未注明重要度的事用这个值。</small>
                       </div>
                       <div class="control-group">
-                        <label for="notify-llm-memory-episodes-per-group">Episode · 每群上限 <span class="notify-llm-search-optional">可选</span></label>
+                        <label for="notify-llm-memory-fresh-half-days">旧事淡出的速度（天）</label>
+                        <input type="number" id="notify-llm-memory-fresh-half-days" min="1" max="365" step="1" inputmode="numeric">
+                        <small class="settings-help-text">过这些天，新鲜度减半。越短越偏向近期的事。</small>
+                      </div>
+                      <div class="control-group">
+                        <label for="notify-llm-memory-episodes-per-group">每群最多保留的事</label>
                         <input type="number" id="notify-llm-memory-episodes-per-group" min="1" max="200" step="1" inputmode="numeric">
                       </div>
                       <div class="control-group">
-                        <label for="notify-llm-memory-episodes-total">Episode · 总上限 <span class="notify-llm-search-optional">可选</span></label>
+                        <label for="notify-llm-memory-episodes-total">所有群合计上限</label>
                         <input type="number" id="notify-llm-memory-episodes-total" min="1" max="1000" step="1" inputmode="numeric">
                       </div>
                     </div>
-                    <label class="notify-llm-check-row" for="notify-llm-memory-window-summary">
-                      <input type="checkbox" id="notify-llm-memory-window-summary">
-                      <span id="notify-llm-memory-window-summary-label">窗口摘要（实验性 · 默认关）— Memory ring 丢轮前浓缩成 Episode</span>
-                    </label>
-                    <small class="settings-help-text" id="notify-llm-memory-window-summary-help">显式打开后才会调用摘要模型；失败只截断旧轮、不挡接话；社交 RoomLog 不做摘要。soak 期间看下方计数与情景记忆列表。</small>
-                    <div class="notify-llm-memory-summary-soak" id="notify-llm-memory-summary-soak" role="status" aria-live="polite" aria-label="窗口摘要 soak 计数">
-                      <span class="notify-llm-memory-summary-soak-prefix">摘要 soak</span>
-                      <span class="cluster-badge" id="notify-llm-memory-summary-ok" data-stat="ok">成功 0</span>
-                      <span class="cluster-badge" id="notify-llm-memory-summary-fail" data-stat="fail">失败 0</span>
-                      <span class="cluster-badge" id="notify-llm-memory-summary-skipped" data-stat="skipped">跳过 0</span>
-                      <small class="settings-help-text notify-llm-memory-summary-soak-since" id="notify-llm-memory-summary-soak-since">自进程启动起累计，重启清零</small>
-                    </div>
-                    <div class="control-group">
-                      <label for="notify-llm-memory-summary-provider">摘要提供商 id <span class="notify-llm-search-optional">可选</span></label>
-                      <input type="text" id="notify-llm-memory-summary-provider" placeholder="空 = 跟当前接话路由" autocomplete="off" spellcheck="false">
-                      <small class="settings-help-text">可选便宜摘要路由；空则跟当前接话。失败只截断，不重试、不挡回复。</small>
-                    </div>
-                    <label class="notify-llm-check-row" for="notify-llm-memory-extract">
-                      <input type="checkbox" id="notify-llm-memory-extract">
-                      <span>周期抽取耐久事实（P1b，默认关）</span>
-                    </label>
-                    <div class="notify-llm-memory-extract-knobs" id="notify-llm-memory-extract-knobs">
-                      <div class="control-group">
-                        <label for="notify-llm-memory-extract-every-k">每 K 次成功回复</label>
-                        <input type="number" id="notify-llm-memory-extract-every-k" min="3" max="30" step="1" inputmode="numeric">
-                      </div>
-                      <div class="control-group">
-                        <label for="notify-llm-memory-extract-max-facts">每次最多事实数</label>
-                        <input type="number" id="notify-llm-memory-extract-max-facts" min="1" max="8" step="1" inputmode="numeric">
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
-                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-memory-title">
-                  <h3 class="subsection-title" id="notify-llm-memory-title">
-                    <span>情景记忆</span>
-                    <span class="notify-save-mode" data-mode="instant" title="「清空全部」会立即提交">即时生效</span>
-                    <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 个群 · 0 条</span>
-                  </h3>
-                  <p class="settings-help-text"><strong>记忆按群隔离</strong>：A 群的记忆不会进 B 群的回复；私聊不建情景记忆。</p>
-                  <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
-                  <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有情景记忆。</p>
-                  <div class="notify-llm-actions">
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-memory-clear">清空全部</button>
-                    <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
-                  </div>
-                </section>
-
-                <section class="notify-section notify-llm-half" id="notify-llm-members" aria-labelledby="notify-llm-member-title">
-                  <h3 class="subsection-title" id="notify-llm-member-title">
-                    <span>成员档案</span>
-                    <span class="cluster-badge" id="notify-llm-member-count" role="status">0 个群 · 0 人</span>
-                  </h3>
-                  <p class="settings-help-text"><strong>按群隔离</strong>：A 群的档案不会进 B 群的回复；只注入当前发言人的那一份。</p>
-                  <div class="notify-llm-member-groups" id="notify-llm-member-groups"></div>
-                  <p class="settings-help-text notify-watch-empty" id="notify-llm-member-empty">还没有成员档案。有人在群里说话、且群聊攒够一轮蒸馏之后才会出现。</p>
-                  <div class="notify-llm-actions">
-                    <small class="settings-help-text is-invalid" id="notify-llm-member-error" role="alert" hidden></small>
-                  </div>
+                  </details>
                 </section>
               </div>
 

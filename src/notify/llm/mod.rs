@@ -53,8 +53,7 @@ pub(crate) const FAILED_LINE: &str = "这会儿接不上";
 /// least. The marker matters — without it the model reads a truncated list as
 /// the whole truth.
 ///
-/// Shared by the summary and the distillation prompt, because two copies of
-/// this arithmetic would drift and only one of them would keep the marker.
+/// Used by long references so the omitted middle cannot look complete.
 pub(crate) fn retain_ends(text: &str, cap: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= cap {
@@ -435,7 +434,7 @@ pub(crate) struct Job {
     /// panel save mid-reply cannot change what this reply may offer.
     pub(crate) tools_cfg: LlmTools,
     pub(crate) now: u64,
-    /// ChatMemory knobs for this turn (short ring / window summary / extract).
+    /// Transcript, direct-ring and long-memory retention knobs for this turn.
     pub(crate) memory_cfg: LlmMemory,
     /// Reply came from a Force-Jev / post_bot / inflight-drain yes. Shapes the
     /// 【怎么聊】 force line in the reply prompt; false on every other door.
@@ -573,7 +572,14 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     // no room, so its ring is the conversation.
     let history = match scope {
         memory::Scope::Group(_) => Vec::new(),
-        memory::Scope::Direct => replay(memory::lock(&job.memory).turns(scope, job.now), scope),
+        memory::Scope::Direct => replay(
+            memory::lock(&job.memory).turns_with(
+                scope,
+                job.now,
+                memory::RingBudgets::from_config(&job.memory_cfg),
+            ),
+            scope,
+        ),
     };
     let asked = context::Asked::new(
         &job.user_text,
@@ -729,7 +735,15 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             Some(name) => format!("{text}\n[[sticker:{name}]]"),
             None => text.clone(),
         };
-        remember_after_send(&job, scope, &job.user_text, &remembered).await;
+        if matches!(scope, memory::Scope::Direct) {
+            memory::lock(&job.memory).remember_with(
+                scope,
+                &job.user_text,
+                &remembered,
+                job.now,
+                memory::RingBudgets::from_config(&job.memory_cfg),
+            );
+        }
         // Keep the handles QQ gave us so a later message quoting it can be
         // answered without an `@`. A quote names the message by `ref_idx`; the
         // id is kept too in case a frame carries `message_reference` instead.
@@ -744,14 +758,10 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             }
         }
     }
-    // Private chat keeps the short-term ring and nothing more: what the admin
-    // says one-to-one is not material for a group's episodes, and a distilled
-    // fact could only ever surface in a group that never heard it.
-    if (job.episodic || job.members) && matches!(scope, memory::Scope::Group(_)) {
-        distill(&job, &text);
-    }
-    maybe_periodic_extract(&job);
-    Some(text)
+    Some(match sticker_sent {
+        Some(name) => format!("{text}\n[[sticker:{name}]]"),
+        None => text,
+    })
 }
 
 /// Say once what actually reached QQ. The judge used to log "接" before the
@@ -879,13 +889,21 @@ impl Job {
 /// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
 /// A broken sealed record costs the episodes, not the reply.
 fn recall(job: &Job, asked: &context::Asked) -> Vec<String> {
+    if !job.episodic {
+        return Vec::new();
+    }
     match memory::load_episodes(&job.store) {
         // The scope goes in, not a pre-filtered slice: making the boundary a
         // parameter of `recall` is what stops a future caller from injecting
         // another group's history by forgetting to filter.
-        Ok(episodes) => {
-            memory::Memory::recall(&episodes, job.scope, &asked.focus(), &asked.window, job.now)
-        }
+        Ok(episodes) => memory::Memory::recall_with(
+            &episodes,
+            job.scope,
+            &asked.focus(),
+            &asked.window,
+            job.now,
+            &job.memory_cfg,
+        ),
         Err(_) => {
             tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
             Vec::new()
@@ -985,343 +1003,6 @@ fn card(store: &Store) -> String {
             String::new()
         }
     }
-}
-
-/// Process-local soak counters for window summary (P0-b). Restart clears.
-///
-/// Reuses `memory.window_summary_ok` / `_failed` log names; this is only the
-/// panel/settings_view aggregate. No openid, no summary body, no api_key.
-pub(crate) mod window_summary_stats {
-    use serde_json::{json, Value};
-    use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
-
-    pub(crate) const REASONS: &[&str] =
-        &["no_route", "empty_or_rejected", "store", "relay", "timeout"];
-
-    struct Counters {
-        ok: AtomicU64,
-        fail: AtomicU64,
-        skipped: AtomicU64,
-        by_reason: Mutex<BTreeMap<&'static str, u64>>,
-        since_boot_unix: u64,
-    }
-
-    fn counters() -> &'static Counters {
-        static C: OnceLock<Counters> = OnceLock::new();
-        C.get_or_init(|| Counters {
-            ok: AtomicU64::new(0),
-            fail: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
-            by_reason: Mutex::new(BTreeMap::new()),
-            since_boot_unix: crate::storage::now(),
-        })
-    }
-
-    pub(crate) fn record_ok() {
-        counters().ok.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn record_fail(reason: &'static str) {
-        let c = counters();
-        c.fail.fetch_add(1, Ordering::Relaxed);
-        if REASONS.contains(&reason) {
-            let mut map = c.by_reason.lock().unwrap_or_else(|e| e.into_inner());
-            *map.entry(reason).or_insert(0) += 1;
-        }
-    }
-
-    pub(crate) fn record_skipped() {
-        counters().skipped.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Read-only shape for `llm.memory_summary_stats` (full by_reason map).
-    pub(crate) fn view() -> Value {
-        let c = counters();
-        let held = c.by_reason.lock().unwrap_or_else(|e| e.into_inner());
-        let mut by_reason = serde_json::Map::new();
-        for &reason in REASONS {
-            by_reason.insert(
-                reason.to_string(),
-                json!(held.get(reason).copied().unwrap_or(0)),
-            );
-        }
-        json!({
-            "ok": c.ok.load(Ordering::Relaxed),
-            "fail": c.fail.load(Ordering::Relaxed),
-            "skipped": c.skipped.load(Ordering::Relaxed),
-            "by_reason": by_reason,
-            "since_boot_unix": c.since_boot_unix,
-        })
-    }
-
-    /// Count a skip when enabled + Group but nothing to summarize.
-    pub(crate) fn maybe_count_skip(
-        enabled: bool,
-        scope: super::memory::Scope,
-        dropping_empty: bool,
-    ) {
-        if enabled && dropping_empty && matches!(scope, super::memory::Scope::Group(_)) {
-            record_skipped();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_for_tests() {
-        let c = counters();
-        c.ok.store(0, Ordering::Relaxed);
-        c.fail.store(0, Ordering::Relaxed);
-        c.skipped.store(0, Ordering::Relaxed);
-        c.by_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-    }
-}
-
-/// Remember the turn that just reached the group, optionally sealing a window
-/// summary when the short Memory ring would drop unsealed turns.
-///
-/// Fail-closed: timeout / empty routes / model errors truncate like today and
-/// never surface as a user-visible「接不上」 (the reply already sent).
-async fn remember_after_send(job: &Job, scope: memory::Scope, user: &str, assistant: &str) {
-    let budgets = memory::RingBudgets::from_config(&job.memory_cfg);
-    let cfg = job.memory_cfg.sanitized();
-    let dropping =
-        { memory::lock(&job.memory).preview_drop(scope, user, assistant, job.now, budgets) };
-    let enabled = cfg.window_summary.enabled;
-    let want_summary = enabled && !dropping.is_empty() && matches!(scope, memory::Scope::Group(_));
-    if !want_summary {
-        // Soak: count skip only when enabled + Group but dropping empty.
-        // Disabled path stays quiet (no counter noise).
-        window_summary_stats::maybe_count_skip(enabled, scope, dropping.is_empty());
-        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
-        return;
-    }
-    let memory::Scope::Group(local_id) = scope else {
-        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
-        return;
-    };
-    let routes = summary_routes(job);
-    if routes.is_empty() {
-        tracing::info!(
-            group_local_id = local_id,
-            reason = "no_route",
-            "memory.window_summary_failed"
-        );
-        window_summary_stats::record_fail("no_route");
-        memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
-        return;
-    }
-    let messages = prompt::window_summary(&dropping);
-    let timeout = std::time::Duration::from_secs(cfg.window_summary.timeout_secs);
-    let started = std::time::Instant::now();
-    let outcome =
-        tokio::time::timeout(timeout, complete::chat(&job.http, &routes, &messages, None)).await;
-    match outcome {
-        Ok(Ok(raw)) => {
-            match memory::seal_window_summary(
-                &job.store,
-                local_id,
-                &raw,
-                job.now,
-                cfg.importance_default,
-            ) {
-                Ok(Some(ep)) => {
-                    tracing::info!(
-                        group_local_id = local_id,
-                        dropped_turns = dropping.len(),
-                        episode_id = %format!("{}:{}", ep.local_id, ep.at),
-                        ms = started.elapsed().as_millis() as u64,
-                        "memory.window_summary_ok"
-                    );
-                    window_summary_stats::record_ok();
-                }
-                Ok(None) => {
-                    tracing::info!(
-                        group_local_id = local_id,
-                        reason = "empty_or_rejected",
-                        "memory.window_summary_failed"
-                    );
-                    window_summary_stats::record_fail("empty_or_rejected");
-                }
-                Err(_) => {
-                    tracing::info!(
-                        group_local_id = local_id,
-                        reason = "store",
-                        "memory.window_summary_failed"
-                    );
-                    window_summary_stats::record_fail("store");
-                }
-            }
-        }
-        Ok(Err(_)) => {
-            tracing::info!(
-                group_local_id = local_id,
-                reason = "relay",
-                "memory.window_summary_failed"
-            );
-            window_summary_stats::record_fail("relay");
-        }
-        Err(_) => {
-            tracing::info!(
-                group_local_id = local_id,
-                reason = "timeout",
-                "memory.window_summary_failed"
-            );
-            window_summary_stats::record_fail("timeout");
-        }
-    }
-    memory::lock(&job.memory).remember_with(scope, user, assistant, job.now, budgets);
-}
-
-fn summary_routes(job: &Job) -> Vec<Route> {
-    let id = job.memory_cfg.window_summary.summary_provider_id.trim();
-    if id.is_empty() {
-        return job.routes.clone();
-    }
-    job.routes
-        .iter()
-        .filter(|route| route.provider.id == id)
-        .cloned()
-        .collect()
-}
-
-/// P1b periodic extract. Default off — no call when disabled.
-fn maybe_periodic_extract(job: &Job) {
-    let extract = job.memory_cfg.extract.sanitized();
-    if !extract.enabled {
-        return;
-    }
-    let memory::Scope::Group(local_id) = job.scope else {
-        return;
-    };
-    tracing::debug!(
-        group_local_id = local_id,
-        every_k = extract.every_k,
-        max_facts = extract.max_facts,
-        reason = "not_implemented_yet",
-        "memory.extract_skip"
-    );
-}
-
-/// Distil the turn just answered into episodic memory, off the reply path.
-///
-/// Single flight per group with a 60 s lease and a 10 min cooldown after a
-/// failure: a dead relay must not cost one extra request per turn, and the
-/// group must never wait for a memory write.
-fn distill(job: &Job, text: &str) {
-    let memory::Scope::Group(local_id) = job.scope else {
-        return;
-    };
-    {
-        let mut held = memory::lock(&job.memory);
-        if !held.wants_distill(job.scope, job.now) || !held.distill_slot(job.scope, job.now) {
-            return;
-        }
-    }
-    let http = job.http.clone();
-    let store = Arc::clone(&job.store);
-    let memory = Arc::clone(&job.memory);
-    let routes = job.routes.clone();
-    let now = job.now;
-    let scope = job.scope;
-    let speaker = job.speaker.clone();
-    let episodes = job.episodic;
-    let members = job.members;
-    let messages = prompt::distill(&job.user_text, text);
-    tokio::spawn(async move {
-        let outcome = Distil {
-            episodes,
-            members,
-            speaker: speaker.as_deref(),
-        };
-        let ok = distil_once(&http, &routes, &store, local_id, &outcome, &messages, now).await;
-        let mut held = memory::lock(&memory);
-        held.distill_done(scope, ok, now);
-        if ok {
-            held.mark_distilled(scope, now);
-        }
-    });
-}
-
-/// What a distillation run is allowed to write. Both switches are independent:
-/// a group can keep episodes without profiling its members, and vice versa.
-struct Distil<'a> {
-    episodes: bool,
-    members: bool,
-    /// The speaker's openid, hashed before it touches the record.
-    speaker: Option<&'a str>,
-}
-
-/// One relay call, one JSON parse. Anything unreadable is a failure, because a
-/// reply nobody can parse taught us nothing.
-///
-/// Both writes are attempted even when one fails: a broken episode write must
-/// not also cost the profile, and a rejected profile must not lose the episode.
-async fn distil_once(
-    http: &reqwest::Client,
-    routes: &[Route],
-    store: &Store,
-    local_id: u32,
-    outcome: &Distil<'_>,
-    messages: &[Message],
-    now: u64,
-) -> bool {
-    let Ok(raw) = complete::chat(http, routes, messages, None).await else {
-        return false;
-    };
-    let Some((fresh, member)) = prompt::parse_distill(&raw) else {
-        return false;
-    };
-
-    // A write that refuses (empty, suspicious) is not a failure: the model was
-    // asked, it answered, and there was nothing worth keeping.
-    let mut wrote = false;
-    let mut failed = false;
-
-    if outcome.episodes && !fresh.is_empty() {
-        match memory::load_episodes(store) {
-            Ok(mut episodes) => {
-                memory::merge_episodes(&mut episodes, local_id, fresh, now);
-                match memory::save_episodes(store, &episodes) {
-                    Ok(_) => wrote = true,
-                    Err(error) => {
-                        tracing::debug!("LLM 助手：情景记忆写入失败 ({:?})", error.kind());
-                        failed = true;
-                    }
-                }
-            }
-            Err(_) => {
-                tracing::debug!("LLM 助手：情景记忆读取失败，跳过本次蒸馏");
-                failed = true;
-            }
-        }
-    }
-
-    if outcome.members {
-        if let (Some(speaker), Some(profile)) = (outcome.speaker, member) {
-            match memory::save_member(
-                store,
-                local_id,
-                speaker,
-                &profile.label,
-                &profile.facts,
-                now,
-            ) {
-                Ok(_) => wrote = true,
-                Err(error) => {
-                    tracing::debug!("LLM 助手：成员档案写入失败 ({:?})", error.kind());
-                    failed = true;
-                }
-            }
-        }
-    }
-
-    // Nothing worth keeping is a success: retrying would spend a relay call to
-    // learn the same nothing.
-    wrote || !failed
 }
 
 /// One turn as a relay sees it. Text plus at most one attachment, because the
@@ -1433,69 +1114,6 @@ impl std::fmt::Debug for Image {
             .field("media_type", &self.media_type)
             .field("bytes", &(self.base64.len() * 3 / 4))
             .finish()
-    }
-}
-
-#[cfg(test)]
-mod window_summary_stats_tests {
-    use super::memory::Scope;
-    use super::prompt;
-    use super::window_summary_stats;
-
-    #[test]
-    fn stats_increment_on_injected_ok_and_fail_and_skipped() {
-        window_summary_stats::reset_for_tests();
-        window_summary_stats::record_ok();
-        window_summary_stats::record_ok();
-        window_summary_stats::record_fail("timeout");
-        window_summary_stats::record_fail("empty_or_rejected");
-        window_summary_stats::record_fail("empty_or_rejected");
-        window_summary_stats::maybe_count_skip(true, Scope::Group(7), true);
-        window_summary_stats::maybe_count_skip(true, Scope::Group(7), false);
-        window_summary_stats::maybe_count_skip(false, Scope::Group(7), true);
-        window_summary_stats::maybe_count_skip(true, Scope::Direct, true);
-        let view = window_summary_stats::view();
-        assert_eq!(view["ok"], 2);
-        assert_eq!(view["fail"], 3);
-        assert_eq!(view["skipped"], 1);
-        assert_eq!(view["by_reason"]["timeout"], 1);
-        assert_eq!(view["by_reason"]["empty_or_rejected"], 2);
-        assert_eq!(view["by_reason"]["no_route"], 0);
-        assert_eq!(view["by_reason"]["store"], 0);
-        assert_eq!(view["by_reason"]["relay"], 0);
-        assert!(view["since_boot_unix"].as_u64().unwrap() > 0);
-        let obj = view.as_object().unwrap();
-        for key in ["ok", "fail", "skipped", "by_reason", "since_boot_unix"] {
-            assert!(obj.contains_key(key), "missing {key}");
-        }
-        assert_eq!(obj.len(), 5);
-        let text = view.to_string();
-        assert!(!text.contains("openid"));
-        assert!(!text.contains("api_key"));
-        assert!(!text.contains("这段群聊摘要"));
-    }
-
-    #[test]
-    fn window_summary_prompt_unchanged_for_soak() {
-        // D4: no soak rewrite. Snapshot the landed pack-memory prompt.
-        let messages = prompt::window_summary(&[("在播吗".into(), "在播".into())]);
-        let joined: String = messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(joined.contains("≤200字"), "keep short ZH budget");
-        assert!(joined.contains("不要发明细节"), "keep no-invention");
-        assert!(joined.contains("Memory ring"), "keep Memory plane");
-        assert!(!joined.to_lowercase().contains("roomlog"));
-        // Prompt may forbid mentioning openid; it must not ask to emit one.
-        assert!(!joined.contains("输出openid") && !joined.contains("填写openid"));
-        assert!(
-            !joined.contains('{'),
-            "no forced JSON shape in window_summary"
-        );
-        assert_eq!(messages[0].role, super::Role::System);
-        assert_eq!(messages[0].content, "你是群聊记忆浓缩助手。");
     }
 }
 

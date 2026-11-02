@@ -99,9 +99,14 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     ],
     emoji: { id: 'openmoji', label: 'OpenMoji（标题符号）', size: 1_475_052, installed: true, active: true, installed_bytes: 1_475_052 },
   });
-  // LLM fixture: a populated panel for screenshot/browser checks. The mock has
-  // no /api/notify/llm/* routes, but the panel reads from GET /api/notify, so
-  // this is enough to render providers, personas, search and decide.
+  // Populated panel and memory actions for compiled browser checks.
+  let memoryFacts = [
+    { id: '1111111111111111', local_id: 1, group: '示例群 001', text: '周五约好一起看联动，提前十分钟在群里提醒。', at: now() - 600, importance: 4, expires_at: now() + 86400 * 7 },
+    { id: '2222222222222222', local_id: 2, group: '示例群 002', text: '周末的观战活动结束后，大家会留下来聊一会儿。', at: now() - 3600, importance: 3, expires_at: 0 },
+  ];
+  let memberNotes = [
+    { key: 'ab'.repeat(32), local_id: 1, group: '示例群 001', label: '阿茶', facts: '喜欢喝茶，经常参加群里的联动观战。', at: now() - 900 },
+  ];
   const llmPersonas = () => ({
     revision: 3,
     default_id: 'persona-1',
@@ -139,8 +144,8 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       api_key_set: true,
       models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts: [] }],
     }],
-    memory: [],
-    members: [],
+    memory: memoryFacts,
+    members: memberNotes,
     stickers: [],
     selection: llmConfig().model,
     personas: llmPersonas(),
@@ -152,8 +157,8 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       available: true,
       now: now(),
       groups: [
-        { local_id: 1, label: '示例群 001', messages: 120, replies: 9, continues: 3, judged: 14, judged_passed: 4, replies_per_100: 7.5, continue_share: 0.33, judge_pass_rate: 0.29 },
-        { local_id: 2, label: '示例群 002', messages: 36, replies: 2, judged: 3, judged_passed: 1, replies_per_100: 5.6, judge_pass_rate: 0.33 },
+        { local_id: 1, label: '示例群 001', messages: 120, replies: 9, continues: 3, judged: 14, judged_passed: 4, replies_per_100: 7.5, continue_share: 0.33, judge_pass_rate: 0.29, memory: { at: now() - 600, outcome: 'ok', episodes: 1, members: 1, pending: 6 } },
+        { local_id: 2, label: '示例群 002', messages: 36, replies: 2, judged: 3, judged_passed: 1, replies_per_100: 5.6, judge_pass_rate: 0.33, memory: { at: now() - 3600, outcome: 'failed', episodes: 0, members: 0, pending: 8 } },
       ],
       decisions: [
         { local_id: 1, label: '示例群 001', at: now() - 90, trigger: 'mention', outcome: 'sent', outcome_label: '已发送', reason: 'sent', reason_zh: '已发送', layer: 'reply' },
@@ -275,7 +280,22 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       return true;
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
-    route(method, path, body = {}) {
+    route(method, path, body = {}, query = new URLSearchParams()) {
+      if (method === 'DELETE' && ['/api/notify/llm/memory', '/api/notify/llm/members'].includes(path)) {
+        const localId = query.has('local_id') ? Number(query.get('local_id')) : null;
+        if (path.endsWith('/members')) {
+          memberNotes = memberNotes.filter(row => row.local_id !== localId || row.key !== query.get('key'));
+        } else if (query.get('all') === 'true') {
+          memoryFacts = memoryFacts.filter(row => localId !== null && row.local_id !== localId);
+          memberNotes = memberNotes.filter(row => localId !== null && row.local_id !== localId);
+        } else if (query.has('id')) {
+          memoryFacts = memoryFacts.filter(row => row.local_id !== localId || row.id !== query.get('id'));
+        } else {
+          memoryFacts = memoryFacts.filter(row => localId !== null && row.local_id !== localId);
+        }
+        revision++;
+        return [200, { success: true, data: { revision } }];
+      }
       if (path === '/api/notify/status' && method === 'GET') {
         const push = activePush();
         return [200, { success: true, data: { ...(ny() ? nyStatus() : status()), ...(push ? { active_push: push } : {}), ...watchStatus() } }];

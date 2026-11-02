@@ -300,7 +300,7 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(openid, now, line, participation::Signal::Addressed);
+            .entry_from(openid, now, line, participation::Signal::Addressed, author);
         if self.entry_stops(entry) {
             return;
         }
@@ -1123,7 +1123,7 @@ impl Worker {
                 .participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(openid, now, line, participation::Signal::Addressed);
+                .entry_from(openid, now, line, participation::Signal::Addressed, author);
             if self.entry_stops(entry) {
                 return;
             }
@@ -1155,7 +1155,7 @@ impl Worker {
             self.participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .entry(openid, now, line, participation::Signal::Skip);
+                .entry_from(openid, now, line, participation::Signal::Skip, author);
             return;
         };
         let scope = super::super::llm::memory::Scope::Group(local_id);
@@ -1220,7 +1220,7 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(openid, now, line, signal);
+            .entry_from(openid, now, line, signal, author);
         if self.entry_stops(entry) {
             return;
         }

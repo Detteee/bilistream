@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryGroups, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -1135,32 +1135,16 @@ function readToolsForm() {
 function readMemoryKnobsForm() {
   const els = elements();
   return {
+    room_lines: els.memoryRoomLines?.value,
+    room_chars: els.memoryRoomChars?.value,
+    idle_secs: els.memoryIdleSecs?.value,
     short_turns: els.memoryShortTurns?.value,
     short_chars: els.memoryShortChars?.value,
-    idle_secs: els.memoryIdleSecs?.value,
     importance_default: els.memoryImportance?.value,
     fresh_half_days: els.memoryFreshHalfDays?.value,
     episodes_per_group: els.memoryEpisodesPerGroup?.value,
     episodes_total: els.memoryEpisodesTotal?.value,
-    window_summary: {
-      enabled: els.memoryWindowSummary?.checked === true,
-      summary_provider_id: els.memorySummaryProvider?.value ?? '',
-    },
-    extract: {
-      enabled: els.memoryExtract?.checked === true,
-      every_k: els.memoryExtractEveryK?.value,
-      max_facts: els.memoryExtractMaxFacts?.value,
-    },
   };
-}
-
-function syncMemoryKnobDisabled() {
-  const els = elements();
-  const summaryOn = els.memoryWindowSummary?.checked === true;
-  const extractOn = els.memoryExtract?.checked === true;
-  if (els.memorySummaryProvider) els.memorySummaryProvider.disabled = state.busy || !state.view?.ready || !summaryOn;
-  if (els.memoryExtractEveryK) els.memoryExtractEveryK.disabled = state.busy || !state.view?.ready || !extractOn;
-  if (els.memoryExtractMaxFacts) els.memoryExtractMaxFacts.disabled = state.busy || !state.view?.ready || !extractOn;
 }
 
 function readDecideForm() {
@@ -1443,19 +1427,17 @@ async function unmuteGroup(localId) {
   }
 }
 
-async function deleteMemory(localId) {
+async function deleteMemory(localId, id) {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
   hideError(els.memoryError);
-  if (localId === null || localId === undefined) {
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function'
-      && !window.confirm('清空所有群的情景记忆？此操作不可撤销。')) return;
-  }
+  if (!id && typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm(localId == null ? '清空所有群的长期记忆？群里的事和群友备注都会删除。' : '清空这个群的长期记忆？群里的事和群友备注都会删除。')) return;
   state.busy = true;
   setBusy(true);
   try {
-    await deleteJson(memoryDeletePath(localId));
-    showNotification(localId === null || localId === undefined ? '已清空情景记忆' : '已删除本群的情景记忆', 'success');
+    await deleteJson(id ? memoryDeletePath(localId, id) : memoryClearPath(localId));
+    showNotification(id ? '已删除这条记忆' : '已清空长期记忆', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
@@ -1468,7 +1450,7 @@ function memberDeleteErrorMessage(error) {
   const data = error?.body?.data || {};
   if (data.code === 'invalid_field') {
     return data.field === 'key'
-      ? '这条成员档案的标识已失效，请点「重新读取」后再试。'
+      ? '这份群友备注的标识已失效，请点「重新读取」后再试。'
       : '这个群的编号无效，请点「重新读取」后再试。';
   }
   return errorMessage(error);
@@ -1477,19 +1459,19 @@ function memberDeleteErrorMessage(error) {
 async function deleteMember(localId, key, label) {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
-  hideError(els.memberError);
+  hideError(els.memoryError);
   state.busy = true;
   setBusy(true);
   try {
     const result = await deleteJson(memberDeletePath(localId, key));
     const revision = intOr(result?.data?.revision, null);
     if (revision !== null) state.view.revision = revision;
-    showNotification(`已删除「${label || '群友'}」的成员档案`, 'success');
+    showNotification(`已删除「${label || '群友'}」的群友备注`, 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
     setBusy(false);
-    showError(els.memberError, memberDeleteErrorMessage(error));
+    showError(els.memoryError, memberDeleteErrorMessage(error));
   }
 }
 
@@ -1920,9 +1902,10 @@ function wire() {
     markDirty();
   });
   const memoryKnobChanged = () => {
-    syncMemoryKnobDisabled();
     markDirty();
   };
+  els.memoryRoomLines?.addEventListener('input', memoryKnobChanged);
+  els.memoryRoomChars?.addEventListener('input', memoryKnobChanged);
   els.memoryShortTurns?.addEventListener('input', memoryKnobChanged);
   els.memoryShortChars?.addEventListener('input', memoryKnobChanged);
   els.memoryIdleSecs?.addEventListener('input', memoryKnobChanged);
@@ -1930,11 +1913,6 @@ function wire() {
   els.memoryFreshHalfDays?.addEventListener('input', memoryKnobChanged);
   els.memoryEpisodesPerGroup?.addEventListener('input', memoryKnobChanged);
   els.memoryEpisodesTotal?.addEventListener('input', memoryKnobChanged);
-  els.memoryWindowSummary?.addEventListener('change', memoryKnobChanged);
-  els.memorySummaryProvider?.addEventListener('input', memoryKnobChanged);
-  els.memoryExtract?.addEventListener('change', memoryKnobChanged);
-  els.memoryExtractEveryK?.addEventListener('input', memoryKnobChanged);
-  els.memoryExtractMaxFacts?.addEventListener('input', memoryKnobChanged);
   els.knowledgeFile?.addEventListener('change', () => {
     hideError(els.knowledgeError);
     const file = els.knowledgeFile?.files?.[0];
@@ -1963,7 +1941,18 @@ function wire() {
   els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
   els.providerAdd?.addEventListener('click', beginProviderAdd);
-  els.memoryClear?.addEventListener('click', () => deleteMemory(null));
+  const filterMemory = () => {
+    state.memoryFilters = {
+      group: els.memoryFilterGroup?.value || '',
+      kind: els.memoryFilterKind?.value || 'all',
+      query: els.memorySearch?.value || '',
+    };
+    screen.renderMemoryInto(document, elements(), state.view, state.busy || !state.view?.ready);
+  };
+  els.memoryFilterGroup?.addEventListener('change', filterMemory);
+  els.memoryFilterKind?.addEventListener('change', filterMemory);
+  els.memorySearch?.addEventListener('input', filterMemory);
+  els.memoryClear?.addEventListener('click', () => deleteMemory(state.memoryFilters?.group ? Number(state.memoryFilters.group) : null));
   els.stickerFile?.addEventListener('change', () => {
     const file = els.stickerFile.files?.[0];
     if (!file) return;

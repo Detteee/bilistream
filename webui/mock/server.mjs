@@ -223,6 +223,11 @@ export function createMockServer() {
       if (req.method === 'POST' || req.method === 'DELETE') {
         let text = ''; for await (const chunk of req) text += chunk;
         const patch = JSON.parse(text || '{}');
+        const notifyAction = notify.route(req.method, path, patch, new URL(req.url, 'http://localhost').searchParams);
+        if (notifyAction) {
+          writes.push({ path, method: req.method, query: Object.fromEntries(new URL(req.url, 'http://localhost').searchParams), patch });
+          return send(notifyAction[1], notifyAction[0]);
+        }
         if (path === '/api/login') {
           if (panelPassword && patch.password !== panelPassword) return send({ success: false, message: '密码错误' }, 403);
           res.setHeader('Set-Cookie', `mock_panel=${panelGeneration}; HttpOnly; SameSite=Strict; Path=/`);

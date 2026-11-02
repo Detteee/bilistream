@@ -420,6 +420,7 @@ impl Worker {
         // that the render has had a tick or two to finish.
         self.flush_comments(now).await;
         self.deliver_live(now).await;
+        self.maybe_consolidate(now);
         self.publish(now, &digest);
         if self.dirty && now.saturating_sub(self.saved_at) >= STATE_SAVE_SECS {
             self.save_state(now);

@@ -5091,108 +5091,45 @@ html.light-theme .analytics {
   gap: var(--sp-3);
   margin-top: var(--sp-3);
 }
-.notify-settings .notify-llm-memory-group {
+.notify-settings .notify-llm-memory-row {
   min-width: 0;
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3);
   border: 1px solid var(--line);
   border-left: 3px solid var(--brand);
   border-radius: var(--r-md);
   background: var(--surface-1);
 }
-.notify-settings .notify-llm-memory-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+.notify-settings .notify-llm-memory-row[data-kind="member"] {
+  border-left-color: var(--teal);
+}
+.notify-settings .notify-llm-memory-row-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: baseline;
   gap: var(--sp-2);
+}
+.notify-settings .notify-llm-memory-kind {
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
 }
 .notify-settings .notify-llm-memory-title {
+  min-width: 0;
   font-weight: 600;
   overflow-wrap: anywhere;
-}
-.notify-settings .notify-llm-memory-clear-group {
-  margin-left: auto;
-}
-.notify-settings .notify-llm-memory-list {
-  display: grid;
-  gap: var(--sp-1);
-  margin: var(--sp-2) 0 0;
-  padding: 0;
-  list-style: none;
-}
-.notify-settings .notify-llm-memory-item {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  padding-top: var(--sp-1);
-  border-top: 1px dashed var(--line);
-  font-size: var(--fs-xs);
 }
 .notify-settings .notify-llm-memory-text {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.notify-settings .notify-llm-memory-time {
-  flex: 0 0 auto;
-  color: var(--text-mute);
-}
-
-.notify-settings .notify-llm-member-groups {
-  display: grid;
-  gap: var(--sp-3);
-  margin-top: var(--sp-3);
-}
-.notify-settings .notify-llm-member-group {
-  min-width: 0;
-  padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--brand);
-  border-radius: var(--r-md);
-  background: var(--surface-1);
-}
-.notify-settings .notify-llm-member-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-}
-.notify-settings .notify-llm-member-group-title {
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.notify-settings .notify-llm-member-list {
-  display: grid;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
-}
-.notify-settings .notify-llm-member-row {
-  min-width: 0;
-  padding-top: var(--sp-2);
-  border-top: 1px dashed var(--line);
-}
-.notify-settings .notify-llm-member-meta {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-}
-.notify-settings .notify-llm-member-label {
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.notify-settings .notify-llm-member-time {
-  flex: 0 0 auto;
-  color: var(--text-mute);
-  font-size: var(--fs-xs);
-}
-.notify-settings .notify-llm-member-delete {
-  margin-left: auto;
-}
-.notify-settings .notify-llm-member-facts {
-  margin: var(--sp-1) 0 0;
-  font-size: var(--fs-xs);
+  margin: var(--sp-2) 0;
+  font-size: var(--fs-sm);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-memory-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  color: var(--muted);
+  font-size: var(--fs-xs);
 }
 
 /* 表情包图库：缩略图按名字分组；固定方块 + cover，避免不同尺寸把网格撑开。 */
@@ -7292,95 +7229,45 @@ html.light-theme .analytics {
   color: var(--muted);
 }
 
-.notify-settings .notify-llm-memory-layers {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-2);
-  margin: var(--sp-2) 0 var(--sp-3);
-  padding: var(--sp-2);
-  list-style: none;
-  border: 1px solid var(--line);
-  border-radius: var(--radius, 8px);
-  background: var(--surface-2, var(--panel, transparent));
-}
-
-.notify-settings .notify-llm-memory-layer {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  min-width: 0;
-}
-
-.notify-settings .notify-llm-memory-layer-index {
-  flex: 0 0 auto;
-  color: var(--notify-llm-memory-layer-mark);
-  font-size: var(--fs-xs);
-  font-weight: 700;
-}
-
-.notify-settings .notify-llm-memory-layer-label {
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
 .notify-settings .notify-llm-memory-knobs {
   display: grid;
-  gap: var(--sp-2);
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--sp-3);
 }
-
-.notify-settings .notify-llm-memory-extract-knobs {
+.notify-settings .notify-llm-memory-filters {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-2);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
 }
-
-.notify-settings .notify-llm-memory-episode-knobs {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-2);
+.notify-settings .notify-llm-memory-status {
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-2);
+  border-radius: var(--r-md);
 }
-
-@media (max-width: 720px) {
-  .notify-settings .notify-llm-memory-layers,
-  .notify-settings .notify-llm-memory-extract-knobs,
-  .notify-settings .notify-llm-memory-episode-knobs {
-    grid-template-columns: 1fr;
-  }
+.notify-settings .notify-llm-memory-status p {
+  margin: var(--sp-1) 0;
 }
-
-/* Window-summary soak counters (D3 light; near memory knobs). */
-.notify-settings .notify-llm-memory-summary-soak {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-1) var(--sp-2);
-  margin: 0;
-  padding: var(--sp-1) 0;
-  color: var(--muted);
+.notify-settings .notify-llm-memory-advanced {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+.notify-settings .notify-llm-memory-advanced > summary {
+  color: var(--text-dim);
   font-size: var(--fs-sm);
+  cursor: pointer;
 }
-
-.notify-settings .notify-llm-memory-summary-soak-prefix {
-  font-weight: 650;
-  color: var(--text-dim, var(--muted));
+.notify-settings .notify-llm-memory-advanced[open] > summary {
+  margin-bottom: var(--sp-3);
 }
-
-.notify-settings .notify-llm-memory-summary-soak .cluster-badge {
-  font-size: var(--fs-xs);
-  font-weight: 650;
-}
-
-.notify-settings .notify-llm-memory-summary-soak-since {
-  flex: 1 1 100%;
-  margin: 0;
-  font-size: var(--fs-xs);
-  color: var(--muted);
-}
-
-.notify-settings #notify-llm-memory-window-summary-help {
-  display: block;
-  margin: calc(var(--sp-1) * -0.25) 0 var(--sp-1);
+@media (max-width: 560px) {
+  .notify-settings .notify-llm-memory-filters {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .notify-settings .notify-llm-memory-search-field {
+    grid-column: 1 / -1;
+  }
 }
 
 /* Knowledge-plane kb_search tool toggle (P1-a+b light; near knowledge knobs). */

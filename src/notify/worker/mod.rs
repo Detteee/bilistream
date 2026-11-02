@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, Notify};
 mod budget;
 mod caption;
 mod commands_io;
+mod consolidation;
 mod deliver;
 mod events;
 pub(crate) mod participation;

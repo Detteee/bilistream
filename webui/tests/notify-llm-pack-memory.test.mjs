@@ -6,8 +6,6 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
 const {
   LLM_MEMORY_DEFAULTS,
-  LLM_MEMORY_LAYER_LABELS,
-  LLM_MEMORY_LAYER_ORDER,
   LLM_PACKS_IMPORT_PATH,
   defaultPackSelection,
   knowledgeProvenanceLabel,
@@ -16,8 +14,6 @@ const {
   llmView,
   memoryKnobsMatches,
   memoryKnobsPatch,
-  memoryLayerLabelsSafe,
-  memoryLayersLegend,
   normalizeKnowledgeDoc,
   normalizeMemoryKnobs,
   normalizePack,
@@ -121,15 +117,14 @@ test('memory knobs defaults and clamp', () => {
   assert.equal(knobs.short_turns, 6);
   assert.equal(knobs.short_chars, 4096);
   assert.equal(knobs.idle_secs, 1800);
+  assert.equal(knobs.room_lines, 16);
+  assert.equal(knobs.room_chars, 2400);
+  assert.equal(knobs.window_summary, undefined);
+  assert.equal(knobs.extract, undefined);
   assert.equal(knobs.importance_default, 3);
   assert.equal(knobs.fresh_half_days, 14);
   assert.equal(knobs.episodes_per_group, 40);
   assert.equal(knobs.episodes_total, 200);
-  assert.equal(knobs.window_summary.enabled, false);
-  assert.equal(knobs.window_summary.summary_provider_id, '');
-  assert.equal(knobs.extract.enabled, false);
-  assert.equal(knobs.extract.every_k, 10);
-  assert.equal(knobs.extract.max_facts, 3);
   assert.deepEqual(LLM_MEMORY_DEFAULTS.short_turns, 6);
 
   const clamped = normalizeMemoryKnobs({
@@ -150,36 +145,11 @@ test('memory knobs defaults and clamp', () => {
   assert.equal(clamped.fresh_half_days, 1);
   assert.equal(clamped.episodes_per_group, 200);
   assert.equal(clamped.episodes_total, 1);
-  assert.equal(clamped.window_summary.enabled, true);
-  assert.equal(clamped.window_summary.summary_provider_id.length, 16);
-  assert.equal(clamped.window_summary.timeout_secs, 30);
-  assert.equal(clamped.extract.every_k, 3);
-  assert.equal(clamped.extract.max_facts, 8);
+  assert.equal(clamped.window_summary, undefined);
+  assert.equal(clamped.extract, undefined);
 });
 
-test('memory layer labels never call RoomLog the short ring', () => {
-  assert.deepEqual(LLM_MEMORY_LAYER_ORDER, ['short_ring', 'episode', 'profile']);
-  assert.match(LLM_MEMORY_LAYER_LABELS.short_ring, /Memory ring/);
-  assert.doesNotMatch(LLM_MEMORY_LAYER_LABELS.short_ring, /RoomLog/);
-  const safe = memoryLayerLabelsSafe({
-    short_ring: '短轮次（RoomLog）',
-    episode: 'Episode',
-    profile: 'Profile',
-    note: 'bad',
-  });
-  assert.match(safe.short_ring, /Memory ring|短对话环/);
-  assert.doesNotMatch(safe.short_ring, /RoomLog/);
-  const ok = memoryLayersLegend({
-    short_ring: '短轮 Memory ring',
-    episode: 'Episode',
-    profile: 'Profile',
-    note: '社交 RoomLog 不是短轮次',
-  });
-  assert.equal(ok.short_ring, '短轮 Memory ring');
-  assert.match(ok.note, /RoomLog 不是短轮次/);
-});
-
-test('llmView reads packs + memory_knobs + memory_layers', () => {
+test('llmView reads packs and real memory knobs while ignoring old writer metadata', () => {
   const view = llmView({
     revision: 3,
     config: { llm: { enabled: true, memory: { short_turns: 8 } } },
@@ -208,8 +178,6 @@ test('llmView reads packs + memory_knobs + memory_layers', () => {
   assert.equal(view.packsErrors, 0);
   assert.equal(view.memoryKnobs.short_turns, 8);
   assert.equal(view.memoryKnobs.short_chars, 2048);
-  assert.match(view.memoryLayers.short_ring, /Memory ring/);
-  assert.doesNotMatch(view.memoryLayers.short_ring, /^RoomLog$/i);
   assert.equal(view.knowledge[0].source_pack, 'vspo');
   assert.equal(knowledgeProvenanceLabel(view.knowledge[0]), '包:vspo / 1');
 });
@@ -242,9 +210,6 @@ test('llmPatch includes memory only when provided; matches sanitized saved', () 
   assert.equal(withMem.memory.fresh_half_days, 7);
   assert.equal(withMem.memory.episodes_per_group, 25);
   assert.equal(withMem.memory.episodes_total, 120);
-  assert.equal(withMem.memory.window_summary.enabled, true);
-  assert.equal(withMem.memory.window_summary.summary_provider_id, 'cheap');
-  assert.equal(withMem.memory.extract.enabled, false);
 
   assert.equal(
     llmPatchMatches(withMem, {
@@ -314,7 +279,7 @@ test('episode importance/decay fields are sent in memory patch (not fallback-onl
   assert.notEqual(patch.memory.importance_default, fallback.importance_default);
 });
 
-test('记忆层 HTML exposes importance/decay and episode caps', async () => {
+test('memory HTML exposes importance/decay and episode caps', async () => {
   const { readFile } = await import('node:fs/promises');
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   for (const id of [
@@ -326,5 +291,5 @@ test('记忆层 HTML exposes importance/decay and episode caps', async () => {
     assert.match(html, new RegExp(`id="${id}"`));
   }
   assert.match(html, /默认重要度/);
-  assert.match(html, /半衰期/);
+  assert.match(html, /新鲜度减半/);
 });

@@ -114,6 +114,13 @@ pub(crate) fn participation_view(
             "continues": m.continues,
             "judged": m.judged,
             "judged_passed": m.judged_passed,
+            "memory_status": {
+                "at": group.memory_status.at,
+                "outcome": group.memory_status.outcome,
+                "episodes": group.memory_status.counts.episodes,
+                "members": group.memory_status.counts.members,
+                "pending": group.memory_status.pending,
+            },
             "replies_per_100": if m.messages == 0 { 0.0 } else { m.replies as f64 * 100.0 / m.messages as f64 },
             "continue_share": if m.replies == 0 { 0.0 } else { m.continues as f64 / m.replies as f64 },
             "judge_pass_rate": if m.judged == 0 { 0.0 } else { m.judged_passed as f64 / m.judged as f64 },
@@ -543,6 +550,7 @@ pub(super) fn memory_view(
             .iter()
             .map(|episode| json!({
                 "local_id": episode.local_id,
+                "id": memory::episode_id(episode),
                 "group": names.get(&episode.local_id).cloned().unwrap_or_default(),
                 "text": episode.text,
                 "at": episode.at,
@@ -603,9 +611,14 @@ pub(crate) async fn delete_llm_member(
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match memory::delete_member(&store, query.local_id, &query.key) {
-        Ok(revision) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
-        Err(error) => reply(io_status(&error), None, error.to_string()),
+    match tokio::task::spawn_blocking(move || {
+        memory::delete_member(&store, query.local_id, &query.key)
+    })
+    .await
+    {
+        Ok(Ok(revision)) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
+        Ok(Err(error)) => reply(io_status(&error), None, error.to_string()),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "记忆删除未完成"),
     }
 }
 
@@ -1817,6 +1830,10 @@ pub(crate) struct MemoryQuery {
     /// Which group's episodes to drop. Absent clears every group.
     #[serde(default)]
     local_id: Option<u32>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    all: bool,
 }
 
 fn load_config(
@@ -1855,13 +1872,36 @@ pub(crate) async fn delete_llm_memory(
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
     }
+    if query.id.as_ref().is_some_and(|id| {
+        query.all
+            || query.local_id.is_none()
+            || id.len() != 16
+            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            None,
+            "这条记忆的标识无效，请重新读取后再试",
+        );
+    }
     let store = match crate::storage::global() {
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match apply_memory_delete(&store, query.local_id) {
-        Ok(revision) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
-        Err(error) => reply(io_status(&error), None, error.to_string()),
+    let result = tokio::task::spawn_blocking(move || {
+        if query.all {
+            memory::clear_long_memory(&store, query.local_id)
+        } else if let (Some(local_id), Some(id)) = (query.local_id, query.id) {
+            memory::delete_episode(&store, local_id, &id)
+        } else {
+            apply_memory_delete(&store, query.local_id)
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(revision)) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
+        Ok(Err(error)) => reply(io_status(&error), None, error.to_string()),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "记忆删除未完成"),
     }
 }
 

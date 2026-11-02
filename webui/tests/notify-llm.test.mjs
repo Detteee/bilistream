@@ -89,8 +89,7 @@ const IDS = [
   'notify-llm-config-dirty', 'notify-llm-config-result', 'notify-llm-config-error',
   'notify-llm-save-config', 'notify-llm-memory-groups', 'notify-llm-memory-count',
   'notify-llm-memory-empty', 'notify-llm-memory-clear', 'notify-llm-memory-error',
-  'notify-llm-member-groups', 'notify-llm-member-count', 'notify-llm-member-empty',
-  'notify-llm-member-error',
+  'notify-llm-memory-filter-group', 'notify-llm-memory-filter-kind', 'notify-llm-memory-search', 'notify-llm-memory-status',
   'notify-llm-persona-default', 'notify-llm-persona-list', 'notify-llm-persona-count',
   'notify-llm-persona-empty', 'notify-llm-persona-editor-title', 'notify-llm-persona-name',
   'notify-llm-persona-content', 'notify-llm-persona-save', 'notify-llm-persona-cancel',
@@ -805,72 +804,47 @@ test('接话状态渲染静音、指标与最近的决策', () => {
   assert.deepEqual(cols.map(col => col.dataset.layer), ['hard', 'wake', 'rate', 'jev', 'reply']);
 });
 
-test('情景记忆按 local_id 分组，删除路径带 local_id', () => {
+test('long memories share one chronological list and retain group deletion paths', () => {
   const memory = [
     { local_id: 2, group: 'B 群', text: '旧', at: 10, importance: 5, expires_at: 900 },
     { local_id: 2, group: 'B 群', text: '新', at: 30 },
     { local_id: 1, group: '', text: 'A', at: 20, importance: 1 },
   ];
-  const groups = memoryGroups(memory);
-  assert.deepEqual(groups.map(group => group.local_id), [2, 1]);
-  assert.deepEqual(groups[0].items.map(item => item.text), ['新', '旧']);
-  assert.equal(groups[1].label, '群 1');
+  assert.equal(memoryGroups(memory)[1].label, '群 1');
   assert.equal(memoryDeletePath(123), '/api/notify/llm/memory?local_id=123');
-  assert.equal(memoryDeletePath(null), '/api/notify/llm/memory');
-
   const { els } = render(notifyData({ memory }));
-  const cards = findByClass(els.memoryGroups, 'notify-llm-memory-group');
-  assert.equal(cards.length, 2);
-  assert.equal(cards[0].getAttribute('data-local-id'), '2');
-
-  // 重要度和过期时间来自 API；旧记录没有这两个字段时按 3 分、不过期显示。
-  const marks = findByClass(cards[0], 'notify-llm-memory-importance');
-  assert.deepEqual(marks.map(node => node.textContent), ['★3', '★5']);
-  const times = findByClass(cards[0], 'notify-llm-memory-time');
-  assert.match(times[0].textContent, /^[0-9-]+ [0-9:]+$/);
-  assert.match(times[1].textContent, /到期$/);
-  assert.deepEqual(
-    findByClass(cards[1], 'notify-llm-memory-importance').map(node => node.textContent),
-    ['★1'],
-  );
+  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-row');
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map(row => findByClass(row, 'notify-llm-memory-text')[0].textContent), ['新', 'A', '旧']);
+  assert.match(rows[0].textContent, /重要度 3\/5/);
+  assert.match(rows[2].textContent, /到期/);
 });
 
-test('成员档案按群分组，组内按时间倒序，两群四条都渲染', () => {
+test('member notes join the same memory list without exposing row keys', () => {
   const profiles = [
-    member({ local_id: 1, group: '甲群', label: '老甲', facts: '旧档案', at: 30 }),
-    member({ local_id: 2, group: '乙群', label: '小乙', facts: '乙的档案', at: 40 }),
+    member({ local_id: 1, group: '甲群', label: '老甲', facts: '旧备注', at: 30 }),
+    member({ local_id: 2, group: '乙群', label: '小乙', facts: '乙的备注', at: 40 }),
     member({ local_id: 1, group: '甲群', label: '新甲', facts: '第一行\n第二行', at: 50 }),
-    member({ local_id: 2, group: '乙群', label: '阿乙', facts: '乙的旧档案', at: 20 }),
   ];
-  const groups = memberGroups(profiles);
-  assert.deepEqual(groups.map(group => group.local_id), [1, 2]);
-  assert.deepEqual(groups[0].items.map(item => item.label), ['新甲', '老甲']);
-  assert.deepEqual(groups[1].items.map(item => item.label), ['小乙', '阿乙']);
-  assert.equal(groups[0].label, '甲群');
-
-  const { els } = render(notifyData({ profiles }));
-  const cards = findByClass(els.memberGroups, 'notify-llm-member-group');
-  assert.equal(cards.length, 2);
-  assert.deepEqual(cards.map(card => card.getAttribute('data-local-id')), ['1', '2']);
-  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-row').length, 4);
-  assert.equal(findByClass(cards[0], 'notify-llm-member-label').map(node => node.textContent).join(','), '新甲,老甲');
-  assert.equal(findByClass(cards[0], 'notify-llm-member-facts')[0].textContent, '第一行\n第二行');
-  assert.equal(els.memberCount.textContent, '2 个群 · 4 人');
-  assert.equal(els.memberEmpty.hidden, true);
+  const { els } = render(notifyData({ profiles, memory: [{ local_id: 1, text: '一起看联动', at: 45 }] }));
+  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-row');
+  assert.equal(rows.length, 4);
+  assert.match(rows[0].textContent, /新甲/);
+  assert.match(rows[1].textContent, /一起看联动/);
+  assert.equal(findByClass(rows[0], 'notify-llm-memory-text')[0].textContent, '第一行\n第二行');
+  assert.equal(els.memoryCount.textContent, '4 条');
+  assert.equal(els.memoryEmpty.hidden, true);
+  assert.ok(!els.memoryGroups.textContent.includes(profiles[0].key));
 });
 
-test('成员档案的 group 与 label 为空时回落，空列表显示空态', () => {
+test('empty group and member labels have readable fallbacks', () => {
   const profiles = [member({ local_id: 7, group: '', label: '', facts: '记得他怕冷。', at: 5 })];
   assert.deepEqual(normalizeMemberProfiles([{ local_id: 1 }, { local_id: 2, key: 'a' }]).map(item => item.local_id), [2]);
-  assert.equal(memberGroups(profiles)[0].label, '群 7');
-
   const { els } = render(notifyData({ profiles }));
-  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-group-title')[0].textContent, '群 7');
-  assert.equal(findByClass(els.memberGroups, 'notify-llm-member-label')[0].textContent, '群友');
-
-  const empty = render(notifyData({ profiles: [] })).els;
-  assert.equal(empty.memberEmpty.hidden, false);
-  assert.equal(empty.memberCount.textContent, '0 个群 · 0 人');
+  assert.match(els.memoryGroups.textContent, /群 7 · 群友/);
+  const empty = render(notifyData()).els;
+  assert.equal(empty.memoryEmpty.hidden, false);
+  assert.equal(empty.memoryCount.textContent, '0 条');
 });
 
 test('成员档案开关随 PUT /api/notify 提交', async () => {
@@ -934,9 +908,9 @@ test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async ()
   try {
     initNotifyLlm(async () => {});
     notifyLlmUpdate(notifyData({ profiles: [member({ local_id: 3, key: 'fedcba9876543210' })] }));
-    const rows = findByClass(llmElements(doc).memberGroups, 'notify-llm-member-row');
+    const rows = findByClass(llmElements(doc).memoryGroups, 'notify-llm-memory-row');
     assert.equal(rows.length, 1);
-    const button = findByClass(rows[0], 'notify-llm-member-delete')[0];
+    const button = findByClass(rows[0], 'notify-llm-memory-delete')[0];
     assert.ok(button, '缺少单条删除按钮');
     await button.listeners.get('click')();
     assert.equal(calls.length, 1);
@@ -953,10 +927,9 @@ test('成员档案是已接线的开关，说明写清只注入本人', async ()
   const { LLM_SWITCHES } = await import('../src/js/notify-llm.js');
   const members = LLM_SWITCHES.find(item => item.key === 'members');
   assert.equal(members.pending, undefined, '后端接线完成后不该再置灰');
-  assert.equal(members.label, '成员档案');
-  assert.match(members.help, /只注入他自己那一份/);
-  assert.match(members.help, /加盐哈希/);
-  assert.match(members.help, /看不到 openid/);
+  assert.equal(members.label, '群友备注');
+  assert.match(members.help, /当前群、当前发言人/);
+  assert.match(members.help, /找过机器人/);
 });
 
 test('置顶行数与字节上限在客户端就能提示', () => {
@@ -999,14 +972,13 @@ test('页面骨架与接线：提供商区块、保存入口、名册助手列',
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   for (const id of [
     'notify-llm', 'notify-llm-provider-list', 'notify-llm-provider-add', 'notify-llm-save-config',
-    'notify-llm-members', 'notify-llm-member-groups', 'notify-llm-member-count',
-    'notify-llm-member-empty', 'notify-llm-member-error',
+    'notify-llm-memory-status', 'notify-llm-memory-filter-group', 'notify-llm-memory-filter-kind',
+    'notify-llm-memory-search', 'notify-llm-memory-error',
   ]) {
     assert.match(html, new RegExp(`id="${id}"`));
   }
   assert.match(html, /提供商/);
-  assert.match(html, /还没有成员档案/);
-  assert.match(html, /只注入当前发言人的那一份/);
+  assert.match(html, /还没有长期记忆/);
   assert.equal(html.includes('id="notify-llm-relays"'), false);
 
   const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');
@@ -1100,7 +1072,7 @@ test('群助手六页签与底部保存条：按任务分页，保存入口常�
   assert.ok(inPanel('persona', 'notify-llm-switches-persona'));
   assert.ok(inPanel('memory', 'notify-llm-switches-memory'));
   assert.ok(inPanel('memory', 'notify-llm-memory-title'));
-  assert.ok(inPanel('memory', 'notify-llm-member-title'));
+  assert.ok(inPanel('memory', 'notify-llm-memory-filter-kind'));
   assert.ok(inPanel('knowledge', 'notify-llm-switches-knowledge'));
   assert.ok(inPanel('knowledge', 'notify-llm-meme-title'));
   assert.ok(inPanel('knowledge', 'notify-llm-search-title'));
