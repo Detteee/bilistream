@@ -428,6 +428,215 @@ async fn a_quiet_room_question_reaches_jev_and_the_real_reply_path() {
 }
 
 #[tokio::test]
+async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowledge_once() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("可以把这些资料连起来聊"))]).await;
+    let judge = JudgeMock::start([]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_judge(&store, &judge);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    use crate::notify::llm::knowledge::{self, DocDraft, DocKind, Scope};
+    knowledge::create_document(
+        &store,
+        DocDraft {
+            title: "正式资料".into(),
+            filename: "资料.md".into(),
+            body: "MEMENTO 的正式知识证据在这里".into(),
+            scope: Scope::all(),
+            kind: DocKind::Document,
+        },
+    )
+    .unwrap();
+    knowledge::create_document(
+        &store,
+        DocDraft {
+            title: "群里的梗".into(),
+            filename: "梗词.md".into(),
+            body: "MEMENTO = 群内梗词证据，用来表示记住这件事\n另一个词 = 别的含义\n".into(),
+            scope: Scope::all(),
+            kind: DocKind::Glossary,
+        },
+    )
+    .unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+    worker.cfg.llm.episodic = true;
+    worker.cfg.llm.knowledge = true;
+    worker.cfg.llm.tools.meme_glossary_enabled = true;
+    worker.sample_roll = Some(0.59);
+    memory::save_episodes(
+        &store,
+        &[memory::Episode {
+            local_id: 1,
+            text: "MEMENTO 是群内记忆证据".into(),
+            at: now,
+            importance: 5,
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    {
+        let mut book = worker.participation.lock().unwrap();
+        book.entry(
+            GROUP,
+            now - 90,
+            crate::notify::llm::room::LogLine::bot(now - 90, "先前机器人回复证据", "prior-bot"),
+            participation::Signal::Skip,
+        );
+        book.entry(
+            GROUP,
+            now - 1,
+            member_line(now - 1, "刚才在讨论 MEMENTO", false, false, "prior-member"),
+            participation::Signal::Skip,
+        );
+    }
+    worker
+        .handle_gateway_event(chat(
+            "MEMENTO 的资料可以怎么用？",
+            "assembled-question",
+            now,
+        ))
+        .await;
+    assert_eq!(wait_judge(&judge, 1).await.len(), 1);
+    let event = tokio::time::timeout(Duration::from_secs(2), worker.gateway_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    worker.handle_gateway_event(event).await;
+    wait_messages(&mock, 1).await;
+    let requests = relay.seen.lock().unwrap();
+    let messages = requests[0].1["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.len(),
+        3,
+        "one stable head, one reference block and the current user line"
+    );
+    let reference = messages[1]["content"].as_str().unwrap();
+    assert_eq!(reference.matches("先前机器人回复证据").count(), 1);
+    for evidence in [
+        "【群聊记录】",
+        "群内记忆证据",
+        "群内梗词证据",
+        "正式知识证据",
+    ] {
+        assert!(reference.contains(evidence), "{evidence}: {reference}");
+    }
+}
+
+#[test]
+fn legacy_prefer_lists_and_removed_memory_fields_roundtrip_through_the_store() {
+    let (_temp, store) = store();
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    cfg.llm=serde_json::from_value(json!({"knowledge":true,"knowledge_prefer_packs":["shared"],"knowledge_prefer_docs":["direct"],"caption_prefer_packs":["captions"],"caption_prefer_docs":["direct-cap"],"extract":true,"memory":{"room_lines":20,"room_chars":3000,"window_summary":{"enabled":true},"extract":true}})).unwrap();
+    let before = crate::notify::llm::knowledge::SourcePlan::of(&cfg.llm);
+    store::save_config(&store, &cfg, revision).unwrap();
+    let (loaded, _) = store::load_config(&store).unwrap();
+    let after = crate::notify::llm::knowledge::SourcePlan::of(&loaded.llm);
+    for (doc, pack) in [
+        ("pack-doc", "shared"),
+        ("direct", ""),
+        ("pack-caption", "captions"),
+        ("direct-cap", ""),
+        ("unselected", ""),
+    ] {
+        assert_eq!(
+            before.usage(doc, pack, crate::notify::llm::knowledge::DocKind::Document),
+            after.usage(doc, pack, crate::notify::llm::knowledge::DocKind::Document)
+        );
+    }
+    assert_eq!(loaded.llm.memory.room_lines, 20);
+    assert_eq!(loaded.llm.memory.room_chars, 3000);
+    let encoded = serde_json::to_value(&loaded.llm).unwrap();
+    assert!(encoded.get("extract").is_none());
+    assert!(encoded["memory"].get("extract").is_none());
+    assert!(encoded["memory"].get("window_summary").is_none());
+}
+
+#[tokio::test]
+async fn two_hundred_busy_lines_in_ten_minutes_stay_within_jev_share_and_an_at_answers() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("@ 仍然会回答"))]).await;
+    let judge = JudgeMock::start((0..10).map(|_| {
+        (
+            200,
+            answer("{\"should_reply\":0.1,\"intent\":\"smalltalk\"}"),
+        )
+    }))
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_judge(&store, &judge);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    {
+        let mut book = worker.participation.lock().unwrap();
+        for step in 0..200 {
+            let at = now - 600 + step * 3;
+            book.entry(
+                GROUP,
+                at,
+                member_line(
+                    at,
+                    "普通闲聊里的普通一句",
+                    false,
+                    false,
+                    &format!("warm-{step}"),
+                ),
+                participation::Signal::Skip,
+            );
+        }
+    }
+    let mut calls = 0;
+    for step in 0..200 {
+        worker.sample_roll = Some(if step % 20 == 0 { 0.01 } else { 0.9 });
+        let at = now + step * 3;
+        let id = format!("dense-{step}");
+        worker
+            .handle_gateway_event(chat("普通闲聊里的普通一句", &id, at))
+            .await;
+        if step % 20 == 0 {
+            calls += 1;
+            assert_eq!(wait_judge(&judge, calls).await.len(), calls);
+            for _ in 0..400 {
+                if worker
+                    .participation
+                    .lock()
+                    .unwrap()
+                    .snapshot(at)
+                    .decisions
+                    .iter()
+                    .any(|row| row.msg_id == id && row.reason_id() == Some("judge_no"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    assert_eq!(
+        judge.requests().len(),
+        10,
+        "target 60/hour permits ten calls in this ten-minute sample"
+    );
+    assert_eq!(relay.calls(), 0);
+    assert!(mock.messages().is_empty());
+    worker
+        .handle_gateway_event(at("<@!BOTID> 还在吗", "dense-at", now + 600))
+        .await;
+    assert_eq!(
+        wait_messages(&mock, 1).await[0].1["content"],
+        "@ 仍然会回答"
+    );
+    assert_eq!(judge.requests().len(), 10, "addressed traffic bypasses Jev");
+}
+
+#[tokio::test]
 async fn spent_speaking_caps_skip_jev_while_an_at_still_answers() {
     for hourly in [false, true] {
         crate::install_crypto_provider();
@@ -2007,8 +2216,8 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
     );
 }
 
-/// 最小可用的 PNG 头：图库只嗅探格式，不解码像素。
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-synthetic";
+/// A complete one-pixel PNG; the gallery validates its decoder output.
+const PNG: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99\x3d\x1d\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
 
 #[tokio::test]
 async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
@@ -2060,6 +2269,98 @@ async fn a_sticker_marker_becomes_one_media_message_with_the_caption() {
             .ours
             .as_deref(),
         Some("今天也辛苦啦 [[sticker:开心]]")
+    );
+}
+
+#[tokio::test]
+async fn scoped_pack_keys_send_only_the_allowed_picture_and_keep_text_for_other_packs() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    mock.script([
+        (200, json!({"file_info":"SCOPED-FILE"})),
+        (200, json!({"id":"scoped-media"})),
+    ]);
+    let relay = Relay::start([
+        (200, answer("允许的图 [[sticker:allowed:general]]")),
+        (200, answer("剩下的文字 [[sticker:other:general]]")),
+    ])
+    .await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    use crate::notify::stickers::{self, Rules};
+    for id in ["allowed", "other"] {
+        stickers::create_pack(&store, id, id).unwrap();
+        stickers::add_to(&store, id, "general", "同名图片", &[], PNG).unwrap();
+    }
+    stickers::set_rules(
+        &store,
+        Rules {
+            default_packs: vec!["other".into()],
+            groups: std::collections::BTreeMap::from([
+                (1, vec!["allowed".into()]),
+                (2, vec!["other".into()]),
+            ]),
+        },
+    )
+    .unwrap();
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    worker
+        .handle_gateway_event(at("<@!BOTID> 给个回应", "scoped-first", now))
+        .await;
+    let first = wait_messages(&mock, 2).await;
+    assert_eq!(first[1].1["msg_type"], 7);
+    assert_eq!(first[1].1["content"], "允许的图");
+    wait_ours(&worker, GROUP, now).await;
+    worker
+        .handle_gateway_event(at("<@!BOTID> 再来一句", "scoped-second", now + 60))
+        .await;
+    let sent = wait_messages(&mock, 3).await;
+    assert_eq!(
+        sent.len(),
+        3,
+        "an unoffered key must not upload another image"
+    );
+    assert_eq!(sent[2].1["content"], "剩下的文字");
+    assert_ne!(sent[2].1["msg_type"], 7);
+    let requests = relay.seen.lock().unwrap();
+    let reference = requests[0].1["messages"][1]["content"].as_str().unwrap();
+    assert!(reference.contains("allowed:general") && reference.contains("适合日常聊天"));
+    assert!(!reference.contains("other:general"));
+}
+
+#[tokio::test]
+async fn a_failed_sticker_upload_keeps_the_reply_text_and_does_not_record_a_sent_sticker() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    mock.script([
+        (500, json!({"error":"upload failed"})),
+        (200, json!({"id":"text-fallback"})),
+    ]);
+    let relay = Relay::start([(200, answer("文字要保留 [[sticker:开心]]"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    crate::notify::stickers::add(&store, "开心", PNG).unwrap();
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    worker
+        .handle_gateway_event(at("<@!BOTID> 说句话", "failed-image", now))
+        .await;
+    let sent = wait_messages(&mock, 2).await;
+    assert_eq!(sent[1].1["content"], "文字要保留");
+    assert_ne!(sent[1].1["msg_type"], 7);
+    wait_ours(&worker, GROUP, now).await;
+    assert_eq!(
+        worker
+            .participation
+            .lock()
+            .unwrap()
+            .judge_snapshot(GROUP, now)
+            .ours
+            .as_deref(),
+        Some("文字要保留")
     );
 }
 

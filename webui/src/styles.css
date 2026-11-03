@@ -7440,3 +7440,55 @@ html.light-theme .analytics {
   .notify-llm-knowledge-filter-label { margin-left: 0; }
   .notify-llm-file-editor-fields { grid-template-columns: minmax(0, 1fr); }
 }
+/* Sticker packs share the notification panel's colors and narrow layout. */
+.notify-sticker-tabs, .notify-sticker-toolbar, .notify-sticker-actions,
+.notify-sticker-pagination, .notify-sticker-bulk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.notify-sticker-tabs { margin: 14px 0 16px; }
+.notify-sticker-tabs .is-active { color: var(--brand); border-color: var(--brand); background: color-mix(in srgb, var(--brand) 9%, transparent); }
+.notify-sticker-panel { min-width: 0; }
+.notify-sticker-panel label:not(.notify-sticker-check) { display: grid; gap: 6px; font-size: 12px; }
+.notify-sticker-panel input:not([type="checkbox"]), .notify-sticker-panel select,
+.notify-sticker-panel textarea { min-width: 0; max-width: 100%; }
+.notify-sticker-toolbar { margin: 12px 0; }
+.notify-sticker-toolbar > label, .notify-sticker-toolbar > input[type="search"] { flex: 1 1 160px; }
+.notify-sticker-toolbar > label select { width: 100%; }
+.notify-sticker-toolbar > input { flex: 1 1 150px; }
+.notify-sticker-editor { display: grid; gap: 12px; margin: 12px 0 18px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-1); }
+.notify-sticker-editor[hidden], .notify-sticker-panel[hidden] { display: none; }
+.notify-sticker-panel [hidden] { display: none !important; }
+.notify-sticker-editor input:not([type="checkbox"]), .notify-sticker-editor textarea { width: 100%; box-sizing: border-box; }
+.notify-sticker-check { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.notify-sticker-check input { flex: 0 0 auto; }
+.notify-sticker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; margin: 14px 0; }
+.notify-sticker-grid .notify-sticker-tile { position: relative; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; background: var(--surface-1); }
+.notify-sticker-tile:has(input:checked) { border-color: var(--brand); background: color-mix(in srgb, var(--brand) 7%, var(--surface-1)); }
+.notify-sticker-tile img { width: 100%; height: 96px; object-fit: contain; border-radius: 6px; }
+.notify-sticker-tile input { position: absolute; top: 8px; left: 8px; }
+.notify-sticker-image-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notify-sticker-tile.image-missing img { opacity: .35; }
+.notify-sticker-tile small { overflow-wrap: anywhere; }
+.notify-sticker-pagination { justify-content: center; margin: 14px 0; font-size: 12px; }
+.notify-sticker-bulk { padding: 12px 0; border-top: 1px solid var(--line); }
+.notify-sticker-bulk > span { font-size: 12px; flex: 1 1 100px; }
+.notify-sticker-bulk select { flex: 1 1 130px; }
+.notify-sticker-upload { margin: 16px 0 12px; }
+.notify-sticker-panel details { margin: 16px 0; }
+.notify-sticker-panel details summary { cursor: pointer; font-size: 12px; }
+.notify-sticker-community-list { display: grid; gap: 12px; margin: 14px 0; }
+.notify-sticker-community-card { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-1); }
+.notify-sticker-community-card > img { width: 80px; height: 80px; object-fit: contain; border-radius: 8px; }
+.notify-sticker-community-card > div { min-width: 0; }
+.notify-sticker-community-card p, #notify-sticker-info { overflow-wrap: anywhere; }
+.notify-sticker-community-card small { display: block; margin-bottom: 10px; overflow-wrap: anywhere; }
+.notify-sticker-rule-list { display: grid; gap: 8px; margin: 14px 0; }
+.notify-sticker-rule-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.notify-sticker-rule-row > label { min-width: 0; }
+.notify-sticker-rule-row .notify-sticker-actions { flex: 0 0 auto; }
+.notify-sticker-rule-row .compact-btn { min-width: 30px; }
+#notify-sticker-error { margin-top: 12px; }
+@media (max-width: 600px) {
+  .notify-sticker-toolbar > label, .notify-sticker-toolbar > input { flex-basis: 100%; width: 100%; box-sizing: border-box; }
+  .notify-sticker-bulk select { flex-basis: 100%; width: 100%; }
+  .notify-sticker-community-card { grid-template-columns: 56px minmax(0, 1fr); gap: 10px; padding: 10px; }
+  .notify-sticker-community-card > img { width: 56px; height: 56px; }
+}

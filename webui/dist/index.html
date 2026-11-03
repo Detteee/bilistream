@@ -3089,19 +3089,92 @@
                   <h3 class="subsection-title" id="notify-llm-sticker-title">
                     <span>表情包</span>
                     <span class="notify-save-mode" data-mode="instant" title="上传和删除表情包会立即提交">即时生效</span>
-                    <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个名字 · 0 张</span>
+                    <span class="cluster-badge" id="notify-llm-sticker-count" role="status">0 个包 · 0 张</span>
                   </h3>
                   <div class="notify-llm-switches" id="notify-llm-switches-persona"></div>
-                  <p class="settings-help-text"><strong>图库是你喂的本地素材</strong>，不是模型生成；只收 jpeg/png/gif/webp，单张 ≤1 MiB，最多 50 张。每张最多 4 个标签（每个 ≤8 字），模型只拿到名字和标签，想发图时在正文末尾写 <code class="notify-mono">[[sticker:名字]]</code>，也可以只写 <code class="notify-mono">[[sticker:标签]]</code>。</p>
-                  <div class="notify-llm-sticker-groups" id="notify-llm-sticker-groups"></div>
-                  <p class="settings-help-text notify-watch-empty" id="notify-llm-sticker-empty">还没有表情包。</p>
-                  <div class="notify-llm-sticker-upload" id="notify-llm-sticker-upload">
-                    <input type="text" id="notify-llm-sticker-name" maxlength="12" placeholder="名字，≤12 字" autocomplete="off" spellcheck="false" aria-label="表情包名字">
-                    <input type="text" id="notify-llm-sticker-tags" placeholder="标签，用逗号分隔（≤4 个）" autocomplete="off" spellcheck="false" aria-label="表情包标签，最多 4 个">
-                    <input type="file" id="notify-llm-sticker-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情包图片">
-                    <button type="button" class="btn-ghost compact-btn" id="notify-llm-sticker-add">上传</button>
+                  <p class="settings-help-text">按分类整理表情，从资源广场安装，或导入自己的 ZIP。聊天使用哪些包由「使用规则」决定。</p>
+                  <div class="notify-sticker-tabs" role="group" aria-label="表情图库管理">
+                    <button type="button" class="btn-ghost compact-btn is-active" data-sticker-tab="library" aria-pressed="true">图库</button>
+                    <button type="button" class="btn-ghost compact-btn" data-sticker-tab="market" aria-pressed="false">资源广场</button>
+                    <button type="button" class="btn-ghost compact-btn" data-sticker-tab="rules" aria-pressed="false">使用规则</button>
                   </div>
-                  <small class="settings-help-text is-invalid" id="notify-llm-sticker-error" role="alert" hidden></small>
+                  <div id="notify-sticker-library" class="notify-sticker-panel">
+                    <div class="notify-sticker-toolbar">
+                      <label>浏览表情包<select id="notify-sticker-browse-pack" aria-label="浏览表情包"></select></label>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-new">新建包</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-edit">编辑包</button>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-sticker-pack-export">导出 ZIP</button>
+                      <button type="button" class="btn-ghost compact-btn btn-danger" id="notify-sticker-pack-delete">删除包</button>
+                    </div>
+                    <p class="settings-help-text" id="notify-sticker-info"></p>
+                    <div class="notify-sticker-editor" id="notify-sticker-pack-editor" hidden>
+                      <label>包标识<input id="notify-sticker-pack-id" type="text" maxlength="64" placeholder="my-reactions" autocomplete="off"></label>
+                      <label>包名<input id="notify-sticker-pack-name" type="text" maxlength="128" autocomplete="off"></label>
+                      <label class="notify-sticker-check"><input id="notify-sticker-pack-enabled" type="checkbox" checked>启用这个包</label>
+                      <div class="notify-sticker-actions"><button id="notify-sticker-pack-save" type="button" class="btn-ghost compact-btn">保存包</button><button id="notify-sticker-pack-cancel" type="button" class="btn-ghost compact-btn">取消</button></div>
+                    </div>
+                    <div class="notify-sticker-toolbar">
+                      <label>分类<select id="notify-sticker-browse-category" aria-label="浏览分类"></select></label>
+                      <input id="notify-sticker-filter" type="search" placeholder="查找图片或标签" aria-label="查找图片或标签">
+                      <button id="notify-sticker-category-new" type="button" class="btn-ghost compact-btn">新增分类</button>
+                      <button id="notify-sticker-category-edit" type="button" class="btn-ghost compact-btn">编辑分类</button>
+                      <button id="notify-sticker-category-delete" type="button" class="btn-ghost compact-btn btn-danger">删除分类</button>
+                    </div>
+                    <div class="notify-sticker-editor" id="notify-sticker-category-editor" hidden>
+                      <label>分类名<input id="notify-sticker-category-name" type="text" maxlength="64" placeholder="happy" autocomplete="off"></label>
+                      <label>用途说明<textarea id="notify-sticker-category-description" rows="3" maxlength="2000" placeholder="表达开心、庆祝或积极回应"></textarea></label>
+                      <div class="notify-sticker-actions"><button id="notify-sticker-category-save" type="button" class="btn-ghost compact-btn">保存分类</button><button id="notify-sticker-category-cancel" type="button" class="btn-ghost compact-btn">取消</button></div>
+                    </div>
+                    <div class="notify-sticker-toolbar">
+                      <label class="notify-sticker-check"><input id="notify-sticker-select-page" type="checkbox">全选本页</label>
+                      <span id="notify-sticker-count" class="settings-help-text"></span>
+                    </div>
+                    <div id="notify-sticker-grid" class="notify-sticker-grid"></div>
+                    <div class="notify-sticker-pagination"><button id="notify-sticker-page-prev" type="button" class="btn-ghost compact-btn">上一页</button><span id="notify-sticker-page-label"></span><button id="notify-sticker-page-next" type="button" class="btn-ghost compact-btn">下一页</button></div>
+                    <div class="notify-sticker-bulk">
+                      <span id="notify-sticker-selected-count">未选择图片</span>
+                      <select id="notify-sticker-target-pack" aria-label="移动到表情包"></select>
+                      <select id="notify-sticker-target-category" aria-label="移动到分类"></select>
+                      <button id="notify-sticker-move" type="button" class="btn-ghost compact-btn">移动所选</button>
+                      <button id="notify-sticker-delete" type="button" class="btn-ghost compact-btn btn-danger">删除所选</button>
+                    </div>
+                    <details class="notify-sticker-upload"><summary>上传图片</summary>
+                      <p class="settings-help-text">先选择一个分类。可多选图片，单张最多 4 MiB；名字留空时使用文件名。每张最多 4 个标签，每个最多 8 字。</p>
+                      <div class="notify-sticker-toolbar">
+                        <input id="notify-sticker-upload-name" type="text" maxlength="64" placeholder="图片名字（可留空）" aria-label="图片名字">
+                        <input id="notify-sticker-upload-tags" type="text" placeholder="标签，用逗号分隔" aria-label="图片标签">
+                        <input id="notify-sticker-upload-file" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp" aria-label="选择表情图片">
+                        <button id="notify-sticker-upload" type="button" class="btn-ghost compact-btn">上传到所选分类</button>
+                      </div>
+                    </details>
+                    <small class="settings-help-text">图库最多 2000 张、256 MiB；每个包最多 128 个分类。</small>
+                  </div>
+                  <div id="notify-sticker-market" class="notify-sticker-panel" hidden>
+                    <div class="notify-sticker-toolbar"><input id="notify-sticker-community-search" type="search" placeholder="查找社区表情包" aria-label="查找社区表情包"><button id="notify-sticker-community-refresh" type="button" class="btn-ghost compact-btn">刷新资源广场</button></div>
+                    <div id="notify-sticker-community-list" class="notify-sticker-community-list"></div>
+                    <details><summary>从公开 GitHub 仓库安装</summary>
+                      <div class="notify-sticker-editor">
+                        <label>仓库<input id="notify-sticker-github-repo" type="text" placeholder="owner/repo 或 GitHub 仓库地址"></label>
+                        <label>分支或标签<input id="notify-sticker-github-ref" type="text" value="main"></label>
+                        <label>包所在目录<input id="notify-sticker-github-subpath" type="text" value="."></label>
+                        <button id="notify-sticker-github-install" type="button" class="btn-ghost compact-btn">安装来源</button>
+                      </div>
+                    </details>
+                    <details><summary>导入 ZIP 表情包</summary>
+                      <p class="settings-help-text">ZIP 内包含 manifest.json 和 memes/分类/图片。最多 64 MiB；同名包不会覆盖。</p>
+                      <div class="notify-sticker-toolbar"><input id="notify-sticker-import-file" type="file" accept=".zip,application/zip" aria-label="选择 ZIP 表情包"><button id="notify-sticker-import" type="button" class="btn-ghost compact-btn">导入 ZIP</button></div>
+                    </details>
+                  </div>
+                  <div id="notify-sticker-rules" class="notify-sticker-panel" hidden>
+                    <p class="settings-help-text">可以混用多个包，第一项是主包。停用的包不参与选图；指定群选择为空时不发表情。</p>
+                    <label>适用范围<select id="notify-sticker-rule-scope" aria-label="表情包使用范围"></select></label>
+                    <label id="notify-sticker-rule-inherit-row" class="notify-sticker-check" hidden><input id="notify-sticker-rule-inherit" type="checkbox">沿用默认选包</label>
+                    <p id="notify-sticker-rule-summary" class="settings-help-text"></p>
+                    <div id="notify-sticker-rule-packs" class="notify-sticker-rule-list"></div>
+                    <div class="notify-sticker-actions"><button id="notify-sticker-rule-save" type="button" class="btn-ghost compact-btn">保存使用规则</button><button id="notify-sticker-rule-reset" type="button" class="btn-ghost compact-btn">放弃改动</button><small id="notify-sticker-rule-dirty" class="settings-help-text" hidden>使用规则尚未保存</small></div>
+                  </div>
+                  <p id="notify-sticker-error" class="settings-help-text is-invalid" role="alert" hidden></p>
+                  <p id="notify-sticker-result" class="settings-help-text" role="status"></p>
                 </section>
               </div>
 

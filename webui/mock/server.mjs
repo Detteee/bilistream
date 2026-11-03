@@ -213,6 +213,14 @@ export function createMockServer() {
         for (const event of events) event.write('event: history\ndata: changed\n\n');
         return send({ pushed: events.size });
       }
+      if(path.startsWith('/api/notify/llm/stickers')) {
+        const chunks=[];for await(const chunk of req)chunks.push(chunk);
+        const bytes=Buffer.concat(chunks),patch=req.headers['content-type']?.includes('json') ? JSON.parse(bytes.toString() || '{}') : bytes;
+        const action=notify.route(req.method,path,patch,new URL(req.url,'http://localhost').searchParams);
+        if(['POST','PUT','DELETE'].includes(req.method))writes.push({path,method:req.method,patch:Buffer.isBuffer(patch)?{file_bytes:patch.length}:patch,query:Object.fromEntries(new URL(req.url,'http://localhost').searchParams)});
+        if(action?.[2]){res.writeHead(action[0],action[2]);res.end(action[1]);return;}
+        return action?send(action[1],action[0]):send({success:false},404);
+      }
       if (req.method === 'PUT' && path === '/api/notify') {
         let text = ''; for await (const chunk of req) text += chunk;
         const patch = JSON.parse(text || '{}');

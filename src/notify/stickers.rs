@@ -1,88 +1,184 @@
-//! 表情包图库：admin 喂进来的本地素材。
-//!
-//! 图库是**本地文件**，不是模型生成、不从网络拉：文件落在
-//! `data_dir/stickers/<sha256[..32]>.<ext>`，清单落在 `data_dir/stickers.json`。
-//! 模型只拿得到名字和标签（见 `names`），输出的 `[[sticker:名字或标签]]` 只按清单
-//! 查找，永远不拼路径 —— 所以清单里的 `file` 字段必须是本模块写进去的哈希名。
-//!
-//! 上限（prd R53）：单文件 1 MiB、最多 50 个、总量 20 MiB、名字 ≤12 字、
-//! 每张图最多 4 个标签且每个标签 ≤8 字。
+//! Local content-addressed sticker packs and per-reply scoped catalogs.
+//! Pack resources use the AstrBot interchange format; QQ delivery stays native.
+mod community;
+mod protocol;
+pub use community::{community_index, download_source, CommunityPack, Source};
+pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 use crate::storage::Store;
+use serde::{Deserialize, Serialize};
 
-/// 单个文件的上限。
-pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
-/// 图库里最多放几个文件。
-pub const MAX_FILES: usize = 50;
-/// 图库总量上限。
-pub const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
-/// 名字最多几个字。
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_FILES: usize = 2000;
+pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PACKS: usize = 64;
+pub const MAX_CATEGORIES: usize = 128;
 pub const MAX_NAME_CHARS: usize = 12;
-/// 一张图最多几个标签。
+pub const MAX_LABEL_CHARS: usize = 64;
 pub const MAX_TAGS: usize = 4;
-/// 单个标签最多几个字。
 pub const MAX_TAG_CHARS: usize = 8;
-/// 注入提示词的名字与标签合计最多几个。
-pub const PROMPT_NAMES: usize = 20;
-
+pub const MAX_KEY_CHARS: usize = 129;
+pub const PROMPT_NAMES: usize = 32;
+pub const PROMPT_CHARS: usize = 2400;
+pub const LOCAL_PACK: &str = "local";
+const LEGACY_CATEGORY: &str = "legacy";
 const DIR: &str = "stickers";
 const MANIFEST: &str = "stickers.json";
+const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
+static MUTATION: Mutex<()> = Mutex::new(());
 
-/// 清单里的一行。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub name: String,
-    /// 磁盘上的文件名，形如 `<hash[..32]>.<ext>`。来自本模块，不接受外部拼接。
     pub file: String,
     pub bytes: u64,
     pub sha256: String,
     pub at: u64,
-    /// 面板额外给的检索词：模型写 `[[sticker:标签]]` 也能取到这张图。
-    /// 旧清单没有这个字段，反序列化成空表。
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "local_pack")]
+    pub pack_id: String,
+    #[serde(default = "legacy_category")]
+    pub category: String,
 }
 
-#[derive(Debug)]
-pub enum Error {
-    /// 不是 jpeg / png / gif / webp。
-    Unsupported,
-    /// 超过单文件上限。
-    TooLarge,
-    /// 图库满了。
-    Full,
-    /// 加上这个会超过总量上限。
-    Total,
-    /// 名字空、太长或带控制字符。
-    Name(&'static str),
-    /// 标签太多、太长或带控制字符。
-    Tag(&'static str),
-    Io(io::Error),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Asset {
+    file: String,
+    bytes: u64,
+    sha256: String,
 }
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unsupported => f.write_str("只收 jpeg / png / gif / webp"),
-            Self::TooLarge => f.write_str("单个文件不能超过 1 MiB"),
-            Self::Full => f.write_str("图库最多 50 个文件"),
-            Self::Total => f.write_str("图库总量不能超过 20 MiB"),
-            Self::Name(why) => f.write_str(why),
-            Self::Tag(why) => f.write_str(why),
-            Self::Io(error) => write!(f, "{error}"),
+impl From<&Item> for Asset {
+    fn from(item: &Item) -> Self {
+        Self {
+            file: item.file.clone(),
+            bytes: item.bytes,
+            sha256: item.sha256.clone(),
         }
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pack {
+    pub manifest: PackManifest,
+    pub enabled: bool,
+    pub at: u64,
+    #[serde(default)]
+    pub maintainer: Option<String>,
+    #[serde(default)]
+    pub(super) resources: BTreeMap<String, Asset>,
+}
+impl Pack {
+    pub fn preview_file(&self) -> Option<&str> {
+        self.resources
+            .values()
+            .next()
+            .map(|asset| asset.file.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rules {
+    pub default_packs: Vec<String>,
+    #[serde(default)]
+    pub groups: BTreeMap<u32, Vec<String>>,
+}
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            default_packs: vec![local_pack()],
+            groups: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Library {
+    #[serde(default = "legacy_version")]
+    version: u32,
+    #[serde(default)]
+    pub items: Vec<Item>,
+    #[serde(default)]
+    pub packs: Vec<Pack>,
+    #[serde(default)]
+    pub rules: Rules,
+}
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            items: Vec::new(),
+            packs: vec![local_default()],
+            rules: Rules::default(),
+        }
+    }
+}
+fn local_pack() -> String {
+    LOCAL_PACK.into()
+}
+fn legacy_category() -> String {
+    LEGACY_CATEGORY.into()
+}
+fn legacy_version() -> u32 {
+    1
+}
+fn local_default() -> Pack {
+    Pack {
+        manifest: PackManifest::local(
+            LOCAL_PACK,
+            "本地收藏",
+            LEGACY_CATEGORY,
+            "按原来的名字或标签选择表情",
+        ),
+        enabled: true,
+        at: 0,
+        maintainer: None,
+        resources: BTreeMap::new(),
+    }
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Unsupported,
+    TooLarge,
+    Full,
+    Total,
+    Name(&'static str),
+    Tag(&'static str),
+    Invalid(String),
+    Conflict,
+    NotFound,
+    Corrupt,
+    Network(String),
+    Io(io::Error),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("图片无法读取，只收有效的 PNG / JPEG / GIF / WebP"),
+            Self::TooLarge => f.write_str("单张图片最多 4 MiB，宽高最多 4096 像素"),
+            Self::Full => f.write_str("图库最多 2000 张图片、64 个包，每包最多 128 个分类"),
+            Self::Total => f.write_str("图库总量不能超过 256 MiB"),
+            Self::Name(why) | Self::Tag(why) => f.write_str(why),
+            Self::Invalid(why) | Self::Network(why) => f.write_str(why),
+            Self::Conflict => {
+                f.write_str("这个表情包已存在，请先导出或换一个包标识；不会覆盖已有修改")
+            }
+            Self::NotFound => f.write_str("表情包、分类或图片已不存在，请刷新后重试"),
+            Self::Corrupt => f.write_str("图库清单或图片损坏，请恢复备份后重试；原数据未覆盖"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
 impl Error {
-    /// 面板用的稳定错误码。
     pub fn code(&self) -> &'static str {
         match self {
             Self::Unsupported => "unsupported_type",
@@ -91,118 +187,463 @@ impl Error {
             Self::Total => "gallery_total",
             Self::Name(_) => "invalid_name",
             Self::Tag(_) => "invalid_tag",
+            Self::Invalid(_) => "invalid_pack",
+            Self::Conflict => "pack_exists",
+            Self::NotFound => "sticker_missing",
+            Self::Corrupt => "gallery_corrupt",
+            Self::Network(_) => "sticker_download",
             Self::Io(_) => "io",
         }
     }
 }
-
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+fn invalid(message: &str) -> Error {
+    Error::Invalid(message.into())
+}
 fn dir(store: &Store) -> PathBuf {
     store.data_dir().join(DIR)
 }
-
 fn manifest_path(store: &Store) -> PathBuf {
     store.data_dir().join(MANIFEST)
 }
-
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
+    crate::storage::now()
 }
 
-/// 清单，按写入顺序；读的时候顺手把磁盘上已经没有的行摘掉。
-pub fn items(store: &Store) -> Vec<Item> {
-    let Ok(bytes) = fs::read(manifest_path(store)) else {
-        return Vec::new();
+pub fn library(store: &Store) -> Result<Library, Error> {
+    let bytes = match fs::read(manifest_path(store)) {
+        Ok(bytes) if bytes.len() <= MAX_MANIFEST_BYTES => bytes,
+        Ok(_) => return Err(Error::Corrupt),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Library::default()),
+        Err(error) => return Err(error.into()),
     };
-    let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-        return Vec::new();
-    };
-    let dir = dir(store);
-    let mut kept = Vec::with_capacity(manifest.items.len());
-    for item in manifest.items {
-        if item.file == file_for(&item.sha256, ext_of(&item.file)) && dir.join(&item.file).is_file()
+    let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Error::Corrupt)?;
+    if !raw.get("items").is_some_and(serde_json::Value::is_array) {
+        return Err(Error::Corrupt);
+    }
+    if (raw.get("version").is_none() || raw.get("version") == Some(&serde_json::json!(1)))
+        && (raw.get("packs").is_some() || raw.get("rules").is_some())
+    {
+        return Err(Error::Corrupt);
+    }
+    if raw.get("version") == Some(&serde_json::json!(2))
+        && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
+            || !raw.get("rules").is_some_and(serde_json::Value::is_object))
+    {
+        return Err(Error::Corrupt);
+    }
+    let mut lib: Library = serde_json::from_value(raw).map_err(|_| Error::Corrupt)?;
+    if lib.version == 1 {
+        lib.packs = vec![local_default()];
+        lib.rules = Rules::default();
+        for item in &mut lib.items {
+            item.pack_id = local_pack();
+            item.category = legacy_category();
+            item.id = membership_id(&item.pack_id, &item.category, &item.name, &item.file);
+        }
+    } else if lib.version != 2 || lib.packs.is_empty() && !lib.items.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    let mut ids = HashSet::new();
+    let mut pack_ids = HashSet::new();
+    for pack in &lib.packs {
+        if !pack_ids.insert(&pack.manifest.id)
+            || protocol::validate_manifest(&pack.manifest).is_err()
         {
-            kept.push(item);
+            return Err(Error::Corrupt);
         }
-    }
-    kept
-}
-
-/// 注入提示词的可选词：每张图先名字、后标签，去重并保持清单顺序，最多
-/// `PROMPT_NAMES` 个。模型因此既能写名字也能写标签来要图。
-pub fn names(store: &Store) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for item in items(store) {
-        for token in std::iter::once(&item.name).chain(item.tags.iter()) {
-            if out.iter().any(|seen| seen == token) {
-                continue;
-            }
-            out.push(token.clone());
-            if out.len() >= PROMPT_NAMES {
-                return out;
+        for asset in pack.resources.values() {
+            if !valid_asset(asset) {
+                return Err(Error::Corrupt);
             }
         }
     }
-    out
-}
-
-/// `names` 的别名：给把「名字 + 标签」统称 keys 的调用方。
-pub fn keys(store: &Store) -> Vec<String> {
-    names(store)
-}
-
-/// 按名字取第一个文件（同名可以有多张，先喂的先用）。
-pub fn by_name(store: &Store, name: &str) -> Option<Item> {
-    pick_rotating(items(store).into_iter().filter(|item| item.name == name))
-}
-
-/// 按模型给出的键取图：先当名字查，再当标签查。同名多张时仍按名字轮换；
-/// 标签命中多张时每张等概率 —— 否则常用标签永远只发第一张。
-pub fn by_key(store: &Store, key: &str) -> Option<Item> {
-    let all = items(store);
-    if let Some(item) = pick_rotating(all.iter().filter(|item| item.name == key).cloned()) {
-        return Some(item);
+    for item in &lib.items {
+        if !ids.insert(&item.id)
+            || item.id.is_empty()
+            || !valid_asset(&Asset::from(item))
+            || !lib.packs.iter().any(|pack| {
+                pack.manifest.id == item.pack_id
+                    && pack.manifest.categories.contains_key(&item.category)
+            })
+        {
+            return Err(Error::Corrupt);
+        }
     }
-    pick_rotating(
-        all.into_iter()
-            .filter(|item| item.tags.iter().any(|tag| tag == key)),
+    Ok(lib)
+}
+
+fn valid_asset(asset: &Asset) -> bool {
+    asset.sha256.len() == 64
+        && asset
+            .sha256
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
+        && media_type(&asset.file).is_some()
+        && asset.file == file_for(&asset.sha256, ext_of(&asset.file))
+        && asset.bytes > 0
+        && asset.bytes <= MAX_FILE_BYTES
+}
+fn assets(lib: &Library) -> BTreeMap<String, Asset> {
+    lib.items
+        .iter()
+        .map(Asset::from)
+        .chain(
+            lib.packs
+                .iter()
+                .flat_map(|pack| pack.resources.values().cloned()),
+        )
+        .map(|asset| (asset.file.clone(), asset))
+        .collect()
+}
+fn quota(lib: &Library) -> Result<(), Error> {
+    if lib.items.len() > MAX_FILES
+        || lib.packs.len() > MAX_PACKS
+        || lib
+            .packs
+            .iter()
+            .any(|pack| pack.manifest.categories.len() > MAX_CATEGORIES)
+    {
+        return Err(Error::Full);
+    }
+    if assets(lib).values().map(|asset| asset.bytes).sum::<u64>() > MAX_TOTAL_BYTES {
+        return Err(Error::Total);
+    }
+    Ok(())
+}
+fn backup_legacy(store: &Store, old: &Library) -> Result<(), Error> {
+    if old.version != 1 {
+        return Ok(());
+    }
+    let bytes = fs::read(manifest_path(store))?;
+    let backup = store.data_dir().join("stickers.v1.json.bak");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(backup)
+    {
+        Ok(mut file) => {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            sync_data_dir(store)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+fn publish(
+    store: &Store,
+    old: &Library,
+    next: &mut Library,
+    blobs: &[(Asset, Vec<u8>)],
+) -> Result<(), Error> {
+    quota(next)?;
+    backup_legacy(store, old)?;
+    next.version = 2;
+    let bytes = serde_json::to_vec_pretty(next).map_err(|_| Error::Corrupt)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(invalid("图库元信息超过 8 MiB，请缩短分类说明或拆分收藏"));
+    }
+    fs::create_dir_all(dir(store))?;
+    let mut created = Vec::new();
+    let mut committed = false;
+    let write = (|| {
+        for (asset, body) in blobs {
+            let path = dir(store).join(&asset.file);
+            if path.exists() {
+                if read_asset(store, asset).is_none() {
+                    return Err(Error::Corrupt);
+                }
+            } else {
+                crate::config::write_file_atomic(&path, body)?;
+                created.push(path);
+            }
+        }
+        crate::config::write_file_atomic(&manifest_path(store), &bytes)?;
+        committed = true;
+        sync_data_dir(store)?;
+        Ok::<_, Error>(())
+    })();
+    if let Err(error) = write {
+        // A post-rename fsync error must not remove assets now in the manifest.
+        if !committed {
+            for path in created {
+                let _ = fs::remove_file(path);
+            }
+        }
+        return Err(error);
+    }
+    let retained = assets(next);
+    for file in assets(old)
+        .keys()
+        .filter(|file| !retained.contains_key(*file))
+    {
+        let _ = fs::remove_file(dir(store).join(file));
+    }
+    Ok(())
+}
+fn mutate<T>(
+    store: &Store,
+    edit: impl FnOnce(&mut Library) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let _guard = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
+    let old = library(store)?;
+    let mut next = old.clone();
+    let result = edit(&mut next)?;
+    publish(store, &old, &mut next, &[])?;
+    Ok(result)
+}
+
+pub fn items(store: &Store) -> Vec<Item> {
+    library(store).map(|lib| lib.items).unwrap_or_default()
+}
+pub fn create_pack(store: &Store, id: &str, name: &str) -> Result<Pack, Error> {
+    protocol::validate_id(id, false)?;
+    let name = check_text(name, 128, "包名需要 1–128 个字")?;
+    mutate(store, |lib| {
+        if lib.packs.iter().any(|pack| pack.manifest.id == id) {
+            return Err(Error::Conflict);
+        }
+        let pack = Pack {
+            manifest: PackManifest::local(id, &name, "general", "适合日常聊天"),
+            enabled: true,
+            at: now(),
+            maintainer: None,
+            resources: BTreeMap::new(),
+        };
+        lib.packs.push(pack.clone());
+        Ok(pack)
+    })
+}
+pub fn edit_pack(store: &Store, id: &str, name: &str, enabled: bool) -> Result<(), Error> {
+    let name = check_text(name, 128, "包名需要 1–128 个字")?;
+    mutate(store, |lib| {
+        let pack = lib
+            .packs
+            .iter_mut()
+            .find(|pack| pack.manifest.id == id)
+            .ok_or(Error::NotFound)?;
+        pack.manifest.name = name;
+        pack.enabled = enabled;
+        Ok(())
+    })
+}
+pub fn delete_pack(store: &Store, id: &str) -> Result<(), Error> {
+    mutate(store, |lib| {
+        if !lib.packs.iter().any(|pack| pack.manifest.id == id) {
+            return Err(Error::NotFound);
+        }
+        lib.packs.retain(|pack| pack.manifest.id != id);
+        lib.items.retain(|item| item.pack_id != id);
+        lib.rules.default_packs.retain(|held| held != id);
+        for rule in lib.rules.groups.values_mut() {
+            rule.retain(|held| held != id);
+        }
+        Ok(())
+    })
+}
+pub fn set_category(
+    store: &Store,
+    pack_id: &str,
+    old_name: Option<&str>,
+    name: &str,
+    description: &str,
+) -> Result<(), Error> {
+    protocol::validate_id(name, true)?;
+    let description = check_note(description, 2000, "分类用途说明需要 1–2000 个字")?;
+    mutate(store, |lib| {
+        let pack = lib
+            .packs
+            .iter_mut()
+            .find(|pack| pack.manifest.id == pack_id)
+            .ok_or(Error::NotFound)?;
+        if name != old_name.unwrap_or("") && pack.manifest.categories.contains_key(name) {
+            return Err(invalid("这个分类已存在"));
+        }
+        if let Some(old) = old_name {
+            if pack.manifest.categories.remove(old).is_none() {
+                return Err(Error::NotFound);
+            }
+            for item in &mut lib.items {
+                if item.pack_id == pack_id && item.category == old {
+                    item.category = name.into();
+                }
+            }
+        }
+        pack.manifest
+            .categories
+            .insert(name.into(), Category { description });
+        Ok(())
+    })
+}
+pub fn delete_category(store: &Store, pack_id: &str, category: &str) -> Result<(), Error> {
+    mutate(store, |lib| {
+        let pack = lib
+            .packs
+            .iter_mut()
+            .find(|pack| pack.manifest.id == pack_id)
+            .ok_or(Error::NotFound)?;
+        if pack.manifest.categories.len() == 1 {
+            return Err(invalid("每个表情包至少保留一个分类"));
+        }
+        if pack.manifest.categories.remove(category).is_none() {
+            return Err(Error::NotFound);
+        }
+        lib.items
+            .retain(|item| item.pack_id != pack_id || item.category != category);
+        Ok(())
+    })
+}
+pub fn set_rules(store: &Store, mut rules: Rules) -> Result<Rules, Error> {
+    if rules.groups.len() > 256 || rules.groups.contains_key(&0) {
+        return Err(invalid("选择有效的助手群"));
+    }
+    mutate(store, |lib| {
+        for rule in std::iter::once(&mut rules.default_packs).chain(rules.groups.values_mut()) {
+            let mut seen = HashSet::new();
+            rule.retain(|id| seen.insert(id.clone()));
+            if rule
+                .iter()
+                .any(|id| !lib.packs.iter().any(|pack| &pack.manifest.id == id))
+            {
+                return Err(Error::NotFound);
+            }
+        }
+        lib.rules = rules.clone();
+        Ok(rules)
+    })
+}
+pub fn bulk_items(
+    store: &Store,
+    pack_id: &str,
+    ids: &[String],
+    target: Option<(&str, &str)>,
+) -> Result<usize, Error> {
+    if ids.is_empty() || ids.len() > MAX_FILES {
+        return Err(invalid("先选择要整理的图片"));
+    }
+    mutate(store, |lib| {
+        let selected: HashSet<_> = ids.iter().collect();
+        if selected.iter().any(|id| {
+            !lib.items
+                .iter()
+                .any(|item| &item.id == *id && item.pack_id == pack_id)
+        }) {
+            return Err(Error::NotFound);
+        }
+        if let Some((pack, category)) = target {
+            if !lib.packs.iter().any(|held| {
+                held.manifest.id == pack && held.manifest.categories.contains_key(category)
+            }) {
+                return Err(Error::NotFound);
+            }
+            for item in lib
+                .items
+                .iter_mut()
+                .filter(|item| selected.contains(&item.id))
+            {
+                item.pack_id = pack.into();
+                item.category = category.into();
+            }
+        } else {
+            lib.items.retain(|item| !selected.contains(&item.id));
+        }
+        Ok(selected.len())
+    })
+}
+
+fn image_asset(bytes: &[u8]) -> Result<Asset, Error> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let ext = sniff(bytes).ok_or(Error::Unsupported)?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| Error::Unsupported)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|_| Error::Unsupported)?;
+    let sha256 = hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    Ok(Asset {
+        file: file_for(&sha256, ext),
+        sha256,
+        bytes: bytes.len() as u64,
+    })
+}
+fn membership_id(pack: &str, category: &str, name: &str, file: &str) -> String {
+    let digest = hex(ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("{pack}\0{category}\0{name}\0{file}").as_bytes(),
     )
+    .as_ref());
+    format!("i{}", &digest[..32])
 }
-
-/// 同一组候选里随机取一个；取不到随机数就退回第一个：不轮换也比不发强。
-fn pick_rotating(mut found: impl Iterator<Item = Item>) -> Option<Item> {
-    let first = found.next()?;
-    let rest: Vec<Item> = found.collect();
-    if rest.is_empty() {
-        return Some(first);
+pub fn add_to(
+    store: &Store,
+    pack_id: &str,
+    category: &str,
+    name: &str,
+    tags: &[String],
+    bytes: &[u8],
+) -> Result<Item, Error> {
+    let name = check_text(name, MAX_LABEL_CHARS, "图片名字需要 1–64 个字")?;
+    let tags = check_tags(tags)?;
+    let asset = image_asset(bytes)?;
+    let _guard = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
+    let old = library(store)?;
+    let mut next = old.clone();
+    if !next
+        .packs
+        .iter()
+        .any(|pack| pack.manifest.id == pack_id && pack.manifest.categories.contains_key(category))
+    {
+        return Err(Error::NotFound);
     }
-    let mut bytes = [0u8; 8];
-    let pick = match getrandom::fill(&mut bytes) {
-        Ok(()) => (u64::from_le_bytes(bytes) % (rest.len() as u64 + 1)) as usize,
-        Err(_) => 0,
+    if let Some(index) = next.items.iter().position(|item| {
+        item.file == asset.file
+            && item.name == name
+            && item.pack_id == pack_id
+            && item.category == category
+    }) {
+        if !tags.is_empty() {
+            next.items[index].tags = tags;
+        }
+        let item = next.items[index].clone();
+        publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
+        return Ok(item);
+    }
+    let mut id = membership_id(pack_id, category, &name, &asset.file);
+    if next.items.iter().any(|item| item.id == id) {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|_| Error::Io(io::Error::other("图片身份未生成")))?;
+        id = format!("i{}", hex(&random));
+    }
+    let item = Item {
+        id,
+        name,
+        file: asset.file.clone(),
+        bytes: asset.bytes,
+        sha256: asset.sha256.clone(),
+        at: now(),
+        tags,
+        pack_id: pack_id.into(),
+        category: category.into(),
     };
-    std::iter::once(first).chain(rest).nth(pick)
+    next.items.push(item.clone());
+    publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
+    Ok(item)
 }
-
-/// 按文件名取文件；名字必须是清单里的哈希名，别的一律当作不存在。
-pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
-    let item = items(store).into_iter().find(|item| item.file == file)?;
-    let bytes = fs::read(dir(store).join(&item.file)).ok()?;
-    Some((
-        bytes,
-        media_type(&item.file).unwrap_or("application/octet-stream"),
-    ))
-}
-
-/// 存一张，不带标签。
 pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {
     add_with_tags(store, name, &[], bytes)
 }
-
-/// 存一张并带上标签。同名同内容幂等：再传一次时，带了新标签就更新标签，
-/// 没带就保持原标签（旧面板重传不会把人工加的标签抹掉）。
 pub fn add_with_tags(
     store: &Store,
     name: &str,
@@ -210,131 +651,257 @@ pub fn add_with_tags(
     bytes: &[u8],
 ) -> Result<Item, Error> {
     let name = check_name(name)?;
+    add_to(store, LOCAL_PACK, LEGACY_CATEGORY, &name, tags, bytes)
+}
+pub fn set_item_tags(store: &Store, id: &str, tags: &[String]) -> Result<Option<Item>, Error> {
     let tags = check_tags(tags)?;
-    let ext = sniff(bytes).ok_or(Error::Unsupported)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let digest = hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
-    let file = file_for(&digest, ext);
-    let existing = items(store);
-    if let Some(index) = existing
-        .iter()
-        .position(|item| item.file == file && item.name == name)
-    {
-        let mut item = existing[index].clone();
-        if tags.is_empty() {
-            return Ok(item);
-        }
+    mutate(store, |lib| {
+        let Some(item) = lib.items.iter_mut().find(|item| item.id == id) else {
+            return Ok(None);
+        };
         item.tags = tags;
-        let mut next = existing;
-        next[index] = item.clone();
-        save(store, &next).map_err(Error::Io)?;
-        return Ok(item);
-    }
-    if existing.len() >= MAX_FILES {
-        return Err(Error::Full);
-    }
-    let total: u64 = existing.iter().map(|item| item.bytes).sum();
-    if total + bytes.len() as u64 > MAX_TOTAL_BYTES {
-        return Err(Error::Total);
-    }
-    fs::create_dir_all(dir(store)).map_err(Error::Io)?;
-    fs::write(dir(store).join(&file), bytes).map_err(Error::Io)?;
-    let item = Item {
-        name,
-        file,
-        bytes: bytes.len() as u64,
-        sha256: digest,
-        at: now(),
-        tags,
-    };
-    let mut next = existing;
-    next.push(item.clone());
-    save(store, &next).map_err(Error::Io)?;
-    Ok(item)
+        Ok(Some(item.clone()))
+    })
 }
-
-/// 改一张图的标签；`Ok(None)` 表示清单里没有这个文件。
 pub fn set_tags(store: &Store, file: &str, tags: &[String]) -> Result<Option<Item>, Error> {
-    let mut existing = items(store);
-    let Some(index) = existing.iter().position(|item| item.file == file) else {
-        return Ok(None);
-    };
     let tags = check_tags(tags)?;
-    let mut item = existing[index].clone();
-    item.tags = tags;
-    existing[index] = item.clone();
-    save(store, &existing).map_err(Error::Io)?;
-    Ok(Some(item))
+    mutate(store, |lib| {
+        let Some(item) = lib
+            .items
+            .iter_mut()
+            .find(|item| item.file == file && item.pack_id == LOCAL_PACK)
+        else {
+            return Ok(None);
+        };
+        item.tags = tags;
+        Ok(Some(item.clone()))
+    })
 }
-
-/// 删一张。文件与清单行一起删；删完这个名字没有图了，名字自然消失。
 pub fn remove(store: &Store, file: &str) -> Result<bool, Error> {
-    let existing = items(store);
-    let Some(index) = existing.iter().position(|item| item.file == file) else {
-        return Ok(false);
-    };
-    let item = existing[index].clone();
-    let mut next = existing;
-    next.remove(index);
-    save(store, &next).map_err(Error::Io)?;
-    // 同名还有别的图时文件也可能被另一行引用，所以只看文件名。
-    if !next.iter().any(|other| other.file == item.file) {
-        let _ = fs::remove_file(dir(store).join(&item.file));
+    mutate(store, |lib| {
+        let Some(index) = lib
+            .items
+            .iter()
+            .position(|item| item.file == file && item.pack_id == LOCAL_PACK)
+        else {
+            return Ok(false);
+        };
+        lib.items.remove(index);
+        Ok(true)
+    })
+}
+fn read_asset(store: &Store, asset: &Asset) -> Option<Vec<u8>> {
+    if !valid_asset(asset) {
+        return None;
     }
-    Ok(true)
+    let path = dir(store).join(&asset.file);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() != asset.bytes {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    (hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()) == asset.sha256)
+        .then_some(bytes)
+}
+pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
+    let lib = library(store).ok()?;
+    let asset = assets(&lib).remove(file)?;
+    Some((read_asset(store, &asset)?, media_type(file)?))
 }
 
-fn save(store: &Store, items: &[Item]) -> io::Result<()> {
-    let manifest = Manifest {
-        items: items.to_vec(),
+/// An immutable candidate map: a category key cannot escape its selected packs.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub keys: Vec<String>,
+    pub hints: Vec<String>,
+    candidates: BTreeMap<String, Vec<Item>>,
+}
+impl Catalog {
+    fn offer(&mut self, key: String, hint: String, candidates: Vec<Item>) {
+        if key.is_empty()
+            || key.chars().count() > MAX_KEY_CHARS
+            || key.contains(['[', ']', '\n', '\r'])
+            || candidates.is_empty()
+            || self.keys.len() >= PROMPT_NAMES
+            || self.candidates.contains_key(&key)
+        {
+            return;
+        }
+        let hint = format!(
+            "{key} — {}",
+            hint.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .take(120)
+                .collect::<String>()
+        );
+        if self
+            .hints
+            .iter()
+            .map(|line| line.chars().count() + 3)
+            .sum::<usize>()
+            + hint.chars().count()
+            + 3
+            > PROMPT_CHARS
+        {
+            return;
+        }
+        self.keys.push(key.clone());
+        self.hints.push(hint);
+        self.candidates.insert(key, candidates);
+    }
+    pub fn pick(&self, key: &str) -> Option<Item> {
+        pick_rotating(self.candidates.get(key)?.iter().cloned())
+    }
+    pub fn read(&self, store: &Store, key: &str) -> Option<(Item, Vec<u8>)> {
+        let item = self.pick(key)?;
+        let current = library(store).ok()?;
+        if !current.items.iter().any(|held| {
+            held.id == item.id
+                && held.file == item.file
+                && held.pack_id == item.pack_id
+                && held.category == item.category
+        }) {
+            return None;
+        }
+        let bytes = read_asset(store, &Asset::from(&item))?;
+        Some((item, bytes))
+    }
+}
+pub fn catalog(store: &Store, local_id: Option<u32>) -> Catalog {
+    let Ok(lib) = library(store) else {
+        return Catalog::default();
     };
-    let bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::create_dir_all(dir(store))?;
-    let path = manifest_path(store);
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, &path)
+    let selected = local_id
+        .and_then(|id| lib.rules.groups.get(&id))
+        .unwrap_or(&lib.rules.default_packs);
+    let mut out = Catalog::default();
+    for id in selected {
+        let Some(pack) = lib
+            .packs
+            .iter()
+            .find(|pack| &pack.manifest.id == id && pack.enabled)
+        else {
+            continue;
+        };
+        let members = lib
+            .items
+            .iter()
+            .filter(|item| &item.pack_id == id && dir(store).join(&item.file).is_file())
+            .cloned()
+            .collect::<Vec<_>>();
+        // Old names/tags remain usable, scoped to the old local pack.
+        if id == LOCAL_PACK {
+            for item in &members {
+                for key in std::iter::once(&item.name).chain(item.tags.iter()) {
+                    let named = members
+                        .iter()
+                        .filter(|item| &item.name == key)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let found = if named.is_empty() {
+                        members
+                            .iter()
+                            .filter(|item| item.tags.contains(key))
+                            .cloned()
+                            .collect()
+                    } else {
+                        named
+                    };
+                    out.offer(
+                        key.clone(),
+                        format!("{} / 本地名字或标签", pack.manifest.name),
+                        found,
+                    );
+                }
+            }
+        }
+        for (category, meta) in &pack.manifest.categories {
+            let candidates = members
+                .iter()
+                .filter(|item| &item.category == category)
+                .cloned()
+                .collect();
+            out.offer(
+                format!("{id}:{category}"),
+                format!("{} / {}", pack.manifest.name, meta.description),
+                candidates,
+            );
+        }
+    }
+    out
 }
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    items: Vec<Item>,
+pub fn names(store: &Store) -> Vec<String> {
+    catalog(store, None).keys
 }
-
+pub fn keys(store: &Store) -> Vec<String> {
+    names(store)
+}
+pub fn by_name(store: &Store, name: &str) -> Option<Item> {
+    pick_rotating(items(store).into_iter().filter(|item| item.name == name))
+}
+pub fn by_key(store: &Store, key: &str) -> Option<Item> {
+    catalog(store, None).pick(key)
+}
+fn pick_rotating(mut found: impl Iterator<Item = Item>) -> Option<Item> {
+    let first = found.next()?;
+    let rest = found.collect::<Vec<_>>();
+    if rest.is_empty() {
+        return Some(first);
+    }
+    let mut bytes = [0u8; 8];
+    let pick = if getrandom::fill(&mut bytes).is_ok() {
+        (u64::from_le_bytes(bytes) % (rest.len() as u64 + 1)) as usize
+    } else {
+        0
+    };
+    std::iter::once(first).chain(rest).nth(pick)
+}
 fn check_name(name: &str) -> Result<String, Error> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(Error::Name("名字不能为空"));
-    }
-    if trimmed.chars().count() > MAX_NAME_CHARS {
-        return Err(Error::Name("名字最多 12 个字"));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(Error::Name("名字里不能有控制字符"));
-    }
-    Ok(trimmed.to_string())
+    check_text(name, MAX_NAME_CHARS, "名字需要 1–12 个字，不能含控制字符")
+        .map_err(|_| Error::Name("名字需要 1–12 个字，不能含控制字符"))
 }
-
-/// 标签的规范形：去首尾空白、丢掉空项、去重并保持输入顺序；最多 `MAX_TAGS`
-/// 个，每个 ≤`MAX_TAG_CHARS` 字，且不能带控制字符。
+fn check_text(raw: &str, max: usize, message: &'static str) -> Result<String, Error> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().count() > max || raw.chars().any(char::is_control) {
+        return Err(invalid(message));
+    }
+    Ok(raw.into())
+}
+fn check_note(raw: &str, max: usize, message: &'static str) -> Result<String, Error> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || raw.chars().count() > max
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(invalid(message));
+    }
+    Ok(raw.into())
+}
+fn sync_data_dir(store: &Store) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(store.data_dir())?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = store;
+    }
+    Ok(())
+}
 fn check_tags(tags: &[String]) -> Result<Vec<String>, Error> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out = Vec::new();
     for tag in tags {
         let tag = tag.trim();
         if tag.is_empty() {
             continue;
         }
-        if tag.chars().any(char::is_control) {
-            return Err(Error::Tag("标签里不能有控制字符"));
+        if tag.chars().any(char::is_control) || tag.chars().count() > MAX_TAG_CHARS {
+            return Err(Error::Tag("每个标签最多 8 个字，不能含控制字符"));
         }
-        if tag.chars().count() > MAX_TAG_CHARS {
-            return Err(Error::Tag("每个标签最多 8 个字"));
-        }
-        if !out.iter().any(|seen| seen == tag) {
-            out.push(tag.to_string());
+        if !out.iter().any(|held| held == tag) {
+            out.push(tag.into());
         }
     }
     if out.len() > MAX_TAGS {
@@ -342,16 +909,12 @@ fn check_tags(tags: &[String]) -> Result<Vec<String>, Error> {
     }
     Ok(out)
 }
-
 fn file_for(sha256: &str, ext: &str) -> String {
     format!("{}.{ext}", &sha256[..32.min(sha256.len())])
 }
-
 fn ext_of(file: &str) -> &str {
     file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
 }
-
-/// 只认这四种：都是 QQ 能当图片直接发的格式，且都不需要转码。
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("png")
@@ -365,8 +928,6 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
         None
     }
 }
-
-/// 文件名 → Content-Type。清单里只会有这四种扩展名。
 pub fn media_type(file: &str) -> Option<&'static str> {
     match ext_of(file) {
         "png" => Some("image/png"),
@@ -376,264 +937,14 @@ pub fn media_type(file: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-
 fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
-
-/// 图库目录，给启动期的自检用。
 pub fn dir_of(store: &Store) -> &Path {
     store.data_dir()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage;
-
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot-really-but-a-header";
-
-    /// 所有用例共用一个进程级 store 目录，清单文件也只有一份：必须串行跑，
-    /// 否则两个用例的 `save` 会互相覆盖。
-    fn store() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    fn store_handle() -> std::sync::Arc<Store> {
-        storage::global().expect("store")
-    }
-
-    #[test]
-    fn a_sticker_is_stored_under_its_hash_and_keeps_its_name() {
-        let _guard = store();
-        let store = store_handle();
-        let item = add(&store, "开心", PNG).expect("store");
-        assert_eq!(item.name, "开心");
-        assert!(item.file.starts_with(&item.sha256[..32]));
-        assert_eq!(read(&store, &item.file).expect("read").1, "image/png");
-        assert!(names(&store).contains(&"开心".to_string()));
-        assert!(remove(&store, &item.file).expect("remove"));
-        assert!(by_name(&store, "开心").is_none() || by_name(&store, "开心") != Some(item));
-    }
-
-    #[test]
-    fn several_images_under_one_name_actually_rotate() {
-        let _guard = store();
-        let store = store_handle();
-        let a = add(&store, "轮换", b"\x89PNG\r\n\x1a\naaa").expect("a");
-        let b = add(&store, "轮换", b"\x89PNG\r\n\x1a\nbbb").expect("b");
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            seen.insert(by_name(&store, "轮换").expect("one").file);
-        }
-        assert!(seen.contains(&a.file) && seen.contains(&b.file), "{seen:?}");
-        remove(&store, &a.file).expect("rm");
-        remove(&store, &b.file).expect("rm");
-    }
-
-    #[test]
-    fn the_same_name_and_bytes_are_idempotent() {
-        let _guard = store();
-        let store = store_handle();
-        let first = add(&store, "无语", PNG).expect("store");
-        let before = items(&store).len();
-        let again = add(&store, "无语", PNG).expect("store");
-        assert_eq!(first, again);
-        assert_eq!(items(&store).len(), before);
-        remove(&store, &first.file).expect("remove");
-    }
-
-    #[test]
-    fn only_real_images_are_accepted_and_names_are_checked() {
-        let _guard = store();
-        let store = store_handle();
-        assert!(matches!(
-            add(&store, "x", b"<html>"),
-            Err(Error::Unsupported)
-        ));
-        assert!(matches!(add(&store, "", PNG), Err(Error::Name(_))));
-        assert!(matches!(
-            add(&store, "一二三四五六七八九十十一十二", PNG),
-            Err(Error::Name(_))
-        ));
-        assert!(matches!(add(&store, "a\u{7}", PNG), Err(Error::Name(_))));
-        assert_eq!(sniff(b"GIF89a---"), Some("gif"));
-        assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
-    }
-
-    #[test]
-    fn deleting_an_unknown_file_is_not_an_error() {
-        let _guard = store();
-        let store = store_handle();
-        assert!(!remove(&store, "nope.png").expect("remove"));
-        assert!(read(&store, "nope.png").is_none());
-        assert!(read(&store, "../../etc/passwd").is_none());
-    }
-
-    fn png(label: &str) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        bytes.extend_from_slice(label.as_bytes());
-        bytes
-    }
-
-    fn tags(list: &[&str]) -> Vec<String> {
-        list.iter().map(|tag| (*tag).to_string()).collect()
-    }
-
-    #[test]
-    fn tag_rules_trim_dedupe_reject_and_bound() {
-        assert_eq!(
-            check_tags(&tags(&[" 开心 ", "开心", "", "猫猫"])).expect("合法标签"),
-            tags(&["开心", "猫猫"])
-        );
-        assert!(check_tags(&[]).expect("空标签").is_empty());
-        assert!(matches!(
-            check_tags(&tags(&["一二三四五六七八九"])),
-            Err(Error::Tag(_))
-        ));
-        assert!(matches!(check_tags(&tags(&["a\u{7}"])), Err(Error::Tag(_))));
-        assert!(matches!(
-            check_tags(&tags(&["一", "二", "三", "四", "五"])),
-            Err(Error::Tag(_))
-        ));
-    }
-
-    #[test]
-    fn a_legacy_manifest_row_without_tags_still_loads() {
-        let item: Item = serde_json::from_str(
-            r#"{"name":"旧图","file":"abc.png","bytes":1,"sha256":"abc","at":1}"#,
-        )
-        .expect("旧清单");
-        assert!(item.tags.is_empty());
-    }
-
-    #[test]
-    fn tags_round_trip_and_a_reupload_can_update_them() {
-        let _guard = store();
-        let store = store_handle();
-        let bytes = png("tags-round-trip");
-        let first =
-            add_with_tags(&store, "标签往返", &tags(&["开心", "猫猫"]), &bytes).expect("存图");
-        assert_eq!(first.tags, tags(&["开心", "猫猫"]));
-        assert_eq!(
-            items(&store)
-                .into_iter()
-                .find(|item| item.file == first.file)
-                .expect("清单行")
-                .tags,
-            tags(&["开心", "猫猫"])
-        );
-        // 同名同内容再传一次：带了标签就更新，没带就保持原标签。
-        let updated = add_with_tags(&store, "标签往返", &tags(&["鼓励"]), &bytes).expect("重传");
-        assert_eq!(updated.file, first.file);
-        assert_eq!(updated.tags, tags(&["鼓励"]));
-        let kept = add(&store, "标签往返", &bytes).expect("空标签重传");
-        assert_eq!(kept.tags, tags(&["鼓励"]));
-        remove(&store, &first.file).expect("清理");
-    }
-
-    #[test]
-    fn set_tags_edits_one_row_and_unknown_files_are_none() {
-        let _guard = store();
-        let store = store_handle();
-        let item = add(&store, "改标签", &png("tags-edit")).expect("存图");
-        let updated = set_tags(&store, &item.file, &tags(&["鼓励", "鼓励", " 猫猫 "]))
-            .expect("改标签")
-            .expect("存在");
-        assert_eq!(updated.tags, tags(&["鼓励", "猫猫"]));
-        assert_eq!(
-            by_key(&store, "鼓励").map(|found| found.file),
-            Some(item.file.clone())
-        );
-        assert!(set_tags(&store, "nope.png", &tags(&["x"]))
-            .expect("未知文件")
-            .is_none());
-        assert!(matches!(
-            set_tags(&store, &item.file, &tags(&["一二三四五六七八九"])),
-            Err(Error::Tag(_))
-        ));
-        // 清空标签是合法的。
-        let cleared = set_tags(&store, &item.file, &[])
-            .expect("清空")
-            .expect("存在");
-        assert!(cleared.tags.is_empty());
-        remove(&store, &item.file).expect("清理");
-    }
-
-    #[test]
-    fn by_key_prefers_names_then_rotates_tags() {
-        let _guard = store();
-        let store = store_handle();
-        let named = add(&store, "键名", &png("by-key-name")).expect("名字图");
-        let tagged_a =
-            add_with_tags(&store, "标签图甲", &tags(&["键标签"]), &png("by-key-a")).expect("甲");
-        let tagged_b =
-            add_with_tags(&store, "标签图乙", &tags(&["键标签"]), &png("by-key-b")).expect("乙");
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            seen.insert(by_key(&store, "键标签").expect("标签命中").file);
-        }
-        assert!(
-            seen.contains(&tagged_a.file) && seen.contains(&tagged_b.file),
-            "{seen:?}"
-        );
-        // 名字优先于标签，未知键返回 None。
-        assert_eq!(
-            by_key(&store, "键名").map(|item| item.file),
-            Some(named.file.clone())
-        );
-        assert!(by_key(&store, "不存在的键").is_none());
-        for item in [named, tagged_a, tagged_b] {
-            remove(&store, &item.file).expect("清理");
-        }
-    }
-
-    #[test]
-    fn by_key_rotates_items_that_share_a_name() {
-        let _guard = store();
-        let store = store_handle();
-        let a = add(&store, "键轮换", &png("by-key-rot-a")).expect("甲");
-        let b = add(&store, "键轮换", &png("by-key-rot-b")).expect("乙");
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..200 {
-            seen.insert(by_key(&store, "键轮换").expect("命中").file);
-        }
-        assert!(seen.contains(&a.file) && seen.contains(&b.file), "{seen:?}");
-        remove(&store, &a.file).expect("清理");
-        remove(&store, &b.file).expect("清理");
-    }
-
-    #[test]
-    fn names_lists_names_and_tags_in_manifest_order_without_duplicates() {
-        let _guard = store();
-        let store = store_handle();
-        let item = add_with_tags(
-            &store,
-            "顺序名",
-            &tags(&["顺序标签", "顺序名"]),
-            &png("names-order"),
-        )
-        .expect("存图");
-        let names = names(&store);
-        assert!(names.len() <= PROMPT_NAMES);
-        let name_pos = names
-            .iter()
-            .position(|token| token == "顺序名")
-            .expect("名字");
-        let tag_pos = names
-            .iter()
-            .position(|token| token == "顺序标签")
-            .expect("标签");
-        assert!(name_pos < tag_pos);
-        assert_eq!(names.iter().filter(|token| *token == "顺序名").count(), 1);
-        assert_eq!(keys(&store), names);
-        remove(&store, &item.file).expect("清理");
-    }
-}
+mod legacy_tests;
+#[cfg(test)]
+mod tests;

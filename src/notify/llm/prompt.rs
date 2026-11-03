@@ -435,7 +435,7 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> (String, Vec<Section>) {
             && push_line(
                 text,
                 "【怎么用】",
-                "要发表情就写 [[sticker:名字或标签]]，一条最多一个。",
+                "这些分类说明是选图参考。要发表情就写 [[sticker:上面给出的键]]，一条最多一个；可以配一句自然的文字。",
             )
     });
     if ctx.force_followup {

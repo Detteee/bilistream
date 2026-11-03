@@ -1,6 +1,7 @@
 // 群助手面板的纯函数层：把 GET 响应变成视图、把表单变成 patch、人格卡的校验与
 // 保存。这里不持有模块状态，也不碰 DOM —— 可以单独 import 来测。
 import { putJson } from './api.js';
+import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
 
 export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
@@ -185,7 +186,7 @@ export const LLM_SWITCHES = [
     key: 'stickers',
     home: 'persona',
     label: '表情包',
-    help: '图库为空时等于关；关了之后提示词里不出现名字，也不会发图。',
+    help: '按「使用规则」中的分类选图；图库为空时等于关，关闭后不会发图。',
   },
 ];
 
@@ -1211,6 +1212,7 @@ export function llmView(data) {
       captionPreferDocs: [],
       memberProfiles: [],
       stickerItems: [],
+      stickerGallery: normalizeStickerGallery(),
       model: '',
       pins: [],
       aliases: [],
@@ -1253,6 +1255,7 @@ export function llmView(data) {
     memory: normalizeMemory(root.llm?.memory),
     memberProfiles: normalizeMemberProfiles(root.llm?.members),
     stickerItems: normalizeStickers(root.llm?.stickers),
+    stickerGallery: normalizeStickerGallery(root.llm?.stickers),
     participation: normalizeParticipation(root.llm?.participation),
     model: String(root.llm?.selection ?? llm.model ?? ''),
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],

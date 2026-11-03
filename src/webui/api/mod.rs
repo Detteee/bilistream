@@ -46,6 +46,7 @@ pub(crate) mod holodex_auth;
 mod manage;
 pub(crate) mod notify;
 pub(crate) mod notify_knowledge;
+pub(crate) mod notify_stickers;
 mod setup;
 mod setup_data;
 mod status;

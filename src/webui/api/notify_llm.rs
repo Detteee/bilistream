@@ -48,19 +48,12 @@ use zeroize::Zeroize;
 /// One manifest row as the panel sees it: `sha256` stays server-side, the
 /// opaque `file` handle is all the panel needs to fetch or delete it.
 fn sticker_json(item: &stickers::Item) -> Value {
-    json!({
-        "name": item.name.clone(),
-        "file": item.file.clone(),
-        "bytes": item.bytes,
-        "at": item.at,
-        "tags": item.tags.clone(),
-    })
+    crate::webui::api::notify_stickers::item_json(item)
 }
 
 /// The gallery as the panel sees it: one row per file, newest last.
 pub(crate) fn stickers_view(store: &crate::storage::Store) -> Value {
-    let items: Vec<Value> = stickers::items(store).iter().map(sticker_json).collect();
-    json!({ "items": items })
+    crate::webui::api::notify_stickers::view(store)
 }
 
 /// Query string 里的标签：`,`、`，`、`、` 和空白都算分隔符。校验与去重交给
@@ -258,6 +251,8 @@ pub(crate) struct StickerQuery {
     /// 逗号 / 顿号 / 空白分隔，可省略。
     #[serde(default)]
     tags: String,
+    pack_id: Option<String>,
+    category: Option<String>,
 }
 
 /// `POST /api/notify/llm/stickers?name=xx&tags=a,b` with the raw image as the
@@ -282,26 +277,29 @@ pub(crate) async fn upload_llm_sticker(
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
     let tags = parse_sticker_tags(&query.tags);
-    match stickers::add_with_tags(&store, &query.name, &tags, &body) {
-        Ok(item) => reply(
+    let result = tokio::task::spawn_blocking(move || match (query.pack_id, query.category) {
+        (Some(pack), Some(category)) => {
+            stickers::add_to(&store, &pack, &category, &query.name, &tags, &body)
+        }
+        (None, None) => stickers::add_with_tags(&store, &query.name, &tags, &body),
+        _ => Err(stickers::Error::Invalid("同时选择表情包和分类".into())),
+    })
+    .await;
+    match result {
+        Ok(Ok(item)) => reply(
             StatusCode::OK,
             Some(json!({ "sticker": sticker_json(&item) })),
             "",
         ),
-        Err(error) => match error {
-            stickers::Error::Io(error) => reply(io_status(&error), None, "表情包保存失败"),
-            other => reply(
-                StatusCode::BAD_REQUEST,
-                Some(json!({"code": other.code(), "field": "sticker"})),
-                other.to_string(),
-            ),
-        },
+        Ok(Err(error)) => crate::webui::api::notify_stickers::error_reply(error),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "表情包保存未完成"),
     }
 }
 
 /// One manual tag edit.
 #[derive(Deserialize)]
 pub(crate) struct StickerTagsUpdate {
+    id: Option<String>,
     #[serde(default)]
     file: String,
     #[serde(default)]
@@ -324,19 +322,24 @@ pub(crate) async fn update_llm_sticker_tags(
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match stickers::set_tags(&store, &update.file, &update.tags) {
+    let result = tokio::task::spawn_blocking(move || match update.id {
+        Some(id) => stickers::set_item_tags(&store, &id, &update.tags),
+        None => stickers::set_tags(&store, &update.file, &update.tags),
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(stickers::Error::Io(std::io::Error::other(
+            "表情包操作未完成",
+        )))
+    });
+    match result {
         Ok(Some(item)) => reply(
             StatusCode::OK,
             Some(json!({ "sticker": sticker_json(&item) })),
             "",
         ),
         Ok(None) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
-        Err(stickers::Error::Io(error)) => reply(io_status(&error), None, "表情包保存失败"),
-        Err(other) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({"code": other.code(), "field": "sticker"})),
-            other.to_string(),
-        ),
+        Err(error) => crate::webui::api::notify_stickers::error_reply(error),
     }
 }
 
@@ -347,7 +350,12 @@ pub(crate) async fn get_llm_sticker(Path(file): Path<String>, _headers: HeaderMa
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    let Some((bytes, media_type)) = stickers::read(&store, &file) else {
+    let Some((bytes, media_type)) =
+        tokio::task::spawn_blocking(move || stickers::read(&store, &file))
+            .await
+            .ok()
+            .flatten()
+    else {
         return reply(StatusCode::NOT_FOUND, None, "没有这张表情包");
     };
     (
@@ -378,15 +386,18 @@ pub(crate) async fn delete_llm_sticker(
         Ok(store) => store,
         Err(error) => return reply(io_status(&error), None, error.to_string()),
     };
-    match stickers::remove(&store, &file) {
-        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": file })), ""),
+    let deleted = file.clone();
+    let result = tokio::task::spawn_blocking(move || stickers::remove(&store, &file))
+        .await
+        .unwrap_or_else(|_| {
+            Err(stickers::Error::Io(std::io::Error::other(
+                "表情包操作未完成",
+            )))
+        });
+    match result {
+        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": deleted })), ""),
         Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这张表情包"),
-        Err(stickers::Error::Io(error)) => reply(io_status(&error), None, "表情包删除失败"),
-        Err(error) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({"code": error.code(), "field": "sticker"})),
-            error.to_string(),
-        ),
+        Err(error) => crate::webui::api::notify_stickers::error_reply(error),
     }
 }
 
@@ -2368,7 +2379,7 @@ mod tests {
     #[test]
     fn the_sticker_view_lists_files_tags_and_never_paths_or_hashes() {
         let store = TestStore::new("llm-api-stickers");
-        let png = b"\x89PNG\r\n\x1a\n-synthetic";
+        let png = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99\x3d\x1d\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
         let item = crate::notify::stickers::add_with_tags(
             &store.1,
             "开心",
@@ -2407,7 +2418,7 @@ mod tests {
     #[test]
     fn a_tag_edit_updates_the_view_and_rejects_an_invalid_tag() {
         let store = TestStore::new("llm-api-sticker-tags");
-        let png = b"\x89PNG\r\n\x1a\n-tags";
+        let png = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99\x3d\x1d\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
         let item = crate::notify::stickers::add(&store.1, "无语", png).expect("存一张");
         let update: StickerTagsUpdate =
             serde_json::from_str(r#"{"file":"a.png"}"#).expect("缺省字段");

@@ -314,7 +314,7 @@ test('stickers 开关不再是 pending，关闭会进 PUT patch', () => {
   assert.equal(stickers.label, '表情包');
   assert.match(stickers.help, /图库为空时等于关/);
   assert.match(stickers.help, /不会发图/);
-  assert.match(stickers.help, /名字/);
+  assert.match(stickers.help, /分类/);
   assert.equal(llmPatch({ switches: { stickers: false } }).stickers, false);
   assert.equal(llmPatch({ switches: {} }).stickers, true);
 
@@ -337,17 +337,14 @@ test('页面骨架：区块在「人格」页签内、保存按钮之前，属�
   assert.ok(persona > 0 && stickers > persona && stickers < memory, '表情包区块在「人格」页签内');
   assert.ok(save > stickers, '表情包区块要在保存按钮之前');
 
-  for (const id of [
-    'notify-llm-sticker-count', 'notify-llm-sticker-groups', 'notify-llm-sticker-empty',
-    'notify-llm-sticker-upload', 'notify-llm-sticker-name', 'notify-llm-sticker-file',
-    'notify-llm-sticker-add', 'notify-llm-sticker-error',
-  ]) {
-    assert.match(html, new RegExp(`id="${id}"`));
+  for (const id of ['notify-llm-sticker-count', 'notify-sticker-library', 'notify-sticker-market',
+    'notify-sticker-rules', 'notify-sticker-browse-pack', 'notify-sticker-browse-category',
+    'notify-sticker-grid', 'notify-sticker-upload-file', 'notify-sticker-import-file',
+    'notify-sticker-rule-save', 'notify-sticker-error']) {
+    assert.match(html, new RegExp(`id="${id}"`), `sticker manager wiring includes ${id}`);
   }
-  assert.match(html, /id="notify-llm-sticker-file" accept="image\/png,image\/jpeg,image\/gif,image\/webp"/);
-  assert.match(html, /id="notify-llm-sticker-name" maxlength="12"/);
-  assert.match(html, /id="notify-llm-sticker-error" role="alert" hidden/);
-  assert.match(html, /还没有表情包。/);
-  assert.match(html, /\[\[sticker:名字\]\]/);
-  assert.match(html, /图库是你喂的本地素材/);
+  assert.match(html, /id="notify-sticker-upload-file"[^>]*accept="image\/png,image\/jpeg,image\/gif,image\/webp"/);
+  assert.match(html, /id="notify-sticker-error"[^>]*role="alert"/);
+  assert.match(html, /使用规则/);
+  assert.match(html, /每个包最多 128 个分类/);
 });

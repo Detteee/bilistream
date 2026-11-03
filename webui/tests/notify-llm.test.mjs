@@ -1172,10 +1172,10 @@ test('表情包卡片：tile 显示标签，改标签按钮把当前值交给回
   assert.deepEqual(calls[1], ['b.png', '无语', []]);
 });
 
-test('表情包表单：有标签输入框，说明模型可以按标签要图', async () => {
+test('表情图库：分类、标签和单独保存使用规则的控件已接入', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="notify-llm-sticker-tags"/);
-  assert.match(html, /\[\[sticker:名字\]\]/);
-  assert.match(html, /\[\[sticker:标签\]\]/);
+  assert.match(html, /id="notify-sticker-upload-tags"/);
+  assert.match(html, /id="notify-sticker-browse-category"/);
+  assert.match(html, /id="notify-sticker-rule-save"/);
   assert.match(html, /每张最多 4 个标签/);
 });

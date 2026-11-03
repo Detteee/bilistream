@@ -1,3 +1,4 @@
+import { createStickerFixture } from './sticker-fixtures.mjs';
 // QQ 通知 mock (/api/notify, /api/notify/status) with the Addendum A rev 2
 // fields. Modes: ok (budget above reserve, passive window open), low (budget at
 // reserve, 下播 skipped_quota with 下播 pending), pending-after-alert (a later
@@ -53,6 +54,7 @@ export const WATCH_CHANNELS = [
 export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
 
 export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
+  const stickerFixture = createStickerFixture(now);
   const config = {
     enabled: true, confirm_secs: 60, recovery_hold_secs: 30, cooldown_secs: 1800, critical_cooldown_secs: 600,
     qq: { app_id: '1020304050', keep_online: true }, commands_enabled: true, live_events_enabled: true,
@@ -170,7 +172,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     knowledge: knowledgeDocuments.map(knowledgeMetadata),
     knowledge_sources: llmConfig().knowledge_sources ?? null,
     memes: memeEntries,
-    stickers: [],
+    stickers: stickerFixture.view(),
     selection: llmConfig().model,
     personas: llmPersonas(),
     search: { enabled: true, backend: 'tavily', endpoint: '', max_uses: 2, key_set: true },
@@ -305,6 +307,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
+      if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
       if (path === '/api/notify/llm/knowledge/documents' && method === 'POST') {
         if (!body.body?.trim()) return [400, { success: false, message: '文档不能是空的' }];
         const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };

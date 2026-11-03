@@ -422,7 +422,7 @@ pub(crate) struct Job {
     /// path fills it in; every other door leaves it `None` and the reply prompt
     /// is byte-for-byte what it was before.
     pub(crate) brief: Option<brief::Brief>,
-    pub(crate) stickers: Vec<String>,
+    pub(crate) stickers: stickers::Catalog,
     /// The web lookup tool, when the operator turned it on and its key (if any)
     /// is present. `None` means no web_search/read_page this turn.
     pub(crate) search: Option<Arc<search::Search>>,
@@ -468,7 +468,7 @@ pub(crate) fn split_sticker(raw: &str) -> (String, Option<String>) {
         let candidate = tail[..end].trim().to_string();
         let after = tail[end + 2..].to_string();
         let usable = !candidate.is_empty()
-            && candidate.chars().count() <= crate::notify::stickers::MAX_NAME_CHARS
+            && candidate.chars().count() <= crate::notify::stickers::MAX_KEY_CHARS
             && !candidate.contains(['[', ']', '\n', '\r']);
         if name.is_none() && usable {
             name = Some(candidate);
@@ -499,7 +499,7 @@ const STICKER_CAPTION: &str = "看这个";
 /// 发一条带表情的被动回复；标记找不到图或 QQ 拒收都返回 `None`，让调用方
 /// 退回纯文本。
 async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send::Outcome> {
-    if !job.stickers.iter().any(|offered| offered == name) {
+    if !job.stickers.keys.iter().any(|offered| offered == name) {
         return None;
     }
     // An active push carries no sticker: the gallery is an answer, and there
@@ -512,8 +512,12 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     } else {
         caption
     };
-    let item = stickers::by_key(&job.store, name)?;
-    let (bytes, _) = stickers::read(&job.store, &item.file)?;
+    let catalog = job.stickers.clone();
+    let store = Arc::clone(&job.store);
+    let key = name.to_string();
+    let (item, bytes) = tokio::task::spawn_blocking(move || catalog.read(&store, &key))
+        .await
+        .ok()??;
     let outcome = group_send::reply_sticker(
         &job.sender,
         &job.openid,
@@ -629,7 +633,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         memes: &meme_lines,
         room: prompt::RoomView::of(&job.transcript, speaker),
         brief: job.brief.as_ref(),
-        stickers: &job.stickers,
+        stickers: &job.stickers.hints,
         picture: image.as_ref().map(|picture| picture.picture),
         unasked: job.trigger.unasked(),
         continuing: matches!(job.trigger, Trigger::Continue),
@@ -1144,8 +1148,13 @@ mod split_sticker_tests {
     #[test]
     fn an_empty_or_oversized_name_is_not_a_sticker() {
         assert!(split_sticker("好 [[sticker:]]").1.is_none());
-        let long = "一".repeat(crate::notify::stickers::MAX_NAME_CHARS + 1);
+        let long = "一".repeat(130);
         assert!(split_sticker(&format!("好 [[sticker:{long}]]")).1.is_none());
+        let key = format!("{}:{}", "a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            split_sticker(&format!("好 [[sticker:{key}]]")).1.as_deref(),
+            Some(key.as_str())
+        );
         assert!(split_sticker("好 [[sticker:a\nb]]").1.is_none());
     }
 

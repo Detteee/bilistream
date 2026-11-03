@@ -952,11 +952,18 @@ impl Worker {
         }
     }
 
-    pub(super) fn sticker_names(&self) -> Vec<String> {
+    pub(super) fn sticker_catalog(
+        &self,
+        scope: super::super::llm::memory::Scope,
+    ) -> super::super::stickers::Catalog {
         if self.cfg.llm.stickers {
-            super::super::stickers::names(&self.store)
+            let local_id = match scope {
+                super::super::llm::memory::Scope::Group(id) => Some(id),
+                super::super::llm::memory::Scope::Direct => None,
+            };
+            super::super::stickers::catalog(&self.store, local_id)
         } else {
-            Vec::new()
+            super::super::stickers::Catalog::default()
         }
     }
 
@@ -1051,7 +1058,7 @@ impl Worker {
             transcript: super::super::llm::room::Transcript::default(),
             quote: None,
             brief: None,
-            stickers: self.sticker_names(),
+            stickers: self.sticker_catalog(scope),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
             force_followup: false,
@@ -2030,7 +2037,7 @@ impl Worker {
             quote: self.quote_of(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.
-            stickers: self.sticker_names(),
+            stickers: self.sticker_catalog(scope),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
             force_followup,

@@ -13,6 +13,7 @@ import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
 import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
+import { bindStickerManager } from './notify-llm-sticker-forms.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -187,6 +188,12 @@ function errorMessage(error) {
     setBusy, onDirty: markDirty, reload: reloadPanel, notify: showNotification,
   });
   Object.assign(handlers, knowledgeManager.handlers);
+  const stickerManager = bindStickerManager({
+    doc: document, state, getView: () => state.view,
+    render: () => screen.renderStickersInto(document, elements(), state.view?.stickerItems || [], state.busy || !state.view?.ready, state.view),
+    setBusy, reload: reloadPanel, notify: showNotification,
+  });
+  Object.assign(handlers, stickerManager.handlers);
 
 // ---------- DOM 读取 ----------
 
@@ -1853,6 +1860,7 @@ function wire() {
   const els = elements();
   if (!els.panel) return;
   knowledgeManager.wire();
+  stickerManager.wire();
   els.enabled?.addEventListener('change', markDirty);
   els.commentLive?.addEventListener('change', markDirty);
   els.commentGrace?.addEventListener('input', markDirty);

@@ -244,7 +244,56 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route("/notify/llm/personas", put(api::update_llm_personas))
         .route("/notify/llm/unmute", put(api::unmute_llm_group))
-        .route("/notify/llm/stickers", post(api::upload_llm_sticker))
+        .route(
+            "/notify/llm/stickers",
+            get(api::notify_stickers::list)
+                .post(api::upload_llm_sticker)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::notify::stickers::MAX_FILE_BYTES as usize,
+                )),
+        )
+        .route(
+            "/notify/llm/stickers/packs",
+            post(api::notify_stickers::create_pack),
+        )
+        .route(
+            "/notify/llm/stickers/packs/{id}",
+            put(api::notify_stickers::edit_pack).delete(api::notify_stickers::delete_pack),
+        )
+        .route(
+            "/notify/llm/stickers/packs/{id}/categories",
+            post(api::notify_stickers::create_category),
+        )
+        .route(
+            "/notify/llm/stickers/packs/{id}/categories/{category}",
+            put(api::notify_stickers::edit_category).delete(api::notify_stickers::delete_category),
+        )
+        .route(
+            "/notify/llm/stickers/packs/{id}/export",
+            get(api::notify_stickers::export),
+        )
+        .route(
+            "/notify/llm/stickers/items/bulk",
+            post(api::notify_stickers::bulk),
+        )
+        .route(
+            "/notify/llm/stickers/rules",
+            put(api::notify_stickers::rules),
+        )
+        .route(
+            "/notify/llm/stickers/community",
+            get(api::notify_stickers::community),
+        )
+        .route(
+            "/notify/llm/stickers/install",
+            post(api::notify_stickers::install),
+        )
+        .route(
+            "/notify/llm/stickers/import",
+            post(api::notify_stickers::import).layer(axum::extract::DefaultBodyLimit::max(
+                crate::notify::stickers::MAX_ARCHIVE_BYTES,
+            )),
+        )
         .route(
             "/notify/llm/stickers/tags",
             put(api::update_llm_sticker_tags),
