@@ -29,6 +29,9 @@ pub(crate) mod forwarded;
 #[path = "notify_llm.rs"]
 pub(crate) mod llm_api;
 
+#[path = "notify_fonts.rs"]
+pub(crate) mod fonts_api;
+
 /// Stable code on a 503 that carries none of its own (never a bare 503).
 pub const UNAVAILABLE_CODE: &str = "notify_unavailable";
 
@@ -165,7 +168,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     view["group_watch_revision"] = json!(settings.group_watch.revision);
     view["groups"] = json!(settings.groups.view());
     view["group_roster_revision"] = json!(settings.groups.revision);
-    view["card_font"] = json!(notify::card_font::status(store));
+    view["card_font"] = json!(notify::card_font::status_lossy(store));
     if view["openid_rebind"] == json!(true) {
         view["openid_set"] = json!(false);
     }
@@ -2544,14 +2547,17 @@ mod tests {
     fn the_settings_view_lists_the_font_catalog() {
         let (_root, store) = temp_store();
         let view = settings_view_for_tests(&store).unwrap();
-        let fonts = view["card_font"]["fonts"].as_array().unwrap();
-        assert_eq!(fonts.len(), 6);
-        assert!(fonts.iter().any(|font| font["id"] == "marker_gothic"));
-        assert!(fonts.iter().any(|font| font["id"] == "custom"));
-        assert!(fonts.iter().all(|font| font["id"] != "openmoji"));
-        assert_eq!(view["card_font"]["active"], json!([]));
-        assert_eq!(view["card_font"]["emoji"]["id"], "openmoji");
-        assert_eq!(view["card_font"]["emoji"]["active"], false);
+        let card = &view["card_font"];
+        assert_eq!(card["version"], 2);
+        assert!(card["entries"].as_array().unwrap().is_empty());
+        assert!(card["fonts"].as_array().unwrap().is_empty());
+        let templates = card["templates"].as_array().unwrap();
+        assert_eq!(templates.len(), 5);
+        assert!(templates.iter().any(|font| font["id"] == "marker_gothic"));
+        assert!(templates.iter().all(|font| font["id"] != "openmoji"));
+        assert_eq!(card["active"], json!([]));
+        assert_eq!(card["emoji"]["id"], "openmoji");
+        assert_eq!(card["emoji"]["active"], false);
     }
 
     #[test]

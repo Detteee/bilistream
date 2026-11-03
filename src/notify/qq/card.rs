@@ -52,7 +52,18 @@ pub struct CardData {
 /// falls back to the text list). Never panics, never blocks on IO beyond
 /// reading a font/avatar once.
 pub fn render(data: &CardData) -> Option<Vec<u8>> {
-    let faces = faces()?;
+    render_with_faces(data, faces()?)
+}
+
+/// Draw `data` with an explicit installed face. Does **not** change the active
+/// production pool ([`set_font_pool`]); used for 「我的字体」 preview.
+pub fn render_with_font(path: &Path, data: &CardData) -> Option<Vec<u8>> {
+    let primary = Arc::new(load_font(path)?);
+    let emoji = emoji_font();
+    render_with_faces(data, Faces { primary, emoji })
+}
+
+fn render_with_faces(data: &CardData, faces: Faces) -> Option<Vec<u8>> {
     let plans = plan_sections(data);
     let columns = columns_for(data.live.len() + data.upcoming.len());
     let mut canvas = Canvas::new(

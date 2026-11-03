@@ -2,7 +2,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
     Extension, Router,
 };
 use std::net::SocketAddr;
@@ -302,7 +302,20 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/stickers/{file}",
             get(api::get_llm_sticker).delete(api::delete_llm_sticker),
         )
-        .route("/notify/fonts", put(api::update_card_fonts))
+        .route("/notify/fonts", get(api::get_fonts).post(api::create_font).put(api::update_card_fonts))
+        .route("/notify/fonts/selection", put(api::select_fonts))
+        .route(
+            "/notify/fonts/{id}",
+            patch(api::patch_font).delete(api::delete_font),
+        )
+        .route("/notify/fonts/{id}/install", post(api::install_font))
+        .route(
+            "/notify/fonts/{id}/file",
+            post(api::upload_font).layer(axum::extract::DefaultBodyLimit::max(
+                40 * 1024 * 1024,
+            )),
+        )
+        .route("/notify/fonts/{id}/preview", get(api::preview_font))
         .route("/notify/status", get(api::notify_status))
         .route("/notify/test", post(api::notify_test))
         .route("/notify/openid", delete(api::notify_unbind))

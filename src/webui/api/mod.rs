@@ -73,6 +73,10 @@ pub(crate) use notify::{
     notify_bind, notify_cancel_bind, notify_test, notify_unbind, peer_credentials_save,
     peer_openid_pull, peer_openid_push, update_card_fonts, update_notify, update_notify_groups,
 };
+pub(crate) use notify::fonts_api::{
+    create_font, delete_font, get_fonts, install_font, patch_font, preview_font, select_fonts,
+    upload_font,
+};
 pub use setup::*;
 pub use setup_data::{get_area_catalog, preview_setup_favorites, resolve_youtube_channel};
 pub use status::*;

@@ -687,6 +687,16 @@ impl Worker {
                 |book: &mut participation::ParticipationBook, now: u64| -> Option<InflightDrain> {
                     take_inflight_drain(book, &group, now, ttl)
                 };
+            {
+                let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                book.note_activity(
+                    &group,
+                    super::now_secs(),
+                    &msg_id,
+                    participation::ProcessStage::Reply,
+                    participation::ProcessActivity::Generating,
+                );
+            }
             let Some(text) = super::super::llm::run(job).await else {
                 let now = super::now_secs();
                 let event = {
@@ -719,6 +729,13 @@ impl Worker {
             let now = super::now_secs();
             let event = {
                 let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                book.note_activity(
+                    &group,
+                    now,
+                    &msg_id,
+                    participation::ProcessStage::Reply,
+                    participation::ProcessActivity::Sending,
+                );
                 book.note_sent(&group, now, trigger, &text);
                 book.note_decision(
                     &group,

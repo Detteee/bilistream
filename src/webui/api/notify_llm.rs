@@ -144,6 +144,22 @@ pub(crate) fn participation_view(
                 "layer": row.layer_id(),
                 "post_bot_next": row.post_bot_next,
                 "inflight_followup": row.inflight_followup,
+                "trace_id": row.process.as_ref().map(|p| p.trace_id.clone()),
+                "revision": row.process.as_ref().map(|p| p.revision),
+                "stage": row.process.as_ref().map(|p| p.stage.id()),
+                "activity": row.process.as_ref().map(|p| p.activity.id()),
+                "path": row.process.as_ref().map(|p| {
+                    p.path
+                        .iter()
+                        .map(|step| json!({
+                            "stage": step.stage.id(),
+                            "status": step.status.id(),
+                        }))
+                        .collect::<Vec<_>>()
+                }),
+                "stage_started_at": row.process.as_ref().map(|p| p.stage_started_at),
+                "updated_at": row.process.as_ref().map(|p| p.updated_at),
+                "finished_at": row.process.as_ref().and_then(|p| p.finished_at),
             }))
         })
         .collect::<Vec<_>>();

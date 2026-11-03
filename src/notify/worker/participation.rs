@@ -278,6 +278,182 @@ pub(crate) struct GroupMetrics {
     pub(crate) judged_passed: u64,
 }
 
+/// Five pipeline layers the gate UI maps 1:1 (B-D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessStage {
+    Hard,
+    Wake,
+    Rate,
+    Jev,
+    Reply,
+}
+
+impl ProcessStage {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Hard => "hard",
+            Self::Wake => "wake",
+            Self::Rate => "rate",
+            Self::Jev => "jev",
+            Self::Reply => "reply",
+        }
+    }
+
+    fn all() -> [Self; 5] {
+        [Self::Hard, Self::Wake, Self::Rate, Self::Jev, Self::Reply]
+    }
+}
+
+/// Live activity inside the current stage (B-D1). Missing → panel shows「处理中」.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcessActivity {
+    Checking,
+    Judging,
+    Generating,
+    Sending,
+    Terminal,
+}
+
+impl ProcessActivity {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Checking => "checking",
+            Self::Judging => "judging",
+            Self::Generating => "generating",
+            Self::Sending => "sending",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathStatus {
+    Passed,
+    Skipped,
+    Active,
+    Pending,
+    Failed,
+}
+
+impl PathStatus {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Skipped => "skipped",
+            Self::Active => "active",
+            Self::Pending => "pending",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PathStep {
+    pub(crate) stage: ProcessStage,
+    pub(crate) status: PathStatus,
+}
+
+/// Observation handle for the gate strip. Never carries openid / raw message.
+#[derive(Clone, Debug)]
+pub(crate) struct ProcessTrace {
+    pub(crate) trace_id: String,
+    pub(crate) revision: u64,
+    pub(crate) stage: ProcessStage,
+    pub(crate) activity: ProcessActivity,
+    pub(crate) path: Vec<PathStep>,
+    pub(crate) stage_started_at: u64,
+    pub(crate) updated_at: u64,
+    pub(crate) finished_at: Option<u64>,
+}
+
+fn new_trace_id() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut bytes);
+    format!(
+        "t{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+fn addressed_skip(trigger: Option<Trigger>) -> bool {
+    matches!(
+        trigger,
+        Some(Trigger::Mention) | Some(Trigger::ReplyToBot)
+    )
+}
+
+fn infer_process(
+    outcome: DecisionOutcome,
+    trigger: Option<Trigger>,
+    judged: bool,
+) -> (ProcessStage, ProcessActivity, Vec<PathStep>) {
+    let skip_mid = addressed_skip(trigger);
+    let (stage, activity, failed) = match outcome {
+        DecisionOutcome::Pending => {
+            if judged || matches!(trigger, Some(Trigger::Judged)) {
+                (ProcessStage::Jev, ProcessActivity::Judging, None)
+            } else if skip_mid {
+                (ProcessStage::Reply, ProcessActivity::Generating, None)
+            } else {
+                (ProcessStage::Wake, ProcessActivity::Checking, None)
+            }
+        }
+        DecisionOutcome::Sent => (ProcessStage::Reply, ProcessActivity::Terminal, None),
+        DecisionOutcome::Dropped(reason) => {
+            let layer = super::pipeline::Reason::from_id(reason)
+                .map(|r| r.layer())
+                .unwrap_or(super::pipeline::Layer::Reply);
+            let stage = match layer {
+                super::pipeline::Layer::Hard => ProcessStage::Hard,
+                super::pipeline::Layer::Wake => ProcessStage::Wake,
+                super::pipeline::Layer::Rate => ProcessStage::Rate,
+                super::pipeline::Layer::Jev => ProcessStage::Jev,
+                super::pipeline::Layer::Reply => ProcessStage::Reply,
+            };
+            (stage, ProcessActivity::Terminal, Some(stage))
+        }
+    };
+    let path = ProcessStage::all()
+        .into_iter()
+        .map(|step| {
+            let status = if Some(step) == failed {
+                PathStatus::Failed
+            } else if step == stage && activity != ProcessActivity::Terminal {
+                PathStatus::Active
+            } else if stage_ord(step) < stage_ord(stage) {
+                if skip_mid
+                    && matches!(
+                        step,
+                        ProcessStage::Wake | ProcessStage::Rate | ProcessStage::Jev
+                    )
+                {
+                    PathStatus::Skipped
+                } else {
+                    PathStatus::Passed
+                }
+            } else if step == stage && activity == ProcessActivity::Terminal && failed.is_none() {
+                PathStatus::Passed
+            } else if stage_ord(step) > stage_ord(stage) {
+                PathStatus::Pending
+            } else {
+                PathStatus::Passed
+            };
+            PathStep { stage: step, status }
+        })
+        .collect();
+    (stage, activity, path)
+}
+
+fn stage_ord(stage: ProcessStage) -> u8 {
+    match stage {
+        ProcessStage::Hard => 0,
+        ProcessStage::Wake => 1,
+        ProcessStage::Rate => 2,
+        ProcessStage::Jev => 3,
+        ProcessStage::Reply => 4,
+    }
+}
+
 /// One line for the panel's recent-decisions list. It is updated in place as
 /// a message moves from "planned" to "judged" to "sent/dropped".
 #[derive(Clone, Debug)]
@@ -297,6 +473,8 @@ pub(crate) struct Decision {
     /// True when this row is an in-flight follow-up (coalesce / drain Force-Jev).
     /// Q3: reuse `post_bot_jev` / `judge_*` ids + this flag — no `inflight_force_jev`.
     pub(crate) inflight_followup: bool,
+    /// Live gate process (optional for legacy rows → panel「处理中」).
+    pub(crate) process: Option<ProcessTrace>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -997,8 +1175,39 @@ impl ParticipationBook {
             row.outcome = outcome;
             row.post_bot_next |= post_bot_next;
             row.inflight_followup |= inflight_followup;
+            let (stage, activity, path) =
+                infer_process(row.outcome, row.trigger, row.judged);
+            match row.process.as_mut() {
+                Some(process) => {
+                    let stage_changed = process.stage != stage;
+                    process.revision = process.revision.saturating_add(1);
+                    process.stage = stage;
+                    process.activity = activity;
+                    process.path = path;
+                    process.updated_at = now;
+                    if stage_changed {
+                        process.stage_started_at = now;
+                    }
+                    if activity == ProcessActivity::Terminal {
+                        process.finished_at = Some(now);
+                    }
+                }
+                None => {
+                    row.process = Some(ProcessTrace {
+                        trace_id: new_trace_id(),
+                        revision: 1,
+                        stage,
+                        activity,
+                        path,
+                        stage_started_at: now,
+                        updated_at: now,
+                        finished_at: (activity == ProcessActivity::Terminal).then_some(now),
+                    });
+                }
+            }
             return;
         }
+        let (stage, activity, path) = infer_process(outcome, trigger, judged);
         self.decisions.push_back(Decision {
             group: group.to_string(),
             msg_id: msg_id.to_string(),
@@ -1011,9 +1220,76 @@ impl ParticipationBook {
             outcome,
             post_bot_next,
             inflight_followup,
+            process: Some(ProcessTrace {
+                trace_id: new_trace_id(),
+                revision: 1,
+                stage,
+                activity,
+                path,
+                stage_started_at: now,
+                updated_at: now,
+                finished_at: (activity == ProcessActivity::Terminal).then_some(now),
+            }),
         });
         while self.decisions.len() > DECISION_RING {
             self.decisions.pop_front();
+        }
+    }
+
+    /// Refine live activity without changing Outcome (generate → send).
+    pub(crate) fn note_activity(
+        &mut self,
+        group: &str,
+        now: u64,
+        msg_id: &str,
+        stage: ProcessStage,
+        activity: ProcessActivity,
+    ) {
+        let Some(row) = self
+            .decisions
+            .iter_mut()
+            .find(|row| row.group == group && row.msg_id == msg_id)
+        else {
+            return;
+        };
+        let trigger = row.trigger;
+        let judged = row.judged;
+        let (_, _, mut path) = infer_process(row.outcome, trigger, judged);
+        for step in &mut path {
+            if step.stage == stage && activity != ProcessActivity::Terminal {
+                step.status = PathStatus::Active;
+            } else if stage_ord(step.stage) < stage_ord(stage) && step.status == PathStatus::Pending
+            {
+                step.status = PathStatus::Passed;
+            }
+        }
+        match row.process.as_mut() {
+            Some(process) => {
+                let stage_changed = process.stage != stage;
+                process.revision = process.revision.saturating_add(1);
+                process.stage = stage;
+                process.activity = activity;
+                process.path = path;
+                process.updated_at = now;
+                if stage_changed {
+                    process.stage_started_at = now;
+                }
+                if activity == ProcessActivity::Terminal {
+                    process.finished_at = Some(now);
+                }
+            }
+            None => {
+                row.process = Some(ProcessTrace {
+                    trace_id: new_trace_id(),
+                    revision: 1,
+                    stage,
+                    activity,
+                    path,
+                    stage_started_at: now,
+                    updated_at: now,
+                    finished_at: (activity == ProcessActivity::Terminal).then_some(now),
+                });
+            }
         }
     }
 
@@ -2368,6 +2644,59 @@ mod tests {
         assert_eq!(snapshot.fatigue, 0.0);
         assert_eq!(snapshot.unasked_streak, 0);
         assert_eq!(snapshot.budget_left, 3);
+    }
+
+    #[test]
+    fn gate_process_trace_tracks_stage_and_revision() {
+        let mut book = ParticipationBook::default();
+        book.note_decision(
+            GROUP,
+            1_000,
+            "m1",
+            Some(Trigger::Mention),
+            false,
+            None,
+            None,
+            DecisionOutcome::Pending,
+            false,
+            false,
+        );
+        let view = book.snapshot(1_000);
+        let process = view.decisions[0].process.as_ref().expect("process");
+        assert_eq!(process.stage, ProcessStage::Reply);
+        assert_eq!(process.activity, ProcessActivity::Generating);
+        assert_eq!(process.revision, 1);
+        assert!(process
+            .path
+            .iter()
+            .any(|step| step.stage == ProcessStage::Jev && step.status == PathStatus::Skipped));
+        let trace = process.trace_id.clone();
+        book.note_activity(
+            GROUP,
+            1_001,
+            "m1",
+            ProcessStage::Reply,
+            ProcessActivity::Sending,
+        );
+        book.note_decision(
+            GROUP,
+            1_002,
+            "m1",
+            Some(Trigger::Mention),
+            false,
+            None,
+            None,
+            DecisionOutcome::Sent,
+            false,
+            false,
+        );
+        let view = book.snapshot(1_002);
+        let process = view.decisions[0].process.as_ref().expect("process");
+        assert_eq!(process.trace_id, trace);
+        assert!(process.revision >= 2);
+        assert_eq!(process.activity, ProcessActivity::Terminal);
+        assert_eq!(process.stage, ProcessStage::Reply);
+        assert!(process.finished_at.is_some());
     }
 
     #[test]
