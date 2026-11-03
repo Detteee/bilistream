@@ -1679,6 +1679,7 @@ mod tests {
         let mut cfg = NotifyConfig::default();
         cfg.llm.search = crate::notify::config::LlmSearch {
             enabled: true,
+            mode: crate::notify::config::SearchMode::Priority,
             active_id: "s1".into(),
             max_uses: 2,
             providers: vec![crate::notify::config::SearchProvider {

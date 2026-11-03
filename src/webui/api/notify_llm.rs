@@ -25,7 +25,8 @@ use super::{forbidden_origin, io_status, mutation_allowed, reply};
 use crate::notify::{
     config::{
         llm_base_url_allowed, Auth, Effort, EffortKind, LlmConfig, LlmDecide, LlmModel, LlmSearch,
-        Protocol, SearchKind, ThinkingFormat, LLM_MAX_PROVIDERS, LLM_MAX_SEARCH_PROVIDERS,
+        Protocol, SearchKind, SearchMode, ThinkingFormat, LLM_MAX_PROVIDERS,
+        LLM_MAX_SEARCH_PROVIDERS,
     },
     llm::memory,
     stickers,
@@ -890,6 +891,9 @@ pub(crate) struct SearchUpdate {
     pub(crate) expected_secret_revision: Option<u64>,
     #[serde(default)]
     pub(crate) enabled: bool,
+    /// Older panels omit this field; keep the saved mode in that case.
+    #[serde(default)]
+    pub(crate) mode: Option<SearchMode>,
     #[serde(default)]
     pub(crate) active_id: String,
     #[serde(default)]
@@ -916,6 +920,7 @@ pub(super) fn search_view(
 ) -> Value {
     json!({
         "enabled": cfg.enabled,
+        "mode": cfg.mode,
         "active_id": cfg.active_id,
         "max_uses": cfg.uses(),
         "providers": cfg.providers.iter().map(|p| json!({
@@ -1397,6 +1402,7 @@ fn apply_search(
         build_search_providers(&cfg.llm.search, &existing, &mut update.providers)?;
     cfg.llm.search = LlmSearch {
         enabled: update.enabled,
+        mode: update.mode.unwrap_or(cfg.llm.search.mode),
         active_id: update.active_id.trim().to_string(),
         max_uses: update.max_uses,
         providers,
@@ -3493,6 +3499,194 @@ mod tests {
         let orphan = member_view(&store.1, &std::collections::HashMap::new());
         assert_eq!(orphan[0]["group"], "");
         assert_eq!(orphan[0]["key"], rows[0]["key"]);
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::notify::test_support::TestStore;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn body(mode: Option<&str>, key: Option<&str>) -> Value {
+        let mut body = json!({
+            "enabled": true,
+            "active_id": "s1",
+            "max_uses": 2,
+            "providers": [{"id": "s1", "kind": "brave", "enabled": true}],
+        });
+        if let Some(mode) = mode {
+            body["mode"] = json!(mode);
+        }
+        if let Some(key) = key {
+            body["providers"][0]["api_key"] = json!(key);
+        }
+        body
+    }
+
+    fn save(store: &crate::storage::Store, body: Value) -> Result<Value, RelayError> {
+        apply_search(store, &mut serde_json::from_value(body).unwrap())
+    }
+
+    #[test]
+    fn search_modes_round_trip_and_omitted_mode_and_keys_preserve_saved_values() {
+        let store = TestStore::new("llm-search-mode");
+        let old = save(&store.1, body(None, Some("synthetic-search-key"))).unwrap();
+        assert_eq!(old["search"]["mode"], "priority");
+        let aggregate = save(&store.1, body(Some("aggregate"), None)).unwrap();
+        assert_eq!(aggregate["search"]["mode"], "aggregate");
+        assert_eq!(aggregate["search"]["providers"][0]["key_set"], true);
+        let omitted = save(&store.1, body(None, None)).unwrap();
+        assert_eq!(omitted["search"]["mode"], "aggregate");
+        let (saved, _) = store::load_config(&store.1).unwrap();
+        let (keys, _) = store::load_llm_search_keys(&store.1).unwrap();
+        assert_eq!(saved.llm.search.mode, SearchMode::Aggregate);
+        assert_eq!(keys["s1"].as_str(), "synthetic-search-key");
+        assert_eq!(search_view(&saved.llm.search, &keys), omitted["search"]);
+        assert!(!omitted.to_string().contains("synthetic-search-key"));
+
+        save(&store.1, body(None, Some("synthetic-replacement"))).unwrap();
+        assert_eq!(
+            store::load_llm_search_keys(&store.1).unwrap().0["s1"].as_str(),
+            "synthetic-replacement"
+        );
+        let cleared = save(&store.1, body(None, Some(""))).unwrap();
+        assert_eq!(cleared["search"]["providers"][0]["key_set"], false);
+        assert_eq!(cleared["search"]["mode"], "aggregate");
+        assert!(store::load_llm_search_keys(&store.1).unwrap().0.is_empty());
+        let priority = save(&store.1, body(Some("priority"), None)).unwrap();
+        assert_eq!(priority["search"]["mode"], "priority");
+        assert_eq!(
+            store::load_config(&store.1).unwrap().0.llm.search.mode,
+            SearchMode::Priority
+        );
+    }
+
+    #[test]
+    fn search_mode_and_key_changes_are_atomic_on_config_and_secret_conflicts() {
+        let store = TestStore::new("llm-search-mode-conflict");
+        let before = save(
+            &store.1,
+            body(Some("aggregate"), Some("synthetic-original")),
+        )
+        .unwrap();
+        for stale_field in ["expected_revision", "expected_secret_revision"] {
+            let mut request = body(Some("priority"), Some("synthetic-uncommitted"));
+            request["expected_revision"] = before["revision"].clone();
+            request["expected_secret_revision"] = before["secret_revision"].clone();
+            request[stale_field] = json!(0);
+            let error = save(&store.1, request).unwrap_err();
+            assert!(
+                matches!(error, RelayError::Refused(ref refusal) if refusal.code() == "revision_conflict")
+            );
+            let (cfg, _) = store::load_config(&store.1).unwrap();
+            let (keys, _) = store::load_llm_search_keys(&store.1).unwrap();
+            assert_eq!(cfg.llm.search.mode, SearchMode::Aggregate);
+            assert_eq!(keys["s1"].as_str(), "synthetic-original");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_search_mode_has_the_existing_safe_http_error() {
+        crate::install_crypto_provider();
+        let store = TestStore::new("llm-search-mode-invalid");
+        let auth = AuthState::open(Arc::clone(&store.1), None).unwrap();
+        let response = update_llm_search(
+            Extension(auth),
+            None,
+            HeaderMap::new(),
+            axum::body::Bytes::from(
+                body(Some("unknown-synthetic-mode"), Some("synthetic-key")).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["success"], false);
+        assert_eq!(view["data"]["code"], "invalid_field");
+        assert_eq!(view["data"]["field"], "llm.search");
+        assert!(!view.to_string().contains("unknown-synthetic-mode"));
+        assert!(!view.to_string().contains("synthetic-key"));
+    }
+
+    #[test]
+    fn invalid_search_endpoints_are_rejected_before_saving_either_mode() {
+        let store = TestStore::new("llm-search-mode-address");
+        for mode in ["priority", "aggregate"] {
+            let mut request = body(Some(mode), None);
+            request["providers"][0]["base_url"] = json!("http://remote.example/search");
+            assert!(matches!(
+                save(&store.1, request),
+                Err(RelayError::Invalid("llm.search", _))
+            ));
+        }
+        assert!(store::load_config(&store.1)
+            .unwrap()
+            .0
+            .llm
+            .search
+            .providers
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_single_source_probe_never_calls_the_other_ready_row() {
+        crate::install_crypto_provider();
+        let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let mut app = axum::Router::new();
+        for (index, path) in ["/first", "/second"].into_iter().enumerate() {
+            let calls = Arc::clone(&calls);
+            app = app.route(
+                path,
+                axum::routing::get(move || {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls[index].fetch_add(1, Ordering::SeqCst);
+                        "<rss><channel></channel></rss>"
+                    }
+                }),
+            );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let settings: LlmSearch = serde_json::from_value(json!({
+            "enabled": true, "mode": "aggregate", "active_id": "s2", "max_uses": 3,
+            "providers": [
+                {"id": "s1", "kind": "bing", "enabled": true, "base_url": format!("{base}/first")},
+                {"id": "s2", "kind": "bing", "enabled": true, "base_url": format!("{base}/second")},
+            ],
+        }))
+        .unwrap();
+        let response =
+            run_search_probe(settings.clone(), &BTreeMap::new(), Some("bare probe")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            (
+                calls[0].load(Ordering::SeqCst),
+                calls[1].load(Ordering::SeqCst)
+            ),
+            (0, 1)
+        );
+        let mut row_only = settings;
+        row_only.active_id = "s1".into();
+        row_only.providers.truncate(1);
+        let response = run_search_probe(row_only, &BTreeMap::new(), Some("row probe")).await;
+        task.abort();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            (
+                calls[0].load(Ordering::SeqCst),
+                calls[1].load(Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
     }
 }
 

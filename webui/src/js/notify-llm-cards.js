@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -1459,7 +1459,7 @@ function renderPersonaInto(doc, els, personas, options = {}) {
 // ---------- 联网搜索 ----------
 
 function searchProviderRows(doc, providers, activeId, options = {}) {
-  const activeIndex = searchActiveIndex(providers, activeId);
+  const plan = searchProviderPlan(providers, activeId, options.mode, options.maxUses);
   return providers.map((provider, index) => {
     const key = searchProviderKey(provider);
     const editingHere = options.editing === true && key === options.editingKey;
@@ -1482,7 +1482,7 @@ function searchProviderRows(doc, providers, activeId, options = {}) {
     active.value = key;
     active.checked = key === activeId || (!activeId && providers[0] && searchProviderKey(providers[0]) === key);
     active.disabled = options.disabled === true || options.editing === true;
-    active.setAttribute('aria-label', '设为当前优先搜索源（其后已启用就绪源作备用）');
+    active.setAttribute('aria-label', `优先使用「${searchProviderLabel(provider)}」搜索`);
     active.addEventListener('change', () => handlers.setSearchActive?.(key));
 
     const ready = searchProviderReady(provider);
@@ -1491,7 +1491,7 @@ function searchProviderRows(doc, providers, activeId, options = {}) {
     dot.setAttribute('role', 'img');
     const readyLabel = ready
       ? '已就绪'
-      : (searchKindNeedsKey(provider.kind) && !provider.key_set ? '未配置密钥，此源未就绪' : '未启用');
+      : (provider.enabled === false ? '未启用' : '未配置密钥，此源未就绪');
     dot.setAttribute('title', readyLabel);
     dot.setAttribute('aria-label', readyLabel);
 
@@ -1502,8 +1502,7 @@ function searchProviderRows(doc, providers, activeId, options = {}) {
     tag.className = 'cluster-badge notify-llm-provider-tag';
     tag.textContent = LLM_SEARCH_KIND_LABELS[provider.kind] || provider.kind;
     info.append(active, dot, name, tag);
-    // Role badge: 当前 = active; 备用 = ready AFTER active only; 前序 = ready BEFORE (no wrap).
-    const badge = searchProviderRole(provider, index, activeIndex);
+    const badge = searchProviderRole(provider, index, plan);
     const role = doc.createElement('span');
     role.className = 'cluster-badge notify-llm-search-role';
     role.textContent = badge.text;
@@ -1621,7 +1620,7 @@ function searchProviderEditor(doc, provider, options = {}) {
   url.disabled = disabled;
   const enabledHelp = doc.createElement('small');
   enabledHelp.className = 'settings-help-text';
-  enabledHelp.textContent = LLM_SEARCH_PRIORITY_HELP;
+  enabledHelp.textContent = searchModeHelp(options.mode);
   fields.append(
     field(doc, kind.id, '搜索服务', kind, '免 Key：Bing / DuckDuckGo；其余需密钥。切换类型后密钥栏会跟着开/关。'),
     enabledRow,
@@ -1695,13 +1694,20 @@ function renderSearchProviders(doc, els, current, options = {}) {
   const editing = options.editing === true;
   // Draft (add/edit/delete before 「保存搜索设置」) wins over the saved view.
   const search = normalizeSearch(current?.search);
-  const providers = Array.isArray(state.searchProviderDraft)
-    ? state.searchProviderDraft.map(normalizeSearchProvider)
-    : search.providers;
+  const providers = (state.searchProviderDraft || search.providers).map(provider => {
+    const next = normalizeSearchProvider(provider);
+    const key = searchProviderKey(next);
+    if (state.searchProviderKeys.has(key)) next.key_set = Boolean(state.searchProviderKeys.get(key)?.trim());
+    return next;
+  });
   const activeId = options.activeId ?? search.active_id;
+  const mode = els.searchMode?.value || search.mode;
+  setText(els.searchModeHelp, searchModeHelp(mode));
   els.searchProviderList.replaceChildren(...searchProviderRows(doc, providers, activeId, {
     disabled,
     editing,
+    mode,
+    maxUses: els.searchUses?.value || search.max_uses,
     editingKey: state.editingSearchProvider,
   }));
   setText(els.searchProviderCount, `${providers.length} / ${LLM_MAX_SEARCH_PROVIDERS}`);
@@ -1714,8 +1720,10 @@ function renderSearchProviders(doc, els, current, options = {}) {
 function renderSearchControls(els, current, options = {}) {
   if (!els?.searchEnabled) return;
   const disabled = options.busy === true || current?.ready !== true;
+  const editing = state.editingSearchProvider !== null;
   if (els.searchEnabled) els.searchEnabled.disabled = disabled;
-  if (els.searchUses) els.searchUses.disabled = disabled;
+  if (els.searchMode) els.searchMode.disabled = disabled || editing;
+  if (els.searchUses) els.searchUses.disabled = disabled || editing;
   if (els.searchSave) els.searchSave.disabled = disabled || state.editingSearchProvider !== null;
   if (els.searchTest) els.searchTest.disabled = disabled || state.editingSearchProvider !== null;
   if (els.searchProviderAdd) {
@@ -1733,6 +1741,7 @@ function renderSearchInto(doc, els, current, options = {}) {
   if (!els?.searchEnabled) return;
   const search = normalizeSearch(current?.search);
   if (els.searchEnabled) els.searchEnabled.checked = search.enabled;
+  if (els.searchMode) els.searchMode.value = search.mode;
   if (els.searchUses) els.searchUses.value = String(search.max_uses);
   if (els.searchError) {
     els.searchError.hidden = true;

@@ -569,7 +569,6 @@ function ensureSearchDraft() {
 }
 
 function currentSearchActiveId() {
-  const draft = state.searchProviderDraft;
   const saved = normalizeSearch(state.view?.search);
   if (state._searchActiveId) return state._searchActiveId;
   return saved.active_id;
@@ -582,6 +581,7 @@ function readSearchForm() {
     : normalizeSearch(state.view?.search).providers.map(cloneSearchProvider);
   return {
     enabled: els.searchEnabled?.checked === true,
+    mode: els.searchMode?.value ?? state.view?.search?.mode,
     maxUses: els.searchUses?.value ?? '',
     activeId: currentSearchActiveId(),
     providers,
@@ -690,7 +690,6 @@ function deleteSearchProvider(key) {
 
 function setSearchActive(key) {
   state._searchActiveId = key;
-  // Re-render so 当前 / 备用 / 前序 badges follow the new radio.
   refreshSearchProviders();
 }
 
@@ -726,7 +725,7 @@ async function testSearch() {
     const data = result?.data || {};
     const titles = Array.isArray(data.titles) ? data.titles.filter(Boolean) : [];
     const label = data.backend || data.provider_id || active?.kind || 'search';
-    const head = `让 ${label} 查「${data.query || ''}」：`;
+    const head = `单源测试：让 ${label} 查「${data.query || ''}」：`;
     const line = data.hits
       ? `${head}${data.hits} 条${titles.length ? `，第一条「${titles[0]}」` : ''}（${data.elapsed_ms ?? 0}ms）`
       : `${head}0 条。后端通了，但这次没结果。`;
@@ -750,17 +749,16 @@ async function saveSearch() {
   hideError(els.searchError);
   state.searchBusy = true;
   screen.renderSearchControls(els, state.view, { busy: true });
+  const form = readSearchForm();
   try {
-    const form = readSearchForm();
     // 新行 id 为空，让服务端发号；searchProviderKey('') === NEW_SEARCH_PROVIDER_ID，与 keys Map 对齐。
-    form.providers = form.providers.map(provider => {
+    const providers = form.providers.map(provider => {
       const next = cloneSearchProvider(provider);
       if (!next.id || next.id === NEW_SEARCH_PROVIDER_ID) next.id = '';
       return next;
     });
-    form.keys = state.searchProviderKeys;
-    if (form.activeId === NEW_SEARCH_PROVIDER_ID) form.activeId = '';
-    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, form)));
+    const payload = { ...form, providers, activeId: form.activeId === NEW_SEARCH_PROVIDER_ID ? '' : form.activeId };
+    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, payload)));
     if (saved?.search) {
       state.view = {
         ...state.view,
@@ -779,12 +777,21 @@ async function saveSearch() {
     setText(next.searchResult, '已保存');
     showNotification('搜索设置已保存', 'success');
   } catch (error) {
-    if (isConflict(error)) await reloadPanel();
+    if (isConflict(error)) {
+      await reloadPanel();
+      // Reload advances revisions; keep the user's search draft for an explicit retry.
+      state.searchProviderDraft = form.providers;
+      state.searchProviderKeys = form.keys;
+      state._searchActiveId = form.activeId;
+      const next = elements();
+      if (next.searchEnabled) next.searchEnabled.checked = form.enabled;
+      if (next.searchMode) next.searchMode.value = form.mode;
+      if (next.searchUses) next.searchUses.value = form.maxUses;
+    }
     state.searchBusy = false;
     const next = elements();
-    screen.renderSearchControls(next, state.view, { busy: false });
+    refreshSearchProviders();
     showError(next.searchError, searchErrorMessage(error));
-    refreshSearchDirty();
   }
 }
 
@@ -1896,9 +1903,10 @@ function wire() {
     markDirty();
   });
   els.model?.addEventListener('change', markDirty);
-  // 搜索设置单独保存（多源列表 + 总开关 / 次数）。
+  // 搜索设置单独保存；模式与次数决定当前参与查询的源。
   els.searchEnabled?.addEventListener('change', refreshSearchDirty);
-  els.searchUses?.addEventListener('input', refreshSearchDirty);
+  els.searchMode?.addEventListener('change', refreshSearchProviders);
+  els.searchUses?.addEventListener('input', refreshSearchProviders);
   els.searchProviderAdd?.addEventListener('click', beginSearchProviderAdd);
   els.searchSave?.addEventListener('click', saveSearch);
   els.searchTest?.addEventListener('click', testSearch);

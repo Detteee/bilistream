@@ -4662,6 +4662,7 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-search-not-ready {
   color: var(--text-dim);
   font-weight: 500;
+  flex: 1 1 100%;
 }
 .notify-settings .notify-llm-search-role[data-role="standby"] {
   color: var(--text-dim);
@@ -4871,6 +4872,19 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-search-provider-card .notify-llm-provider-actions {
   max-width: 100%;
+  flex: 1 1 100%;
+}
+.notify-settings .notify-llm-search-provider-card .notify-llm-provider-head {
+  flex-wrap: wrap;
+}
+.notify-settings .notify-llm-search-provider-card .notify-llm-provider-info {
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+}
+.notify-settings .notify-llm-search-provider-card .notify-llm-provider-name {
+  flex: 1 1 9rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .notify-settings .notify-llm-provider-delete {
   color: var(--danger);

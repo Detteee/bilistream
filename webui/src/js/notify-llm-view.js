@@ -58,7 +58,8 @@ export const LLM_SEARCH_KIND_LABELS = {
   serper: 'Serper',
 };
 export const LLM_SEARCH_FREE_KINDS = Object.freeze(['bing', 'duckduckgo']);
-export const LLM_SEARCH_PRIORITY_HELP = '列表顺序是优先级。当前选中的源先搜；仅当网络失败或服务端 5xx 时按向下顺序换下一个已启用且就绪的源。空结果或 4xx 不切换。不会合并多个源的结果。';
+export const LLM_SEARCH_PRIORITY_HELP = '列表顺序是优先级。优先使用选中的就绪源；未就绪时从首个就绪源开始。仅当网络失败或服务端 5xx 时向下换源，空结果或 4xx 不切换。不会合并多个源的结果。';
+export const LLM_SEARCH_AGGREGATE_HELP = '优先使用选中的就绪源，再按列表顺序选另一家，最多两源并行，共用 8 秒时限。合并去重并保留来源，一家失败仍可用另一家的结果。优先源未就绪时从首个就绪源开始，剩余次数不足时只查优先源。';
 export const LLM_SEARCH_ROLE_PRIOR_TITLE = '本次不回绕';
 export const LLM_SEARCH_ROLE_STANDBY_TITLE = '当前源不可达时按优先级换到此源';
 export const LLM_MAX_SEARCH_PROVIDERS = 8;
@@ -339,6 +340,8 @@ export const IDS = {
   aliases: 'notify-llm-aliases',
   aliasesCount: 'notify-llm-aliases-count',
   searchEnabled: 'notify-llm-search-enabled',
+  searchMode: 'notify-llm-search-mode',
+  searchModeHelp: 'notify-llm-search-mode-help',
   searchUses: 'notify-llm-search-uses',
   searchProviderList: 'notify-llm-search-provider-list',
   searchProviderCount: 'notify-llm-search-provider-count',
@@ -1135,23 +1138,49 @@ export function searchProviderReady(provider) {
   return true;
 }
 
-/// Active index in providers[]: explicit active_id, else first row (implicit primary).
+export function normalizeSearchMode(mode) {
+  return mode === 'aggregate' ? 'aggregate' : 'priority';
+}
+
+export function searchModeHelp(mode) {
+  return normalizeSearchMode(mode) === 'aggregate' ? LLM_SEARCH_AGGREGATE_HELP : LLM_SEARCH_PRIORITY_HELP;
+}
+
+/// Runtime primary: selected ready row, else the first ready row.
 export function searchActiveIndex(providers, activeId) {
   const list = Array.isArray(providers) ? providers : [];
   const want = String(activeId ?? '');
   if (want) {
-    const idx = list.findIndex(p => searchProviderKey(p) === want);
+    const idx = list.findIndex(p => searchProviderKey(p) === want && searchProviderReady(p));
     if (idx >= 0) return idx;
   }
-  return list.length ? 0 : -1;
+  return list.findIndex(searchProviderReady);
 }
 
-/// Role badge for one search-provider card (failover truth: 备用 = ready after active only).
-export function searchProviderRole(provider, index, activeIndex) {
+/// Configured slots only; the runtime further limits these by the turn's remaining allowance.
+export function searchProviderPlan(providers, activeId, mode, maxUses) {
+  const list = Array.isArray(providers) ? providers : [];
+  const activeIndex = searchActiveIndex(list, activeId);
+  const selected = activeIndex < 0 ? [] : [activeIndex];
+  if (normalizeSearchMode(mode) === 'aggregate' && selected.length && searchUses(maxUses, LLM_SEARCH_DEFAULT_USES) > 1) {
+    const other = list.findIndex((p, index) => index !== activeIndex && searchProviderReady(p));
+    if (other >= 0) selected.push(other);
+  }
+  return { mode: normalizeSearchMode(mode), activeIndex, selected };
+}
+
+export function searchProviderRole(provider, index, plan) {
   const p = normalizeSearchProvider(provider);
   const ready = searchProviderReady(p);
+  const { activeIndex } = plan;
   if (p.enabled === false) {
     return { text: '未启用', role: 'off', title: '' };
+  }
+  if (ready && plan.mode === 'aggregate') {
+    if (plan.selected.includes(index)) {
+      return { text: index === activeIndex ? '聚合主源' : '参与聚合', role: 'aggregate', title: '按当前次数设置参与查询，实际还受本轮剩余次数限制' };
+    }
+    return { text: '候选', role: 'candidate', title: '当前设置最多选择两个就绪源，不追加第三家' };
   }
   if (ready && index === activeIndex) {
     return { text: '当前', role: 'active', title: '' };
@@ -1209,6 +1238,7 @@ export function normalizeSearch(raw) {
   if (!activeId && providers.length) activeId = providers[0].id || '';
   return {
     enabled: source.enabled === true,
+    mode: normalizeSearchMode(source.mode),
     active_id: activeId,
     max_uses: clampSearchUses(uses),
     providers,
@@ -1377,6 +1407,7 @@ export function searchPatch(view, form = {}) {
   const patch = {
     expected_revision: intOr(view?.revision, 0),
     enabled: form.enabled === true,
+    mode: normalizeSearchMode(form.mode ?? saved.mode),
     active_id: String(form.activeId ?? form.active_id ?? saved.active_id ?? ''),
     max_uses: searchUses(form.maxUses ?? form.max_uses, saved.max_uses),
     providers: searchProvidersPayload(providers, keys),
@@ -1404,6 +1435,7 @@ export function searchDirty(saved, form = {}) {
   const providers = Array.isArray(form.providers) ? form.providers.map(normalizeSearchProvider) : base.providers;
   const activeId = String(form.activeId ?? form.active_id ?? base.active_id ?? '');
   return (form.enabled === true) !== base.enabled
+    || normalizeSearchMode(form.mode ?? base.mode) !== base.mode
     || activeId !== base.active_id
     || searchUses(form.maxUses ?? form.max_uses, base.max_uses) !== base.max_uses
     || !searchProvidersEqual(providers, base.providers)

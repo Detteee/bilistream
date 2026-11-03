@@ -491,6 +491,7 @@ pub struct KnowledgeSource {
 #[derive(Debug, Serialize, Clone, PartialEq, Eq, Default)]
 pub struct LlmSearch {
     pub enabled: bool,
+    pub mode: SearchMode,
     /// Which provider to try first when that row is ready. Empty (or unknown)
     /// falls back to the first ready provider in list order.
     pub active_id: String,
@@ -498,6 +499,14 @@ pub struct LlmSearch {
     /// read as the default rather than as "no limit".
     pub max_uses: u8,
     pub providers: Vec<SearchProvider>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Priority,
+    Aggregate,
 }
 
 impl LlmSearch {
@@ -532,6 +541,8 @@ impl<'de> Deserialize<'de> for LlmSearch {
             #[serde(default)]
             enabled: bool,
             #[serde(default)]
+            mode: SearchMode,
+            #[serde(default)]
             active_id: String,
             #[serde(default)]
             max_uses: u8,
@@ -547,6 +558,7 @@ impl<'de> Deserialize<'de> for LlmSearch {
         if let Some(providers) = raw.providers {
             return Ok(Self {
                 enabled: raw.enabled,
+                mode: raw.mode,
                 active_id: raw.active_id,
                 max_uses: raw.max_uses,
                 providers,
@@ -556,6 +568,7 @@ impl<'de> Deserialize<'de> for LlmSearch {
         let Some(backend) = raw.backend else {
             return Ok(Self {
                 enabled: raw.enabled,
+                mode: raw.mode,
                 active_id: raw.active_id,
                 max_uses: raw.max_uses,
                 providers: Vec::new(),
@@ -564,6 +577,7 @@ impl<'de> Deserialize<'de> for LlmSearch {
         match backend {
             LegacySearchBackend::Off => Ok(Self {
                 enabled: false,
+                mode: raw.mode,
                 active_id: String::new(),
                 max_uses: raw.max_uses,
                 providers: Vec::new(),
@@ -572,6 +586,7 @@ impl<'de> Deserialize<'de> for LlmSearch {
                 let kind = other.into_kind();
                 Ok(Self {
                     enabled: raw.enabled,
+                    mode: raw.mode,
                     active_id: "s1".to_string(),
                     max_uses: raw.max_uses,
                     providers: vec![SearchProvider {
@@ -1407,6 +1422,7 @@ mod tests {
         )
         .unwrap();
         assert!(legacy.enabled);
+        assert_eq!(legacy.mode, SearchMode::Priority);
         assert_eq!(legacy.active_id, "s1");
         assert_eq!(legacy.providers.len(), 1);
         assert_eq!(legacy.providers[0].id, "s1");
@@ -1420,6 +1436,7 @@ mod tests {
             serde_json::from_str(r#"{"enabled":true,"backend":"off","endpoint":"","max_uses":1}"#)
                 .unwrap();
         assert!(!off.enabled);
+        assert_eq!(off.mode, SearchMode::Priority);
         assert!(off.providers.is_empty());
         assert_eq!(off.active_id, "");
         // New shape with an empty providers list is not re-migrated.
@@ -1428,6 +1445,32 @@ mod tests {
                 .unwrap();
         assert!(empty.providers.is_empty());
         assert!(!empty.enabled);
+        assert_eq!(empty.mode, SearchMode::Priority);
+    }
+
+    #[test]
+    fn search_mode_defaults_in_old_shapes_and_round_trips_in_every_shape() {
+        for shape in [
+            serde_json::json!({}),
+            serde_json::json!({"providers": []}),
+            serde_json::json!({"backend": "bing"}),
+            serde_json::json!({"backend": "off"}),
+        ] {
+            let old: LlmSearch = serde_json::from_value(shape.clone()).unwrap();
+            assert_eq!(old.mode, SearchMode::Priority);
+            assert_eq!(old.uses(), 2);
+            for mode in ["priority", "aggregate"] {
+                let mut explicit = shape.clone();
+                explicit["mode"] = serde_json::json!(mode);
+                let parsed: LlmSearch = serde_json::from_value(explicit).unwrap();
+                let saved = serde_json::to_value(&parsed).unwrap();
+                assert_eq!(saved["mode"], mode);
+                assert_eq!(serde_json::from_value::<LlmSearch>(saved).unwrap(), parsed);
+            }
+            let mut invalid = shape;
+            invalid["mode"] = serde_json::json!("all_sources");
+            assert!(serde_json::from_value::<LlmSearch>(invalid).is_err());
+        }
     }
 
     #[test]

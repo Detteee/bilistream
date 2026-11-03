@@ -228,7 +228,7 @@ export function createMockServer() {
         const [code, body] = notify.route('PUT', path, patch);
         return send(body, code);
       }
-      if (req.method === 'PUT' && path.startsWith('/api/notify/llm/knowledge/')) {
+      if (req.method === 'PUT' && (path.startsWith('/api/notify/llm/knowledge/') || path === '/api/notify/llm/search')) {
         let text = ''; for await (const chunk of req) text += chunk;
         const patch = JSON.parse(text || '{}');
         const action = notify.route('PUT', path, patch);

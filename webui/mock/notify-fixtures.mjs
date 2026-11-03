@@ -141,6 +141,10 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   };
   const llmPersonas = () => JSON.parse(JSON.stringify(personas));
   const knowledgePacks = [{ id: 'demo-pack', title: '示例知识包', files: [{ path: 'note.md', title: '说明', bytes: 12, uploadable: true }] }];
+  let searchSettings = {
+    enabled: true, mode: 'priority', active_id: 's1', max_uses: 2,
+    providers: [{ id: 's1', name: '示例搜索源 001', kind: 'tavily', base_url: '', enabled: true, key_set: true }],
+  };
   const llmConfig = () => ({
     enabled: true,
     episodic: true,
@@ -178,7 +182,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     packs: { packs: knowledgePacks, errors: [] },
     selection: llmConfig().model,
     personas: llmPersonas(),
-    search: { enabled: true, backend: 'tavily', endpoint: '', max_uses: 2, key_set: true },
+    search: searchSettings,
     decide: { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, style: 'chat', key_set: true },
     comment_live: true,
     wake: llmConfig().wake,
@@ -311,6 +315,29 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
+      if (path === '/api/notify/llm/search' && method === 'PUT') {
+        if (body.expected_revision != null && body.expected_revision !== revision) {
+          return [409, { success: false, data: { code: 'revision_conflict', current_revision: revision } }];
+        }
+        searchSettings = {
+          enabled: body.enabled === true, mode: body.mode ?? searchSettings.mode,
+          active_id: body.active_id || '', max_uses: body.max_uses ?? 2,
+          providers: (body.providers || []).map((provider, index) => ({
+            id: provider.id || `s${index + 1}`, name: provider.name, kind: provider.kind,
+            base_url: provider.base_url || '', enabled: provider.enabled !== false,
+            key_set: Object.hasOwn(provider, 'api_key') ? Boolean(provider.api_key?.trim())
+              : searchSettings.providers.find(saved => saved.id === provider.id)?.key_set === true,
+          })),
+        };
+        revision += 1;
+        return [200, { success: true, data: { revision, search: searchSettings } }];
+      }
+      if (path === '/api/notify/llm/search/test' && method === 'POST') {
+        return [200, { success: true, data: {
+          backend: body.kind || 'tavily', provider_id: body.id || searchSettings.active_id,
+          query: '示例查询', hits: 1, titles: ['示例搜索结果'], elapsed_ms: 12,
+        } }];
+      }
       if (path === '/api/notify/llm/personas/presets' && method === 'GET') {
         return [200, { success: true, data: {
           presets: [{ name: '文文', description: '陪伴猫娘', type: 'main', tags: [], keywords: ['文文'], raw_path: 'https://example.com/wenwen.yml' }],
