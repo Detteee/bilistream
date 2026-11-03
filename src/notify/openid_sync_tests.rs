@@ -4,6 +4,117 @@
 //! `worker_tests.rs`.
 
 use super::*;
+
+#[test]
+fn relayed_control_source_may_be_this_installation_but_not_a_removed_member() {
+    let node = crate::notify::test_support::TestStore::new("control-origin");
+    let members: Vec<serde_json::Value> = ["a", "b"].into_iter().map(|id| serde_json::json!({
+        "member_id":id,"public_key":"synthetic-public-key","node_id":id,"name":id,
+        "api_url":"https://fixture.invalid","priority":0,
+    })).collect();
+    node.1.write(crate::cluster::membership::MANIFEST_RECORD, serde_json::json!({
+        "version":1,"cluster_id":"synthetic-cluster","revision":4,"digest":"synthetic-digest",
+        "members":members,"public_member_id":null,
+    })).unwrap();
+    // SignedLink returns only other members. B still relays A's own last
+    // checkpoint when A restarts; source membership uses the complete roster.
+    let peers = vec!["b".into()];
+    assert!(control_source_is_member(&node.1, &peers, "a").unwrap());
+    assert!(control_source_is_member(&node.1, &peers, "b").unwrap());
+    assert!(!control_source_is_member(&node.1, &peers, "removed").unwrap());
+}
+
+#[tokio::test]
+async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_together() {
+    use crate::notify::{
+        bot_profile, groups,
+        llm::{knowledge, memory},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct TextPeer {
+        source: Arc<Store>,
+        fail_body: AtomicBool,
+    }
+    #[async_trait]
+    impl PeerLink for TextPeer {
+        fn members(&self) -> io::Result<(u64, Vec<String>)> {
+            Ok((7, vec!["source".into()]))
+        }
+        async fn push(&self, _: u64, _: &str, _: &OpenidCopy) -> Result<PushAck, LinkError> {
+            Err(LinkError::Refused)
+        }
+        async fn pull(&self, _: u64, _: &str) -> Result<OpenidCopy, LinkError> {
+            store::export_copy(&self.source).map_err(|_| LinkError::Refused)
+        }
+        async fn text(&self, _: u64, _: &str, request: &TextRequest) -> Result<Vec<u8>, LinkError> {
+            if matches!(request, TextRequest::Body { .. })
+                && self.fail_body.swap(false, Ordering::SeqCst)
+            {
+                return Err(LinkError::Unreachable);
+            }
+            let data = serve_text(&self.source, request).map_err(|_| LinkError::Refused)?;
+            serde_json::to_vec(&serde_json::json!({"success":true,"data":data}))
+                .map_err(|_| LinkError::Refused)
+        }
+    }
+    let source = crate::notify::test_support::TestStore::new("profile-text-source");
+    let target = crate::notify::test_support::TestStore::new("profile-text-target");
+    groups::discovered(&source.1, "SOURCE_TEXT_GROUP", 1, "source").unwrap();
+    groups::discovered(&target.1, "OTHER_TEXT_GROUP", 1, "target").unwrap();
+    knowledge::upload(
+        &target.1,
+        "old.md",
+        "旧文档",
+        "旧群知识".as_bytes(),
+        knowledge::Scope::local_ids(vec![1]),
+    )
+    .unwrap();
+    let doc = knowledge::upload(
+        &source.1,
+        "source.md",
+        "同一份知识",
+        "字幕组的群内称呼解释".as_bytes(),
+        knowledge::Scope::local_ids(vec![1]),
+    )
+    .unwrap();
+    let salt = "23".repeat(32);
+    let memory_value = serde_json::json!({"revision":4,"updated_at":10,"salt":salt,
+        "episodes":[{"local_id":1,"text":"群友本周会看联动","at":7,"importance":3,"expires_at":12345}],
+        "members":[{"local_id":1,"key":"1111222233334444","label":"群友","facts":"喜欢联动","at":8}]});
+    let saved_memory = memory_value.clone();
+    bot_profile::mutate(&source.1, move |tx| tx.write(memory::MEMORY_RECORD, saved_memory)).unwrap();
+    let mut cfg = store::load_config(&source.1).unwrap().0;
+    cfg.llm.aliases = vec!["群助手".into()];
+    store::save_config(&source.1, &cfg, None).unwrap();
+    let peer = TextPeer {
+        source: Arc::clone(&source.1),
+        fail_body: AtomicBool::new(true),
+    };
+    assert!(pull_all(&target.1, &peer).await.unwrap());
+    assert!(bot_profile::pending(&target.1).unwrap().is_some());
+    assert_eq!(
+        groups::load(&target.1).unwrap().groups[0].openid,
+        "OTHER_TEXT_GROUP"
+    );
+    assert_eq!(knowledge::list(&target.1).unwrap()[0].filename, "old.md");
+    assert!(target.1.read(memory::MEMORY_RECORD).unwrap().is_none());
+    assert!(pull_all(&target.1, &peer).await.unwrap());
+    assert!(bot_profile::pending(&target.1).unwrap().is_none());
+    assert_eq!(
+        groups::load(&target.1).unwrap().groups[0].openid,
+        "SOURCE_TEXT_GROUP"
+    );
+    assert_eq!(knowledge::list(&target.1).unwrap()[0].id, doc.id);
+    assert_eq!(
+        target.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value,
+        memory_value
+    );
+    assert!(bot_profile::status(&target.1).unwrap().text_data_current);
+    knowledge::delete(&source.1, &doc.id).unwrap();
+    assert!(pull_all(&target.1, &peer).await.unwrap());
+    assert!(knowledge::list(&target.1).unwrap().is_empty());
+    assert!(bot_profile::status(&target.1).unwrap().text_data_current);
+}
 use crate::notify::store::{
     accept_copy, export_copy, load_openid, write_openid, CopyState, OpenidChange, OpenidWrite,
 };
@@ -243,7 +354,7 @@ async fn a_removed_member_can_neither_push_nor_pull_and_loses_its_copy() {
         Err(ServeRefusal::NotMember)
     );
     assert_eq!(
-        serve_pull(&b.1, "x", &members, true, true, true).map(|_| ()),
+        serve_pull(&b.1, "x", &members, true, true, true, true).map(|_| ()),
         Err(ServeRefusal::NotMember)
     );
     assert_eq!(

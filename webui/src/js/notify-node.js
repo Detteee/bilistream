@@ -1,4 +1,4 @@
-// notify-node.js — QQ 运行位置：跟随转播节点，还是由操作者指定的某个成员节点。
+// notify-node.js — QQ 优先运行位置；可用备机在优先节点离线后接管。
 //
 // The choice lives in cluster settings (`cluster.notify_node`) so every node
 // reads the same answer; this module only turns the notify status into a
@@ -23,13 +23,13 @@ export function notifyNodeChoices(status) {
   return choices;
 }
 
-/** One line under the select. */
+/** Preference is separate from the currently elected sender. */
 export function notifyNodeHint(status) {
   if (!status?.cluster_enabled) return '未启用集群：QQ 固定在本节点运行。';
   const pin = typeof status?.notify_node === 'string' ? status.notify_node.trim() : '';
-  if (!pin) return '跟随转播节点：哪台在转播，QQ 就在哪台。';
-  if (pin === status?.node_id) return `已指定本节点（${pin}）运行。`;
-  return `已指定 ${pin} 运行；本节点待命，网关与发送都交给它。`;
+  if (!pin) return '优先跟随转播节点；不可用时由已同步的可用节点接管。';
+  const name = pin === status?.node_id ? `本节点（${pin}）` : pin;
+  return `优先在 ${name} 运行；离线后由已同步的可用节点接管，稳定恢复后有序切回。`;
 }
 
 /** Changes whenever the select's options or its committed value change. */

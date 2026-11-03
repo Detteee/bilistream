@@ -145,7 +145,7 @@ const MEMBER_LABEL_CHARS: usize = 24;
 /// How many `@` message ids are remembered per scope. The same message can also
 /// arrive as a `GROUP_MESSAGE_CREATE`, and answering it twice is the one
 /// duplicate a group would actually notice.
-const ASKED_IDS: usize = 16;
+pub(crate) const ASKED_IDS: usize = 16;
 
 /// How many of our own group message handles are remembered per scope, so a
 /// later message that quotes one can be recognised as a reply to us. Each
@@ -249,18 +249,25 @@ pub(crate) struct Member {
 pub(crate) struct Lease {
     memory: Arc<Mutex<Memory>>,
     scope: Scope,
+    direct_epoch: u64,
 }
 
 impl Lease {
     pub(crate) fn scope(&self) -> Scope {
         self.scope
     }
+
+    pub(crate) fn is_current(&self) -> bool {
+        lock(&self.memory).lease_current(self)
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut memory = lock(&self.memory);
-        memory.release(self.scope);
+        if memory.lease_current(self) {
+            memory.release(self.scope);
+        }
     }
 }
 
@@ -271,9 +278,10 @@ pub(crate) struct Memory {
     short: HashMap<Scope, Ring>,
     inflight: HashMap<Scope, u32>,
     running: u32,
+    direct_epoch: u64,
     channels: ChannelIndex,
-    /// Message ids already answered as an `@`, oldest first.
-    asked: HashMap<Scope, VecDeque<String>>,
+    /// Digests of answered inputs and their original time, oldest first.
+    asked: HashMap<Scope, Vec<crate::notify::bot_control::Asked>>,
     /// Ids of our own group messages, oldest first.
     said: HashMap<Scope, VecDeque<String>>,
 }
@@ -304,7 +312,63 @@ impl Memory {
         Some(Lease {
             memory: Arc::clone(memory),
             scope,
+            direct_epoch: held.direct_epoch,
         })
+    }
+
+    /// Retire only this binding's private conversation. A delayed old Lease
+    /// must not release the next binding's slot or count against its capacity.
+    pub(crate) fn rotate_direct(&mut self) {
+        self.direct_epoch = self.direct_epoch.wrapping_add(1);
+        self.short.remove(&Scope::Direct);
+        self.asked.remove(&Scope::Direct);
+        self.said.remove(&Scope::Direct);
+        if let Some(count) = self.inflight.remove(&Scope::Direct) {
+            self.running = self.running.saturating_sub(count);
+        }
+    }
+
+    /// Canonical group ids may be replaced by an authoritative profile. Keep
+    /// only unchanged identity mappings; never attribute an old id's local
+    /// reply/dedup facts to the new group occupying that number.
+    pub(crate) fn retain_group_scopes(&mut self, unchanged: &std::collections::HashSet<u32>) {
+        let keep = |scope: &Scope| match scope {
+            Scope::Direct => true,
+            Scope::Group(id) => unchanged.contains(id),
+        };
+        self.short.retain(|scope, _| keep(scope));
+        self.asked.retain(|scope, _| keep(scope));
+        self.said.retain(|scope, _| keep(scope));
+    }
+
+    fn lease_current(&self, lease: &Lease) -> bool {
+        lease.scope != Scope::Direct || lease.direct_epoch == self.direct_epoch
+    }
+
+    pub(crate) fn turns_for(
+        &self,
+        lease: &Lease,
+        now: u64,
+        budgets: RingBudgets,
+    ) -> Vec<(String, String)> {
+        if self.lease_current(lease) {
+            self.turns_with(lease.scope, now, budgets)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn remember_current(
+        &mut self,
+        lease: &Lease,
+        user: &str,
+        assistant: &str,
+        now: u64,
+        budgets: RingBudgets,
+    ) {
+        if self.lease_current(lease) {
+            self.remember_with(lease.scope, user, assistant, now, budgets);
+        }
     }
 
     /// Peek whether this scope already holds a reply lease (R-flight).
@@ -324,7 +388,7 @@ impl Memory {
 
     /// Record a turn under explicit short-ring budgets. Returns the turns the
     /// budget dropped (oldest first).
-    pub(crate) fn remember_with(
+    fn remember_with(
         &mut self,
         scope: Scope,
         user: &str,
@@ -379,12 +443,7 @@ impl Memory {
         self.turns_with(scope, now, RingBudgets::default())
     }
 
-    pub(crate) fn turns_with(
-        &self,
-        scope: Scope,
-        now: u64,
-        budgets: RingBudgets,
-    ) -> Vec<(String, String)> {
+    fn turns_with(&self, scope: Scope, now: u64, budgets: RingBudgets) -> Vec<(String, String)> {
         let Some(ring) = self.short.get(&scope) else {
             return Vec::new();
         };
@@ -397,14 +456,50 @@ impl Memory {
             .collect()
     }
 
-    /// Remember that `msg_id` was already answered as an `@`.
-    pub(crate) fn note_asked(&mut self, scope: Scope, msg_id: &str) {
-        push_id(&mut self.asked, scope, msg_id, ASKED_IDS);
+    /// Remember the original arrival time; duplicate deliveries cannot renew
+    /// the longest QQ passive window or expose raw message ids to peers.
+    pub(crate) fn note_asked_at(&mut self, scope: Scope, msg_id: &str, now: u64) {
+        if msg_id.is_empty() {
+            return;
+        }
+        let row = crate::notify::bot_control::Asked {
+            hash: asked_hash(msg_id),
+            at: now,
+        };
+        crate::notify::bot_control::merge_asked(self.asked.entry(scope).or_default(), &[row], now);
     }
 
-    /// Whether this message was already answered as an `@`.
+    pub(crate) fn was_asked_at(&self, scope: Scope, msg_id: &str, now: u64) -> bool {
+        if msg_id.is_empty() {
+            return false;
+        }
+        let hash = asked_hash(msg_id);
+        self.asked.get(&scope).is_some_and(|rows| rows.iter().any(|row| row.hash == hash
+            && row.at <= now && now.saturating_sub(row.at) < crate::notify::bot_control::HOUR))
+    }
+
+    pub(crate) fn control_asked(&self, scope: Scope, now: u64) -> Vec<crate::notify::bot_control::Asked> {
+        self.asked.get(&scope).map_or_else(Vec::new, |rows| rows.iter()
+            .filter(|row| row.at <= now && now.saturating_sub(row.at) < crate::notify::bot_control::HOUR).cloned().collect())
+    }
+
+    pub(crate) fn restore_asked(
+        &mut self,
+        scope: Scope,
+        rows: &[crate::notify::bot_control::Asked],
+        now: u64,
+    ) {
+        crate::notify::bot_control::merge_asked(self.asked.entry(scope).or_default(), rows, now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_asked(&mut self, scope: Scope, msg_id: &str) {
+        self.note_asked_at(scope, msg_id, crate::storage::now());
+    }
+
+    #[cfg(test)]
     pub(crate) fn was_asked(&self, scope: Scope, msg_id: &str) -> bool {
-        has_id(&self.asked, scope, msg_id)
+        self.was_asked_at(scope, msg_id, crate::storage::now())
     }
 
     /// Remember an id QQ gave one of our own group messages.
@@ -644,7 +739,11 @@ pub(crate) async fn consolidate(
     local_id: u32,
     window: &ConsolidationWindow,
     options: &ConsolidationOptions,
+    permit: crate::notify::authority::Permit,
 ) -> Result<ConsolidationCounts, &'static str> {
+    if !permit.is_current() {
+        return Err("cancelled");
+    }
     let record = read_record(&store);
     let log = super::prompt::consolidation_log(&window.log);
     let mut selected = BTreeMap::new();
@@ -705,7 +804,7 @@ pub(crate) async fn consolidate(
     let now = window.now;
     let policy = options.policy.sanitized();
     tokio::task::spawn_blocking(move || {
-        write_consolidation(&store, local_id, fresh, members, now, &policy)
+        write_consolidation(&store, local_id, fresh, members, now, &policy, Some(permit))
     })
     .await
     .map_err(|_| "store")?
@@ -719,6 +818,7 @@ fn write_consolidation(
     members: Vec<(String, super::prompt::MemberFacts)>,
     now: u64,
     policy: &crate::notify::config::LlmMemory,
+    permit: Option<crate::notify::authority::Permit>,
 ) -> std::io::Result<ConsolidationCounts> {
     let fresh: Vec<_> = fresh
         .into_iter()
@@ -734,7 +834,10 @@ fn write_consolidation(
         return Ok(ConsolidationCounts::default());
     }
     let policy = policy.clone();
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
+        if permit.as_ref().is_some_and(|permit| !permit.is_current()) {
+            return Err(invalid("记忆整理权限已失效"));
+        }
         let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
             Some(document) => {
                 serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
@@ -933,7 +1036,7 @@ pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Res
 /// function is here rather than there because the merge rules it has to undo
 /// (`read-modify-write` under one transaction) live here.
 pub(crate) fn delete_episodes(store: &Store, local_id: u32) -> std::io::Result<u64> {
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
         let Some(document) = tx.read(MEMORY_RECORD)? else {
             return Ok(0);
         };
@@ -959,7 +1062,7 @@ pub(crate) fn delete_episodes(store: &Store, local_id: u32) -> std::io::Result<u
 /// distillation writing a group at the same moment cannot resurrect the rows
 /// this call just cleared.
 pub(crate) fn clear_episodes(store: &Store) -> std::io::Result<u64> {
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
         let Some(document) = tx.read(MEMORY_RECORD)? else {
             return Ok(0);
         };
@@ -985,7 +1088,7 @@ pub(crate) fn episode_id(episode: &Episode) -> String {
 
 pub(crate) fn delete_episode(store: &Store, local_id: u32, id: &str) -> std::io::Result<u64> {
     let id = id.to_string();
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
         let Some(document) = tx.read(MEMORY_RECORD)? else {
             return Ok(0);
         };
@@ -1009,7 +1112,7 @@ pub(crate) fn delete_episode(store: &Store, local_id: u32, id: &str) -> std::io:
 
 /// The unified list's explicit clear action; salt and unrelated groups survive.
 pub(crate) fn clear_long_memory(store: &Store, local_id: Option<u32>) -> std::io::Result<u64> {
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
         let Some(document) = tx.read(MEMORY_RECORD)? else {
             return Ok(0);
         };
@@ -1158,7 +1261,7 @@ pub(crate) fn load_members(store: &Store) -> std::io::Result<Vec<Member>> {
 /// Drop one profile — the panel's per-row delete button.
 pub(crate) fn delete_member(store: &Store, local_id: u32, key: &str) -> std::io::Result<u64> {
     let key = key.to_owned();
-    store.transaction(move |tx| {
+    crate::notify::bot_profile::mutate(store, move |tx| {
         let Some(document) = tx.read(MEMORY_RECORD)? else {
             return Ok(0);
         };
@@ -1306,6 +1409,14 @@ fn invalid(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
 }
 
+fn asked_hash(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(id.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Append one message id to a per-scope ring, dropping the oldest past `cap`.
 /// An empty id is never stored: a missing id would then match every other
 /// missing id.
@@ -1413,6 +1524,61 @@ struct MemoryRecord {
     /// none, and then nothing is looked up until a profile is written.
     salt: String,
     members: Vec<Member>,
+}
+
+/// An explicit empty copy is a deletion, not a missing synchronization payload.
+pub(crate) fn empty_copy() -> serde_json::Value {
+    serde_json::json!({"revision":0,"updated_at":0,"episodes":[],"salt":"","members":[]})
+}
+
+/// Validate a signed logical copy without changing its salt, keys or expiry.
+/// The transport owns its body cap and the canonical group-roster comparison.
+pub(crate) fn validate_copy(value: &serde_json::Value) -> std::io::Result<()> {
+    let record: MemoryRecord =
+        serde_json::from_value(value.clone()).map_err(|_| invalid("记忆同步内容格式无效"))?;
+    if record.episodes.len() > 1000
+        || record.members.len() > MEMBERS_TOTAL
+        || (!record.salt.is_empty() && unhex(&record.salt).is_none_or(|salt| salt.len() != 32))
+        || (!record.members.is_empty() && record.salt.is_empty())
+    {
+        return Err(invalid("记忆同步内容超过限制或身份盐无效"));
+    }
+    let mut episode_groups = BTreeMap::<u32, usize>::new();
+    for episode in &record.episodes {
+        *episode_groups.entry(episode.local_id).or_default() += 1;
+        if episode.local_id == 0
+            || episode.text.trim().is_empty()
+            || is_rejected(&episode.text)
+            || !(1..=IMPORTANCE_MAX).contains(&episode.importance)
+        {
+            return Err(invalid("记忆同步条目无效"));
+        }
+    }
+    let mut member_groups = BTreeMap::<u32, usize>::new();
+    let mut keys = std::collections::HashSet::new();
+    for member in &record.members {
+        *member_groups.entry(member.local_id).or_default() += 1;
+        if member.local_id == 0
+            || !keys.insert((member.local_id, &member.key))
+            || member.key.len() != 16
+            || !member.key.bytes().all(|ch| ch.is_ascii_hexdigit())
+            || member.label.chars().count() > MEMBER_LABEL_CHARS
+            || member.facts.trim().is_empty()
+            || member.facts.chars().count() > MEMBER_FACTS_CHARS
+            || is_rejected(&member.label)
+            || is_rejected(&member.facts)
+        {
+            return Err(invalid("成员记忆同步条目无效"));
+        }
+    }
+    if episode_groups.values().any(|count| *count > 200)
+        || member_groups
+            .values()
+            .any(|count| *count > MEMBERS_PER_GROUP)
+    {
+        return Err(invalid("单群记忆同步内容超过限制"));
+    }
+    Ok(())
 }
 
 /// Merge one caller's rows over the record, then apply the caps at `now`.
@@ -1662,6 +1828,62 @@ mod tests {
         drop(first);
         assert!(Memory::begin(&memory, Scope::Group(3)).is_some());
         drop(second);
+    }
+
+    #[test]
+    fn rotating_private_binding_retires_only_its_lease_and_history() {
+        let memory = Arc::new(Mutex::new(Memory::new()));
+        let old = Memory::begin(&memory, Scope::Direct).unwrap();
+        let group = Memory::begin(&memory, Scope::Group(7)).unwrap();
+        {
+            let mut held = lock(&memory);
+            held.remember_current(&old, "旧私聊", "旧答复", 100, RingBudgets::default());
+            held.note_asked(Scope::Direct, "old-private-id");
+            held.note_said(Scope::Group(7), "group-message");
+            held.rotate_direct();
+            assert_eq!(held.running, 1);
+            assert!(held.turns_for(&old, 100, RingBudgets::default()).is_empty());
+            held.remember_current(&old, "迟回", "不应记住", 100, RingBudgets::default());
+            assert!(!held.was_asked(Scope::Direct, "old-private-id"));
+            assert!(held.was_said(Scope::Group(7), "group-message"));
+        }
+        assert!(!old.is_current());
+        assert!(group.is_current());
+        let new = Memory::begin(&memory, Scope::Direct).unwrap();
+        drop(old);
+        assert!(Memory::begin(&memory, Scope::Direct).is_none());
+        assert_eq!(lock(&memory).running, 2);
+        {
+            let mut held = lock(&memory);
+            held.remember_current(&new, "新私聊", "新答复", 100, RingBudgets::default());
+            assert_eq!(
+                held.turns_for(&new, 100, RingBudgets::default()),
+                vec![("新私聊".into(), "新答复".into())]
+            );
+        }
+        drop(new);
+        drop(group);
+        assert_eq!(lock(&memory).running, 0);
+    }
+
+    #[test]
+    fn logical_memory_copy_preserves_identity_and_rejects_invalid_scopes() {
+        assert!(validate_copy(&empty_copy()).is_ok());
+        let value = serde_json::json!({"revision":8,"updated_at":20,
+            "salt":"ab".repeat(32),"episodes":[{"local_id":7,"text":"喜欢猫","at":10,"importance":3,"expires_at":99}],
+            "members":[{"local_id":7,"key":"abcdef1234567890","label":"小明","facts":"喜欢猫","at":11}]});
+        let original = value.clone();
+        assert!(validate_copy(&value).is_ok());
+        assert_eq!(value, original);
+        for field in ["local_id", "key", "facts"] {
+            let mut bad = value.clone();
+            bad["members"][0][field] = match field {
+                "local_id" => serde_json::json!(0),
+                "key" => serde_json::json!("raw-private-identity"),
+                _ => serde_json::json!("https://example.invalid/private"),
+            };
+            assert!(validate_copy(&bad).is_err());
+        }
     }
 
     #[test]
@@ -2468,6 +2690,7 @@ mod tests {
             ],
             1_100,
             &crate::notify::config::LlmMemory::default(),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -2513,6 +2736,7 @@ mod tests {
                 )],
                 1_000,
                 &policy,
+                None,
             )
             .unwrap();
         }
@@ -2549,7 +2773,8 @@ mod tests {
                 }
             )],
             1_100,
-            &policy
+            &policy,
+            None
         )
         .is_err());
         assert_eq!(store.1.read(MEMORY_RECORD).unwrap().unwrap().value, bad);
@@ -2615,5 +2840,26 @@ mod tests {
         assert_eq!(memory.turns_with(Scope::Direct, 162, budgets).len(), 2);
         assert!(memory.turns_with(Scope::Direct, 163, budgets).is_empty());
         assert!(memory.turns(Scope::Group(7), 103).is_empty());
+    }
+    #[test]
+    fn asked_control_is_hashed_scoped_and_expires_at_original_time() {
+        let mut source = Memory::new();
+        source.note_asked_at(Scope::Group(1), "canary-raw-input-id", 1000);
+        let copy = source.control_asked(Scope::Group(1), 1100);
+        assert_eq!(copy.len(), 1);
+        assert!(!serde_json::to_string(&copy)
+            .unwrap()
+            .contains("canary-raw-input-id"));
+        let mut target = Memory::new();
+        target.restore_asked(Scope::Group(1), &copy, 1200);
+        target.restore_asked(Scope::Group(1), &copy, 1300);
+        target.note_asked_at(Scope::Group(1), "canary-raw-input-id", 1400);
+        assert_eq!(target.control_asked(Scope::Group(1), 1400)[0].at, 1000);
+        assert!(target.was_asked_at(Scope::Group(1), "canary-raw-input-id", 4599));
+        assert!(!target.was_asked_at(Scope::Group(2), "canary-raw-input-id", 4599));
+        assert!(!target.was_asked_at(Scope::Direct, "canary-raw-input-id", 4599));
+        assert!(!target.was_asked_at(Scope::Group(1), "canary-raw-input-id", 4600));
+        target.restore_asked(Scope::Group(1), &copy, 4600);
+        assert!(target.control_asked(Scope::Group(1), 4600).is_empty());
     }
 }

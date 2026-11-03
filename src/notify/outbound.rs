@@ -127,6 +127,44 @@ impl Gate {
         Self::default()
     }
 
+    /// Passive tickets never cross an owner boundary, including tickets held
+    /// locally from a previous period of ownership.
+    pub(crate) fn retire_targets(&mut self) {
+        self.targets.clear();
+    }
+
+    pub(crate) fn control(
+        &self,
+        roster: &crate::notify::groups::Roster,
+        now: u64,
+    ) -> crate::notify::bot_control::Outbound {
+        let active = if self.day == now / DAY {
+            roster.groups.iter().filter_map(|group| self.active.get(&group.openid)
+                .map(|used| (group.local_id, *used))).collect()
+        } else { Default::default() };
+        crate::notify::bot_control::Outbound { cooldown_until: self.cooldown_until, day: now / DAY, active }
+    }
+
+    pub(crate) fn restore_control(
+        &mut self,
+        control: &crate::notify::bot_control::Outbound,
+        roster: &crate::notify::groups::Roster,
+        now: u64,
+    ) {
+        self.cooldown_until = self.cooldown_until.max(control.cooldown_until);
+        self.roll_day(now);
+        if control.day == self.day {
+            for group in &roster.groups {
+                if let Some(used) = control.active.get(&group.local_id) {
+                    self.active
+                        .entry(group.openid.clone())
+                        .and_modify(|held| *held = (*held).max(*used))
+                        .or_insert(*used);
+                }
+            }
+        }
+    }
+
     /// Remember that `msg_id` arrived, so it can lend a passive reply later.
     ///
     /// Re-recording the same id keeps the first arrival time: a duplicate

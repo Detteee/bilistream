@@ -67,6 +67,9 @@ pub(crate) struct ClusterState {
     /// Monotonic observations back the bounded execution lease advertised by
     /// upgraded nodes. Wall-clock adjustments must never extend that lease.
     pub(crate) peer_heartbeat_observed: HashMap<String, Instant>,
+    /// Only a direct signed heartbeat can prove the peer closed its QQ
+    /// gateway. Relayed snapshots must not overwrite this evidence.
+    pub(crate) peer_qq: HashMap<String, PeerQq>,
     pub(crate) execution_fencing_active: bool,
     pub(crate) peer_owner_views: HashMap<String, PeerOwnerView>,
     /// A newly elected local owner cannot execute until handoff completes.
@@ -87,6 +90,13 @@ pub(crate) struct PeerOwnerView {
     pub(crate) received_at: u64,
     pub(crate) members: std::collections::HashSet<String>,
     pub(crate) confirmed_by_heartbeat: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeerQq {
+    pub(crate) authority: bool,
+    pub(crate) gateway_held: Option<bool>,
+    pub(crate) observed_at: Instant,
 }
 
 pub(crate) fn now_secs() -> u64 {

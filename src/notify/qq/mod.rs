@@ -40,6 +40,7 @@ pub struct QqSink {
     pub http: reqwest::Client,
     pub tokens: Arc<TokenCache>,
     pub target: QqTarget,
+    pub(crate) permit: Option<super::authority::Permit>,
 }
 
 enum Attempt {
@@ -69,6 +70,11 @@ fn token_outcome(error: TokenError) -> SendOutcome {
 }
 
 impl QqSink {
+    pub(crate) fn is_current(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_none_or(super::authority::Permit::is_current)
+    }
     pub async fn token(&self) -> Result<token::AccessToken, TokenError> {
         self.tokens
             .get(
@@ -231,6 +237,9 @@ impl QqSink {
         ctx: &DeliveryContext<'_>,
     ) -> Option<ApiResult> {
         let bytes = message.cover.as_deref().filter(|bytes| !bytes.is_empty())?;
+        if !self.is_current() {
+            return Some(ApiResult::not_sent());
+        }
         let upload = api::upload_c2c_image(
             &self.http,
             &self.target.api_base,
@@ -240,6 +249,9 @@ impl QqSink {
         )
         .await;
         let file_info = upload.file_info?;
+        if !self.is_current() {
+            return Some(ApiResult::not_sent());
+        }
         Some(
             api::send_c2c_image(
                 &self.http,
@@ -266,6 +278,9 @@ impl QqSink {
         msg_seq: u32,
         ctx: &DeliveryContext<'_>,
     ) -> ApiResult {
+        if !self.is_current() {
+            return ApiResult::not_sent();
+        }
         api::send_c2c(
             &self.http,
             &self.target.api_base,
@@ -447,6 +462,9 @@ impl super::live_events::LiveTransport for QqSink {
                 event_id: None,
                 msg_seq: request.msg_seq,
             };
+            if !self.is_current() {
+                return unsent;
+            }
             let call = api::send_c2c(
                 &self.http,
                 &self.target.api_base,

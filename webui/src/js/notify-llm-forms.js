@@ -6,7 +6,7 @@
 import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
 import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
-import { formatUtc8 } from './notify-state.js';
+import { botProfileWriteError, formatUtc8 } from './notify-state.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
@@ -20,13 +20,16 @@ import { bindStickerManager } from './notify-llm-sticker-forms.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
-  return error?.status === 409 || error?.body?.data?.code === 'revision_conflict';
+  return !botProfileWriteError(error)
+    && (error?.status === 409 || error?.body?.data?.code === 'revision_conflict');
 }
 
 /// 400/409 的文案：人格卡单独翻译，其它接口共用一份。
 // 400 的 data.message 是可直接显示的中文整句，原样展示，不追加 field；
 // 409 单独翻译成「另一个页签」，提醒用户重新读取而不是覆盖。
 export function personaErrorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   if (isConflict(error)) {
     const current = error?.body?.data?.current_revision;
     const suffix = Number.isInteger(current) ? `（服务器版本 ${current}）` : '';
@@ -88,7 +91,8 @@ export function createLlmPanel({ onReload } = {}) {
   state.reload = typeof onReload === 'function' ? onReload : null;
 
 function isConflict(error) {
-  return error?.status === 409 || error?.body?.data?.code === 'revision_conflict';
+  return !botProfileWriteError(error)
+    && (error?.status === 409 || error?.body?.data?.code === 'revision_conflict');
 }
 
 function elements() {
@@ -168,6 +172,8 @@ function showError(el, message) {
 }
 
 function errorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   const data = error?.body?.data || {};
   const message = error?.body?.message || error?.message || '保存失败，请稍后重试。';
   return data.field ? `${message}（${data.field}）` : message;
@@ -1471,7 +1477,10 @@ async function saveConfig() {
     await reloadPanel();
   } catch (error) {
     setBusy(false);
-    if (isConflict(error)) {
+    if (botProfileWriteError(error)) {
+      setText(els.configResult, '');
+      showError(els.configError, botProfileWriteError(error));
+    } else if (isConflict(error)) {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       showNotification('群助手设置冲突，已重新读取', 'warning');
       await reloadPanel();

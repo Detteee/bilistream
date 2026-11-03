@@ -27,13 +27,21 @@ pub(crate) struct DocumentBody {
 }
 
 pub(crate) fn error_reply(error: Error) -> Response {
+    if let Error::Sync(error) = error {
+        return super::notify::store_error_reply(error);
+    }
     let status = match error {
         Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
         Error::Conflict(_) => StatusCode::CONFLICT,
         Error::NotFound => StatusCode::NOT_FOUND,
+        Error::PublicationPending => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     let mut data = json!({"code":error.code()});
+    if matches!(error, Error::PublicationPending) {
+        data["code"] = json!("text_publication_pending");
+        data["outcome"] = json!("committed");
+    }
     if let Error::Conflict(revision) = &error {
         data["current_revision"] = json!(revision);
     }

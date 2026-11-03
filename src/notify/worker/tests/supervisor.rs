@@ -39,16 +39,10 @@ fn configure(store: &Store, mock: &MockQq, openid: &str) {
     cfg.qq.token_url = mock.token_url();
     cfg.qq.keep_online = false;
     store::save_config(store, &cfg, None).unwrap();
-    store::save_secret(store, Some("synthetic-secret"), None).unwrap();
-    // The credential set a 28a20792 save writes; a binding then records the
-    // AppID it was made under (no pre-F, AppID-less binding).
-    store
-        .write(
-            crate::notify::credentials::CREDENTIALS_RECORD,
-            json!({"generation": 1, "openid_appid": if openid.is_empty() { "" } else { "1234567890" },
-                   "updated_by": "test", "updated_at": 1}),
-        )
-        .unwrap();
+    let mut credentials = crate::notify::credentials::CredentialSave::default();
+    credentials.base_generation = Some(0);
+    credentials.appsecret = Some("synthetic-secret".into());
+    crate::notify::credentials::apply_save(store, &credentials, "test", 1).unwrap();
     if !openid.is_empty() {
         set_openid(store, openid);
     }
@@ -86,8 +80,8 @@ fn single_node() -> ClusterDigest {
     }
 }
 
-#[test]
-fn a_worker_applies_one_credential_snapshot_and_uses_its_new_generation_before_heartbeat() {
+#[tokio::test]
+async fn a_worker_applies_one_credential_snapshot_and_uses_its_new_generation_before_heartbeat() {
     use crate::webui::api::notify::{
         apply_update_with, credential_part, strip_credentials, UpdateNotify,
     };
@@ -148,12 +142,14 @@ fn a_worker_applies_one_credential_snapshot_and_uses_its_new_generation_before_h
     );
     assert_eq!(worker.openid.openid.as_ref().unwrap().expose(), NEW_OPENID);
     assert_eq!(worker.cred_meta.generation, 2);
+    worker.refresh_profile(102).await;
     let mut nodes = vec![slot("a", true, "healthy"), slot("b", true, "healthy")];
     for node in &mut nodes {
         node.credentials_generation = Some(1);
         node.notify_capable = true;
     }
     nodes[0].notify_authority = true;
+    nodes[0].gateway_held = Some(false);
     let digest = cluster("b", "a", nodes);
     worker.apply_digest(&digest, false, 102);
     assert_eq!(worker.authority, Authority::Delegate);
@@ -267,7 +263,7 @@ async fn friend_add_binds_only_in_any_mode() {
 }
 
 #[tokio::test]
-async fn losing_the_writer_cancels_binding_during_gateway_hysteresis() {
+async fn losing_the_writer_cancels_binding_and_closes_the_retired_gateway() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     for friend_add in [false, true] {
@@ -296,8 +292,8 @@ async fn losing_the_writer_cancels_binding_during_gateway_hysteresis() {
         worker.apply_digest(&cluster("a", "b", nodes()), false, now + 1);
         worker.manage_gateway(now + 1);
         assert!(
-            worker.gateway.is_some(),
-            "the old connection is still in its 30 s grace"
+            worker.gateway.is_none(),
+            "a retired writer closes before a replacement can identify"
         );
         assert_eq!(worker.binder.view(now + 1, "a")["state"], "idle");
         let event = if friend_add {
@@ -780,6 +776,7 @@ fn cluster(local: &str, owner: &str, nodes: Vec<NodeSlot>) -> ClusterDigest {
 async fn ready_worker(store: &Arc<Store>, node: &str) -> Worker {
     let mut worker = Worker::new(Arc::clone(store), node.into());
     worker.started_at = 0;
+    worker.refresh_profile(now_secs()).await;
     worker
 }
 
@@ -1116,7 +1113,9 @@ async fn watched_channel_going_live_sends_one_green_notice() {
     assert_eq!(
         mock.messages().len(),
         2,
-        "a new episode is not blocked by the alert cooldown"
+        "a new episode is not blocked by the alert cooldown (queued={}, authority={:?})",
+        worker.tracker.queued(),
+        worker.authority
     );
 }
 
@@ -1602,15 +1601,28 @@ async fn gateway_survives_a_short_sender_flap() {
     let mut worker = ready_worker(&store, "a").await;
     worker.reload_settings();
     let now = now_secs();
-    let nodes = || vec![slot("a", true, "healthy"), slot("b", true, "healthy")];
+    let (_tb, _sb, b) = worker_on(&mock, "b", OPENID, true).await;
+    let nodes = || {
+        let mut nodes = vec![slot("a", true, "healthy"), slot("b", true, "healthy")];
+        nodes[1].bot_profile = Some(b.bot_profile.clone());
+        nodes[1].credentials_generation = Some(b.cred_meta.generation);
+        nodes[1].gateway_held = Some(false);
+        nodes
+    };
+    let clock = std::time::Instant::now();
     worker.apply_digest(&cluster("a", "a", nodes()), false, now);
     worker.manage_gateway(now);
     assert!(worker.gateway.is_some());
     // A momentary fence block: the session stays for the hysteresis window.
-    worker.apply_digest(&cluster("a", "b", nodes()), false, now + 1);
+    worker.apply_digest_at(&cluster("a", "b", nodes()), false, now + 1, clock);
     worker.manage_gateway(now + 1);
     assert!(worker.gateway.is_some());
-    worker.apply_digest(&cluster("a", "b", nodes()), false, now + 31);
+    worker.apply_digest_at(
+        &cluster("a", "b", nodes()),
+        false,
+        now + 31,
+        clock + Duration::from_secs(30),
+    );
     worker.manage_gateway(now + 31);
     assert!(worker.gateway.is_none());
     // A fatal close stops it for good until the settings change.
@@ -1979,7 +1991,7 @@ fn writer_diagnostics_distinguish_handoff_and_missing_quorum_without_flagging_a_
     worker.apply_digest(&digest, false, now);
     let status = worker.status(now, &digest);
     assert_eq!(status["cluster_quorum"], true);
-    assert!(status["sender_block_reason"].is_null());
+    assert_eq!(status["sender_block_reason"], "profile_pending");
     assert_eq!(status["openid_writer"]["node_id"], "a");
 
     digest.handoff_pending = true;
@@ -2119,7 +2131,10 @@ async fn gateway_holder_without_authority_answers_not_owner() {
         now + 1,
     );
     worker.manage_gateway(now + 1);
-    assert!(worker.gateway.is_some(), "still holding the gateway");
+    assert!(
+        worker.gateway.is_none(),
+        "retired writer closes immediately"
+    );
     let refusal = worker
         .start_bind(BindMode::Code, true, now + 1)
         .unwrap_err();
@@ -2311,16 +2326,39 @@ async fn the_writer_moves_back_to_the_owner_when_the_delegate_state_ends() {
     let now = now_secs();
     let (_ta, store_a, mut a) = worker_on(&mock, "a", "", false).await;
     let (_tb, _sb, mut b) = worker_on(&mock, "b", OPENID, false).await;
-    a.apply_digest(&cluster("a", "a", delegate_nodes(false)), false, now);
-    b.apply_digest(&cluster("b", "a", delegate_nodes(false)), false, now);
+    let mut ad = cluster("a", "a", delegate_nodes(false));
+    let mut bd = cluster("b", "a", delegate_nodes(false));
+    advertise_worker(&mut ad, &b);
+    advertise_worker(&mut bd, &a);
+    a.apply_digest(&ad, false, now);
+    b.apply_digest(&bd, false, now);
     assert_eq!(a.writer.as_ref().unwrap().node_id, "b");
     assert!(b.writer.as_ref().unwrap().is_local);
     // The owner gets its openid (bound on b in 1a means typed in on a, or
     // 1b's copy); its heartbeat now says notify_capable.
-    set_openid(&store_a, OPENID);
+    let copy = store::export_copy(&b.store).unwrap();
+    store::accept_copy_as(&store_a, &copy, None, now + 1).unwrap();
     a.reload_settings();
-    a.apply_digest(&cluster("a", "a", delegate_nodes(true)), false, now + 1);
-    b.apply_digest(&cluster("b", "a", delegate_nodes(true)), false, now + 1);
+    a.refresh_profile(now + 1).await;
+    let clock = std::time::Instant::now();
+    for offset in 0..=32 {
+        let mut ad = cluster("a", "a", delegate_nodes(true));
+        let mut bd = cluster("b", "a", delegate_nodes(true));
+        advertise_worker(&mut ad, &b);
+        advertise_worker(&mut bd, &a);
+        a.apply_digest_at(
+            &ad,
+            false,
+            now + 1 + offset,
+            clock + Duration::from_secs(offset),
+        );
+        b.apply_digest_at(
+            &bd,
+            false,
+            now + 1 + offset,
+            clock + Duration::from_secs(offset),
+        );
+    }
     assert_eq!(a.authority, Authority::Primary);
     assert_ne!(b.authority, Authority::Delegate);
     assert!(a.writer.as_ref().unwrap().is_local);
@@ -2420,12 +2458,18 @@ async fn run_handoff(
     gap_check: &mut dyn FnMut(&mut Worker, u64),
 ) -> (u64, u64) {
     let (mut closed, mut identified) = (None, None);
+    let clock = std::time::Instant::now();
     for t in start..start + 45 {
         let old_hb = Some(old.gateway.is_some());
         let new_hb = Some(new.gateway.is_some());
-        old.apply_digest(&old_digest(new_hb), false, t);
+        let mut old_view = old_digest(new_hb);
+        let mut new_view = new_digest(old_hb);
+        advertise_worker(&mut old_view, new);
+        advertise_worker(&mut new_view, old);
+        let observed = clock + Duration::from_secs(t - start);
+        old.apply_digest_at(&old_view, false, t, observed);
         old.manage_gateway(t);
-        new.apply_digest(&new_digest(old_hb), false, t);
+        new.apply_digest_at(&new_view, false, t, observed);
         new.manage_gateway(t);
         assert!(
             !(old.gateway.is_some() && new.gateway.is_some()),
@@ -2446,6 +2490,24 @@ async fn run_handoff(
         closed.expect("old closed"),
         identified.expect("new identified"),
     )
+}
+
+/// Same safe facts as the production heartbeat, taken before either peer's
+/// next tick so arrival order cannot invent a release.
+fn advertise_worker(digest: &mut ClusterDigest, worker: &Worker) {
+    if let Some(node) = digest
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == worker.node_id)
+    {
+        node.bot_profile = Some(worker.bot_profile.clone());
+        node.bot_owner = Some(worker.bot_resolution.view.clone());
+        node.credentials_generation = Some(worker.cred_meta.generation);
+        node.notify_capable = worker.capable();
+        node.notify_authority =
+            matches!(worker.authority, Authority::Primary | Authority::Delegate);
+        node.gateway_held = Some(worker.gateway.is_some());
+    }
 }
 
 /// (a) + (b): the old holder closes after the hysteresis decision, before
@@ -2476,7 +2538,11 @@ async fn handoff_closes_the_old_session_before_the_new_one_identifies() {
         now + 1,
         &mut |b, t| {
             let refusal = b.start_bind(BindMode::Code, true, t).unwrap_err();
-            assert_eq!(refusal.data, json!({"code": "no_writer"}));
+            if b.writer.as_ref().is_none_or(|writer| writer.is_local) {
+                assert_eq!(refusal.data, json!({"code":"no_writer"}));
+            } else {
+                assert_eq!(refusal.data, json!({"code":"not_owner","owner":"a"}));
+            }
             // Undo nothing: the refusal opened no window.
             assert!(!b.binder.waiting(t));
             gap_binds += 1;
@@ -2584,7 +2650,10 @@ async fn a_flap_during_hysteresis_keeps_the_session_and_hands_off_nothing() {
         a.gateway_state.1, spawned_at,
         "same session, not reconnected"
     );
-    assert!(a.lost_primary_at.is_none());
+    assert!(
+        a.gateway_owner,
+        "the current QQ holder remains authoritative throughout the short flap"
+    );
 }
 
 /// (e) Delegate handoff: the owner becomes fully configured; the delegate
@@ -2619,6 +2688,7 @@ async fn delegate_handoff_back_to_the_owner_closes_before_identify() {
     assert!(b.gateway.is_some() && a.gateway.is_none());
     set_openid(&store_a, OPENID);
     a.reload_settings();
+    a.refresh_profile(now + 1).await;
     let mut gap = 0;
     let (closed, identified) = run_handoff(
         &mut b,
@@ -2627,10 +2697,12 @@ async fn delegate_handoff_back_to_the_owner_closes_before_identify() {
         |held| digest("a", true, held),
         now + 1,
         &mut |a, t| {
-            assert_eq!(
-                a.start_bind(BindMode::Code, true, t).unwrap_err().data,
-                json!({"code": "no_writer"})
-            );
+            let refusal = a.start_bind(BindMode::Code, true, t).unwrap_err();
+            if a.writer.as_ref().is_none_or(|writer| writer.is_local) {
+                assert_eq!(refusal.data, json!({"code":"no_writer"}));
+            } else {
+                assert_eq!(refusal.data, json!({"code":"not_owner","owner":"b"}));
+            }
             gap += 1;
         },
     )

@@ -51,7 +51,7 @@ export const WATCH_CHANNELS = [
   { name: '晚风 & Friends', platforms: ['youtube'] },
   ...Array.from({ length: 21 }, (_, i) => ({ name: `频道 ${String(i + 4).padStart(2, '0')}`, platforms: i % 2 ? ['youtube'] : ['youtube', 'twitch'] })),
 ];
-export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
+export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', 'bot-takeover', 'bot-pending', 'bot-not-owner', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
 
 export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   const stickerFixture = createStickerFixture(now);
@@ -303,6 +303,34 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       default: return undefined;
     }
   };
+  const botStatus = () => {
+    if (!mode.startsWith('bot-')) return {};
+    const profile = {
+      revision: 14, writer: 'example-primary', send_revision: 9, credentials_generation: 7,
+      assistant_enabled: true, profile_current: true, text_configured: true,
+      text_data_current: true, resources_missing: true, pending_revision: null, reason: null,
+      control_current: true, control_waits: [],
+    };
+    const pending = mode === 'bot-pending';
+    const localProfile = { ...profile, ...(pending ? {
+      profile_current: false, text_data_current: false, pending_revision: 15, reason: 'profile_pending',
+      control_current: false, control_waits: [{ path: 'passive', until: now() + 3600 }],
+    } : {}) };
+    const writer = pending || mode === 'bot-not-owner' ? 'example-primary' : 'example-backup';
+    const node = (node_id, extra = {}) => ({
+      node_id, is_local: node_id === 'example-backup', fresh: true,
+      notify_capable: true, appid_set: true, appsecret_set: true, openid_set: true, missing: [], ...extra,
+    });
+    return {
+      cluster_enabled: true, cluster_quorum: true, notify_node: 'example-primary', node_id: 'example-backup',
+      authority: writer === 'example-backup' ? 'primary' : 'none', authority_node_id: writer,
+      openid_writer: { node_id: writer, is_local: writer === 'example-backup' },
+      gateway_owner: { node_id: writer, is_local: writer === 'example-backup' },
+      bot_profile: localProfile,
+      nodes: [node('example-primary', { fresh: pending, bot_profile: profile }),
+        node('example-backup', { bot_profile: localProfile }), node('example-old')],
+    };
+  };
   return {
     // Test hook: shape of the last F save (never the values).
     lastPut: () => lastPut,
@@ -320,6 +348,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
+      if (mode === 'bot-not-owner' && method === 'PUT' && path.startsWith('/api/notify')) {
+        return [409, { success: false, message: '请在当前可写节点保存', data: { code: 'not_owner', owner: 'example-primary' } }];
+      }
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
       if (path === '/api/notify/llm/providers' && method === 'PUT') {
         if (body.expected_revision != null && body.expected_revision !== revision) {
@@ -500,7 +531,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       }
       if (path === '/api/notify/status' && method === 'GET') {
         const push = activePush();
-        return [200, { success: true, data: { ...(ny() ? nyStatus() : status()), ...(push ? { active_push: push } : {}), ...watchStatus(), image_collection: { extra_used: 0, extra_limit: llmConfig().image_extra_hourly, extra_remaining: llmConfig().image_extra_hourly } } }];
+        return [200, { success: true, data: { ...(ny() ? nyStatus() : status()), ...(push ? { active_push: push } : {}), ...watchStatus(), ...botStatus(), image_collection: { extra_used: 0, extra_limit: llmConfig().image_extra_hourly, extra_remaining: llmConfig().image_extra_hourly } } }];
       }
       if (path !== '/api/notify') return null;
       if (method === 'GET') return [200, { success: true, data: cred() ? credSettings(settings()) : ny() ? nySettings(settings()) : settings() }];

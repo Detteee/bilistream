@@ -88,6 +88,11 @@ pub(crate) mod meme_stats {
     }
 }
 
+/// The process counters are shared even by isolated Store fixtures. Every
+/// test that records or resets them holds this guard through its assertions.
+#[cfg(test)]
+pub(crate) static STATS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Handle for agentic OperatorDocs FTS (plane ≠ StreamKnowledge / ChatMemory / Meme / Web).
 pub(crate) struct KbHandle {
     pub store: Arc<Store>,
@@ -391,6 +396,7 @@ mod tests {
 
     #[test]
     fn empty_kb_query_refuses_without_hit() {
+        let _stats = STATS_TEST_LOCK.blocking_lock();
         kb_stats::reset_for_tests();
         let temp = TempStore::new();
         let kb = KbHandle {
@@ -407,6 +413,7 @@ mod tests {
 
     #[test]
     fn kb_fence_contains_not_instruction_and_respects_scope() {
+        let _stats = STATS_TEST_LOCK.blocking_lock();
         kb_stats::reset_for_tests();
         let temp = TempStore::new();
         let store = &temp.1;
@@ -494,6 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_meme_local_hit_skips_cnmeme() {
+        let _stats = STATS_TEST_LOCK.lock().await;
         meme_stats::reset_for_tests();
         let temp = TempStore::new();
         meme::create(
@@ -523,6 +531,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_meme_miss_uses_cnmeme_mock() {
+        let _stats = STATS_TEST_LOCK.lock().await;
         meme_stats::reset_for_tests();
         use axum::{routing::get, Json, Router};
         let app = Router::new().route(
@@ -559,6 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_meme_empty_query_refuses() {
+        let _stats = STATS_TEST_LOCK.lock().await;
         meme_stats::reset_for_tests();
         let temp = TempStore::new();
         let handle = MemeHandle {

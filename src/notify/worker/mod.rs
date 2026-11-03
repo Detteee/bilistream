@@ -40,6 +40,7 @@ mod budget;
 mod caption;
 mod commands_io;
 mod consolidation;
+mod control;
 mod deliver;
 mod events;
 pub(crate) mod participation;
@@ -72,8 +73,8 @@ const SEND_CAP_SECS: u64 = 25;
 /// notice.
 const COMMENT_CAP_SECS: u64 = 60;
 
-/// Keep the gateway this long after losing execution authority, so a
-/// momentary sender-status flap does not reconnect the session.
+/// The current QQ holder observes the preferred node for this long before
+/// retiring its permit and closing its session for an orderly return.
 const GATEWAY_HYSTERESIS_SECS: u64 = 30;
 /// A failover seen during a handoff hold is announced once the hold
 /// clears, but not if it takes longer than this.
@@ -323,6 +324,20 @@ pub struct Worker {
     inflight_drain_rx: mpsc::Receiver<events::InflightDrain>,
     authority: Authority,
     gateway_owner: bool,
+    bot_profile: super::bot_profile::Status,
+    bot_profile_checked: (Option<u64>, Option<u64>, u64),
+    bot_resolution: authority::Resolution,
+    owner_recovery: authority::Recovery,
+    owner_permit: Option<authority::Permit>,
+    control_initialized: bool,
+    control_baseline: bool,
+    control_unknown: super::bot_control::Unknown,
+    control_sequence: u64,
+    control_saved_at: u64,
+    control_save: Option<tokio::task::JoinHandle<std::io::Result<bool>>>,
+    control_snapshot: Option<Arc<super::bot_control::Snapshot>>,
+    control_loaded: (Option<u64>, Option<u64>, Option<u64>),
+    control_sync_failed: bool,
     owner_hint: Option<String>,
     /// The single openid writer (`authority::openid_writer`).
     writer: Option<NodeRef>,
@@ -348,8 +363,6 @@ pub struct Worker {
     /// `(old, new, reason, seen_at)`: an owner change seen in any mode,
     /// announced once the mode is Normal.
     pending_failover: Option<(String, String, String, u64)>,
-    /// When this node stopped being the execution primary (hysteresis).
-    lost_primary_at: Option<u64>,
     /// The gateway stopped for good (4013/4014/4914/4915) until settings change.
     gateway_fatal: Option<String>,
     /// Resolved items that could not be delivered; attached to the next one.
@@ -376,6 +389,8 @@ pub struct Worker {
     /// Admin private chat, its own budget: talking to the bot in DMs must not
     /// spend the rate limit of a group nor be spent by one.
     llm_direct: Budget,
+    direct_binding: Option<super::llm::DirectBindingStamp>,
+    direct_task: Option<tokio::task::AbortHandle>,
     /// Unasked replies, per group and on their own budget: the full-message
     /// stream can be busy, so a slow group must not be starved by a chatty one
     /// and one chatty group must not starve itself.
@@ -434,6 +449,13 @@ pub struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        if let Some(permit) = &self.owner_permit {
+            permit.revoke();
+        }
+        super::llm::memory::lock(&self.llm_memory).rotate_direct();
+        if let Some(task) = self.direct_task.take() {
+            task.abort();
+        }
         if let Some(at) = self.recorder_observed_at.take() {
             crate::events::emit_at(at, crate::events::EventKind::RecorderStopped);
         }
@@ -629,6 +651,7 @@ impl Worker {
                 "live_entries": live_entries,
             },
         });
+        status["bot_profile"] = serde_json::to_value(&self.bot_profile).unwrap_or_default();
         status["dropped"] = super::dropped();
         status["recorder"] = self.recorder.as_str().into();
         status
@@ -663,6 +686,9 @@ impl Worker {
             shared.openid_set = self.openid.is_set();
             shared.credentials_generation = self.cred_meta.generation;
             shared.openid_rebind = self.openid_rebind;
+            shared.bot_profile = Some(self.bot_profile.clone());
+            shared.bot_owner = Some(self.bot_resolution.view.clone());
+            shared.writer_permit = self.owner_permit.clone();
         }
         let mut last = self.signature.lock().unwrap_or_else(|e| e.into_inner());
         if *last != signature {

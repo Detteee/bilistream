@@ -107,6 +107,14 @@ pub struct ClusterNodeSnapshot {
     /// openid route. Older nodes never receive those fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_group_watch_sync: Option<bool>,
+    /// Full bot settings/text-state capability. Unknown older peers cannot
+    /// claim to be synchronized assistant standbys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_bot_profile_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_bot_profile: Option<crate::notify::bot_profile::Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_bot_owner: Option<crate::notify::authority::OwnerView>,
     /// The B站 live book (`history::live_book`, analytics design §17): which
     /// `live_key` the shared room is in. Peer heartbeat only; stripped from
     /// `/api/cluster/status`. Older nodes neither send nor read it.

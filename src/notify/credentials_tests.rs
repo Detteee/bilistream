@@ -288,6 +288,14 @@ async fn binding_revision_order_keeps_the_winning_openids_appid_in_both_sync_ord
                 crate::notify::store::save_config(store, &config, revision).unwrap();
             }
             let cluster = MemCluster::new(&[("a", a.1.clone()), ("b", b.1.clone())]);
+            // This fixture deliberately varies the independent historical QQ
+            // credential/binding order; model/profile activation is separately
+            // covered by the full-profile generation/atomicity regressions.
+            cluster
+                .no_profile
+                .lock()
+                .unwrap()
+                .extend(["a".into(), "b".into()]);
             if old_binding_first {
                 push_all(&a.1, &cluster.link("a"), FAST).await.unwrap();
                 pull_all(&a.1, &cluster.link("a")).await.unwrap();
@@ -402,7 +410,8 @@ fn a_legacy_pull_gets_the_original_openid_shape_without_synced_credentials() {
     let a = holder("a");
     let members = vec!["a".into(), "b".into()];
     let copy =
-        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false, false, false).unwrap();
+        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, false, false, false, false)
+            .unwrap();
     let bytes = serde_json::to_vec(&copy).unwrap();
     let legacy: LegacyCopy =
         serde_json::from_slice(&bytes).expect("old deny_unknown_fields decoder");
@@ -415,7 +424,8 @@ fn a_legacy_pull_gets_the_original_openid_shape_without_synced_credentials() {
     assert!(!String::from_utf8_lossy(&bytes).contains(SECRET));
     assert!(!String::from_utf8_lossy(&bytes).contains("credentials"));
     let modern =
-        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true, true, true).unwrap();
+        crate::notify::openid_sync::serve_pull(&a.1, "b", &members, true, true, true, true)
+            .unwrap();
     assert_eq!(modern.credentials.as_ref().unwrap().appsecret, SECRET);
 }
 
@@ -2408,7 +2418,9 @@ async fn a_store_failure_inside_the_forward_transaction_changes_nothing_on_the_h
         all
     };
     let before = records(&a.1);
-    assert_eq!(before.len(), 5);
+    assert!(before
+        .iter()
+        .any(|(name, _, _)| name == crate::notify::bot_profile::RECORD));
     let generation = load_meta(&a.1).unwrap().generation;
     let mut request = save_req(Some(generation), Some(APPID2), Some(SECRET2));
     request.watch = Some(crate::notify::watch_sync::WatchSave {
@@ -2517,17 +2529,24 @@ async fn a_partial_forward_whose_local_watch_save_fails_answers_outcome_unknown(
     assert_eq!(appid(&a.1), APPID2);
 }
 
-/// Audit of `update_notify`'s local path: the single transaction committed,
-/// then building the answer view failed. That is `outcome: "unknown"`, not a
-/// plain failure. A failure before the commit keeps its old body (no
-/// `outcome`), and so does a refusal on the holder path before any commit.
+/// Invalid shared state is now detected by the profile projection before
+/// commit. Pre-commit failures carry no unknown outcome; a failed task after
+/// an unknowable commit still retains the existing outcome: unknown contract.
 #[tokio::test]
-async fn a_view_failure_after_a_local_commit_answers_outcome_unknown() {
+async fn an_invalid_shared_projection_rolls_back_while_unknown_task_outcomes_stay_explicit() {
     use crate::webui::api::notify::{apply_update_with, UpdateError};
     let a = holder("a");
     let revision = load_config(&a.1).unwrap().1;
-    // `after` runs last in the transaction and commits an unreadable
-    // AppSecret record, so the post-commit view cannot be built.
+    let before =
+        a.1.read(crate::notify::store::CONFIG_RECORD)
+            .unwrap()
+            .unwrap();
+    let secret_before =
+        a.1.read(crate::notify::store::SECRETS_RECORD)
+            .unwrap()
+            .unwrap();
+    // `after` runs inside the transaction. The shared projection validates
+    // the resulting credential shape before any record becomes visible.
     let result = apply_update_with(
         &a.1,
         &settings_update(revision),
@@ -2540,18 +2559,24 @@ async fn a_view_failure_after_a_local_commit_answers_outcome_unknown() {
         },
     );
     let Err(error) = result else {
-        panic!("the view must fail");
+        panic!("the invalid projection must fail");
     };
-    assert!(matches!(error, UpdateError::AfterCommit(_)));
-    // The settings change itself committed.
+    assert!(!matches!(error, UpdateError::AfterCommit(_)));
     let raw =
         a.1.read(crate::notify::store::CONFIG_RECORD)
             .unwrap()
             .unwrap();
-    assert_eq!(raw.value["live_events_enabled"], false);
+    assert_eq!(raw.value, before.value);
+    assert_eq!(raw.revision, before.revision);
+    let secret_after =
+        a.1.read(crate::notify::store::SECRETS_RECORD)
+            .unwrap()
+            .unwrap();
+    assert_eq!(secret_after.value, secret_before.value);
+    assert_eq!(secret_after.revision, secret_before.revision);
     let (status, body) = response_json(error.into_response()).await;
     assert_eq!(status, 400);
-    assert_eq!(body["data"]["outcome"], "unknown");
+    assert!(body["data"].get("outcome").is_none());
 
     // Before the commit (stale revision): no outcome.
     let b = holder("b");

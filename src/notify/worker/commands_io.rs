@@ -30,6 +30,7 @@ impl Worker {
         }
         let digest = self.digest(now);
         self.publish(now, &digest);
+        self.publish_controls(now);
     }
 
     pub fn start_bind(
@@ -86,6 +87,13 @@ impl Worker {
     }
 
     pub(super) async fn test_send(&mut self, now: u64) -> TestReport {
+        self.refresh_profile(now).await;
+        let current = self.digest(now);
+        self.apply_digest(
+            &current,
+            crate::cluster::membership::membership_block_reason().is_some(),
+            now,
+        );
         let mut report = TestReport {
             ok: false,
             node_id: self.node_id.clone(),
@@ -194,6 +202,11 @@ impl Worker {
             self.publish(now, &digest);
             return;
         }
+        self.refresh_profile(now).await;
+        let digest = self.digest(now);
+        let membership_blocked = crate::cluster::membership::membership_block_reason().is_some();
+        self.apply_digest(&digest, membership_blocked, now);
+        self.ensure_control_baseline(now).await;
         match event {
             GatewayEvent::Ready => {
                 self.gateway_state = ("online", now, None);
@@ -386,6 +399,7 @@ impl Worker {
         self.maybe_consolidate(now);
         let digest = self.digest(now);
         self.publish(now, &digest);
+        self.publish_controls(now);
     }
 
     /// Answer a read-only command with one passive reply. Rate-limited;
@@ -530,6 +544,9 @@ impl Worker {
                 _ => return,
             };
         let seq = target.replies_used + 1;
+        if !sink.is_current() {
+            return;
+        }
         let result = api::send_c2c(
             &self.http,
             self.cfg.qq.api_base(),
@@ -635,6 +652,13 @@ impl Worker {
             self.ledger.record_admin_message(at);
             self.dirty = true;
         }
+        self.refresh_profile(at).await;
+        let digest = self.digest(now_secs());
+        self.apply_digest(
+            &digest,
+            crate::cluster::membership::membership_block_reason().is_some(),
+            now_secs(),
+        );
         let Some(sink) = self.sink() else {
             return;
         };
@@ -645,6 +669,9 @@ impl Worker {
                 return;
             }
         };
+        if !sink.is_current() {
+            return;
+        }
         let result = api::send_c2c(
             &self.http,
             self.cfg.qq.api_base(),
@@ -697,10 +724,9 @@ impl Worker {
             return false;
         }
         let digest = self.digest(now);
-        let blocked =
-            digest.enabled && crate::cluster::membership::membership_block_reason().is_some();
-        authority::openid_writer(&digest, blocked, self.capable(), self.cred_meta.generation)
-            .is_some_and(|(_, is_local)| is_local)
+        self.owner_permit
+            .as_ref()
+            .is_some_and(authority::Permit::writer_current)
             && authority::may_identify(&digest).is_ok()
     }
 }

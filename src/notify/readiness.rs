@@ -196,6 +196,7 @@ pub fn view(
                 "appsecret_set": flags.1,
                 "openid_set": flags.2,
                 "credentials_generation": sync.generation,
+                "bot_profile": if is_local { super::local_bot_profile() } else { node.bot_profile.clone() },
                 "missing": if cluster.generation == 0 {
                     missing(fresh, flags, writer_openid)
                 } else {

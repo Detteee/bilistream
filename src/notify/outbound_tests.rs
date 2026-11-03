@@ -4,6 +4,52 @@ use super::*;
 
 const GROUP: &str = "group-openid";
 
+#[test]
+fn takeover_preserves_day_and_cooldown_but_never_replays_passive_tickets() {
+    let roster: crate::notify::groups::Roster =
+        serde_json::from_value(serde_json::json!({"groups":[
+            {"local_id":1,"openid":GROUP}
+        ]}))
+        .unwrap();
+    let mut source = Gate::new();
+    source.record(1000, Chat::Group, GROUP, "old-passive-ticket");
+    for _ in 0..ACTIVE_DAILY_MAX {
+        source.admit_active(1000, GROUP).unwrap();
+    }
+    source.observe(1001, None, 429, Some(120));
+    let control = source.control(&roster, 1010);
+    assert!(!serde_json::to_string(&control).unwrap().contains(GROUP));
+    assert!(!serde_json::to_string(&control)
+        .unwrap()
+        .contains("old-passive-ticket"));
+    let mut target = Gate::new();
+    target.restore_control(&control, &roster, 1020);
+    target.restore_control(&control, &roster, 1030);
+    assert_eq!(target.cooldown(1030), Some(91));
+    assert_eq!(target.admit_active(1121, GROUP), Err(Denied::Quota));
+    assert_eq!(
+        target.admit_passive(1121, Chat::Group, GROUP, None),
+        Err(Denied::Window)
+    );
+    target.record(1122, Chat::Group, GROUP, "fresh-passive-ticket");
+    assert!(
+        target.admit_passive(1122, Chat::Group, GROUP, None).is_ok(),
+        "known active spend does not consume new passive input"
+    );
+    target.retire_targets();
+    assert_eq!(
+        target.admit_passive(1123, Chat::Group, GROUP, None),
+        Err(Denied::Window)
+    );
+    assert!(target.admit_active(DAY, GROUP).is_ok());
+    target.restore_control(&control, &roster, DAY);
+    assert_eq!(
+        target.active.get(GROUP),
+        Some(&1),
+        "yesterday's spent count cannot reset the new day"
+    );
+}
+
 fn ticket(msg_id: &str, seq: u32) -> Ticket {
     Ticket {
         msg_id: msg_id.to_string(),

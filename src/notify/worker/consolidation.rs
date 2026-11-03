@@ -32,6 +32,15 @@ impl Drop for Flight {
 
 impl Worker {
     pub(super) fn maybe_consolidate(&self, now: u64) {
+        if !self.control_baseline {
+            return;
+        }
+        let Some(permit) = self.owner_permit.as_ref().map(authority::Permit::assistant) else {
+            return;
+        };
+        if !permit.is_current() {
+            return;
+        }
         let cfg = &self.cfg.llm;
         if !self.cfg.enabled
             || !cfg.enabled
@@ -70,6 +79,7 @@ impl Worker {
                 members: cfg.members,
                 policy: cfg.memory.sanitized(),
             };
+            let permit = permit.clone();
             tokio::spawn(async move {
                 let Some(window) = flight.window.as_ref() else {
                     return;
@@ -77,7 +87,8 @@ impl Worker {
                 let result = if routes.is_empty() {
                     Err("no_route")
                 } else {
-                    memory::consolidate(store, &http, &routes, local_id, window, &options).await
+                    memory::consolidate(store, &http, &routes, local_id, window, &options, permit)
+                        .await
                 };
                 match result {
                     Ok(counts) => tracing::debug!(

@@ -14,7 +14,7 @@ import {
   watchRowLive, watchRows, watchSelection,
 } from './notify-watch.js';
 import {
-  DEFAULTS, bindView, configToForm, errorCopy,
+  DEFAULTS, bindView, botProfileRows, botProfileSummary, configToForm, errorCopy,
   appSecretSet, credentialRows, formToPatch, formatDuration, formatUtc8, hasNodeCredentials, isBadCredentials, localOutcome,
   middleTruncate, openidPending, openidView, readinessRow, writerOpenidSet, isSkipped, liveEventsFieldError, liveEventsGate, pickBudget, skippedRow, pendingLiveNote, withLiveEvents, wakeupBudgetView,
   clearSecretFlow, createSeq, liveRefusal, revealRefusal, secretLostRefusal, mergeDraft, refusalSurvivesEdit, unbindFlow, notifyRefusal, openidGate, sameForm, selectState, senderBlockView, senderOutcome, staleLocalFailure, validateForm, nodeSignature, reuseRows,
@@ -658,6 +658,23 @@ function renderStatus() {
   else if (s.authority_node_id) rows.push(row('发送节点', s.authority_node_id));
   else rows.push(row('发送节点', '暂无（等待选举）'));
 
+  const profileRows = botProfileRows(s);
+  if (profileRows.length) {
+    const writer = profileRows.shift();
+    rows.push(row(writer.label, writer.text, { valueClass: writer.warn ? 'is-skipped' : '' }));
+    const details = document.createElement('details');
+    details.id = 'notify-bot-readiness';
+    details.className = 'notify-bot-readiness';
+    details.open = document.getElementById(details.id)?.open === true;
+    const summary = document.createElement('summary');
+    summary.textContent = `同步与接管 · ${botProfileSummary(s)}`;
+    details.append(summary);
+    for (const profileRow of profileRows) {
+      details.append(row(profileRow.label, profileRow.text, { valueClass: profileRow.warn ? 'is-skipped' : '' }));
+    }
+    rows.push(details);
+  }
+
   const gw = s.gateway || {};
   const enabled = Boolean(settings?.config?.enabled);
   const keepOnline = settings?.config?.qq?.keep_online !== false;
@@ -712,7 +729,7 @@ function renderStatus() {
   if (pending) rows.push(row('待补发', pending));
   rows.push(row('未送达', `${Number(s.undelivered) || 0} 条`));
   const readiness = readinessRow(s);
-  if (readiness) rows.push(readinessRowEl(readiness));
+  if (readiness) rows.push(readinessRowEl(readiness, s.bot_profile ? '凭据就绪节点' : '可发送节点'));
   if (hasNodeCredentials(s)) rows.push(credentialRow(s));
   // Addendum C supersedes the older notify_capable summary.
   else if (!readiness && Array.isArray(s.nodes) && s.nodes.length) {
@@ -736,8 +753,8 @@ function renderStatus() {
 }
 
 // §16.x 可发送节点: count, then one nowrap span per node gap joined by ；.
-function readinessRowEl(r) {
-  const wrap = row('可发送节点', '');
+function readinessRowEl(r, label = '可发送节点') {
+  const wrap = row(label, '');
   wrap.classList.add('notify-readiness-row');
   const v = wrap.lastChild;
   v.replaceChildren();

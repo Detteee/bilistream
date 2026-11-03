@@ -510,6 +510,9 @@ pub(crate) async fn collect_local_snapshot(
         notify_openid_rebind: Some(crate::notify::local_credentials_sync().1),
         notify_watch_sync: Some(true),
         notify_group_watch_sync: Some(true),
+        notify_bot_profile_sync: Some(true),
+        notify_bot_profile: crate::notify::local_bot_profile(),
+        notify_bot_owner: crate::notify::local_bot_owner(),
         bili_live: crate::history::live_book::heartbeat_book(),
         warning_exempt_cooldown: crate::plugins::warning_exempt::heartbeat_cooldown(),
     }

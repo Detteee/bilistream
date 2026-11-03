@@ -28,6 +28,7 @@ pub enum Error {
     Invalid(String),
     DeadRaw(String),
     Full,
+    Refused(crate::notify::Refusal),
 }
 
 impl std::fmt::Display for Error {
@@ -35,17 +36,19 @@ impl std::fmt::Display for Error {
         match self {
             Self::Network(m) | Self::Invalid(m) | Self::DeadRaw(m) => f.write_str(m),
             Self::Full => write!(f, "人格卡最多 {LLM_MAX_CARDS} 张，请先删掉不用的再安装"),
+            Self::Refused(refusal) => f.write_str(&refusal.message),
         }
     }
 }
 
 impl Error {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::Network(_) => "persona_preset_network",
             Self::Invalid(_) => "persona_preset_invalid",
             Self::DeadRaw(_) => "persona_preset_dead",
             Self::Full => "persona_preset_full",
+            Self::Refused(refusal) => refusal.code(),
         }
     }
 }
@@ -568,7 +571,10 @@ pub fn install_converted(
         "preset-install",
         crate::storage::now(),
     )
-    .map_err(|e| Error::Invalid(e.to_string()))?;
+    .map_err(|error| match crate::notify::bot_profile::refusal(&error) {
+        Some(refusal) => Error::Refused(refusal),
+        None => Error::Invalid(error.to_string()),
+    })?;
     let (after, _) =
         store::load_personas(store).map_err(|e| Error::Invalid(e.to_string()))?;
     if after.default_id != default_before {

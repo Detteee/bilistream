@@ -776,6 +776,7 @@ impl Runtime {
             let mut state = crate::cluster::cluster_state_write();
             state.peer_heartbeat_acks.clear();
             state.peer_heartbeat_observed.clear();
+            state.peer_qq.clear();
             state.peer_owner_views.clear();
             state.heartbeat_failures.clear();
             state.peer_observations.clear();

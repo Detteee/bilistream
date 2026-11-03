@@ -381,6 +381,16 @@ fn publish(
     next: &mut Library,
     blobs: &[(Asset, Vec<u8>)],
 ) -> Result<(), Error> {
+    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
+    publish_locked(store, old, next, blobs)
+}
+
+fn publish_locked(
+    store: &Store,
+    old: &Library,
+    next: &mut Library,
+    blobs: &[(Asset, Vec<u8>)],
+) -> Result<(), Error> {
     next.pending.retain(|pending| pending.expires_at > now());
     quota(next)?;
     backup_legacy(store, old)?;
@@ -390,6 +400,7 @@ fn publish(
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(invalid("图库元信息超过 8 MiB，请缩短分类说明或拆分收藏"));
     }
+    crate::notify::bot_profile::resources_changing(store)?;
     fs::create_dir_all(dir(store))?;
     let mut created = Vec::new();
     let mut committed = false;
@@ -426,6 +437,7 @@ fn publish(
     {
         let _ = fs::remove_file(dir(store).join(file));
     }
+    crate::notify::bot_profile::resources_changed_locked(store)?;
     Ok(())
 }
 fn mutate<T>(
@@ -433,10 +445,11 @@ fn mutate<T>(
     edit: impl FnOnce(&mut Library) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let _guard = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
+    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
     let old = library(store)?;
     let mut next = old.clone();
     let result = edit(&mut next)?;
-    publish(store, &old, &mut next, &[])?;
+    publish_locked(store, &old, &mut next, &[])?;
     Ok(result)
 }
 

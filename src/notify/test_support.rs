@@ -169,6 +169,8 @@ pub struct MemCluster {
     /// Nodes that do not advertise `watch_sync`. A copy that still carries
     /// the follow list is refused, the same way an old decoder would.
     pub no_watch: Mutex<std::collections::HashSet<String>>,
+    /// Current QQ/watch protocol without the full assistant profile capability.
+    pub no_profile: Mutex<std::collections::HashSet<String>>,
     /// Addendum F: the node that holds the QQ gateway.
     pub holder: Mutex<Option<String>>,
 }
@@ -192,6 +194,7 @@ impl MemCluster {
             member_reads: Mutex::new(0),
             legacy: Mutex::new(Default::default()),
             no_watch: Mutex::new(Default::default()),
+            no_profile: Mutex::new(Default::default()),
             holder: Mutex::new(None),
         })
     }
@@ -330,6 +333,11 @@ impl PeerLink for MemLink {
         !self.cluster.no_watch.lock().unwrap().contains(node)
     }
 
+    fn bot_profile_sync(&self, node: &str) -> bool {
+        !self.cluster.legacy.lock().unwrap().contains(node)
+            && !self.cluster.no_profile.lock().unwrap().contains(node)
+    }
+
     async fn forward(
         &self,
         revision: u64,
@@ -375,6 +383,13 @@ impl PeerLink for MemLink {
             supported,
             watch,
             true,
+            supported
+                && !self
+                    .cluster
+                    .no_profile
+                    .lock()
+                    .unwrap()
+                    .contains(&self.local),
         )
         .map_err(|_| LinkError::Refused)?;
         // Through JSON, as on the wire.

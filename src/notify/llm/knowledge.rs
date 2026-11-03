@@ -6,6 +6,7 @@
 //! Group identity on the wire is always `local_id`.
 
 mod documents;
+pub(crate) mod replication;
 mod sources;
 pub use documents::{create_document, get_document, save_document, DocDraft, DocKind};
 pub(crate) use documents::{edit_glossary, edit_glossary_entry};
@@ -88,7 +89,7 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocMeta {
     pub id: String,
     pub title: String,
@@ -124,6 +125,8 @@ pub enum Error {
     NotFound,
     Conflict(u64),
     Glossary(Vec<super::meme::LineIssue>),
+    Sync(std::io::Error),
+    PublicationPending,
     Db(rusqlite::Error),
 }
 
@@ -141,6 +144,8 @@ impl std::fmt::Display for Error {
                 Some(issue) => write!(f, "第 {} 行：{}", issue.line, issue.message),
                 None => write!(f, "梗词文档格式不正确"),
             },
+            Self::Sync(_) => write!(f, "知识文档暂不能在本节点修改，请刷新节点状态"),
+            Self::PublicationPending => write!(f, "知识文档已保存，机器人状态仍待同步，请稍后刷新"),
             Self::Db(error) => write!(f, "{error}"),
         }
     }
@@ -157,6 +162,8 @@ impl Error {
             Self::NotFound => "knowledge_not_found",
             Self::Conflict(_) => "revision_conflict",
             Self::Glossary(_) => "knowledge_glossary_format",
+            Self::Sync(_) => "knowledge_sync_unavailable",
+            Self::PublicationPending => "knowledge_publication_pending",
             Self::Db(_) => "knowledge_io",
         }
     }
@@ -209,6 +216,7 @@ pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
         }
     }
     documents::initialize(store, &mut conn)?;
+    replication::initialize(&mut conn)?;
     Ok(conn)
 }
 
@@ -379,16 +387,15 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
 }
 
 pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
-    let mut conn = open(store)?;
-    let tx = conn.transaction().map_err(Error::Db)?;
-    // App-layer FTS sync: drop fts rows for this doc, then the doc (cascades chunks).
-    tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![id])
-        .map_err(Error::Db)?;
-    let deleted = tx
-        .execute("DELETE FROM docs WHERE id = ?1", params![id])
-        .map_err(Error::Db)?;
-    tx.commit().map_err(Error::Db)?;
-    Ok(deleted > 0)
+    replication::edit(store, |tx| {
+        // FTS has no FK; the remaining derived rows cascade with the document.
+        tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![id])
+            .map_err(Error::Db)?;
+        let deleted = tx
+            .execute("DELETE FROM docs WHERE id = ?1", params![id])
+            .map_err(Error::Db)?;
+        Ok(deleted > 0)
+    })
 }
 
 /// One FTS hit with pack + doc provenance for prefer OR filter.

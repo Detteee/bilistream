@@ -243,6 +243,7 @@ async fn a_peer_without_watch_sync_keeps_its_own_list() {
         true,
         false,
         false,
+        false,
     )
     .unwrap();
     assert!(pulled.watch.is_none());

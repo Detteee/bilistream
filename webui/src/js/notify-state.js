@@ -355,6 +355,12 @@ const SENDER_BLOCKS = {
   handoff: { badge: '切换中', reason: '发送节点切换中' },
   owner_unavailable: { badge: '等待活跃节点', reason: '活跃节点尚未就绪' },
   execution_blocked: { badge: '等待发送节点', reason: '发送条件尚未满足' },
+  owner_disagreement: { badge: '等待节点确认', reason: '集群对当前活跃节点的判断尚未一致' },
+  qq_owner_conflict: { badge: '核对运行节点', reason: '当前运行节点状态不一致，正在核对' },
+  qq_owner_pending: { badge: '等待运行节点', reason: '正在等待当前 QQ 节点的状态' },
+  qq_gateway_pending: { badge: '等待网关交接', reason: '正在等待原节点关闭 QQ 网关' },
+  qq_source_fence_pending: { badge: '等待原节点停发', reason: '正在等待原节点的发送权限失效' },
+  profile_pending: { badge: '机器人同步中', reason: '机器人配置尚未同步完整' },
   // `cluster.notify_node`: the operator, not the stream, decides who sends.
   notify_pinned_elsewhere: { badge: '运行在别处', reason: 'QQ 已指定由其它节点运行' },
   notify_pinned_blocked: { badge: '等待运行节点', reason: '指定的运行节点尚未就绪' },
@@ -379,6 +385,119 @@ export function noWriterReason(status) {
 }
 
 // One parser for every notify refusal: {success:false, message, data:{code,…}}.
+// Shared bot saves can be refused because ownership or synchronization changed.
+// Recognize these before a generic 409 handler reloads an unsaved editor.
+export function botProfileWriteError(error) {
+  const data = error?.body?.data;
+  const owner = typeof data?.owner === 'string' ? data.owner.trim() : '';
+  switch (data?.code) {
+    case 'not_owner':
+      return owner
+        ? `请在当前可写节点 ${owner} 保存。此处草稿已保留。`
+        : '当前节点不能保存机器人设置。请等待可写节点，草稿已保留。';
+    case 'no_writer':
+    case 'membership_change':
+    case 'membership_changed':
+      return '正在等待可写节点。草稿已保留，节点就绪后可重试。';
+    case 'profile_conflict':
+      return '机器人设置已在其他节点更新。草稿已保留，请重新读取并核对后保存。';
+    case 'profile_pending':
+    case 'text_data_pending':
+      return '机器人设置正在同步。草稿已保留，同步完成后可重试。';
+    case 'text_publication_pending':
+      return data.outcome === 'committed'
+        ? '知识内容已保存，正在等待同步发布。请先重新读取状态，避免重复提交。'
+        : '知识发布尚未完成，本次设置未保存。草稿已保留，发布完成后可重试。';
+    default:
+      return null;
+  }
+}
+
+const BOT_PROFILE_REASONS = {
+  profile_missing: '等待首次同步',
+  profile_pending: '配置正在同步',
+  text_publication_pending: '知识已保存，等待发布',
+  text_data_pending: '知识与记忆正在同步',
+  credentials_pending: '机器人凭据正在同步',
+  text_not_configured: '回话模型尚未配置完整',
+  control_checkpoint_failed: '限制状态同步失败',
+};
+const BOT_CONTROL_PATHS = {
+  direct: '私聊', passive: '@ 与引用回复', talk: '主动插话', auto: '主动插话',
+  active: '主动发送', active_day: '主动发送',
+};
+
+export function botProfileSummary(status) {
+  const profile = status?.bot_profile;
+  if (!profile) return '';
+  if (!profile.profile_current) return BOT_PROFILE_REASONS[profile.reason] || '机器人配置待同步';
+  if (profile.assistant_enabled === false) return '配置已同步，助手未启用';
+  if (!profile.text_configured) return '回话模型待配置';
+  if (!profile.text_data_current) return '知识与记忆待同步';
+  if (profile.reason === 'control_checkpoint_failed') return BOT_PROFILE_REASONS.control_checkpoint_failed;
+  if (!profile.control_current || profile.control_waits?.length) return '回复限制状态待恢复';
+  return profile.resources_missing ? '文字已就绪，图片或字体待补齐' : '已就绪';
+}
+
+/** Only fixed readiness fields enter status copy; unknown reasons stay generic. */
+export function botProfileRows(status) {
+  const profile = status?.bot_profile;
+  if (!profile || typeof profile !== 'object') return [];
+  const rows = [];
+  const writer = status.openid_writer;
+  rows.push({ label: '设置保存节点', text: writer?.node_id
+    ? `${writer.node_id}${writer.is_local ? '（本节点）' : ''}` : '等待可写节点', warn: !writer?.node_id });
+  const version = Number.isSafeInteger(profile.revision) && profile.revision > 0
+    ? `版本 ${profile.revision}` : '尚未同步';
+  const pending = Number.isSafeInteger(profile.pending_revision) && profile.pending_revision > 0
+    ? `等待版本 ${profile.pending_revision}` : '';
+  const reason = profile.reason ? BOT_PROFILE_REASONS[profile.reason] || '同步状态待确认' : '';
+  rows.push({ label: '本机机器人配置', text: [version,
+    profile.profile_current === true ? '已同步' : reason || '同步中', pending].filter(Boolean).join(' · '),
+  warn: profile.profile_current !== true });
+  const text = profile.assistant_enabled === false ? '未启用'
+    : profile.text_configured !== true ? '回话模型尚未配置完整'
+    : profile.text_data_current !== true ? '知识与记忆正在同步'
+    : '模型、知识与记忆已就绪';
+  rows.push({ label: '本机文字助手', text, warn: profile.assistant_enabled !== false
+    && (profile.text_configured !== true || profile.text_data_current !== true) });
+  if (profile.resources_missing === true) {
+    rows.push({ label: '本机图片与字体', text: '资源尚未补齐，使用可用的文字回复', warn: true });
+  }
+  if (profile.assistant_enabled !== false) {
+    const waits = (Array.isArray(profile.control_waits) ? profile.control_waits : [])
+      .map(wait => {
+        const path = BOT_CONTROL_PATHS[wait?.path] || '部分回复';
+        const until = typeof wait?.until === 'number' && wait.until > 0
+          ? `（至 ${formatUtc8(wait.until)}）` : '';
+        return `${path}暂缓${until}`;
+      });
+    rows.push({ label: '接管后的回复', text: waits.length ? [...new Set(waits)].join('；')
+      : profile.reason === 'control_checkpoint_failed' ? BOT_PROFILE_REASONS.control_checkpoint_failed
+      : profile.control_current === true ? '限制状态已恢复'
+      : '等待确认限制状态', warn: waits.length > 0 || profile.control_current !== true });
+  }
+  if (status.cluster_enabled && Array.isArray(status.nodes)) {
+    const peers = status.nodes.filter(node => !node.is_local).map(node => {
+      const peer = node.bot_profile;
+      let state;
+      if (!node.fresh) state = '离线';
+      else if (!peer) state = '尚未确认助手同步能力';
+      else if (peer.profile_current !== true) state = BOT_PROFILE_REASONS[peer.reason] || '配置待同步';
+      else if (peer.assistant_enabled === false) state = '配置已同步，助手未启用';
+      else if (peer.text_configured !== true) state = '模型待配置';
+      else if (peer.text_data_current !== true) state = '知识与记忆待同步';
+      else if (peer.reason === 'control_checkpoint_failed') state = BOT_PROFILE_REASONS.control_checkpoint_failed;
+      else if (peer.control_current !== true) state = '文字已同步，回复限制待确认';
+      else state = peer.resources_missing === true ? '文字已就绪，图片或字体缺失' : '已就绪';
+      const revision = Number.isSafeInteger(peer?.revision) && peer.revision > 0 ? ` · v${peer.revision}` : '';
+      return `${node.node_id}：${state}${revision}`;
+    });
+    if (peers.length) rows.push({ label: '备用节点', text: peers.join('；'), warn: false });
+  }
+  return rows;
+}
+
 // Returns { kind, owner?, banner: {lead, text, tone}, focus? } or null when the
 // error is not a coded refusal (callers fall back to the message).
 // Every refusal carries `outcome`: the server's 'not_sent' passes through
@@ -396,7 +515,15 @@ function codedRefusal(error, status, { route = 'openid', cluster = null, credent
   if (watch) return watch;
   switch (code) {
     case 'not_owner':
+      if (route === 'config') return { kind: 'not_owner', owner: data.owner || null, banner: { lead: botProfileWriteError(error), text: '', tone: 'warn' } };
       return { kind: 'not_owner', owner: data.owner || null, banner: { lead: '本节点不是发送节点，未修改管理员 openid。', text: data.owner ? `请在 ${data.owner} 上绑定或解绑。` : '请在当前发送节点上绑定或解绑。', tone: 'warn' } };
+    case 'profile_conflict':
+    case 'profile_pending':
+    case 'text_data_pending':
+    case 'membership_change':
+    case 'membership_changed':
+    case 'text_publication_pending':
+      return { kind: code, banner: { lead: botProfileWriteError(error), text: '', tone: 'warn' } };
     case 'revision_conflict':
       return { kind: 'revision', banner: route === 'config'
         ? { lead: '设置已在其他地方更新，已刷新，请检查后重新保存。', text: '', tone: 'warn' }

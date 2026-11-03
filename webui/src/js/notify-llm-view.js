@@ -1,6 +1,7 @@
 // 群助手面板的纯函数层：把 GET 响应变成视图、把表单变成 patch、人格卡的校验与
 // 保存。这里不持有模块状态，也不碰 DOM —— 可以单独 import 来测。
 import { putJson } from './api.js';
+import { botProfileWriteError } from './notify-state.js';
 import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
 
 export const LLM_MAX_PROVIDERS = 8;
@@ -1611,6 +1612,8 @@ export function searchFromResponse(result) {
 }
 
 export function searchErrorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   const data = error?.body?.data || {};
   if (error?.status === 409 || data.code === 'revision_conflict') {
     return '设置已被其他窗口改动，请重试';
@@ -1717,6 +1720,8 @@ export function knowledgeScopeQuery(scopeAll, localIds) {
 }
 
 export function knowledgeErrorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   const body = error?.body && typeof error.body === 'object' ? error.body : {};
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   const code = data.code || body.code;
@@ -2295,6 +2300,8 @@ export function decideDirty(saved, form = {}, keyTouched = false) {
 }
 
 export function decideErrorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   const data = error?.body?.data || {};
   if (error?.status === 409 || data.code === 'revision_conflict') {
     const current = intOr(data.current_revision, null);
@@ -2355,6 +2362,8 @@ export function providerFromResponse(result) {
 }
 
 export function providerErrorMessage(error) {
+  const profile = botProfileWriteError(error);
+  if (profile) return profile;
   const body = error && error.body && typeof error.body === 'object' ? error.body : {};
   const data = body.data && typeof body.data === 'object' ? body.data : {};
   if (error?.status === 409 || data.code === 'revision_conflict') {

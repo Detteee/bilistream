@@ -5,6 +5,93 @@
 use super::*;
 
 impl Worker {
+    /// Knowledge/resource receipts are disk-backed. Refresh off the async
+    /// executor and publish only the small verified projection to heartbeats.
+    pub(super) async fn refresh_profile(&mut self, now: u64) {
+        self.refresh_control_snapshot(now).await;
+        let revision = self
+            .store
+            .revision(super::super::bot_profile::RECORD)
+            .ok()
+            .flatten();
+        let pending = self
+            .store
+            .revision(super::super::bot_profile::PENDING_META_RECORD)
+            .ok()
+            .flatten();
+        if self.bot_profile_checked.0 == revision
+            && self.bot_profile_checked.1 == pending
+            && now.saturating_sub(self.bot_profile_checked.2) < CONFIG_RELOAD_SECS
+        {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let seed = self.writer.as_ref().is_some_and(|writer| writer.is_local)
+            || self
+                .cluster_cfg
+                .as_ref()
+                .is_none_or(|cfg| !cfg.cluster.enabled);
+        let result = tokio::task::spawn_blocking(move || {
+            if seed {
+                let _ = super::super::bot_profile::seed(&store);
+                let _ = super::super::bot_profile::repair_publication(&store);
+            }
+            super::super::bot_profile::status(&store)
+        })
+        .await;
+        self.bot_profile =
+            result
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| super::super::bot_profile::Status {
+                    reason: Some("profile_pending".into()),
+                    ..Default::default()
+                });
+        self.bot_profile_checked = (revision, pending, now);
+        self.update_control_status(now);
+    }
+
+    fn refresh_permit(&mut self, now: u64) {
+        let identity = authority::PermitIdentity::read(&self.store);
+        let allowed = self.writer.as_ref().is_some_and(|writer| writer.is_local)
+            || self.authority == Authority::Fallback;
+        if self
+            .owner_permit
+            .as_ref()
+            .is_some_and(|permit| !allowed || Some(permit.identity()) != identity.as_ref())
+        {
+            if let Some(permit) = self.owner_permit.take() {
+                permit.revoke();
+            }
+            self.follow_ups.clear();
+            self.captions = Arc::new(caption::Captions::default());
+        }
+        let evidence = authority::PermitEvidence {
+            profile: self.bot_profile.clone(),
+            recovery: self.owner_recovery.clone(),
+            capable: self.capable(),
+            credentials_ready: self.credentials_ready(),
+            gateway: self.gateway_owner,
+            recovery_secs: GATEWAY_HYSTERESIS_SECS,
+            fallback_since: (self.authority == Authority::Fallback)
+                .then_some(self.last_authority_seen),
+            now,
+            observed_at: std::time::Instant::now(),
+        };
+        if let Some(permit) = &self.owner_permit {
+            permit.refresh(evidence.clone());
+        }
+        if allowed && self.owner_permit.is_none() {
+            if let Some(identity) = identity {
+                self.owner_permit = Some(authority::Permit::new(
+                    Arc::clone(&self.store),
+                    identity,
+                    self.cluster_cfg.clone().map(Arc::new),
+                    evidence,
+                ));
+            }
+        }
+    }
     pub(super) async fn run(
         &mut self,
         commands: &mut mpsc::Receiver<Command>,
@@ -93,6 +180,28 @@ impl Worker {
     /// Apply one fully parsed committed set. No field may be re-read from
     /// the live store while an AppID/binding save can be committing.
     pub(super) fn apply_settings_snapshot(&mut self, snapshot: store::SettingsSnapshot) {
+        if self.owner_permit.as_ref().is_some_and(|permit| {
+            authority::PermitIdentity::read(&self.store).as_ref() != Some(permit.identity())
+        }) {
+            if let Some(permit) = self.owner_permit.take() {
+                permit.revoke();
+            }
+            self.follow_ups.clear();
+            self.captions = Arc::new(caption::Captions::default());
+        }
+        let direct_binding = super::super::llm::DirectBindingStamp::of(&snapshot);
+        if direct_binding != self.direct_binding
+            || (direct_binding.is_some() && snapshot.openid.openid != self.openid.openid)
+        {
+            super::super::llm::memory::lock(&self.llm_memory).rotate_direct();
+            if let Some(task) = self.direct_task.take() {
+                task.abort();
+            }
+            self.llm_direct = Budget::default();
+            self.control_unknown.direct = 0;
+            self.passive = None;
+            self.direct_binding = direct_binding;
+        }
         let meta = snapshot.credentials;
         if meta != self.cred_meta {
             // Re-check the openid against the AppID it was bound under.
@@ -101,6 +210,18 @@ impl Worker {
         }
         let (cfg, revision) = snapshot.config;
         let (secret, secret_revision) = snapshot.secret;
+        let remapped = self.roster.groups.iter().any(|old| snapshot.groups.groups.iter()
+            .all(|new| new.local_id != old.local_id || new.openid != old.openid));
+        if remapped {
+            let unchanged = self.roster.groups.iter().filter(|old| snapshot.groups.groups.iter()
+                .any(|new| new.local_id == old.local_id && new.openid == old.openid))
+                .map(|group| group.local_id).collect();
+            super::super::llm::memory::lock(&self.llm_memory).retain_group_scopes(&unchanged);
+            self.control_initialized = false;
+            self.control_baseline = false;
+            self.control_snapshot = None;
+            self.control_loaded = (None, None, None);
+        }
         self.roster = snapshot.groups;
         // Same record revision as the secret, so a save cannot pair a new
         // AppSecret with a stale relay list.
@@ -323,6 +444,7 @@ impl Worker {
         Some(QqSink {
             http: self.http.clone(),
             tokens: Arc::clone(&self.tokens),
+            permit: Some(self.owner_permit.clone()?),
             target: QqTarget {
                 app_id: self.cfg.qq.app_id.trim().to_string(),
                 secret,
@@ -417,7 +539,9 @@ impl Worker {
         digest: ClusterDigest,
         membership_blocked: bool,
     ) {
+        self.refresh_profile(now).await;
         self.apply_digest(&digest, membership_blocked, now);
+        self.ensure_control_baseline(now).await;
         let mut seen = digest.live.clone();
         if let Some(status) = crate::webui::state::get_status_cache() {
             seen.extend(live::observations(&status));
@@ -431,6 +555,7 @@ impl Worker {
         self.deliver_live(now).await;
         self.maybe_consolidate(now);
         self.publish(now, &digest);
+        self.publish_controls(now);
         if self.dirty && now.saturating_sub(self.saved_at) >= STATE_SAVE_SECS {
             self.save_state(now);
         }
@@ -438,6 +563,16 @@ impl Worker {
 
     /// Everything that does not touch the network. Separate for tests.
     pub fn apply_digest(&mut self, digest: &ClusterDigest, membership_blocked: bool, now: u64) {
+        self.apply_digest_at(digest, membership_blocked, now, std::time::Instant::now());
+    }
+
+    pub(super) fn apply_digest_at(
+        &mut self,
+        digest: &ClusterDigest,
+        membership_blocked: bool,
+        now: u64,
+        observed_at: std::time::Instant,
+    ) {
         let before = self.ledger.clone();
         self.cluster_generation = authority::latest_generation(digest, self.cred_meta.generation);
         for peer in &digest.peer_ledgers {
@@ -475,46 +610,63 @@ impl Worker {
         } else {
             (usize::from(self.capable()), 1)
         };
-        // The QQ gateway follows the sender authority (= the openid writer):
-        // the owner, or the delegate while one sends for an owner without
-        // the openid. One session per bot, on the node that can bind.
-        let notify_node = digest.notify_node.as_str();
-        self.writer = authority::openid_writer_pinned(
-            digest,
-            membership_blocked,
-            self.capable(),
-            self.cred_meta.generation,
-            notify_node,
-        )
-        .map(|(node_id, is_local)| NodeRef { node_id, is_local });
+        let was_holder = self.gateway_owner;
+        let previous_qq_owner = self.bot_resolution.selected.clone();
+        self.bot_resolution = authority::resolve(
+            authority::OwnerInput {
+                digest,
+                membership_blocked,
+                capable: self.capable(),
+                credentials_ready: self.credentials_ready(),
+                generation: self.cred_meta.generation,
+                profile: &self.bot_profile,
+                was_holder,
+                recovery_secs: GATEWAY_HYSTERESIS_SECS,
+                observed_at,
+            },
+            &mut self.owner_recovery,
+        );
+        self.writer = self.bot_resolution.writer.as_ref().map(|id| NodeRef {
+            node_id: id.clone(),
+            is_local: id == &digest.local,
+        });
         if !self.writer.as_ref().is_some_and(|writer| writer.is_local) && self.binder.waiting(now) {
-            // Hysteresis may retain the old gateway, never its right to bind.
             self.binder.cancel();
         }
-        self.sender_block_reason = authority::sender_block_reason_pinned(
-            digest,
-            membership_blocked,
-            self.writer.is_some(),
-            notify_node,
-        );
-        let primary =
-            self.writer.as_ref().is_some_and(|writer| writer.is_local) && self.credentials_ready();
-        if primary {
-            self.lost_primary_at = None;
-        } else if self.gateway_owner && self.lost_primary_at.is_none() {
-            self.lost_primary_at = Some(now);
+        self.sender_block_reason = self.bot_resolution.reason;
+        self.gateway_owner = self.bot_resolution.gateway;
+        if was_holder && !self.gateway_owner {
+            if let Some(permit) = self.owner_permit.take() {
+                permit.revoke();
+            }
+            // Recovery publication must describe a closed old gateway. The
+            // old grace never grants permission to send or keep identifying.
+            self.gateway = None;
+            self.control_initialized = false;
+            self.control_baseline = false;
+            self.gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_targets();
+            self.participation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_owner();
+            self.follow_ups.clear();
         }
-        self.gateway_owner = primary;
         self.update_live_term();
-        self.owner_hint = if digest.enabled {
-            digest.owner.clone()
-        } else {
-            Some(self.node_id.clone())
-        };
+        self.owner_hint = self.bot_resolution.selected.clone();
         self.gateway_blocker = authority::may_identify(digest).err();
         self.gateway_holder = self.gateway_owner_ref();
-        self.authority = authority::decide_pinned(
-            &DecideInput {
+        self.authority = if self.bot_resolution.send {
+            if digest.owner.as_deref().is_none_or(|id| id == digest.local) {
+                Authority::Primary
+            } else {
+                Authority::Delegate
+            }
+        } else {
+            // Keep only the preexisting incident-only minority exception.
+            match authority::decide(&DecideInput {
                 digest,
                 membership_blocked,
                 capable: self.capable(),
@@ -522,9 +674,16 @@ impl Worker {
                 strict_single_sender: self.cfg.strict_single_sender,
                 no_quorum_grace_secs: self.cfg.no_quorum_grace_secs,
                 last_authority_seen: self.last_authority_seen,
-            },
-            notify_node,
-        );
+            }) {
+                Authority::Fallback => Authority::Fallback,
+                _ => Authority::None,
+            }
+        };
+        self.refresh_permit(now);
+        if self.gateway_owner {
+            self.take_controls(previous_qq_owner.as_deref(), now);
+        }
+        self.update_control_status(now);
         if matches!(self.authority, Authority::Primary | Authority::Delegate)
             || authority::peer_has_authority(digest, self.cred_meta.generation)
         {
@@ -658,14 +817,9 @@ impl Worker {
     }
 
     pub(super) fn manage_gateway_session(&mut self, now: u64) {
-        let in_hysteresis = self.gateway.is_some()
-            && self.credentials_ready()
-            && self
-                .lost_primary_at
-                .is_some_and(|at| now.saturating_sub(at) < GATEWAY_HYSTERESIS_SECS);
         // `credentials_ready` includes `!bad_credentials`: rejected
         // credentials never respawn the gateway until they are saved again.
-        let wanted = (self.gateway_owner || in_hysteresis)
+        let wanted = self.gateway_owner
             && self.credentials_ready()
             && ((self.cfg.enabled && self.cfg.qq.keep_online) || self.binder.waiting(now));
         if let Some(reason) = &self.gateway_fatal {

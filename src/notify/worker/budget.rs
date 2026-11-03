@@ -28,6 +28,22 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    pub(super) fn control(&self, now: u64) -> Vec<u64> {
+        self.sent
+            .iter()
+            .copied()
+            .filter(|at| *at <= now && now.saturating_sub(*at) < crate::notify::bot_control::HOUR)
+            .collect()
+    }
+
+    /// Merge checkpoint debits at their original time, without double charging
+    /// the same checkpoint when the sync queue retries it.
+    pub(super) fn restore_control(&mut self, times: &[u64], now: u64) {
+        let mut held = self.control(now);
+        crate::notify::bot_control::merge_hour(&mut held, times, now);
+        self.sent = held.into();
+    }
+
     /// Check without booking. Pair with [`Self::commit`] on real send.
     pub(super) fn try_allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
         self.prune(now);
@@ -144,5 +160,20 @@ mod tests {
         budget.rollback(1_000);
         assert_eq!(budget.count(), 0);
         assert_eq!(budget.allow(1_000, 45, 10), Allowed::Ok);
+    }
+
+    #[test]
+    fn takeover_retains_spent_hour_without_duplicate_debits_or_new_expiry() {
+        let mut source = Budget::default();
+        source.commit(1000);
+        source.commit(1100);
+        let checkpoint = source.control(1100);
+        let mut target = Budget::default();
+        target.restore_control(&checkpoint, 1200);
+        target.restore_control(&checkpoint, 1300);
+        assert_eq!(target.count(), 2);
+        assert_eq!(target.try_allow(1300, 3, 2), Allowed::Hourly);
+        assert_eq!(target.try_allow(4600, 3, 2), Allowed::Ok);
+        assert_eq!(target.count(), 1);
     }
 }

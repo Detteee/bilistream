@@ -479,6 +479,29 @@ impl Trigger {
     }
 }
 
+/// Logical private-chat identity, independent of provider/credential saves.
+/// Raw recipient identifiers remain only in the existing Job and Store fields.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DirectBindingStamp {
+    app_id: String,
+    revision: u64,
+    writer: String,
+}
+
+impl DirectBindingStamp {
+    pub(crate) fn of(snapshot: &crate::notify::store::SettingsSnapshot) -> Option<Self> {
+        let app_id = snapshot.config.0.qq.app_id.trim();
+        (snapshot.openid.is_set()
+            && !app_id.is_empty()
+            && !snapshot.credentials.openid_rebind(true, app_id))
+        .then(|| Self {
+            app_id: app_id.to_owned(),
+            revision: snapshot.openid.revision,
+            writer: snapshot.openid.writer.clone(),
+        })
+    }
+}
+
 /// Everything one reply needs, resolved by the worker before it spawns.
 ///
 /// The worker owns every decision that reads shared state (roster tick, ready,
@@ -497,6 +520,7 @@ pub(crate) struct Job {
     pub(crate) memory: Arc<Mutex<memory::Memory>>,
     /// Held until `run` returns; dropping it frees the slot even on a panic.
     pub(crate) lease: memory::Lease,
+    pub(crate) direct_binding: Option<DirectBindingStamp>,
     /// The memory bucket this reply belongs to.
     pub(crate) scope: memory::Scope,
     /// Who to answer and which of their messages opens the passive window:
@@ -677,6 +701,9 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
     let scope = job.lease.scope();
+    if !job.is_current() {
+        return None;
+    }
     // One clock covers optional image preparation, context and all model/tool
     // hops. Keep QQ sending outside it: the worker already reserved its cap.
     let generated = tokio::time::timeout_at(job.deadline, async {
@@ -696,8 +723,8 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         let history = match scope {
             memory::Scope::Group(_) => Vec::new(),
             memory::Scope::Direct => replay(
-                memory::lock(&job.memory).turns_with(
-                    scope,
+                memory::lock(&job.memory).turns_for(
+                    &job.lease,
                     job.now,
                     memory::RingBudgets::from_config(&job.memory_cfg),
                 ),
@@ -751,6 +778,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             _ => None,
         };
         let context = prompt::Context {
+            scene: prompt::Scene::of(scope),
             snapshot: snapshot.as_deref(),
             aliases: aliases_body.as_deref(),
             pins: &job.pins,
@@ -817,12 +845,19 @@ pub(crate) async fn run(job: Job) -> Option<String> {
                 meme.sources = job.sources.clone();
             }
         }
+        if !job.is_current() {
+            return Err(complete::Fail::NoRoute);
+        }
         complete::chat(&job.http, &job.plan.reply, &messages, turn_tools.as_ref())
             .await
             .map(|text| (text, picture_seen))
     })
     .await
     .unwrap_or(Err(complete::Fail::Timeout));
+    // Includes model failures: a retired binding must not receive FAILED_LINE.
+    if !job.is_current() {
+        return None;
+    }
     let (text, picture_seen) = match generated {
         Ok(generated) => generated,
         Err(fail) => {
@@ -865,6 +900,9 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             send(&job, &text).await
         }
     };
+    if !job.is_current() {
+        return None;
+    }
     if !outcome.sent {
         // The relay answered but QQ refused the message: the group never saw
         // this turn, so remembering it would teach the next reply from a reply
@@ -882,8 +920,8 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             None => text.clone(),
         };
         if matches!(scope, memory::Scope::Direct) {
-            memory::lock(&job.memory).remember_with(
-                scope,
+            memory::lock(&job.memory).remember_current(
+                &job.lease,
                 &job.user_text,
                 &remembered,
                 job.now,
@@ -948,6 +986,9 @@ async fn send(job: &Job, text: &str) -> group_send::Outcome {
     let parts = format::chunk(text, format::CHUNK_CHARS);
     let mut outcome = group_send::Outcome::refused(None, 0);
     for (index, part) in parts.iter().enumerate() {
+        if !job.is_current() {
+            return group_send::Outcome::refused(None, 0);
+        }
         let Some(reply) = reply_for(job, index) else {
             break;
         };
@@ -997,6 +1038,7 @@ async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send:
                 ticket.seq,
                 LIMIT,
                 text,
+                || job.is_current(),
             )
             .await,
         ),
@@ -1015,6 +1057,28 @@ async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send:
 }
 
 impl Job {
+    /// One place to compose conversation validity with future owner permits.
+    /// load_settings reads the committed in-memory Store cache, not SQLite.
+    pub(crate) fn is_current(&self) -> bool {
+        if !self.lease.is_current() || !self.sender.is_current() {
+            return false;
+        }
+        if self.scope != memory::Scope::Direct {
+            return true;
+        }
+        let Some(expected) = self.direct_binding.as_ref() else {
+            return false;
+        };
+        crate::notify::store::load_settings(&self.store).is_ok_and(|snapshot| {
+            DirectBindingStamp::of(&snapshot).as_ref() == Some(expected)
+                && snapshot
+                    .openid
+                    .openid
+                    .as_ref()
+                    .is_some_and(|id| id.expose() == self.openid)
+        })
+    }
+
     /// Tell the outbound gate what QQ thought, so a throttle becomes a pause.
     fn observe(&self, outcome: &group_send::Outcome) {
         if outcome.sent {

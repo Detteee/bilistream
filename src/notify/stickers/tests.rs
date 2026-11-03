@@ -383,6 +383,115 @@ mod understanding {
     }
 
     #[test]
+    fn pending_review_keeps_its_group_binding_and_does_not_publish_a_profile_revision() {
+        let temp = Temp::new();
+        crate::notify::groups::discovered(&temp.1, "SYNTHETIC_OLD_GROUP", 1, "local").unwrap();
+        let before = crate::notify::bot_profile::load(&temp.1).unwrap();
+        let first = queued(capture(&temp.1, 1, 61));
+        assert_eq!(crate::notify::bot_profile::load(&temp.1).unwrap(), before);
+        let unchanged = queued(capture(&temp.1, 1, 62));
+        approve(&temp.1, &unchanged, "原群使用", Perspective::Neutral);
+
+        let mut roster = crate::notify::groups::load(&temp.1).unwrap();
+        roster.groups[0].openid = "SYNTHETIC_NEW_GROUP".into();
+        temp.1
+            .write(
+                crate::notify::groups::GROUPS_RECORD,
+                serde_json::to_value(roster).unwrap(),
+            )
+            .unwrap();
+        let lib = library(&temp.1).unwrap();
+        let result = understand::approve(
+            &temp.1,
+            &first,
+            Approval {
+                expected_revision: lib.revision,
+                pack_id: LOCAL_PACK.into(),
+                category: LEGACY_CATEGORY.into(),
+                name: "旧群待审".into(),
+                tags: vec![],
+                usage: "不能变成新群的含义".into(),
+                perspective: Perspective::Neutral,
+            },
+        );
+        assert!(result.is_err());
+        let after = library(&temp.1).unwrap();
+        assert_eq!(after.revision, lib.revision);
+        assert_eq!(after.items.len(), 1);
+        assert!(after.pending.iter().any(|row| row.id == first));
+        // Old intake must not suppress a newly observed image for the new group.
+        let recollected = queued(capture(&temp.1, 1, 61));
+        assert_ne!(recollected, first);
+        approve(&temp.1, &recollected, "新群重新审核", Perspective::Neutral);
+    }
+
+    #[test]
+    fn pending_without_binding_proof_can_be_discarded_but_not_approved() {
+        let temp = Temp::new();
+        let id = queued(capture(&temp.1, 1, 63));
+        let mut lib = library(&temp.1).unwrap();
+        let mut old = serde_json::to_value(&lib).unwrap();
+        old["pending"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("group_binding");
+        fs::write(manifest_path(&temp.1), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(understand::approve(
+            &temp.1,
+            &id,
+            Approval {
+                expected_revision: lib.revision,
+                pack_id: LOCAL_PACK.into(),
+                category: LEGACY_CATEGORY.into(),
+                name: "旧格式".into(),
+                tags: vec![],
+                usage: "旧的待审记录".into(),
+                perspective: Perspective::Neutral,
+            }
+        )
+        .is_err());
+        understand::reject(&temp.1, &id, lib.revision).unwrap();
+        lib = library(&temp.1).unwrap();
+        assert!(lib.pending.is_empty() && lib.items.is_empty());
+    }
+
+    #[test]
+    fn deselecting_a_pack_does_not_forget_its_reviewed_group_meanings() {
+        let temp = Temp::new();
+        crate::notify::groups::discovered(&temp.1, "SYNTHETIC_MEANING_GROUP", 1, "local").unwrap();
+        let queued = queued(capture(&temp.1, 1, 64));
+        let item = approve(
+            &temp.1,
+            &queued,
+            "只有原群确认过的含义",
+            Perspective::Neutral,
+        );
+        edit_pack(&temp.1, LOCAL_PACK, "停用的收藏", false).unwrap();
+        let mut roster = crate::notify::groups::load(&temp.1).unwrap();
+        roster.groups[0].openid = "SYNTHETIC_REPLACEMENT_GROUP".into();
+        temp.1
+            .write(
+                crate::notify::groups::GROUPS_RECORD,
+                serde_json::to_value(roster).unwrap(),
+            )
+            .unwrap();
+        edit_pack(&temp.1, LOCAL_PACK, "改名仍不能重新归属", false).unwrap();
+        set_rules(
+            &temp.1,
+            Rules {
+                default_packs: vec![],
+                groups: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(!crate::notify::bot_profile::resources_allowed(&temp.1));
+        edit_pack(&temp.1, LOCAL_PACK, "重新启用仍需旧群证明", true).unwrap();
+        assert!(!crate::notify::bot_profile::resources_allowed(&temp.1));
+        assert!(remove(&temp.1, &item.file).unwrap());
+        assert!(crate::notify::bot_profile::resources_allowed(&temp.1));
+    }
+
+    #[test]
     fn empty_v2_stays_empty_and_migrates_with_an_exact_one_time_backup() {
         let temp = Temp::new();
         let original = b"{\n  \"version\":2,\"items\":[],\"packs\":[],\"rules\":{\"default_packs\":[],\"groups\":{}}\n}";

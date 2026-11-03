@@ -27,6 +27,10 @@ use std::time::Duration;
 
 #[path = "image_understand.rs"]
 mod image_understand;
+#[path = "session_boundaries.rs"]
+mod session_boundaries;
+#[path = "bot_failover.rs"]
+mod bot_failover;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -475,6 +479,7 @@ async fn worker_with(store: &Arc<Store>) -> (Worker, u64) {
     worker.sample_roll = Some(0.0);
     let now = now_secs();
     worker.apply_digest(&single_node(), false, now);
+    worker.ensure_control_baseline(now).await;
     (worker, now)
 }
 
@@ -2714,6 +2719,7 @@ async fn scoped_pack_keys_send_only_the_allowed_picture_and_keep_text_for_other_
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
     use crate::notify::stickers::{self, Rules};
     for id in ["allowed", "other"] {
         stickers::create_pack(&store, id, id).unwrap();
@@ -2730,7 +2736,6 @@ async fn scoped_pack_keys_send_only_the_allowed_picture_and_keep_text_for_other_
         },
     )
     .unwrap();
-    tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
     worker
         .handle_gateway_event(at("<@!BOTID> 给个回应", "scoped-first", now))

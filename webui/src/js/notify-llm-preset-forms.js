@@ -1,13 +1,14 @@
 // Public preset browse / preview / install. Editing stays on the persona card editor.
 import { getJson, postJson } from './api.js';
 import { conversionReportLine, indexHealthLine, presetMatches } from './notify-llm-resource.js';
+import { botProfileWriteError } from './notify-state.js';
 
 const PRESET_PATH = '/api/notify/llm/personas/presets';
 
 export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notify, openCard }) {
   const ready = () => !state.busy && getView()?.ready;
   const byId = id => doc.getElementById(id);
-  const message = error => error?.body?.message || error?.message || String(error);
+  const message = error => botProfileWriteError(error) || error?.body?.message || error?.message || String(error);
 
   function slot() {
     state.personaPresets ??= { loaded: false, entries: [], meta: null, query: '', preview: null, previewName: '' };

@@ -247,6 +247,7 @@ impl Worker {
     }
 
     pub fn new(store: Arc<Store>, node_id: String) -> Self {
+        authority::mark_process_started();
         let mut persisted = store::load_state(&store);
         let (gateway_tx, gateway_rx) = mpsc::channel(GATEWAY_EVENTS);
         let (inflight_drain_tx, inflight_drain_rx) = mpsc::channel(GATEWAY_EVENTS);
@@ -289,6 +290,20 @@ impl Worker {
             inflight_drain_rx,
             authority: Authority::None,
             gateway_owner: false,
+            bot_profile: Default::default(),
+            bot_profile_checked: (None, None, 0),
+            bot_resolution: Default::default(),
+            owner_recovery: Default::default(),
+            owner_permit: None,
+            control_initialized: false,
+            control_baseline: false,
+            control_unknown: Default::default(),
+            control_sequence: 0,
+            control_saved_at: 0,
+            control_save: None,
+            control_snapshot: None,
+            control_loaded: (None, None, None),
+            control_sync_failed: false,
             owner_hint: None,
             writer: None,
             sender_block_reason: None,
@@ -301,7 +316,6 @@ impl Worker {
             saved_at: now,
             signature: std::sync::Mutex::new(String::new()),
             pending_failover: None,
-            lost_primary_at: None,
             gateway_fatal: None,
             held: Vec::new(),
             live_watch: LiveWatch::default(),
@@ -315,6 +329,8 @@ impl Worker {
             llm_queries: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             gate: Arc::new(std::sync::Mutex::new(Gate::new())),
             llm_direct: Budget::default(),
+            direct_binding: None,
+            direct_task: None,
             llm_auto: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             llm_providers: Vec::new(),
             llm_search_keys: std::collections::BTreeMap::new(),

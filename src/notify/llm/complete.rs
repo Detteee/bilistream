@@ -3076,6 +3076,7 @@ mod tests {
 
     #[tokio::test]
     async fn failover_keeps_kb_and_meme_quotas_and_all_four_steps() {
+        let _stats = super::tools::STATS_TEST_LOCK.lock().await;
         let first = Relay::start([
             Reply::tool("old_kb", "kb_search", json!({"query": "firstkb"})),
             Reply::tool("old_meme", "meme_lookup", json!({"query": "firstmeme"})),

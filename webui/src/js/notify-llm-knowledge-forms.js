@@ -4,6 +4,7 @@ import { KNOWLEDGE_IDS, KNOWLEDGE_DOCUMENT_PATH, KNOWLEDGE_PREVIEW_PATH, knowled
   knowledgeDraft, knowledgeDraftBody, knowledgeDraftDirty, knowledgeDraftFromResponse, knowledgeDraftProblem,
   knowledgeSourceRules, normalizeSourceMap } from './notify-llm-knowledge-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
+import { botProfileWriteError } from './notify-state.js';
 
 export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onDirty, reload, notify }) {
   state.knowledgeDraft ??= null;
@@ -15,7 +16,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
   const elements=()=>Object.fromEntries(Object.entries(KNOWLEDGE_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
   const ready=()=>!state.busy && getView()?.ready;
   const hideError=key=>{const node=elements()[key];if(node){node.hidden=true;node.textContent='';}};
-  const showError=(key,error)=>{const node=elements()[key];if(node){node.hidden=false;node.textContent=error?.body?.message || error?.message || String(error);}};
+  const showError=(key,error)=>{const node=elements()[key];if(node){node.hidden=false;node.textContent=botProfileWriteError(error) || error?.body?.message || error?.message || String(error);}};
   const rules=()=>state.knowledgeSourceDraft || knowledgeSourceRules(getView());
   const confirmDiscard=()=>!knowledgeDraftDirty(state.knowledgeDraft) || typeof window==='undefined' || window.confirm('这份文档有未保存的内容，放弃这些改动？');
 

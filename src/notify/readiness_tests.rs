@@ -232,11 +232,31 @@ fn a_stale_node_is_stale_never_able_to_send_and_never_the_sender() {
 
 #[test]
 fn no_secret_material_in_the_readiness_json() {
-    let nodes = vec![
+    let mut nodes = vec![
         slot("tk", true, ALL),
         slot("ny", true, (true, true, false)),
         slot("old", false, ALL),
     ];
+    nodes[1].reason = format!("{OPENID} {SECRET} {APPID}");
+    nodes[1].bot_profile = Some(crate::notify::bot_profile::Status {
+        revision: 7,
+        writer: "tk".into(),
+        send_revision: 6,
+        credentials_generation: 2,
+        profile_current: true,
+        assistant_enabled: true,
+        text_configured: true,
+        text_data_current: true,
+        resources_missing: true,
+        pending_revision: Some(8),
+        reason: Some("profile_pending".into()),
+        control_current: Some(false),
+        control_waits: vec![crate::notify::bot_control::Wait {
+            path: crate::notify::bot_control::Path::Talk,
+            until: 3600,
+            reason: crate::notify::bot_control::WaitReason::CheckpointPending,
+        }],
+    });
     let (view_, set) = view(
         &digest("tk", "tk", nodes),
         Some(&writer("tk", "tk")),
@@ -260,10 +280,43 @@ fn no_secret_material_in_the_readiness_json() {
         "missing",
         // Addendum F rule 4: per-node sync state (a number, no value).
         "credentials_generation",
+        "bot_profile",
     ];
     for node in &view_ {
         for key in node.as_object().unwrap().keys() {
             assert!(allowed.contains(&key.as_str()), "{key}");
+        }
+        if let Some(profile) = node["bot_profile"].as_object() {
+            for key in profile.keys() {
+                assert!(
+                    [
+                        "revision",
+                        "writer",
+                        "send_revision",
+                        "credentials_generation",
+                        "profile_current",
+                        "assistant_enabled",
+                        "text_configured",
+                        "text_data_current",
+                        "resources_missing",
+                        "pending_revision",
+                        "reason",
+                        "control_current",
+                        "control_waits",
+                    ]
+                    .contains(&key.as_str()),
+                    "unexpected profile field: {key}"
+                );
+            }
+            if let Some(waits) = profile.get("control_waits") {
+                for wait in waits.as_array().unwrap() {
+                    assert_eq!(wait.as_object().unwrap().len(), 3);
+                    assert!(wait["until"].is_u64());
+                    assert!(["direct", "passive", "talk", "active"]
+                        .contains(&wait["path"].as_str().unwrap()));
+                    assert_eq!(wait["reason"], "control_checkpoint_pending");
+                }
+            }
         }
         for code in node["missing"].as_array().unwrap() {
             assert!([
@@ -279,4 +332,9 @@ fn no_secret_material_in_the_readiness_json() {
             .contains(&code.as_str().unwrap()));
         }
     }
+    let peer = view_.iter().find(|node| node["node_id"] == "ny").unwrap();
+    assert_eq!(peer["bot_profile"]["revision"], 7);
+    assert_eq!(peer["bot_profile"]["control_current"], false);
+    assert_eq!(peer["bot_profile"]["control_waits"][0]["path"], "talk");
+    assert!(view_.iter().find(|node| node["node_id"] == "old").unwrap()["bot_profile"].is_null());
 }

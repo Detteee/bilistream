@@ -868,11 +868,29 @@ pub fn apply_save(
     now: u64,
 ) -> Result<SaveOutcome, SaveError> {
     validate_save(save)?;
+    let expected_generation = save.base_generation;
     let save = save.clone();
     let node = node.to_string();
-    store
-        .transaction(move |tx| apply_save_tx(tx, &save, &node, now))
-        .map_err(|error| save_failed(&error).unwrap_or(SaveError::Store))
+    super::bot_profile::mutate(store, move |tx| apply_save_tx(tx, &save, &node, now))
+        .map_err(|error| mutation_error(store, &error, expected_generation))
+}
+
+fn mutation_error(store: &Store, error: &io::Error, expected: Option<u64>) -> SaveError {
+    if let Some(error) = save_failed(error) {
+        return error;
+    }
+    if super::bot_profile::refusal(error).is_some() {
+        if let (Some(expected), Ok(meta)) = (expected, load_meta(store)) {
+            if meta.generation != expected {
+                return SaveError::Conflict {
+                    current: meta.generation,
+                };
+            }
+        }
+        SaveError::HolderMoved
+    } else {
+        SaveError::Store
+    }
 }
 
 /// Who commits saves right now (rule 2).
@@ -961,35 +979,47 @@ pub fn serve_forward(
                 .map_err(|_| ForwardRefusal::Save(SaveError::Store))?;
         }
     }
+    let guard = super::openid_sync::MemberGuard::capture(store, from, None)
+        .map_err(|_| ForwardRefusal::NotMember)?;
+    let credentials_changed = request.is_change();
+    let expected_generation = request.base_generation;
     let local = local.to_string();
-    store
-        .transaction(move |tx| {
-            let mut outcome = apply_save_tx(tx, &request, &local, now)?;
-            if let Some(watch) = request.watch.as_ref() {
-                let watch = super::watch_sync::apply_save_tx(
-                    super::watch_sync::List::Private,
-                    tx,
-                    watch,
-                    &local,
-                    now,
-                )?;
-                outcome.watch_revision = Some(watch.revision);
-                outcome.watch_changed = watch.changed;
-            }
-            if let Some(watch) = request.group_watch.as_ref() {
-                let watch = super::watch_sync::apply_save_tx(
-                    super::watch_sync::List::Group,
-                    tx,
-                    watch,
-                    &local,
-                    now,
-                )?;
-                outcome.group_watch_revision = Some(watch.revision);
-                outcome.group_watch_changed = watch.changed;
-            }
-            Ok(outcome)
-        })
-        .map_err(|error| ForwardRefusal::Save(save_failed(&error).unwrap_or(SaveError::Store)))
+    let edit = move |tx: &mut Transaction<'_>| {
+        guard.check(tx)?;
+        let mut outcome = apply_save_tx(tx, &request, &local, now)?;
+        if let Some(watch) = request.watch.as_ref() {
+            let watch = super::watch_sync::apply_save_tx(
+                super::watch_sync::List::Private,
+                tx,
+                watch,
+                &local,
+                now,
+            )?;
+            outcome.watch_revision = Some(watch.revision);
+            outcome.watch_changed = watch.changed;
+        }
+        if let Some(watch) = request.group_watch.as_ref() {
+            let watch = super::watch_sync::apply_save_tx(
+                super::watch_sync::List::Group,
+                tx,
+                watch,
+                &local,
+                now,
+            )?;
+            outcome.group_watch_revision = Some(watch.revision);
+            outcome.group_watch_changed = watch.changed;
+        }
+        Ok(outcome)
+    };
+    // Watch-only forwarding retains its established holder/version authority.
+    // It changes no bot-profile field and must work during initial setup before
+    // a model/profile or notifier worker exists.
+    let result = if credentials_changed {
+        super::bot_profile::mutate(store, edit)
+    } else {
+        store.transaction(edit)
+    };
+    result.map_err(|error| ForwardRefusal::Save(mutation_error(store, &error, expected_generation)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5740,6 +5740,22 @@ html.light-theme .analytics {
   gap: 0;
 }
 
+#view-notify .notify-bot-readiness {
+  border-bottom: 1px dashed var(--line);
+  padding: 0.65rem 0;
+}
+
+#view-notify .notify-bot-readiness > summary {
+  color: var(--text);
+  cursor: pointer;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+#view-notify .notify-bot-readiness[open] > summary {
+  margin-bottom: 0.5rem;
+}
+
 #view-notify #notify-status .cluster-node-meta-row {
   padding: var(--sp-2) 0;
   border-bottom: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);

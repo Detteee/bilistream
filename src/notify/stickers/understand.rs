@@ -127,6 +127,10 @@ impl ReviewedMeaning {
 pub struct PendingImage {
     pub id: String,
     pub local_id: u32,
+    /// Local-only provenance. Pending review cannot reinterpret an old local
+    /// group number after a canonical roster has replaced its binding.
+    #[serde(default)]
+    group_binding: String,
     pub(super) asset: Asset,
     pub first_seen_at: u64,
     pub expires_at: u64,
@@ -140,6 +144,9 @@ impl PendingImage {
     }
     pub fn bytes(&self) -> u64 {
         self.asset.bytes
+    }
+    pub(crate) fn binding_matches(&self, roster: &crate::notify::groups::Roster) -> bool {
+        binding_for(roster, self.local_id).is_ok_and(|binding| self.group_binding == binding)
     }
 }
 
@@ -204,22 +211,25 @@ pub(crate) fn capture_pending_hashed(
     let _guard = super::MUTATION
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
     if !can_publish() {
         return Ok(CaptureOutcome::Cancelled);
     }
     let old = super::library(store)?;
     let mut next = old.clone();
     next.pending.retain(|pending| pending.expires_at > at);
-    let duplicate =
-        next.pending.iter().any(|pending| {
-            pending.local_id == input.local_id && pending.asset.sha256 == asset.sha256
-        }) || next.items.iter().any(|item| {
-            item.sha256 == asset.sha256
-                && item
-                    .understanding
-                    .as_ref()
-                    .is_some_and(|meaning| meaning.local_id == input.local_id)
-        });
+    let binding = group_binding(store, input.local_id)?;
+    let duplicate = next.pending.iter().any(|pending| {
+        pending.local_id == input.local_id
+            && pending.group_binding == binding
+            && pending.asset.sha256 == asset.sha256
+    }) || next.items.iter().any(|item| {
+        item.sha256 == asset.sha256
+            && item
+                .understanding
+                .as_ref()
+                .is_some_and(|meaning| meaning.local_id == input.local_id)
+    });
     let mut outcome = if duplicate {
         CaptureOutcome::Duplicate
     } else {
@@ -229,6 +239,7 @@ pub(crate) fn capture_pending_hashed(
         let pending = PendingImage {
             id: random_id("r")?,
             local_id: input.local_id,
+            group_binding: binding,
             asset: asset.clone(),
             first_seen_at: at,
             expires_at: at.saturating_add(PENDING_TTL),
@@ -258,9 +269,9 @@ pub(crate) fn capture_pending_hashed(
         return Ok(CaptureOutcome::Cancelled);
     }
     if queued {
-        super::publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
+        super::publish_locked(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
     } else if pruned {
-        super::publish(store, &old, &mut next, &[])?;
+        super::publish_locked(store, &old, &mut next, &[])?;
     }
     Ok(outcome)
 }
@@ -269,6 +280,23 @@ fn random_id(prefix: &str) -> Result<String, Error> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Io(std::io::Error::other("图片身份未生成")))?;
     Ok(format!("{prefix}{}", super::hex(&bytes)))
+}
+
+fn group_binding(store: &Store, local_id: u32) -> Result<String, Error> {
+    let roster = crate::notify::groups::load(store)?;
+    binding_for(&roster, local_id)
+}
+
+fn binding_for(roster: &crate::notify::groups::Roster, local_id: u32) -> Result<String, Error> {
+    let openid = roster
+        .groups
+        .iter()
+        .find(|group| group.local_id == local_id)
+        .map(|group| group.openid.as_str());
+    let bytes = serde_json::to_vec(&(local_id, openid)).map_err(|_| Error::Corrupt)?;
+    Ok(super::hex(
+        ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -305,6 +333,11 @@ pub fn approve(store: &Store, id: &str, approval: Approval) -> Result<Item, Erro
             return Err(Error::NotFound);
         }
         let pending = &lib.pending[index];
+        if pending.group_binding != group_binding(store, pending.local_id)? {
+            return Err(super::invalid(
+                "这条待审图片的群绑定已变化，请忽略后重新收录",
+            ));
+        }
         if super::read_asset(store, &pending.asset).is_none() {
             return Err(Error::Corrupt);
         }
@@ -391,8 +424,14 @@ pub(super) fn validate_pending(pending: &[PendingImage]) -> Result<(), Error> {
             || !row.id.starts_with('r')
             || !row.id[1..].bytes().all(|b| b.is_ascii_hexdigit())
             || !ids.insert(&row.id)
-            || !scopes.insert((row.local_id, &row.asset.sha256))
+            || !scopes.insert((row.local_id, &row.group_binding, &row.asset.sha256))
             || row.local_id == 0
+            || (!row.group_binding.is_empty()
+                && (row.group_binding.len() != 64
+                    || !row
+                        .group_binding
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())))
             || !super::valid_asset(&row.asset)
             || !row.facts.valid()
             || row.expires_at != row.first_seen_at.saturating_add(PENDING_TTL)

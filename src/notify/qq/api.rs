@@ -55,6 +55,14 @@ pub struct ApiResult {
 }
 
 impl ApiResult {
+    pub(crate) fn not_sent() -> Self {
+        Self {
+            ok: false,
+            http_status: 0,
+            code: None,
+            trace_id: None,
+        }
+    }
     pub fn class(&self) -> ErrorClass {
         classify(self.http_status, self.code)
     }

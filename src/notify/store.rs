@@ -16,7 +16,8 @@
 //!
 //! None of them is in `storage::NAMES` (so never in backups or legacy
 //! exports) or `MANAGED_RECORDS`. AppID, AppSecret, binding metadata and the
-//! follow list synchronize only through the notifier's signed member channel.
+//! follow list and the allowlisted bot profile synchronize only through the
+//! notifier's signed member channel. Local endpoints and proxies stay local.
 
 use super::config::NotifyConfig;
 use super::ledger::NotifyLedger;
@@ -46,8 +47,29 @@ pub(crate) fn settings_records(
         super::watch_sync::WATCH_RECORD,
         super::watch_sync::GROUP_WATCH_RECORD,
         super::groups::GROUPS_RECORD,
+        super::bot_profile::RECORD,
+        super::bot_profile::PENDING_META_RECORD,
     ];
     store.read_many(&names)
+}
+
+pub(crate) const EXPORT_RECORDS: &[&str] = &[
+    CONFIG_RECORD,
+    SECRETS_RECORD,
+    OPENID_RECORD,
+    super::credentials::CREDENTIALS_RECORD,
+    super::watch_sync::WATCH_RECORD,
+    super::watch_sync::GROUP_WATCH_RECORD,
+    super::groups::GROUPS_RECORD,
+    PERSONA_RECORD,
+    super::llm::memory::MEMORY_RECORD,
+    super::bot_profile::RECORD,
+    super::bot_profile::PENDING_META_RECORD,
+    super::bot_control::RECORD,
+];
+
+fn export_records(store: &Store) -> io::Result<std::collections::HashMap<String, Document>> {
+    store.read_many(EXPORT_RECORDS)
 }
 
 pub struct SettingsSnapshot {
@@ -64,6 +86,8 @@ pub struct SettingsSnapshot {
     pub watch: super::watch_sync::WatchMeta,
     pub group_watch: super::watch_sync::WatchMeta,
     pub groups: super::groups::Roster,
+    pub bot_profile: Option<super::bot_profile::Meta>,
+    pub profile_pending: bool,
 }
 
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
@@ -92,6 +116,11 @@ pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
             records.remove(super::watch_sync::GROUP_WATCH_RECORD),
         )?,
         groups: super::groups::parse_roster(records.remove(super::groups::GROUPS_RECORD))?,
+        bot_profile: super::bot_profile::parse_meta(records.remove(super::bot_profile::RECORD))?,
+        profile_pending: super::bot_profile::pending_stamp(
+            records.remove(super::bot_profile::PENDING_META_RECORD),
+        )?
+        .is_some(),
     })
 }
 
@@ -164,7 +193,7 @@ struct LlmSecrets {
 
 /// One provider's address and key, paired with [`crate::notify::config`]'s
 /// entry of the same `id`. `Debug` never prints the key.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct LlmProvider {
     /// The handle the panel and the config entry share. Empty only in records
     /// written before ids existed; [`load_llm_providers`] fills those in.
@@ -306,7 +335,7 @@ impl Drop for OpenidDoc {
     }
 }
 
-fn parse_openid(doc: Option<Document>) -> io::Result<OpenidState> {
+pub(crate) fn parse_openid(doc: Option<Document>) -> io::Result<OpenidState> {
     let Some(doc) = doc else {
         return Ok(OpenidState::default());
     };
@@ -437,7 +466,7 @@ pub(crate) fn write_openid_with<F>(store: &Store, write: OpenidWrite, before: F)
 where
     F: FnOnce(&mut Transaction<'_>) -> io::Result<()> + Send + 'static,
 {
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         before(tx)?;
         write_openid_tx(tx, &write)
     })
@@ -480,9 +509,16 @@ pub struct OpenidCopy {
     /// The shared group follow list, with its own capability gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_watch: Option<super::watch_sync::WatchCopy>,
-    /// The discovered-group roster. `enabled` ticks stay local to each node.
+    /// Legacy discovered-group roster. Full bot-profile peers apply the
+    /// canonical identity map and shared enabled/assistant flags atomically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<super::groups::GroupCopy>,
+    /// Shared assistant settings and text-state receipt. New capability only;
+    /// the receiver stages it until every dependency is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_profile: Option<super::bot_profile::Copy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_control: Option<super::bot_control::Snapshot>,
 }
 
 impl Drop for OpenidCopy {
@@ -511,6 +547,8 @@ impl std::fmt::Debug for OpenidCopy {
                 "groups_revision",
                 &self.groups.as_ref().map(|roster| roster.revision),
             )
+            .field("bot_profile", &self.bot_profile)
+            .field("bot_control", &self.bot_control)
             .finish()
     }
 }
@@ -543,7 +581,22 @@ pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
             crate::storage::now(),
         )?;
     }
-    export_copy_with(store, || Ok(()))
+    // A standby cannot seed over an existing holder; refusal simply leaves
+    // this optional capability uninitialized until the holder's copy arrives.
+    if let Err(error) = super::bot_profile::seed(store) {
+        if error.kind() != io::ErrorKind::WouldBlock { return Err(error) }
+    }
+    let _publication = super::llm::knowledge::replication::publication(store)?;
+    let receipt = super::llm::knowledge::replication::receipt(store)?;
+    let mut copy = export_copy_with(store, || Ok(()))?;
+    if copy
+        .bot_profile
+        .as_ref()
+        .is_some_and(|profile| profile.meta.knowledge_receipt != receipt)
+    {
+        copy.bot_profile = None;
+    }
+    Ok(copy)
 }
 
 /// All exported fields come from one committed snapshot. `after_snapshot`
@@ -553,10 +606,10 @@ pub(crate) fn export_copy_with(
     store: &Store,
     after_snapshot: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<OpenidCopy> {
-    let mut snapshot = settings_records(store)?;
+    let snapshot = export_records(store)?;
     after_snapshot()?;
-    let state = parse_openid(snapshot.remove(OPENID_RECORD))?;
-    Ok(OpenidCopy {
+    let state = parse_openid(snapshot.get(OPENID_RECORD).cloned())?;
+    let copy = OpenidCopy {
         state: if state.is_set() {
             CopyState::Bound
         } else {
@@ -575,7 +628,14 @@ pub(crate) fn export_copy_with(
         watch: super::watch_sync::export_snapshot(super::watch_sync::List::Private, &snapshot)?,
         group_watch: super::watch_sync::export_snapshot(super::watch_sync::List::Group, &snapshot)?,
         groups: super::groups::export_snapshot(&snapshot)?,
-    })
+        bot_profile: super::bot_profile::export_snapshot(&snapshot)?,
+        bot_control: super::bot_control::export_snapshot(&snapshot)?,
+    };
+    if serde_json::to_vec(&copy).map_err(|_| invalid_copy())?.len() > super::bot_profile::WIRE_LIMIT
+    {
+        return Err(super::bot_profile::too_large());
+    }
+    Ok(copy)
 }
 
 /// What a received copy did here.
@@ -601,6 +661,27 @@ pub fn accept_copy(store: &Store, copy: &OpenidCopy) -> io::Result<CopyOutcome> 
     let outcome = accept_copy_as(store, copy, holder.as_deref(), crate::storage::now())?;
     if outcome.restamped {
         // Rev 2 item 12: the holder kept its values; push them.
+        if let (Ok(global), Some(local)) = (crate::storage::global(), holder) {
+            super::openid_sync::spawn_push(global, local);
+        }
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn accept_copy_guarded(
+    store: &Store,
+    copy: &OpenidCopy,
+    guard: super::openid_sync::MemberGuard,
+) -> io::Result<CopyOutcome> {
+    let holder = super::local_gateway_held().then(super::local_node_id);
+    let outcome = accept_copy_as_with(
+        store,
+        copy,
+        holder.as_deref(),
+        crate::storage::now(),
+        move |tx| guard.check(tx),
+    )?;
+    if outcome.restamped {
         if let (Ok(global), Some(local)) = (crate::storage::global(), holder) {
             super::openid_sync::spawn_push(global, local);
         }
@@ -648,6 +729,12 @@ where
     if copy.writer.len() > 128 || copy.writer.chars().any(char::is_control) {
         return Err(invalid_copy());
     }
+    if let Some(profile) = &copy.bot_profile {
+        profile.validate()?;
+    }
+    let _publication = super::llm::knowledge::replication::publication(store)?;
+    let receipt = super::llm::knowledge::replication::receipt(store)?;
+    super::bot_profile::preserve_resource_binding(store)?;
     let copy = copy.clone();
     let holder = holder.map(str::to_string);
     store.transaction(move |tx| {
@@ -686,13 +773,14 @@ where
             )?,
             None => Default::default(),
         };
-        let groups_applied = match copy.groups.as_ref() {
+        let groups_applied = match copy.groups.as_ref().filter(|_| copy.bot_profile.is_none()) {
+            Some(_) if tx.read(super::bot_profile::RECORD)?.is_some() => false,
             Some(roster) => super::groups::accept_tx(tx, roster)?,
             None => false,
         };
         let restamped = set.restamped || watch.restamped || group_watch.restamped;
         // revision 0 = "never written": nothing to adopt.
-        let outcome =
+        let mut outcome =
             if copy.revision == 0 || copy.key() <= (current.revision, current.writer.as_str()) {
                 // New credentials cannot relabel a retained, higher-revision
                 // openid as belonging to their AppID. A mismatch, or a
@@ -737,6 +825,16 @@ where
                     restamped,
                 }
             };
+        if let Some(profile) = &copy.bot_profile {
+            let staged = super::bot_profile::stage_tx(tx, profile)?;
+            let applied = super::bot_profile::apply_tx(tx, profile, &receipt)?;
+            // Staging also reloads runtime: a newer partial copy revokes
+            // assistant admission immediately while text catches up.
+            outcome.applied |= staged || applied;
+        }
+        if let Some(control) = &copy.bot_control {
+            outcome.applied |= super::bot_control::accept_tx(tx, control)?;
+        }
         after(tx)?;
         Ok(outcome)
     })
@@ -793,7 +891,7 @@ pub fn load_config(store: &Store) -> io::Result<(NotifyConfig, Option<u64>)> {
     parse_config(Some(doc))
 }
 
-fn parse_config(doc: Option<Document>) -> io::Result<(NotifyConfig, Option<u64>)> {
+pub(crate) fn parse_config(doc: Option<Document>) -> io::Result<(NotifyConfig, Option<u64>)> {
     let Some(doc) = doc else {
         return Ok((NotifyConfig::default(), None));
     };
@@ -924,7 +1022,7 @@ pub fn save_llm_providers(
     providers: Vec<LlmProvider>,
     expected: Option<u64>,
 ) -> io::Result<u64> {
-    let value = store.transaction(move |tx| {
+    let value = super::bot_profile::mutate(store, move |tx| {
         let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
         state.llm = providers;
         let value = state.into_value()?;
@@ -953,7 +1051,7 @@ pub fn save_providers(
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1006,7 +1104,7 @@ pub fn save_llm_decide(
 ) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
     let key = key.map(str::to_string);
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1039,7 +1137,7 @@ pub fn save_llm_search(
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1066,10 +1164,10 @@ pub fn save_llm_search(
 /// changed since the caller read it (the API maps that to 409).
 pub fn save_config(store: &Store, cfg: &NotifyConfig, expected: Option<u64>) -> io::Result<u64> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    match expected {
-        Some(expected) => store.compare_exchange(CONFIG_RECORD, expected, value),
-        None => store.write(CONFIG_RECORD, value),
-    }
+    super::bot_profile::mutate(store, move |tx| match expected {
+        Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value),
+        None => tx.write(CONFIG_RECORD, value),
+    })
 }
 
 /// Replace (`Some`) or clear (`None`) the AppSecret.
@@ -1077,7 +1175,7 @@ pub fn save_secret(store: &Store, secret: Option<&str>, expected: Option<u64>) -
     // Read-modify-write: the relay keys live in the same record and must
     // survive an AppSecret edit untouched.
     let secret = secret.map(str::to_string);
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
         state.qq = secret.as_deref().map(AppSecret::new);
         let value = state.into_value()?;
@@ -1232,7 +1330,7 @@ where
         // `base_watch_revision` cannot replace a list that was never synced.
         super::watch_sync::seed_if_needed(*list, store, node, *now)?;
     }
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let mut saved = SavedRevisions::default();
         if let Some((value, expected)) = config {
             saved.config = Some(cas(tx, "config", CONFIG_RECORD, expected, value)?);
@@ -1356,7 +1454,7 @@ pub struct Personas {
 /// fields never have to be threaded through validation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
-struct PersonaDoc {
+pub(crate) struct PersonaDoc {
     revision: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     updated_by: String,
@@ -1365,6 +1463,82 @@ struct PersonaDoc {
     /// card", so deleting the default card needs no repair pass.
     default_id: String,
     cards: Vec<PersonaCard>,
+}
+
+/// The signed bot profile copies the logical card set, including explicit
+/// empty/default selection. Store revisions stay local CAS tokens.
+pub(crate) fn persona_copy(doc: Option<Document>) -> io::Result<PersonaDoc> {
+    let mut value: PersonaDoc = match doc {
+        Some(doc) => serde_json::from_value(doc.value)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "群助人人格卡无法读取"))?,
+        None => PersonaDoc::default(),
+    };
+    if !value.cards.iter().any(|card| card.id == value.default_id) {
+        value.default_id.clear();
+    }
+    validate_persona_copy(&value)?;
+    Ok(value)
+}
+
+pub(crate) fn validate_persona_copy(doc: &PersonaDoc) -> io::Result<()> {
+    let mut ids = std::collections::HashSet::new();
+    if doc
+        .cards
+        .iter()
+        .filter(|card| card.id != BUILTIN_CARD_ID)
+        .count()
+        > super::config::LLM_MAX_CARDS
+        || doc.cards.len() > super::config::LLM_MAX_CARDS + 1
+        || doc.cards.iter().any(|card| {
+            card.id.is_empty()
+                || card.id.len() > 64
+                || !card
+                    .id
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-')
+                || !ids.insert(card.id.as_str())
+                || card.name.chars().count() > super::config::LLM_CARD_NAME_MAX
+                || card.content.chars().count() > super::config::LLM_CARD_CONTENT_MAX
+        })
+        || (!doc.default_id.is_empty() && !ids.contains(doc.default_id.as_str()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "人格同步内容无效",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn llm_secrets_copy(
+    doc: Option<Document>,
+) -> io::Result<super::bot_profile::LlmSecrets> {
+    let state = SecretDocState::from_doc(doc)?;
+    Ok(super::bot_profile::LlmSecrets {
+        providers: with_ids(state.llm),
+        search_keys: state
+            .search_keys
+            .into_iter()
+            .map(|(id, key)| (id, key.to_string()))
+            .collect(),
+        decide: state.decide.to_string(),
+    })
+}
+
+pub(crate) fn apply_llm_secrets_tx(
+    tx: &mut Transaction<'_>,
+    secrets: &super::bot_profile::LlmSecrets,
+) -> io::Result<()> {
+    let mut state = SecretDocState::from_doc(tx.read(SECRETS_RECORD)?)?;
+    state.llm = secrets.providers.clone();
+    state.search_keys = secrets
+        .search_keys
+        .iter()
+        .map(|(id, key)| (id.clone(), Zeroizing::new(key.clone())))
+        .collect();
+    state.decide = Zeroizing::new(secrets.decide.clone());
+    tx.write(SECRETS_RECORD, state.into_value()?)?;
+    Ok(())
 }
 
 impl PersonaDoc {
@@ -1435,7 +1609,7 @@ pub fn save_personas(
     let mut cards = personas.cards.clone();
     let default_id = personas.default_id.clone().unwrap_or_default();
     let writer = writer.to_string();
-    store.transaction(move |tx| {
+    super::bot_profile::mutate(store, move |tx| {
         let previous = tx.read(PERSONA_RECORD)?;
         let current = previous.as_ref().map(|doc| doc.revision);
         if let (Some(expected), Some(current)) = (expected, current) {

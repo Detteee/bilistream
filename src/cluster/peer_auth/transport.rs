@@ -21,6 +21,7 @@ pub const NOTIFY_WATCH_SYNC_HEADER: &str = "x-bilistream-watch-sync";
 /// a pre-group build (which sends the watch header) is never handed fields it
 /// refuses.
 pub const NOTIFY_GROUP_WATCH_SYNC_HEADER: &str = "x-bilistream-group-watch-sync";
+pub const NOTIFY_BOT_PROFILE_SYNC_HEADER: &str = "x-bilistream-bot-profile-sync";
 pub const NOTIFY_OPENID_PATH: &str = "/api/cluster/v1/notify/openid";
 /// Addendum F: a member forwards a credential / follow-list save to the
 /// gateway holder. Its own POST path: signed routes are GET or POST only
@@ -249,7 +250,8 @@ impl PeerClient {
             if route.method == "GET" && route.path == NOTIFY_OPENID_PATH {
                 request = request
                     .header(NOTIFY_WATCH_SYNC_HEADER, "1")
-                    .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1");
+                    .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1")
+                    .header(NOTIFY_BOT_PROFILE_SYNC_HEADER, "1");
             }
             let response = request
                 .body(body.clone())

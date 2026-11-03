@@ -9,6 +9,8 @@
 pub(crate) mod architecture_tests;
 pub mod authority;
 pub mod bind;
+pub mod bot_profile;
+pub mod bot_control;
 pub mod bus;
 pub mod card_font;
 pub mod commands;
@@ -138,6 +140,9 @@ pub struct Shared {
     /// stored openid is bound under another AppID (never the values).
     pub credentials_generation: u64,
     pub openid_rebind: bool,
+    pub bot_profile: Option<bot_profile::Status>,
+    pub bot_owner: Option<authority::OwnerView>,
+    pub(crate) writer_permit: Option<authority::Permit>,
 }
 
 /// `{node_id, is_local}` as `/status` shows `openid_writer` and
@@ -203,18 +208,23 @@ pub fn worker_running() -> bool {
 /// (`PUT admin_openid`, `DELETE /api/notify/openid`). A stopped worker
 /// means unknown, which the server answers with `no_writer`.
 pub fn check_writer(action: &str) -> Result<(), Refusal> {
-    let writer = {
+    let (writer, permit) = {
         let shared = shared();
         if shared.status.is_null() {
-            None
+            (None, None)
         } else {
-            shared.writer.clone()
+            (shared.writer.clone(), shared.writer_permit.clone())
         }
     };
     if !worker_running() {
         return Err(Refusal::no_writer(action));
     }
-    writer_allows(writer.as_ref(), action)
+    writer_allows(writer.as_ref(), action)?;
+    if permit.is_some_and(|permit| permit.writer_current()) {
+        Ok(())
+    } else {
+        Err(Refusal::no_writer(action))
+    }
 }
 
 /// The writer rule itself: local writer passes, another writer is
@@ -307,6 +317,15 @@ pub fn local_appid_set() -> bool {
 /// This node holds a QQ gateway session right now.
 pub fn local_gateway_held() -> bool {
     shared().gateway_held
+}
+
+/// Cached value-only facts: heartbeat never reads the knowledge database.
+pub fn local_bot_profile() -> Option<bot_profile::Status> {
+    shared().bot_profile.clone()
+}
+
+pub fn local_bot_owner() -> Option<authority::OwnerView> {
+    shared().bot_owner.clone()
 }
 
 /// This node is the notify sender right now.

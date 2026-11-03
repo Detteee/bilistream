@@ -11,7 +11,9 @@ use super::peer_auth::{
 // Only `unsigned_test_send` marks the watch-sync pull, so the import exists in
 // test builds alone.
 #[cfg(test)]
-use super::peer_auth::{NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER};
+use super::peer_auth::{
+    NOTIFY_BOT_PROFILE_SYNC_HEADER, NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER,
+};
 use super::types::PeerApiResponse;
 use crate::config::Config;
 use serde::{de::DeserializeOwned, Serialize};
@@ -145,11 +147,25 @@ pub(crate) mod routes {
     );
     /// Batch 1b: the writer pushes the sealed admin openid record (or an
     /// explicit unbound state) to a current member.
-    pub(crate) const NOTIFY_OPENID_PUSH: RoutePolicy =
-        route("POST", NOTIFY_OPENID_PATH, 64 * 1024, 64 * 1024);
+    pub(crate) const NOTIFY_OPENID_PUSH: RoutePolicy = route(
+        "POST",
+        NOTIFY_OPENID_PATH,
+        crate::notify::bot_profile::WIRE_LIMIT,
+        64 * 1024,
+    );
     /// Batch 1b: a joining node or a new writer pulls a member's record once.
-    pub(crate) const NOTIFY_OPENID_PULL: RoutePolicy =
-        route("GET", NOTIFY_OPENID_PATH, 0, 64 * 1024);
+    pub(crate) const NOTIFY_OPENID_PULL: RoutePolicy = route(
+        "GET",
+        NOTIFY_OPENID_PATH,
+        0,
+        crate::notify::bot_profile::WIRE_LIMIT,
+    );
+    pub(crate) const NOTIFY_BOT_TEXT: RoutePolicy = route(
+        "POST",
+        "/api/cluster/v1/notify/text",
+        8192,
+        crate::notify::llm::knowledge::replication::MAX_BODY_BYTES + 1024,
+    );
     /// Addendum F: a member forwards an AppID/AppSecret save to the gateway
     /// holder. The body may also carry a follow list of up to 50 entries.
     /// `POST` on its own path: a `PUT` route can never be signed
@@ -207,6 +223,7 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::FORWARD, RouteClass::PeerOnly),
     (routes::NOTIFY_OPENID_PUSH, RouteClass::PeerOnly),
     (routes::NOTIFY_OPENID_PULL, RouteClass::PeerOnly),
+    (routes::NOTIFY_BOT_TEXT, RouteClass::PeerOnly),
     (routes::NOTIFY_CREDENTIALS_SAVE, RouteClass::PeerOnly),
     (routes::DRAIN, RouteClass::Control),
     (routes::AUTO_FAILOVER, RouteClass::Control),
@@ -441,7 +458,8 @@ async fn unsigned_test_send(
     if route.method == "GET" && route.path == routes::NOTIFY_OPENID_PULL.path {
         request = request
             .header(NOTIFY_WATCH_SYNC_HEADER, "1")
-            .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1");
+            .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1")
+            .header(NOTIFY_BOT_PROFILE_SYNC_HEADER, "1");
     }
     let response = request.timeout(timeout).send().await.map_err(|e| {
         io::Error::new(

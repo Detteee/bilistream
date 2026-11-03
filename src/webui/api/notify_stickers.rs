@@ -128,9 +128,11 @@ fn review_view(store: &Store, query: ReviewQuery) -> Result<Value, Error> {
     let items = filtered.into_iter().skip((page - 1) * understand::REVIEW_PAGE_SIZE)
         .take(understand::REVIEW_PAGE_SIZE).map(|row| {
             let group = settings.groups.groups.iter().find(|entry| entry.local_id == row.local_id);
+            let binding_current = row.binding_matches(&settings.groups);
             json!({"id":row.id,"local_id":row.local_id,
-                "group_label":group.map(|entry| entry.display()).unwrap_or_else(|| format!("群 #{}（已解绑）", row.local_id)),
-                "group_bound":group.is_some_and(|entry| entry.present && !entry.openid.is_empty()),"file":row.file(),"bytes":row.bytes(),
+                "group_label":if binding_current { group.map(|entry| entry.display()).unwrap_or_else(|| format!("群 #{}（已解绑）", row.local_id)) }
+                    else { format!("群 #{}（绑定已变化）", row.local_id) },
+                "group_bound":binding_current && group.is_some_and(|entry| entry.present && !entry.openid.is_empty()),"file":row.file(),"bytes":row.bytes(),
                 "first_seen_at":row.first_seen_at,"expires_at":row.expires_at,"facts":row.facts,
                 "source":row.source,"suggested_name":row.suggested_name})
         }).collect::<Vec<_>>();
@@ -645,6 +647,44 @@ mod tests {
             revision
         );
         assert_eq!(stickers::library(&panel.store.1).unwrap().pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retired_pending_binding_never_uses_the_replacement_groups_name_or_approval() {
+        let panel = Panel::new(None);
+        groups::discovered(&panel.store.1, "SYNTHETIC_OLD_REVIEW_GROUP", 1, "fixture").unwrap();
+        let id = panel.queue(1, 71);
+        let mut roster = groups::load(&panel.store.1).unwrap();
+        roster.groups[0].openid = "SYNTHETIC_NEW_REVIEW_GROUP".into();
+        roster.groups[0].name = Some("新群不能认领旧记录".into());
+        panel
+            .store
+            .1
+            .write(groups::GROUPS_RECORD, serde_json::to_value(roster).unwrap())
+            .unwrap();
+        let (status, view) = panel
+            .ask("GET", "/api/notify/llm/stickers/review", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let row = &view["data"]["items"][0];
+        assert_eq!(row["group_bound"], false);
+        assert_eq!(row["group_label"], "群 #1（绑定已变化）");
+        for private in [
+            "SYNTHETIC_OLD_REVIEW_GROUP",
+            "SYNTHETIC_NEW_REVIEW_GROUP",
+            "group_binding",
+        ] {
+            assert!(!row.to_string().contains(private));
+        }
+        let (status, _) = panel
+            .ask(
+                "PUT",
+                &format!("/api/notify/llm/stickers/review/{id}"),
+                panel.approval(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(stickers::library(&panel.store.1).unwrap().items.is_empty());
     }
 
     #[tokio::test]

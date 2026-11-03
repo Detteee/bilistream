@@ -460,6 +460,24 @@ test('联网搜索区有测试按钮和结果行', async () => {
   }
 });
 
+test('Jev 保存遇到节点切换时保留阈值与密钥，不当作版本冲突重载', async () => {
+  await withPanel(DECIDE, async ({ els, state, panel }) => {
+    els.decideThreshold.value = '61';
+    els.decideThreshold.dispatch('input');
+    els.decideKey.value = 'fixture-only-judge-key';
+    els.decideKey.dispatch('input');
+    await els.decideSave.click();
+    assert.equal(state.reloads, 0);
+    assert.equal(els.decideThreshold.value, '61');
+    assert.equal(els.decideKey.value, 'fixture-only-judge-key');
+    assert.equal(panel.state.decideKeyTouched, true);
+    assert.match(els.decideError.textContent, /可写节点 example-backup.*草稿已保留/);
+    assert.doesNotMatch(els.decideError.textContent, /fixture-only-judge-key/);
+  }, {
+    respond: () => jsonResponse(409, { success: false, data: { code: 'not_owner', owner: 'example-backup' } }),
+  });
+});
+
 // ---------- 页面骨架 ----------
 
 test('接话判定在判定页签内，id、默认值与关键文案齐全', async () => {

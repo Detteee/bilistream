@@ -292,6 +292,9 @@ pub(crate) fn ensure_configured_nodes(
         .peer_heartbeat_observed
         .retain(|node_id, _| configured.contains(node_id.as_str()));
     state
+        .peer_qq
+        .retain(|node_id, _| configured.contains(node_id.as_str()));
+    state
         .peer_owner_views
         .retain(|node_id, _| configured.contains(node_id.as_str()));
 
@@ -370,6 +373,9 @@ pub(crate) fn empty_node(
         notify_openid_rebind: None,
         notify_watch_sync: None,
         notify_group_watch_sync: None,
+        notify_bot_profile_sync: None,
+        notify_bot_profile: None,
+        notify_bot_owner: None,
         bili_live: None,
         warning_exempt_cooldown: None,
     }
@@ -461,6 +467,20 @@ pub(crate) fn merge_direct_peer_status(
     let received_at = now_secs();
     state.heartbeat_failures.remove(peer_node_id);
     if heartbeat_ack {
+        if let Some(own) = status
+            .nodes
+            .iter()
+            .find(|node| node.node_id == peer_node_id)
+        {
+            state.peer_qq.insert(
+                peer_node_id.to_string(),
+                super::state::PeerQq {
+                    authority: own.notify_authority,
+                    gateway_held: own.notify_gateway_held,
+                    observed_at: std::time::Instant::now(),
+                },
+            );
+        }
         state
             .peer_heartbeat_acks
             .insert(peer_node_id.to_string(), received_at);

@@ -5,8 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 
 use super::{
-    chunk_text, extension_ok, new_id, now_secs, DocMeta, Error, PackMeta, Scope, Store,
-    MAX_DOC_BYTES,
+    chunk_text, extension_ok, new_id, now_secs, replication, DocMeta, Error, PackMeta, Scope,
+    Store, MAX_DOC_BYTES,
 };
 use crate::notify::llm::meme;
 
@@ -89,6 +89,7 @@ pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Err
          );
          CREATE INDEX IF NOT EXISTS glossary_term_norm ON glossary_entries(term_norm);"
     ).map_err(Error::Db)?;
+    replication::initialize_schema(conn)?;
     migrate_glossary(store, conn)
 }
 
@@ -134,13 +135,9 @@ pub fn get_document(store: &Store, id: &str) -> Result<Document, Error> {
 
 pub fn create_document(store: &Store, draft: DocDraft) -> Result<DocMeta, Error> {
     validate(&draft)?;
-    let mut conn = super::open(store)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let meta = write(&tx, &new_id(), None, &draft, &PackMeta::default())?;
-    tx.commit().map_err(Error::Db)?;
-    Ok(meta)
+    replication::edit(store, |tx| {
+        write(tx, &new_id(), None, &draft, &PackMeta::default())
+    })
 }
 
 pub fn save_document(
@@ -150,22 +147,18 @@ pub fn save_document(
     draft: DocDraft,
 ) -> Result<DocMeta, Error> {
     validate(&draft)?;
-    let mut conn = super::open(store)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let old = read(&tx, id)?.ok_or(Error::NotFound)?;
-    if old.meta.revision != expected_revision {
-        return Err(Error::Conflict(old.meta.revision));
-    }
-    let provenance = PackMeta {
-        source_pack: old.meta.source_pack.clone(),
-        source_path: old.meta.source_path.clone(),
-        pack_version: old.meta.pack_version.clone(),
-    };
-    let meta = write(&tx, id, Some(&old), &draft, &provenance)?;
-    tx.commit().map_err(Error::Db)?;
-    Ok(meta)
+    replication::edit(store, |tx| {
+        let old = read(tx, id)?.ok_or(Error::NotFound)?;
+        if old.meta.revision != expected_revision {
+            return Err(Error::Conflict(old.meta.revision));
+        }
+        let provenance = PackMeta {
+            source_pack: old.meta.source_pack.clone(),
+            source_path: old.meta.source_path.clone(),
+            pack_version: old.meta.pack_version.clone(),
+        };
+        write(tx, id, Some(&old), &draft, &provenance)
+    })
 }
 
 pub(super) fn upload(
@@ -191,38 +184,28 @@ pub(super) fn upload(
         kind: DocKind::Document,
     };
     validate(&draft)?;
-    let mut conn = super::open(store)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let old_id: Option<String> = if provenance.source_pack.trim().is_empty()
-        || provenance.source_path.trim().is_empty()
-    {
-        None
-    } else {
-        tx.query_row("SELECT id FROM docs WHERE source_pack=?1 AND source_path=?2 ORDER BY created_at DESC LIMIT 1", params![provenance.source_pack.trim(), provenance.source_path.trim().replace('\\', "/")], |row| row.get(0)).optional().map_err(Error::Db)?
-    };
-    let old = old_id
-        .as_deref()
-        .map(|id| read(&tx, id))
-        .transpose()?
-        .flatten();
-    let id = old
-        .as_ref()
-        .map(|doc| doc.meta.id.clone())
-        .unwrap_or_else(new_id);
-    let meta = write(&tx, &id, old.as_ref(), &draft, &provenance)?;
-    tx.commit().map_err(Error::Db)?;
-    Ok(meta)
+    replication::edit(store, |tx| {
+        let old_id: Option<String> = if provenance.source_pack.trim().is_empty()
+            || provenance.source_path.trim().is_empty()
+        {
+            None
+        } else {
+            tx.query_row("SELECT id FROM docs WHERE source_pack=?1 AND source_path=?2 ORDER BY created_at DESC LIMIT 1", params![provenance.source_pack.trim(), provenance.source_path.trim().replace('\\', "/")], |row| row.get(0)).optional().map_err(Error::Db)?
+        };
+        let old = old_id
+            .as_deref()
+            .map(|id| read(tx, id))
+            .transpose()?
+            .flatten();
+        let id = old
+            .as_ref()
+            .map(|doc| doc.meta.id.clone())
+            .unwrap_or_else(new_id);
+        write(tx, &id, old.as_ref(), &draft, &provenance)
+    })
 }
 
-pub(super) fn write(
-    tx: &Transaction<'_>,
-    id: &str,
-    old: Option<&Document>,
-    draft: &DocDraft,
-    provenance: &PackMeta,
-) -> Result<DocMeta, Error> {
+fn indexed(draft: &DocDraft) -> Result<(Vec<meme::ParsedEntry>, Vec<String>), Error> {
     let entries = validate(draft)?;
     let indexed_text = if draft.kind == DocKind::Glossary {
         entries
@@ -234,7 +217,17 @@ pub(super) fn write(
     } else {
         draft.body.clone()
     };
-    let chunks = chunk_text(&indexed_text);
+    Ok((entries, chunk_text(&indexed_text)))
+}
+
+pub(super) fn write(
+    tx: &Transaction<'_>,
+    id: &str,
+    old: Option<&Document>,
+    draft: &DocDraft,
+    provenance: &PackMeta,
+) -> Result<DocMeta, Error> {
+    let (entries, chunks) = indexed(draft)?;
     let at = now_secs();
     let title = if draft.title.trim().is_empty() {
         draft.filename.trim().to_string()
@@ -256,6 +249,38 @@ pub(super) fn write(
         source_path: provenance.source_path.trim().replace('\\', "/"),
         pack_version: provenance.pack_version.trim().into(),
     };
+    write_indexed(tx, &meta, &draft.body, entries, chunks)?;
+    Ok(meta)
+}
+
+/// Reuse the editor parser/index builder while retaining the source identity,
+/// timestamps and revision. Derived chunk counts must agree before publication.
+pub(super) fn restore(tx: &Transaction<'_>, meta: &DocMeta, body: &str) -> Result<(), Error> {
+    let draft = DocDraft {
+        title: meta.title.clone(),
+        filename: meta.filename.clone(),
+        body: body.into(),
+        scope: meta.scope.clone(),
+        kind: meta.kind,
+    };
+    let (entries, chunks) = indexed(&draft)?;
+    if meta.bytes != body.len() as u64 || meta.chunk_count as usize != chunks.len() {
+        return Err(Error::Sync(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "knowledge_copy_index_mismatch",
+        )));
+    }
+    write_indexed(tx, meta, body, entries, chunks)
+}
+
+fn write_indexed(
+    tx: &Transaction<'_>,
+    meta: &DocMeta,
+    body: &str,
+    entries: Vec<meme::ParsedEntry>,
+    chunks: Vec<String>,
+) -> Result<(), Error> {
+    let id = &meta.id;
     let counts: BTreeMap<String, (i64, i64)> = {
         let mut stmt = tx
             .prepare("SELECT term_norm,hit_count,last_hit_at FROM glossary_entries WHERE doc_id=?1")
@@ -276,8 +301,8 @@ pub(super) fn write(
     tx.execute(
         "INSERT INTO docs (id,title,filename,created_at,bytes,chunk_count,body,scope_json,source_pack,source_path,pack_version,kind,revision,updated_at)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-         ON CONFLICT(id) DO UPDATE SET title=excluded.title,filename=excluded.filename,bytes=excluded.bytes,chunk_count=excluded.chunk_count,body=excluded.body,scope_json=excluded.scope_json,source_pack=excluded.source_pack,source_path=excluded.source_path,pack_version=excluded.pack_version,kind=excluded.kind,revision=excluded.revision,updated_at=excluded.updated_at",
-        params![id,meta.title,meta.filename,meta.created_at.min(i64::MAX as u64) as i64,meta.bytes as i64,meta.chunk_count as i64,draft.body,serde_json::to_string(&draft.scope).map_err(|_| Error::BadScope)?,meta.source_pack,meta.source_path,meta.pack_version,meta.kind.as_str(),meta.revision.min(i64::MAX as u64) as i64,at.min(i64::MAX as u64) as i64]
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title,filename=excluded.filename,created_at=excluded.created_at,bytes=excluded.bytes,chunk_count=excluded.chunk_count,body=excluded.body,scope_json=excluded.scope_json,source_pack=excluded.source_pack,source_path=excluded.source_path,pack_version=excluded.pack_version,kind=excluded.kind,revision=excluded.revision,updated_at=excluded.updated_at",
+        params![id,meta.title,meta.filename,meta.created_at.min(i64::MAX as u64) as i64,meta.bytes as i64,meta.chunk_count as i64,body,serde_json::to_string(&meta.scope).map_err(|_| Error::BadScope)?,meta.source_pack,meta.source_path,meta.pack_version,meta.kind.as_str(),meta.revision.min(i64::MAX as u64) as i64,meta.updated_at.min(i64::MAX as u64) as i64]
     ).map_err(Error::Db)?;
     for (ordinal, chunk) in chunks.iter().enumerate() {
         tx.execute(
@@ -301,7 +326,7 @@ pub(super) fn write(
         let (hits, last_hit) = counts.get(&norm).copied().unwrap_or_default();
         tx.execute("INSERT INTO glossary_entries (id,doc_id,source_line,term,term_norm,meaning,how_to_reply,enabled,hit_count,last_hit_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", params![meme::entry_id(id,&norm),id,entry.line as i64,entry.term,norm,entry.meaning,entry.how_to_reply,i64::from(entry.enabled),hits,last_hit]).map_err(Error::Db)?;
     }
-    Ok(meta)
+    replication::record_document(tx, meta, body)
 }
 
 fn migrate_glossary(store: &Store, conn: &mut Connection) -> Result<(), Error> {
@@ -419,132 +444,12 @@ pub(crate) fn edit_glossary<F>(store: &Store, scope: &Scope, edit: F) -> Result<
 where
     F: FnOnce(&mut String) -> Result<(), Error>,
 {
-    let mut conn = super::open(store)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let docs = {
-        let mut stmt = tx
+    replication::edit(store, |tx| {
+        let docs =
+            {
+                let mut stmt = tx
             .prepare("SELECT id,scope_json FROM docs WHERE kind='glossary' ORDER BY created_at,id")
             .map_err(Error::Db)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(Error::Db)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Error::Db)?
-    };
-    let old = docs
-        .into_iter()
-        .find(|(_, raw)| {
-            serde_json::from_str::<Scope>(raw)
-                .ok()
-                .as_ref()
-                .is_some_and(|held| meme::same_scope(held, scope))
-        })
-        .map(|(id, _)| read(&tx, &id))
-        .transpose()?
-        .flatten();
-    let mut draft = old
-        .as_ref()
-        .map(|doc| DocDraft {
-            title: doc.meta.title.clone(),
-            filename: doc.meta.filename.clone(),
-            body: doc.body.clone(),
-            scope: scope.clone(),
-            kind: DocKind::Glossary,
-        })
-        .unwrap_or(DocDraft {
-            title: "群聊梗词".into(),
-            filename: "群聊梗词.md".into(),
-            body: "# 群聊梗词\n\n".into(),
-            scope: scope.clone(),
-            kind: DocKind::Glossary,
-        });
-    edit(&mut draft.body)?;
-    let id = old
-        .as_ref()
-        .map(|doc| doc.meta.id.clone())
-        .unwrap_or_else(new_id);
-    let provenance = old
-        .as_ref()
-        .map(|doc| PackMeta {
-            source_pack: doc.meta.source_pack.clone(),
-            source_path: doc.meta.source_path.clone(),
-            pack_version: doc.meta.pack_version.clone(),
-        })
-        .unwrap_or_default();
-    let meta = write(&tx, &id, old.as_ref(), &draft, &provenance)?;
-    tx.commit().map_err(Error::Db)?;
-    Ok(meta)
-}
-
-pub(crate) fn edit_glossary_entry(
-    store: &Store,
-    id: &str,
-    replacement: Option<&meme::MemeEntry>,
-) -> Result<Option<DocMeta>, Error> {
-    let mut conn = super::open(store)?;
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let row: Option<(String, usize, i64, i64)> = tx
-        .query_row(
-            "SELECT doc_id,source_line,hit_count,last_hit_at FROM glossary_entries WHERE id=?1",
-            params![id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get::<_, i64>(1)?.max(1) as usize,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(Error::Db)?;
-    let Some((source_id, line, hits, last)) = row else {
-        return Ok(None);
-    };
-    let source = read(&tx, &source_id)?.ok_or(Error::NotFound)?;
-    let mut lines: Vec<_> = source.body.lines().map(str::to_string).collect();
-    if line > lines.len() {
-        return Err(Error::NotFound);
-    }
-    let same = replacement.is_some_and(|entry| meme::same_scope(&entry.scope, &source.meta.scope));
-    if same {
-        let entry = replacement.ok_or(Error::NotFound)?;
-        lines[line - 1] = meme::entry_line(
-            &entry.term,
-            &entry.meaning,
-            &entry.how_to_reply,
-            entry.enabled,
-        );
-    } else {
-        lines.remove(line - 1);
-    }
-    let body = if lines.iter().all(|line| line.trim().is_empty()) {
-        "# 群聊梗词\n".into()
-    } else {
-        lines.join("\n") + "\n"
-    };
-    let draft = DocDraft {
-        title: source.meta.title.clone(),
-        filename: source.meta.filename.clone(),
-        body,
-        scope: source.meta.scope.clone(),
-        kind: DocKind::Glossary,
-    };
-    let provenance = PackMeta {
-        source_pack: source.meta.source_pack.clone(),
-        source_path: source.meta.source_path.clone(),
-        pack_version: source.meta.pack_version.clone(),
-    };
-    let mut meta = write(&tx, &source_id, Some(&source), &draft, &provenance)?;
-    if let Some(entry) = replacement {
-        if !same {
-            let candidates = {
-                let mut stmt=tx.prepare("SELECT id,scope_json FROM docs WHERE kind='glossary' ORDER BY created_at,id").map_err(Error::Db)?;
                 let rows = stmt
                     .query_map([], |row| {
                         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -552,57 +457,172 @@ pub(crate) fn edit_glossary_entry(
                     .map_err(Error::Db)?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Error::Db)?
             };
-            let target = candidates
-                .into_iter()
-                .find(|(_, raw)| {
-                    serde_json::from_str::<Scope>(raw)
-                        .ok()
-                        .is_some_and(|scope| meme::same_scope(&scope, &entry.scope))
-                })
-                .map(|(id, _)| read(&tx, &id))
-                .transpose()?
-                .flatten();
-            let mut draft = target
-                .as_ref()
-                .map(|doc| DocDraft {
-                    title: doc.meta.title.clone(),
-                    filename: doc.meta.filename.clone(),
-                    body: doc.body.clone(),
-                    scope: entry.scope.clone(),
-                    kind: DocKind::Glossary,
-                })
-                .unwrap_or(DocDraft {
-                    title: "群聊梗词".into(),
-                    filename: "群聊梗词.md".into(),
-                    body: "# 群聊梗词\n\n".into(),
-                    scope: entry.scope.clone(),
-                    kind: DocKind::Glossary,
-                });
-            meme::upsert(
-                &mut draft.body,
+        let old = docs
+            .into_iter()
+            .find(|(_, raw)| {
+                serde_json::from_str::<Scope>(raw)
+                    .ok()
+                    .as_ref()
+                    .is_some_and(|held| meme::same_scope(held, scope))
+            })
+            .map(|(id, _)| read(tx, &id))
+            .transpose()?
+            .flatten();
+        let mut draft = old
+            .as_ref()
+            .map(|doc| DocDraft {
+                title: doc.meta.title.clone(),
+                filename: doc.meta.filename.clone(),
+                body: doc.body.clone(),
+                scope: scope.clone(),
+                kind: DocKind::Glossary,
+            })
+            .unwrap_or(DocDraft {
+                title: "群聊梗词".into(),
+                filename: "群聊梗词.md".into(),
+                body: "# 群聊梗词\n\n".into(),
+                scope: scope.clone(),
+                kind: DocKind::Glossary,
+            });
+        edit(&mut draft.body)?;
+        let id = old
+            .as_ref()
+            .map(|doc| doc.meta.id.clone())
+            .unwrap_or_else(new_id);
+        let provenance = old
+            .as_ref()
+            .map(|doc| PackMeta {
+                source_pack: doc.meta.source_pack.clone(),
+                source_path: doc.meta.source_path.clone(),
+                pack_version: doc.meta.pack_version.clone(),
+            })
+            .unwrap_or_default();
+        write(tx, &id, old.as_ref(), &draft, &provenance)
+    })
+}
+
+pub(crate) fn edit_glossary_entry(
+    store: &Store,
+    id: &str,
+    replacement: Option<&meme::MemeEntry>,
+) -> Result<Option<DocMeta>, Error> {
+    replication::edit(store, |tx| {
+        let row: Option<(String, usize, i64, i64)> = tx
+            .query_row(
+                "SELECT doc_id,source_line,hit_count,last_hit_at FROM glossary_entries WHERE id=?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, i64>(1)?.max(1) as usize,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(Error::Db)?;
+        let Some((source_id, line, hits, last)) = row else {
+            return Ok(None);
+        };
+        let source = read(tx, &source_id)?.ok_or(Error::NotFound)?;
+        let mut lines: Vec<_> = source.body.lines().map(str::to_string).collect();
+        if line > lines.len() {
+            return Err(Error::NotFound);
+        }
+        let same =
+            replacement.is_some_and(|entry| meme::same_scope(&entry.scope, &source.meta.scope));
+        if same {
+            let entry = replacement.ok_or(Error::NotFound)?;
+            lines[line - 1] = meme::entry_line(
                 &entry.term,
                 &entry.meaning,
                 &entry.how_to_reply,
                 entry.enabled,
-            )?;
-            let target_id = target
-                .as_ref()
-                .map(|doc| doc.meta.id.clone())
-                .unwrap_or_else(new_id);
-            let provenance = target
-                .as_ref()
-                .map(|doc| PackMeta {
-                    source_pack: doc.meta.source_pack.clone(),
-                    source_path: doc.meta.source_path.clone(),
-                    pack_version: doc.meta.pack_version.clone(),
-                })
-                .unwrap_or_default();
-            meta = write(&tx, &target_id, target.as_ref(), &draft, &provenance)?;
+            );
+        } else {
+            lines.remove(line - 1);
         }
-        tx.execute("UPDATE glossary_entries SET hit_count=MAX(hit_count,?1),last_hit_at=MAX(last_hit_at,?2) WHERE id=?3",params![hits,last,meme::entry_id(&meta.id,&meme::normalize_term(&entry.term))]).map_err(Error::Db)?;
-    }
-    tx.commit().map_err(Error::Db)?;
-    Ok(Some(meta))
+        let body = if lines.iter().all(|line| line.trim().is_empty()) {
+            "# 群聊梗词\n".into()
+        } else {
+            lines.join("\n") + "\n"
+        };
+        let draft = DocDraft {
+            title: source.meta.title.clone(),
+            filename: source.meta.filename.clone(),
+            body,
+            scope: source.meta.scope.clone(),
+            kind: DocKind::Glossary,
+        };
+        let provenance = PackMeta {
+            source_pack: source.meta.source_pack.clone(),
+            source_path: source.meta.source_path.clone(),
+            pack_version: source.meta.pack_version.clone(),
+        };
+        let mut meta = write(tx, &source_id, Some(&source), &draft, &provenance)?;
+        if let Some(entry) = replacement {
+            if !same {
+                let candidates = {
+                    let mut stmt=tx.prepare("SELECT id,scope_json FROM docs WHERE kind='glossary' ORDER BY created_at,id").map_err(Error::Db)?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(Error::Db)?;
+                    rows.collect::<Result<Vec<_>, _>>().map_err(Error::Db)?
+                };
+                let target = candidates
+                    .into_iter()
+                    .find(|(_, raw)| {
+                        serde_json::from_str::<Scope>(raw)
+                            .ok()
+                            .is_some_and(|scope| meme::same_scope(&scope, &entry.scope))
+                    })
+                    .map(|(id, _)| read(tx, &id))
+                    .transpose()?
+                    .flatten();
+                let mut draft = target
+                    .as_ref()
+                    .map(|doc| DocDraft {
+                        title: doc.meta.title.clone(),
+                        filename: doc.meta.filename.clone(),
+                        body: doc.body.clone(),
+                        scope: entry.scope.clone(),
+                        kind: DocKind::Glossary,
+                    })
+                    .unwrap_or(DocDraft {
+                        title: "群聊梗词".into(),
+                        filename: "群聊梗词.md".into(),
+                        body: "# 群聊梗词\n\n".into(),
+                        scope: entry.scope.clone(),
+                        kind: DocKind::Glossary,
+                    });
+                meme::upsert(
+                    &mut draft.body,
+                    &entry.term,
+                    &entry.meaning,
+                    &entry.how_to_reply,
+                    entry.enabled,
+                )?;
+                let target_id = target
+                    .as_ref()
+                    .map(|doc| doc.meta.id.clone())
+                    .unwrap_or_else(new_id);
+                let provenance = target
+                    .as_ref()
+                    .map(|doc| PackMeta {
+                        source_pack: doc.meta.source_pack.clone(),
+                        source_path: doc.meta.source_path.clone(),
+                        pack_version: doc.meta.pack_version.clone(),
+                    })
+                    .unwrap_or_default();
+                meta = write(tx, &target_id, target.as_ref(), &draft, &provenance)?;
+            }
+            tx.execute("UPDATE glossary_entries SET hit_count=MAX(hit_count,?1),last_hit_at=MAX(last_hit_at,?2) WHERE id=?3",params![hits,last,meme::entry_id(&meta.id,&meme::normalize_term(&entry.term))]).map_err(Error::Db)?;
+        }
+        Ok(Some(meta))
+    })
 }
 
 #[cfg(test)]

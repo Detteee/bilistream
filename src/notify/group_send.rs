@@ -29,6 +29,26 @@ pub struct Sender {
     pub secret: super::store::AppSecret,
     pub api_base: String,
     pub token_url: String,
+    pub(crate) permit: Option<super::authority::Permit>,
+}
+
+impl Sender {
+    pub(crate) fn is_current(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_none_or(super::authority::Permit::is_current)
+    }
+
+    pub(crate) fn assistant(mut self) -> Self {
+        self.permit = self.permit.map(|permit| permit.assistant());
+        self
+    }
+
+    fn resources_allowed(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_none_or(super::authority::Permit::resources_allowed)
+    }
 }
 
 /// JPEG/PNG cover cap shared with the query-card thumbnail fetch.
@@ -380,15 +400,21 @@ async fn deliver_group(
     text: &str,
     cover: Option<&[u8]>,
 ) -> api::ApiResult {
+    if !sender.is_current() {
+        return api::ApiResult::not_sent();
+    }
     let message = GroupMessage {
         content: text,
         msg_id: None,
         msg_seq: 1,
     };
-    if let Some(bytes) = cover {
+    if let Some(bytes) = cover.filter(|_| sender.resources_allowed()) {
         let upload =
             api::upload_group_image(&sender.http, &sender.api_base, token, openid, bytes).await;
         if let Some(file_info) = upload.file_info.as_deref() {
+            if !sender.is_current() {
+                return api::ApiResult::not_sent();
+            }
             let result = api::send_group_image(
                 &sender.http,
                 &sender.api_base,
@@ -402,6 +428,9 @@ async fn deliver_group(
                 return result;
             }
         }
+    }
+    if !sender.is_current() {
+        return api::ApiResult::not_sent();
     }
     api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await
 }
@@ -758,6 +787,9 @@ async fn reply_group_card(
     seq: u32,
     png: &[u8],
 ) -> bool {
+    if !sender.is_current() || !sender.resources_allowed() {
+        return false;
+    }
     let upload =
         api::upload_group_image(&sender.http, &sender.api_base, token, group_openid, png).await;
     let Some(file_info) = upload.file_info else {
@@ -768,6 +800,9 @@ async fn reply_group_card(
         );
         return false;
     };
+    if !sender.is_current() || !sender.resources_allowed() {
+        return false;
+    }
     let result = api::send_group_image(
         &sender.http,
         &sender.api_base,
@@ -906,6 +941,9 @@ pub(crate) async fn reply_sticker(
     let Some(text) = passive_text(raw, format::MAX_CHARS) else {
         return Outcome::refused(None, 0);
     };
+    if !sender.is_current() || !sender.resources_allowed() {
+        return Outcome::refused(None, 0);
+    }
     let upload =
         api::upload_group_image(&sender.http, &sender.api_base, &token, group_openid, bytes).await;
     let Some(file_info) = upload.file_info.as_deref() else {
@@ -916,6 +954,9 @@ pub(crate) async fn reply_sticker(
         );
         return Outcome::refused(upload.result.code, upload.result.http_status);
     };
+    if !sender.is_current() || !sender.resources_allowed() {
+        return Outcome::refused(None, 0);
+    }
     let (result, ids) = api::send_group_image_tracked(
         &sender.http,
         &sender.api_base,
@@ -961,6 +1002,9 @@ async fn reply_group_text(
     seq: u32,
     content: &str,
 ) -> Outcome {
+    if !sender.is_current() {
+        return Outcome::refused(None, 0);
+    }
     let (result, ids) = api::send_group_text_tracked(
         &sender.http,
         &sender.api_base,
@@ -1001,6 +1045,9 @@ async fn reply_c2c_card(
     context: &AttemptContext,
     now: u64,
 ) -> bool {
+    if !sender.is_current() || !sender.resources_allowed() {
+        return false;
+    }
     let upload = api::upload_c2c_image(&sender.http, &sender.api_base, token, openid, png).await;
     let Some(file_info) = upload.file_info else {
         tracing::warn!(
@@ -1010,6 +1057,9 @@ async fn reply_c2c_card(
         );
         return false;
     };
+    if !sender.is_current() || !sender.resources_allowed() {
+        return false;
+    }
     let result = api::send_c2c_image(
         &sender.http,
         &sender.api_base,
@@ -1050,6 +1100,9 @@ async fn reply_c2c_text(
     context: &AttemptContext,
     now: u64,
 ) -> bool {
+    if !sender.is_current() {
+        return false;
+    }
     let result = api::send_c2c(
         &sender.http,
         sender.api_base.as_str(),
@@ -1090,6 +1143,7 @@ pub(crate) async fn reply_c2c_passive(
     msg_seq: u32,
     limit: usize,
     raw: &str,
+    is_current: impl Fn() -> bool,
 ) -> bool {
     let Some(token) = token(sender).await else {
         return false;
@@ -1097,6 +1151,9 @@ pub(crate) async fn reply_c2c_passive(
     let Some(text) = passive_text(raw, limit) else {
         return false;
     };
+    if !is_current() {
+        return false;
+    }
     let context = AttemptContext::new("notify.llm", format!("notify.llm:{msg_id}"), "llm");
     reply_c2c_text(
         sender,
@@ -1457,6 +1514,7 @@ mod tests {
             secret: crate::notify::store::AppSecret::new("synthetic-secret"),
             api_base: mock.base.clone(),
             token_url: mock.token_url(),
+            permit: None,
         }
     }
 

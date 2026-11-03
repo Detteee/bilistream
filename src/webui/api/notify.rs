@@ -75,7 +75,12 @@ pub(super) fn mutation_allowed(
 }
 
 fn refused(refusal: Refusal) -> Response {
-    reply(StatusCode::CONFLICT, Some(refusal.data), refusal.message)
+    let status = if refusal.code() == "profile_too_large" {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::CONFLICT
+    };
+    reply(status, Some(refusal.data), refusal.message)
 }
 
 pub(super) fn forbidden_origin() -> Response {
@@ -378,6 +383,7 @@ impl UpdateNotify {
 pub enum UpdateError {
     /// 400 / 500 with `data: null`.
     Status(StatusCode, String),
+    ProfileTooLarge,
     /// A settings field the panel can keep focused without discarding drafts.
     InvalidField(&'static str, String),
     /// 409 with `data.code`.
@@ -400,6 +406,11 @@ impl UpdateError {
 
     fn parts(self) -> (StatusCode, Option<Value>, String) {
         match self {
+            UpdateError::ProfileTooLarge => (
+                StatusCode::BAD_REQUEST,
+                Some(json!({"code":"profile_too_large"})),
+                notify::bot_profile::too_large().to_string(),
+            ),
             UpdateError::Status(status, message) => (status, None, message),
             UpdateError::InvalidField(field, message) => (
                 StatusCode::BAD_REQUEST,
@@ -430,6 +441,7 @@ impl UpdateError {
     fn status(&self) -> StatusCode {
         match self {
             UpdateError::Status(status, _) => *status,
+            UpdateError::ProfileTooLarge => StatusCode::BAD_REQUEST,
             UpdateError::InvalidField(_, _) => StatusCode::BAD_REQUEST,
             UpdateError::Refused(_) => StatusCode::CONFLICT,
             UpdateError::Credentials(error) => credentials_status(*error),
@@ -451,12 +463,32 @@ fn outcome_unknown(data: Option<Value>) -> Value {
 
 /// Store errors: a stale revision is a `revision_conflict` refusal.
 fn store_error(error: std::io::Error) -> UpdateError {
+    if notify::bot_profile::is_too_large(&error) {
+        return UpdateError::ProfileTooLarge;
+    }
+    if let Some(refusal) = notify::bot_profile::refusal(&error) {
+        return UpdateError::Refused(refusal);
+    }
     if let Some(failed) = notify::credentials::save_failed(&error) {
         return UpdateError::Credentials(failed);
     }
     match store::revision_conflict(&error) {
         Some(conflict) => UpdateError::Refused(Refusal::revision_conflict(conflict.current)),
         None => UpdateError::Status(io_status(&error), error.to_string()),
+    }
+}
+
+pub(super) fn store_error_reply(error: std::io::Error) -> Response {
+    if notify::bot_profile::is_too_large(&error) {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code":"profile_too_large"})),
+            error.to_string(),
+        );
+    }
+    match notify::bot_profile::refusal(&error) {
+        Some(refusal) => refused(refusal),
+        None => reply(io_status(&error), None, error.to_string()),
     }
 }
 
@@ -1433,6 +1465,13 @@ fn peer_context(
         .map_err(|_| Box::new(peer_refusal(notify::openid_sync::ServeRefusal::Store)))?;
     let (_, members) = notify::openid_sync::current_members(&store)
         .map_err(|_| Box::new(peer_refusal(notify::openid_sync::ServeRefusal::NotMember)))?;
+    if crate::cluster::peer_call::member_node_id(&store, &peer.member_id).as_deref()
+        != Some(peer.node_id.as_str())
+    {
+        return Err(Box::new(peer_refusal(
+            notify::openid_sync::ServeRefusal::NotMember,
+        )));
+    }
     Ok((peer.node_id, store, members))
 }
 
@@ -1448,9 +1487,14 @@ pub(crate) async fn peer_openid_push(
         Ok(context) => context,
         Err(response) => return *response,
     };
+    let pull_store = Arc::clone(&store);
+    let member_guard = match notify::openid_sync::MemberGuard::capture(&store, &from, None) {
+        Ok(guard) => guard,
+        Err(_) => return peer_refusal(notify::openid_sync::ServeRefusal::NotMember),
+    };
     let body = zeroize::Zeroizing::new(body.to_vec());
     let result = tokio::task::spawn_blocking(move || {
-        notify::openid_sync::serve_push(&store, &from, &members, &body)
+        notify::openid_sync::serve_push_guarded(&store, &from, &members, &body, member_guard)
     })
     .await
     .unwrap_or(Err(notify::openid_sync::ServeRefusal::Store));
@@ -1458,10 +1502,44 @@ pub(crate) async fn peer_openid_push(
         Ok(ack) => {
             if ack.applied {
                 let _ = notify::send_command(Command::Reload);
+                if pull_store
+                    .read(notify::bot_profile::PENDING_META_RECORD)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|doc| !doc.value.is_null())
+                {
+                    notify::openid_sync::spawn_pull(pull_store, notify::local_node_id());
+                }
             }
             reply(StatusCode::OK, Some(json!(ack)), "")
         }
         Err(refusal) => peer_refusal(refusal),
+    }
+}
+
+pub(crate) async fn peer_bot_text(
+    peer: Option<Extension<crate::cluster::peer_call::AuthenticatedNode>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let (_, store, _) = match peer_context(peer, &headers) {
+        Ok(context) => context,
+        Err(response) => return *response,
+    };
+    let request: notify::openid_sync::TextRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return reply(StatusCode::BAD_REQUEST, None, "机器人文字同步请求无效"),
+    };
+    match tokio::task::spawn_blocking(move || notify::openid_sync::serve_text(&store, &request))
+        .await
+    {
+        Ok(Ok(page)) => reply(StatusCode::OK, Some(page), ""),
+        Ok(Err(error)) => reply(io_status(&error), None, "机器人文字副本暂不可用，请重试"),
+        Err(_) => reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            "机器人文字副本读取未完成",
+        ),
     }
 }
 
@@ -1490,6 +1568,11 @@ pub(crate) async fn peer_openid_pull(
         notify::openid_sync::peer_supports_group_watch(&from),
         group_flag,
     );
+    let bot_profile_sync = notify::openid_sync::peer_supports_bot_profile(&from)
+        || headers
+            .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
+            .and_then(|value| value.to_str().ok())
+            == Some("1");
     let local = local_node_id().await;
     let result = tokio::task::spawn_blocking(move || {
         // A list saved before this build has revision 0. Seed it before the
@@ -1510,6 +1593,7 @@ pub(crate) async fn peer_openid_pull(
             credentials_sync,
             watch_sync,
             group_watch_sync,
+            bot_profile_sync,
         )
     })
     .await
@@ -1885,6 +1969,13 @@ pub(crate) async fn update_notify_groups(
                 Some(json!({"revision": roster.revision, "groups": roster.view()})),
                 "群关注设置已保存",
             )
+        }
+        Ok(Err(notify::groups::SaveError::Refused { code, owner })) => {
+            let refusal = match owner {
+                Some(owner) => Refusal::not_owner(&owner, "修改群设置"),
+                None => Refusal::simple(&code, "机器人设置正在同步，请稍后重试"),
+            };
+            refused(refusal)
         }
         Ok(Err(notify::groups::SaveError::Conflict { current })) => reply(
             StatusCode::CONFLICT,
@@ -2872,6 +2963,7 @@ mod tests {
 
     #[test]
     fn tools_kb_search_default_off_in_settings_view() {
+        let _stats = crate::notify::llm::tools::STATS_TEST_LOCK.blocking_lock();
         crate::notify::llm::tools::kb_stats::reset_for_tests();
         crate::notify::llm::tools::meme_stats::reset_for_tests();
         let (_root, store) = temp_store();

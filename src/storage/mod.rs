@@ -200,6 +200,19 @@ impl Transaction<'_> {
         read_row(&self.sql, self.key, self.id, name)
     }
 
+    /// Change detection inside a transaction does not need to decrypt and
+    /// deserialize a potentially large document body.
+    pub fn revision(&self, name: &str) -> io::Result<Option<u64>> {
+        self.sql
+            .query_row(
+                "SELECT revision FROM documents WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)
+    }
+
     pub fn write(&mut self, name: &str, value: Value) -> io::Result<u64> {
         self.write_at(name, value, now())
     }

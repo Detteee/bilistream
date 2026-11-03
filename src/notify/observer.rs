@@ -34,6 +34,8 @@ pub struct NodeSlot {
     /// from an older node.
     pub credentials_generation: Option<u64>,
     pub openid_rebind: Option<bool>,
+    pub bot_profile: Option<super::bot_profile::Status>,
+    pub bot_owner: Option<super::authority::OwnerView>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -49,6 +51,11 @@ pub struct ClusterDigest {
     pub fence_block: Option<String>,
     pub handoff_pending: bool,
     pub local_draining: bool,
+    pub local_fault_latched: bool,
+    pub owner_agreed: Option<bool>,
+    /// Possible prior QQ holder has not yet passed the existing source-fence
+    /// interval, measured from direct monotonic heartbeat observations.
+    pub source_fence_pending: Option<String>,
     pub peer_count: usize,
     pub nodes: Vec<NodeSlot>,
     /// Notify ledgers from peer heartbeats, joined into the local one.

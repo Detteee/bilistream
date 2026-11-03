@@ -228,7 +228,9 @@ async fn prepare_for(
         let active = Arc::new(AtomicBool::new(true));
         let guard = CaptureGuard(Arc::clone(&active));
         let work = tokio::task::spawn_blocking(move || {
-            let meaning = understand::reviewed_for_hash(&store, local_id, &hash)
+            let meaning = crate::notify::bot_profile::resources_allowed(&store)
+                .then(|| understand::reviewed_for_hash(&store, local_id, &hash))
+                .flatten()
                 .map(|meaning| meaning.render());
             if let (Some(capture), Some(original)) = (capture, original) {
                 let _ = understand::capture_pending_hashed(

@@ -237,11 +237,11 @@ pub(crate) async fn unmute_llm_group(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let settings = match crate::notify::store::load_settings(&store) {
         Ok(settings) => settings,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let Some(entry) = settings
         .groups
@@ -291,7 +291,7 @@ pub(crate) async fn upload_llm_sticker(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let tags = parse_sticker_tags(&query.tags);
     let result = tokio::task::spawn_blocking(move || match (query.pack_id, query.category) {
@@ -337,7 +337,7 @@ pub(crate) async fn update_llm_sticker_tags(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let result = tokio::task::spawn_blocking(move || match update.id {
         Some(id) => stickers::set_item_tags(&store, &id, &update.tags),
@@ -365,7 +365,7 @@ pub(crate) async fn update_llm_sticker_tags(
 pub(crate) async fn get_llm_sticker(Path(file): Path<String>, _headers: HeaderMap) -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let Some((bytes, media_type)) =
         tokio::task::spawn_blocking(move || stickers::read(&store, &file))
@@ -401,7 +401,7 @@ pub(crate) async fn delete_llm_sticker(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let deleted = file.clone();
     let result = tokio::task::spawn_blocking(move || stickers::remove(&store, &file))
@@ -637,7 +637,7 @@ pub(crate) async fn delete_llm_member(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match tokio::task::spawn_blocking(move || {
         memory::delete_member(&store, query.local_id, &query.key)
@@ -645,7 +645,7 @@ pub(crate) async fn delete_llm_member(
     .await
     {
         Ok(Ok(revision)) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
-        Ok(Err(error)) => reply(io_status(&error), None, error.to_string()),
+        Ok(Err(error)) => super::store_error_reply(error),
         Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "记忆删除未完成"),
     }
 }
@@ -663,7 +663,7 @@ pub(crate) async fn update_llm_providers(
         Ok(store) => store,
         Err(error) => {
             update.wipe();
-            return reply(io_status(&error), None, error.to_string());
+            return super::store_error_reply(error);
         }
     };
     match apply_providers(&store, &mut update) {
@@ -711,11 +711,11 @@ pub(crate) async fn list_llm_provider_models(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let saved = match store::load_llm_providers(&store) {
         Ok((providers, _)) => providers,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let target = match probe_target(&mut probe, &saved) {
         Ok(target) => target,
@@ -841,10 +841,7 @@ fn apply_providers(
     let saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
-            return Err(match store::revision_conflict(&error) {
-                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
-                None => RelayError::Status(io_status(&error), error.to_string()),
-            })
+            return Err(relay_store_error(error))
         }
     };
     // Read back instead of trusting the write: "已保存" in the panel has to
@@ -1019,11 +1016,11 @@ pub(crate) async fn test_llm_decide(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let (cfg, _) = match store::load_config(&store) {
         Ok(loaded) => loaded,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let mut saved = cfg.llm.decide.clone();
     if let Some(endpoint) = probe.endpoint.as_deref() {
@@ -1046,7 +1043,7 @@ pub(crate) async fn test_llm_decide(
     }
     let stored_key = match store::load_llm_decide_key(&store) {
         Ok((key, _)) => key,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let typed = probe.api_key.unwrap_or_default();
     let key = if typed.trim().is_empty() {
@@ -1164,15 +1161,15 @@ pub(crate) async fn test_llm_search(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let (cfg, _) = match store::load_config(&store) {
         Ok(loaded) => loaded,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let stored_keys = match store::load_llm_search_keys(&store) {
         Ok((keys, _)) => keys,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let mut settings = cfg.llm.search.clone();
     settings.enabled = true;
@@ -1280,7 +1277,7 @@ pub(crate) async fn update_llm_decide(
         Ok(store) => store,
         Err(error) => {
             update.wipe();
-            return reply(io_status(&error), None, error.to_string());
+            return super::store_error_reply(error);
         }
     };
     match apply_decide(&store, &mut update) {
@@ -1325,10 +1322,7 @@ fn apply_decide(
     let saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
-            return Err(match store::revision_conflict(&error) {
-                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
-                None => RelayError::Status(io_status(&error), error.to_string()),
-            })
+            return Err(relay_store_error(error))
         }
     };
     let landed = load_config(store)?;
@@ -1375,7 +1369,7 @@ pub(crate) async fn update_llm_search(
         Ok(store) => store,
         Err(error) => {
             update.wipe();
-            return reply(io_status(&error), None, error.to_string());
+            return super::store_error_reply(error);
         }
     };
     match apply_search(&store, &mut update) {
@@ -1422,10 +1416,7 @@ fn apply_search(
     let saved = match saved {
         Ok(saved) => saved,
         Err(error) => {
-            return Err(match store::revision_conflict(&error) {
-                Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
-                None => RelayError::Status(io_status(&error), error.to_string()),
-            })
+            return Err(relay_store_error(error))
         }
     };
     let landed = load_config(store)?;
@@ -1552,7 +1543,7 @@ pub(crate) async fn upload_llm_knowledge(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let scope = parse_knowledge_scope(&query.scope);
     match crate::notify::llm::knowledge::upload(&store, &query.filename, &query.title, &body, scope)
@@ -1562,22 +1553,7 @@ pub(crate) async fn upload_llm_knowledge(
             Some(json!({ "doc": crate::notify::llm::knowledge::meta_json(&doc) })),
             "",
         ),
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::knowledge::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            let code = error.code();
-            if status == StatusCode::BAD_REQUEST {
-                reply(
-                    status,
-                    Some(json!({"code": code, "field": "knowledge"})),
-                    error.to_string(),
-                )
-            } else {
-                reply(status, None, error.to_string())
-            }
-        }
+        Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
     }
 }
 
@@ -1601,7 +1577,7 @@ fn parse_knowledge_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
 pub(crate) async fn list_llm_knowledge() -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match crate::notify::llm::knowledge::list(&store) {
         Ok(docs) => reply(
@@ -1627,12 +1603,12 @@ pub(crate) async fn delete_llm_knowledge(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match crate::notify::llm::knowledge::delete(&store, &id) {
         Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
         Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这份知识"),
-        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+        Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
     }
 }
 
@@ -1672,6 +1648,9 @@ fn parse_meme_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
 }
 
 fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
+    if let crate::notify::llm::meme::Error::Knowledge(error) = error {
+        return crate::webui::api::notify_knowledge::error_reply(error);
+    }
     let status = match &error {
         crate::notify::llm::meme::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
         crate::notify::llm::meme::Error::NotFound => StatusCode::NOT_FOUND,
@@ -1693,7 +1672,7 @@ fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
 pub(crate) async fn list_llm_meme() -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match crate::notify::llm::meme::list(&store) {
         Ok(entries) => reply(
@@ -1719,7 +1698,7 @@ pub(crate) async fn create_llm_meme(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let scope = parse_meme_scope(&body.scope);
     match crate::notify::llm::meme::create(
@@ -1773,7 +1752,7 @@ pub(crate) async fn bulk_llm_meme(
     };
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match tokio::task::spawn_blocking(move || {
         crate::notify::llm::meme::bulk_import(&store, &body.text, scope)
@@ -1799,7 +1778,7 @@ pub(crate) async fn update_llm_meme(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let scope = parse_meme_scope(&body.scope);
     match crate::notify::llm::meme::update(
@@ -1832,12 +1811,12 @@ pub(crate) async fn delete_llm_meme(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match crate::notify::llm::meme::delete(&store, &id) {
         Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
         Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这条梗"),
-        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+        Err(error) => meme_error_reply(error),
     }
 }
 
@@ -1847,7 +1826,7 @@ pub(crate) async fn delete_llm_meme(
 pub(crate) async fn list_llm_packs() -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let view = crate::notify::llm::packs::list_view(&store);
     reply(StatusCode::OK, Some(view), "")
@@ -1875,7 +1854,7 @@ pub(crate) async fn import_llm_pack(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let scope = parse_knowledge_scope(&body.scope);
     match crate::notify::llm::packs::import_paths(&store, &body.pack_id, &body.paths, scope) {
@@ -1942,7 +1921,7 @@ pub(crate) async fn install_llm_pack(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let result = match (body.url.as_deref(), body.zip_base64.as_deref()) {
         (Some(url), None) if !url.trim().is_empty() => {
@@ -2036,6 +2015,7 @@ pub(crate) async fn preview_persona_preset(Json(body): Json<PresetPreviewBody>) 
                 crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
                 crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
             };
             reply(
@@ -2067,7 +2047,7 @@ pub(crate) async fn install_persona_preset(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let converted = match (body.name.as_deref(), body.raw_url.as_deref()) {
         (Some(name), _) if !name.trim().is_empty() => {
@@ -2087,6 +2067,7 @@ pub(crate) async fn install_persona_preset(
                 crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
                 crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
             };
             return reply(
@@ -2117,6 +2098,7 @@ pub(crate) async fn install_persona_preset(
         Err(error) => {
             let status = match &error {
                 crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
                 crate::notify::llm::persona_presets::Error::DeadRaw(_)
                 | crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -2157,6 +2139,19 @@ enum RelayError {
     Invalid(&'static str, String),
 }
 
+fn relay_store_error(error: std::io::Error) -> RelayError {
+    if crate::notify::bot_profile::is_too_large(&error) {
+        return RelayError::Refused(Refusal::simple("profile_too_large", error.to_string()));
+    }
+    if let Some(refusal) = crate::notify::bot_profile::refusal(&error) {
+        return RelayError::Refused(refusal);
+    }
+    match store::revision_conflict(&error) {
+        Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
+        None => RelayError::Status(io_status(&error), error.to_string()),
+    }
+}
+
 /// Delete one group's episodes, or every group's when `local_id` is `None`.
 fn apply_memory_delete(
     store: &crate::storage::Store,
@@ -2191,7 +2186,7 @@ pub(crate) async fn delete_llm_memory(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     let result = tokio::task::spawn_blocking(move || {
         if query.all {
@@ -2205,7 +2200,7 @@ pub(crate) async fn delete_llm_memory(
     .await;
     match result {
         Ok(Ok(revision)) => reply(StatusCode::OK, Some(json!({ "revision": revision })), ""),
-        Ok(Err(error)) => reply(io_status(&error), None, error.to_string()),
+        Ok(Err(error)) => super::store_error_reply(error),
         Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "记忆删除未完成"),
     }
 }
@@ -2454,7 +2449,7 @@ pub(crate) async fn update_llm_personas(
     }
     let store = match crate::storage::global() {
         Ok(store) => store,
-        Err(error) => return reply(io_status(&error), None, error.to_string()),
+        Err(error) => return super::store_error_reply(error),
     };
     match apply_personas(&store, update) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
@@ -2578,10 +2573,7 @@ fn apply_personas(
         "panel",
         crate::storage::now(),
     ) {
-        return Err(match store::revision_conflict(&error) {
-            Some(conflict) => RelayError::Refused(Refusal::revision_conflict(conflict.current)),
-            None => RelayError::Status(io_status(&error), error.to_string()),
-        });
+        return Err(relay_store_error(error));
     }
     // Read back rather than trusting the write: the panel adopts this view, and
     // the ids the store just assigned are only knowable from here.

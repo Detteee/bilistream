@@ -111,6 +111,7 @@ fn load_or_err(store: &Store) -> Result<FontLibrary, InstallError> {
 }
 
 async fn write_meta(store: &Store, library: &FontLibrary) -> Result<(), InstallError> {
+    crate::notify::bot_profile::resources_changing(store).map_err(store_error)?;
     let directory = dir(store);
     let path = meta_path(store);
     let backup = backup_path(store);
@@ -133,7 +134,8 @@ async fn write_meta(store: &Store, library: &FontLibrary) -> Result<(), InstallE
     })
     .await
     .map_err(store_error)?
-    .map_err(store_error)
+    .map_err(store_error)?;
+    crate::notify::bot_profile::resources_changed(store).map_err(store_error)
 }
 
 async fn write_asset(store: &Store, sha: &str, bytes: &[u8]) -> Result<String, InstallError> {

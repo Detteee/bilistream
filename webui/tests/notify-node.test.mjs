@@ -109,15 +109,15 @@ test('没启用集群时只有跟随一项，并说明原因', () => {
   assert.equal(notifyNodeHint(status), '未启用集群：QQ 固定在本节点运行。');
 });
 
-test('提示文案区分跟随、指定本节点、指定别的节点', () => {
+test('优先节点文案说明自动接管与有序切回，不将选择当作当前发送节点', () => {
   assert.equal(
     notifyNodeHint(statusWith({ notify_node: '' })),
-    '跟随转播节点：哪台在转播，QQ 就在哪台。',
+    '优先跟随转播节点；不可用时由已同步的可用节点接管。',
   );
-  assert.equal(notifyNodeHint(statusWith({ notify_node: 'jp' })), '已指定本节点（jp）运行。');
+  assert.equal(notifyNodeHint(statusWith({ notify_node: 'jp' })), '优先在 本节点（jp） 运行；离线后由已同步的可用节点接管，稳定恢复后有序切回。');
   assert.equal(
     notifyNodeHint(statusWith({ notify_node: 'ca' })),
-    '已指定 ca 运行；本节点待命，网关与发送都交给它。',
+    '优先在 ca 运行；离线后由已同步的可用节点接管，稳定恢复后有序切回。',
   );
 });
 
@@ -155,7 +155,7 @@ test('渲染把已保存的值选中，按钮保持不可点', () => {
   assert.equal(elements['notify-node-btn'].disabled, true);
   assert.equal(
     elements['notify-node-help'].textContent,
-    '已指定 ca 运行；本节点待命，网关与发送都交给它。',
+    '优先在 ca 运行；离线后由已同步的可用节点接管，稳定恢复后有序切回。',
   );
 });
 

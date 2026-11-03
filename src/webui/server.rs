@@ -170,7 +170,15 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/cluster/v1/membership/forward", post(api::peer_forward))
         .route(
             "/cluster/v1/notify/openid",
-            get(api::peer_openid_pull).post(api::peer_openid_push),
+            get(api::peer_openid_pull)
+                .post(api::peer_openid_push)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::notify::bot_profile::WIRE_LIMIT,
+                )),
+        )
+        .route(
+            "/cluster/v1/notify/text",
+            post(api::peer_bot_text).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
             "/cluster/v1/notify/credentials",

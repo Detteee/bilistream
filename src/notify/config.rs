@@ -3,7 +3,9 @@
 //! Non-secret preferences live in the local store record `notify-config`
 //! with their own revision, so saving them never conflicts with
 //! `/api/config` edits. Like `notify-secrets`, the record is not in
-//! `storage::NAMES`: it is never synced and not part of backups.
+//! `storage::NAMES`: it is not part of portable backups. The explicit bot-profile
+//! projection synchronizes shared behavior through the signed notifier channel;
+//! local QQ endpoints and proxies are excluded.
 //!
 //! The admin openid is not here: it is write-only toward the browser and
 //! sealed in its own record `notify-openid` (`store::load_openid`). A plain

@@ -387,11 +387,20 @@ async fn a_held_relay_notice_names_the_new_sender_after_handoff() {
     );
 
     let later = now + 600;
-    a.apply_digest(&pair("a", "b", Some(false)), false, later);
+    let mut retired = pair("a", "b", Some(false));
+    retired.local_draining = true;
+    advertise_worker(&mut retired, &b);
+    a.apply_digest(&retired, false, later);
     assert_eq!(a.authority, Authority::None);
     a.deliver_live(later).await;
     assert_eq!(mock.messages().len(), 1, "the previous sender cannot retry");
     let mut digest = pair("b", "b", Some(false));
+    digest
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == "a")
+        .unwrap()
+        .draining = true;
     digest
         .nodes
         .iter_mut()
@@ -619,6 +628,10 @@ impl TestCluster {
                     snapshot.notify_capable = node.worker.capable();
                     snapshot.notify_authority = node.worker.authority != Authority::None;
                     snapshot.notify_gateway_held = Some(false);
+                    snapshot.notify_bot_profile_sync = Some(true);
+                    snapshot.notify_bot_profile = Some(node.worker.bot_profile.clone());
+                    snapshot.notify_bot_owner = Some(node.worker.bot_resolution.view.clone());
+                    snapshot.notify_credentials_generation = Some(node.worker.cred_meta.generation);
                     snapshot.notify = Some(node.worker.ledger.clone());
                     if node.self_check_fail {
                         snapshot.self_check = Some(crate::cluster::SelfCheckStatus {
@@ -641,6 +654,16 @@ impl TestCluster {
             for (peer, snapshot, owner) in &heartbeats {
                 let mut snapshot = snapshot.clone();
                 snapshot.is_local = peer == id;
+                if peer != id {
+                    node.state.peer_qq.insert(
+                        peer.clone(),
+                        crate::cluster::PeerQq {
+                            authority: snapshot.notify_authority,
+                            gateway_held: snapshot.notify_gateway_held,
+                            observed_at: std::time::Instant::now(),
+                        },
+                    );
+                }
                 node.state.nodes.insert(peer.clone(), snapshot);
                 if peer != id {
                     node.state.peer_heartbeat_acks.insert(peer.clone(), now);
@@ -653,6 +676,24 @@ impl TestCluster {
                             confirmed_by_heartbeat: true,
                         },
                     );
+                }
+            }
+            // Advance the same fake elapsed time for direct heartbeat
+            // observation as for wall-clock freshness. A stopped process's
+            // last authenticated packet ages; live peers receive a new one.
+            let observed = std::time::Instant::now();
+            for (peer, snapshot) in &node.state.nodes {
+                if peer != id {
+                    if let Some(seen) = snapshot.last_seen {
+                        if let Some(at) =
+                            observed.checked_sub(Duration::from_secs(now.saturating_sub(seen)))
+                        {
+                            node.state.peer_heartbeat_observed.insert(peer.clone(), at);
+                            if let Some(qq) = node.state.peer_qq.get_mut(peer) {
+                                qq.observed_at = at;
+                            }
+                        }
+                    }
                 }
             }
             if handoff_complete && node.state.pending_handoff_source.is_some() {

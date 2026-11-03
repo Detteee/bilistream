@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+pub(crate) use crate::notify::bot_control::MUTE_SECS;
 use crate::notify::config::Talk;
 use crate::notify::llm::decide::Hints;
 use crate::notify::llm::memory::{
@@ -23,8 +24,6 @@ use crate::notify::llm::memory::{
 use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, TranscriptBudget};
 use crate::notify::llm::Trigger;
 
-/// A stop request mutes the group for this long.
-pub(super) const MUTE_SECS: u64 = 600;
 /// A follow-up is only a continuation while it stays this short. A long
 /// message is a new thought even when it arrives right after our own line.
 pub(super) const SHORT_LINE_CHARS: usize = 8;
@@ -744,6 +743,61 @@ pub(crate) struct ParticipationBook {
 }
 
 impl ParticipationBook {
+    /// Only restrictive social state survives takeover. Transcript, attention,
+    /// speaker identities and conversation arms remain local to this process.
+    pub(crate) fn control(&self, group: &str, now: u64) -> crate::notify::bot_control::Social {
+        let Some(state) = self.groups.get(group) else { return Default::default() };
+        let mut attention = state.attention;
+        attention.decay(now);
+        crate::notify::bot_control::Social {
+            mute_until: state.mute_until,
+            spoken: state
+                .spoken
+                .iter()
+                .copied()
+                .filter(|at| *at <= now && now.saturating_sub(*at) < HOUR_SECS)
+                .collect(),
+            last_reply_at: state.last_reply_at,
+            fatigue: attention.fatigue,
+            fatigue_at: now,
+            sticker_streak: state.sticker_streak,
+            unasked_streak: state.unasked_streak,
+        }
+    }
+
+    pub(crate) fn restore_control(
+        &mut self,
+        group: &str,
+        control: &crate::notify::bot_control::Social,
+        now: u64,
+    ) {
+        let mut held = self.control(group, now);
+        crate::notify::bot_control::merge_social(&mut held, control, now);
+        let state = self
+            .groups
+            .entry(group.into())
+            .or_insert_with(|| GroupState::new(now));
+        state.mute_until = held.mute_until;
+        state.spoken = held.spoken.into();
+        state.last_reply_at = held.last_reply_at;
+        state.attention.decay(now);
+        state.attention.fatigue = held.fatigue;
+        state.sticker_streak = held.sticker_streak;
+        state.unasked_streak = held.unasked_streak;
+    }
+
+    /// Conversation-triggered futures and one-shot arms never survive a QQ
+    /// owner change. Durable controls are retained and copied separately.
+    pub(super) fn retire_owner(&mut self) {
+        for state in self.groups.values_mut() {
+            state.post_bot_next = false;
+            state.post_bot_armed_at = 0;
+            state.judge_inflight = false;
+            state.inflight_followup = None;
+            state.force_jev_once = false;
+            state.recent_image = None;
+        }
+    }
     /// Observe only a human message, before entry_from inserts its log line.
     /// No bytes are fetched here. RoomLog's existing message identities make
     /// duplicate gateway deliveries incapable of consuming/resetting the slot.
@@ -1810,6 +1864,57 @@ mod tests {
         let mut book = after_our_reply(now);
         book.clear_post_bot(GROUP);
         book
+    }
+
+    #[test]
+    fn takeover_retains_mute_spoken_and_fatigue_without_replaying_room_or_arms() {
+        let mut source = ParticipationBook::default();
+        source.entry(
+            GROUP,
+            1000,
+            member(1000, "你好", "old-input"),
+            Signal::Addressed,
+        );
+        source.note_sent(GROUP, 1001, Trigger::Judged, "旧回复不能回放");
+        source.entry(
+            GROUP,
+            1002,
+            member(1002, "闭嘴", "stop-input"),
+            Signal::Addressed,
+        );
+        let control = source.control(GROUP, 1010);
+        let mut target = ParticipationBook::default();
+        target.restore_control(GROUP, &control, 1020);
+        target.restore_control(GROUP, &control, 1030);
+        let state = &target.groups[GROUP];
+        assert_eq!(state.mute_until, 1002 + MUTE_SECS);
+        assert_eq!(state.spoken, VecDeque::from([1001]));
+        assert!(state.log.lines().next().is_none());
+        assert!(!state.post_bot_next);
+        assert!(state.inflight_followup.is_none());
+        assert!(!state.judge_inflight);
+        assert!(close(
+            target.control(GROUP, 1100).fatigue,
+            source.control(GROUP, 1100).fatigue
+        ));
+        assert!(matches!(
+            target.entry(
+                GROUP,
+                1601,
+                member(1601, "在吗", "fresh-input"),
+                Signal::Addressed
+            ),
+            Entry::Muted { .. }
+        ));
+        assert!(!matches!(
+            target.entry(
+                GROUP,
+                1602,
+                member(1602, "在吗", "after-expiry"),
+                Signal::Addressed
+            ),
+            Entry::Muted { .. }
+        ));
     }
 
     fn is_continue(plan: &Plan) -> bool {

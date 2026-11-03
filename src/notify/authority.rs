@@ -10,6 +10,29 @@
 use super::observer::{ClusterDigest, NodeSlot};
 use crate::config::Config;
 
+mod owner;
+mod permit;
+pub use owner::OwnerView;
+pub(crate) use owner::{resolve, OwnerInput, Recovery, Resolution};
+pub(crate) use permit::{Evidence as PermitEvidence, Identity as PermitIdentity, Permit};
+
+static QQ_PROCESS_STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub(crate) fn mark_process_started() {
+    QQ_PROCESS_STARTED.get_or_init(std::time::Instant::now);
+}
+
+fn source_fenced(
+    observed: Option<std::time::Instant>,
+    started: std::time::Instant,
+    now: std::time::Instant,
+    wait_secs: u64,
+) -> bool {
+    now.saturating_duration_since(observed.unwrap_or(started))
+        .as_secs()
+        > wait_secs
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Authority {
     Primary,
@@ -119,60 +142,12 @@ pub fn openid_writer(
     local_capable: bool,
     local_generation: u64,
 ) -> Option<(String, bool)> {
-    openid_writer_pinned(
-        digest,
-        membership_blocked,
-        local_capable,
-        local_generation,
-        "",
-    )
-}
-
-/// `cluster.notify_node` names the node that carries QQ. Empty keeps QQ on
-/// the stream's fence owner, which is the only rule before the operator pins
-/// it; a pin moves the gateway, the sending right and the openid writer
-/// together so they can never disagree.
-pub fn pinned(digest: &ClusterDigest, notify_node: &str) -> Option<(String, bool)> {
-    let id = notify_node.trim();
-    if id.is_empty() || !digest.enabled {
-        return None;
-    }
-    Some((id.to_string(), id == digest.local))
-}
-
-/// A pinned node holds QQ only while it is a live, fully configured member. A
-/// pin to a node that cannot send keeps the gateway closed instead of letting
-/// it drift somewhere else the operator did not choose.
-fn pinned_ready(digest: &ClusterDigest, id: &str, local_ready: bool, latest: u64) -> bool {
-    if id == digest.local {
-        return local_ready && !digest.local_draining;
-    }
-    digest.node(id).is_some_and(|node| {
-        node.fresh
-            && !node.draining
-            && credentials_current(node, latest)
-            && (node.notify_capable || node.notify_authority)
-    })
-}
-
-pub fn openid_writer_pinned(
-    digest: &ClusterDigest,
-    membership_blocked: bool,
-    local_capable: bool,
-    local_generation: u64,
-    notify_node: &str,
-) -> Option<(String, bool)> {
     let local = || Some((digest.local.clone(), true));
     if !digest.enabled {
         return local();
     }
     if common_writer_block(digest, membership_blocked).is_some() {
         return None;
-    }
-    if let Some((id, is_local)) = pinned(digest, notify_node) {
-        let latest = latest_generation(digest, local_generation);
-        let local_ready = local_capable && local_generation >= latest;
-        return pinned_ready(digest, &id, local_ready, latest).then_some((id, is_local));
     }
     let owner_id = digest.owner.as_deref()?;
     let latest = latest_generation(digest, local_generation);
@@ -234,6 +209,8 @@ fn common_writer_block(digest: &ClusterDigest, membership_blocked: bool) -> Opti
         Some("no_quorum")
     } else if digest.handoff_pending {
         Some("handoff")
+    } else if digest.enabled && digest.owner_agreed == Some(false) {
+        Some("owner_disagreement")
     } else {
         None
     }
@@ -246,26 +223,8 @@ pub fn sender_block_reason(
     membership_blocked: bool,
     writer_exists: bool,
 ) -> Option<&'static str> {
-    sender_block_reason_pinned(digest, membership_blocked, writer_exists, "")
-}
-
-/// Same, but names a pin that leaves this node out (or a pin that cannot
-/// send), so the panel stops claiming the election is still running.
-pub fn sender_block_reason_pinned(
-    digest: &ClusterDigest,
-    membership_blocked: bool,
-    writer_exists: bool,
-    notify_node: &str,
-) -> Option<&'static str> {
     if writer_exists {
         return None;
-    }
-    if let Some((_, is_local)) = pinned(digest, notify_node) {
-        return Some(if is_local {
-            "notify_pinned_blocked"
-        } else {
-            "notify_pinned_elsewhere"
-        });
     }
     common_writer_block(digest, membership_blocked).or_else(|| {
         let owner_available = digest.owner.as_ref().is_some_and(|id| {
@@ -295,28 +254,10 @@ pub struct DecideInput<'a> {
 }
 
 pub fn decide(input: &DecideInput<'_>) -> Authority {
-    decide_pinned(input, "")
-}
-
-/// `cluster.notify_node` overrides the "sender = fence owner" rule: the
-/// pinned node sends and everyone else goes quiet, including the streaming
-/// owner. Empty keeps the original election untouched.
-pub fn decide_pinned(input: &DecideInput<'_>, notify_node: &str) -> Authority {
     let digest = input.digest;
     let latest = latest_generation(digest, input.local_generation);
     if !input.capable || input.local_generation < latest {
         return Authority::None;
-    }
-    if let Some((id, is_local)) = pinned(digest, notify_node) {
-        if input.membership_blocked || digest.handoff_pending || digest.local_draining {
-            return Authority::None;
-        }
-        let local_ready = input.capable && input.local_generation >= latest;
-        return if is_local && pinned_ready(digest, &id, local_ready, latest) {
-            Authority::Primary
-        } else {
-            Authority::None
-        };
     }
     if execution_primary(digest, input.membership_blocked) {
         return Authority::Primary;
@@ -403,16 +344,19 @@ pub fn peer_has_authority(digest: &ClusterDigest, local_generation: u64) -> bool
 /// heartbeat view alone. `Err(node)` names the lowest-id peer that may
 /// still hold a session.
 ///
-/// A peer counts while it is a current member and fresh: a stale/fenced
-/// heartbeat or one silent past the peer-silence threshold
-/// (`failover_timeout_secs`, which `fresh` already applies) no longer
-/// blocks. `gateway_held: Some(false)` clears it at once. `None` (an older
+/// Fresh current members holding a session block immediately. A possible old
+/// holder remains fenced until its direct monotonic observation passes the
+/// existing source-fence interval. A fresh directly observed
+/// `gateway_held: Some(false)` clears it at once. `None` (an older
 /// node that does not report it) is unknown: it is treated as holding
 /// while it advertises notify authority, because an older node's gateway
 /// followed its authority; without authority it never opens one.
 pub fn may_identify(digest: &ClusterDigest) -> Result<(), String> {
     if !digest.enabled {
         return Ok(());
+    }
+    if let Some(source) = &digest.source_fence_pending {
+        return Err(source.clone());
     }
     digest
         .nodes
@@ -440,7 +384,7 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
     }
     let timeout = cfg.cluster.failover_timeout_secs.max(1);
     let state = crate::cluster::cluster_state_read();
-    let nodes = state
+    let nodes: Vec<NodeSlot> = state
         .nodes
         .values()
         .map(|node| {
@@ -462,16 +406,54 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
                     .as_ref()
                     .map(|check| (check.state.clone(), check.consecutive_failures)),
                 notify_capable: node.notify_capable,
-                notify_authority: node.notify_authority,
-                gateway_held: node.notify_gateway_held,
+                notify_authority: state
+                    .peer_qq
+                    .get(&node.node_id)
+                    .map_or(node.notify_authority, |view| view.authority),
+                gateway_held: if local {
+                    node.notify_gateway_held
+                } else {
+                    state
+                        .peer_qq
+                        .get(&node.node_id)
+                        .and_then(|view| view.gateway_held)
+                },
                 appsecret_set: node.notify_appsecret_set,
                 appid_set: node.notify_appid_set,
                 openid_set: node.notify_openid_set,
                 credentials_generation: node.notify_credentials_generation,
                 openid_rebind: node.notify_openid_rebind,
+                bot_profile: node.notify_bot_profile.clone(),
+                bot_owner: node.notify_bot_owner.clone(),
             }
         })
         .collect();
+    let observed_now = std::time::Instant::now();
+    let started = *QQ_PROCESS_STARTED.get_or_init(|| observed_now);
+    // The stream watchdog does not own QQ requests. Reuse its configured
+    // source-fence interval without borrowing a shorter stream stop promise.
+    let source_wait = crate::cluster::source_fence_deadline_secs(&cfg.cluster, None);
+    let holder_known = nodes
+        .iter()
+        .any(|node| node.fresh && (node.notify_authority || node.gateway_held == Some(true)));
+    let source_fence_pending = cfg
+        .cluster
+        .peers
+        .iter()
+        .filter(|peer| peer.node_id != cfg.cluster.node_id)
+        .filter(|peer| {
+            let slot = nodes.iter().find(|node| node.id == peer.node_id);
+            let named_holder = nodes.iter().filter(|node| node.fresh).any(|node|
+                node.bot_owner.as_ref().and_then(|view| view.selected.as_deref()) == Some(peer.node_id.as_str()));
+            let possible_holder = slot.is_none_or(|node|
+                node.notify_authority || node.gateway_held == Some(true)
+                || named_holder || (!holder_known && node.gateway_held.is_none()));
+            if !possible_holder { return false; }
+            let direct = state.peer_qq.get(&peer.node_id);
+            if direct.is_some_and(|view| observed_now.saturating_duration_since(view.observed_at).as_secs() <= timeout
+                && (view.gateway_held == Some(false) || (view.gateway_held.is_none() && !view.authority))) { return false; }
+            !source_fenced(direct.map(|view| view.observed_at), started, observed_now, source_wait)
+        }).map(|peer| peer.node_id.clone()).min();
     let live = state
         .nodes
         .values()
@@ -507,6 +489,9 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
             || (state.local_execution_held
                 && state.active_owner.as_deref() == Some(cfg.cluster.node_id.as_str())),
         local_draining: state.local_draining,
+        local_fault_latched: state.local_fault_latched,
+        owner_agreed: Some(crate::cluster::state_has_owner_agreement(&state, cfg, now)),
+        source_fence_pending,
         peer_count: cfg
             .cluster
             .peers
@@ -527,6 +512,31 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qq_source_fence_uses_direct_monotonic_age_and_restarts_for_unknown_sources() {
+        let start = std::time::Instant::now();
+        let cluster = crate::test_support::config("b", 0).cluster;
+        let wait = crate::cluster::source_fence_deadline_secs(&cluster, None);
+        let observed = start + std::time::Duration::from_secs(10);
+        // Source A may have acknowledged a majority later than B heard A.
+        // Merely passing heartbeat freshness does not grant B the QQ session.
+        assert!(!source_fenced(
+            Some(observed),
+            start,
+            observed + std::time::Duration::from_secs(wait),
+            wait
+        ));
+        assert!(source_fenced(
+            Some(observed),
+            start,
+            observed + std::time::Duration::from_secs(wait + 1),
+            wait
+        ));
+        let restart = observed + std::time::Duration::from_secs(wait + 2);
+        assert!(!source_fenced(None, restart, restart, wait));
+        assert!(!source_fenced(Some(observed), start, start, wait));
+    }
 
     fn node(id: &str, fresh: bool) -> NodeSlot {
         NodeSlot {
@@ -738,6 +748,14 @@ mod tests {
             snapshot.notify_gateway_held = Some(false);
             state.nodes.insert(id.into(), snapshot);
             if id != local {
+                state.peer_qq.insert(
+                    id.into(),
+                    crate::cluster::PeerQq {
+                        authority: false,
+                        gateway_held: Some(false),
+                        observed_at: std::time::Instant::now(),
+                    },
+                );
                 state.peer_heartbeat_acks.insert(id.into(), now);
                 state.peer_owner_views.insert(
                     id.into(),
@@ -784,15 +802,87 @@ mod tests {
 
         let cfg = demoted_cluster("jp", now);
         crate::cluster::cluster_state_write()
-            .nodes
+            .peer_qq
             .get_mut("ca")
             .unwrap()
-            .notify_gateway_held = Some(true);
+            .gateway_held = Some(true);
         assert_eq!(
             may_identify(&read_digest(&cfg, now)),
             Err("ca".into()),
             "old gateway must close first"
         );
+    }
+
+    #[test]
+    fn stale_qq_holder_waits_for_source_fence_but_unrelated_closed_standby_does_not() {
+        let _guard = crate::cluster::tests::ClusterStateGuard::new();
+        let now = 10_000;
+        let mut cfg = demoted_cluster("jp", now);
+        cfg.cluster.notify_node = "ny".into();
+        let wait = crate::cluster::source_fence_deadline_secs(&cfg.cluster, None);
+        {
+            let mut state = crate::cluster::cluster_state_write();
+            let old = state.nodes.get_mut("ny").unwrap();
+            old.last_seen = Some(now.saturating_sub(cfg.cluster.failover_timeout_secs + 1));
+            old.notify_authority = true;
+            old.notify_gateway_held = Some(true);
+            state.peer_qq.insert(
+                "ny".into(),
+                crate::cluster::PeerQq {
+                    authority: true,
+                    gateway_held: Some(true),
+                    observed_at: std::time::Instant::now()
+                        - std::time::Duration::from_secs(cfg.cluster.failover_timeout_secs + 1),
+                },
+            );
+        }
+        let waiting = read_digest(&cfg, now);
+        assert!(waiting.quorum);
+        assert_eq!(waiting.source_fence_pending.as_deref(), Some("ny"));
+        assert_eq!(may_identify(&waiting), Err("ny".into()));
+        // A relayed snapshot cannot prove the source has closed.
+        crate::cluster::cluster_state_write()
+            .nodes
+            .get_mut("ny")
+            .unwrap()
+            .notify_gateway_held = Some(false);
+        assert_eq!(may_identify(&read_digest(&cfg, now)), Err("ny".into()));
+        // Wall seconds alone do not shorten the source wait.
+        assert!(read_digest(&cfg, now + 10_000)
+            .source_fence_pending
+            .is_some());
+        crate::cluster::cluster_state_write()
+            .peer_qq
+            .get_mut("ny")
+            .unwrap()
+            .observed_at = std::time::Instant::now() - std::time::Duration::from_secs(wait + 1);
+        assert!(read_digest(&cfg, now).source_fence_pending.is_none());
+        {
+            let mut state = crate::cluster::cluster_state_write();
+            let old = state.nodes.get_mut("ny").unwrap();
+            old.last_seen = Some(now);
+            old.notify_gateway_held = Some(false);
+            state.peer_qq.insert(
+                "ny".into(),
+                crate::cluster::PeerQq {
+                    authority: false,
+                    gateway_held: Some(false),
+                    observed_at: std::time::Instant::now(),
+                },
+            );
+        }
+        assert!(
+            read_digest(&cfg, now).source_fence_pending.is_none(),
+            "fresh closed proof clears immediately"
+        );
+        {
+            let mut state = crate::cluster::cluster_state_write();
+            let unrelated = state.nodes.get_mut("ca").unwrap();
+            unrelated.last_seen = Some(1);
+            unrelated.notify_authority = false;
+            unrelated.notify_gateway_held = Some(false);
+        }
+        assert!(read_digest(&cfg, now).source_fence_pending.is_none());
     }
 
     #[test]
@@ -903,94 +993,4 @@ mod tests {
         );
     }
 
-    fn run_pinned(d: &ClusterDigest, capable: bool, notify_node: &str) -> Authority {
-        decide_pinned(
-            &DecideInput {
-                digest: d,
-                membership_blocked: false,
-                capable,
-                local_generation: 0,
-                strict_single_sender: false,
-                no_quorum_grace_secs: 120,
-                last_authority_seen: d.now,
-            },
-            notify_node,
-        )
-    }
-
-    #[test]
-    fn a_pin_makes_a_standby_the_sender_and_silences_the_stream_owner() {
-        // owner is "a"; "b" streams nothing (its state is fenced).
-        let nodes = vec![node("a", true), node("b", true)];
-        let standby = digest("b", nodes.clone(), Some("standby"));
-        assert_eq!(run(&standby, standby.now, false, true), Authority::None);
-        assert_eq!(run_pinned(&standby, true, "b"), Authority::Primary);
-        // The streaming owner steps aside instead of double-sending.
-        let owner = digest("a", nodes, None);
-        assert_eq!(run(&owner, owner.now, false, true), Authority::Primary);
-        assert_eq!(run_pinned(&owner, true, "b"), Authority::None);
-    }
-
-    #[test]
-    fn a_pin_moves_the_gateway_and_openid_writer_with_the_sender() {
-        let nodes = vec![node("a", true), node("b", true)];
-        // a owns the stream and is configured, yet the pin is b.
-        let d = digest("a", nodes, None);
-        assert_eq!(
-            openid_writer(&d, false, true, 0),
-            Some(("a".to_string(), true))
-        );
-        assert_eq!(
-            openid_writer_pinned(&d, false, true, 0, "b"),
-            Some(("b".to_string(), false))
-        );
-        let local = digest("b", vec![node("a", true), node("b", true)], None);
-        assert_eq!(
-            openid_writer_pinned(&local, false, true, 0, "b"),
-            Some(("b".to_string(), true))
-        );
-    }
-
-    #[test]
-    fn a_pin_to_a_stale_or_unknown_node_keeps_the_gateway_closed() {
-        let d = digest("b", vec![node("a", true), node("b", true)], None);
-        assert_eq!(openid_writer_pinned(&d, false, true, 0, "gone"), None);
-        assert_eq!(run_pinned(&d, true, "gone"), Authority::None);
-        // A stale remote pin keeps the gateway where it is, not on the pin.
-        let stale = digest("a", vec![node("a", true), node("b", false)], None);
-        assert_eq!(openid_writer_pinned(&stale, false, true, 0, "b"), None);
-        assert_eq!(run_pinned(&stale, true, "b"), Authority::None);
-        // A pin never opens the gateway for a node without credentials.
-        assert_eq!(openid_writer_pinned(&d, false, false, 0, "b"), None);
-        assert_eq!(run_pinned(&d, false, "b"), Authority::None);
-    }
-
-    #[test]
-    fn an_empty_pin_keeps_the_election_untouched() {
-        let d = digest("a", vec![node("a", true), node("b", true)], None);
-        assert_eq!(run_pinned(&d, true, ""), run(&d, d.now, false, true));
-        assert_eq!(run_pinned(&d, true, "   "), run(&d, d.now, false, true));
-        assert_eq!(
-            openid_writer_pinned(&d, false, true, 0, ""),
-            openid_writer(&d, false, true, 0)
-        );
-    }
-
-    #[test]
-    fn pin_block_reasons_name_the_operator_choice_not_the_election() {
-        let d = digest("b", vec![node("a", true), node("b", true)], None);
-        assert_eq!(
-            sender_block_reason_pinned(&d, false, false, "a"),
-            Some("notify_pinned_elsewhere")
-        );
-        assert_eq!(
-            sender_block_reason_pinned(&d, false, false, "b"),
-            Some("notify_pinned_blocked")
-        );
-        assert_eq!(sender_block_reason_pinned(&d, false, true, "a"), None);
-        assert_eq!(
-            sender_block_reason_pinned(&d, false, false, ""),
-            sender_block_reason(&d, false, false)
-        );
-    }
 }

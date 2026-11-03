@@ -35,8 +35,8 @@ fn default_active() -> bool {
     true
 }
 
-/// One discovered group. `enabled` is the local checkbox and is never taken
-/// from a peer copy; `active` follows `GROUP_MSG_REJECT` / `GROUP_MSG_RECEIVE`.
+/// One discovered group. `enabled` belongs to the shared bot profile; legacy
+/// roster-only copies retain local ticks. `active` follows official QQ events.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupEntry {
@@ -290,7 +290,7 @@ pub struct Changed {
 pub fn discovered(store: &Store, openid: &str, at: u64, writer: &str) -> io::Result<Changed> {
     let openid = openid.to_string();
     let writer = writer.to_string();
-    store.transaction(move |tx| {
+    super::bot_profile::mutate_roster(store, move |tx| {
         let mut roster = load_tx(tx)?;
         let local_id = match roster
             .groups
@@ -339,7 +339,7 @@ pub fn discovered(store: &Store, openid: &str, at: u64, writer: &str) -> io::Res
 pub fn left(store: &Store, openid: &str, at: u64, writer: &str) -> io::Result<Changed> {
     let openid = openid.to_string();
     let writer = writer.to_string();
-    store.transaction(move |tx| {
+    super::bot_profile::mutate_roster(store, move |tx| {
         let mut roster = load_tx(tx)?;
         let Some(entry) = roster
             .groups
@@ -374,7 +374,7 @@ pub fn left(store: &Store, openid: &str, at: u64, writer: &str) -> io::Result<Ch
 pub fn rejected(store: &Store, openid: &str, at: u64, writer: &str) -> io::Result<Changed> {
     let openid = openid.to_string();
     let writer = writer.to_string();
-    store.transaction(move |tx| {
+    super::bot_profile::mutate_roster(store, move |tx| {
         let mut roster = load_tx(tx)?;
         let Some(entry) = roster
             .groups
@@ -457,7 +457,7 @@ pub fn set_auto_name(
         return Ok(false);
     };
     let writer = writer.to_string();
-    store.transaction(move |tx| {
+    super::bot_profile::mutate_roster(store, move |tx| {
         let mut roster = load_tx(tx)?;
         let Some(entry) = roster
             .groups
@@ -490,6 +490,8 @@ pub enum SaveError {
     Invalid,
     /// 500: nothing was applied.
     Store,
+    /// The logical bot has moved or a newer profile is being applied.
+    Refused { code: String, owner: Option<String> },
 }
 
 /// `PUT /api/notify/groups`: replace the ticks, one transaction.
@@ -538,7 +540,7 @@ pub fn save_changes(
     let enabled: HashMap<u32, bool> = enabled.iter().copied().collect();
     let assistant: HashMap<u32, bool> = assistant.iter().copied().collect();
     let writer = writer.to_string();
-    let saved = store.transaction(move |tx| {
+    let saved = super::bot_profile::mutate_roster(store, move |tx| {
         let mut roster = load_tx(tx)?;
         if revision != roster.revision {
             return Err(fail(SaveError::Conflict {
@@ -597,6 +599,18 @@ fn fail(error: SaveError) -> io::Error {
 }
 
 fn roster_save_error(error: io::Error) -> SaveError {
+    if super::bot_profile::is_too_large(&error) {
+        return SaveError::Refused {
+            code: "profile_too_large".into(),
+            owner: None,
+        };
+    }
+    if let Some(refusal) = super::bot_profile::refusal(&error) {
+        return SaveError::Refused {
+            code: refusal.code().to_string(),
+            owner: refusal.data["owner"].as_str().map(str::to_string),
+        };
+    }
     match error
         .get_ref()
         .and_then(|cause| cause.downcast_ref::<Failure>())

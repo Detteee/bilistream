@@ -224,6 +224,46 @@ test('409 重新读取后保留 pair 草稿，用新 revision 重试', async () 
   });
 });
 
+test('可写节点切换时保留模型与普通设置草稿，提示实际可写节点', async () => {
+  let reloads = 0;
+  await withPanel(async ({ els, panel, calls }) => {
+    choose(els.model, pair('p2', 'same'));
+    els.commentGrace.value = '37'; els.commentGrace.dispatch('input');
+    await els.saveConfig.click();
+    assert.equal(calls.length, 1);
+    assert.equal(reloads, 0, 'ownership refusal must not reload and discard form drafts');
+    assert.equal(els.model.value, pair('p2', 'same'));
+    assert.equal(els.commentGrace.value, '37');
+    assert.equal(panel.state.dirty, true);
+    assert.equal(els.saveConfig.disabled, false);
+    assert.match(els.configError.textContent, /可写节点 example-backup.*草稿已保留/);
+    assert.doesNotMatch(els.configError.textContent, /其他窗口|另一个页签/);
+  }, {
+    reloadData: () => { reloads += 1; return data(); },
+    respond: () => response(409, { success: false, data: { code: 'not_owner', owner: 'example-backup' } }),
+  });
+});
+
+test('同步暂未完成时保留提供商编辑及密钥草稿', async () => {
+  let reloads = 0;
+  await withPanel(async ({ doc, els, panel }) => {
+    doc.getElementById('notify-llm-provider-edit-p1').click();
+    const name = doc.getElementById('notify-llm-provider-name-p1');
+    name.value = '尚未保存的提供商';
+    panel.state.providerKeys.set('p1', 'fixture-only-secret');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(reloads, 0);
+    assert.equal(name.value, '尚未保存的提供商');
+    assert.equal(panel.state.editingProvider, 'p1');
+    assert.equal(panel.state.providerKeys.get('p1'), 'fixture-only-secret');
+    assert.match(els.providerError.textContent, /正在同步.*草稿已保留/);
+    assert.doesNotMatch(els.providerError.textContent, /fixture-only-secret/);
+  }, {
+    reloadData: () => { reloads += 1; return data(); },
+    respond: () => response(409, { success: false, data: { code: 'profile_pending' } }),
+  });
+});
+
 test('目录删除保留选择草稿并显示失效；provider 编辑时禁止选择与图片测试', async () => {
   await withPanel(async ({ els, panel, doc }) => {
     choose(els.model, pair('p2', 'same'));

@@ -232,6 +232,7 @@ impl Worker {
             secret: self.secret.clone()?,
             api_base: self.cfg.qq.api_base.clone(),
             token_url: self.cfg.qq.token_url.clone(),
+            permit: Some(self.owner_permit.clone()?),
         })
     }
 
@@ -700,6 +701,7 @@ impl Worker {
         let ttl = self.cfg.llm.post_bot_judge_secs();
         let group = group.to_string();
         let msg_id = msg_id.to_string();
+        let sender = job.sender.clone();
         tokio::spawn(async move {
             let settle =
                 |book: &mut participation::ParticipationBook, now: u64| -> Option<InflightDrain> {
@@ -716,6 +718,9 @@ impl Worker {
                 );
             }
             let Some(text) = super::super::llm::run(job).await else {
+                if !sender.is_current() {
+                    return;
+                }
                 let now = super::now_secs();
                 let event = {
                     let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -740,6 +745,9 @@ impl Worker {
                 }
                 return;
             };
+            if !sender.is_current() {
+                return;
+            }
             if let Some((map, openid, reserved_at)) = budget {
                 let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 map.entry(openid).or_default().commit(reserved_at);
@@ -968,7 +976,10 @@ impl Worker {
                 None
             }
             Err(denied) => {
-                if matches!(chat, Chat::Group) && gate.admit_active(now, session).is_ok() {
+                if matches!(chat, Chat::Group)
+                    && self.control_allows(super::super::bot_control::Path::Active, now)
+                    && gate.admit_active(now, session).is_ok()
+                {
                     tracing::info!("QQ 群被动回复已用尽（{denied:?}），改发主动消息");
                     Some(Reply::Active)
                 } else {
@@ -1027,7 +1038,7 @@ impl Worker {
         scope: super::super::llm::memory::Scope,
         query: &str,
     ) -> super::super::stickers::Catalog {
-        if self.cfg.llm.stickers {
+        if self.cfg.llm.stickers && super::super::bot_profile::resources_allowed(&self.store) {
             let local_id = match scope {
                 super::super::llm::memory::Scope::Group(id) => Some(id),
                 super::super::llm::memory::Scope::Direct => None,
@@ -1047,9 +1058,15 @@ impl Worker {
         now: u64,
     ) {
         Self::note_attachment(attachment);
-        if !self.cfg.llm.direct {
+        if !self.control_baseline
+            || !self.cfg.llm.direct
+            || !self.control_allows(super::super::bot_control::Path::Direct, now)
+        {
             return;
         }
+        let Some(direct_binding) = self.direct_binding.clone() else {
+            return;
+        };
         if !super::super::llm::ready(&self.cfg.llm, &self.llm_providers) {
             return;
         }
@@ -1099,7 +1116,7 @@ impl Worker {
             seq: msg_seq,
         });
         let job = super::super::llm::Job {
-            sender,
+            sender: sender.assistant(),
             http: self.llm_http.clone(),
             plan,
             deadline: self.reply_deadline(Chat::C2c, openid, &reply),
@@ -1108,6 +1125,7 @@ impl Worker {
             store: Arc::clone(&self.store),
             memory: Arc::clone(&self.llm_memory),
             lease,
+            direct_binding: Some(direct_binding),
             scope,
             openid: openid.to_string(),
             reply,
@@ -1136,7 +1154,7 @@ impl Worker {
             now,
             force_followup: false,
         };
-        tokio::spawn(super::super::llm::run(job));
+        self.direct_task = Some(tokio::spawn(super::super::llm::run(job)).abort_handle());
     }
 
     /// A message in a group whose owner widened the message range.
@@ -1252,7 +1270,7 @@ impl Worker {
                 at: false,
                 // The same message already arrived as an `@` and was answered
                 // there; answering twice is the one duplicate people notice.
-                answered: memory.was_asked(scope, msg_id),
+                answered: memory.was_asked_at(scope, msg_id, now),
                 replied_to_bot: quoted.as_ref().is_some_and(|quote| quote.ours),
             };
             let decided = super::super::routing::group(&content, heard, &self.cfg.llm.aliases);
@@ -1577,6 +1595,12 @@ impl Worker {
         now: u64,
     ) -> Result<(), super::pipeline::Reason> {
         use super::pipeline::Reason;
+        if !self.control_baseline {
+            return Err(Reason::NotReady);
+        }
+        if !self.control_allows(super::super::bot_control::Path::Talk, now) {
+            return Err(Reason::Budget);
+        }
         let cfg = &self.cfg.llm.decide;
         if !cfg.enabled {
             return Err(Reason::JudgeOff);
@@ -1811,6 +1835,9 @@ impl Worker {
         let author = author.map(str::to_string);
         let attachment = attachment.cloned();
         let ttl = self.cfg.llm.post_bot_judge_secs();
+        let Some(permit) = self.owner_permit.as_ref().map(authority::Permit::assistant) else {
+            return;
+        };
         tokio::spawn(async move {
             let finish = |book: &mut participation::ParticipationBook,
                           outcome: participation::DecisionOutcome,
@@ -1833,7 +1860,14 @@ impl Worker {
                     false,
                 );
             };
-            match judge.ask(&situation).await {
+            if !permit.is_current() {
+                return;
+            }
+            let verdict = judge.ask(&situation).await;
+            if !permit.is_current() {
+                return;
+            }
+            match verdict {
                 Ok(verdict) if verdict.speak => {
                     tracing::info!(
                         probability = verdict.probability,
@@ -1994,6 +2028,17 @@ impl Worker {
     /// commit only on real send inside [`Self::spawn_reply`].
     fn shared_tail(&mut self, asked: Asked<'_>, trigger: super::super::llm::Trigger, now: u64) {
         use super::pipeline::{BudgetBucket, DoorPolicy, Reason};
+        if !self.control_baseline {
+            return;
+        }
+        let control_path = if trigger.unasked() {
+            super::super::bot_control::Path::Talk
+        } else {
+            super::super::bot_control::Path::Passive
+        };
+        if !self.control_allows(control_path, now) {
+            return;
+        }
         let Asked {
             openid,
             msg_id,
@@ -2015,7 +2060,7 @@ impl Worker {
             DecisionNote::planned(trigger),
             participation::DecisionOutcome::Pending,
         );
-        if super::super::llm::memory::lock(&self.llm_memory).was_asked(scope, msg_id) {
+        if super::super::llm::memory::lock(&self.llm_memory).was_asked_at(scope, msg_id, now) {
             self.drop_decision(openid, now, msg_id, Reason::AlreadyAsked.id());
             log_reason(Reason::AlreadyAsked, "这条消息已经回答过，不再重复");
             return;
@@ -2106,9 +2151,9 @@ impl Worker {
             return;
         };
         // H1: mark before spawn so a twin event cannot double-answer.
-        super::super::llm::memory::lock(&self.llm_memory).note_asked(scope, msg_id);
+        super::super::llm::memory::lock(&self.llm_memory).note_asked_at(scope, msg_id, now);
         let job = super::super::llm::Job {
-            sender,
+            sender: sender.assistant(),
             http: self.llm_http.clone(),
             plan,
             deadline: self.reply_deadline(Chat::Group, openid, &reply),
@@ -2117,6 +2162,7 @@ impl Worker {
             store: Arc::clone(&self.store),
             memory: Arc::clone(&self.llm_memory),
             lease,
+            direct_binding: None,
             scope,
             openid: openid.to_string(),
             reply,
