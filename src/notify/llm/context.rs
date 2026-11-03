@@ -125,7 +125,8 @@ impl Manifest {
 /// The panel's name for a section key: the same 【…】 heading the model reads.
 pub(crate) fn section_label(key: &str) -> &'static str {
     match key {
-        "snapshot" => "节目摘要",
+        "snapshot" => "直播摘要",
+        "aliases" => "群里叫法",
         "transcript" => "群聊记录",
         "pins" => "置顶",
         "recall" => "你记得的",

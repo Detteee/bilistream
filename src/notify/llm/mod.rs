@@ -618,6 +618,9 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     );
     let meme_lines = meme::render_inject_lines(&meme_hits.hits);
     let snapshot = snapshot().await;
+    // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
+    let aliases_body =
+        prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
     let speaker = match (scope, job.speaker.as_deref()) {
         (memory::Scope::Group(_), Some(openid)) => {
             Some(room::Speaker::Member(room::member_label(Some(openid))))
@@ -626,6 +629,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     };
     let context = prompt::Context {
         snapshot: snapshot.as_deref(),
+        aliases: aliases_body.as_deref(),
         pins: &job.pins,
         recalled: &recalled,
         member: member.as_deref(),

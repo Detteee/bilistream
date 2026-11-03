@@ -71,10 +71,11 @@ impl Miss {
 /// What the notice already says. Passed as data, never as instructions.
 pub(crate) struct Brief<'a> {
     pub name: &'a str,
-    /// What the groups actually call this channel, when the roster knows.
-    /// The official title is a label the notice already carries; the point of
-    /// the caption is to sound like someone in the room.
-    pub alias: Option<&'a str>,
+    /// Configured group nicknames from channels.json (may be empty).
+    /// Caption must NOT sole-source display nick from aliases[0]; present the
+    /// candidates and let the model pick a natural one, with full name for
+    /// intro/disambiguation.
+    pub aliases: &'a [String],
     pub title: Option<&'a str>,
     /// Platforms live right now, in the order the watch list saw them.
     pub platforms: &'a [String],
@@ -142,8 +143,11 @@ pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
     if !name.is_empty() {
         parts.push(name);
     }
-    if let Some(alias) = brief.alias.map(str::trim).filter(|a| !a.is_empty()) {
-        parts.push(alias);
+    for alias in brief.aliases {
+        let alias = alias.trim();
+        if !alias.is_empty() {
+            parts.push(alias);
+        }
     }
     let title_owned: Option<String> = brief
         .title
@@ -176,8 +180,20 @@ pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
 fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
     let mut out = String::from("这条开播通知已经发出去了。下面只是通知的内容，不要照抄：\n");
     out.push_str(&format!("主播：{}", brief.name.trim()));
-    if let Some(alias) = brief.alias.map(str::trim).filter(|a| !a.is_empty()) {
-        out.push_str(&format!("（群里叫他「{alias}」，你那句话里就这么叫）"));
+    let nicks: Vec<&str> = brief
+        .aliases
+        .iter()
+        .map(|a| a.trim())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if !nicks.is_empty() {
+        // C-D4: do not treat aliases[0] as the only natural nick. Candidates
+        // only; full name stays for intro/disambiguation. No invented nicks.
+        out.push_str(&format!(
+            "\n群里常叫（已配置候选）：{}。从这些候选里选自然叫法，不要只默认第一个；正式介绍或消歧用全称「{}」；不要发明名册外的外号。",
+            nicks.join("、"),
+            brief.name.trim()
+        ));
     }
     if let Some(title) = brief.title.map(str::trim).filter(|t| !t.is_empty()) {
         // The bracket is there to show where the title ends; the remark is
@@ -263,9 +279,10 @@ mod tests {
     fn caption_query_uses_name_alias_and_title_tokens() {
         let platforms: Vec<String> = vec![];
         let recent: Vec<String> = vec![];
+        let aliases = vec!["すみれ".to_string()];
         let brief = Brief {
             name: "花芽すみれ",
-            alias: Some("すみれ"),
+            aliases: &aliases,
             title: Some("【スト６】なにか"),
             platforms: &platforms,
             recent: &recent,
@@ -280,7 +297,7 @@ mod tests {
         assert!(!q.contains('【'), "{q}");
         let bare = Brief {
             name: "  ",
-            alias: None,
+            aliases: &[],
             title: None,
             platforms: &[],
             recent: &[],
@@ -298,9 +315,10 @@ mod tests {
             "昨天 《第一次歌回》".to_string(),
             "3 天前 《杂谈》".to_string(),
         ];
+        let aliases = vec!["小A子".to_string()];
         let brief = Brief {
             name: "小A",
-            alias: Some("小A子"),
+            aliases: &aliases,
             title: Some("周末歌回"),
             platforms: &platforms,
             recent: &recent,
@@ -310,7 +328,9 @@ mod tests {
         };
         let text = ask(&brief, true);
         assert!(text.contains("主播：小A"), "{text}");
-        assert!(text.contains("群里叫他「小A子」"), "{text}");
+        assert!(text.contains("群里常叫（已配置候选）：小A子"), "{text}");
+        assert!(text.contains("不要只默认第一个"), "{text}");
+        assert!(!text.contains("你那句话里就这么叫"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
         assert!(
             text.contains("标题（只用来判断，不要引用里面的字）"),
@@ -334,7 +354,7 @@ mod tests {
         // Nothing to say about an unknown channel: no empty heading either.
         let bare = Brief {
             name: "小B",
-            alias: None,
+            aliases: &[],
             title: None,
             platforms: &[],
             recent: &[],
@@ -348,6 +368,32 @@ mod tests {
         assert!(!bare_text.contains("封面"));
         // The caption does not search, so the prompt must not send it looking.
         assert!(!bare_text.contains("查一次"), "{bare_text}");
+    }
+
+    #[test]
+    fn caption_ask_lists_alias_candidates_not_sole_first() {
+        // C-D4: aliases[0] must not be the only natural nick forced on the line.
+        let aliases = vec![
+            "译名优先".to_string(),
+            "口语昵称".to_string(),
+            "かみと".to_string(),
+        ];
+        let brief = Brief {
+            name: "紡木こかげ",
+            aliases: &aliases,
+            title: Some("雑談"),
+            platforms: &[],
+            recent: &[],
+            collabs: None,
+            start: None,
+            cover: None,
+        };
+        let text = ask(&brief, false);
+        assert!(text.contains("群里常叫（已配置候选）：译名优先、口语昵称、かみと"), "{text}");
+        assert!(text.contains("不要只默认第一个"), "{text}");
+        assert!(text.contains("正式介绍或消歧用全称「紡木こかげ」"), "{text}");
+        assert!(!text.contains("你那句话里就这么叫"), "{text}");
+        assert!(!text.contains("群里叫他「译名优先」"), "{text}");
     }
 
     #[test]

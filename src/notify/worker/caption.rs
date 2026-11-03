@@ -45,9 +45,9 @@ pub(super) struct Caption {
     /// The lookup tool, when the panel has search on: one lookup is allowed
     /// when the model does not know the channel, and it shares the deadline.
     search: Option<std::sync::Arc<Search>>,
-    /// What the group roster calls this channel; the notice already carries
-    /// the official name, so this is the caption's own way to say it.
-    alias: Option<String>,
+    /// Configured group nicknames from channels.json. Caption must not
+    /// sole-source display nick from aliases[0]; the ask lists candidates.
+    aliases: Vec<String>,
     /// The YouTube channel id (`UC…`) Holodex is asked about. A display name
     /// there is a 404, which is how this enrichment was silently dead once.
     youtube: Option<String>,
@@ -82,7 +82,7 @@ impl Caption {
         let collabs = (!collabs.is_empty()).then(|| collabs.join("、"));
         let brief = Brief {
             name: &self.live.name,
-            alias: self.alias.as_deref(),
+            aliases: &self.aliases,
             title: self.live.title.as_deref(),
             platforms: &self.live.platforms,
             recent: &recent,
@@ -316,13 +316,20 @@ impl super::Worker {
             )
         });
         let roster = roster_entry(&self.store, &live.name);
-        let alias = roster.as_ref().and_then(|channel| {
-            channel
-                .aliases
-                .iter()
-                .map(|alias| alias.trim().to_string())
-                .find(|alias| !alias.is_empty())
-        });
+        // C-D4: keep every configured alias as a candidate; do not collapse to
+        // aliases[0] as the sole natural nick for the caption line.
+        let aliases = roster
+            .as_ref()
+            .map(|channel| {
+                let mut seen = std::collections::HashSet::new();
+                channel
+                    .aliases
+                    .iter()
+                    .map(|alias| alias.trim().to_string())
+                    .filter(|alias| !alias.is_empty() && seen.insert(alias.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         // Holodex needs the channel id, never the display name: this install
         // keeps the pairing only in the roster.
         let youtube = roster
@@ -341,7 +348,7 @@ impl super::Worker {
             routes,
             cover,
             search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
-            alias,
+            aliases,
             youtube,
             live,
             episode,
