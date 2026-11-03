@@ -420,6 +420,12 @@ test('font library controller wires FontLibrary v2 routes', async () => {
   assert.match(src, /setButtonLoading\(button, null, true\)/, 'loading uses (button, icon, on)');
   assert.match(src, /emoji: emojiChecked\(lib\)/, 'selection sends independent emoji flag');
   assert.match(src, /expected_revision/, 'CAS revision on mutations');
+  assert.match(src, /preview\.className = 'btn-secondary compact-btn'/,
+    '预览 is a secondary button, not ghost text');
+  assert.match(src, /rename\.className = 'btn-secondary compact-btn'/,
+    '改名 is a secondary button, not ghost text');
+  assert.match(src, /btn-danger compact-btn/,
+    '删除 uses danger chrome so it does not look like a label');
 });
 
 test('watch and font lists fill columns from the panel width, not the viewport', async () => {

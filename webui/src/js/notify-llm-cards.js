@@ -1403,7 +1403,9 @@ function personaRow(doc, row, disabled) {
     if (!spec || !listener) continue;
     const button = doc.createElement('button');
     button.type = 'button';
-    button.className = `btn-ghost compact-btn ${spec.className}`;
+    button.className = action === 'delete'
+      ? `btn-danger compact-btn ${spec.className}`
+      : `btn-secondary compact-btn ${spec.className}`;
     button.textContent = spec.label;
     button.disabled = disabled || (action === 'default' && row.isDefault === true);
     button.addEventListener('click', listener);

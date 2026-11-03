@@ -207,6 +207,10 @@ test('内置卡渲染：第一张、内置标签、出厂/已覆盖与三个动�
     findByClass(builtinRow, 'notify-llm-persona-actions')[0].children.map(button => button.textContent),
     ['编辑', '另存为'],
   );
+  assert.ok(
+    findByClass(builtinRow, 'notify-llm-persona-edit')[0].className.includes('btn-secondary'),
+    '人格卡 actions use secondary chrome, not ghost text',
+  );
 
   // 默认下拉：空 default_id 与 "builtin" 在界面上是一件事。
   assert.equal(els.personaDefault.value, 'builtin');

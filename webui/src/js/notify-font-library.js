@@ -228,21 +228,23 @@ export function createFontLibraryController(opts) {
 
     const preview = document.createElement('button');
     preview.type = 'button';
-    preview.className = 'btn-ghost compact-btn';
+    preview.className = 'btn-secondary compact-btn';
     preview.textContent = '预览';
     preview.disabled = isBusy() || entry.install_state !== 'installed';
     preview.addEventListener('click', () => previewFont(entry.id));
 
     const rename = document.createElement('button');
     rename.type = 'button';
-    rename.className = 'btn-ghost compact-btn';
+    rename.className = 'btn-secondary compact-btn';
     rename.textContent = '改名';
     rename.disabled = isBusy();
     rename.addEventListener('click', () => startRename(li, entry));
 
     const more = document.createElement('button');
     more.type = 'button';
-    more.className = 'btn-ghost compact-btn';
+    more.className = entry.install_state === 'installed'
+      ? 'btn-danger compact-btn'
+      : 'btn-secondary compact-btn';
     more.textContent = entry.install_state === 'failed' || entry.install_state === 'missing'
       ? '重试安装'
       : entry.install_state === 'not_installed'

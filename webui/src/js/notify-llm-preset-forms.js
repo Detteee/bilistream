@@ -49,7 +49,7 @@ export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notif
           desc.textContent = entry.description || '';
           const button = doc.createElement('button');
           button.type = 'button';
-          button.className = 'btn-ghost compact-btn';
+          button.className = 'btn-secondary compact-btn';
           button.textContent = '预览';
           button.disabled = state.busy;
           button.addEventListener('click', () => previewPreset(entry.name));
