@@ -1887,12 +1887,237 @@ pub(crate) async fn import_llm_pack(
             let status = match &error {
                 crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
                 crate::notify::llm::packs::Error::BadPath
-                | crate::notify::llm::packs::Error::BadManifest(_) => StatusCode::BAD_REQUEST,
+                | crate::notify::llm::packs::Error::BadManifest(_)
+                | crate::notify::llm::packs::Error::Conflict(_) => StatusCode::BAD_REQUEST,
+                crate::notify::llm::packs::Error::Network(_) => StatusCode::BAD_GATEWAY,
                 crate::notify::llm::packs::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
             reply(
                 status,
                 Some(json!({"code": error.code(), "field": "packs"})),
+                error.to_string(),
+            )
+        }
+    }
+}
+
+
+/// `GET /api/notify/llm/packs/community` — public OperatorDocs index (null today).
+pub(crate) async fn community_llm_packs() -> Response {
+    reply(
+        StatusCode::OK,
+        Some(crate::notify::llm::packs::community_index_view()),
+        "",
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InstallPackBody {
+    /// HTTPS ZIP URL (mutually exclusive with raw body zip).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Base64 ZIP bytes when the panel cannot POST raw binary.
+    #[serde(default)]
+    pub zip_base64: Option<String>,
+    /// Owner-confirmed overwrite of an existing pack id. Default false → suffix.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// `POST /api/notify/llm/packs/install` — disk+manifest only; does not FTS-import.
+pub(crate) async fn install_llm_pack(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<InstallPackBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let result = match (body.url.as_deref(), body.zip_base64.as_deref()) {
+        (Some(url), None) if !url.trim().is_empty() => {
+            crate::notify::llm::packs::install_url(&store, url.trim(), body.overwrite).await
+        }
+        (None, Some(b64)) if !b64.trim().is_empty() => {
+            use base64::Engine;
+            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                Ok(bytes) => crate::notify::llm::packs::install_zip(&store, &bytes, body.overwrite),
+                Err(_) => Err(crate::notify::llm::packs::Error::BadManifest(
+                    "ZIP Base64 无效".into(),
+                )),
+            }
+        }
+        _ => Err(crate::notify::llm::packs::Error::BadPath),
+    };
+    match result {
+        Ok(summary) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "installed": summary.id,
+                "pack": crate::notify::llm::packs::pack_json(&summary),
+                "packs": crate::notify::llm::packs::list_view(&store),
+                "enabled": false,
+                "note_zh": "已安装到本机 · 可编辑 · 尚未导入到知识库",
+            })),
+            "",
+        ),
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
+                crate::notify::llm::packs::Error::BadPath
+                | crate::notify::llm::packs::Error::BadManifest(_)
+                | crate::notify::llm::packs::Error::Conflict(_) => StatusCode::BAD_REQUEST,
+                crate::notify::llm::packs::Error::Network(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::packs::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            reply(
+                status,
+                Some(json!({"code": error.code(), "field": "packs"})),
+                error.to_string(),
+            )
+        }
+    }
+}
+
+/// `GET /api/notify/llm/personas/presets` — ChatLuna public preset index.
+pub(crate) async fn list_persona_presets() -> Response {
+    let (entries, meta) = crate::notify::llm::persona_presets::presets_index_view().await;
+    reply(
+        StatusCode::OK,
+        Some(json!({
+            "presets": entries.iter().map(crate::notify::llm::persona_presets::preset_entry_json).collect::<Vec<_>>(),
+            "meta": meta,
+        })),
+        "",
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PresetPreviewBody {
+    /// Index `name` key (preferred).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Direct raw HTTPS URL to YAML/JSON preset.
+    #[serde(default)]
+    pub raw_url: Option<String>,
+}
+
+/// `POST /api/notify/llm/personas/presets/preview` — convert with conversion_report.
+pub(crate) async fn preview_persona_preset(Json(body): Json<PresetPreviewBody>) -> Response {
+    let result = match (body.name.as_deref(), body.raw_url.as_deref()) {
+        (Some(name), _) if !name.trim().is_empty() => {
+            crate::notify::llm::persona_presets::preview_from_index_name(name.trim()).await
+        }
+        (_, Some(url)) if !url.trim().is_empty() => {
+            crate::notify::llm::persona_presets::preview_raw_url(url.trim(), None).await
+        }
+        _ => Err(crate::notify::llm::persona_presets::Error::Invalid(
+            "请选择预设或提供 raw 地址".into(),
+        )),
+    };
+    match result {
+        Ok(converted) => reply(
+            StatusCode::OK,
+            Some(crate::notify::llm::persona_presets::converted_json(&converted)),
+            "",
+        ),
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            reply(
+                status,
+                Some(json!({"code": error.code(), "field": "personas.presets"})),
+                error.to_string(),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PresetInstallBody {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub raw_url: Option<String>,
+}
+
+/// `POST /api/notify/llm/personas/presets/install` — new editable card; no default_id change.
+pub(crate) async fn install_persona_preset(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<PresetInstallBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    let converted = match (body.name.as_deref(), body.raw_url.as_deref()) {
+        (Some(name), _) if !name.trim().is_empty() => {
+            crate::notify::llm::persona_presets::preview_from_index_name(name.trim()).await
+        }
+        (_, Some(url)) if !url.trim().is_empty() => {
+            crate::notify::llm::persona_presets::preview_raw_url(url.trim(), None).await
+        }
+        _ => Err(crate::notify::llm::persona_presets::Error::Invalid(
+            "请选择预设或提供 raw 地址".into(),
+        )),
+    };
+    let converted = match converted {
+        Ok(c) => c,
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            return reply(
+                status,
+                Some(json!({"code": error.code(), "field": "personas.presets"})),
+                error.to_string(),
+            );
+        }
+    };
+    match crate::notify::llm::persona_presets::install_converted(&store, &converted) {
+        Ok((card, _, _)) => reply(
+            StatusCode::OK,
+            Some(json!({
+                "installed": {
+                    "id": card.id,
+                    "name": card.name,
+                    "content": card.content,
+                    "updated_at": card.updated_at,
+                },
+                "conversion_report": converted.conversion_report,
+                "personas": personas_view(&store),
+                "default_unchanged": true,
+                "enabled": false,
+                "note_zh": "已安装为可编辑卡 · 尚未设为默认",
+            })),
+            "",
+        ),
+        Err(error) => {
+            let status = match &error {
+                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
+                crate::notify::llm::persona_presets::Error::DeadRaw(_)
+                | crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
+                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
+            };
+            reply(
+                status,
+                Some(json!({"code": error.code(), "field": "personas.presets"})),
                 error.to_string(),
             )
         }

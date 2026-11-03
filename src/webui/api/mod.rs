@@ -61,10 +61,11 @@ pub use config::*;
 pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::llm_api::{
-    bulk_llm_meme, create_llm_meme, delete_llm_knowledge, delete_llm_member, delete_llm_meme,
-    delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack, list_llm_knowledge,
-    list_llm_meme, list_llm_packs, list_llm_provider_models, test_llm_decide, test_llm_search,
-    unmute_llm_group, update_llm_decide, update_llm_meme, update_llm_personas,
+    bulk_llm_meme, community_llm_packs, create_llm_meme, delete_llm_knowledge, delete_llm_member,
+    delete_llm_meme, delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack,
+    install_llm_pack, install_persona_preset, list_llm_knowledge, list_llm_meme, list_llm_packs,
+    list_llm_provider_models, list_persona_presets, preview_persona_preset, test_llm_decide,
+    test_llm_search, unmute_llm_group, update_llm_decide, update_llm_meme, update_llm_personas,
     update_llm_providers, update_llm_search, update_llm_sticker_tags, upload_llm_knowledge,
     upload_llm_sticker,
 };

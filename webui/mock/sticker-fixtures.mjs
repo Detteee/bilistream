@@ -71,7 +71,10 @@ export function createStickerFixture(now) {
       if(!item)return failure('图片不存在',404);item.tags=body.tags || [];return ok({sticker:item});
     }
     if(path===`${PREFIX}/rules`&&method==='PUT') {gallery.rules=JSON.parse(JSON.stringify(body));return ok(view());}
-    if(path===`${PREFIX}/community`&&method==='GET')return ok({packs:[{id:'community-reactions',name:'社区反应包',description:'按情绪分类的社区表情。',maintainer:'示例作者',license:'MIT',verified:true,tags:['日常','happy'],previews:[`${PREFIX}/${gallery.items[0]?.file}`],source:{type:'github',repo:'example/reactions',ref:'main',subpath:'.'}}]});
+    if(path===`${PREFIX}/community`&&method==='GET')return ok({
+      packs:[{id:'community-reactions',name:'社区反应包',description:'按情绪分类的社区表情。',maintainer:'示例作者',license:'MIT',verified:true,tags:['日常','happy'],previews:[`${PREFIX}/${gallery.items[0]?.file}`],source:{type:'github',repo:'example/reactions',ref:'main',subpath:'.'}}],
+      meta:{sources:[{id:'astrbot-community',label:'AstrBot 表情包社区索引',url_host:'raw.githubusercontent.com',pack_count:1,refreshed_at:'2026-11-03T04:22:43Z',ok:true}],total:1},
+    });
     if(path===`${PREFIX}/install`&&method==='POST')return installed(body.community_id || 'from-github',body.community_id?'社区反应包':'GitHub 收藏',body.source || {type:'github',repo:'example/reactions',ref:'main',subpath:'.'});
     if(path===`${PREFIX}/import`&&method==='POST') {
       try {

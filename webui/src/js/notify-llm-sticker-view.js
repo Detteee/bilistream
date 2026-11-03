@@ -8,14 +8,14 @@ export const STICKER_IDS = Object.fromEntries([
   'pack-new','pack-edit','pack-delete','pack-export','pack-editor','pack-id','pack-name','pack-enabled','pack-save','pack-cancel',
   'category-new','category-edit','category-delete','category-editor','category-name','category-description','category-save','category-cancel',
   'upload-name','upload-tags','upload-file','upload','select-page','selected-count','target-pack','target-category','move','delete',
-  'page-prev','page-next','page-label','community-refresh','community-search','community-list','github-repo','github-ref','github-subpath','github-install','import-file','import',
+  'page-prev','page-next','page-label','community-health','community-refresh','community-search','community-list','github-repo','github-ref','github-subpath','github-install','import-file','import',
   'rule-scope','rule-inherit-row','rule-inherit','rule-packs','rule-save','rule-reset','rule-dirty','rule-summary','error','result',
 ].map(key => [key, `notify-sticker-${key}`]));
 
 const order = raw => [...new Set((Array.isArray(raw) ? raw : []).filter(id => typeof id === 'string' && id.trim()).map(id => id.trim()))];
 export function stickerUiState(state) {
   state.stickersUI ??= { tab:'library',pack:'',category:'*',filter:'',page:0,selected:new Set(),targetPack:'',targetCategory:'',
-    packDraft:null,categoryDraft:null,rulesDraft:null,ruleScope:'default',community:[],communityLoaded:false,communityQuery:'' };
+    packDraft:null,categoryDraft:null,rulesDraft:null,ruleScope:'default',community:[],communityMeta:null,communityLoaded:false,communityQuery:'' };
   return state.stickersUI;
 }
 export function normalizeStickerRules(raw = {}) {

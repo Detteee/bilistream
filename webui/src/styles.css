@@ -2931,6 +2931,13 @@ html:not(.app-ready) #main-page {
   font-size: var(--fs-sm);
 }
 
+.notify-settings .notify-llm-preset-preview-body {
+  white-space: pre-wrap;
+  max-height: 16rem;
+  overflow: auto;
+  margin: 0;
+}
+
 .notify-settings .notify-dirty {
   margin: 0;
   color: var(--warn);

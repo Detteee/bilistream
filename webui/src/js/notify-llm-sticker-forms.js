@@ -3,6 +3,7 @@ import { parseStickerTags, stickerTagsProblem } from './notify-llm-view.js';
 import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, STICKER_ARCHIVE_BYTES, stickerUiState,
   stickerPackPath, stickerCategoryPath, stickerUploadTo, stickerBrowseItems, stickerRuleSelection,
   stickerRuleChange, stickerRuleMove, normalizeStickerRules, stickerGithubSource, stickerImageProblem } from './notify-llm-sticker-view.js';
+import { indexHealthLine } from './notify-llm-resource.js';
 
 export function bindStickerManager({doc,state,getView,render,setBusy,reload,notify}) {
   const ui=stickerUiState(state);
@@ -51,8 +52,29 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   function installed(response) {
     ui.pack=resultData(response)?.installed || ui.pack;ui.category='*';ui.page=0;ui.selected.clear();ui.tab='library';
   }
-  function loadCommunity() {
-    return run(async()=>{const response=await getJson(`${STICKER_PATH}/community`);ui.community=resultData(response)?.packs || [];ui.communityLoaded=true;},'资源广场已刷新。');
+  async function loadCommunity() {
+    if(!ready())return;
+    clearError();setBusy(true);render();
+    try {
+      const response=await getJson(`${STICKER_PATH}/community`);
+      const data=resultData(response) || {};
+      ui.community=Array.isArray(data.packs) ? data.packs : [];
+      ui.communityMeta=data.meta || null;
+      ui.communityLoaded=true;
+      setBusy(false);await reload();render();
+      const line=indexHealthLine(ui.communityMeta);
+      const failed=ui.communityMeta?.sources?.[0]?.ok === false;
+      if(elements().result)elements().result.textContent=line;
+      notify?.(line, failed ? 'error' : 'success');
+    } catch(error) {
+      ui.community=[];
+      ui.communityMeta={sources:[{label:'AstrBot 表情包社区索引',ok:false,error_zh:message(error)}],total:0};
+      ui.communityLoaded=true;
+      setBusy(false);render();
+      const line=indexHealthLine(ui.communityMeta);
+      if(elements().result)elements().result.textContent=line;
+      notify?.(line,'error');
+    }
   }
   const rules=()=>ui.rulesDraft || gallery().rules;
   function ruleToggle(id,checked) {
@@ -105,6 +127,11 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
       return run(()=>putJson(`${STICKER_PATH}/tags`,{id:item.id,tags}),'图片标签已保存。');
     },
     stickerInstallCommunity:id=>run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{community_id:id})),'安装完成，在「使用规则」选择聊天使用的包。'),
+    stickerEditInstalled:id=>{
+      if(!ready() || !closeDrafts())return;
+      ui.pack=id;ui.tab='library';ui.category='*';ui.page=0;ui.selected.clear();
+      editPack(true);
+    },
   };
   function wire() {
     const els=elements();if(!els.library)return;

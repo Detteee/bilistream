@@ -252,10 +252,17 @@ pub(crate) async fn rules(
     .await
 }
 pub(crate) async fn community() -> Response {
-    match stickers::community_index().await {
-        Ok(packs) => reply(StatusCode::OK, Some(json!({"packs":packs})), ""),
-        Err(error) => error_reply(error),
-    }
+    // Always 200 with meta so the plaza health bar can show N / source / refresh
+    // or a Chinese failure — never a silent "loaded 0 packs" success.
+    let view = stickers::community_index_view().await;
+    reply(
+        StatusCode::OK,
+        Some(json!({
+            "packs": view.packs,
+            "meta": view.meta,
+        })),
+        "",
+    )
 }
 #[derive(Deserialize)]
 pub(crate) struct InstallBody {

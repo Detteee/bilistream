@@ -1,5 +1,6 @@
 import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBrowseItems,
   stickerRuleSelection, normalizeStickerRules, filterStickerCommunity } from './notify-llm-sticker-view.js';
+import { indexHealthLine } from './notify-llm-resource.js';
 
 export function renderStickerManager(doc,state,current,handlers,disabled = false) {
   const els=Object.fromEntries(Object.entries(STICKER_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
@@ -93,13 +94,16 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   const dirty=ui.rulesDraft!==null && JSON.stringify(ui.rulesDraft)!==JSON.stringify(gallery.rules);
   els['rule-dirty'].hidden=!dirty;els['rule-save'].disabled=disabled || !dirty;els['rule-reset'].disabled=disabled || !dirty;
 
-  els['community-list'].replaceChildren(...filterStickerCommunity(ui.community,ui.communityQuery).map(pack=>{
+  if(els['community-health']) els['community-health'].textContent = ui.communityLoaded ? indexHealthLine(ui.communityMeta) : '';
+  const indexFailed = ui.communityLoaded && ui.communityMeta?.sources?.[0]?.ok === false;
+  els['community-list'].replaceChildren(...(indexFailed ? [] : filterStickerCommunity(ui.community,ui.communityQuery)).map(pack=>{
     const card=node('article','','notify-sticker-community-card');
     if(pack.previews?.[0]){const preview=node('img');preview.src=pack.previews[0];preview.alt=pack.name;preview.loading='lazy';preview.referrerPolicy='no-referrer';preview.addEventListener('error',()=>preview.hidden=true,{once:true});card.append(preview);}
     const text=node('div');text.append(node('strong',pack.name),node('p',pack.description,'settings-help-text'),node('small',[pack.maintainer,pack.license,pack.verified?'索引已审核':'社区投稿'].filter(Boolean).join(' · '),'settings-help-text'));
     const installed=gallery.packs.some(held=>held.id===pack.id), install=button(installed?'已安装':'安装',()=>handlers.stickerInstallCommunity(pack.id));install.disabled=disabled || installed;
+    if(installed) text.append(button('编辑',()=>handlers.stickerEditInstalled?.(pack.id)));
     text.append(install);card.append(text);return card;
   }));
   if(!ui.communityLoaded)els['community-list'].append(node('p','打开资源广场后加载社区表情包。','settings-help-text'));
-  else if(!els['community-list'].children.length)els['community-list'].append(node('p','没有匹配的表情包。','settings-help-text'));
+  else if(!indexFailed && !els['community-list'].children.length)els['community-list'].append(node('p','没有匹配的表情包。','settings-help-text'));
 }

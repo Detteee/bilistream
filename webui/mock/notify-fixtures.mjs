@@ -130,7 +130,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       : { reply: document.kind === 'glossary' ? cfg.tools?.meme_glossary_enabled === false ? 'off' : 'search' : preferred ? selected ? 'always' : 'off' : 'search', caption: (cfg.caption_prefer_docs || []).includes(document.id) || Boolean(pack && (cfg.caption_prefer_packs || []).includes(pack)) };
     return { ...meta, bytes: Buffer.byteLength(body), chunk_count: Math.ceil([...body].length / 800), scope_summary: document.scope?.local_ids ? `${document.scope.local_ids.length} 个群` : '全部助手群', usage };
   };
-  const llmPersonas = () => ({
+  const personas = {
     revision: 3,
     default_id: 'persona-1',
     builtin: { name: '内置卡：大肥鱼', content: '你是直播间群里的助手，说话短、接得住梗，不端着。' },
@@ -138,7 +138,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       { id: 'persona-1', name: '群友', content: '像群友一样接话，别像客服。', updated_at: now() - 3600 },
       { id: 'persona-2', name: '深夜电台', content: '语速慢一点，适合深夜。', updated_at: now() - 7200 },
     ],
-  });
+  };
+  const llmPersonas = () => JSON.parse(JSON.stringify(personas));
+  const knowledgePacks = [{ id: 'demo-pack', title: '示例知识包', files: [{ path: 'note.md', title: '说明', bytes: 12, uploadable: true }] }];
   const llmConfig = () => ({
     enabled: true,
     episodic: true,
@@ -173,6 +175,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     knowledge_sources: llmConfig().knowledge_sources ?? null,
     memes: memeEntries,
     stickers: stickerFixture.view(),
+    packs: { packs: knowledgePacks, errors: [] },
     selection: llmConfig().model,
     personas: llmPersonas(),
     search: { enabled: true, backend: 'tavily', endpoint: '', max_uses: 2, key_set: true },
@@ -308,6 +311,46 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
+      if (path === '/api/notify/llm/personas/presets' && method === 'GET') {
+        return [200, { success: true, data: {
+          presets: [{ name: '文文', description: '陪伴猫娘', type: 'main', tags: [], keywords: ['文文'], raw_path: 'https://example.com/wenwen.yml' }],
+          meta: { sources: [{ id: 'chatluna-presets', label: 'ChatLuna 公开预设', url_host: 'raw.githubusercontent.com', pack_count: 1, refreshed_at: '2026-11-03T04:22:43Z', ok: true }], total: 1 },
+        } }];
+      }
+      if (path === '/api/notify/llm/personas/presets/preview' && method === 'POST') {
+        return [200, { success: true, data: {
+          name: '文文', content: '【系统】\n你是文文，一位仿生猫娘女仆。\n\n【简介】\n陪伴猫娘',
+          conversion_report: [
+            { field: 'prompts.system', action: 'folded', note_zh: '系统设定 / 人设消息已写入正文' },
+            { field: 'world_lores', action: 'dropped', note_zh: 'world lore 不进人格卡，也不进知识库' },
+          ],
+          raw_url: 'https://example.com/wenwen.yml', source_name: '文文',
+        } }];
+      }
+      if (path === '/api/notify/llm/personas/presets/install' && method === 'POST') {
+        const card = { id: `persona-${personas.cards.length + 1}`, name: '文文', content: '【系统】\n你是文文，一位仿生猫娘女仆。', updated_at: now() };
+        personas.cards.push(card);
+        personas.revision += 1;
+        return [200, { success: true, data: {
+          installed: card, conversion_report: [{ field: 'prompts.system', action: 'folded', note_zh: '系统设定 / 人设消息已写入正文' }],
+          personas: llmPersonas(), default_unchanged: true, enabled: false,
+          note_zh: '已安装为可编辑卡 · 尚未设为默认',
+        } }];
+      }
+      if (path === '/api/notify/llm/packs/community' && method === 'GET') {
+        return [200, { success: true, data: {
+          packs: [],
+          meta: { sources: [{ id: 'operator-docs-public', label: '暂无公开索引', url_host: '', pack_count: 0, refreshed_at: '2026-11-03T04:22:43Z', ok: true }], total: 0, public_index: null, note_zh: '暂无公开索引 · 请用 ZIP 或 HTTPS 网址安装到本机' },
+        } }];
+      }
+      if (path === '/api/notify/llm/packs/install' && method === 'POST') {
+        const id = body.overwrite ? 'demo-pack' : knowledgePacks.some(pack => pack.id === 'demo-pack') ? 'demo-pack-2' : 'demo-pack';
+        if (!knowledgePacks.some(pack => pack.id === id)) knowledgePacks.push({ id, title: id, files: [{ path: 'note.md', title: '说明', bytes: 12, uploadable: true }] });
+        return [200, { success: true, data: {
+          installed: id, pack: { id, title: id }, packs: { packs: knowledgePacks, errors: [] }, enabled: false,
+          note_zh: '已安装到本机 · 可编辑 · 尚未导入到知识库',
+        } }];
+      }
       if (path === '/api/notify/llm/knowledge/documents' && method === 'POST') {
         if (!body.body?.trim()) return [400, { success: false, message: '文档不能是空的' }];
         const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };

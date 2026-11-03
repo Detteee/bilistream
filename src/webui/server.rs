@@ -240,9 +240,23 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/meme/bulk", post(api::bulk_llm_meme))
         .route("/notify/llm/packs", get(api::list_llm_packs))
         .route("/notify/llm/packs/import", post(api::import_llm_pack))
+        .route("/notify/llm/packs/install", post(api::install_llm_pack))
+        .route("/notify/llm/packs/community", get(api::community_llm_packs))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
         .route("/notify/llm/personas", put(api::update_llm_personas))
+        .route(
+            "/notify/llm/personas/presets",
+            get(api::list_persona_presets),
+        )
+        .route(
+            "/notify/llm/personas/presets/preview",
+            post(api::preview_persona_preset),
+        )
+        .route(
+            "/notify/llm/personas/presets/install",
+            post(api::install_persona_preset),
+        )
         .route("/notify/llm/unmute", put(api::unmute_llm_group))
         .route(
             "/notify/llm/stickers",

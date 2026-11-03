@@ -159,6 +159,8 @@ pub enum Error {
     BadManifest(String),
     MissingPack,
     BadPath,
+    Network(String),
+    Conflict(String),
 }
 
 impl std::fmt::Display for Error {
@@ -168,6 +170,8 @@ impl std::fmt::Display for Error {
             Self::BadManifest(msg) => write!(f, "manifest 无效：{msg}"),
             Self::MissingPack => write!(f, "没有这个知识包"),
             Self::BadPath => write!(f, "路径不合法"),
+            Self::Network(msg) => write!(f, "{msg}"),
+            Self::Conflict(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -179,6 +183,8 @@ impl Error {
             Self::BadManifest(_) => "packs_bad_manifest",
             Self::MissingPack => "packs_missing",
             Self::BadPath => "packs_bad_path",
+            Self::Network(_) => "packs_network",
+            Self::Conflict(_) => "packs_conflict",
         }
     }
 }
@@ -526,6 +532,233 @@ pub fn pack_json(pack: &PackSummary) -> serde_json::Value {
     })
 }
 
+/// Max ZIP for pack install (disk only; not FTS).
+pub const MAX_PACK_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+
+fn sanitize_pack_id(raw: &str) -> Result<String, Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::BadPath);
+    }
+    let mut id = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || "-_.".contains(ch) {
+            id.push(ch);
+        } else if (ch.is_whitespace() || ch == '/' || ch == '\\') && !id.ends_with('-') {
+            id.push('-');
+        }
+        // drop other unicode — directory names stay ASCII-safe
+    }
+    while id.ends_with('-') {
+        id.pop();
+    }
+    if id.is_empty() || id == "." || id == ".." {
+        id = format!("pack-{}", crate::storage::now());
+    }
+    if id.len() > 128 {
+        id.truncate(128);
+    }
+    Ok(id)
+}
+
+fn unique_dir_id(root: &Path, desired: &str) -> Result<String, Error> {
+    let base = sanitize_pack_id(desired)?;
+    if !root.join(&base).exists() {
+        return Ok(base);
+    }
+    for n in 2..1000 {
+        let candidate = format!("{base}-{n}");
+        if !root.join(&candidate).exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Conflict("无法分配知识包目录名".into()))
+}
+
+/// Extract a knowledge-pack ZIP into `{data_dir}/knowledge-packs/<id>/`.
+/// Does **not** import into FTS (安装 ≠ 启用).
+///
+/// Conflict default: new directory suffix (never silent overwrite). Pass
+/// `overwrite=true` only after Owner confirms replacing an existing id.
+pub fn install_zip(
+    store: &Store,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<PackSummary, Error> {
+    if bytes.len() > MAX_PACK_ARCHIVE_BYTES {
+        return Err(Error::BadManifest("知识包 ZIP 超过 32 MiB".into()));
+    }
+    use std::io::{Cursor, Read};
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| Error::BadManifest("无法打开知识包 ZIP".into()))?;
+    if archive.is_empty() {
+        return Err(Error::BadManifest("知识包 ZIP 为空".into()));
+    }
+
+    // Find manifest.json (possibly under one top-level folder).
+    let mut manifest_idx = None;
+    let mut manifest_prefix = String::new();
+    for i in 0..archive.len() {
+        let file = archive.by_index(i).map_err(|e| Error::Io(e.to_string()))?;
+        let name = file.name().replace('\\', "/");
+        if name.ends_with('/') {
+            continue;
+        }
+        let trimmed = name.trim_start_matches('/');
+        if trimmed == MANIFEST {
+            manifest_idx = Some(i);
+            manifest_prefix.clear();
+            break;
+        }
+        if let Some((prefix, rest)) = trimmed.split_once('/') {
+            if rest == MANIFEST && !prefix.is_empty() && !prefix.contains("..") {
+                manifest_idx = Some(i);
+                manifest_prefix = format!("{prefix}/");
+                // Prefer shallowest; keep first.
+                break;
+            }
+        }
+    }
+    let Some(manifest_idx) = manifest_idx else {
+        return Err(Error::BadManifest("ZIP 内缺少 manifest.json".into()));
+    };
+    let manifest_bytes = {
+        let mut file = archive
+            .by_index(manifest_idx)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        buf
+    };
+    let parsed: PackManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| Error::BadManifest(e.to_string()))?;
+    let desired = if !parsed.id.trim().is_empty() {
+        parsed.id.trim().to_string()
+    } else if !parsed.name.trim().is_empty() {
+        parsed.name.trim().to_string()
+    } else if !manifest_prefix.is_empty() {
+        manifest_prefix.trim_end_matches('/').to_string()
+    } else {
+        "pack".into()
+    };
+
+    let root = packs_root(store);
+    fs::create_dir_all(&root).map_err(|e| Error::Io(e.to_string()))?;
+    let dir_id = if overwrite {
+        let id = sanitize_pack_id(&desired)?;
+        let target = root.join(&id);
+        if target.exists() {
+            fs::remove_dir_all(&target).map_err(|e| Error::Io(e.to_string()))?;
+        }
+        id
+    } else {
+        unique_dir_id(&root, &desired)?
+    };
+    let target = root.join(&dir_id);
+    fs::create_dir_all(&target).map_err(|e| Error::Io(e.to_string()))?;
+
+    // Re-open archive after reading manifest (indices still valid on Cursor).
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|_| Error::BadManifest("无法打开知识包 ZIP".into()))?;
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i).map_err(|e| Error::Io(e.to_string()))?;
+        let name = file.name().replace('\\', "/");
+        if name.ends_with('/') {
+            continue;
+        }
+        let trimmed = name.trim_start_matches('/');
+        let rel = if !manifest_prefix.is_empty() {
+            match trimmed.strip_prefix(&manifest_prefix) {
+                Some(rest) if !rest.is_empty() => rest,
+                _ => continue, // skip sibling trees
+            }
+        } else {
+            trimmed
+        };
+        let rel_path = safe_rel_path(rel)?;
+        let out = target.join(&rel_path);
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
+        }
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|e| Error::Io(e.to_string()))?;
+        if buf.len() > MAX_PACK_ARCHIVE_BYTES {
+            let _ = fs::remove_dir_all(&target);
+            return Err(Error::BadManifest("知识包内文件过大".into()));
+        }
+        fs::write(&out, &buf).map_err(|e| Error::Io(e.to_string()))?;
+    }
+
+    // Ensure manifest id matches directory for stable list/import.
+    let mut manifest = load_manifest(&target, &dir_id)?;
+    if manifest.id != dir_id {
+        manifest.id = dir_id.clone();
+        let encoded = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| Error::BadManifest(e.to_string()))?;
+        fs::write(target.join(MANIFEST), encoded).map_err(|e| Error::Io(e.to_string()))?;
+    }
+    tracing::info!(pack_id = %dir_id, overwrite, "packs.install_ok");
+    Ok(summary_from_manifest(&target, manifest))
+}
+
+/// Download a HTTPS ZIP URL and install to disk only (no FTS).
+pub async fn install_url(store: &Store, url: &str, overwrite: bool) -> Result<PackSummary, Error> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| Error::BadPath)?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(Error::BadPath);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(120))
+        .user_agent("bilistream-knowledge-packs")
+        .build()
+        .map_err(|_| Error::Network("下载连接未建立".into()))?;
+    let response = client.get(parsed).send().await.map_err(|error| {
+        Error::Network(if error.is_timeout() {
+            "下载超时，请重试".into()
+        } else {
+            "无法连接知识包地址，请重试".into()
+        })
+    })?;
+    if !response.status().is_success() {
+        return Err(Error::Network(format!(
+            "资源失效（HTTP {}），无法安装",
+            response.status().as_u16()
+        )));
+    }
+    let bytes = crate::plugins::http::response_bytes_limited(response, MAX_PACK_ARCHIVE_BYTES)
+        .await
+        .map_err(|_| Error::Network("下载未完成或超过容量上限".into()))?;
+    install_zip(store, &bytes, overwrite)
+}
+
+/// Public community index is **null** (Foreman lock). Honest empty meta.
+pub fn community_index_view() -> serde_json::Value {
+    let refreshed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    json!({
+        "packs": [],
+        "meta": {
+            "sources": [{
+                "id": "operator-docs-public",
+                "label": "暂无公开索引",
+                "url_host": "",
+                "pack_count": 0,
+                "refreshed_at": refreshed_at,
+                "ok": true,
+            }],
+            "total": 0,
+            "public_index": serde_json::Value::Null,
+            "note_zh": "暂无公开索引 · 请用 ZIP 或 HTTPS 网址安装到本机",
+        }
+    })
+}
+
 pub fn list_view(store: &Store) -> serde_json::Value {
     let (packs, errors) = list_packs(store);
     json!({
@@ -739,5 +972,110 @@ mod tests {
             !old.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
             "old body should be gone after replace"
         );
+    }
+
+
+    fn make_pack_zip(id: &str, body: &str) -> Vec<u8> {
+        use std::io::Cursor;
+        use zip::write::SimpleFileOptions;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            zip.start_file("manifest.json", opts).unwrap();
+            let manifest = json!({
+                "id": id,
+                "title": id,
+                "version": "1",
+                "description": "test pack",
+                "files": [{
+                    "path": "note.md",
+                    "title": "note",
+                    "bytes": body.len(),
+                    "uploadable": true,
+                    "priority": 1
+                }]
+            });
+            use std::io::Write;
+            zip.write_all(manifest.to_string().as_bytes()).unwrap();
+            zip.start_file("note.md", opts).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn zip_install_writes_disk_without_fts_and_suffixes_conflict() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let zip = make_pack_zip("demo-pack", "hello-pack-marker-alpha");
+        let summary = install_zip(store, &zip, false).unwrap();
+        assert_eq!(summary.id, "demo-pack");
+        assert!(packs_root(store).join("demo-pack/manifest.json").is_file());
+        assert!(packs_root(store).join("demo-pack/note.md").is_file());
+        // Install ≠ enable: FTS must not see the marker yet.
+        let hits = knowledge::retrieve(
+            store,
+            "hello-pack-marker-alpha",
+            Some(1),
+            Vec::new(),
+            &[],
+            &[],
+        );
+        assert!(
+            !hits.iter().any(|h| h.contains("hello-pack-marker-alpha")),
+            "install must not FTS-import"
+        );
+
+        // Conflict → suffix, no overwrite.
+        let again = install_zip(store, &zip, false).unwrap();
+        assert_eq!(again.id, "demo-pack-2");
+        assert!(packs_root(store).join("demo-pack/note.md").is_file());
+        assert!(packs_root(store).join("demo-pack-2/note.md").is_file());
+
+        // Enable path still works via import_paths.
+        let imported = import_paths(
+            store,
+            "demo-pack",
+            &["note.md".into()],
+            Scope::all(),
+        )
+        .unwrap();
+        assert_eq!(imported.imported.len(), 1);
+        let hits = knowledge::retrieve(
+            store,
+            "hello-pack-marker-alpha",
+            Some(1),
+            Vec::new(),
+            &[],
+            &[],
+        );
+        assert!(hits.iter().any(|h| h.contains("hello-pack-marker-alpha")));
+    }
+
+    #[test]
+    fn zip_without_manifest_fails_closed() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.start_file("only.txt", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(b"nope").unwrap();
+            zip.finish().unwrap();
+        }
+        let temp = TempStore::new();
+        let err = install_zip(&temp.1, &buf.into_inner(), false).unwrap_err();
+        assert!(matches!(err, Error::BadManifest(_)));
+    }
+
+    #[test]
+    fn community_index_is_honest_null() {
+        let view = community_index_view();
+        assert_eq!(view["packs"], json!([]));
+        assert!(view["meta"]["public_index"].is_null());
+        assert_eq!(view["meta"]["total"], 0);
     }
 }

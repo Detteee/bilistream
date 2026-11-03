@@ -3,8 +3,12 @@ use super::{invalid, protocol, Error};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Tip-locked AstrBot community plaza (Foreman catalog 2026-11-03).
 const INDEX_URL: &str =
     "https://raw.githubusercontent.com/anka-afk/astrbot-meme-pack-index/main/community-index.json";
+const INDEX_SOURCE_ID: &str = "astrbot-community";
+const INDEX_SOURCE_LABEL: &str = "AstrBot 表情包社区索引";
+const INDEX_HOST: &str = "raw.githubusercontent.com";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +82,33 @@ pub struct CommunityPack {
     pub tags: Vec<String>,
 }
 
+/// One index source row for the plaza health bar (G1).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommunitySourceMeta {
+    pub id: String,
+    pub label: String,
+    /// Host / path fingerprint — not the full raw URL as Owner primary copy.
+    pub url_host: String,
+    pub pack_count: usize,
+    /// RFC3339 UTC when this refresh finished (success or fail).
+    pub refreshed_at: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_zh: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommunityIndexMeta {
+    pub sources: Vec<CommunitySourceMeta>,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommunityIndexView {
+    pub packs: Vec<CommunityPack>,
+    pub meta: CommunityIndexMeta,
+}
+
 async fn fetch(url: reqwest::Url, limit: usize) -> Result<Vec<u8>, Error> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -110,7 +141,23 @@ pub async fn download_source(source: &Source) -> Result<Vec<u8>, Error> {
     fetch(source.archive_url()?, protocol::MAX_ARCHIVE_BYTES).await
 }
 
-pub(super) fn parse_index(bytes: &[u8]) -> Result<Vec<CommunityPack>, Error> {
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn source_meta(pack_count: usize, ok: bool, error_zh: Option<String>, refreshed_at: String) -> CommunitySourceMeta {
+    CommunitySourceMeta {
+        id: INDEX_SOURCE_ID.into(),
+        label: INDEX_SOURCE_LABEL.into(),
+        url_host: INDEX_HOST.into(),
+        pack_count,
+        refreshed_at,
+        ok,
+        error_zh,
+    }
+}
+
+pub(super) fn parse_index(bytes: &[u8]) -> Result<(Vec<CommunityPack>, Option<String>), Error> {
     let raw: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| invalid("社区索引格式无效"))?;
     if raw["schema_version"] != 1 && raw["schema_version"] != "1.0.0" {
@@ -142,15 +189,104 @@ pub(super) fn parse_index(bytes: &[u8]) -> Result<Vec<CommunityPack>, Error> {
             return Err(invalid("社区索引条目无效"));
         }
     }
-    Ok(packs)
+    let generated_at = raw
+        .get("generated_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Ok((packs, generated_at))
 }
+
+/// Fetch the tip-pinned community index (packs only). Used by install.
 pub async fn community_index() -> Result<Vec<CommunityPack>, Error> {
-    let bytes = fetch(
-        reqwest::Url::parse(INDEX_URL).map_err(|_| invalid("社区地址无效"))?,
+    Ok(community_index_view().await.packs)
+}
+
+/// Plaza view: packs plus health-bar meta. Index failures return empty packs
+/// with `meta.sources[0].ok = false` and a Chinese `error_zh` — never a silent
+/// "loaded 0 packs" success story.
+pub async fn community_index_view() -> CommunityIndexView {
+    let refreshed_at = now_rfc3339();
+    let bytes = match fetch(
+        match reqwest::Url::parse(INDEX_URL) {
+            Ok(url) => url,
+            Err(_) => {
+                return CommunityIndexView {
+                    packs: Vec::new(),
+                    meta: CommunityIndexMeta {
+                        sources: vec![source_meta(
+                            0,
+                            false,
+                            Some("社区地址无效".into()),
+                            refreshed_at,
+                        )],
+                        total: 0,
+                    },
+                };
+            }
+        },
         2 * 1024 * 1024,
     )
-    .await?;
-    parse_index(&bytes)
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return CommunityIndexView {
+                packs: Vec::new(),
+                meta: CommunityIndexMeta {
+                    sources: vec![source_meta(0, false, Some(error.to_string()), refreshed_at)],
+                    total: 0,
+                },
+            };
+        }
+    };
+    match parse_index(&bytes) {
+        Ok((packs, generated_at)) => {
+            let total = packs.len();
+            let at = generated_at.unwrap_or(refreshed_at);
+            CommunityIndexView {
+                packs,
+                meta: CommunityIndexMeta {
+                    sources: vec![source_meta(total, true, None, at)],
+                    total,
+                },
+            }
+        }
+        Err(error) => CommunityIndexView {
+            packs: Vec::new(),
+            meta: CommunityIndexMeta {
+                sources: vec![source_meta(0, false, Some(error.to_string()), refreshed_at)],
+                total: 0,
+            },
+        },
+    }
+}
+
+/// Build a meta envelope around already-parsed packs (tests + fixtures).
+#[cfg(test)]
+pub fn index_view_from_packs(
+    packs: Vec<CommunityPack>,
+    refreshed_at: impl Into<String>,
+) -> CommunityIndexView {
+    let total = packs.len();
+    CommunityIndexView {
+        packs,
+        meta: CommunityIndexMeta {
+            sources: vec![source_meta(total, true, None, refreshed_at.into())],
+            total,
+        },
+    }
+}
+
+/// Failed-index fixture for health-bar tests.
+#[cfg(test)]
+pub fn index_view_failed(error_zh: impl Into<String>, refreshed_at: impl Into<String>) -> CommunityIndexView {
+    CommunityIndexView {
+        packs: Vec::new(),
+        meta: CommunityIndexMeta {
+            sources: vec![source_meta(0, false, Some(error_zh.into()), refreshed_at.into())],
+            total: 0,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -192,12 +328,55 @@ mod tests {
     #[test]
     fn community_versions_and_invalid_index_fail_explicitly() {
         for version in [serde_json::json!(1), serde_json::json!("1.0.0")] {
-            let raw = serde_json::json!({"schema_version":version,"packs":[{"id":"community","name":"Community","description":"Reactions","maintainer":"author","license":"MIT","source":{"type":"github","repo":"owner/repo","ref":"main","subpath":"."},"previews":["https://example.com/cover.png"]}]});
-            assert_eq!(
-                parse_index(&serde_json::to_vec(&raw).unwrap()).unwrap()[0].id,
-                "community"
-            );
+            let raw = serde_json::json!({"schema_version":version,"generated_at":"2026-11-03T04:22:43Z","packs":[{"id":"community","name":"Community","description":"Reactions","maintainer":"author","license":"MIT","source":{"type":"github","repo":"owner/repo","ref":"main","subpath":"."},"previews":["https://example.com/cover.png"]}]});
+            let (packs, generated) = parse_index(&serde_json::to_vec(&raw).unwrap()).unwrap();
+            assert_eq!(packs[0].id, "community");
+            assert_eq!(generated.as_deref(), Some("2026-11-03T04:22:43Z"));
         }
         assert!(parse_index(br#"{"schema_version":99,"packs":[]}"#).is_err());
+    }
+
+    #[test]
+    fn meta_fixture_reports_count_source_and_failure_without_fake_zero_success() {
+        let pack = CommunityPack {
+            id: "demo".into(),
+            name: "Demo".into(),
+            description: "d".into(),
+            maintainer: "a".into(),
+            license: "MIT".into(),
+            source: Source {
+                kind: "github".into(),
+                repo: "owner/repo".into(),
+                reference: "main".into(),
+                subpath: ".".into(),
+            },
+            verified: false,
+            version: "1".into(),
+            previews: vec![],
+            tags: vec![],
+        };
+        let ok = index_view_from_packs(vec![pack], "2026-11-03T04:22:43Z");
+        assert_eq!(ok.meta.total, 1);
+        assert_eq!(ok.meta.sources[0].label, INDEX_SOURCE_LABEL);
+        assert_eq!(ok.meta.sources[0].url_host, INDEX_HOST);
+        assert!(ok.meta.sources[0].ok);
+        assert!(ok.meta.sources[0].error_zh.is_none());
+
+        let fail = index_view_failed("无法连接 GitHub，请重试", "2026-11-03T09:00:00Z");
+        assert!(fail.packs.is_empty());
+        assert_eq!(fail.meta.total, 0);
+        assert!(!fail.meta.sources[0].ok);
+        assert_eq!(
+            fail.meta.sources[0].error_zh.as_deref(),
+            Some("无法连接 GitHub，请重试")
+        );
+        // Health bar must not read this as a successful "已加载 0 个".
+        assert!(!fail.meta.sources[0].ok || fail.meta.total > 0);
+    }
+
+    #[test]
+    fn index_url_stays_tip_pinned() {
+        assert!(INDEX_URL.contains("anka-afk/astrbot-meme-pack-index"));
+        assert!(INDEX_URL.ends_with("community-index.json"));
     }
 }

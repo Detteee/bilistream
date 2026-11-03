@@ -26,6 +26,7 @@ pub(crate) mod meme;
 pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod packs;
+pub(crate) mod persona_presets;
 pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;

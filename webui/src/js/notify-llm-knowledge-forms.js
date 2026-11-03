@@ -3,6 +3,7 @@ import { getJson, postJson, putJson } from './api.js';
 import { KNOWLEDGE_IDS, KNOWLEDGE_DOCUMENT_PATH, KNOWLEDGE_PREVIEW_PATH, knowledgeDocumentPath,
   knowledgeDraft, knowledgeDraftBody, knowledgeDraftDirty, knowledgeDraftFromResponse, knowledgeDraftProblem,
   knowledgeSourceRules, normalizeSourceMap } from './notify-llm-knowledge-view.js';
+import { indexHealthLine } from './notify-llm-resource.js';
 
 export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onDirty, reload, notify }) {
   state.knowledgeDraft ??= null;
@@ -113,6 +114,65 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     } catch(error){setBusy(false);render();showError('knowledgeEditorError',error);}
   }
 
+  async function bytesToBase64(bytes) {
+    let binary = '';
+    const step = 0x8000;
+    for (let index = 0; index < bytes.length; index += step) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + step));
+    }
+    return btoa(binary);
+  }
+
+  async function loadPackIndex() {
+    const els = elements();
+    try {
+      const response = await getJson('/api/notify/llm/packs/community');
+      const data = response?.data ?? response ?? {};
+      state.packIndex = data.meta || null;
+      if (els.packsInstallHealth) els.packsInstallHealth.textContent = indexHealthLine(state.packIndex);
+    } catch (error) {
+      state.packIndex = { sources: [{ label: '暂无公开索引', ok: false, error_zh: error?.body?.message || error?.message || String(error) }], total: 0 };
+      if (els.packsInstallHealth) els.packsInstallHealth.textContent = indexHealthLine(state.packIndex);
+    }
+  }
+
+  async function installKnowledgePack() {
+    if (!ready()) return;
+    hideError('knowledgeEditorError');
+    const els = elements();
+    const url = String(els.packsInstallUrl?.value || '').trim();
+    const file = els.packsInstallFile?.files?.[0] || null;
+    if (els.packsInstallResult) els.packsInstallResult.textContent = '';
+    if (!url && !file) { showError('knowledgeEditorError', new Error('填写 HTTPS 网址，或选择一个 ZIP。')); return; }
+    if (url && file) { showError('knowledgeEditorError', new Error('网址和 ZIP 只填一个。')); return; }
+    if (file && file.size > 32 * 1024 * 1024) { showError('knowledgeEditorError', new Error('知识包 ZIP 超过 32 MiB。')); return; }
+    let overwrite = els.packsInstallOverwrite?.checked === true;
+    if (overwrite) {
+      const confirmed = typeof window === 'undefined' || window.confirm('覆盖同名知识包？已有目录将被替换。');
+      if (!confirmed) return;
+    }
+    setBusy(true); render();
+    try {
+      const body = overwrite ? { overwrite: true } : {};
+      if (url) body.url = url;
+      else body.zip_base64 = await bytesToBase64(new Uint8Array(await file.arrayBuffer()));
+      const response = await postJson('/api/notify/llm/packs/install', body);
+      if (response?.success === false) throw new Error(response.message || '知识包安装未完成。');
+      const note = response?.data?.note_zh || '已安装到本机 · 可编辑 · 尚未导入到知识库';
+      if (els.packsInstallUrl) els.packsInstallUrl.value = '';
+      if (els.packsInstallFile) els.packsInstallFile.value = '';
+      if (els.packsInstallOverwrite) els.packsInstallOverwrite.checked = false;
+      setBusy(false);
+      await reload();
+      render();
+      if (elements().packsInstallResult) elements().packsInstallResult.textContent = note;
+      notify?.(note, 'success');
+      elements().knowledgeImportPanel?.setAttribute?.('open', '');
+    } catch (error) {
+      setBusy(false); render(); showError('knowledgeEditorError', error);
+    }
+  }
+
   async function previewKnowledge() {
     if(!ready())return;
     const els=elements();hideError('knowledgePreviewError');
@@ -140,6 +200,10 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     for(const key of ['knowledgeImportScopeAll','knowledgeImportScopeGroups'])els[key]?.addEventListener('change',syncKnowledgeImportScope);
     els.knowledgeImportSubmit?.addEventListener('click',importKnowledgePack);
     els.knowledgePreviewRun?.addEventListener('click',previewKnowledge);
+    els.packsInstallPanel?.addEventListener('toggle', () => {
+      if (els.packsInstallPanel.open && !state.packIndex) loadPackIndex();
+    });
+    els.packsInstallSubmit?.addEventListener('click', installKnowledgePack);
   }
   return {wire,rules,handlers:{openKnowledgeFile,changeKnowledgeSource,changeKnowledgeCaption,syncKnowledgeDraft,selectKnowledgeImport,syncKnowledgeImportScope,syncKnowledgeImportPaths},
     saved(){state.knowledgeSourceDraft=null;state.knowledgePreview=null;},

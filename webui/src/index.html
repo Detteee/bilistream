@@ -3089,6 +3089,25 @@
 
                   <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自己的人格卡；内置卡可以直接编辑，也可以「另存为」一张。</p>
+                  <details class="notify-llm-knowledge-import" id="notify-llm-persona-presets">
+                    <summary>从公开预设安装</summary>
+                    <p class="settings-help-text" id="notify-llm-persona-presets-health" role="status"></p>
+                    <div class="notify-sticker-toolbar">
+                      <input id="notify-llm-persona-presets-search" type="search" placeholder="查找预设" aria-label="查找预设">
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-persona-presets-refresh">刷新预设索引</button>
+                    </div>
+                    <div id="notify-llm-persona-presets-list"></div>
+                    <section id="notify-llm-persona-presets-preview" hidden>
+                      <h4 id="notify-llm-persona-presets-preview-title">预览</h4>
+                      <pre id="notify-llm-persona-presets-preview-body" class="notify-mono notify-llm-preset-preview-body"></pre>
+                      <ul id="notify-llm-persona-presets-preview-report"></ul>
+                      <div class="notify-llm-actions">
+                        <button type="button" class="btn-primary compact-btn" id="notify-llm-persona-presets-install">安装为可编辑卡</button>
+                        <p class="settings-help-text">安装为新的可编辑卡，当前默认卡保持不变。要改用这张卡，在列表中选用这张人格。</p>
+                      </div>
+                    </section>
+                    <small class="settings-help-text is-invalid" id="notify-llm-persona-presets-error" role="alert" hidden></small>
+                  </details>
 
                   <div class="notify-llm-persona-editor">
                     <h4 class="notify-llm-persona-editor-title" id="notify-llm-persona-editor-title">新建人格卡</h4>
@@ -3191,6 +3210,7 @@
                   </div>
                   <div id="notify-sticker-market" class="notify-sticker-panel" hidden>
                     <div class="notify-sticker-toolbar"><input id="notify-sticker-community-search" type="search" placeholder="查找社区表情包" aria-label="查找社区表情包"><button id="notify-sticker-community-refresh" type="button" class="btn-ghost compact-btn">刷新资源广场</button></div>
+                    <p class="settings-help-text" id="notify-sticker-community-health" role="status"></p>
                     <div id="notify-sticker-community-list" class="notify-sticker-community-list"></div>
                     <details><summary>从公开 GitHub 仓库安装</summary>
                       <div class="notify-sticker-editor">
@@ -3343,9 +3363,21 @@
                     <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-groups">指定助手群</label><div id="notify-llm-knowledge-scope-list" hidden></div></fieldset>
                     <div class="notify-llm-actions"><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-upload">上传文档</button><p class="settings-help-text" id="notify-llm-knowledge-result" role="status" aria-live="polite"></p></div><small class="settings-help-text is-invalid" id="notify-llm-knowledge-error" role="alert" hidden></small>
                   </details>
+                  <details class="notify-llm-knowledge-import" id="notify-llm-packs-install-panel">
+                    <summary>安装知识包到本机</summary>
+                    <p class="settings-help-text" id="notify-llm-packs-install-health" role="status"></p>
+                    <p class="settings-help-text">写入本机知识包目录，不导入知识库。导入后的文档在列表中编辑；远程索引不覆盖本机内容。</p>
+                    <div class="notify-llm-knowledge-upload">
+                      <div class="control-group"><label for="notify-llm-packs-install-url">HTTPS 网址</label><input id="notify-llm-packs-install-url" type="url" placeholder="https://" spellcheck="false" autocomplete="off"></div>
+                      <div class="control-group"><label for="notify-llm-packs-install-file">或 ZIP</label><input id="notify-llm-packs-install-file" type="file" accept=".zip,application/zip" aria-label="选择知识包 ZIP"></div>
+                    </div>
+                    <label class="notify-llm-check-row"><input type="checkbox" id="notify-llm-packs-install-overwrite">覆盖同名知识包</label>
+                    <div class="notify-llm-actions"><button type="button" class="btn-ghost compact-btn" id="notify-llm-packs-install-submit">安装到本机</button><p class="settings-help-text" id="notify-llm-packs-install-result" role="status" aria-live="polite"></p></div>
+                  </details>
                   <details class="notify-llm-knowledge-import" id="notify-llm-knowledge-import-panel"><summary>从本机知识包导入</summary>
+                    <p class="settings-help-text">将所选文档导入知识库。仅安装到本机的包不会导入。</p>
                     <div class="control-group"><label for="notify-llm-knowledge-import-pack">知识包</label><select id="notify-llm-knowledge-import-pack"></select></div><div class="notify-llm-import-files" id="notify-llm-knowledge-import-files"></div>
-                    <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-groups">指定助手群</label><div id="notify-llm-knowledge-import-scope-list" hidden></div></fieldset><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-import-submit">导入所选文档</button>
+                    <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-groups">指定助手群</label><div id="notify-llm-knowledge-import-scope-list" hidden></div></fieldset><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-import-submit">导入到知识库</button>
                   </details>
                   <small class="settings-help-text is-invalid" id="notify-llm-knowledge-editor-error" role="alert" hidden></small>
                   <details class="notify-llm-knowledge-import"><summary>模型主动查询</summary>

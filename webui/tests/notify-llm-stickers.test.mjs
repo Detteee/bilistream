@@ -51,6 +51,24 @@ class FakeElement {
     this.decoding = '';
     this.accept = '';
     this.files = [];
+    this.classList = { toggle() {}, add() {}, remove() {}, contains() { return false; } };
+  }
+
+  get childElementCount() {
+    return this.children.length;
+  }
+
+  querySelector(selector) {
+    const tag = String(selector || '').toUpperCase();
+    const walk = (nodes) => {
+      for (const node of nodes || []) {
+        if (node?.tagName === tag) return node;
+        const hit = walk(node?.children);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(this.children);
   }
 
   append(...nodes) {
