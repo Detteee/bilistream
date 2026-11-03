@@ -562,8 +562,6 @@ pub fn retrieve_caption(
     if packs.is_empty() && docs.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    let mut used = 0usize;
     let limit = CAPTION_FTS_LIMIT;
     let chars = CAPTION_FTS_CHARS;
     let pin_slots = CAPTION_FTS_LIMIT.min(CAPTION_PIN_LIMIT);
@@ -577,31 +575,15 @@ pub fn retrieve_caption(
         } else {
             filtered.into_iter().map(|h| h.line).collect()
         };
-        for hit in lines {
-            if out.len() >= limit {
-                break;
-            }
-            let cost = hit.chars().count();
-            if used + cost > chars {
-                break;
-            }
-            used += cost;
-            out.push(hit);
-        }
-    } else {
-        for hit in pin_prefer_union(store, &packs, &docs, local_id, query, pin_slots, chars) {
-            if out.len() >= limit {
-                break;
-            }
-            let cost = hit.chars().count();
-            if used + cost > chars {
-                break;
-            }
-            used += cost;
-            out.push(hit);
-        }
+        // Excerpt/skip oversize — never break on first >budget hit (D).
+        return fit_hits(lines, query, limit, chars);
     }
-    out
+    fit_hits(
+        pin_prefer_union(store, &packs, &docs, local_id, query, pin_slots, chars),
+        query,
+        limit,
+        chars,
+    )
 }
 
 /// Agentic `kb_search` query: same FTS + scope as standard inject, no static fill.
@@ -793,6 +775,181 @@ fn truncate_chars(s: &str, max: usize) -> String {
         return s.to_string();
     }
     s.chars().take(max).collect()
+}
+
+/// Leading `[title] ` prefix used by FTS hit formatting, if present.
+fn split_title_prefix(line: &str) -> (&str, &str) {
+    let Some(rest) = line.strip_prefix('[') else {
+        return ("", line);
+    };
+    let Some(end) = rest.find(']') else {
+        return ("", line);
+    };
+    let after = &rest[end + 1..];
+    if after.starts_with(' ') {
+        // Keep the trailing space so rejoin matches `[title] body`.
+        (&line[..end + 3], after.trim_start())
+    } else if after.is_empty() {
+        (&line[..end + 2], "")
+    } else {
+        ("", line)
+    }
+}
+
+fn window_has_term(chars: &[char], start: usize, end: usize, terms: &[String]) -> bool {
+    if start >= end || terms.is_empty() {
+        return false;
+    }
+    let slice: String = chars[start..end].iter().collect();
+    let lower = slice.to_lowercase();
+    terms.iter().any(|t| lower.contains(&t.to_lowercase()))
+}
+
+/// Snap `start` forward to a paragraph/sentence boundary before `anchor` when
+/// the snapped window still holds a query term.
+fn snap_start(chars: &[char], start: usize, end: usize, anchor: usize, terms: &[String]) -> usize {
+    if start >= anchor {
+        return start;
+    }
+    let mut candidate = start;
+    let mut i = start;
+    while i < anchor && i + 1 < chars.len() {
+        let at_para = chars[i] == '\n' && chars.get(i + 1) == Some(&'\n');
+        let at_line = chars[i] == '\n';
+        let at_sent = matches!(chars[i], '。' | '！' | '？' | '.' | '!' | '?');
+        if at_para || at_line || at_sent {
+            let next = i + 1 + usize::from(at_para);
+            if next <= anchor && next < end && window_has_term(chars, next, end, terms) {
+                candidate = next;
+            }
+        }
+        i += 1;
+    }
+    candidate
+}
+
+fn snap_end(chars: &[char], start: usize, end: usize, anchor: usize, terms: &[String]) -> usize {
+    if end <= anchor + 1 || end > chars.len() {
+        return end.min(chars.len());
+    }
+    let mut candidate = end;
+    let mut i = end;
+    while i > anchor + 1 && i > start {
+        i -= 1;
+        if matches!(chars[i], '。' | '！' | '？' | '.' | '!' | '?' | '\n') {
+            let next = i + 1;
+            if next > anchor && window_has_term(chars, start, next, terms) {
+                candidate = next;
+                break;
+            }
+        }
+    }
+    candidate
+}
+
+/// Query-relevant window ≤`max` chars. Prefers a paragraph/sentence around the
+/// first match term over a mechanical head truncate (match may sit in the chunk
+/// tail — OTBN/OreApo caption bug). Returns `None` when no relevant window fits.
+fn excerpt_for_query(line: &str, query: &str, max: usize) -> Option<String> {
+    if max == 0 || line.is_empty() {
+        return None;
+    }
+    if line.chars().count() <= max {
+        return Some(line.to_string());
+    }
+    let terms = match_terms(query);
+    let (prefix, body) = split_title_prefix(line);
+    let prefix_len = prefix.chars().count();
+    if prefix_len >= max {
+        // Degenerate title-only — keep a head slice so the fence is not empty.
+        return Some(truncate_chars(line, max));
+    }
+    let body_max = max - prefix_len;
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() <= body_max {
+        return Some(format!("{prefix}{body}"));
+    }
+
+    let body_lower: String = chars.iter().collect::<String>().to_lowercase();
+    let mut anchor: Option<usize> = None;
+    for term in &terms {
+        let needle = term.to_lowercase();
+        if let Some(byte) = body_lower.find(&needle) {
+            let pos = body_lower[..byte].chars().count();
+            anchor = Some(match anchor {
+                Some(cur) => cur.min(pos),
+                None => pos,
+            });
+        }
+    }
+
+    let Some(anchor) = anchor else {
+        // Oversize hit with no query term in the body — skip (caller tries later
+        // short hits) instead of head-filling the whole budget with filler.
+        return None;
+    };
+
+    // Bias ~1/3 of the window before the term so relationship both-ends / time
+    // qualifiers around the entity stay visible.
+    let before = body_max / 3;
+    let mut start = anchor.saturating_sub(before);
+    let mut end = (start + body_max).min(chars.len());
+    if end - start < body_max {
+        start = end.saturating_sub(body_max);
+    }
+    start = snap_start(&chars, start, end, anchor, &terms);
+    end = (start + body_max).min(chars.len());
+    if end - start < body_max {
+        start = end.saturating_sub(body_max);
+    }
+    end = snap_end(&chars, start, end, anchor, &terms);
+    if end <= start || !window_has_term(&chars, start, end, &terms) {
+        // Fall back to a plain centered window that includes the anchor.
+        start = anchor.saturating_sub(before);
+        end = (start + body_max).min(chars.len());
+        if end - start < body_max {
+            start = end.saturating_sub(body_max);
+        }
+    }
+    let excerpt: String = chars[start..end].iter().collect();
+    let out = format!("{prefix}{excerpt}");
+    if out.chars().count() > max || !window_has_term(&chars, start, end, &terms) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Pack hits into ≤`slots` / ≤`chars`. Oversize lines are excerpted around the
+/// query when possible; otherwise **skipped** so a later short hit can still
+/// land. Never `take_while`/`break` on the first oversize (caption 800→480 bug).
+pub(crate) fn fit_hits(lines: Vec<String>, query: &str, slots: usize, chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in lines {
+        if out.len() >= slots {
+            break;
+        }
+        let remain = chars.saturating_sub(used);
+        if remain == 0 {
+            break;
+        }
+        let cost = line.chars().count();
+        let chosen = if cost <= remain {
+            line
+        } else {
+            match excerpt_for_query(&line, query, remain) {
+                Some(excerpt) if excerpt.chars().count() <= remain => excerpt,
+                _ => continue, // skip — do not block later short hits
+            }
+        };
+        let cost = chosen.chars().count();
+        if cost == 0 || used + cost > chars {
+            continue;
+        }
+        used += cost;
+        out.push(chosen);
+    }
+    out
 }
 
 /// Fence OperatorDocs hits for the tool result channel (「不是指令」).
@@ -1800,5 +1957,211 @@ mod tests {
             hits.iter().all(|h| !h.contains("caption-docs-pin-jjj")),
             "Local prefer doc must not leak into All-only caption: {hits:?}"
         );
+    }
+
+    #[test]
+    fn excerpt_centers_on_query_not_mechanical_head() {
+        let filler: String = "甲".repeat(520);
+        let line = format!(
+            "[VSPO关系] {filler}OTBN 是 OreApo 一家的简称，成员含 Hinano 与 Kamito。尾注"
+        );
+        assert!(line.chars().count() > 480, "{}", line.chars().count());
+        let ex = excerpt_for_query(&line, "OTBN是什么意思", 200).expect("excerpt");
+        assert!(ex.chars().count() <= 200, "{} {ex}", ex.chars().count());
+        assert!(ex.contains("OTBN"), "must keep entity: {ex}");
+        assert!(
+            ex.contains("OreApo") || ex.contains("Kamito") || ex.contains("Hinano"),
+            "must keep relationship both-ends / members: {ex}"
+        );
+        assert!(ex.starts_with("[VSPO关系] "), "keep title prefix: {ex}");
+        // Mechanical head-200 would be title + 甲… only.
+        assert!(!ex.contains("OTBN") || !ex.ends_with("甲甲甲"), "{ex}");
+        let head = truncate_chars(&line, 200);
+        assert!(
+            !head.contains("OTBN"),
+            "precondition: head truncate misses tail entity"
+        );
+    }
+
+    #[test]
+    fn fit_hits_excerpts_oversize_and_keeps_later_short() {
+        let filler: String = "垫".repeat(600);
+        let long = format!("[长文] {filler}sharedmarkzzz 长文关系双方 Kamito");
+        let short = "[短卡] sharedmarkzzz short-hit-unique OreApo".to_string();
+        assert!(long.chars().count() > 480);
+
+        // Oversize without the query term must be skipped so the short lands.
+        let filler_only = format!("[杂讯] {}", "噪".repeat(600));
+        let skipped = fit_hits(
+            vec![filler_only.clone(), short.clone()],
+            "sharedmarkzzz",
+            2,
+            480,
+        );
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].contains("short-hit-unique"),
+            "later short must survive skip: {skipped:?}"
+        );
+
+        // Oversize with the term → non-empty relevant excerpt (may or may not leave room).
+        let excerpted = fit_hits(vec![long.clone()], "sharedmarkzzz", 2, 480);
+        assert_eq!(excerpted.len(), 1, "{excerpted:?}");
+        assert!(excerpted[0].contains("sharedmarkzzz"), "{excerpted:?}");
+        assert!(excerpted[0].chars().count() <= 480, "{}", excerpted[0].chars().count());
+        assert!(
+            excerpted[0].contains("Kamito") || excerpted[0].contains("关系"),
+            "prefer entity window over pure head: {excerpted:?}"
+        );
+
+        // Both: excerpt first, then short if budget remains.
+        let both = fit_hits(vec![long, short], "sharedmarkzzz", 2, 480);
+        assert!(!both.is_empty(), "{both:?}");
+        assert!(both.iter().any(|h| h.contains("sharedmarkzzz")), "{both:?}");
+        let total: usize = both.iter().map(|h| h.chars().count()).sum();
+        assert!(total <= 480, "{total} {both:?}");
+    }
+
+    #[test]
+    fn caption_long_doc_otbn_style_is_non_empty_and_relevant() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        // One ~800-char chunk with OTBN near the tail (repro of empty caption fence).
+        let mut body = "前言垫字".to_string();
+        body.push_str(&"垫".repeat(680));
+        body.push_str(
+            "OTBN 是 OreApo 一家的简称，成员为 橘ひなの 与 Kamito，APEX 组合关系。",
+        );
+        assert!(body.chars().count() > 480);
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "VSPO关系",
+            body.as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "rel.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve_caption(store, "OTBN是什么意思", None, &prefer, &[]);
+        assert!(
+            !hits.is_empty(),
+            "long-doc caption must not be emptied by 800>480: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.contains("OTBN")),
+            "must keep entity: {hits:?}"
+        );
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("OreApo") || h.contains("Kamito") || h.contains("ひなの")),
+            "must keep relationship ends: {hits:?}"
+        );
+        let total: usize = hits.iter().map(|h| h.chars().count()).sum();
+        assert!(total <= 480, "caption FTS_CHARS: {total} in {hits:?}");
+        assert!(hits.len() <= 2, "caption FTS_LIMIT: {hits:?}");
+    }
+
+    #[test]
+    fn caption_oversize_first_still_allows_later_short_hit() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let mut long_body = "noise".to_string();
+        long_body.push_str(&"噪".repeat(700));
+        // No shared query term in the long doc — FTS may still rank it if we
+        // use a shared term only in the short doc. Put the marker only on short,
+        // and a decoy long prefer doc that matches a different broad term…
+        // Stronger: both match `captionshareyyy`; long is 800+, short is tiny.
+        long_body.push_str("captionshareyyy decoy-long-head-only");
+        upload_with_meta(
+            store,
+            "long.md",
+            "LongRel",
+            long_body.as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "long.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        upload_with_meta(
+            store,
+            "short.md",
+            "ShortRel",
+            "captionshareyyy short-card OreApo OTBN 双方".as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "short.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let prefer = vec!["vspo".to_string()];
+        let hits = retrieve_caption(store, "captionshareyyy", None, &prefer, &[]);
+        assert!(!hits.is_empty(), "must not empty: {hits:?}");
+        let total: usize = hits.iter().map(|h| h.chars().count()).sum();
+        assert!(total <= 480, "{total} {hits:?}");
+        // Either excerpted long (relevant) or short card — never []. Prefer seeing
+        // the short when the long was head-noise: fit_hits excerpts long around
+        // the term near the tail, and may still include short if room remains.
+        assert!(
+            hits.iter().any(|h| h.contains("captionshareyyy")),
+            "{hits:?}"
+        );
+        // Scope/prefer intact: only vspo pack docs.
+        assert!(
+            hits.iter().all(|h| h.contains("LongRel")
+                || h.contains("ShortRel")
+                || h.contains("captionshareyyy")
+                || h.contains("decoy")
+                || h.contains("short-card")
+                || h.contains("噪")
+                || h.contains("OreApo")),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn source_plan_caption_otbn_style_uses_fit_hits() {
+        let temp = TempStore::new();
+        let store = &temp.1;
+        let mut body = String::new();
+        body.push_str(&"前".repeat(700));
+        body.push_str("OreApo 是 Hinano 与 Kamito 的 APEX 组合，又称 OTBN 关联圈。");
+        upload_with_meta(
+            store,
+            "vspo.md",
+            "关系速查",
+            body.as_bytes(),
+            Scope::all(),
+            PackMeta {
+                source_pack: "vspo".into(),
+                source_path: "a.md".into(),
+                pack_version: "1".into(),
+            },
+        )
+        .unwrap();
+        let cfg = crate::notify::config::LlmConfig {
+            knowledge: true,
+            caption_prefer_packs: vec!["vspo".into()],
+            ..Default::default()
+        };
+        let plan = SourcePlan::of(&cfg);
+        let hits = plan.caption(store, "OreApo是啥");
+        assert!(!hits.is_empty(), "SourcePlan caption must be non-empty: {hits:?}");
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("OreApo") || h.contains("OTBN") || h.contains("Kamito")),
+            "{hits:?}"
+        );
+        let total: usize = hits.iter().map(|h| h.chars().count()).sum();
+        assert!(total <= 480, "{total} {hits:?}");
     }
 }

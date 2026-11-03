@@ -168,7 +168,13 @@ impl SourcePlan {
                 super::CAPTION_FTS_CHARS,
             );
         }
-        bounded(hits, super::CAPTION_FTS_LIMIT, super::CAPTION_FTS_CHARS)
+        // Caption 800-char chunks vs 480 budget: excerpt/skip, never take_while-stop (D).
+        super::fit_hits(
+            hits,
+            query,
+            super::CAPTION_FTS_LIMIT,
+            super::CAPTION_FTS_CHARS,
+        )
     }
 
     pub fn tool_search(
@@ -181,21 +187,24 @@ impl SourcePlan {
     }
 }
 
+/// Reply-path budget. Oversize hits are **skipped** (not `take_while`-stopped) so
+/// a later short hit can still land. Caption uses [`super::fit_hits`] instead,
+/// which also excerpts around the query.
 fn bounded(lines: Vec<String>, slots: usize, chars: usize) -> Vec<String> {
-    let mut used = 0;
-    lines
-        .into_iter()
-        .take(slots)
-        .take_while(|line| {
-            let cost = line.chars().count();
-            if used + cost > chars {
-                false
-            } else {
-                used += cost;
-                true
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in lines {
+        if out.len() >= slots {
+            break;
+        }
+        let cost = line.chars().count();
+        if used + cost > chars {
+            continue; // skip oversize — do not block later short hits
+        }
+        used += cost;
+        out.push(line);
+    }
+    out
 }
 
 fn pin_ids(docs: &[DocMeta], query: &str, plan: &SourcePlan) -> Vec<String> {
