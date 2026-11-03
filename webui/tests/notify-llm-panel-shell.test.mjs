@@ -55,6 +55,14 @@ class FakeElement {
   removeAttribute(name) { this.attributes.delete(String(name)); }
   addEventListener() {}
   focus() {}
+  querySelector(selector) {
+    for (const child of this.children) {
+      if (child.tagName?.toLowerCase() === selector) return child;
+      const found = child.querySelector?.(selector);
+      if (found) return found;
+    }
+    return null;
+  }
 
   get textContent() {
     if (this.children.length === 0) return this._text;

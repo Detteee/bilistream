@@ -78,6 +78,14 @@ class FakeElement {
   click() { return this.dispatch('click'); }
   focus() {}
   select() {}
+  querySelector(selector) {
+    for (const child of this.children) {
+      if (child.tagName?.toLowerCase() === selector) return child;
+      const found = child.querySelector?.(selector);
+      if (found) return found;
+    }
+    return null;
+  }
   closest(selector) {
     if (selector.startsWith('.') && this.className.split(/\s+/).includes(selector.slice(1))) return this;
     return this.parentNode?.closest?.(selector) || null;

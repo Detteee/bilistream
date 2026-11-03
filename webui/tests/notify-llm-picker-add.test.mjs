@@ -90,11 +90,13 @@ class FakeElement {
     if (selector.startsWith('.') && this.className.split(/\s+/).includes(selector.slice(1))) return this;
     return this.parentNode?.closest?.(selector) || null;
   }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   querySelectorAll(selector) {
     const out = [];
     const walk = node => {
       if (!node || !node.children) return;
       for (const child of node.children) {
+        if (child.tagName?.toLowerCase() === selector) out.push(child);
         if (selector.startsWith('.') && String(child.className || '').split(/\s+/).includes(selector.slice(1))) {
           out.push(child);
         }
