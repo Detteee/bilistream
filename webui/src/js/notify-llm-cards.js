@@ -474,7 +474,7 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded) {
   vision.className = 'notify-llm-model-vision-field';
   vision.setAttribute('for', visionInput.id);
   const visionText = doc.createElement('span');
-  visionText.textContent = '探图';
+  visionText.textContent = 'Image View';
   vision.append(visionInput, visionText);
   const context = numberInput(doc, `notify-llm-model-ctx-${key}-${modelIndex}`, 'notify-llm-model-ctx', model.context_window, 0, 2000000);
   context.placeholder = '0';
@@ -788,7 +788,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     title.textContent = `${item.group || `群 ${item.local_id}`}${item.kind === 'member' ? ` · ${item.title}` : ''}`;
     const remove = doc.createElement('button');
     remove.type = 'button';
-    remove.className = 'btn-ghost compact-btn notify-llm-memory-delete';
+    remove.className = 'btn-ghost compact-btn btn-danger notify-llm-memory-delete';
     remove.textContent = '删除';
     remove.disabled = disabled || !item.id;
     remove.setAttribute('aria-label', `删除 ${title.textContent} 的这条${kind.textContent}`);

@@ -5318,6 +5318,123 @@ html.light-theme .analytics {
   gap: var(--sp-6);
 }
 
+/* Notification actions stay visible before hover. Scope the palette to this
+   workspace and its model picker; the rest of the application's buttons keep
+   their own hierarchy. Use opaque surfaces so nested cards don't wash them out. */
+:is(#view-notify, #notify-llm-picker) {
+  --notify-action-border: color-mix(in srgb, var(--text-dim) 65%, var(--surface-3));
+  --notify-action-bg: var(--surface-1);
+  --notify-action-hover: color-mix(in srgb, var(--brand) 10%, var(--surface-2));
+  --notify-action-danger-bg: color-mix(in srgb, var(--danger) 7%, var(--surface-1));
+}
+
+:is(#view-notify, #notify-llm-picker) :is(.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, .area-modal-cancel-btn, .area-modal-confirm-btn) {
+  border: 1px solid var(--notify-action-border);
+  background: var(--notify-action-bg);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+  text-decoration: none;
+}
+
+:is(#view-notify, #notify-llm-picker) a:is(.btn-secondary, .btn-ghost) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-sm);
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+:is(#view-notify, #notify-llm-picker) :is(.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, .area-modal-cancel-btn, .area-modal-confirm-btn):hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--notify-action-hover);
+  color: var(--text);
+}
+
+:is(#view-notify, #notify-llm-picker) :is(.btn-primary, .area-modal-confirm-btn) {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: var(--text-on-accent);
+}
+
+:is(#view-notify, #notify-llm-picker) :is(.btn-primary, .area-modal-confirm-btn):hover:not(:disabled) {
+  border-color: var(--brand-hi);
+  background: var(--brand-hi);
+  color: var(--text-on-accent);
+}
+
+/* Danger wins even when an existing action also carries btn-ghost. */
+:is(#view-notify, #notify-llm-picker) .btn-danger {
+  border-color: color-mix(in srgb, var(--danger) 78%, var(--surface-1));
+  background: var(--notify-action-danger-bg);
+  color: var(--danger);
+}
+
+:is(#view-notify, #notify-llm-picker) .btn-danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface-1));
+  color: var(--danger);
+}
+
+:is(#view-notify, #notify-llm-picker) :is(button, a.btn-ghost):focus-visible {
+  outline: 3px solid var(--brand);
+  outline-offset: 3px;
+}
+
+:is(#view-notify, #notify-llm-picker) :is(.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, .area-modal-cancel-btn, .area-modal-confirm-btn):active:not(:disabled) {
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 18%);
+}
+
+:is(#view-notify, #notify-llm-picker) button:disabled {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--text-mute);
+  box-shadow: none;
+  opacity: 1;
+}
+
+#view-notify .settings-inline-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  margin-top: var(--sp-3);
+}
+
+#view-notify .settings-inline-row > label {
+  margin: 0;
+}
+
+#view-notify .settings-inline-value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  white-space: nowrap;
+}
+
+#view-notify .settings-inline-value > input {
+  width: 6rem;
+}
+
+#view-notify .notify-llm-provider-head {
+  flex-wrap: wrap;
+}
+
+#view-notify .notify-llm-provider-info {
+  flex: 1 1 13rem;
+  flex-wrap: wrap;
+}
+
+#view-notify .notify-llm-provider-name {
+  flex: 1 1 9rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+#view-notify .notify-llm-provider-actions {
+  margin-left: auto;
+}
+
 /* panel head: 图标块 + 标题 / 副标题两行，操作区靠右。 */
 #view-notify .notify-settings > .panel > .panel__head {
   display: grid;
@@ -5841,7 +5958,7 @@ html.light-theme .analytics {
 
 #view-notify .notify-llm-tab[aria-selected="true"] {
   color: var(--brand);
-  border-color: var(--line);
+  border-color: var(--brand);
   background: var(--surface-1);
   box-shadow: var(--sh-1);
 }
@@ -5897,10 +6014,10 @@ html.light-theme .analytics {
   gap: var(--sp-2);
   min-height: 32px;
   padding: var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-1);
-  border: 1px solid var(--line);
+  border: 1px solid var(--notify-action-border);
   border-radius: var(--r-pill);
-  background: var(--surface-2);
-  color: var(--text-dim);
+  background: var(--notify-action-bg);
+  color: var(--text);
   font: inherit;
   font-size: var(--fs-sm);
   cursor: pointer;
@@ -5910,7 +6027,8 @@ html.light-theme .analytics {
 }
 
 #view-notify .notify-llm-ready-chip:hover {
-  border-color: var(--line-strong);
+  border-color: var(--brand);
+  background: var(--notify-action-hover);
   color: var(--text);
 }
 
@@ -7470,7 +7588,7 @@ html.light-theme .analytics {
 .notify-sticker-tabs, .notify-sticker-toolbar, .notify-sticker-actions,
 .notify-sticker-pagination, .notify-sticker-bulk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .notify-sticker-tabs { margin: 14px 0 16px; }
-.notify-sticker-tabs .is-active { color: var(--brand); border-color: var(--brand); background: color-mix(in srgb, var(--brand) 9%, transparent); }
+#view-notify .notify-sticker-tabs .is-active { color: var(--brand); border-color: var(--brand); background: color-mix(in srgb, var(--brand) 9%, var(--surface-1)); }
 .notify-sticker-panel { min-width: 0; }
 .notify-sticker-panel label:not(.notify-sticker-check) { display: grid; gap: 6px; font-size: 12px; }
 .notify-sticker-panel input:not([type="checkbox"]), .notify-sticker-panel select,
@@ -7522,23 +7640,36 @@ html.light-theme .analytics {
 /* —— A∥B: 我的字体 + 接话闸门五段过程 (2026-11-03) —— */
 #view-notify .notify-font-source-toggle {
   display: inline-flex;
-  border: 1px solid var(--border, #303b4e);
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid var(--line-strong);
   border-radius: 8px;
-  overflow: hidden;
+  background: var(--surface-2);
   margin: 0 0 10px;
 }
 #view-notify .notify-font-source-btn {
   font: inherit;
-  border: 0;
-  background: var(--surface-raised, transparent);
-  color: var(--text-muted, #a4b0c5);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
   padding: 6px 12px;
   cursor: pointer;
 }
+#view-notify .notify-font-source-btn:hover:not(:disabled) {
+  border-color: var(--notify-action-border);
+  background: var(--notify-action-bg);
+  color: var(--text);
+}
 #view-notify .notify-font-source-btn.is-selected {
-  background: color-mix(in srgb, var(--accent, #94b7ff) 18%, transparent);
-  color: var(--accent, #94b7ff);
+  border-color: var(--brand);
+  background: var(--notify-action-bg);
+  color: var(--brand);
   font-weight: 600;
+}
+#view-notify .notify-font-source-btn.is-selected:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--notify-action-hover);
+  color: var(--brand);
 }
 #view-notify .notify-font-entry,
 #view-notify .notify-font-template {
