@@ -2681,10 +2681,10 @@
               <section class="notify-section" id="notify-card-font" aria-labelledby="notify-card-font-title">
                 <h3 class="subsection-title" id="notify-card-font-title">
                   <span>查询图字体</span>
-                  <span class="notify-save-mode" data-mode="apply" title="「下载并应用」才提交字体选择">应用后生效</span>
+                  <span class="notify-save-mode" data-mode="apply" title="「应用选择」才提交启用池">应用后生效</span>
                   <span class="cluster-badge" id="notify-card-font-badge" role="status">读取中</span>
                 </h3>
-                <p class="settings-help-text">已安装的字体会继续可用；查询图会从已启用的字体中随机选一个。</p>
+                <p class="settings-help-text" id="notify-card-font-help">查询图用的字体保存在<strong>当前节点</strong>。可添加下载链接或上传字体文件；勾选已安装的字体后点「应用选择」。勾多个时每次随机用其中一个。</p>
                 <div class="notify-font-picker">
                   <span class="notify-font-mark" aria-hidden="true">Aa</span>
                   <span class="notify-font-summary-text">
@@ -2694,41 +2694,52 @@
                   <button type="button" class="btn-secondary compact-btn notify-font-disclosure" id="notify-card-font-disclosure"
                     aria-expanded="false" aria-controls="notify-card-font-panel" disabled>
                     <svg class="notify-font-disclosure-icon" aria-hidden="true"><use href="#i-chevron" /></svg>
-                    <span class="notify-font-disclosure-label">选择字体</span>
+                    <span class="notify-font-disclosure-label">管理字体</span>
                   </button>
                 </div>
                 <div class="notify-font-panel" id="notify-card-font-panel" hidden>
-                  <section class="notify-font-group" aria-labelledby="notify-card-font-installed-title">
+                  <section class="notify-font-group" aria-labelledby="notify-card-font-mine-title">
                     <div class="notify-font-group-head">
-                      <h4 class="notify-font-group-title" id="notify-card-font-installed-title">已安装</h4>
+                      <h4 class="notify-font-group-title" id="notify-card-font-mine-title">我的字体</h4>
                       <span class="cluster-badge" id="notify-card-font-installed-count" role="status">0 个</span>
-                      <div class="notify-watch-bulk notify-font-bulk">
-                        <button type="button" class="btn-ghost" id="notify-card-font-select-all">全选</button>
-                        <button type="button" class="btn-ghost" id="notify-card-font-clear">清除</button>
-                      </div>
                     </div>
-                    <p class="settings-help-text notify-font-empty" id="notify-card-font-installed-empty">还没有安装可选字体；查询图会使用服务器自带的 CJK 字体。</p>
-                    <ul class="notify-font-list" id="notify-card-font-list" aria-labelledby="notify-card-font-installed-title"></ul>
+                    <p class="settings-help-text notify-font-empty" id="notify-card-font-installed-empty">还没有字体。添加下载链接或上传文件，或从示例填入。</p>
+                    <ul class="notify-font-list notify-font-mine-list" id="notify-card-font-list" aria-labelledby="notify-card-font-mine-title"></ul>
                   </section>
-                  <details class="notify-font-more" id="notify-card-font-more">
+
+                  <section class="notify-font-group notify-font-add" aria-labelledby="notify-card-font-add-title">
+                    <h4 class="notify-font-group-title" id="notify-card-font-add-title">添加字体</h4>
+                    <div class="notify-font-source-toggle" role="group" aria-label="字体来源">
+                      <button type="button" class="notify-font-source-btn is-selected" id="notify-card-font-source-download" aria-pressed="true">下载链接</button>
+                      <button type="button" class="notify-font-source-btn" id="notify-card-font-source-upload" aria-pressed="false">上传文件</button>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-card-font-add-label">显示名</label>
+                      <input type="text" id="notify-card-font-add-label" maxlength="64" autocomplete="off" placeholder="例如：我的圆体（直播专用）">
+                    </div>
+                    <div class="control-group" id="notify-card-font-add-url-box">
+                      <label for="notify-card-font-add-url">下载链接</label>
+                      <input type="url" id="notify-card-font-add-url" placeholder="https://example.com/font.ttf" aria-describedby="notify-card-font-add-url-help">
+                      <small class="settings-help-text" id="notify-card-font-add-url-help">字体文件直链（HTTPS），不是网页或压缩包</small>
+                    </div>
+                    <div class="control-group" id="notify-card-font-add-file-box" hidden>
+                      <label for="notify-card-font-add-file">字体文件</label>
+                      <input type="file" id="notify-card-font-add-file" accept=".ttf,.otf,.ttc,.woff,.woff2,font/ttf,font/otf">
+                      <small class="settings-help-text" id="notify-card-font-add-file-name">未选择文件</small>
+                    </div>
+                    <div class="notify-font-actions">
+                      <button type="button" class="btn-primary" id="notify-card-font-add">添加并安装</button>
+                    </div>
+                  </section>
+
+                  <details class="notify-font-more" id="notify-card-font-templates">
                     <summary>
-                      <span>添加更多字体</span>
-                      <span class="notify-font-more-count" id="notify-card-font-available-count">0 个可选</span>
+                      <span>从示例填入（可选）</span>
                     </summary>
-                    <p class="settings-help-text">可选的开源 CJK 字体，勾选后会下载到服务器；不需要可以跳过。</p>
-                    <ul class="notify-font-list" id="notify-card-font-available-list" aria-label="可选字体"></ul>
+                    <p class="settings-help-text">填入后可改名、删除；不会自动下载。</p>
+                    <ul class="notify-font-list" id="notify-card-font-template-list" aria-label="示例字体"></ul>
                   </details>
-                  <section class="notify-font-group" aria-labelledby="notify-card-font-custom-title">
-                    <div class="notify-font-group-head">
-                      <h4 class="notify-font-group-title" id="notify-card-font-custom-title">自定义字体</h4>
-                      <span class="cluster-badge" id="notify-card-font-custom-state" role="status">未安装</span>
-                    </div>
-                    <p class="settings-help-text">已经装好的直链可以继续使用；填写新直链会下载替换。</p>
-                    <ul class="notify-font-list notify-font-custom-list" id="notify-card-font-custom-list" aria-labelledby="notify-card-font-custom-title"></ul>
-                    <div class="notify-font-custom" id="notify-card-font-custom" hidden>
-                      <input type="url" id="notify-card-font-url" placeholder="https://example.com/font.ttf" aria-label="自定义字体直链">
-                    </div>
-                  </section>
+
                   <section class="notify-font-group" aria-labelledby="notify-card-emoji-title">
                     <div class="notify-font-group-head">
                       <h4 class="notify-font-group-title" id="notify-card-emoji-title">标题符号</h4>
@@ -2736,8 +2747,14 @@
                     <p class="settings-help-text" id="notify-card-emoji-help">标题 emoji 用这项，不参与随机。单色轮廓，和标题同色。</p>
                     <ul class="notify-font-list notify-font-emoji" id="notify-card-emoji-font" aria-labelledby="notify-card-emoji-title"></ul>
                   </section>
+
+                  <div class="notify-font-preview-wrap" id="notify-card-font-preview-wrap">
+                    <img id="notify-card-font-preview" alt="字体预览样例卡" hidden width="320" height="180">
+                    <button type="button" class="btn-ghost compact-btn" id="notify-card-font-preview-close" hidden>关闭预览</button>
+                  </div>
+
                   <div class="notify-font-actions">
-                    <button type="button" class="btn-primary" id="notify-card-font-apply">下载并应用</button>
+                    <button type="button" class="btn-primary" id="notify-card-font-apply">应用选择</button>
                     <span class="settings-help-text notify-font-status" id="notify-card-font-status"></span>
                   </div>
                 </div>
@@ -2878,7 +2895,30 @@
                     <span>接话闸门</span>
                     <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
                   </h3>
-                  <p class="settings-help-text" id="notify-llm-participation-help">消息按左→右过闸：硬过滤 → 唤醒 → 限流 → 快判 → 发送。观察条的「为什么」与日志共用同一套中文原因；静音到期会自动恢复，也可点「恢复」立即解除。</p>
+                  <p class="settings-help-text" id="notify-llm-participation-help">消息按五步走：消息检查 → 接话条件 → 话量预算 → Jev判断 → 回复与发送。颜色只辅助，原因文字为准；静音到期会自动恢复，也可点「恢复」立即解除。</p>
+
+                  <div class="notify-llm-gate-live" id="notify-llm-gate-live" hidden>
+                    <div class="notify-llm-gate-live-head">
+                      <label class="notify-llm-gate-group-label" for="notify-llm-gate-group">查看群</label>
+                      <select id="notify-llm-gate-group" aria-label="接话过程所在群"></select>
+                    </div>
+                    <div class="notify-llm-gate-live-strip" id="notify-llm-gate-live-strip">
+                      <div class="notify-llm-gate-live-title">
+                        <span class="notify-llm-gate-pulse" id="notify-llm-gate-pulse" aria-hidden="true"></span>
+                        <div>
+                          <strong id="notify-llm-gate-live-heading">处理中</strong>
+                          <small id="notify-llm-gate-live-detail">等待同步</small>
+                        </div>
+                      </div>
+                      <div class="notify-llm-gate-live-timing" id="notify-llm-gate-live-timing" hidden>
+                        <span>本轮耗时</span>
+                        <b id="notify-llm-gate-live-elapsed"></b>
+                      </div>
+                    </div>
+                    <ol class="notify-llm-gate-pipeline" id="notify-llm-gate-pipeline" aria-label="消息处理进度"></ol>
+                    <p class="settings-help-text notify-llm-gate-reason-line" id="notify-llm-gate-reason-line" hidden></p>
+                  </div>
+
                   <div class="notify-llm-gate-legend" id="notify-llm-participation-legend" role="list" aria-label="接话闸门图例"></div>
                   <p class="settings-help-text notify-llm-gate-footnote" id="notify-llm-participation-footnote">机器人刚发过消息/通知时，下一句（除 @/引用）必经快判。</p>
                   <p class="settings-help-text notify-llm-gate-footnote" id="notify-llm-participation-footnote-inflight">生成中续话，落地后再判</p>

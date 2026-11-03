@@ -411,15 +411,15 @@ test('R1: writer refusals are only dropped against status fetched after the refu
   assert.equal(liveRefusal(err({ code: 'not_owner', owner: 'osaka-2' }), 'openid', local, true), null, 'fresh local status drops it');
 });
 
-test('font apply uses setButtonLoading(button, icon, loading) like other notify mutations', async () => {
+test('font library controller wires FontLibrary v2 routes', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../src/js/notify.js', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('async function applyCardFonts'), src.indexOf('function startGroupRename'));
-  assert.match(body, /setButtonLoading\(button, null, true\)/,
-    'loading state is (button, icon, on), not a swapped boolean that has no classList');
-  assert.match(body, /setButtonLoading\(button, null, false\)/,
-    'the finally path restores the same argument order');
-  assert.match(body, /emoji: emojiFontChecked\(\)/, 'font apply sends the independent emoji flag');
+  const src = readFileSync(new URL('../src/js/notify-font-library.js', import.meta.url), 'utf8');
+  assert.match(src, /putJson\('\/api\/notify\/fonts\/selection'/, 'apply selection uses selection route');
+  assert.match(src, /postJson\('\/api\/notify\/fonts'/, 'create uses POST /fonts');
+  assert.match(src, /\/install/, 'install path present');
+  assert.match(src, /setButtonLoading\(button, null, true\)/, 'loading uses (button, icon, on)');
+  assert.match(src, /emoji: emojiChecked\(lib\)/, 'selection sends independent emoji flag');
+  assert.match(src, /expected_revision/, 'CAS revision on mutations');
 });
 
 test('watch and font lists fill columns from the panel width, not the viewport', async () => {
@@ -438,16 +438,19 @@ test('watch and font lists fill columns from the panel width, not the viewport',
   assert.match(html, /<section class="notify-section notify-watch" id="notify-group-watch"[^>]*\bhidden\b/,
     'group watch list is hidden until JS finds a ticked group');
   assert.match(html, /id="notify-group-watch-select-all"/, 'group watch list has select-all');
-  assert.match(html, /id="notify-card-font-select-all"/, 'query-card fonts have select-all');
+  assert.match(html, /id="notify-card-font-mine-title"/, 'my-fonts section title present');
   assert.match(html, /id="notify-card-emoji-font"/, 'emoji fallback is a separate roster');
-  assert.match(html, /可选的开源 CJK 字体，勾选后会下载到服务器/, 'optional catalog copy stays neutral');
+  assert.match(html, /从示例填入/, 'LXGW templates live under 从示例填入');
   assert.match(html, /<div class="notify-font-panel" id="notify-card-font-panel" hidden>/,
     'font library starts collapsed behind the summary row');
   assert.match(html, /id="notify-card-font-disclosure"[^>]*aria-controls="notify-card-font-panel"/,
     'font library opens from an explicit disclosure button');
-  assert.match(html, /id="notify-card-font-available-list"/, 'optional fonts live in their own list');
-  assert.match(html, /id="notify-card-font-custom-list"/, 'custom URL font has its own list');
+  assert.match(html, /id="notify-card-font-template-list"/, 'templates have their own list');
+  assert.match(html, /id="notify-card-font-add"/, 'add-and-install primary action');
+  assert.match(html, /管理字体/, 'collapsed disclosure says 管理字体');
   assert.match(html, /标题 emoji 用这项，不参与随机/, 'emoji help stays off the CJK random pool');
+  assert.match(html, /id="notify-llm-gate-pipeline"/, 'gate five-step pipeline present');
+  assert.match(html, /id="notify-llm-gate-live"/, 'gate live strip present');
   assert.match(html, /id="notify-watch-disclosure"[^>]*aria-controls="notify-watch-body"/,
     'private watch roster opens from a disclosure button');
   assert.match(html, /<div class="notify-watch-body" id="notify-watch-body" hidden>/,

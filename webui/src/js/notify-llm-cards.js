@@ -5,6 +5,15 @@
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchActiveIndex, searchProviderRole, LLM_SEARCH_PRIORITY_HELP, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import {
+  GATE_PROCESS_STAGES,
+  gateNodeState,
+  gateNodeDetail,
+  gateLiveCopy,
+  gateElapsedSeconds,
+  formatGateElapsed,
+  pickGateDecision,
+} from './notify-llm-gate-process.js';
 
 /// 显隐是渲染层最常用的一步；交互层也要用，所以放在模块顶层。
 import { renderStickerManager } from './notify-llm-sticker-cards.js';
@@ -32,6 +41,15 @@ export function createCardsState() {
 export function bindCards(state = createCardsState(), handlers = {}) {
   const elements = () => llmElements();
 
+
+
+/** Live gate process: reuse DOM by trace_id; update only when revision changes. */
+const gateProcessState = {
+  localId: '',
+  traceId: null,
+  revision: null,
+  wired: false,
+};
 
 function setText(el, text) {
   if (el) el.textContent = text;
@@ -917,6 +935,178 @@ function renderContextInto(doc, els, context) {
   }));
 }
 
+
+function reduceMotionPreferred(doc) {
+  try {
+    return Boolean(doc?.defaultView?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+function ensureGatePipeline(doc, pipeline) {
+  if (!pipeline) return [];
+  if (pipeline.childElementCount === GATE_PROCESS_STAGES.length) {
+    return [...pipeline.children];
+  }
+  pipeline.replaceChildren(...GATE_PROCESS_STAGES.map(stage => {
+    const li = doc.createElement('li');
+    li.className = 'notify-llm-gate-stage';
+    li.dataset.stage = stage.id;
+    li.dataset.state = 'pending';
+    const node = doc.createElement('div');
+    node.className = 'notify-llm-gate-node';
+    node.setAttribute('aria-hidden', 'true');
+    const title = doc.createElement('h3');
+    title.textContent = stage.title;
+    const detail = doc.createElement('p');
+    detail.textContent = '尚未到达';
+    li.append(node, title, detail);
+    return li;
+  }));
+  return [...pipeline.children];
+}
+
+function renderGateProcessInto(doc, els, participation, options = {}) {
+  const live = els?.gateLive;
+  const pipeline = els?.gatePipeline;
+  if (!live || !pipeline) return;
+
+  const view = participation && typeof participation === 'object' ? participation : {};
+  const groups = Array.isArray(view.groups) ? view.groups : [];
+  const decisions = Array.isArray(view.decisions) ? view.decisions : [];
+  const now = Number.isInteger(view.now) ? view.now : Math.floor(Date.now() / 1000);
+
+  live.hidden = groups.length === 0 && decisions.length === 0;
+  gateProcessState.last = { doc, els, view, options };
+
+  const select = els.gateGroup;
+  if (select) {
+    const optionsIds = groups.map(group => String(group.local_id));
+    if (!optionsIds.includes(String(gateProcessState.localId))) {
+      gateProcessState.localId = optionsIds[0] || '';
+      gateProcessState.traceId = null;
+      gateProcessState.revision = null;
+    }
+    const wanted = optionsIds.map(id => {
+      const group = groups.find(item => String(item.local_id) === id);
+      return { id, label: group?.label || `群 ${id}` };
+    });
+    // Rebuild select only when membership/labels change — keep focus.
+    const sig = wanted.map(item => `${item.id}:${item.label}`).join('|');
+    if (select.dataset.sig !== sig) {
+      select.dataset.sig = sig;
+      select.replaceChildren(...wanted.map(item => {
+        const opt = doc.createElement('option');
+        opt.value = item.id;
+        opt.textContent = item.label;
+        return opt;
+      }));
+    }
+    if (select.value !== String(gateProcessState.localId)) {
+      select.value = String(gateProcessState.localId || '');
+    }
+    if (!gateProcessState.wired) {
+      gateProcessState.wired = true;
+      select.addEventListener('change', () => {
+        gateProcessState.localId = select.value;
+        gateProcessState.traceId = null;
+        gateProcessState.revision = null;
+        const last = gateProcessState.last;
+        if (last) renderGateProcessInto(last.doc, last.els, last.view, last.options);
+      });
+    }
+  }
+
+  const decision = pickGateDecision(decisions, gateProcessState.localId);
+  const nodes = ensureGatePipeline(doc, pipeline);
+  const reduced = reduceMotionPreferred(doc) || doc.documentElement?.classList?.contains('reduce-motion');
+  if (live.classList && typeof live.classList.toggle === 'function') {
+    live.classList.toggle('is-reduced-motion', reduced);
+  }
+
+  if (!decision) {
+    gateProcessState.traceId = null;
+    gateProcessState.revision = null;
+    if (els.gateLiveHeading) els.gateLiveHeading.textContent = '处理中';
+    if (els.gateLiveDetail) els.gateLiveDetail.textContent = '等待同步';
+    if (els.gateLiveTiming) els.gateLiveTiming.hidden = true;
+    if (els.gatePulse) els.gatePulse.dataset.mode = 'idle';
+    if (els.gateReasonLine) {
+      els.gateReasonLine.hidden = true;
+      els.gateReasonLine.textContent = '';
+    }
+    for (const li of nodes) {
+      li.dataset.state = 'pending';
+      li.removeAttribute('aria-current');
+      const detail = li.querySelector('p');
+      if (detail) detail.textContent = '尚未到达';
+    }
+    return;
+  }
+
+  const sameTrace = decision.trace_id && decision.trace_id === gateProcessState.traceId;
+  const sameRevision = sameTrace && decision.revision != null && decision.revision === gateProcessState.revision;
+  // Always allow live elapsed refresh; node states only when revision changes (or first paint).
+  const liveCopy = gateLiveCopy(decision);
+  if (els.gateLiveHeading) els.gateLiveHeading.textContent = liveCopy.title;
+  if (els.gateLiveDetail) els.gateLiveDetail.textContent = liveCopy.detail || '';
+  const elapsed = gateElapsedSeconds(decision, now);
+  if (els.gateLiveTiming && els.gateLiveElapsed) {
+    if (elapsed == null || !decision.stage) {
+      els.gateLiveTiming.hidden = true;
+      els.gateLiveElapsed.textContent = '';
+    } else {
+      els.gateLiveTiming.hidden = false;
+      els.gateLiveElapsed.textContent = formatGateElapsed(elapsed);
+    }
+  }
+  if (els.gatePulse) {
+    const mode = !decision.stage
+      ? 'idle'
+      : (decision.activity === 'terminal' ? (decision.sent ? 'sent' : 'stop') : 'active');
+    els.gatePulse.dataset.mode = mode;
+  }
+  if (els.gateReasonLine) {
+    const why = decision.reason_zh || decision.why || '';
+    if (why && why !== '…' && why !== '—') {
+      els.gateReasonLine.hidden = false;
+      els.gateReasonLine.textContent = why;
+    } else {
+      els.gateReasonLine.hidden = true;
+      els.gateReasonLine.textContent = '';
+    }
+  }
+
+  if (sameRevision) return;
+
+  gateProcessState.traceId = decision.trace_id || null;
+  gateProcessState.revision = decision.revision == null ? null : decision.revision;
+
+  // U-B7: missing stage →「处理中」only; do not fabricate five-step progress.
+  if (!decision.stage) {
+    for (const li of nodes) {
+      li.dataset.state = 'pending';
+      li.removeAttribute('aria-current');
+      const detail = li.querySelector('p');
+      if (detail) detail.textContent = '尚未到达';
+    }
+    return;
+  }
+
+  const pathMap = new Map((decision.path || []).map(step => [step.stage, step]));
+  for (const li of nodes) {
+    const stageId = li.dataset.stage;
+    const step = pathMap.get(stageId) || { stage: stageId, status: 'pending' };
+    const state = gateNodeState(step, decision.activity, decision.outcome);
+    li.dataset.state = state;
+    if (state === 'active') li.setAttribute('aria-current', 'step');
+    else li.removeAttribute('aria-current');
+    const detail = li.querySelector('p');
+    if (detail) detail.textContent = gateNodeDetail(stageId, state, decision.activity);
+  }
+}
+
 function renderParticipationInto(doc, els, participation, options = {}) {
   renderContextInto(doc, els, participation?.context);
   if (!els?.participationGroups && !els?.participationDecisions && !els?.participationLegend) return;
@@ -931,6 +1121,7 @@ function renderParticipationInto(doc, els, participation, options = {}) {
   setText(els.participationCount, `${groups.length} 个群 · ${decisions.length} 条决策`);
 
   renderParticipationLegend(doc, els, layers);
+  renderGateProcessInto(doc, els, view, options);
 
   if (els.participationGroups) {
     els.participationGroups.replaceChildren(...groups.map(group => {

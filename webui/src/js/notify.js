@@ -2,6 +2,7 @@
 // button; never part of the /api/config patch.
 
 import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
+import { createFontLibraryController } from './notify-font-library.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
 import { notifyLlmUpdate } from './notify-llm.js';
@@ -19,7 +20,6 @@ import {
   clearSecretFlow, createSeq, liveRefusal, revealRefusal, secretLostRefusal, mergeDraft, refusalSurvivesEdit, unbindFlow, notifyRefusal, openidGate, sameForm, selectState, senderBlockView, senderOutcome, staleLocalFailure, validateForm, nodeSignature, reuseRows,
   baseGeneration, appIdSet, appIdLine, saveBody, bodyCarriesCredentials, clearSecretBody, clearSecretConfirm, credentialPending, pendingCredentialBadge, rebindHint, appIdEmpty,
   APPSECRET_HELP_SYNC, APPID_HELP_SYNC, APPID_EMPTY, pendingSettingsForm, LOCAL_SETTINGS_PENDING_TEXT,
-  cardFontApplyError,
 } from './notify-state.js';
 
 const FIELDS = {
@@ -56,9 +56,7 @@ let watchSig = '';      // inputs of the last renderWatch(); skip identical re-r
 let groupWatchDraft = [];   // 群开播关注列表 being edited (independent draft)
 let groupWatchSig = '';
 let groupsSig = '';
-let cardFontSig = '';
-let cardFontUrl = '';
-let cardFontOpen = false;
+let fontLibrary = null;
 let statusSig = '';     // same for renderStatus()
 let statusRowCache = new Map();  // key -> { el, sig }: rows that survived a redraw
 let liveEventsError = '';  // inline invalid_field copy for the B站直播间开播/下播/换台 switch
@@ -528,261 +526,19 @@ function syncGroupWatchSection() {
   syncWatchBody(GROUP_WATCH);
 }
 
-function cardFontSize(bytes) {
-  if (!bytes) return '0 MB';
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-function cardFontRow(font, onChange) {
-  const li = document.createElement('li');
-  li.className = 'notify-font-row';
-  const label = document.createElement('label');
-  label.className = 'notify-watch-option';
-  const input = document.createElement('input');
-  input.type = 'checkbox';
-  input.checked = Boolean(font.active);
-  input.disabled = busy || !settings;
-  input.dataset.font = font.id;
-  label.classList.toggle('is-selected', input.checked);
-  input.addEventListener('change', () => {
-    label.classList.toggle('is-selected', input.checked);
-    onChange();
+function ensureFontLibrary() {
+  if (fontLibrary) return fontLibrary;
+  fontLibrary = createFontLibraryController({
+    getSettings: () => settings,
+    setSettingsCard: card => { if (settings) settings.card_font = card; },
+    isBusy: () => busy,
+    onBusy: value => { busy = Boolean(value); },
   });
-  const text = document.createElement('span');
-  text.className = 'notify-watch-text';
-  const name = document.createElement('span');
-  name.className = 'notify-watch-name';
-  name.textContent = font.label;
-  const meta = document.createElement('span');
-  meta.className = 'notify-watch-meta';
-  const bits = [];
-  if (font.installed) bits.push(`已安装 ${cardFontSize(font.installed_bytes ?? font.size)}`);
-  else if (font.size) bits.push(`约 ${cardFontSize(font.size)}`);
-  if (font.id === 'custom' && font.installed) bits.push('填写新直链可替换');
-  meta.textContent = bits.join(' · ');
-  text.append(name, meta);
-  label.append(input, text);
-  li.append(label);
-  return li;
-}
-
-function fontLists() {
-  return ['notify-card-font-list', 'notify-card-font-available-list', 'notify-card-font-custom-list']
-    .map(id => $(id)).filter(Boolean);
-}
-
-function fontInputs() {
-  return fontLists().flatMap(list => [...list.querySelectorAll('input[data-font]')]);
-}
-
-function fontCatalog() {
-  return Array.isArray(settings?.card_font?.fonts) ? settings.card_font.fonts : [];
-}
-
-function installedFontIds() {
-  return new Set(fontCatalog().filter(font => font.installed).map(font => font.id));
-}
-
-function syncCardFontDisclosure() {
-  const button = $('notify-card-font-disclosure');
-  const panel = $('notify-card-font-panel');
-  const label = button?.querySelector('.notify-font-disclosure-label');
-  const open = Boolean(settings) && cardFontOpen;
-  if (button) {
-    button.disabled = !settings;
-    button.setAttribute('aria-expanded', String(open));
-    if (label) label.textContent = open ? '收起字体' : '选择字体';
-  }
-  if (panel) panel.hidden = !open;
+  return fontLibrary;
 }
 
 function renderCardFont() {
-  const list = $('notify-card-font-list');
-  if (!list) return;
-  const card = settings?.card_font;
-  const fonts = Array.isArray(card?.fonts) ? card.fonts : [];
-  const catalog = fonts.filter(font => font.id !== 'custom');
-  const installed = catalog.filter(font => font.installed);
-  const available = catalog.filter(font => !font.installed);
-  const custom = fonts.find(font => font.id === 'custom');
-  const apply = $('notify-card-font-apply');
-  if (apply) apply.disabled = busy || !settings;
-  const sig = JSON.stringify([fonts, card?.emoji, busy, Boolean(settings)]);
-  if (sig !== cardFontSig) {
-    cardFontSig = sig;
-    const onFontChange = () => {
-      syncCardFontCustom();
-      updateCardFontCopy(card);
-      syncCardFontBulk();
-    };
-    reconcileChildren(list, installed.map(font => cardFontRow(font, onFontChange)));
-    reconcileChildren($('notify-card-font-available-list'), available.map(font => cardFontRow(font, onFontChange)));
-    reconcileChildren($('notify-card-font-custom-list'), custom ? [cardFontRow(custom, onFontChange)] : []);
-    const emojiList = $('notify-card-emoji-font');
-    if (emojiList) {
-      reconcileChildren(emojiList, card?.emoji ? [cardFontRow(card.emoji, () => {
-        updateCardFontCopy(card);
-      })] : []);
-    }
-  }
-  const empty = $('notify-card-font-installed-empty');
-  if (empty) empty.hidden = installed.length > 0;
-  const installedCount = $('notify-card-font-installed-count');
-  if (installedCount) installedCount.textContent = installed.length ? `${installed.length} 个` : '未安装';
-  const availableCount = $('notify-card-font-available-count');
-  if (availableCount) availableCount.textContent = `${available.length} 个可选`;
-  const more = $('notify-card-font-more');
-  if (more) more.hidden = available.length === 0;
-  const customState = $('notify-card-font-custom-state');
-  if (customState) customState.textContent = custom?.installed ? '已安装' : '未安装';
-  const url = $('notify-card-font-url');
-  if (url && cardFontUrl && url.value !== cardFontUrl) url.value = cardFontUrl;
-  syncCardFontCustom();
-  updateCardFontCopy(card);
-  syncCardFontBulk();
-  syncCardFontDisclosure();
-}
-
-function syncCardFontCustom() {
-  const custom = $('notify-card-font-custom-list')?.querySelector('input[data-font="custom"]');
-  const box = $('notify-card-font-custom');
-  if (box) box.hidden = !custom?.checked;
-}
-
-function checkedCardFonts() {
-  return fontInputs()
-    .filter(input => input.checked)
-    .map(input => input.dataset.font);
-}
-
-function setCardFontChecks(checked) {
-  if (busy || !settings) return;
-  const installed = installedFontIds();
-  for (const input of fontInputs()) {
-    if (input.disabled) continue;
-    input.checked = checked ? installed.has(input.dataset.font) : false;
-    input.closest('.notify-watch-option')?.classList.toggle('is-selected', input.checked);
-  }
-  syncCardFontCustom();
-  updateCardFontCopy(settings.card_font);
-  syncCardFontBulk();
-}
-
-function syncCardFontBulk() {
-  const inputs = fontInputs();
-  const installed = installedFontIds();
-  const installedInputs = inputs.filter(input => installed.has(input.dataset.font));
-  const disabled = busy || !settings;
-  const selectAll = $('notify-card-font-select-all');
-  const clear = $('notify-card-font-clear');
-  if (selectAll) selectAll.disabled = disabled || !installedInputs.length || installedInputs.every(input => input.checked);
-  if (clear) clear.disabled = disabled || !inputs.some(input => input.checked);
-}
-
-function emojiFontChecked() {
-  return Boolean($('notify-card-emoji-font')?.querySelector('input')?.checked);
-}
-
-function fontDisplayName(font) {
-  return String(font?.label || '').replace(/\s*（[^）]*）$/, '') || font?.id || '';
-}
-
-function updateCardFontCopy(card) {
-  const checked = checkedCardFonts();
-  const saved = Array.isArray(card?.active) ? card.active : [];
-  const fonts = Array.isArray(card?.fonts) ? card.fonts : [];
-  const savedFonts = fonts.filter(font => saved.includes(font.id));
-  const installedCount = fonts.filter(font => font.installed).length;
-  const emojiChecked = emojiFontChecked();
-  const pending = JSON.stringify([...checked].sort()) !== JSON.stringify([...saved].sort())
-    || emojiChecked !== Boolean(card?.emoji?.active);
-  setBadge($('notify-card-font-badge'), !card
-    ? '读取中'
-    : installedCount ? `${installedCount} 个已安装` : (card.available ? '使用系统字体' : '未找到 CJK 字体'),
-  !card || card.available || installedCount ? '' : 'warn');
-  const summary = $('notify-card-font-summary');
-  const meta = $('notify-card-font-summary-meta');
-  if (!card) {
-    if (summary) summary.textContent = '读取中…';
-    if (meta) meta.textContent = '正在读取字体状态。';
-  } else if (saved.length) {
-    if (summary) summary.textContent = `${saved.length} 个字体已启用`;
-    if (meta) meta.textContent = savedFonts.map(fontDisplayName).join(' · ') + (pending ? ' · 待应用' : '');
-  } else if (installedCount) {
-    if (summary) summary.textContent = '未启用已安装字体';
-    if (meta) meta.textContent = '查询图会使用服务器自带的字体。';
-  } else if (card.available) {
-    if (summary) summary.textContent = '使用服务器 CJK 字体';
-    if (meta) meta.textContent = '查询图会使用服务器自带的字体。';
-  } else {
-    if (summary) summary.textContent = '未找到 CJK 字体';
-    if (meta) meta.textContent = '安装字体或填写自定义直链后再试。';
-  }
-  const status = $('notify-card-font-status');
-  if (!status) return;
-  const installed = card?.installed_bytes ? `已安装 ${cardFontSize(card.installed_bytes)}。` : '';
-  const emojiLine = emojiChecked
-    ? '标题 emoji 用 OpenMoji。'
-    : (card?.emoji_available ? '未勾选时用服务器已有的符号字体。' : '未勾选则跳过标题里的符号。');
-  const pendingLine = pending ? '点「下载并应用」后生效。' : '';
-  if (!saved.length && card && !card.available) {
-    status.textContent = '服务器没有 CJK 字体，请勾选至少一个字体并点「下载并应用」。';
-    return;
-  }
-  const cjkLine = saved.length
-    ? `查询图会从这 ${saved.length} 个字体里随机选择。`
-    : '未启用 CJK 字体，查询图使用服务器自带的。';
-  status.textContent = `${cjkLine}${emojiLine}${pendingLine}${installed}`;
-}
-
-async function applyCardFonts() {
-  const list = $('notify-card-font-list');
-  if (!list) return;
-  const active = checkedCardFonts();
-  const url = $('notify-card-font-url')?.value.trim() ?? '';
-  const error = $('notify-card-font-error');
-  if (error) {
-    error.hidden = true;
-    error.textContent = '';
-  }
-  const missing = cardFontApplyError(active, settings?.card_font?.available);
-  if (missing) {
-    if (error) {
-      error.textContent = missing;
-      error.hidden = false;
-    }
-    return;
-  }
-  const button = $('notify-card-font-apply');
-  if (button) {
-    button.textContent = '正在下载…';
-    button.setAttribute('aria-busy', 'true');
-  }
-  setButtonLoading(button, null, true);
-  try {
-    const result = await jsonRequest('PUT', '/api/notify/fonts', {
-      active,
-      custom_url: url || null,
-      emoji: emojiFontChecked(),
-    }, { timeoutMs: 300000 });
-    if (settings && result?.data?.card_font) {
-      settings.card_font = result.data.card_font;
-      cardFontSig = '';
-      renderCardFont();
-    }
-    showNotification('查询图字体已更新', 'success');
-  } catch (err) {
-    if (error) {
-      error.textContent = err?.message || '字体安装失败';
-      error.hidden = false;
-    }
-  } finally {
-    if (button) {
-      button.textContent = '下载并应用';
-      button.removeAttribute('aria-busy');
-    }
-    setButtonLoading(button, null, false);
-  }
+  ensureFontLibrary().render();
 }
 
 // Inline rename: the name span becomes an input; Enter/blur saves, Escape
@@ -1727,17 +1483,7 @@ export function initNotifySettings() {
   $('notify-clear-app-secret')?.addEventListener('click', clearSecret);
   $('notify-bind-btn')?.addEventListener('click', startBind);
   $('notify-bind-cancel')?.addEventListener('click', cancelBind);
-  $('notify-card-font-apply')?.addEventListener('click', applyCardFonts);
-  $('notify-card-font-disclosure')?.addEventListener('click', () => {
-    if (!settings) return;
-    cardFontOpen = !cardFontOpen;
-    syncCardFontDisclosure();
-  });
-  $('notify-card-font-select-all')?.addEventListener('click', () => setCardFontChecks(true));
-  $('notify-card-font-clear')?.addEventListener('click', () => setCardFontChecks(false));
-  $('notify-card-font-url')?.addEventListener('input', event => {
-    cardFontUrl = event.target.value;
-  });
+  ensureFontLibrary().wire();
   wireWatchPicker(PRIVATE_WATCH);
   wireWatchPicker(GROUP_WATCH);
   $('notify-refresh-btn')?.addEventListener('click', async () => {

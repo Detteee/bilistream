@@ -405,6 +405,16 @@ export const IDS = {
   participationInflightFootnote: 'notify-llm-participation-footnote-inflight',
   participationDecisions: 'notify-llm-participation-decisions',
   participationError: 'notify-llm-participation-error',
+  gateLive: 'notify-llm-gate-live',
+  gateGroup: 'notify-llm-gate-group',
+  gateLiveStrip: 'notify-llm-gate-live-strip',
+  gatePulse: 'notify-llm-gate-pulse',
+  gateLiveHeading: 'notify-llm-gate-live-heading',
+  gateLiveDetail: 'notify-llm-gate-live-detail',
+  gateLiveTiming: 'notify-llm-gate-live-timing',
+  gateLiveElapsed: 'notify-llm-gate-live-elapsed',
+  gatePipeline: 'notify-llm-gate-pipeline',
+  gateReasonLine: 'notify-llm-gate-reason-line',
   personaDefault: 'notify-llm-persona-default',
   personaList: 'notify-llm-persona-list',
   personaCount: 'notify-llm-persona-count',
@@ -854,6 +864,15 @@ export function decisionStripRow(decision, catalog = []) {
     }
   }
 
+  const stage = row.stage == null || row.stage === '' ? null : String(row.stage);
+  const activity = row.activity == null || row.activity === '' ? null : String(row.activity);
+  const path = Array.isArray(row.path)
+    ? row.path.map(step => ({
+      stage: String(step?.stage || ''),
+      status: String(step?.status || 'pending'),
+    })).filter(step => step.stage)
+    : null;
+
   return {
     local_id: row.local_id,
     label: String(row.label ?? ''),
@@ -877,6 +896,14 @@ export function decisionStripRow(decision, catalog = []) {
     send_label: sendLabel,
     why: reasonZh || (pending ? '…' : '—'),
     layer_label: participationLayerLabel(layer),
+    trace_id: row.trace_id == null || row.trace_id === '' ? null : String(row.trace_id),
+    revision: row.revision == null ? null : intOr(row.revision, null),
+    stage,
+    activity,
+    path,
+    stage_started_at: row.stage_started_at == null ? null : intOr(row.stage_started_at, null),
+    updated_at: row.updated_at == null ? null : intOr(row.updated_at, null),
+    finished_at: row.finished_at == null ? null : intOr(row.finished_at, null),
   };
 }
 
@@ -936,6 +963,14 @@ export function normalizeParticipation(value) {
       layer: row.layer == null || row.layer === '' ? null : String(row.layer),
       post_bot_next: row.post_bot_next === true,
       inflight_followup: row.inflight_followup === true,
+      trace_id: row.trace_id == null || row.trace_id === '' ? null : String(row.trace_id),
+      revision: row.revision == null ? null : intOr(row.revision, null),
+      stage: row.stage == null || row.stage === '' ? null : String(row.stage),
+      activity: row.activity == null || row.activity === '' ? null : String(row.activity),
+      path: Array.isArray(row.path) ? row.path : null,
+      stage_started_at: row.stage_started_at == null ? null : intOr(row.stage_started_at, null),
+      updated_at: row.updated_at == null ? null : intOr(row.updated_at, null),
+      finished_at: row.finished_at == null ? null : intOr(row.finished_at, null),
     };
     return [decisionStripRow(base, reasons)];
   });

@@ -273,9 +273,10 @@ test('N1–N3 CSS: five-col default, ≤900 wrap 3, ≤640 stack, denser chips (
   assert.doesNotMatch(css, /notify-llm-gate[^]*accordion/i);
 });
 
-test('N4 legend DOM: five layers + chip class; help 左→右 unchanged in HTML', async () => {
+test('N4 legend DOM: five layers + chip class; five-step help + live pipeline in HTML', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /消息按左→右过闸：硬过滤 → 唤醒 → 限流 → 快判 → 发送/);
+  assert.match(html, /消息检查 → 接话条件 → 话量预算 → Jev判断 → 回复与发送/);
+  assert.match(html, /id="notify-llm-gate-pipeline"/);
   assert.doesNotMatch(html, /notify-llm-gate-legend[\s\S]{0,200}<details/);
 
   const doc = makeDocument();
