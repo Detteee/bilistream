@@ -6832,6 +6832,11 @@ html.light-theme .analytics {
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* v2 cards carry 预览/改名/删除; the shared 12.5rem name-tile grid is too tight. */
+#view-notify .notify-font-mine-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
+}
+
 #view-notify .notify-font-empty {
   margin: var(--sp-2) 0 0;
   padding: var(--sp-3);
@@ -7527,12 +7532,20 @@ html.light-theme .analytics {
   border: 1px solid var(--border, #303b4e);
   border-radius: 8px;
   padding: 10px;
-  margin: 0 0 8px;
+  margin: 0;
+  min-width: 0;
   background: var(--surface, transparent);
+}
+/* Shared `.notify-font-list > li { display:flex }` is a row for name tiles.
+   v2 entries have head + actions; a row in a dense cell overlaps 预览/改名/删除. */
+#view-notify .notify-font-entry {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
 }
 #view-notify .notify-font-entry-head {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 10px;
   align-items: start;
 }
@@ -7545,14 +7558,19 @@ html.light-theme .analytics {
 #view-notify .notify-font-check.is-selected {
   /* selection chrome via checkbox; keep token-friendly */
 }
+#view-notify .notify-font-entry-text {
+  min-width: 0;
+}
 #view-notify .notify-font-entry-title {
   font-size: 13px;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 #view-notify .notify-font-entry-meta {
   font-size: 11px;
   color: var(--text-muted, #a4b0c5);
   margin-top: 2px;
+  overflow-wrap: anywhere;
 }
 #view-notify .notify-font-entry-status {
   font-size: 10px;
@@ -7561,6 +7579,7 @@ html.light-theme .analytics {
   border: 1px solid var(--border, #303b4e);
   color: var(--text-muted, #a4b0c5);
   white-space: nowrap;
+  justify-self: start;
 }
 #view-notify .notify-font-entry-status[data-state="installed"] {
   color: var(--ok, #75dcc0);
@@ -7584,7 +7603,8 @@ html.light-theme .analytics {
   align-items: center;
 }
 #view-notify .notify-font-entry-actions {
-  margin-top: 8px;
+  flex-shrink: 0;
+  margin-top: auto;
   padding-top: 8px;
   border-top: 1px solid var(--border, #303b4e);
 }
@@ -7619,22 +7639,6 @@ html.light-theme .analytics {
   grid-template-columns: auto 1fr;
   gap: 10px;
   align-items: center;
-}
-@media (max-width: 720px) {
-  #view-notify .notify-font-entry-head {
-    grid-template-columns: auto 1fr;
-  }
-  #view-notify .notify-font-entry-status {
-    grid-column: 2;
-  }
-  #view-notify .notify-font-entry-actions {
-    display: grid;
-    grid-template-columns: 1fr;
-  }
-  #view-notify .notify-font-entry-actions .btn-ghost,
-  #view-notify .notify-font-entry-actions .btn-secondary {
-    width: 100%;
-  }
 }
 
 #view-notify .notify-llm-gate-live {

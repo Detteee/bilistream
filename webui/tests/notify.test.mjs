@@ -461,6 +461,19 @@ test('watch and font lists fill columns from the panel width, not the viewport',
     'apply-row status is a flex item, not the default block help text');
 });
 
+test('installed font cards stack actions under the title inside the dense grid', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /#view-notify \.notify-font-entry \{[^}]*flex-direction:\s*column/s,
+    'entry is a column so 预览/改名/删除 cannot sit beside the title in a 12.5rem cell');
+  assert.match(css, /#view-notify \.notify-font-mine-list \{[^}]*minmax\(min\(18rem, 100%\), 1fr\)/s,
+    'my-fonts cards are wider than watch-style name tiles');
+  assert.match(css, /#view-notify \.notify-font-entry-head \{[^}]*grid-template-columns:\s*auto minmax\(0, 1fr\) auto/s,
+    'title column minmax(0,1fr) so long names wrap instead of overflowing the card');
+  assert.match(css, /#view-notify \.notify-font-entry-actions \{[^}]*margin-top:\s*auto/s,
+    'actions pin to the bottom of equal-height cards');
+});
+
 test('empty font apply is refused when the server has no CJK font', () => {
   assert.equal(cardFontApplyError([], false), '服务器没有CJK字体，请勾选至少一个字体并下载');
   assert.equal(cardFontApplyError([], true), '');
