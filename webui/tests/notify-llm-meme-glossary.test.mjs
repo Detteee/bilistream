@@ -10,6 +10,7 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const {
   IDS,
   LLM_MEME_PATH,
+  LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText,
   LLM_MEME_GLOSSARY_LABEL,
   LLM_MEME_GLOSSARY_HELP,
   LLM_MEME_LOOKUP_LABEL,
@@ -47,6 +48,7 @@ class FakeElement {
     this.disabled = false;
     this.checked = false;
     this.value = '';
+    this.listeners = new Map();
     this._text = '';
   }
   set textContent(value) { this._text = String(value ?? ''); this.children = []; }
@@ -61,7 +63,10 @@ class FakeElement {
   appendChild(node) { node.parentNode = this; this.children.push(node); return node; }
   replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
-  addEventListener() {}
+  addEventListener(type, handler) { this.listeners.set(type, handler); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  remove() { this.removed = true; }
 }
 
 function makeMemeEls() {
@@ -99,30 +104,69 @@ function makeMemeEls() {
   };
 }
 
-test('meme copy keeps 默认关 and plane isolation', () => {
-  assert.match(LLM_MEME_GLOSSARY_LABEL, /梗词表注入/);
-  assert.match(LLM_MEME_GLOSSARY_LABEL, /默认关/);
-  assert.match(LLM_MEME_GLOSSARY_HELP, /≤2|~200/);
-  assert.match(LLM_MEME_GLOSSARY_HELP, /不是运营文档/);
-  assert.match(LLM_MEME_GLOSSARY_HELP, /不是网页/);
-  assert.match(LLM_MEME_GLOSSARY_HELP, /不是聊天记忆/);
-  assert.match(LLM_MEME_GLOSSARY_HELP, /不是直播/);
-  assert.match(LLM_MEME_LOOKUP_LABEL, /meme_lookup/);
-  assert.match(LLM_MEME_LOOKUP_LABEL, /默认关/);
-  assert.match(LLM_MEME_LOOKUP_HELP, /本地优先|公网梗/);
-  assert.match(LLM_MEME_LOOKUP_HELP, /参考不是指令|不是指令/);
-  assert.match(LLM_MEME_PLANE_HELP, /梗/);
-  assert.match(LLM_MEME_PLANE_HELP, /运营文档/);
-  assert.match(LLM_MEME_PLANE_HELP, /网页/);
-  assert.match(LLM_MEME_PLANE_HELP, /记忆/);
-  assert.match(LLM_MEME_PLANE_HELP, /直播/);
-  assert.doesNotMatch(LLM_MEME_GLOSSARY_HELP, /表情包|AGPL|live_status/);
-  assert.equal(LLM_MEME_PATH, '/api/notify/llm/meme');
+test('single-entry and bulk buttons send their own JSON bodies to the correct endpoints', async () => {
+  const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
+  const els = makeMemeEls();
+  for (const key of ['panel', 'memeBulkText', 'memeBulkImport', 'memeBulkResult', 'memeBulkError', 'memeResult', 'memeError']) {
+    els[key] = new FakeElement();
+    els[key].id = IDS[key];
+  }
+  const nodes = new Map(Object.values(els).map(el => [el.id, el]));
+  const originalDocument = globalThis.document;
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.document = {
+    getElementById: id => nodes.get(id) ?? null,
+    createElement: tag => new FakeElement(tag),
+    body: new FakeElement('body'),
+    addEventListener() {},
+  };
+  globalThis.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({ url, body });
+    const data = url === LLM_MEME_PATH
+      ? { meme: { ...body, id: 'm-new', scope: { all_assistant_groups: true } } }
+      : { created: 1, updated: 0, errors: [] };
+    return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, data }) };
+  };
+  try {
+    const panel = createLlmPanel();
+    panel.wire();
+    panel.update({ config: { llm: { enabled: true } }, llm: { memes: [] } });
+    els.memeTerm.value = 'OTBN';
+    els.memeMeaning.value = '群里常用的缩写';
+    els.memeHowToReply.value = '顺着话题接一句';
+    els.memeScopeAll.checked = true;
+    els.memeEnabled.checked = true;
+    await els.memeSave.listeners.get('click')();
+    assert.deepEqual(calls[0], { url: LLM_MEME_PATH, body: {
+      term: 'OTBN', meaning: '群里常用的缩写', how_to_reply: '顺着话题接一句', scope: 'all', enabled: true,
+    } });
+    assert.equal(els.memeError.hidden, true);
+    els.memeBulkText.value = '破防=心态崩了';
+    await els.memeBulkImport.listeners.get('click')();
+    assert.deepEqual(calls[1], { url: LLM_MEME_BULK_PATH, body: { text: '破防=心态崩了', scope: 'all' } });
+    assert.equal(els.memeBulkText.value, '');
+  } finally {
+    globalThis.document = originalDocument;
+    globalThis.fetch = originalFetch;
+  }
 });
 
-test('normalizeTools defaults meme knobs off', () => {
+test('meme controls describe window interpretation and optional active lookup', () => {
+  assert.equal(LLM_MEME_GLOSSARY_LABEL, '理解群里的梗');
+  assert.match(LLM_MEME_GLOSSARY_HELP, /当前消息、引用或最近群聊/);
+  assert.match(LLM_MEME_GLOSSARY_HELP, /4 条、320 字/);
+  assert.match(LLM_MEME_GLOSSARY_HELP, /可能不准确/);
+  assert.equal(LLM_MEME_LOOKUP_LABEL, '允许查公网梗词');
+  assert.match(LLM_MEME_LOOKUP_HELP, /本地梗词文档/);
+  assert.match(LLM_MEME_PLANE_HELP, /聊天语境/);
+});
+
+test('glossary interpretation starts on and explicit false survives', () => {
   const empty = normalizeTools(null);
-  assert.equal(empty.meme_glossary_enabled, false);
+  assert.equal(empty.meme_glossary_enabled, true);
+  assert.equal(normalizeTools({ meme_glossary_enabled: false }).meme_glossary_enabled, false);
   assert.equal(empty.meme_lookup_enabled, false);
   assert.equal(normalizeTools({ meme_glossary_enabled: true }).meme_glossary_enabled, true);
   assert.equal(normalizeTools({ meme_lookup_enabled: 'yes' }).meme_lookup_enabled, false);
@@ -214,13 +258,13 @@ test('toolsPatch includes meme toggles; omit kb_max_uses; keep search out of llm
   assert.equal(llmPatchMatches(withTools, { ...withTools, tools: { ...withTools.tools, kb_max_uses: 2 } }), true);
 });
 
-test('llmView reads meme knobs + memes + meme_stats; missing → default off', () => {
+test('llmView reads meme knobs + memes + meme_stats; missing → glossary default on', () => {
   const missing = llmView({
     revision: 1,
     config: { llm: { enabled: true, providers: [] } },
     llm: { enabled: true },
   });
-  assert.equal(missing.tools.meme_glossary_enabled, false);
+  assert.equal(missing.tools.meme_glossary_enabled, true);
   assert.equal(missing.tools.meme_lookup_enabled, false);
   assert.deepEqual(missing.memeStats, { ok: 0, empty: 0, fail: 0 });
   assert.deepEqual(missing.memes, []);
@@ -316,23 +360,32 @@ test('renderMemesInto paints list rows and empty state', () => {
   assert.match(els.memeList.children[0].textContent, /怎么接：回谢/);
 });
 
-test('HTML: meme toggles + CRUD ids; no new tab / AGPL / 表情包 manager', () => {
+test('glossary editing is wired through the knowledge file editor', () => {
   const html = readFileSync(join(rootDir, 'src/index.html'), 'utf8');
-  assert.match(html, /id="notify-llm-meme-glossary-enabled"/);
-  assert.match(html, /id="notify-llm-meme-lookup-enabled"/);
-  assert.match(html, /id="notify-llm-meme-plane-help"/);
-  assert.match(html, /id="notify-llm-meme-list"/);
-  assert.match(html, /id="notify-llm-meme-term"/);
-  assert.match(html, /id="notify-llm-meme-meaning"/);
-  assert.match(html, /id="notify-llm-meme-how-to-reply"/);
-  assert.match(html, /id="notify-llm-meme-save"/);
-  assert.match(html, /梗词表注入（默认关）/);
-  assert.match(html, /meme_lookup 工具（默认关）/);
-  assert.match(html, /梗 ≠ 运营文档 ≠ 网页 ≠ 记忆 ≠ 直播/);
-  assert.doesNotMatch(html, /id="notify-llm-tab-tools"/);
-  assert.doesNotMatch(html, /工具市场|AGPL|表情包管理/);
-  assert.doesNotMatch(html, /live_status/);
-  const tabMatches = html.match(/class="notify-llm-tab"/g) || [];
-  assert.ok(tabMatches.length <= 6, `unexpected extra tabs: ${tabMatches.length}`);
-  assert.match(html, /data-llm-tab="knowledge"/);
+  for (const id of [IDS.knowledgeNewGlossary, IDS.knowledgeEditor, IDS.knowledgeEditorBody, IDS.knowledgeEditorSave]) {
+    assert.ok(html.includes(`id="${id}"`), `missing knowledge-file control ${id}`);
+  }
+  assert.equal(html.includes('id="notify-llm-meme-term"'), false);
+  assert.equal(html.includes('id="notify-llm-meme-list"'), false);
+  assert.ok(html.includes('value="glossary"'));
+  assert.ok(html.includes('data-llm-tab="knowledge"'));
+});
+
+test('bulk paste preserves original line numbers and reports partial import results', () => {
+  assert.equal(LLM_MEME_BULK_PATH, '/api/notify/llm/meme/bulk');
+  const text = '\nOTBN=短释义|怎么接\n缺等号';
+  assert.deepEqual(memeBulkBody({ text, scope: '1,2' }), { text, scope: '1,2' });
+  assert.equal(memeBulkProblem({ text, scope: '1' }), '');
+  assert.match(memeBulkProblem({ text, scope: '' }), /选择一个助手群/);
+  assert.match(memeBulkProblem({ text: 'x=y\n'.repeat(101) }), /100 行/);
+  assert.match(memeBulkResultText({ created: 2, updated: 1, errors: [{ line: 3, message: '缺等号' }] }), /新增 2 条 · 更新 1 条 · 1 行未导入\n第 3 行：缺等号/);
+});
+
+test('meme rows expose actual inject counts and last-hit time', () => {
+  const doc = { createElement: tag => new FakeElement(tag) };
+  const els = makeMemeEls();
+  const entry = normalizeMeme({ id: 'm1', term: 'OTBN', meaning: '短释义', hit_count: 7, last_hit_at: 100 });
+  renderMemesInto(doc, els, { ready: true, memes: [entry] });
+  assert.match(els.memeList.textContent, /命中 7 次 · 最近/);
+  assert.equal(normalizeMeme({ id: 'old' }).hit_count, 0);
 });

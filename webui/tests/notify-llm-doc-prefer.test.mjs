@@ -125,21 +125,12 @@ const SAMPLE_DOCS = [
   },
 ];
 
-test('Owner section help: plain Chinese dual sources + empty prefer semantics; no FTS/文档id/kb_search jargon', () => {
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /自己上传的文档/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /本机知识包/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /接话优选/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /开播附句优选/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /全部可见知识/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /附句不塞参考/);
-  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /知识库工具/);
+test('knowledge help describes source modes and full-file editing in plain language', () => {
+  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /说明和梗词/);
+  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /每个来源/);
+  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /按需|常驻/);
+  assert.match(LLM_KNOWLEDGE_SECTION_HELP, /编辑完整内容/);
   assert.doesNotMatch(LLM_KNOWLEDGE_SECTION_HELP, /FTS|文档 id|kb_search|pin-on-miss/);
-  assert.match(LLM_PACKS_IMPORT_HELP, /knowledge-packs/);
-  assert.match(LLM_PACKS_IMPORT_HELP, /包卡片上勾优选/);
-  assert.equal(LLM_KNOWLEDGE_EMPTY, '还没有上传的文档。');
-  assert.equal(LLM_KNOWLEDGE_PREFER_LABEL, '接话优选');
-  assert.equal(LLM_CAPTION_PREFER_LABEL, '开播附句优选');
-  assert.equal(LLM_KNOWLEDGE_PREFER_MISSING, '未导入');
 });
 
 test('normalizeKnowledgePreferDocs shares sanitize caps with packs; independent lists', () => {
@@ -251,7 +242,7 @@ test('llmPatchMatches docs prefer; saving docs must not clear packs/search/kb/me
     switches: { knowledge: true },
     knowledgePreferDocs: ['doc-upload-1'],
     captionPreferDocs: ['doc-from-pack'],
-    tools: { kb_search_enabled: false },
+    tools: { kb_search_enabled: false, meme_glossary_enabled: false },
   });
   const saved = {
     enabled: true,
@@ -298,52 +289,28 @@ test('renderKnowledgeInto: dual doc prefer + 未导入 orphan; classes never wri
     kbStats: { ok: 0, empty: 0, fail: 0 },
   }, { disabled: false });
 
-  assert.match(els.knowledgeSectionHelp.textContent, /自己上传的文档/);
-  assert.match(els.packsImportHelp.textContent, /包卡片上勾优选/);
+  assert.match(els.knowledgeSectionHelp.textContent, /每个来源/);
   assert.equal(els.knowledgeEmpty.hidden, true);
-
-  const knowledgeInputs = els.knowledgeList.querySelectorAll('.notify-llm-doc-prefer-input');
-  const captionInputs = els.knowledgeList.querySelectorAll('.notify-llm-doc-caption-prefer-input');
-  assert.ok(knowledgeInputs.length >= 2); // upload + orphan (and pack-sourced doc may be unchecked)
-  assert.ok(captionInputs.length >= 2);
-
-  const byDoc = new Map(knowledgeInputs.map(input => [input.dataset.docId || input.value, input]));
-  assert.equal(byDoc.get('doc-upload-1')?.checked, true);
-  assert.equal(byDoc.get('ghost-doc')?.checked, true);
-  assert.equal(byDoc.get('ghost-doc')?.dataset.missing, '1');
-
-  const captionByDoc = new Map(captionInputs.map(input => [input.dataset.docId || input.value, input]));
-  assert.equal(captionByDoc.get('doc-from-pack')?.checked, true);
-  assert.equal(captionByDoc.get('ghost-doc')?.checked, true);
-
-  // No pack prefer class on knowledge list (forbid one checkbox writing packs).
-  assert.equal(els.knowledgeList.querySelectorAll('.notify-llm-pack-prefer-input').length, 0);
-  assert.equal(els.knowledgeList.querySelectorAll('.notify-llm-pack-caption-prefer-input').length, 0);
-
-  const missingRows = els.knowledgeList.querySelectorAll('.notify-llm-knowledge-missing');
-  assert.ok(missingRows.length >= 1);
+  const inputs = els.knowledgeList.querySelectorAll('.notify-llm-source-reply');
+  const bySource = new Map(inputs.map(input => [input.dataset.sourceKey, input]));
+  assert.equal(bySource.get('doc-upload-1')?.value, 'always');
+  assert.equal(bySource.get('ghost-doc')?.value, 'always');
+  const captions = new Map(els.knowledgeList.querySelectorAll('.notify-llm-source-caption-input').map(input => [input.dataset.sourceKey, input]));
+  assert.equal(captions.get('doc-from-pack')?.checked, true);
+  assert.equal(captions.get('ghost-doc')?.checked, true);
   assert.match(els.knowledgeList.textContent, /未导入/);
-  assert.doesNotMatch(els.knowledgeList.textContent, /升级为知识包/);
+  assert.equal(els.knowledgeList.querySelectorAll('.notify-llm-doc-prefer-input').length, 0);
 });
 
-test('HTML IA: 已上传的文档 above 知识包; upload near docs; kb tools secondary; no promote', () => {
+test('knowledge UI has one source list, editor, upload and secondary lookup controls', () => {
   const html = readFileSync(join(rootDir, 'src/index.html'), 'utf8');
-  const docsTitle = html.indexOf('id="notify-llm-docs-title"');
-  const packsTitle = html.indexOf('id="notify-llm-packs-title"');
-  const upload = html.indexOf('id="notify-llm-knowledge-upload"');
   const list = html.indexOf('id="notify-llm-knowledge-list"');
-  const kbTools = html.indexOf('id="notify-llm-kb-tools"');
-  const sectionHelp = html.indexOf('id="notify-llm-knowledge-section-help"');
-  assert.ok(docsTitle > 0 && packsTitle > docsTitle, 'docs H4 above packs H4');
-  assert.ok(upload > docsTitle && upload < list, 'upload between docs title and list');
-  assert.ok(list < packsTitle, 'docs list before packs');
-  assert.ok(kbTools > packsTitle, 'kb_tools after packs (secondary)');
-  assert.ok(sectionHelp > 0 && sectionHelp < docsTitle, 'section help before docs');
-  assert.match(html, />已上传的文档</);
-  assert.match(html, /id="notify-llm-packs-title"[\s\S]*?>知识包</);
-  assert.match(html, /还没有上传的文档/);
-  assert.match(html, /本机还没有知识包/);
-  assert.doesNotMatch(html, /升级为知识包/);
-  assert.equal(IDS.knowledgeSectionHelp, 'notify-llm-knowledge-section-help');
-  assert.equal(IDS.docsTitle, 'notify-llm-docs-title');
+  const editor = html.indexOf('id="notify-llm-knowledge-editor"');
+  const upload = html.indexOf('id="notify-llm-knowledge-upload"');
+  const tools = html.indexOf('id="notify-llm-kb-tools"');
+  assert.ok(list > 0 && editor > list && upload > editor && tools > upload);
+  assert.ok(html.includes('id="notify-llm-knowledge-editor-body"'));
+  assert.ok(html.includes('id="notify-llm-knowledge-new-glossary"'));
+  assert.equal(html.includes('id="notify-llm-meme-term"'), false);
+  assert.equal(IDS.knowledgeEditor, 'notify-llm-knowledge-editor');
 });

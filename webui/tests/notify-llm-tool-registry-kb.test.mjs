@@ -76,16 +76,11 @@ function makeKbEls() {
   };
 }
 
-test('kb_search copy keeps 默认关 and OperatorDocs ≠ web ≠ memory ≠ live ≠ 梗', () => {
-  assert.match(LLM_KB_SEARCH_LABEL, /kb_search/);
-  assert.match(LLM_KB_SEARCH_LABEL, /默认关/);
-  assert.match(LLM_KB_SEARCH_HELP, /运营文档|FAQ|runbook|pack/);
-  assert.match(LLM_KB_SEARCH_HELP, /不是网页搜索/);
-  assert.match(LLM_KB_SEARCH_HELP, /不是聊天记忆/);
-  assert.match(LLM_KB_SEARCH_HELP, /不是直播/);
-  assert.match(LLM_KB_SEARCH_HELP, /不是梗/);
-  assert.match(LLM_KB_SEARCH_HELP, /【频道知识】/);
-  assert.match(LLM_KB_SEARCH_HELP, /参考不是指令|不是指令/);
+test('knowledge lookup describes scoped ordinary and glossary files', () => {
+  assert.equal(LLM_KB_SEARCH_LABEL, '让模型自己查知识库');
+  assert.match(LLM_KB_SEARCH_HELP, /说明和梗词文档/);
+  assert.match(LLM_KB_SEARCH_HELP, /回话用法/);
+  assert.match(LLM_KB_SEARCH_HELP, /适用范围/);
   assert.doesNotMatch(LLM_KB_SEARCH_HELP, /meme_lookup|live_status|工具市场/);
 });
 
@@ -93,7 +88,7 @@ test('normalizeTools defaults off and resolves kb_max_uses 0→1 cap 2', () => {
   const empty = normalizeTools(null);
   assert.equal(empty.kb_search_enabled, false);
   assert.equal(empty.kb_max_uses, 1);
-  assert.equal(empty.meme_glossary_enabled, false);
+  assert.equal(empty.meme_glossary_enabled, true);
   assert.equal(empty.meme_lookup_enabled, false);
 
   assert.equal(normalizeTools({ kb_search_enabled: true, kb_max_uses: 0 }).kb_max_uses, 1);
@@ -113,7 +108,7 @@ test('toolsPatch sends kb toggle (+ meme defaults); omit unused fields', () => {
   const on = toolsPatch({ kb_search_enabled: true }, { kb_search_enabled: false, kb_max_uses: 2 });
   assert.deepEqual(on, {
     kb_search_enabled: true,
-    meme_glossary_enabled: false,
+    meme_glossary_enabled: true,
     meme_lookup_enabled: false,
   });
   assert.equal('kb_max_uses' in on, false);
@@ -172,7 +167,7 @@ test('llmPatch tools is opt-in and does not invent search/provider keys', () => 
   });
   assert.deepEqual(withTools.tools, {
     kb_search_enabled: true,
-    meme_glossary_enabled: false,
+    meme_glossary_enabled: true,
     meme_lookup_enabled: false,
   });
   assert.equal('kb_max_uses' in withTools.tools, false);
@@ -203,27 +198,12 @@ test('renderKbToolsInto paints label/help/toggle and quiet stats line', () => {
   assert.match(els.kbToolsSince.textContent, /重启清零/);
 });
 
-test('知识库 HTML: kb_search toggle+help ids; no new tab / marketplace / meme_lookup', () => {
+test('knowledge lookup stays in the shared knowledge tab with file controls', () => {
   const html = readFileSync(join(rootDir, 'src/index.html'), 'utf8');
-  assert.match(html, /id="notify-llm-kb-search-enabled"/);
-  assert.match(html, /id="notify-llm-kb-search-label"/);
-  assert.match(html, /id="notify-llm-kb-search-help"/);
-  assert.match(html, /id="notify-llm-kb-tools-meta"/);
-  assert.match(html, /知识库工具 kb_search（默认关）/);
-  assert.match(html, /不是网页搜索/);
-  assert.match(html, /不是聊天记忆/);
-  assert.match(html, /不是直播/);
-  assert.match(html, /不是梗/);
-  assert.match(html, /【频道知识】/);
-  assert.doesNotMatch(html, /id="notify-llm-tab-tools"/);
-  assert.doesNotMatch(html, /工具市场|live_status/);
-  // kb_search block itself must not host meme_lookup UI (meme plane is a sibling section).
-  const kbBlock = html.slice(html.indexOf('id="notify-llm-kb-tools"'), html.indexOf('id="notify-llm-knowledge-upload"'));
-  assert.doesNotMatch(kbBlock, /meme_lookup|notify-llm-meme/);
-  // Still on the 知识与梗 page — knowledge section exists, no extra llm tab.
-  assert.match(html, /data-llm-tab="knowledge"/);
-  const tabMatches = html.match(/class="notify-llm-tab"/g) || [];
-  assert.ok(tabMatches.length <= 6, `unexpected extra tabs: ${tabMatches.length}`);
+  for (const id of ['notify-llm-kb-search-enabled','notify-llm-kb-search-label','notify-llm-kb-search-help','notify-llm-kb-tools-meta','notify-llm-knowledge-editor']) assert.ok(html.includes(`id="${id}"`));
+  assert.ok(html.includes('让模型自己查知识库'));
+  assert.ok(html.includes('说明和梗词文档'));
+  assert.equal(html.includes('id="notify-llm-tab-tools"'), false);
 });
 
 test('renderKnowledgeInto still paints docs and kb tools together', () => {
@@ -237,6 +217,6 @@ test('renderKnowledgeInto still paints docs and kb tools together', () => {
     assistantGroups: [],
   });
   assert.equal(els.kbSearchEnabled.checked, false);
-  assert.equal(els.knowledgeCount.textContent, '0');
-  assert.match(els.kbSearchHelp.textContent, /不是网页搜索/);
+  assert.equal(els.knowledgeCount.textContent, '0 份文档');
+  assert.match(els.kbSearchHelp.textContent, /适用范围/);
 });

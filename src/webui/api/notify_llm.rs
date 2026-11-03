@@ -1706,6 +1706,53 @@ pub(crate) async fn create_llm_meme(
     }
 }
 
+/// `POST /api/notify/llm/meme/bulk` — paste local glossary rows.
+#[derive(Deserialize)]
+pub(crate) struct MemeBulkBody {
+    text: String,
+    #[serde(default)]
+    scope: String,
+}
+
+pub(crate) async fn bulk_llm_meme(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<MemeBulkBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let raw = body.scope.trim();
+    let scope = if raw.is_empty() || raw == "all" {
+        crate::notify::llm::knowledge::Scope::all()
+    } else {
+        let ids = raw
+            .split(',')
+            .map(|part| part.trim().parse::<u32>())
+            .collect::<Result<Vec<_>, _>>();
+        match ids {
+            Ok(ids) if !ids.is_empty() && ids.iter().all(|id| *id > 0) => {
+                crate::notify::llm::knowledge::Scope::local_ids(ids)
+            }
+            _ => return meme_error_reply(crate::notify::llm::meme::Error::BadScope),
+        }
+    };
+    let store = match crate::storage::global() {
+        Ok(store) => store,
+        Err(error) => return reply(io_status(&error), None, error.to_string()),
+    };
+    match tokio::task::spawn_blocking(move || {
+        crate::notify::llm::meme::bulk_import(&store, &body.text, scope)
+    })
+    .await
+    {
+        Ok(Ok(report)) => reply(StatusCode::OK, Some(json!(report)), ""),
+        Ok(Err(error)) => meme_error_reply(error),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "梗词表导入未完成"),
+    }
+}
+
 /// `PUT /api/notify/llm/meme/{id}` — update one glossary entry.
 pub(crate) async fn update_llm_meme(
     Extension(auth): Extension<Arc<AuthState>>,

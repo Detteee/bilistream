@@ -32,7 +32,11 @@ pub(crate) mod llm_api;
 /// Stable code on a 503 that carries none of its own (never a bare 503).
 pub const UNAVAILABLE_CODE: &str = "notify_unavailable";
 
-fn reply(status: StatusCode, data: Option<Value>, message: impl Into<String>) -> Response {
+pub(super) fn reply(
+    status: StatusCode,
+    data: Option<Value>,
+    message: impl Into<String>,
+) -> Response {
     let message = message.into();
     let data = if status == StatusCode::SERVICE_UNAVAILABLE {
         match data {
@@ -59,7 +63,7 @@ fn reply(status: StatusCode, data: Option<Value>, message: impl Into<String>) ->
 
 /// Same check as the membership routes: same Origin and the credential
 /// generation that admitted the request (no cross-site simple POSTs).
-fn mutation_allowed(
+pub(super) fn mutation_allowed(
     auth: &AuthState,
     headers: &HeaderMap,
     generation: Option<Extension<AuthGeneration>>,
@@ -71,7 +75,7 @@ fn refused(refusal: Refusal) -> Response {
     reply(StatusCode::CONFLICT, Some(refusal.data), refusal.message)
 }
 
-fn forbidden_origin() -> Response {
+pub(super) fn forbidden_origin() -> Response {
     reply(
         StatusCode::FORBIDDEN,
         None,
@@ -201,7 +205,8 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         "kb_stats": crate::notify::llm::tools::kb_stats::view(),
         "meme_stats": crate::notify::llm::tools::meme_stats::view(),
         "memes": crate::notify::llm::meme::list_view(store),
-        "knowledge": crate::notify::llm::knowledge::list_view(store),
+        "knowledge": crate::notify::llm::knowledge::SourcePlan::of(&llm_config).rows(store),
+        "knowledge_sources": llm_config.sources(),
         "packs": crate::notify::llm::packs::list_view(store),
         "decide": llm_api::decide_view(&llm_config.decide, &decide_key),
         "knowledge_prefer_packs": llm_config.prefer_packs(),
@@ -487,6 +492,14 @@ pub(crate) fn updated_config(
     }
     let watch_saved = patch.get("watch").is_some();
     let group_saved = patch.get("group_watch").is_some();
+    if let Some(sources) = patch
+        .get("llm")
+        .and_then(|llm| llm.get("knowledge_sources"))
+    {
+        if let Some(llm) = value.get_mut("llm").and_then(Value::as_object_mut) {
+            llm.insert("knowledge_sources".into(), sources.clone());
+        }
+    }
     merge(&mut value, &patch);
     let mut parsed: NotifyConfig =
         serde_json::from_value(value).map_err(|_| match (watch_saved, group_saved) {
@@ -500,6 +513,32 @@ pub(crate) fn updated_config(
     parsed.llm.caption_prefer_packs = parsed.llm.caption_prefer_packs();
     parsed.llm.knowledge_prefer_docs = parsed.llm.prefer_docs();
     parsed.llm.caption_prefer_docs = parsed.llm.caption_prefer_docs();
+    let llm_patch = patch.get("llm");
+    let legacy_preferences_changed = parsed.llm.knowledge_prefer_packs
+        != current.llm.prefer_packs()
+        || parsed.llm.knowledge_prefer_docs != current.llm.prefer_docs()
+        || parsed.llm.caption_prefer_packs != current.llm.caption_prefer_packs()
+        || parsed.llm.caption_prefer_docs != current.llm.caption_prefer_docs();
+    if llm_patch.is_some_and(|llm| {
+        llm.get("knowledge_sources").is_none()
+            && legacy_preferences_changed
+            && [
+                "knowledge_prefer_packs",
+                "knowledge_prefer_docs",
+                "caption_prefer_packs",
+                "caption_prefer_docs",
+            ]
+            .iter()
+            .any(|key| llm.get(key).is_some())
+    }) {
+        parsed.llm.knowledge_sources = None;
+    } else if parsed.llm.knowledge_sources.is_some() {
+        parsed.llm.knowledge_sources = parsed.llm.sources();
+        parsed.llm.knowledge_prefer_packs.clear();
+        parsed.llm.knowledge_prefer_docs.clear();
+        parsed.llm.caption_prefer_packs.clear();
+        parsed.llm.caption_prefer_docs.clear();
+    }
     for channel in &mut parsed.watch.channels {
         channel.normalize();
     }
@@ -2670,7 +2709,7 @@ mod tests {
         let view = settings_view_for_tests(&store).unwrap();
         assert_eq!(view["llm"]["tools"]["kb_search_enabled"], false);
         assert_eq!(view["llm"]["tools"]["kb_max_uses"], 1);
-        assert_eq!(view["llm"]["tools"]["meme_glossary_enabled"], false);
+        assert_eq!(view["llm"]["tools"]["meme_glossary_enabled"], true);
         assert_eq!(view["llm"]["tools"]["meme_lookup_enabled"], false);
         assert_eq!(view["llm"]["kb_stats"]["ok"], 0);
         assert_eq!(view["llm"]["kb_stats"]["empty"], 0);
@@ -2739,6 +2778,48 @@ mod tests {
             .as_array()
             .unwrap();
         assert!(cfg_packs.is_empty());
+    }
+
+    #[test]
+    fn source_maps_replace_the_prior_map_and_legacy_echoes_preserve_off_rules() {
+        use notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
+        let (_root, store) = temp_store();
+        let cfg = NotifyConfig {
+            llm: LlmConfig {
+                knowledge_sources: Some(std::collections::BTreeMap::from([
+                    (
+                        "pack:shared".into(),
+                        KnowledgeSource {
+                            reply: KnowledgeReply::Always,
+                            caption: false,
+                        },
+                    ),
+                    (
+                        "doc-one".into(),
+                        KnowledgeSource {
+                            reply: KnowledgeReply::Off,
+                            caption: false,
+                        },
+                    ),
+                ])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let echoed = updated_config(&store, &cfg, &json!({"llm":{"auto":true,"knowledge_prefer_packs":[],"knowledge_prefer_docs":[],"caption_prefer_packs":[],"caption_prefer_docs":[]}})).unwrap();
+        assert_eq!(
+            echoed.llm.sources().unwrap()["doc-one"].reply,
+            KnowledgeReply::Off
+        );
+        let replaced = updated_config(
+            &store,
+            &cfg,
+            &json!({"llm":{"knowledge_sources":{"pack:shared":{"reply":"always","caption":true}}}}),
+        )
+        .unwrap();
+        assert!(!replaced.llm.sources().unwrap().contains_key("doc-one"));
+        assert!(replaced.llm.sources().unwrap()["pack:shared"].caption);
+        assert!(replaced.llm.prefer_packs().is_empty());
     }
 
     #[test]

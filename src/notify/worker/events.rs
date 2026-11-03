@@ -1046,9 +1046,7 @@ impl Worker {
             // Private chat builds no episodes; `run` also refuses to distil a
             // non-group scope, so this switch only saves the work.
             episodic: false,
-            knowledge: self.cfg.llm.knowledge,
-            knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
-            knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
+            sources: super::super::llm::knowledge::SourcePlan::of(&self.cfg.llm),
             // Private chat has no room transcript, and no judge behind it.
             transcript: super::super::llm::room::Transcript::default(),
             quote: None,
@@ -1391,7 +1389,12 @@ impl Worker {
                 named: super::super::routing::calls_bot(content, &llm.aliases),
                 topic: super::super::routing::asks_about_stream(content, &llm.wake.keywords),
                 question: super::super::routing::reads_as_question(content),
-                memes: super::super::llm::meme::terms_in(&self.store, content, local_id),
+                memes: super::super::llm::meme::terms_in_with_sources(
+                    &self.store,
+                    content,
+                    local_id,
+                    &super::super::llm::knowledge::SourcePlan::of(llm),
+                ),
             },
             roll: self.draw_sample(),
         }
@@ -2022,9 +2025,7 @@ impl Worker {
             image_url,
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
-            knowledge: self.cfg.llm.knowledge,
-            knowledge_prefer_packs: self.cfg.llm.prefer_packs(),
-            knowledge_prefer_docs: self.cfg.llm.prefer_docs(),
+            sources: super::super::llm::knowledge::SourcePlan::of(&self.cfg.llm),
             transcript: self.transcript_for(openid, msg_id, now),
             quote: self.quote_of(openid, msg_id),
             brief: brief.cloned(),

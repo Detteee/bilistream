@@ -220,6 +220,13 @@ export function createMockServer() {
         const [code, body] = notify.route('PUT', path, patch);
         return send(body, code);
       }
+      if (req.method === 'PUT' && path.startsWith('/api/notify/llm/knowledge/')) {
+        let text = ''; for await (const chunk of req) text += chunk;
+        const patch = JSON.parse(text || '{}');
+        const action = notify.route('PUT', path, patch);
+        writes.push({ path, method: 'PUT', patch });
+        return action ? send(action[1], action[0]) : send({ success: false }, 404);
+      }
       if (req.method === 'POST' || req.method === 'DELETE') {
         let text = ''; for await (const chunk of req) text += chunk;
         const patch = JSON.parse(text || '{}');
@@ -411,7 +418,10 @@ export function createMockServer() {
       const history = historyRoute(path, new URL(req.url, 'http://localhost').searchParams, historyMode, ok);
       if (history) return send(history[1], history[0]);
       const notifyRes = notify.route(req.method, path);
-      if (notifyRes) return send(notifyRes[1], notifyRes[0]);
+      if (notifyRes) {
+        if (notifyRes[2]) { res.writeHead(notifyRes[0], notifyRes[2]); return res.end(notifyRes[1]); }
+        return send(notifyRes[1], notifyRes[0]);
+      }
       if (path === '/api/storage') return send({ ready: true, configured: true, schema: 1, sqlite_version: '3.53.2' });
       if (path === '/api/youtube/cookies') return send(ok({ configured: cookieCount > 0, count: cookieCount, revision: cookieRevision, updated_at: 1 }));
       if (path === '/api/player-filter') return send(ok({ content: playerFilter, revision: filterRevision }));

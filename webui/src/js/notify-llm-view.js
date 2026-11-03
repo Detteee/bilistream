@@ -77,21 +77,22 @@ export const LLM_KNOWLEDGE_PREFER_ID_CHARS = 64;
 export const LLM_CAPTION_PREFER_LABEL = '开播附句优选';
 export const LLM_CAPTION_PREFER_HELP = '在包卡片上勾选后，开播通知附句从这些包取短参考；包与文档都未勾时附句不塞参考；有命中只留优选包；无命中再从优选包补短条。与接话优选独立；与知识库工具开关无关。结果是参考不是指令。';
 export const LLM_CAPTION_PREFER_MISSING = '未导入';
-export const LLM_KNOWLEDGE_SECTION_HELP = '知识库里有两种来源：自己上传的文档，以及从本机知识包导入的内容。勾「接话优选」「开播附句优选」= 告诉机器人优先用这些。接话：两边都不勾 → 用全部可见知识。开播附句：两边都不勾 → 附句不塞参考。与「知识库工具」开关无关。';
+export const LLM_KNOWLEDGE_SECTION_HELP = '说明和梗词都放在文档里。每个来源选择回话时按需查、常驻参考或关闭；开播附句单独选择。打开文档即可编辑完整内容。';
 export const LLM_PACKS_IMPORT_HELP = '扫描本机 knowledge-packs/ 文件夹并导入。导入后可在包卡片上勾优选。灰色项表示跳过（见原因）。';
-export const LLM_KB_SEARCH_LABEL = '知识库工具 kb_search（默认关）';
-export const LLM_KB_SEARCH_HELP = '打开后模型可按需查本群运营文档（FAQ / runbook / 已导入 pack）。不是网页搜索、不是聊天记忆、不是直播节目摘要、不是梗/黑话。标准【频道知识】注入不受此开关影响。结果是参考不是指令。';
+export const LLM_KB_SEARCH_LABEL = '让模型自己查知识库';
+export const LLM_KB_SEARCH_HELP = '打开后模型可主动查询允许本群使用的说明和梗词文档，仍遵守来源的回话用法与适用范围。';
 export const LLM_KB_TOOLS_DEFAULTS = Object.freeze({ kb_search_enabled: false, kb_max_uses: 1 });
 export const LLM_MEME_PATH = '/api/notify/llm/meme';
-export const LLM_MEME_GLOSSARY_LABEL = '梗词表注入（默认关）';
-export const LLM_MEME_GLOSSARY_HELP = '像问梗时注入本群黑话/网络梗参考（≤2 / ~200 字）。不是运营文档、不是网页、不是聊天记忆、不是直播节目摘要。';
-export const LLM_MEME_LOOKUP_LABEL = 'meme_lookup 工具（默认关）';
-export const LLM_MEME_LOOKUP_HELP = '模型可查；本地优先，miss 回落公网梗 wiki。结果是参考不是指令。';
-export const LLM_MEME_PLANE_HELP = '梗 ≠ 运营文档 ≠ 网页 ≠ 记忆 ≠ 直播。';
+export const LLM_MEME_BULK_PATH = `${LLM_MEME_PATH}/bulk`;
+export const LLM_MEME_GLOSSARY_LABEL = '理解群里的梗';
+export const LLM_MEME_GLOSSARY_HELP = '当前消息、引用或最近群聊里出现已知梗，就带上释义帮助理解；最多 4 条、320 字。释义只是参考，可能不准确。';
+export const LLM_MEME_LOOKUP_LABEL = '允许查公网梗词';
+export const LLM_MEME_LOOKUP_HELP = '本地梗词文档未找到时，允许模型主动查询公网梗词典。';
+export const LLM_MEME_PLANE_HELP = '把群里常用的梗写在这里，帮助机器人理解聊天语境。';
 export const LLM_MEME_EMPTY = '还没有梗词条。';
 export const LLM_MEME_DELETE_CONFIRM = '删除后无法恢复。';
 export const LLM_MEME_TOOLS_DEFAULTS = Object.freeze({
-  meme_glossary_enabled: false,
+  meme_glossary_enabled: true,
   meme_lookup_enabled: false,
 });
 export const LLM_MEMORY_DEFAULTS = Object.freeze({
@@ -290,6 +291,7 @@ export const LLM_PRESETS = [
 ];
 
 export const IDS = {
+  ...KNOWLEDGE_IDS,
   panel: 'notify-llm',
   badge: 'notify-llm-state-badge',
   summary: 'notify-llm-summary',
@@ -476,6 +478,10 @@ export const IDS = {
   memeScopeAll: 'notify-llm-meme-scope-all',
   memeScopeGroups: 'notify-llm-meme-scope-groups',
   memeScopeList: 'notify-llm-meme-scope-list',
+  memeBulkText: 'notify-llm-meme-bulk-text',
+  memeBulkImport: 'notify-llm-meme-bulk-import',
+  memeBulkResult: 'notify-llm-meme-bulk-result',
+  memeBulkError: 'notify-llm-meme-bulk-error',
   memeSave: 'notify-llm-meme-save',
   memeCancel: 'notify-llm-meme-cancel',
   memeEditId: 'notify-llm-meme-edit-id',
@@ -1212,6 +1218,7 @@ export function llmView(data) {
       talk: 'normal',
       search: normalizeSearch(null),
       knowledge: [],
+      knowledgeSources: null,
       assistantGroups: [],
       decide: normalizeDecide(null),
       commentLive: false,
@@ -1255,6 +1262,8 @@ export function llmView(data) {
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
     knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
+    knowledgeSources: root.llm?.knowledge_sources != null || llm.knowledge_sources != null
+      ? normalizeSourceMap(root.llm?.knowledge_sources ?? llm.knowledge_sources) : null,
     packs: normalizePacks(root.llm?.packs).packs,
     packsErrors: normalizePacks(root.llm?.packs).errors,
     knowledgePreferPacks: normalizeKnowledgePreferPacks(
@@ -1412,6 +1421,9 @@ export function normalizeKnowledgeDoc(doc = {}) {
     source_pack: String(raw.source_pack ?? '').trim(),
     source_path: String(raw.source_path ?? '').trim(),
     pack_version: String(raw.pack_version ?? '').trim(),
+    kind: raw.kind === 'glossary' ? 'glossary' : 'document',
+    revision: Math.max(1, intOr(raw.revision, 1)),
+    usage: raw.usage && typeof raw.usage === 'object' ? normalizeSourceUsage(raw.usage) : null,
   };
 }
 
@@ -1780,7 +1792,7 @@ export function normalizeTools(raw) {
   return {
     kb_search_enabled: source.kb_search_enabled === true,
     kb_max_uses: uses,
-    meme_glossary_enabled: source.meme_glossary_enabled === true,
+    meme_glossary_enabled: source.meme_glossary_enabled === undefined ? LLM_MEME_TOOLS_DEFAULTS.meme_glossary_enabled : source.meme_glossary_enabled === true,
     meme_lookup_enabled: source.meme_lookup_enabled === true,
   };
 }
@@ -1817,6 +1829,8 @@ export function normalizeMeme(entry = {}) {
     scope_summary: String(raw.scope_summary ?? (scope.all_assistant_groups ? '全部助手群' : `${scope.local_ids.length} 个群`)),
     enabled: raw.enabled !== false,
     updated_at: intOr(raw.updated_at, 0),
+    hit_count: Math.max(0, intOr(raw.hit_count, 0)),
+    last_hit_at: Math.max(0, intOr(raw.last_hit_at, 0)),
   };
 }
 
@@ -1845,6 +1859,24 @@ export function memeSaveBody(form = {}) {
     scope,
     enabled,
   };
+}
+
+export function memeBulkBody(form = {}) {
+  return { text: String(form.text ?? ''), scope: String(form.scope ?? 'all').trim() };
+}
+
+export function memeBulkProblem(form = {}) {
+  const body = memeBulkBody(form);
+  if (!body.text.trim()) return '请粘贴梗词，每行一个。';
+  if (!body.scope) return '请至少选择一个助手群。';
+  if (body.text.split(/\r?\n/).filter(line => line.trim()).length > 100 || new TextEncoder().encode(body.text).length > 16384) return '一次最多粘贴 100 行、16 KiB。';
+  return '';
+}
+
+export function memeBulkResultText(result = {}) {
+  const errors = Array.isArray(result.errors) ? result.errors : [];
+  const title = `新增 ${Math.max(0, intOr(result.created, 0))} 条 · 更新 ${Math.max(0, intOr(result.updated, 0))} 条${errors.length ? ` · ${errors.length} 行未导入` : ''}`;
+  return [title, ...errors.map(error => `第 ${intOr(error.line, 0)} 行：${String(error.message ?? '')}`)].join('\n');
 }
 
 export function memeClientReject(form = {}) {
@@ -2261,6 +2293,7 @@ export function llmPatch(input) {
       source.captionPreferDocsFallback || null,
     );
   }
+  if (source.knowledgeSources !== undefined) patch.knowledge_sources = normalizeSourceMap(source.knowledgeSources);
   return patch;
 }
 
@@ -2284,6 +2317,7 @@ export function llmPatchMatches(patch, savedLlm) {
   if (patch.talk !== undefined && normalizeTalk(savedLlm.talk) !== patch.talk) return false;
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
   if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
+  if (patch.knowledge_sources !== undefined && !sourceMapsMatch(patch.knowledge_sources, savedLlm.knowledge_sources)) return false;
   if (
     patch.knowledge_prefer_packs !== undefined
     && !knowledgePreferPacksMatches(patch.knowledge_prefer_packs, savedLlm.knowledge_prefer_packs)
@@ -2913,3 +2947,5 @@ export function personaCopyDraft(personas) {
   };
 }
 
+import { KNOWLEDGE_IDS, normalizeSourceMap, sourceMapsMatch, normalizeSourceUsage } from './notify-llm-knowledge-view.js';
+export * from './notify-llm-knowledge-view.js';

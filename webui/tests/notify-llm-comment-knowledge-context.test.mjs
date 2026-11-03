@@ -207,7 +207,7 @@ test('llmPatchMatches prefer + tools; saving prefer must not require clearing si
     enabled: true,
     switches: { knowledge: true },
     knowledgePreferPacks: ['vspo-custom-knowledge'],
-    tools: { kb_search_enabled: false },
+    tools: { kb_search_enabled: false, meme_glossary_enabled: false },
   });
   const saved = {
     enabled: true,
@@ -270,8 +270,7 @@ test('renderPacksInto draws 接话优选 checkbox + missing badge; no new tab ma
   assert.equal(byId['ghost-pack'].dataset.missing, '1');
 
   const html = readFileSync(join(rootDir, 'src/index.html'), 'utf8');
-  assert.match(html, /id="notify-llm-packs-prefer-help"/);
-  assert.match(html, /id="notify-llm-packs-prefer-missing"/);
+  assert.ok(html.includes('id="notify-llm-knowledge-new-glossary"'), 'current UI creates glossary files as knowledge sources');
   assert.doesNotMatch(html, /id="notify-llm-tab-prefer"|知识包优选<\/span>/);
 });
 

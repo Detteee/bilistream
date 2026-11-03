@@ -1,0 +1,316 @@
+//! One per-turn policy snapshot shared by reply, glossary, tools and captions.
+use std::collections::{BTreeMap, HashSet};
+
+use rusqlite::params;
+use serde_json::json;
+
+use super::{DocKind, DocMeta, Error, Store};
+use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SourcePlan {
+    pub enabled: bool,
+    pub sources: Option<BTreeMap<String, KnowledgeSource>>,
+    reply_packs: Vec<String>,
+    reply_docs: Vec<String>,
+    caption_packs: Vec<String>,
+    caption_docs: Vec<String>,
+    glossary_enabled: bool,
+}
+
+impl Default for SourcePlan {
+    fn default() -> Self {
+        Self::of(&LlmConfig::default())
+    }
+}
+
+impl SourcePlan {
+    pub fn of(cfg: &LlmConfig) -> Self {
+        Self {
+            enabled: cfg.knowledge,
+            sources: cfg.sources(),
+            reply_packs: cfg.prefer_packs(),
+            reply_docs: cfg.prefer_docs(),
+            caption_packs: cfg.caption_prefer_packs(),
+            caption_docs: cfg.caption_prefer_docs(),
+            glossary_enabled: cfg.tools.meme_glossary_enabled,
+        }
+    }
+
+    pub fn usage(&self, id: &str, pack: &str, kind: DocKind) -> KnowledgeSource {
+        if let Some(sources) = &self.sources {
+            return sources
+                .get(id)
+                .or_else(|| sources.get(&format!("pack:{pack}")))
+                .copied()
+                .unwrap_or_default();
+        }
+        let selected = self.reply_docs.iter().any(|doc| doc == id)
+            || (!pack.is_empty() && self.reply_packs.iter().any(|held| held == pack));
+        let reply = if kind == DocKind::Glossary {
+            if self.glossary_enabled {
+                KnowledgeReply::Search
+            } else {
+                KnowledgeReply::Off
+            }
+        } else if self.reply_docs.is_empty() && self.reply_packs.is_empty() {
+            KnowledgeReply::Search
+        } else if selected {
+            KnowledgeReply::Always
+        } else {
+            KnowledgeReply::Off
+        };
+        let caption = self.caption_docs.iter().any(|doc| doc == id)
+            || (!pack.is_empty() && self.caption_packs.iter().any(|held| held == pack));
+        KnowledgeSource { reply, caption }
+    }
+
+    pub fn glossary_allowed(&self, id: &str, pack: &str) -> bool {
+        self.enabled && self.usage(id, pack, DocKind::Glossary).reply != KnowledgeReply::Off
+    }
+
+    pub fn rows(&self, store: &Store) -> serde_json::Value {
+        match super::list(store) {
+            Ok(docs) => json!(docs
+                .iter()
+                .map(|doc| {
+                    let mut meta = super::meta_json(doc);
+                    meta["usage"] = json!(self.usage(&doc.id, &doc.source_pack, doc.kind));
+                    meta
+                })
+                .collect::<Vec<_>>()),
+            Err(_) => json!([]),
+        }
+    }
+
+    fn eligible(
+        &self,
+        store: &Store,
+        local_id: Option<u32>,
+        caption: bool,
+        glossary: bool,
+    ) -> Result<Vec<DocMeta>, Error> {
+        Ok(super::list(store)?
+            .into_iter()
+            .filter(|doc| {
+                if !doc.scope.visible_to(local_id) || (!glossary && doc.kind == DocKind::Glossary) {
+                    return false;
+                }
+                let usage = self.usage(&doc.id, &doc.source_pack, doc.kind);
+                if caption {
+                    usage.caption
+                } else {
+                    usage.reply != KnowledgeReply::Off
+                }
+            })
+            .collect())
+    }
+
+    pub fn reply(
+        &self,
+        store: &Store,
+        query: &str,
+        local_id: Option<u32>,
+        static_hits: Vec<String>,
+    ) -> Vec<String> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let docs = self
+            .eligible(store, local_id, false, false)
+            .unwrap_or_default();
+        let mut out = search(store, query, &docs).unwrap_or_default();
+        if out.is_empty() {
+            let always = docs
+                .iter()
+                .filter(|doc| {
+                    self.usage(&doc.id, &doc.source_pack, doc.kind).reply == KnowledgeReply::Always
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            out = super::pin_from_docs(
+                store,
+                &pin_ids(&always, query, self),
+                local_id,
+                super::PIN_LIMIT,
+                super::FTS_CHARS,
+            );
+        }
+        out = bounded(out, super::FTS_LIMIT, super::FTS_CHARS);
+        let mut used = out.iter().map(|line| line.chars().count()).sum::<usize>();
+        let mut static_used = 0;
+        for line in static_hits.into_iter().take(super::STATIC_LIMIT) {
+            let cost = line.chars().count();
+            if static_used + cost > super::STATIC_CHARS
+                || used + cost > super::FTS_CHARS + super::STATIC_CHARS
+            {
+                break;
+            }
+            out.push(line);
+            static_used += cost;
+            used += cost;
+        }
+        out
+    }
+
+    pub fn caption(&self, store: &Store, query: &str) -> Vec<String> {
+        if self.sources.is_none() && self.caption_docs.is_empty() && self.caption_packs.is_empty() {
+            return Vec::new();
+        }
+        let docs = self.eligible(store, None, true, true).unwrap_or_default();
+        let mut hits = search(store, query, &docs).unwrap_or_default();
+        if hits.is_empty() {
+            hits = super::pin_from_docs(
+                store,
+                &pin_ids(&docs, query, self),
+                None,
+                super::CAPTION_PIN_LIMIT,
+                super::CAPTION_FTS_CHARS,
+            );
+        }
+        bounded(hits, super::CAPTION_FTS_LIMIT, super::CAPTION_FTS_CHARS)
+    }
+
+    pub fn tool_search(
+        &self,
+        store: &Store,
+        query: &str,
+        local_id: Option<u32>,
+    ) -> Result<Vec<String>, Error> {
+        search(store, query, &self.eligible(store, local_id, false, true)?)
+    }
+}
+
+fn bounded(lines: Vec<String>, slots: usize, chars: usize) -> Vec<String> {
+    let mut used = 0;
+    lines
+        .into_iter()
+        .take(slots)
+        .take_while(|line| {
+            let cost = line.chars().count();
+            if used + cost > chars {
+                false
+            } else {
+                used += cost;
+                true
+            }
+        })
+        .collect()
+}
+
+fn pin_ids(docs: &[DocMeta], query: &str, plan: &SourcePlan) -> Vec<String> {
+    let words = query.to_lowercase();
+    let terms = words
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2)
+        .take(8)
+        .collect::<Vec<_>>();
+    let mut ranked = docs.iter().collect::<Vec<_>>();
+    ranked.sort_by(|a, b| {
+        let score = |doc: &DocMeta| {
+            terms
+                .iter()
+                .filter(|term| {
+                    format!("{} {}", doc.title, doc.source_path)
+                        .to_lowercase()
+                        .contains(**term)
+                })
+                .count()
+        };
+        score(b)
+            .cmp(&score(a))
+            .then_with(|| a.source_path.cmp(&b.source_path))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter_map(|doc| {
+            let explicit_doc = plan
+                .sources
+                .as_ref()
+                .is_some_and(|sources| sources.contains_key(&doc.id))
+                || plan.reply_docs.contains(&doc.id)
+                || plan.caption_docs.contains(&doc.id);
+            let key = if doc.source_pack.is_empty() || explicit_doc {
+                doc.id.clone()
+            } else {
+                format!("pack:{}", doc.source_pack)
+            };
+            seen.insert(key).then(|| doc.id.clone())
+        })
+        .collect()
+}
+
+fn search(store: &Store, query: &str, docs: &[DocMeta]) -> Result<Vec<String>, Error> {
+    let query = super::fts_query(query);
+    if query.is_empty() || docs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = serde_json::to_string(&docs.iter().map(|doc| &doc.id).collect::<Vec<_>>())
+        .map_err(|_| Error::BadScope)?;
+    let conn = super::open(store)?;
+    let mut stmt=conn.prepare("SELECT chunks_fts.text,docs.title FROM chunks_fts JOIN docs ON docs.id=chunks_fts.doc_id WHERE chunks_fts MATCH ?1 AND docs.id IN (SELECT value FROM json_each(?2)) ORDER BY chunks_fts.rank LIMIT 3").map_err(Error::Db)?;
+    let rows = stmt
+        .query_map(params![query, ids], |row| {
+            let text: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            Ok(if title.is_empty() {
+                text
+            } else {
+                format!("[{title}] {text}")
+            })
+        })
+        .map_err(Error::Db)?;
+    rows.collect::<Result<_, _>>().map_err(Error::Db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_preferences_and_explicit_document_overrides_share_one_rule() {
+        let mut cfg = LlmConfig {
+            knowledge_prefer_packs: vec!["vspo".into()],
+            caption_prefer_docs: vec!["chosen".into()],
+            ..Default::default()
+        };
+        let legacy = SourcePlan::of(&cfg);
+        assert_eq!(
+            legacy.usage("other", "", DocKind::Document).reply,
+            KnowledgeReply::Off
+        );
+        assert_eq!(
+            legacy.usage("pack-doc", "vspo", DocKind::Document).reply,
+            KnowledgeReply::Always
+        );
+        assert!(legacy.usage("chosen", "", DocKind::Document).caption);
+        assert!(!legacy.usage("pack-doc", "vspo", DocKind::Document).caption);
+        cfg.knowledge_sources = Some(BTreeMap::from([
+            (
+                "pack:vspo".into(),
+                KnowledgeSource {
+                    reply: KnowledgeReply::Always,
+                    caption: true,
+                },
+            ),
+            (
+                "pack-doc".into(),
+                KnowledgeSource {
+                    reply: KnowledgeReply::Off,
+                    caption: false,
+                },
+            ),
+        ]));
+        let updated = SourcePlan::of(&cfg);
+        assert_eq!(
+            updated.usage("pack-doc", "vspo", DocKind::Document).reply,
+            KnowledgeReply::Off
+        );
+        assert_eq!(
+            updated.usage("new", "", DocKind::Document).reply,
+            KnowledgeReply::Search
+        );
+        assert!(!updated.glossary_allowed("pack-doc", "vspo"));
+    }
+}

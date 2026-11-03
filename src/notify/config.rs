@@ -206,20 +206,31 @@ impl LlmMemory {
 
 /// Tiny tool-registry knobs (web tools stay under [`LlmSearch`]).
 ///
-/// `kb_search` / meme glossary / `meme_lookup` are **default-off**: ops must flip
-/// each switch. Standard OperatorDocs inject does **not** depend on kb. Reserved
+/// `kb_search` and `meme_lookup` start off. Local glossary interpretation starts
+/// on. Standard OperatorDocs inject does **not** depend on kb. Reserved
 /// future id `live_status` is not a knob here — unmounted allowlist slot only.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmTools {
     /// Offer the agentic `kb_search` tool (OperatorDocs FTS only).
     pub kb_search_enabled: bool,
     /// How many `kb_search` calls one reply may spend. Zero means the default.
     pub kb_max_uses: u8,
-    /// Capped local MemeGlossary inject when the line looks like a meme ask.
+    /// Capped local glossary interpretation of the member conversation.
     pub meme_glossary_enabled: bool,
     /// Mount `meme_lookup` (local → cnmeme when lookup is on; no third bool).
     pub meme_lookup_enabled: bool,
+}
+
+impl Default for LlmTools {
+    fn default() -> Self {
+        Self {
+            kb_search_enabled: false,
+            kb_max_uses: 0,
+            meme_glossary_enabled: true,
+            meme_lookup_enabled: false,
+        }
+    }
 }
 
 impl LlmTools {
@@ -280,6 +291,9 @@ pub struct LlmConfig {
     pub direct: bool,
     /// Inject the `knowledge.md` channel lines that matched.
     pub knowledge: bool,
+    /// Document ids or `pack:<id>` -> usage. Absent means derive legacy preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knowledge_sources: Option<BTreeMap<String, KnowledgeSource>>,
     /// OperatorDocs pack ids preferred for 接话【频道知识】 inject.
     /// Empty = tip bit-identical FTS over all visible docs. Sanitize on read:
     /// trim, drop empty, dedupe preserving order.
@@ -369,6 +383,7 @@ impl Default for LlmConfig {
             auto: false,
             direct: true,
             knowledge: true,
+            knowledge_sources: None,
             knowledge_prefer_packs: Vec::new(),
             caption_prefer_packs: Vec::new(),
             knowledge_prefer_docs: Vec::new(),
@@ -391,6 +406,19 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    pub fn sources(&self) -> Option<BTreeMap<String, KnowledgeSource>> {
+        self.knowledge_sources.as_ref().map(|sources| {
+            sources
+                .iter()
+                .filter_map(|(id, usage)| {
+                    let id = id.trim();
+                    (!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
+                        .then(|| (id.to_string(), *usage))
+                })
+                .take(256)
+                .collect()
+        })
+    }
     /// Sanitized prefer-pack ids (trim / drop empty / dedupe, order preserved).
     pub fn prefer_packs(&self) -> Vec<String> {
         sanitize_prefer_packs(&self.knowledge_prefer_packs)
@@ -437,6 +465,22 @@ impl LlmConfig {
         }
         first
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeReply {
+    Off,
+    #[default]
+    Search,
+    Always,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeSource {
+    pub reply: KnowledgeReply,
+    pub caption: bool,
 }
 
 /// Whether the assistant may search, and through which providers.
@@ -1533,7 +1577,7 @@ mod tests {
         assert!(!llm.tools.kb_search_enabled);
         assert_eq!(llm.tools.kb_max_uses, 0);
         assert_eq!(llm.tools.kb_uses(), DEFAULT_KB_USES);
-        assert!(!llm.tools.meme_glossary_enabled);
+        assert!(llm.tools.meme_glossary_enabled);
         assert!(!llm.tools.meme_lookup_enabled);
         let capped = LlmTools {
             kb_search_enabled: true,
@@ -1547,12 +1591,14 @@ mod tests {
             ..LlmTools::default()
         };
         assert_eq!(zero.kb_uses(), DEFAULT_KB_USES);
-        // Missing fields deserialize as default-off.
+        // Missing tool fields get their defaults; an explicit glossary false survives.
         let parsed: LlmConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
         assert!(!parsed.tools.kb_search_enabled);
         assert_eq!(parsed.tools.kb_max_uses, 0);
-        assert!(!parsed.tools.meme_glossary_enabled);
+        assert!(parsed.tools.meme_glossary_enabled);
         assert!(!parsed.tools.meme_lookup_enabled);
+        let old: LlmTools = serde_json::from_str(r#"{"meme_glossary_enabled":false}"#).unwrap();
+        assert!(!old.meme_glossary_enabled);
     }
 
     #[test]

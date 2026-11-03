@@ -209,8 +209,26 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         )
         .route(
             "/notify/llm/knowledge/{id}",
-            delete(api::delete_llm_knowledge),
+            get(api::notify_knowledge::get_document)
+                .put(api::notify_knowledge::save_document)
+                .delete(api::delete_llm_knowledge)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::notify::llm::knowledge::MAX_DOC_BYTES * 6 + 8192,
+                )),
         )
+        .route(
+            "/notify/llm/knowledge/documents",
+            post(api::notify_knowledge::create_document).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::notify::llm::knowledge::MAX_DOC_BYTES * 6 + 8192,
+                ),
+            ),
+        )
+        .route(
+            "/notify/llm/knowledge/{id}/file",
+            get(api::notify_knowledge::download_document),
+        )
+        .route("/notify/llm/preview", post(api::notify_knowledge::preview))
         .route(
             "/notify/llm/meme",
             get(api::list_llm_meme).post(api::create_llm_meme),
@@ -219,6 +237,7 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             "/notify/llm/meme/{id}",
             put(api::update_llm_meme).delete(api::delete_llm_meme),
         )
+        .route("/notify/llm/meme/bulk", post(api::bulk_llm_meme))
         .route("/notify/llm/packs", get(api::list_llm_packs))
         .route("/notify/llm/packs/import", post(api::import_llm_pack))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))

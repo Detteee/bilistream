@@ -3218,3 +3218,50 @@ async fn background_consolidation_merges_two_eligible_members_in_one_call() {
         "consolidation sends no chat message"
     );
 }
+
+#[tokio::test]
+async fn ordinary_glossary_slang_reaches_jev_and_the_reply_reference() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("顺嘴接一句"))]).await;
+    let judge = JudgeMock::start([]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_judge(&store, &judge);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    crate::notify::llm::meme::create(
+        &store,
+        "OTBN",
+        "群里用来接这个梗",
+        "顺着当前话题",
+        crate::notify::llm::knowledge::Scope::all(),
+        true,
+    )
+    .unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+    worker.sample_roll = Some(0.59);
+    worker
+        .handle_gateway_event(chat("草 这就是OTBN", "meme-window", now))
+        .await;
+    let seen = wait_judge(&judge, 1).await;
+    assert_eq!(seen.len(), 1, "known slang raises sampling to 0.6");
+    let state: Value =
+        serde_json::from_str(seen[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(state["hints"]["memes"], json!(["OTBN"]));
+    let verdict = tokio::time::timeout(Duration::from_secs(2), worker.gateway_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    worker.handle_gateway_event(verdict).await;
+    wait_messages(&mock, 1).await;
+    let body = &relay.requests()[0].1;
+    let reference = body["messages"][1]["content"].as_str().unwrap();
+    assert!(reference.contains("【梗参考】"));
+    assert!(reference.contains("可能不准确"));
+    assert!(reference.contains("群里用来接这个梗"));
+    let glossary = crate::notify::llm::meme::list(&store).unwrap();
+    assert_eq!(glossary[0].hit_count, 1);
+    assert_eq!(glossary[0].last_hit_at, now);
+}

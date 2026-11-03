@@ -107,6 +107,27 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   let memberNotes = [
     { key: 'ab'.repeat(32), local_id: 1, group: '示例群 001', label: '阿茶', facts: '喜欢喝茶，经常参加群里的联动观战。', at: now() - 900 },
   ];
+  let memeEntries = [
+    { id: 'm1', term: 'OTBN', meaning: '群里用来接这个梗的缩写', how_to_reply: '顺着当前话题接一句', scope: { all_assistant_groups: true }, scope_summary: '全部助手群', enabled: true, updated_at: now() - 3600, hit_count: 7, last_hit_at: now() - 300 },
+    { id: 'm2', term: '破防', meaning: '心态崩了', how_to_reply: '看对方语气，安慰一句', scope: { local_ids: [1] }, scope_summary: '1 个群', enabled: true, updated_at: now() - 7200, hit_count: 2, last_hit_at: now() - 600 },
+  ];
+  let knowledgeDocuments = [
+    { id: 'k-guide', title: '群聊使用说明', filename: '群聊说明.md', kind: 'document', body: '# 群聊使用说明\n\n观战活动的通知在群公告里。', scope: { all_assistant_groups: true }, revision: 1, created_at: now() - 7200 },
+    { id: 'k-glossary', title: '群聊梗词', filename: '群聊梗词.md', kind: 'glossary', body: '# 群聊梗词\n\nOTBN = 群里用来接这个梗的缩写 | 顺着当前话题接一句\n', scope: { all_assistant_groups: true }, revision: 1, created_at: now() - 3600 },
+    { id: 'k-local-glossary', title: '主群的梗词', filename: '主群梗词.md', kind: 'glossary', body: '破防 = 心态崩了 | 看对方语气，安慰一句\n', scope: { local_ids: [1] }, revision: 1, created_at: now() - 7200 },
+  ];
+  let nextKnowledgeId = 1;
+  const knowledgeMetadata = document => {
+    const { body, ...meta } = document;
+    const cfg = llmConfig();
+    const sources = cfg.knowledge_sources;
+    const pack = document.source_pack || '';
+    const selected = (cfg.knowledge_prefer_docs || []).includes(document.id) || Boolean(pack && (cfg.knowledge_prefer_packs || []).includes(pack));
+    const preferred = (cfg.knowledge_prefer_docs || []).length || (cfg.knowledge_prefer_packs || []).length;
+    const usage = sources ? sources[document.id] || sources[`pack:${pack}`] || { reply: 'search', caption: false }
+      : { reply: document.kind === 'glossary' ? cfg.tools?.meme_glossary_enabled === false ? 'off' : 'search' : preferred ? selected ? 'always' : 'off' : 'search', caption: (cfg.caption_prefer_docs || []).includes(document.id) || Boolean(pack && (cfg.caption_prefer_packs || []).includes(pack)) };
+    return { ...meta, bytes: Buffer.byteLength(body), chunk_count: Math.ceil([...body].length / 800), scope_summary: document.scope?.local_ids ? `${document.scope.local_ids.length} 个群` : '全部助手群', usage };
+  };
   const llmPersonas = () => ({
     revision: 3,
     default_id: 'persona-1',
@@ -146,6 +167,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     }],
     memory: memoryFacts,
     members: memberNotes,
+    knowledge: knowledgeDocuments.map(knowledgeMetadata),
+    knowledge_sources: llmConfig().knowledge_sources ?? null,
+    memes: memeEntries,
     stickers: [],
     selection: llmConfig().model,
     personas: llmPersonas(),
@@ -281,6 +305,78 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
+      if (path === '/api/notify/llm/knowledge/documents' && method === 'POST') {
+        if (!body.body?.trim()) return [400, { success: false, message: '文档不能是空的' }];
+        const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
+        const document = { ...body, scope, id: `k-new-${nextKnowledgeId++}`, revision: 1, created_at: now(), updated_at: now() };
+        delete document.expected_revision;
+        knowledgeDocuments.push(document);
+        return [200, { success: true, data: { document: knowledgeMetadata(document) } }];
+      }
+      if (path.startsWith('/api/notify/llm/knowledge/')) {
+        const download = path.endsWith('/file');
+        const id = decodeURIComponent(path.split('/').at(download ? -2 : -1));
+        const document = knowledgeDocuments.find(doc => doc.id === id);
+        if (!document) return [404, { success: false, message: '没有这份知识文档' }];
+        if (method === 'GET' && download) return [200, document.body, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(document.filename)}` }];
+        if (method === 'GET') return [200, { success: true, data: { document: knowledgeMetadata(document), body: document.body } }];
+        if (method === 'DELETE') { knowledgeDocuments = knowledgeDocuments.filter(doc => doc.id !== id); return [200, { success: true, data: { deleted: id } }]; }
+        if (method === 'PUT') {
+          if (body.expected_revision !== document.revision) return [409, { success: false, data: { code: 'revision_conflict', current_revision: document.revision }, message: '文档已被其他操作修改，请重新打开后再保存' }];
+          if (!body.body?.trim()) return [400, { success: false, message: '文档不能是空的' }];
+          if (body.kind === 'glossary' && body.body.split('\n').some(line => line.trim() && !line.trim().startsWith('#') && !/[=：|]/.test(line))) return [400, { success: false, message: '梗词文档格式不正确，请用 词=意思 记录' }];
+          const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
+          Object.assign(document, body, { scope, revision: document.revision + 1, updated_at: now() });
+          delete document.expected_revision;
+          return [200, { success: true, data: { document: knowledgeMetadata(document) } }];
+        }
+      }
+      if (path === '/api/notify/llm/preview' && method === 'POST') {
+        const visible = knowledgeDocuments.filter(doc => (!doc.scope.local_ids || doc.scope.local_ids.includes(body.local_id)) && knowledgeMetadata(doc).usage.reply !== 'off');
+        const memes = visible.filter(doc => doc.kind === 'glossary').flatMap(doc => doc.body.split('\n').filter(line => line.trim() && !line.trim().startsWith('#') && line.includes('=')).filter(line => String(body.text).toLowerCase().includes(line.split('=')[0].trim().toLowerCase())));
+        const ordinary = visible.filter(doc => doc.kind !== 'glossary').filter(doc => doc.body.includes(body.text) || knowledgeMetadata(doc).usage.reply === 'always').map(doc => `[${doc.title}] ${doc.body}`);
+        const sections = [['knowledge', '知识参考', ordinary], ['memes', '梗词释义', memes], ['memory', '相关记忆', []]].map(([key,label,lines]) => ({ key,label,lines,items:lines.length,chars:lines.join('').length }));
+        return [200, { success: true, data: { sections, model_called: false } }];
+      }
+      if (path === '/api/notify/llm/meme' && method === 'POST') {
+        if (!body.term?.trim() || !body.meaning?.trim()) return [200, { success: false, message: '梗词和意思都要填写' }];
+        const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
+        const meme = { ...body, id: `m${memeEntries.length + 1}`, scope, updated_at: now(), hit_count: 0, last_hit_at: 0 };
+        memeEntries.push(meme);
+        return [200, { success: true, data: { meme } }];
+      }
+      if (path.startsWith('/api/notify/llm/meme/') && path !== '/api/notify/llm/meme/bulk') {
+        const id = decodeURIComponent(path.split('/').at(-1));
+        const meme = memeEntries.find(entry => entry.id === id);
+        if (!meme) return [404, { success: false, message: '没有这条梗' }];
+        if (method === 'DELETE') {
+          memeEntries = memeEntries.filter(entry => entry.id !== id);
+          return [200, { success: true, data: { deleted: id } }];
+        }
+        if (method === 'PUT') {
+          const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
+          Object.assign(meme, body, { scope, updated_at: now() });
+          return [200, { success: true, data: { meme } }];
+        }
+      }
+      if (method === 'POST' && path === '/api/notify/llm/meme/bulk') {
+        const scope = body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
+        const report = { created: 0, updated: 0, errors: [] };
+        String(body.text || '').split(/\r?\n/).forEach((line, index) => {
+          if (!line.trim()) return;
+          const equal = line.indexOf('=');
+          if (equal < 1 || !line.slice(equal + 1).trim()) {
+            report.errors.push({ line: index + 1, message: '梗词和意思都要填写，用等号分开' });
+            return;
+          }
+          const term = line.slice(0, equal).trim();
+          const [meaning, how_to_reply = ''] = line.slice(equal + 1).split('|');
+          const existing = memeEntries.find(entry => entry.term.toLowerCase() === term.toLowerCase() && JSON.stringify(entry.scope) === JSON.stringify(scope));
+          if (existing) { Object.assign(existing, { term, meaning, how_to_reply, enabled: true, updated_at: now() }); report.updated++; }
+          else { memeEntries.push({ id: `m${memeEntries.length + 1}`, term, meaning, how_to_reply, scope, enabled: true, updated_at: now(), hit_count: 0, last_hit_at: 0 }); report.created++; }
+        });
+        return [200, { success: true, data: report }];
+      }
       if (method === 'DELETE' && ['/api/notify/llm/memory', '/api/notify/llm/members'].includes(path)) {
         const localId = query.has('local_id') ? Number(query.get('local_id')) : null;
         if (path.endsWith('/members')) {

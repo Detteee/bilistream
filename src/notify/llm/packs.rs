@@ -675,7 +675,14 @@ mod tests {
         assert_eq!(result.imported.len(), 1);
         assert!(result.skipped.iter().any(|s| s.path == "too-big.md"));
         assert!(result.skipped.iter().any(|s| s.path == "sources.jsonl"));
-        let hits = knowledge::retrieve(store, "vspo-unique-marker-alpha", Some(1), Vec::new(), &[], &[]);
+        let hits = knowledge::retrieve(
+            store,
+            "vspo-unique-marker-alpha",
+            Some(1),
+            Vec::new(),
+            &[],
+            &[],
+        );
         assert!(
             hits.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
             "{hits:?}"
@@ -699,7 +706,10 @@ mod tests {
         .unwrap();
         assert_eq!(again.imported.len(), 1);
         let second_id = again.imported[0].doc_id.clone().unwrap();
-        assert_ne!(first_id, second_id);
+        assert_eq!(
+            first_id, second_id,
+            "updating a source must preserve its document identity and usage settings"
+        );
         let docs = knowledge::list(store).unwrap();
         let same_path: Vec<_> = docs
             .iter()
@@ -708,9 +718,23 @@ mod tests {
             })
             .collect();
         assert_eq!(same_path.len(), 1, "reimport must replace, not copy");
-        let hits = knowledge::retrieve(store, "vspo-unique-marker-beta", Some(1), Vec::new(), &[], &[]);
+        let hits = knowledge::retrieve(
+            store,
+            "vspo-unique-marker-beta",
+            Some(1),
+            Vec::new(),
+            &[],
+            &[],
+        );
         assert!(hits.iter().any(|h| h.contains("vspo-unique-marker-beta")));
-        let old = knowledge::retrieve(store, "vspo-unique-marker-alpha", Some(1), Vec::new(), &[], &[]);
+        let old = knowledge::retrieve(
+            store,
+            "vspo-unique-marker-alpha",
+            Some(1),
+            Vec::new(),
+            &[],
+            &[],
+        );
         assert!(
             !old.iter().any(|h| h.contains("vspo-unique-marker-alpha")),
             "old body should be gone after replace"

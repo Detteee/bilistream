@@ -409,11 +409,7 @@ pub(crate) struct Job {
     /// what this one reply is allowed to do.
     pub(crate) pins: Vec<String>,
     pub(crate) episodic: bool,
-    pub(crate) knowledge: bool,
-    /// OperatorDocs prefer packs for this turn (sanitized copy from cfg).
-    pub(crate) knowledge_prefer_packs: Vec<String>,
-    /// OperatorDocs prefer doc ids for this turn (sanitized; OR with packs).
-    pub(crate) knowledge_prefer_docs: Vec<String>,
+    pub(crate) sources: knowledge::SourcePlan,
     /// The room as one transcript, already capped by
     /// [`room::RoomLog::transcript`]. Empty in private chat.
     pub(crate) transcript: room::Transcript,
@@ -600,28 +596,23 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         _ => None,
     };
     let knowledge = {
-        let static_hits = if job.knowledge {
+        let static_hits = if job.sources.enabled {
             memory::lock(&job.memory).knowledge(&job.store, &asked.focus())
         } else {
             Vec::new()
         };
-        knowledge::reply_knowledge(
-            &job.store,
-            &asked.knowledge_query(),
-            local_id,
-            static_hits,
-            job.knowledge,
-            &job.knowledge_prefer_packs,
-            &job.knowledge_prefer_docs,
-        )
+        job.sources
+            .reply(&job.store, &asked.knowledge_query(), local_id, static_hits)
     };
-    // MemeGlossary inject: local-only, gated by ask-like heuristic (Q3).
-    let meme_hits = if job.tools_cfg.meme_glossary_enabled {
-        meme::inject_hits(&job.store, &job.user_text, local_id)
-    } else {
-        Vec::new()
-    };
-    let meme_lines = meme::render_inject_lines(&meme_hits);
+    // A known term anywhere in the member context can help interpret this turn.
+    let meme_hits = meme::match_window_with_sources(
+        &job.store,
+        &asked,
+        &job.transcript,
+        local_id,
+        &job.sources,
+    );
+    let meme_lines = meme::render_inject_lines(&meme_hits.hits);
     let snapshot = snapshot().await;
     let speaker = match (scope, job.speaker.as_deref()) {
         (memory::Scope::Group(_), Some(openid)) => {
@@ -648,6 +639,13 @@ pub(crate) async fn run(job: Job) -> Option<String> {
 
     let (mut messages, sections) =
         prompt::assemble_with_sections(&card(&job.store), &history, &job.user_text, &context);
+    let injected = sections
+        .iter()
+        .find(|section| section.key == "memes")
+        .map_or(0, |section| section.items);
+    if meme::note_injected(&job.store, &meme_hits, injected, job.now).is_err() {
+        tracing::debug!("梗词表命中计数未保存");
+    }
     if let Some(local_id) = local_id {
         let manifest = context::Manifest::new(job.now, job.trigger.label(), sections);
         tracing::debug!(
@@ -675,8 +673,16 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         turn.image = Some(image);
     }
 
-    let turn_tools =
+    let mut turn_tools =
         tools::TurnTools::for_turn(job.search.clone(), &job.tools_cfg, &job.store, local_id);
+    if let Some(turn) = &mut turn_tools {
+        if let Some(kb) = &mut turn.kb {
+            kb.sources = job.sources.clone();
+        }
+        if let Some(meme) = &mut turn.meme {
+            meme.sources = job.sources.clone();
+        }
+    }
     let text = match complete::chat(&job.http, &job.routes, &messages, turn_tools.as_ref()).await {
         Ok(text) => text,
         Err(fail) => {

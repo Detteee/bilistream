@@ -8,10 +8,11 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
+import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -180,6 +181,12 @@ function errorMessage(error) {
     editMeme, deleteMeme,
   };
   const screen = bindCards(state, handlers);
+  const knowledgeManager = bindKnowledgeManager({
+    doc: document, state, getView: () => state.view,
+    render: () => screen.renderKnowledgeInto(document, elements(), state.view, { disabled: state.busy || !state.view?.ready }),
+    setBusy, onDirty: markDirty, reload: reloadPanel, notify: showNotification,
+  });
+  Object.assign(handlers, knowledgeManager.handlers);
 
 // ---------- DOM 读取 ----------
 
@@ -958,6 +965,30 @@ async function saveMeme() {
   }
 }
 
+async function importMemeBulk() {
+  if (state.busy || !state.view?.ready) return;
+  const els = elements();
+  hideError(els.memeBulkError);
+  const body = memeBulkBody({ text: els.memeBulkText?.value, scope: readMemeScope() });
+  const reject = memeBulkProblem(body);
+  if (reject) { showError(els.memeBulkError, reject); return; }
+  setBusy(true);
+  refreshMemes();
+  try {
+    const result = await postJson(LLM_MEME_BULK_PATH, body);
+    const report = result?.data ?? result;
+    setBusy(false);
+    refreshMemes();
+    await reloadPanel();
+    setText(els.memeBulkResult, memeBulkResultText(report));
+    if (!report?.errors?.length && els.memeBulkText) els.memeBulkText.value = '';
+  } catch (error) {
+    setBusy(false);
+    refreshMemes();
+    showError(els.memeBulkError, memeErrorMessage(error));
+  }
+}
+
 async function deleteMeme(id, label) {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
@@ -1127,8 +1158,8 @@ function readToolsForm() {
   const els = elements();
   return {
     kb_search_enabled: els.kbSearchEnabled?.checked === true,
-    meme_glossary_enabled: els.memeGlossaryEnabled?.checked === true,
-    meme_lookup_enabled: els.memeLookupEnabled?.checked === true,
+    meme_glossary_enabled: els.memeGlossaryEnabled ? els.memeGlossaryEnabled.checked === true : state.view?.tools?.meme_glossary_enabled !== false,
+    meme_lookup_enabled: els.memeLookupEnabled ? els.memeLookupEnabled.checked === true : state.view?.tools?.meme_lookup_enabled === true,
   };
 }
 
@@ -1276,14 +1307,12 @@ async function saveConfig() {
     memoryFallback: state.view.memoryKnobs,
     tools: readToolsForm(),
     toolsFallback: state.view.tools,
-    knowledgePreferPacks: readKnowledgePreferPacks(),
-    knowledgePreferPacksFallback: state.view.knowledgePreferPacks,
-    captionPreferPacks: readCaptionPreferPacks(),
-    captionPreferPacksFallback: state.view.captionPreferPacks,
-    knowledgePreferDocs: readKnowledgePreferDocs(),
-    knowledgePreferDocsFallback: state.view.knowledgePreferDocs,
-    captionPreferDocs: readCaptionPreferDocs(),
-    captionPreferDocsFallback: state.view.captionPreferDocs,
+    ...(els.knowledgeEditor ? { knowledgeSources: knowledgeManager.rules() } : {
+      knowledgePreferPacks: readKnowledgePreferPacks(), knowledgePreferPacksFallback: state.view.knowledgePreferPacks,
+      captionPreferPacks: readCaptionPreferPacks(), captionPreferPacksFallback: state.view.captionPreferPacks,
+      knowledgePreferDocs: readKnowledgePreferDocs(), knowledgePreferDocsFallback: state.view.knowledgePreferDocs,
+      captionPreferDocs: readCaptionPreferDocs(), captionPreferDocsFallback: state.view.captionPreferDocs,
+    }),
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
@@ -1310,6 +1339,7 @@ async function saveConfig() {
       return;
     }
     state.view = llmView(saved);
+    knowledgeManager.saved();
     state.dirty = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
     setText(els.configResult, '群助手设置已保存');
@@ -1822,6 +1852,7 @@ async function reloadPersonas() {
 function wire() {
   const els = elements();
   if (!els.panel) return;
+  knowledgeManager.wire();
   els.enabled?.addEventListener('change', markDirty);
   els.commentLive?.addEventListener('change', markDirty);
   els.commentGrace?.addEventListener('input', markDirty);
@@ -1862,6 +1893,7 @@ function wire() {
   els.memeGlossaryEnabled?.addEventListener('change', markDirty);
   els.memeLookupEnabled?.addEventListener('change', markDirty);
   els.memeSave?.addEventListener('click', saveMeme);
+  els.memeBulkImport?.addEventListener('click', importMemeBulk);
   els.memeCancel?.addEventListener('click', cancelMemeEdit);
   const syncMemeScope = () => {
     refreshMemes({
@@ -2020,6 +2052,7 @@ function wire() {
     state.decideKeyTouched = false;
     state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
+    knowledgeManager.updated();
     syncSaveConfigEnabled();
   }
 

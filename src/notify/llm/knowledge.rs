@@ -1,11 +1,15 @@
 //! Uploaded document knowledge: SQLite FTS over admin-supplied .md/.txt.
 //!
-//! **OperatorDocs plane only** (≠ StreamKnowledge / ChatMemory / MemeGlossary / Web).
-//! Standard inject via [`retrieve`] stays the default path. Optional agentic
-//! [`tool_search`] backs `kb_search` when ops enable it — same FTS + `local_id`
-//! scope; never Holodex, RoomLog, Episode, web, secrets, or 梗. Secrets never
-//! live here; bodies stay out of GET/SSE. Group identity on the wire is always
-//! `local_id`.
+//! Ordinary knowledge and editable glossary files share one document store.
+//! Chunks and glossary entries are derived indexes of the complete document.
+//! Lists/SSE contain metadata; an authenticated editor request reads the body.
+//! Group identity on the wire is always `local_id`.
+
+mod documents;
+mod sources;
+pub use documents::{create_document, get_document, save_document, DocDraft, DocKind};
+pub(crate) use documents::{edit_glossary, edit_glossary_entry};
+pub(crate) use sources::SourcePlan;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -97,6 +101,9 @@ pub struct DocMeta {
     pub source_pack: String,
     pub source_path: String,
     pub pack_version: String,
+    pub kind: DocKind,
+    pub revision: u64,
+    pub updated_at: u64,
 }
 
 /// Provenance stamped on pack imports. Empty fields mean a plain panel upload.
@@ -114,6 +121,9 @@ pub enum Error {
     BadExt,
     NotUtf8,
     BadScope,
+    NotFound,
+    Conflict(u64),
+    Glossary(Vec<super::meme::LineIssue>),
     Db(rusqlite::Error),
 }
 
@@ -125,6 +135,12 @@ impl std::fmt::Display for Error {
             Self::BadExt => write!(f, "只收 .md 或 .txt"),
             Self::NotUtf8 => write!(f, "文档必须是 UTF-8"),
             Self::BadScope => write!(f, "范围不认识"),
+            Self::NotFound => write!(f, "没有这份知识文档"),
+            Self::Conflict(_) => write!(f, "文档已被其他操作修改，请重新打开后再保存"),
+            Self::Glossary(issues) => match issues.first() {
+                Some(issue) => write!(f, "第 {} 行：{}", issue.line, issue.message),
+                None => write!(f, "梗词文档格式不正确"),
+            },
             Self::Db(error) => write!(f, "{error}"),
         }
     }
@@ -138,6 +154,9 @@ impl Error {
             Self::BadExt => "knowledge_bad_ext",
             Self::NotUtf8 => "knowledge_not_utf8",
             Self::BadScope => "knowledge_bad_scope",
+            Self::NotFound => "knowledge_not_found",
+            Self::Conflict(_) => "revision_conflict",
+            Self::Glossary(_) => "knowledge_glossary_format",
             Self::Db(_) => "knowledge_io",
         }
     }
@@ -147,9 +166,11 @@ fn db_path(store: &Store) -> PathBuf {
     store.data_dir().join(DB_NAME)
 }
 
-fn open(store: &Store) -> Result<Connection, Error> {
+pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
     let path = db_path(store);
-    let conn = Connection::open(&path).map_err(Error::Db)?;
+    let mut conn = Connection::open(&path).map_err(Error::Db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .map_err(Error::Db)?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS docs (
@@ -187,6 +208,7 @@ fn open(store: &Store) -> Result<Connection, Error> {
             Err(error) => return Err(Error::Db(error)),
         }
     }
+    documents::initialize(store, &mut conn)?;
     Ok(conn)
 }
 
@@ -315,108 +337,7 @@ pub fn upload_with_meta(
     scope: Scope,
     meta: PackMeta,
 ) -> Result<DocMeta, Error> {
-    if !extension_ok(filename) {
-        return Err(Error::BadExt);
-    }
-    if body.len() > MAX_DOC_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let text = std::str::from_utf8(body).map_err(|_| Error::NotUtf8)?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(Error::Empty);
-    }
-    let chunks = chunk_text(text);
-    if chunks.is_empty() {
-        return Err(Error::Empty);
-    }
-    let title = {
-        let t = title.trim();
-        if t.is_empty() {
-            filename.trim().to_string()
-        } else {
-            t.chars().take(80).collect()
-        }
-    };
-    let scope_json = serde_json::to_string(&scope).map_err(|_| Error::BadScope)?;
-    let created_at = now_secs();
-    let bytes = text.len() as u64;
-    let chunk_count = chunks.len() as u32;
-    let source_pack = meta.source_pack.trim().to_string();
-    let source_path = meta.source_path.trim().replace('\\', "/");
-    let pack_version = meta.pack_version.trim().to_string();
-
-    let mut conn = open(store)?;
-    let tx = conn.transaction().map_err(Error::Db)?;
-    // Same pack+path → replace (delete old doc + fts), never silent duplicates.
-    if !source_pack.is_empty() && !source_path.is_empty() {
-        let existing: Vec<String> = {
-            let mut stmt = tx
-                .prepare("SELECT id FROM docs WHERE source_pack = ?1 AND source_path = ?2")
-                .map_err(Error::Db)?;
-            let rows = stmt
-                .query_map(params![source_pack, source_path], |row| row.get(0))
-                .map_err(Error::Db)?;
-            let mut ids = Vec::new();
-            for row in rows {
-                ids.push(row.map_err(Error::Db)?);
-            }
-            ids
-        };
-        for old_id in existing {
-            tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![old_id])
-                .map_err(Error::Db)?;
-            tx.execute("DELETE FROM docs WHERE id = ?1", params![old_id])
-                .map_err(Error::Db)?;
-        }
-    }
-    let id = new_id();
-    tx.execute(
-        "INSERT INTO docs (id, title, filename, created_at, bytes, chunk_count, body, scope_json, source_pack, source_path, pack_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            id,
-            title,
-            filename.trim(),
-            created_at as i64,
-            bytes as i64,
-            chunk_count as i64,
-            text,
-            scope_json,
-            source_pack,
-            source_path,
-            pack_version
-        ],
-    )
-    .map_err(Error::Db)?;
-    for (ordinal, chunk) in chunks.iter().enumerate() {
-        tx.execute(
-            "INSERT INTO chunks (doc_id, ordinal, text) VALUES (?1, ?2, ?3)",
-            params![id, ordinal as i64, chunk],
-        )
-        .map_err(Error::Db)?;
-        let rowid: i64 = tx
-            .query_row("SELECT last_insert_rowid()", [], |row| row.get(0))
-            .map_err(Error::Db)?;
-        tx.execute(
-            "INSERT INTO chunks_fts(rowid, text, doc_id) VALUES (?1, ?2, ?3)",
-            params![rowid, chunk, id],
-        )
-        .map_err(Error::Db)?;
-    }
-    tx.commit().map_err(Error::Db)?;
-    Ok(DocMeta {
-        id,
-        title,
-        filename: filename.trim().to_string(),
-        created_at,
-        bytes,
-        chunk_count,
-        scope,
-        source_pack,
-        source_path,
-        pack_version,
-    })
+    documents::upload(store, filename, title, body, scope, meta)
 }
 
 pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
@@ -424,14 +345,15 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
     let mut stmt = conn
         .prepare(
             "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json,
-                    source_pack, source_path, pack_version
+                    source_pack, source_path, pack_version, kind, revision, updated_at
              FROM docs ORDER BY created_at DESC",
         )
         .map_err(Error::Db)?;
     let rows = stmt
         .query_map([], |row| {
             let scope_json: String = row.get(6)?;
-            let scope = serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::all());
+            let scope =
+                serde_json::from_str(&scope_json).unwrap_or_else(|_| Scope::local_ids(Vec::new()));
             Ok(DocMeta {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -443,6 +365,9 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
                 source_pack: row.get(7)?,
                 source_path: row.get(8)?,
                 pack_version: row.get(9)?,
+                kind: DocKind::from_db(&row.get::<_, String>(10)?),
+                revision: row.get::<_, i64>(11)?.max(1) as u64,
+                updated_at: row.get::<_, i64>(12)?.max(0) as u64,
             })
         })
         .map_err(Error::Db)?;
@@ -468,6 +393,7 @@ pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
 
 /// One FTS hit with pack + doc provenance for prefer OR filter.
 #[derive(Debug, Clone)]
+#[cfg(test)]
 struct FtsHit {
     line: String,
     source_pack: String,
@@ -480,6 +406,7 @@ struct FtsHit {
 /// and docs both empty keeps tip bit-identical FTS. Prefer active filters FTS to
 /// `source_pack ∈ packs` OR `doc.id ∈ docs`; on zero filtered hits, pin-on-miss
 /// from packs then docs (≤[`PIN_LIMIT`], same caps).
+#[cfg(test)]
 pub fn reply_knowledge(
     store: &Store,
     query: &str,
@@ -492,16 +419,25 @@ pub fn reply_knowledge(
     if !enabled {
         return Vec::new();
     }
-    retrieve(store, query, local_id, static_hits, prefer_packs, prefer_docs)
+    retrieve(
+        store,
+        query,
+        local_id,
+        static_hits,
+        prefer_packs,
+        prefer_docs,
+    )
 }
 
 /// Hit membership: pack prefer OR doc prefer (empty list never matches that arm).
+#[cfg(test)]
 fn prefer_hit(h: &FtsHit, packs: &[String], docs: &[String]) -> bool {
     (!packs.is_empty() && packs.iter().any(|p| p == &h.source_pack))
         || (!docs.is_empty() && docs.iter().any(|d| d == &h.doc_id))
 }
 
 /// Pin-on-miss union: packs first (config order), then docs into remaining budget.
+#[cfg(test)]
 fn pin_prefer_union(
     store: &Store,
     packs: &[String],
@@ -515,7 +451,13 @@ fn pin_prefer_union(
     let used: usize = pinned.iter().map(|h| h.chars().count()).sum();
     let remain_slots = remain_slots.saturating_sub(pinned.len());
     let remain_chars = remain_chars.saturating_sub(used);
-    pinned.extend(pin_from_docs(store, docs, local_id, remain_slots, remain_chars));
+    pinned.extend(pin_from_docs(
+        store,
+        docs,
+        local_id,
+        remain_slots,
+        remain_chars,
+    ));
     pinned
 }
 
@@ -524,6 +466,7 @@ fn pin_prefer_union(
 ///
 /// Packs∪docs both empty → tip full visible FTS. Else filter to pack OR doc;
 /// if filtered FTS is empty → pin-on-miss packs ∪ docs.
+#[cfg(test)]
 pub fn retrieve(
     store: &Store,
     query: &str,
@@ -606,6 +549,7 @@ pub fn retrieve(
 /// [`CAPTION_FTS_CHARS`]. Empty packs alone must **not** short-circuit when docs
 /// are non-empty. Pass `local_id = None` for All-only (fail-closed multi-group
 /// fan-out). No static channel fill. Never mounts kb_search.
+#[cfg(test)]
 pub fn retrieve_caption(
     store: &Store,
     query: &str,
@@ -663,6 +607,7 @@ pub fn retrieve_caption(
 /// Agentic `kb_search` query: same FTS + scope as standard inject, no static fill.
 /// Caps: ≤3 chunks (caller also applies char budget via [`render_tool_hits`]).
 /// Prefer filter on tool is **out** this chunk (L4).
+#[cfg(test)]
 pub fn tool_search(
     store: &Store,
     query: &str,
@@ -676,6 +621,7 @@ pub fn tool_search(
 
 /// Pin ≤`remain_slots` short chunks from prefer packs when FTS miss.
 /// Prefer order = config list order. Per pack ≤1 chunk. Never bypasses Scope.
+#[cfg(test)]
 fn pin_from_packs(
     store: &Store,
     prefer: &[String],
@@ -870,6 +816,7 @@ pub fn render_tool_hits(hits: &[String]) -> String {
 
 /// Best-ranked visible chunks, ≤[`FTS_LIMIT`]. The query ORs its terms, so the
 /// bm25 order is what decides which chunks make the cut.
+#[cfg(test)]
 fn search_fts(store: &Store, query: &str, local_id: Option<u32>) -> Result<Vec<FtsHit>, Error> {
     let match_q = fts_query(query);
     if match_q.is_empty() {
@@ -934,15 +881,10 @@ pub fn meta_json(doc: &DocMeta) -> serde_json::Value {
         "source_pack": doc.source_pack,
         "source_path": doc.source_path,
         "pack_version": doc.pack_version,
+        "kind": doc.kind,
+        "revision": doc.revision,
+        "updated_at": doc.updated_at,
     })
-}
-
-/// List view for GET /api/notify (no bodies).
-pub fn list_view(store: &Store) -> serde_json::Value {
-    match list(store) {
-        Ok(docs) => json!(docs.iter().map(meta_json).collect::<Vec<_>>()),
-        Err(_) => json!([]),
-    }
 }
 
 #[cfg(test)]
@@ -1127,10 +1069,24 @@ mod tests {
         .unwrap();
         assert_eq!(doc.chunk_count, 1);
         // Wrong group → no upload hit; static still fills.
-        let mixed = retrieve(store, "bilistream", Some(1), vec!["静态频道线".into()], &[], &[]);
+        let mixed = retrieve(
+            store,
+            "bilistream",
+            Some(1),
+            vec!["静态频道线".into()],
+            &[],
+            &[],
+        );
         assert_eq!(mixed, vec!["静态频道线".to_string()]);
         // Right group → upload first.
-        let mixed = retrieve(store, "bilistream", Some(7), vec!["静态频道线".into()], &[], &[]);
+        let mixed = retrieve(
+            store,
+            "bilistream",
+            Some(7),
+            vec!["静态频道线".into()],
+            &[],
+            &[],
+        );
         assert!(mixed[0].contains("bilistream"), "{mixed:?}");
         assert_eq!(mixed.last().map(String::as_str), Some("静态频道线"));
         // all_assistant_groups
@@ -1216,7 +1172,10 @@ mod tests {
         let empty_prefer = retrieve(store, "unique", Some(1), Vec::new(), &[], &[]);
         assert_eq!(tip, empty_prefer, "empty prefer must be tip-identical");
         assert!(tip.iter().any(|h| h.contains("vspo-unique-aaa")), "{tip:?}");
-        assert!(tip.iter().any(|h| h.contains("other-unique-bbb")), "{tip:?}");
+        assert!(
+            tip.iter().any(|h| h.contains("other-unique-bbb")),
+            "{tip:?}"
+        );
     }
 
     #[test]
@@ -1250,7 +1209,14 @@ mod tests {
         )
         .unwrap();
         let prefer = vec!["vspo".to_string()];
-        let hits = retrieve(store, "shared-marker-ccc", Some(1), Vec::new(), &prefer, &[]);
+        let hits = retrieve(
+            store,
+            "shared-marker-ccc",
+            Some(1),
+            Vec::new(),
+            &prefer,
+            &[],
+        );
         assert!(
             hits.iter().any(|h| h.contains("vspo侧")),
             "must keep vspo: {hits:?}"
@@ -1280,7 +1246,14 @@ mod tests {
         .unwrap();
         let prefer = vec!["vspo".to_string()];
         // Query that will not FTS-match the body.
-        let hits = retrieve(store, "zzzz-no-match-eeee", Some(1), Vec::new(), &prefer, &[]);
+        let hits = retrieve(
+            store,
+            "zzzz-no-match-eeee",
+            Some(1),
+            Vec::new(),
+            &prefer,
+            &[],
+        );
         assert!(
             hits.iter().any(|h| h.contains("pin-chunk-ddd")),
             "pin-on-miss must surface vspo chunk: {hits:?}"
@@ -1411,10 +1384,16 @@ mod tests {
         .unwrap();
         // Empty prefer → no retrieve (≠ chat empty=full FTS).
         let hits = retrieve_caption(store, "caption-empty-aaa", None, &[], &[]);
-        assert!(hits.is_empty(), "empty caption prefer must skip retrieve: {hits:?}");
+        assert!(
+            hits.is_empty(),
+            "empty caption prefer must skip retrieve: {hits:?}"
+        );
         // Chat path still finds it with empty prefer.
         let chat = retrieve(store, "caption-empty-aaa", Some(1), Vec::new(), &[], &[]);
-        assert!(chat.iter().any(|h| h.contains("caption-empty-aaa")), "{chat:?}");
+        assert!(
+            chat.iter().any(|h| h.contains("caption-empty-aaa")),
+            "{chat:?}"
+        );
     }
 
     #[test]
@@ -1540,8 +1519,14 @@ mod tests {
         )
         .unwrap();
         let tip = retrieve(store, "docs-empty-both", Some(1), Vec::new(), &[], &[]);
-        assert!(tip.iter().any(|h| h.contains("docs-empty-both-aaa")), "{tip:?}");
-        assert!(tip.iter().any(|h| h.contains("docs-empty-both-bbb")), "{tip:?}");
+        assert!(
+            tip.iter().any(|h| h.contains("docs-empty-both-aaa")),
+            "{tip:?}"
+        );
+        assert!(
+            tip.iter().any(|h| h.contains("docs-empty-both-bbb")),
+            "{tip:?}"
+        );
         // Prefer docs empty + packs empty ≡ tip; doc id list unused.
         let _ = doc;
     }
@@ -1598,7 +1583,9 @@ mod tests {
             &prefer_docs,
         );
         assert!(
-            pinned.iter().any(|h| h.contains("docs-only-hit-ccc") || h.contains("上传关系")),
+            pinned
+                .iter()
+                .any(|h| h.contains("docs-only-hit-ccc") || h.contains("上传关系")),
             "pin-on-miss must surface prefer doc: {pinned:?}"
         );
     }
@@ -1630,7 +1617,14 @@ mod tests {
         .unwrap();
         let packs = vec!["vspo".to_string()];
         let docs = vec![upload_doc.id.clone()];
-        let hits = retrieve(store, "union-marker-ddd", Some(1), Vec::new(), &packs, &docs);
+        let hits = retrieve(
+            store,
+            "union-marker-ddd",
+            Some(1),
+            Vec::new(),
+            &packs,
+            &docs,
+        );
         assert!(hits.iter().any(|h| h.contains("上传侧")), "{hits:?}");
         assert!(hits.iter().any(|h| h.contains("包侧")), "{hits:?}");
     }
@@ -1648,12 +1642,27 @@ mod tests {
         )
         .unwrap();
         let orphan = vec!["does-not-exist-doc-id".to_string()];
-        let hits = retrieve(store, "orphan-should-not-appear-eee", Some(1), Vec::new(), &[], &orphan);
+        let hits = retrieve(
+            store,
+            "orphan-should-not-appear-eee",
+            Some(1),
+            Vec::new(),
+            &[],
+            &orphan,
+        );
         assert!(
-            hits.iter().all(|h| !h.contains("orphan-should-not-appear-eee")),
+            hits.iter()
+                .all(|h| !h.contains("orphan-should-not-appear-eee")),
             "orphan prefer must not open full FTS / must not hit: {hits:?}"
         );
-        let pinned = retrieve(store, "zzzz-no-match-orphan", Some(1), Vec::new(), &[], &orphan);
+        let pinned = retrieve(
+            store,
+            "zzzz-no-match-orphan",
+            Some(1),
+            Vec::new(),
+            &[],
+            &orphan,
+        );
         assert!(pinned.is_empty(), "orphan pin must be empty: {pinned:?}");
     }
 
@@ -1670,12 +1679,26 @@ mod tests {
         )
         .unwrap();
         let prefer_docs = vec![doc.id.clone()];
-        let leak = retrieve(store, "zzzz-no-match", Some(1), Vec::new(), &[], &prefer_docs);
+        let leak = retrieve(
+            store,
+            "zzzz-no-match",
+            Some(1),
+            Vec::new(),
+            &[],
+            &prefer_docs,
+        );
         assert!(
             leak.iter().all(|h| !h.contains("docs-scoped-fff")),
             "must not pin across scope: {leak:?}"
         );
-        let ok = retrieve(store, "zzzz-no-match", Some(7), Vec::new(), &[], &prefer_docs);
+        let ok = retrieve(
+            store,
+            "zzzz-no-match",
+            Some(7),
+            Vec::new(),
+            &[],
+            &prefer_docs,
+        );
         assert!(
             ok.iter().any(|h| h.contains("docs-scoped-fff")),
             "group 7 should pin doc: {ok:?}"
@@ -1700,7 +1723,9 @@ mod tests {
         let prefer_docs = vec![doc.id.clone()];
         let with_docs = retrieve_caption(store, "caption-docs-empty-ggg", None, &[], &prefer_docs);
         assert!(
-            with_docs.iter().any(|h| h.contains("caption-docs-empty-ggg")),
+            with_docs
+                .iter()
+                .any(|h| h.contains("caption-docs-empty-ggg")),
             "empty packs + non-empty docs must retrieve: {with_docs:?}"
         );
     }
@@ -1776,5 +1801,4 @@ mod tests {
             "Local prefer doc must not leak into All-only caption: {hits:?}"
         );
     }
-
 }

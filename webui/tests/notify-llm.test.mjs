@@ -1074,7 +1074,8 @@ test('群助手六页签与底部保存条：按任务分页，保存入口常�
   assert.ok(inPanel('memory', 'notify-llm-memory-title'));
   assert.ok(inPanel('memory', 'notify-llm-memory-filter-kind'));
   assert.ok(inPanel('knowledge', 'notify-llm-switches-knowledge'));
-  assert.ok(inPanel('knowledge', 'notify-llm-meme-title'));
+  assert.ok(inPanel('knowledge', 'notify-llm-knowledge-editor-heading'));
+  assert.equal(inPanel('knowledge', 'notify-llm-meme-title'), false);
   assert.ok(inPanel('knowledge', 'notify-llm-search-title'));
   assert.ok(inPanel('channels', 'notify-llm-provider-title'));
   assert.ok(inPanel('channels', 'notify-llm-comment-live-title'));

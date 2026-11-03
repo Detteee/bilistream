@@ -234,7 +234,7 @@ test('llmPatchMatches caption prefer; saving caption must not clear knowledge pr
     enabled: true,
     switches: { knowledge: true },
     captionPreferPacks: ['vspo-custom-knowledge'],
-    tools: { kb_search_enabled: false },
+    tools: { kb_search_enabled: false, meme_glossary_enabled: false },
   });
   const saved = {
     enabled: true,
@@ -303,9 +303,8 @@ test('renderPacksInto draws independent 开播附句优选 + 接话优选; check
   assert.equal(knowledgeById['ghost-cap'], undefined);
 
   const html = readFileSync(join(rootDir, 'src/index.html'), 'utf8');
-  assert.match(html, /id="notify-llm-packs-caption-prefer-help"/);
-  assert.match(html, /id="notify-llm-packs-caption-prefer-missing"/);
-  assert.match(html, /id="notify-llm-packs-prefer-help"/);
+  assert.ok(html.includes('id="notify-llm-knowledge-editor"'), 'current UI exposes full-text source editing');
+  assert.ok(html.includes('id="notify-llm-knowledge-preview-group"'), 'current UI exposes scoped reference preview');
   assert.doesNotMatch(html, /id="notify-llm-tab-prefer"|知识包优选<\/span>/);
 });
 
