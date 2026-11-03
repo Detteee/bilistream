@@ -32,6 +32,10 @@ export function initNotifyLlm(onReload) {
   }
 }
 
+export function notifyLlmStatus(data) {
+  panel?.imageCollectionStatus(data?.image_collection ?? null);
+}
+
 // 由 notify.js 在每次 GET /api/notify 成功后调用（它已经拿到整份 view）。
 export function notifyLlmUpdate(data) {
   if (!panel) {

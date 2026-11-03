@@ -645,7 +645,7 @@ pub(crate) struct BookView {
 }
 
 /// Latest-one follow-up captured while J-flight or R-flight was busy.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct InflightFollowup {
     pub(super) msg_id: String,
     pub(super) text: String,
@@ -653,7 +653,34 @@ pub(super) struct InflightFollowup {
     pub(super) author: Option<String>,
     pub(super) attachment_content_type: Option<String>,
     pub(super) attachment_url: Option<String>,
+    pub(super) image: Option<crate::notify::llm::visual::Source>,
     pub(super) captured_at: u64,
+}
+
+impl std::fmt::Debug for InflightFollowup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InflightFollowup")
+            .field("signal", &self.signal)
+            .field("image", &self.image.is_some())
+            .field("captured_at", &self.captured_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One image association, including the one human turn allowed to use it.
+/// Handles and text are private runtime data, even in panic diagnostics.
+struct RecentImage {
+    handle: String,
+    turn: String,
+    source: crate::notify::llm::visual::Source,
+    at: u64,
+    may_follow: bool,
+}
+
+impl std::fmt::Debug for RecentImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecentImage([redacted])")
+    }
 }
 
 #[derive(Debug)]
@@ -678,6 +705,7 @@ pub(super) struct GroupState {
     inflight_followup: Option<InflightFollowup>,
     /// One-shot Force-Jev for drain when post_bot was already consumed (D3).
     force_jev_once: bool,
+    recent_image: Option<RecentImage>,
 }
 
 impl GroupState {
@@ -699,6 +727,7 @@ impl GroupState {
             judge_inflight: false,
             inflight_followup: None,
             force_jev_once: false,
+            recent_image: None,
         }
     }
 }
@@ -715,6 +744,102 @@ pub(crate) struct ParticipationBook {
 }
 
 impl ParticipationBook {
+    /// Observe only a human message, before entry_from inserts its log line.
+    /// No bytes are fetched here. RoomLog's existing message identities make
+    /// duplicate gateway deliveries incapable of consuming/resetting the slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_image(
+        &mut self,
+        group: &str,
+        msg_id: &str,
+        text: &str,
+        attachment: Option<&crate::notify::qq::gateway::Attachment>,
+        quote: Option<&crate::notify::qq::gateway::Quote>,
+        now: u64,
+    ) {
+        use crate::notify::llm::visual::Source;
+        use crate::notify::stickers::understand::SourceKind;
+        let state = self
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(now));
+        if !msg_id.is_empty() && state.log.lines().any(|line| line.msg_id == msg_id) {
+            return;
+        }
+        let previous = state
+            .recent_image
+            .take()
+            .filter(|image| now.saturating_sub(image.at) <= 120);
+        let current = attachment.filter(|image| image.is_image());
+        let selected = if let Some(image) = current {
+            Some((
+                msg_id.to_string(),
+                Source::new(image, SourceKind::Current, text),
+                now,
+                true,
+            ))
+        } else if let Some(quote) = quote {
+            // An embedded attachment belongs to that quoted element. Multiple
+            // contradictory handles cannot be guessed into one identity.
+            match quote.ids.as_slice() {
+                [id] if !id.trim().is_empty() => {
+                    let known = previous.as_ref().filter(|image| image.handle == *id);
+                    let image = quote
+                        .attachment
+                        .as_ref()
+                        .filter(|a| a.is_image())
+                        .or_else(|| known.map(|image| &image.source.attachment));
+                    let text = if quote.content.trim().is_empty() {
+                        known.map_or("", |image| image.source.provenance.text.as_str())
+                    } else {
+                        &quote.content
+                    };
+                    image.map(|image| {
+                        (
+                            id.clone(),
+                            Source::new(image, SourceKind::Quote, text),
+                            now,
+                            false,
+                        )
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            previous.filter(|image| image.may_follow).map(|mut image| {
+                image.source.provenance.kind = SourceKind::Previous;
+                (image.handle, image.source, image.at, false)
+            })
+        };
+        state.recent_image = selected.map(|(handle, source, at, may_follow)| RecentImage {
+            handle,
+            turn: msg_id.to_string(),
+            source,
+            at,
+            may_follow,
+        });
+    }
+
+    pub(super) fn image_for(
+        &self,
+        group: &str,
+        msg_id: &str,
+    ) -> Option<crate::notify::llm::visual::Source> {
+        let image = self.groups.get(group)?.recent_image.as_ref()?;
+        (image.turn == msg_id).then(|| image.source.clone())
+    }
+
+    pub(super) fn retain_images(&mut self, mut allowed: impl FnMut(&str) -> bool) {
+        for (group, state) in &mut self.groups {
+            if !allowed(group) {
+                state.recent_image = None;
+                if let Some(followup) = &mut state.inflight_followup {
+                    followup.image = None;
+                }
+            }
+        }
+    }
+
     /// Observe one message addressed to or seen by the assistant, and say
     /// whether the group is taking part at all.
     #[cfg(test)]
@@ -1080,6 +1205,7 @@ impl ParticipationBook {
         author: Option<&str>,
         attachment_content_type: Option<&str>,
         attachment_url: Option<&str>,
+        image: Option<crate::notify::llm::visual::Source>,
     ) -> bool {
         let state = self
             .groups
@@ -1093,6 +1219,13 @@ impl ParticipationBook {
             author: author.map(str::to_string),
             attachment_content_type: attachment_content_type.map(str::to_string),
             attachment_url: attachment_url.map(str::to_string),
+            image: image.or_else(|| {
+                state
+                    .recent_image
+                    .as_ref()
+                    .filter(|image| image.turn == msg_id)
+                    .map(|image| image.source.clone())
+            }),
             captured_at: now,
         });
         supersede
@@ -2876,6 +3009,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ));
         assert!(book.has_followup(GROUP));
         assert!(book.capture_followup(
@@ -2885,6 +3019,7 @@ mod tests {
             "最新一句",
             Signal::NameHit,
             Some("alice"),
+            None,
             None,
             None,
         ));
@@ -2904,7 +3039,17 @@ mod tests {
     #[test]
     fn followup_ttl_expires_without_returning_slot() {
         let mut book = ParticipationBook::default();
-        book.capture_followup(GROUP, 1_000, "b1", "过期句", Signal::Skip, None, None, None);
+        book.capture_followup(
+            GROUP,
+            1_000,
+            "b1",
+            "过期句",
+            Signal::Skip,
+            None,
+            None,
+            None,
+            None,
+        );
         assert!(book
             .take_followup(GROUP, 1_121, POST_BOT_JUDGE_SECS)
             .is_err());

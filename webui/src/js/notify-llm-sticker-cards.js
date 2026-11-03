@@ -1,6 +1,18 @@
 import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBrowseItems,
-  stickerRuleSelection, normalizeStickerRules, filterStickerCommunity } from './notify-llm-sticker-view.js';
+  stickerRuleSelection, normalizeStickerRules, filterStickerCommunity, STICKER_PERSPECTIVES, STICKER_SOURCE_LABELS } from './notify-llm-sticker-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
+import { modelRoleValues, modelRolePlan } from './notify-llm-view.js';
+import { formatUtc8 } from './notify-state.js';
+
+export function renderStickerCollectionStatus(doc,state,current) {
+  const ui=stickerUiState(state),el=doc.getElementById(STICKER_IDS['collect-state']);if(!el)return;
+  const collection=ui.collectionDraft||{enabled:current?.collectImages===true,budget:current?.imageExtraHourly??6};
+  const roles=state.modelRoleDraft||modelRoleValues(current),vision=modelRolePlan(current?.providers,roles.reply,roles.vision).vision;
+  const usage=ui.collectionStatus;
+  const counter=usage&&!ui.collectionDraft&&usage.extra_limit===Number(collection.budget)?(usage.extra_remaining===0?'额外调用额度已用完，正常接话仍继续。':`本小时额外调用已用 ${usage.extra_used} / ${usage.extra_limit} 次。`):`额外调用每小时最多 ${collection.budget} 次。`;
+  const text=!collection.enabled?'图片收集已关闭。':!vision?'尚无可用的 Image View 模型，请到「模型与通道」设置；当前无法收集。':`${counter}${ui.collectionDraft?'设置尚未保存。':''}`;
+  if(el.textContent!==text)el.textContent=text;
+}
 
 export function renderStickerManager(doc,state,current,handlers,disabled = false) {
   const els=Object.fromEntries(Object.entries(STICKER_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
@@ -11,6 +23,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   const options=(select,entries,value)=>{
     if(!select)return;
     select.replaceChildren(...entries.map(([id,label])=>{const option=node('option',label);option.value=id;option.selected=id===String(value);return option;}));
+    select.value=String(value);
   };
   const set=(key,text)=>{if(els[key])els[key].textContent=text;};
   if(!gallery.packs.some(pack=>pack.id===ui.pack)) {
@@ -18,14 +31,20 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   }
   const pack=gallery.packs.find(pack=>pack.id===ui.pack), categories=Object.entries(pack?.categories || {});
   if(ui.category!=='*' && !pack?.categories[ui.category])ui.category='*';
-  for(const tab of ['library','market','rules'])if(els[tab])els[tab].hidden=ui.tab!==tab;
+  for(const tab of ['library','market','rules','review'])if(els[tab])els[tab].hidden=ui.tab!==tab;
   for(const el of doc.querySelectorAll('[data-sticker-tab]')) {
     const active=el.dataset.stickerTab===ui.tab;el.setAttribute('aria-pressed',String(active));el.classList.toggle('is-active',active);el.disabled=disabled;
   }
   for(const el of doc.getElementById('notify-llm-stickers')?.querySelectorAll('input,select,textarea,button') || [])el.disabled=disabled;
+  const collection=ui.collectionDraft || {enabled:current?.collectImages===true,budget:current?.imageExtraHourly??6};
+  if(els['collect-enabled'])els['collect-enabled'].checked=collection.enabled;
+  if(els['collect-budget']){els['collect-budget'].value=String(collection.budget);els['collect-budget'].disabled=disabled||!collection.enabled;}
+  renderStickerCollectionStatus(doc,state,current);
   options(els['browse-pack'],gallery.packs.map(pack=>[pack.id,`${pack.name}${pack.enabled?'':'（停用）'}`]),ui.pack);
   options(els['browse-category'],[['*','全部分类'],...categories.map(([id])=>[id,id])],ui.category);
   set('info',pack ? [pack.enabled?'已启用':'已停用',`${pack.version || ''}`,pack.description,pack.source && `来源：${pack.source.repo} · ${pack.source.ref}`,pack.author && `作者：${pack.author}`,pack.maintainer && pack.maintainer!==pack.author && `维护者：${pack.maintainer}`,pack.license && `许可：${pack.license}`].filter(Boolean).join(' · ') : '还没有表情包，可以新建或从资源广场安装。');
+  set('export-note',pack?.export_skipped?`导出 ZIP 时会跳过 ${pack.export_skipped} 张仅供指定群使用的图片及其含义。`:'');
+  if(els['export-note'])els['export-note'].hidden=!pack?.export_skipped;
   const counter=doc.getElementById('notify-llm-sticker-count');if(counter)counter.textContent=`${gallery.packs.length} 个包 · ${gallery.items.length} 张`;
   if(gallery.error && els.error){els.error.hidden=false;els.error.textContent=gallery.error;}
   for(const key of ['pack-edit','pack-delete','pack-export','category-new'])if(els[key])els[key].disabled=disabled || !pack;
@@ -61,6 +80,12 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     if(item.tags.length)tile.append(node('small',item.tags.join(' · '),'settings-help-text'));
     const edit=button('改标签',event=>{event.preventDefault();event.stopPropagation();handlers.stickerEditTags?.(item);});
     edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);tile.append(edit);
+    if(item.understanding) {
+      const group=gallery.groups.find(group=>group.local_id===item.understanding.local_id);
+      tile.append(node('small',`仅供 ${group?.label||`群 ${item.understanding.local_id}`} 使用`,'settings-help-text'));
+      const meaning=button('编辑理解',event=>{event.preventDefault();event.stopPropagation();handlers.stickerMeaningEdit?.(item);});
+      meaning.setAttribute('aria-label',`编辑 ${item.name} 的群内理解`);tile.append(meaning);
+    }
     return tile;
   }));
   if(!shown.length)els.grid.append(node('p','这个分类还没有图片。','settings-help-text'));
@@ -106,4 +131,65 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   }));
   if(!ui.communityLoaded)els['community-list'].append(node('p','打开资源广场后加载社区表情包。','settings-help-text'));
   else if(!indexFailed && !els['community-list'].children.length)els['community-list'].append(node('p','没有匹配的表情包。','settings-help-text'));
+
+  const input=(key,value)=>{if(els[key] && els[key].value!==String(value??''))els[key].value=String(value??'');};
+  const error=(key,text)=>{set(key,text||'');if(els[key])els[key].hidden=!text;};
+  const facts=(container,item,meaning=false)=>{
+    if(!container)return;
+    const fact=meaning?item.understanding?.facts:item.facts;
+    const group=meaning?gallery.groups.find(group=>group.local_id===item.understanding.local_id)?.label||`群 ${item.understanding.local_id}`:item.group_label||`群 ${item.local_id}`;
+    const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=meaning?item.name:item.suggested_name||'待审图片';image.loading='lazy';
+    const text=node('div'),list=node('dl');
+    text.append(node('strong',`${group}${!meaning&&!item.group_bound?'（已解绑，只能丢弃）':''}`));
+    for(const [label,value] of [['图中文字',fact?.visible_text||'未识别到文字'],['画面',fact?.visual||'未提供'],['初步用途',fact?.suggested_usage||'不确定'],['图片视角',STICKER_PERSPECTIVES[fact?.perspective]||'不确定'],
+      ...(!meaning?[['来源',STICKER_SOURCE_LABELS[item.source?.kind]||'图片'],['来源文字',item.source?.text||'无文字'],['收到时间',formatUtc8(item.first_seen_at)],['待审到期',formatUtc8(item.expires_at)]]:[])])list.append(node('dt',label),node('dd',value));
+    text.append(list);container.replaceChildren(image,text);
+  };
+  if(els.review) {
+    const review=ui.review,data=review.data,draft=review.draft;
+    const groups=new Map((data?.groups||gallery.groups).map(group=>[String(group.local_id),group.label||`群 ${group.local_id}`]));
+    for(const item of data?.items||[])if(!groups.has(String(item.local_id)))groups.set(String(item.local_id),item.group_label||`群 ${item.local_id}`);
+    if(review.group&&!groups.has(review.group))groups.set(review.group,`群 ${review.group}（当前筛选）`);
+    options(els['review-group'],[['','全部群'],...groups],review.group);
+    set('review-refresh',data?'重新读取待审':'读取待审图片');
+    set('review-count',data?`当前筛选 ${data.total} 张 · 全部待审 ${data.counts.total} / ${data.limits.pending} 张 · 每群最多 ${data.limits.per_group} 张 · 最多保留 7 天${data.counts.total>=data.limits.pending||data.counts.bytes>=data.limits.bytes?' · 待审容量已满':''}`:'');
+    set('review-empty',data?'当前筛选下没有待审图片。':'点击「读取待审图片」查看待审列表。');
+    els['review-empty'].hidden=Boolean(data?.items.length);
+    els['review-grid'].replaceChildren(...(data?.items||[]).map(item=>{
+      const card=button('',()=>handlers.stickerReviewSelect?.(item),'notify-sticker-review-tile');
+      card.dataset.reviewId=item.id;card.setAttribute('aria-pressed',String(draft?.item.id===item.id));
+      card.setAttribute('aria-label',`审核 ${item.suggested_name||'图片'} · ${item.group_label||`群 ${item.local_id}`}`);
+      const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=item.suggested_name||'待审图片';image.loading='lazy';
+      card.append(image,node('strong',item.suggested_name||'待审图片'),node('small',item.group_label||`群 ${item.local_id}`),node('small',STICKER_SOURCE_LABELS[item.source?.kind]||'图片'));
+      return card;
+    }));
+    set('review-page',data?`${data.page} / ${data.pages}`:'—');
+    els['review-prev'].disabled=disabled||!data||data.page<=1;els['review-next'].disabled=disabled||!data||data.page>=data.pages;
+    els['review-editor'].hidden=!draft;
+    if(draft) {
+      facts(els['review-context'],draft.item);
+      const packs=gallery.packs.map(pack=>[pack.id,`${pack.name}${pack.enabled?'':'（停用）'}`]);
+      if(draft.pack_id&&!packs.some(([id])=>id===draft.pack_id))packs.push([draft.pack_id,`${draft.pack_id}（已不存在）`]);
+      options(els['review-pack'],[['','选择表情包'],...packs],draft.pack_id);
+      const target=gallery.packs.find(pack=>pack.id===draft.pack_id),categories=Object.keys(target?.categories||{}).map(id=>[id,id]);
+      if(draft.category&&!categories.some(([id])=>id===draft.category))categories.push([draft.category,`${draft.category}（已不存在）`]);
+      options(els['review-category'],[['','选择分类'],...categories],draft.category);
+      for(const field of ['name','tags','usage'])input(`review-${field}`,draft[field]);
+      options(els['review-perspective'],Object.entries(STICKER_PERSPECTIVES),draft.perspective);
+      const known=data?.items.some(item=>item.id===draft.item.id),fresh=!review.stale&&Number.isSafeInteger(draft.expected_revision)&&known;
+      els['review-approve'].disabled=disabled||!fresh||!draft.item.group_bound||!target?.categories[draft.category];
+      els['review-discard'].disabled=disabled||!fresh;
+    }
+    error('review-error',review.error);set('review-result',review.result);
+  }
+  if(els['meaning-editor']) {
+    const draft=ui.meaningDraft;
+    els['meaning-editor'].hidden=!draft;
+    if(draft) {
+      facts(els['meaning-context'],draft.item,true);input('meaning-usage',draft.usage);
+      options(els['meaning-perspective'],Object.entries(STICKER_PERSPECTIVES),draft.perspective);
+      els['meaning-save'].disabled=disabled||draft.stale||!Number.isSafeInteger(draft.expected_revision);
+      error('meaning-error',draft.error);set('meaning-result',draft.result||'');
+    }
+  }
 }

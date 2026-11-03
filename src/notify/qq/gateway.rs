@@ -98,15 +98,14 @@ pub struct Quote {
     pub ids: Vec<String>,
     /// The quoted message's raw text, capped like [`content_of`].
     pub content: String,
-    /// Its first attachment. Only its kind is used: a quoted picture is not
-    /// fetched.
+    /// Its first attachment, usable only with the matching quoted handle.
     pub attachment: Option<Attachment>,
 }
 
 impl std::fmt::Debug for Quote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Quote")
-            .field("ids", &self.ids)
+            .field("ids", &"[redacted]")
             .field("content", &"[redacted]")
             .field("attachment", &self.attachment)
             .finish()
@@ -219,6 +218,7 @@ pub enum GatewayEvent {
         author: Option<String>,
         content: String,
         attachment: Option<Attachment>,
+        image: Option<crate::notify::llm::visual::Source>,
         /// The judge's suggestion for how to answer, when its wire shape could
         /// produce one. Carried with the verdict rather than re-asked, so the
         /// decision and the reply see the same room.
@@ -395,6 +395,7 @@ impl std::fmt::Debug for GatewayEvent {
                 content: _,
                 attachment,
                 brief,
+                image: _,
                 force_followup,
                 at,
             } => f
@@ -1175,7 +1176,10 @@ mod tests {
             !logged.contains("今晚八点"),
             "引用原文是群友说的话，不进日志：{logged}"
         );
-        assert!(logged.contains("REFIDX_bot7"), "{logged}");
+        assert!(
+            !logged.contains("REFIDX_bot7") && !logged.contains("img.example"),
+            "引用句柄和图片链接不进日志：{logged}"
+        );
     }
 
     #[test]

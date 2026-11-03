@@ -21,8 +21,12 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[path = "image_understand.rs"]
+mod image_understand;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -34,6 +38,7 @@ type RelayState = (
     Arc<Mutex<VecDeque<Step>>>,
     Duration,
     Arc<Mutex<Vec<String>>>,
+    Arc<AtomicUsize>,
 );
 
 /// A loopback stand-in for an OpenAI-compatible relay. Records every request
@@ -42,6 +47,7 @@ struct Relay {
     base: String,
     seen: Arc<Mutex<Vec<(String, Value)>>>,
     moved: Arc<Mutex<Vec<String>>>,
+    downloads: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -60,16 +66,19 @@ impl Relay {
         crate::install_crypto_provider();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let moved = Arc::new(Mutex::new(Vec::new()));
+        let downloads = Arc::new(AtomicUsize::new(0));
         let state: RelayState = (
             Arc::clone(&seen),
             Arc::new(Mutex::new(steps.into_iter().collect())),
             delay,
             Arc::clone(&moved),
+            Arc::clone(&downloads),
         );
         let app = Router::new()
             .route("/chat/completions", post(any))
             .route("/moved/chat/completions", post(record_moved))
             .route("/redirect", axum::routing::get(redirect))
+            .route("/image.png", axum::routing::get(image))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -80,6 +89,7 @@ impl Relay {
             base,
             seen,
             moved,
+            downloads,
             task,
         }
     }
@@ -156,7 +166,7 @@ async fn judge_any(State((seen, queue)): State<JudgeState>, body: Bytes) -> Resp
 }
 
 async fn any(
-    State((seen, queue, delay, _moved)): State<RelayState>,
+    State((seen, queue, delay, _moved, _downloads)): State<RelayState>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
@@ -188,13 +198,43 @@ async fn redirect() -> Response {
         .into_response()
 }
 
-async fn record_moved(State((_, _, _, moved)): State<RelayState>, uri: Uri) -> Response {
+async fn record_moved(State((_, _, _, moved, _)): State<RelayState>, uri: Uri) -> Response {
     moved.lock().unwrap().push(uri.path().to_string());
     axum::Json(answer("转过去了")).into_response()
 }
 
+async fn image(State((_, _, _, _, downloads)): State<RelayState>, uri: Uri) -> Response {
+    downloads.fetch_add(1, Ordering::Relaxed);
+    let color = if uri.query().is_some_and(|query| query.contains("color=2")) {
+        2
+    } else {
+        9
+    };
+    let image = image::RgbImage::from_pixel(2, 2, image::Rgb([color, 8, 7]));
+    let mut bytes = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut bytes),
+        image.as_raw(),
+        2,
+        2,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    ([("content-type", "image/png")], bytes).into_response()
+}
+
 fn answer(text: &str) -> Value {
     json!({"choices": [{"message": {"content": text}}]})
+}
+
+fn image_facts(visual: &str) -> Value {
+    answer(
+        &json!({
+            "visible_text": "", "visual": visual,
+            "suggested_usage": "", "perspective": "unknown"
+        })
+        .to_string(),
+    )
 }
 
 fn catalog() -> crate::notify::config::Provider {
@@ -235,6 +275,52 @@ fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
         None,
     )
     .unwrap();
+}
+
+fn configure_image_roles(store: &Store, writer: &Relay, eyes: &Relay, direct_pixels: bool) {
+    configure_assistant(store, writer, true);
+    let (mut cfg, revision) = store::load_config(store).unwrap();
+    let mut reply = catalog();
+    reply.models[0].vision = direct_pixels;
+    let mut vision = catalog();
+    vision.id = "p2".into();
+    vision.models[0].vision = true;
+    // Duplicate model ids and the opposite card order exercise exact pairing.
+    cfg.llm.providers = vec![vision, reply];
+    cfg.llm.model_provider = "p1".into();
+    cfg.llm.vision_provider = "p2".into();
+    cfg.llm.vision_model = "m-1".into();
+    store::save_providers(
+        store,
+        &cfg,
+        revision,
+        vec![
+            LlmProvider::new("p2", eyes.base(), "eyes-test-key"),
+            LlmProvider::new("p1", writer.base(), "writer-test-key"),
+        ],
+        None,
+    )
+    .unwrap();
+}
+
+fn image_attachment(relay: &Relay) -> gateway::Attachment {
+    gateway::Attachment {
+        content_type: "image/png".into(),
+        url: format!("{}/image.png?rkey=synthetic", relay.base()),
+        asr: None,
+    }
+}
+
+fn assert_neutral_image_request(body: &Value) {
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "Image View has no persona or history");
+    assert_eq!(messages[0]["role"], "user");
+    assert!(body["tools"].is_null());
+    assert!(messages[0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+    assert!(!body.to_string().contains("rkey"));
 }
 
 /// Discover the group and tick both switches the assistant needs.
@@ -326,6 +412,7 @@ fn judged<'a>(
         msg_id,
         content,
         attachment: None,
+        image: None,
         author: None,
         brief,
         force_followup: false,
@@ -1315,7 +1402,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
 
     // The only model in the catalog is text-only, so the plan carries the
     // request but not the picture.
-    let routes = crate::notify::llm::plan_routes(&worker.cfg.llm, &worker.llm_providers, true);
+    let routes = crate::notify::llm::plan_routes(&worker.cfg.llm, &worker.llm_providers).reply;
     assert_eq!(routes.len(), 1);
     assert!(
         !routes[0].model.vision,
@@ -1345,6 +1432,345 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
         !sent.contains("multimedia.nt.qq.com.cn") && !sent.contains("rkey"),
         "the QQ attachment URL never reaches the relay: {sent}"
     );
+}
+
+#[tokio::test]
+async fn group_and_private_images_share_hybrid_or_direct_pixels_once() {
+    for direct in [false, true] {
+        for pixels in [false, true] {
+            let mock = MockQq::start().await;
+            let writer = Relay::start([(200, answer("收到这张图了"))]).await;
+            let eyes = Relay::start([(
+                200,
+                if direct {
+                    answer("画面有绿色气球")
+                } else {
+                    image_facts("画面有绿色气球")
+                },
+            )])
+            .await;
+            let (_temp, store) = store();
+            configure(&store, &mock, OPENID);
+            configure_image_roles(&store, &writer, &eyes, pixels);
+            tick_the_assistant(&store);
+            let (mut worker, now) = worker_with(&store).await;
+            let mut event = if direct {
+                private("这张图", "image-dm", now)
+            } else {
+                at("这张图", "image-group", now)
+            };
+            match &mut event {
+                GatewayEvent::C2c { attachment, .. } | GatewayEvent::GroupAt { attachment, .. } => {
+                    *attachment = Some(image_attachment(&eyes))
+                }
+                _ => unreachable!(),
+            }
+            worker.handle_gateway_event(event).await;
+            let messages = wait_messages(&mock, 1).await;
+            assert_eq!(messages.len(), 1, "direct={direct}, pixels={pixels}");
+            assert_eq!(messages[0].1["content"], "收到这张图了");
+            assert_eq!(eyes.downloads.load(Ordering::Relaxed), 1);
+            assert_eq!(writer.calls(), 1);
+            assert_eq!(eyes.calls(), usize::from(!pixels));
+            let request = writer.requests()[0].1.to_string();
+            assert_eq!(request.contains("image_url"), pixels);
+            assert_eq!(request.contains("画面有绿色气球"), !pixels);
+            assert!(!request.contains("rkey"));
+            if !pixels {
+                assert_neutral_image_request(&eyes.requests()[0].1);
+            }
+            if direct {
+                let turns = wait_turns(&worker, memory::Scope::Direct, now, 1).await;
+                assert_eq!(
+                    turns,
+                    [("这张图".into(), "收到这张图了".into())],
+                    "description is not conversation history"
+                );
+            } else {
+                let log = worker
+                    .participation
+                    .lock()
+                    .unwrap()
+                    .judge_snapshot(GROUP, now)
+                    .log;
+                assert!(!format!("{log:?}").contains("画面有绿色气球"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_or_missing_image_view_keeps_a_picture_only_reply() {
+    for failure in [
+        None,
+        Some((200, answer(""))),
+        Some((503, json!({"error":"unavailable"}))),
+        Some((
+            200,
+            json!({"choices":[{"message":{"tool_calls":[{"id":"call","type":"function","function":{"name":"web_search","arguments":"{}"}}]}}]}),
+        )),
+    ] {
+        let configured = failure.is_some();
+        let mock = MockQq::start().await;
+        let writer = Relay::start([(200, answer("这图没看清，能补一句吗"))]).await;
+        let eyes = Relay::start(failure).await;
+        let (_temp, store) = store();
+        configure(&store, &mock, OPENID);
+        configure_image_roles(&store, &writer, &eyes, false);
+        tick_the_assistant(&store);
+        let (mut worker, now) = worker_with(&store).await;
+        if !configured {
+            worker.cfg.llm.vision_provider.clear();
+            worker.cfg.llm.vision_model.clear();
+            worker.llm_providers.retain(|provider| provider.id != "p2");
+        }
+        worker
+            .handle_gateway_event(GatewayEvent::GroupAt {
+                openid: GROUP.into(),
+                msg_id: "picture-only".into(),
+                author: None,
+                content: String::new(),
+                attachment: Some(image_attachment(&eyes)),
+                quote: None,
+                at: now,
+            })
+            .await;
+        let messages = wait_messages(&mock, 1).await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(writer.calls(), 1);
+        assert_eq!(eyes.calls(), usize::from(configured));
+        assert_eq!(
+            eyes.downloads.load(Ordering::Relaxed),
+            usize::from(configured)
+        );
+        let body = writer.requests()[0].1.to_string();
+        assert!(!body.contains("image_url"));
+        assert!(
+            body.contains("没有能看的图"),
+            "pure images must leave a meaningful missing-image turn"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_bare_reply_id_selects_its_provider_before_the_card_order() {
+    let mock = MockQq::start().await;
+    let writer = Relay::start([(200, answer("选中的后卡回复"))]).await;
+    let first = Relay::start([]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_image_roles(&store, &writer, &first, false);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    worker.cfg.llm.model_provider.clear();
+    worker.cfg.llm.vision_model.clear();
+    worker.cfg.llm.vision_provider.clear();
+    worker.cfg.llm.providers[0].models[0].id = "different".into();
+    worker
+        .handle_gateway_event(at("现在谁来回答", "selected", now))
+        .await;
+    assert_eq!(wait_messages(&mock, 1).await.len(), 1);
+    assert_eq!(writer.calls(), 1);
+    assert_eq!(first.calls(), 0);
+}
+
+#[tokio::test]
+async fn image_preparation_reserves_reply_time_and_uses_one_deadline() {
+    let writer = Relay::start([]).await;
+    let eyes = Relay::with_delay([(200, answer("不该等到这句"))], Duration::from_secs(1)).await;
+    let (_temp, store) = store();
+    configure_image_roles(&store, &writer, &eyes, false);
+    let cfg = store::load_config(&store).unwrap().0;
+    let providers = store::load_llm_providers(&store).unwrap().0;
+    let plan = crate::notify::llm::plan_routes(&cfg.llm, &providers);
+    let url = image_attachment(&eyes).url;
+    let http = crate::notify::llm::complete::client();
+    let short = tokio::time::Instant::now() + crate::notify::llm::complete::REQUEST_TIMEOUT;
+    let prepared = crate::notify::llm::visual::prepare(&http, &plan, Some(&url), short).await;
+    assert!(!prepared.seen());
+    assert_eq!(eyes.downloads.load(Ordering::Relaxed), 0);
+    let started = tokio::time::Instant::now();
+    let deadline =
+        started + crate::notify::llm::complete::REQUEST_TIMEOUT + Duration::from_millis(100);
+    let prepared = crate::notify::llm::visual::prepare(&http, &plan, Some(&url), deadline).await;
+    assert!(!prepared.seen());
+    assert_eq!(eyes.downloads.load(Ordering::Relaxed), 1);
+    assert_eq!(eyes.calls(), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(700),
+        "caption cannot reset the preparation clock"
+    );
+    assert!(
+        deadline.saturating_duration_since(tokio::time::Instant::now()) >= Duration::from_secs(24)
+    );
+}
+
+#[tokio::test]
+async fn reply_deadline_counts_the_original_ticket_but_bounds_active_answers() {
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    let (worker, now) = worker_with(&store).await;
+    let ticket = outbound::Ticket {
+        msg_id: "old-ticket".into(),
+        seq: 1,
+    };
+    worker
+        .gate
+        .lock()
+        .unwrap()
+        .record(now - 200, Chat::Group, GROUP, &ticket.msg_id);
+    let left = worker
+        .reply_deadline(Chat::Group, GROUP, &Reply::Passive(ticket))
+        .saturating_duration_since(tokio::time::Instant::now());
+    assert!(left <= Duration::from_secs(75) && left >= Duration::from_secs(73));
+    let active = worker
+        .reply_deadline(Chat::Group, GROUP, &Reply::Active)
+        .saturating_duration_since(tokio::time::Instant::now());
+    assert!(active <= Duration::from_secs(275) && active >= Duration::from_secs(274));
+    let missing = worker.reply_deadline(
+        Chat::C2c,
+        OPENID,
+        &Reply::Passive(outbound::Ticket {
+            msg_id: "unknown".into(),
+            seq: 1,
+        }),
+    );
+    assert!(missing <= tokio::time::Instant::now());
+}
+
+#[tokio::test]
+async fn image_and_provider_fallback_do_not_renew_the_slow_tool_deadline() {
+    // Real HTTP still drives every stage. Yield while waiting for an observed
+    // request so paused time cannot jump before the socket has delivered it.
+    async fn observed(stage: &str, condition: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !condition() {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "HTTP milestone missing: {stage}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let mock = MockQq::start().await;
+    let writer = Relay::with_delay([(503, json!({}))], Duration::from_secs(20)).await;
+    let eyes = Relay::with_delay(
+        [(200, image_facts("画面有绿色气球"))],
+        Duration::from_secs(1),
+    )
+    .await;
+    let fallback = Relay::start([(
+        200,
+        json!({"choices":[{"message":{
+            "role":"assistant", "tool_calls":[{"id":"slow-tool", "type":"function",
+            "function":{"name":"web_search", "arguments":"{\"query\":\"气球图片含义\"}"}}]
+        }}]}),
+    )])
+    .await;
+    let search = Relay::with_delay([(200, json!({"results":[]}))], Duration::from_secs(60)).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_image_roles(&store, &writer, &eyes, false);
+    tick_the_assistant(&store);
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    let mut other = catalog();
+    other.id = "p3".into();
+    cfg.llm.providers.push(other);
+    let (mut providers, _) = store::load_llm_providers(&store).unwrap();
+    providers.push(LlmProvider::new("p3", fallback.base(), "fallback-test-key"));
+    store::save_llm_providers(&store, providers, None).unwrap();
+    cfg.llm.search.enabled = true;
+    cfg.llm.search.active_id = "deadline-search".into();
+    cfg.llm.search.providers = vec![crate::notify::config::SearchProvider {
+        id: "deadline-search".into(),
+        name: "慢查询".into(),
+        kind: crate::notify::config::SearchKind::Tavily,
+        base_url: format!("{}/chat/completions", search.base()),
+        enabled: true,
+    }];
+    // Gateway handling reloads saved settings before admission. Persist the
+    // fallback and search so the test exercises the real per-event snapshot.
+    store::save_llm_search(
+        &store,
+        &cfg,
+        revision,
+        [("deadline-search".into(), "search-test-key".into())].into(),
+        None,
+    )
+    .unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+    // The original ticket leaves 28 seconds of generation after reserving the
+    // send cap. Re-recording the event must not renew its passive window.
+    worker
+        .gate
+        .lock()
+        .unwrap()
+        .record(now - 247, Chat::Group, GROUP, "deadline-image");
+    tokio::time::pause();
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let started = tokio::time::Instant::now();
+    worker
+        .handle_gateway_event(GatewayEvent::GroupAt {
+            openid: GROUP.into(),
+            msg_id: "deadline-image".into(),
+            author: None,
+            content: "这张图什么意思".into(),
+            attachment: Some(image_attachment(&eyes)),
+            quote: None,
+            at: now,
+        })
+        .await;
+    observed("Image View", || eyes.calls() == 1).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    observed("primary reply", || writer.calls() == 1).await;
+    // Advance beyond the sleep's millisecond rounding boundary.
+    tokio::time::advance(Duration::from_secs(21)).await;
+    observed("fallback search", || {
+        search.calls() == 1 || !mock.messages().is_empty()
+    })
+    .await;
+    assert_eq!(
+        search.calls(),
+        1,
+        "fallback requests: {:?}; QQ messages: {:?}",
+        fallback.requests(),
+        mock.messages()
+    );
+    assert!(
+        mock.messages().is_empty(),
+        "tool is still pending before the cutoff"
+    );
+    assert_eq!(eyes.downloads.load(Ordering::Relaxed), 1);
+    assert_neutral_image_request(&eyes.requests()[0].1);
+    for relay in [&writer, &fallback] {
+        assert_eq!(relay.calls(), 1);
+        let body = relay.requests()[0].1.to_string();
+        assert!(body.contains("画面有绿色气球"));
+        assert!(!body.contains("image_url"));
+    }
+    // Search started at t=23 and has its own 8s timeout. At t=29 that
+    // request is still within its cap, but the original t=28 round is over.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    observed("deadline fallback send", || !mock.messages().is_empty()).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(29));
+    assert_eq!(
+        mock.messages()[0].1["content"],
+        crate::notify::llm::FAILED_LINE
+    );
+    assert_eq!(eyes.calls(), 1);
+    assert_eq!(
+        fallback.calls(),
+        1,
+        "no model follow-up after the cancelled tool"
+    );
+    assert_eq!(search.calls(), 1);
+    clock_guard.abort();
 }
 
 /// A voice message has no text of its own. QQ ships a transcript with the
@@ -3141,6 +3567,43 @@ async fn a_go_live_caption_does_not_offer_search_while_the_switch_is_off() {
         "the caption must not bring search tools: {}",
         requests[0].1
     );
+}
+
+#[tokio::test]
+async fn live_caption_shares_the_hybrid_image_and_the_finished_line() {
+    for pixels in [false, true] {
+        let mock = MockQq::start().await;
+        let writer = Relay::start([(200, answer("绿色气球，这场开播有点喜庆"))]).await;
+        let eyes = Relay::start([(200, answer("画面有绿色气球"))]).await;
+        let (_temp, store) = store();
+        configure(&store, &mock, OPENID);
+        configure_image_roles(&store, &writer, &eyes, pixels);
+        let (worker, now) = worker_with(&store).await;
+        let mut item = go_live("stream.live:twitch:image-view", "某主播", "今晚开播");
+        item.extra.live.as_mut().unwrap().thumbnail = Some(image_attachment(&eyes).url);
+        let batch = [item];
+        let (first, second) = tokio::join!(
+            worker.live_comment(&batch, now),
+            worker.live_comment(&batch, now)
+        );
+        assert_eq!(first, Ok("绿色气球，这场开播有点喜庆".into()));
+        assert_eq!(second, first);
+        assert_eq!(writer.calls(), 1, "one shared line for all destinations");
+        assert_eq!(eyes.downloads.load(Ordering::Relaxed), 1);
+        assert_eq!(eyes.calls(), usize::from(!pixels));
+        let body = writer.requests()[0].1.to_string();
+        assert_eq!(body.contains("image_url"), pixels);
+        assert_eq!(body.contains("画面有绿色气球"), !pixels);
+        if !pixels {
+            assert_neutral_image_request(&eyes.requests()[0].1);
+        }
+        assert!(worker
+            .llm_memory
+            .lock()
+            .unwrap()
+            .turns(memory::Scope::Direct, now)
+            .is_empty());
+    }
 }
 
 /// The panel's lookup switch reaches the caption too: a model that does not

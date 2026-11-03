@@ -189,6 +189,15 @@ impl Worker {
             }
             self.settings_fp = fingerprint;
         }
+        self.participation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain_images(|group| {
+                !credentials_changed
+                    && self.cfg.enabled
+                    && self.cfg.llm.enabled
+                    && self.roster.assistant_target(group).is_some()
+            });
         self.fetch_group_names(now_secs());
     }
 

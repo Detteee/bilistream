@@ -37,6 +37,7 @@ const {
   memoryGroups,
   mergeSelectedModels,
   modelCatalogErrorMessage,
+  modelPairValue,
   modelsMeta,
   normalizeMemberProfiles,
   normalizeParticipation,
@@ -49,6 +50,7 @@ const {
   normalizeStickers,
   notifyLlmUpdate,
   normalizeProvider,
+  off,
   parseModelCatalog,
   parsePins,
   parseStickerTags,
@@ -551,7 +553,7 @@ test('编辑器：密码框恒空、占位符与提示只来自 set，且显示 
   assert.match(freshEditor.textContent, /还没有模型；目录外 ID 仍可直接发送/);
 });
 
-test('推理下拉：默认 + 已有档位 + 标准预设，off 说人话', () => {
+test('推理下拉只列已声明档位，默认与不发参数含义明确', () => {
   const choices = reasoningChoices(model({
     reasoning: 'minimal',
     efforts: [
@@ -559,24 +561,31 @@ test('推理下拉：默认 + 已有档位 + 标准预设，off 说人话', () =
       { id: 'off', kind: { kind: 'off' } },
     ],
   }));
-  assert.deepEqual(choices.map(item => item.value), ['', 'minimal', 'off', 'low', 'medium', 'high', 'max']);
-  assert.equal(choices[0].label, '默认');
-  assert.equal(choices[2].label, '关闭思考');
-  assert.equal(choices[3].label, 'low');
+  assert.deepEqual(choices.map(item => item.value), ['', 'minimal', 'off']);
+  assert.equal(choices[0].label, '默认（首个档位）');
+  assert.equal(choices[2].label, '不发思考参数');
+  assert.deepEqual(reasoningChoices(model()), [{ value: '', label: '默认（不发参数）' }]);
+  assert.match(reasoningChoices(model({ reasoning: 'removed' }))[1].label, /已移除，使用默认/);
+  assert.equal(reasoningChoices(model({ efforts: [off()] }), 'deepseek')[1].label, '关闭思考');
+  assert.equal(reasoningChoices(model({ efforts: [off()] }), 'anthropic')[1].label, '不发思考参数');
 });
 
-test('选标准推理档位时补一条 effort，已存在的不重复，满 8 条拒绝', () => {
+test('推理菜单拒绝未声明的档位，已有档位不重复写入能力', () => {
   const high = ensureReasoningEffort(model(), 'high');
-  assert.equal(high.added, true);
-  assert.equal(high.model.reasoning, 'high');
-  assert.deepEqual(high.model.efforts, [{ id: 'high', kind: { kind: 'level', value: 'high' } }]);
+  assert.equal(high.added, false);
+  assert.equal(high.rejected, true);
+  assert.equal(high.model.reasoning, '');
+  assert.deepEqual(high.model.efforts, []);
 
   const offEffort = ensureReasoningEffort(model(), 'off');
-  assert.deepEqual(offEffort.model.efforts, [{ id: 'off', kind: { kind: 'off' } }]);
+  assert.equal(offEffort.rejected, true);
+  assert.deepEqual(offEffort.model.efforts, []);
 
   const existing = model({ efforts: [{ id: 'high', kind: { kind: 'level', value: 'high' } }] });
   const again = ensureReasoningEffort(existing, 'high');
   assert.equal(again.added, false);
+  assert.equal(again.rejected, false);
+  assert.equal(again.model.reasoning, 'high');
   assert.equal(again.model.efforts.length, 1);
 
   const full = model({ efforts: Array.from({ length: LLM_MAX_EFFORTS }, (_, index) => ({ id: `e${index}`, kind: { kind: 'off' } })) });
@@ -730,10 +739,10 @@ test('接话模型下拉按提供商展开，保留目录外的已选值', () =>
   ];
   const { els } = render(notifyData({ providers, selection: 'gone-model' }));
   const options = els.model.children;
-  assert.deepEqual(options.map(option => option.value), ['', 'm-1', 'm-2', 'm-3', 'gone-model']);
+  assert.deepEqual(options.map(option => option.value), ['', modelPairValue('p1', 'm-1'), modelPairValue('p1', 'm-2'), modelPairValue('p2', 'm-3'), modelPairValue('', 'gone-model')]);
   assert.match(options[1].textContent, /甲 · 模型一/);
-  assert.match(options[4].textContent, /已不在目录中/);
-  assert.equal(els.model.value, 'gone-model');
+  assert.match(options[4].textContent, /原型号已失效/);
+  assert.equal(els.model.value, modelPairValue('', 'gone-model'));
 });
 
 test('接话状态渲染静音、指标与最近的决策', () => {

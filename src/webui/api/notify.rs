@@ -378,6 +378,8 @@ impl UpdateNotify {
 pub enum UpdateError {
     /// 400 / 500 with `data: null`.
     Status(StatusCode, String),
+    /// A settings field the panel can keep focused without discarding drafts.
+    InvalidField(&'static str, String),
     /// 409 with `data.code`.
     Refused(Refusal),
     /// Addendum F refusal (`credentials_conflict` …).
@@ -399,6 +401,11 @@ impl UpdateError {
     fn parts(self) -> (StatusCode, Option<Value>, String) {
         match self {
             UpdateError::Status(status, message) => (status, None, message),
+            UpdateError::InvalidField(field, message) => (
+                StatusCode::BAD_REQUEST,
+                Some(json!({"code":"invalid_field", "field":field})),
+                message,
+            ),
             UpdateError::Refused(refusal) => {
                 (StatusCode::CONFLICT, Some(refusal.data), refusal.message)
             }
@@ -423,6 +430,7 @@ impl UpdateError {
     fn status(&self) -> StatusCode {
         match self {
             UpdateError::Status(status, _) => *status,
+            UpdateError::InvalidField(_, _) => StatusCode::BAD_REQUEST,
             UpdateError::Refused(_) => StatusCode::CONFLICT,
             UpdateError::Credentials(error) => credentials_status(*error),
             UpdateError::Watch(_) => StatusCode::BAD_REQUEST,
@@ -511,6 +519,22 @@ pub(crate) fn updated_config(
             _ => UpdateError::Status(StatusCode::BAD_REQUEST, "通知设置格式无效".into()),
         })?;
     parsed.qq.app_id = parsed.qq.app_id.trim().to_string();
+    parsed.llm.model = parsed.llm.model.trim().to_string();
+    parsed.llm.model_provider = parsed.llm.model_provider.trim().to_string();
+    parsed.llm.vision_model = parsed.llm.vision_model.trim().to_string();
+    parsed.llm.vision_provider = parsed.llm.vision_provider.trim().to_string();
+    if !(1..=30).contains(&parsed.llm.image_extra_hourly) {
+        return Err(UpdateError::InvalidField(
+            "llm.image_extra_hourly",
+            "图片收集的额外 Image View 额度应为每小时 1–30 次".into(),
+        ));
+    }
+    if parsed.llm.vision_provider.is_empty() != parsed.llm.vision_model.is_empty() {
+        return Err(UpdateError::InvalidField(
+            "llm.vision_model",
+            "Image View 模型需要同时选择提供商和型号".into(),
+        ));
+    }
     // Prefer packs/docs: store the sanitized lists so panel round-trips stay clean.
     parsed.llm.knowledge_prefer_packs = parsed.llm.prefer_packs();
     parsed.llm.caption_prefer_packs = parsed.llm.caption_prefer_packs();
@@ -2616,6 +2640,145 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("大肥鱼"));
+    }
+
+    #[tokio::test]
+    async fn image_collection_settings_round_trip_and_invalid_or_stale_updates_preserve_them() {
+        let (_root, store) = temp_store();
+        let initial = settings_view_for_tests(&store).unwrap();
+        assert_eq!(initial["config"]["llm"]["collect_images"], false);
+        assert_eq!(initial["config"]["llm"]["image_extra_hourly"], 6);
+        let saved = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm":{"collect_images":true,"image_extra_hourly":9}})),
+                expected_revision: initial["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved["config"]["llm"]["collect_images"], true);
+        let unrelated = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm":{"direct":false}})),
+                expected_revision: saved["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for count in [0, 31] {
+            let invalid = update(
+                &store,
+                UpdateNotify {
+                    config: Some(json!({"llm":{"image_extra_hourly":count}})),
+                    expected_revision: unrelated["revision"].as_u64(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            let (status, refused) = body(invalid.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused["data"],
+                json!({"code":"invalid_field","field":"llm.image_extra_hourly"})
+            );
+        }
+        let stale = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm":{"collect_images":false}})),
+                expected_revision: initial["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(body(stale.into_response()).await.0, StatusCode::CONFLICT);
+        let (stored, _) = store::load_config(&store).unwrap();
+        assert!(stored.llm.collect_images);
+        assert_eq!(stored.llm.image_extra_hourly, 9);
+    }
+
+    #[tokio::test]
+    async fn model_pairs_round_trip_without_rebinding_or_losing_omitted_fields() {
+        let (_root, store) = temp_store();
+        let initial = settings_view_for_tests(&store).unwrap();
+        for field in ["model_provider", "vision_provider", "vision_model"] {
+            assert_eq!(initial["config"]["llm"][field], "");
+        }
+        // A stale catalog choice is still a saved identity, not an instruction
+        // to rebind to whichever provider later advertises this model id.
+        let saved = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm": {
+                    "model_provider": " writer ", "model": " shared ",
+                    "vision_provider": " eyes ", "vision_model": " shared "
+                }})),
+                expected_revision: initial["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let view = settings_view_for_tests(&store).unwrap();
+        assert_eq!(saved["config"]["llm"], view["config"]["llm"]);
+        assert_eq!(view["config"]["llm"]["model_provider"], "writer");
+        assert_eq!(view["config"]["llm"]["vision_provider"], "eyes");
+        assert_eq!(view["config"]["llm"]["vision_model"], "shared");
+        let unrelated = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm": {"direct": false}})),
+                expected_revision: view["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (stored, _) = store::load_config(&store).unwrap();
+        assert_eq!(
+            (
+                stored.llm.model_provider.as_str(),
+                stored.llm.model.as_str()
+            ),
+            ("writer", "shared")
+        );
+        assert_eq!(
+            (
+                stored.llm.vision_provider.as_str(),
+                stored.llm.vision_model.as_str()
+            ),
+            ("eyes", "shared")
+        );
+        let before = serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap();
+        let invalid = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm": {"vision_model": ""}})),
+                expected_revision: unrelated["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let (status, invalid) = body(invalid.into_response()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid["data"],
+            json!({"code":"invalid_field", "field":"llm.vision_model"})
+        );
+        let stale = update(
+            &store,
+            UpdateNotify {
+                config: Some(json!({"llm": {"model_provider": "other"}})),
+                expected_revision: view["revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap(),
+            before
+        );
     }
 
     #[test]

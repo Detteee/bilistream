@@ -326,6 +326,9 @@ impl Worker {
                 super::super::llm::memory::Memory::new(),
             )),
             captions: Arc::new(caption::Captions::default()),
+            llm_images: Arc::new(std::sync::Mutex::new(
+                super::super::llm::image_state::ImageState::default(),
+            )),
             follow_ups: Vec::new(),
             participation: Arc::new(std::sync::Mutex::new(ParticipationBook::default())),
             name_attempts: HashMap::new(),

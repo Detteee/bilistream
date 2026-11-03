@@ -207,6 +207,18 @@ function presetModel(id, name, efforts, vision) {
 
 export const LLM_PRESETS = [
   {
+    key: 'google-gemini',
+    label: 'Google Gemini（OpenAI 兼容）',
+    base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    protocol: 'chat_completions',
+    auth: 'bearer',
+    thinking_format: 'openai',
+    // Google OpenAI compatibility examples, verified 2026-11-04.
+    models: [{ id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', vision: true,
+      context_window: 0, max_tokens: 2048, reasoning: 'low',
+      efforts: ['low', 'medium', 'high'].map(value => effort(value, { kind: 'level', value })) }],
+  },
+  {
     key: 'deepseek',
     label: 'DeepSeek 官方',
     base_url: 'https://api.deepseek.com',
@@ -335,6 +347,14 @@ export const IDS = {
   pickerCancel: 'notify-llm-picker-cancel',
   pickerAdd: 'notify-llm-picker-add',
   model: 'notify-llm-model',
+  modelSelected: 'notify-llm-model-selected',
+  visionModel: 'notify-llm-vision-model',
+  visionSelected: 'notify-llm-vision-selected',
+  modelRolesHelp: 'notify-llm-model-roles-help',
+  visionFile: 'notify-llm-vision-file',
+  visionTest: 'notify-llm-vision-test',
+  visionResult: 'notify-llm-vision-result',
+  visionError: 'notify-llm-vision-error',
   pins: 'notify-llm-pins',
   pinsCount: 'notify-llm-pins-count',
   aliases: 'notify-llm-aliases',
@@ -555,7 +575,7 @@ export const LLM_EFFORT_PRESETS = ['off', 'low', 'medium', 'high', 'max'];
 export const LLM_EFFORT_CUSTOM = '__custom__';
 export const LLM_EFFORT_BUDGET = '__budget__';
 export const LLM_EFFORT_LABELS = {
-  off: '关闭思考',
+  off: '不发思考参数',
   low: 'low',
   medium: 'medium',
   high: 'high',
@@ -564,26 +584,33 @@ export const LLM_EFFORT_LABELS = {
   [LLM_EFFORT_BUDGET]: '预算 token',
 };
 
-// 推理下拉：默认（不发参数）→ 模型已有档位 → 标准预设。顺序固定，测试与
-// 后端都靠它；已有档位在前，用户配置过的名字不会被预设挤掉。
-export function reasoningChoices(model) {
-  const current = normalizeModel(model);
-  const values = [''];
-  for (const item of current.efforts) {
-    if (item.id && !values.includes(item.id)) values.push(item.id);
-  }
-  for (const preset of LLM_EFFORT_PRESETS) {
-    if (!values.includes(preset)) values.push(preset);
-  }
-  if (current.reasoning && !values.includes(current.reasoning)) values.push(current.reasoning);
-  return values.map(value => ({
-    value,
-    label: value === '' ? '默认' : (value === 'off' ? '关闭思考' : value),
-  }));
+export function providerThinkingFormat(provider) {
+  const p = normalizeProvider(provider);
+  if (p.protocol === 'responses') return 'openai';
+  if (p.thinking_format !== 'auto') return p.thinking_format;
+  if (p.protocol === 'anthropic_messages') return 'anthropic';
+  try { if (new URL(p.base_url).hostname === 'api.deepseek.com') return 'deepseek'; } catch { /* Incomplete draft URL. */ }
+  return 'openai';
 }
 
-// 选中一个 efforts 里还没有的预设时，把它补成真正的档位；否则后端按 id
-// 找不到，等于什么都没发（界面写着 high、实际不思考）。
+// The ordinary menu only selects declared capabilities; advanced editing owns additions.
+export function reasoningChoices(model, thinkingFormat = 'openai') {
+  const current = normalizeModel(model);
+  const choices = [{ value: '', label: current.efforts.length ? '默认（首个档位）' : '默认（不发参数）' }];
+  for (const item of current.efforts) {
+    if (!item.id || choices.some(choice => choice.value === item.id)) continue;
+    const label = item.kind.kind === 'off'
+      ? (thinkingFormat === 'deepseek' ? '关闭思考' : '不发思考参数')
+      : item.id;
+    choices.push({ value: item.id, label });
+  }
+  if (current.reasoning && !choices.some(choice => choice.value === current.reasoning)) {
+    choices.push({ value: current.reasoning, label: `${current.reasoning}（已移除，使用默认）` });
+  }
+  return choices;
+}
+
+// Never invent a capability because a dropdown emitted a value.
 export function ensureReasoningEffort(model, reasoning) {
   const next = normalizeModel(model);
   const id = String(reasoning ?? '').trim();
@@ -591,12 +618,8 @@ export function ensureReasoningEffort(model, reasoning) {
   if (!id || next.efforts.some(item => item.id === id)) {
     return { model: next, added: false, rejected: false };
   }
-  if (next.efforts.length >= LLM_MAX_EFFORTS) {
-    next.reasoning = '';
-    return { model: next, added: false, rejected: true };
-  }
-  next.efforts = [...next.efforts, id === 'off' ? off() : effort(id, { kind: 'level', value: id })];
-  return { model: next, added: true, rejected: false };
+  next.reasoning = '';
+  return { model: next, added: false, rejected: true };
 }
 
 export function addModelEffort(model) {
@@ -613,14 +636,14 @@ export function removeModelEffort(model, index) {
   }
   const removed = next.efforts[index];
   next.efforts = next.efforts.filter((_, itemIndex) => itemIndex !== index);
-  // 推理下拉存的是档位名；档位删了还留着名字，后端会当成没开思考。
+  // 推理下拉存的是档位名；删除所选档位后，回到剩余的首个档位。
   if (next.reasoning && next.reasoning === removed.id) next.reasoning = '';
   return { model: next, removed: true };
 }
 
 // 档位行的「档位名」下拉。预算档是旧数据，只在真遇到 budget 时多给一个选项，
 // 新行不暴露这个内部概念；其余就是 off / 五个预设 / 自定义。
-export function effortChoices(item) {
+export function effortChoices(item, thinkingFormat = 'openai') {
   const raw = item && typeof item === 'object' ? item : {};
   const kind = normalizeEffortKind(raw.kind, raw.value);
   const values = [...LLM_EFFORT_PRESETS];
@@ -630,7 +653,7 @@ export function effortChoices(item) {
   if (kind.kind === 'off') selected = 'off';
   else if (kind.kind === 'budget') selected = LLM_EFFORT_BUDGET;
   else if (LLM_EFFORT_PRESETS.includes(String(raw.id ?? ''))) selected = String(raw.id);
-  return { values, labels: LLM_EFFORT_LABELS, selected };
+  return { values, labels: { ...LLM_EFFORT_LABELS, off: thinkingFormat === 'deepseek' ? '关闭思考' : '不发思考参数' }, selected };
 }
 
 export const NEW_PROVIDER_ID = '__new__';
@@ -690,6 +713,127 @@ function sameModels(a, b) {
 export function providerLabel(provider) {
   const p = normalizeProvider(provider);
   return p.name.trim() || p.base_url.trim() || '未命名提供商';
+}
+
+export function modelPairValue(providerId, modelId) {
+  const pair = [String(providerId ?? ''), String(modelId ?? '')];
+  return pair.some(Boolean) ? JSON.stringify(pair) : '';
+}
+
+export function modelPair(value) {
+  if (!value) return { providerId: '', modelId: '' };
+  try {
+    const pair = JSON.parse(value);
+    if (Array.isArray(pair) && pair.length === 2 && pair.every(item => typeof item === 'string')) {
+      return { providerId: pair[0], modelId: pair[1] };
+    }
+  } catch { /* Old callers and legacy bare ids remain readable. */ }
+  return { providerId: '', modelId: String(value) };
+}
+
+export function modelRoleValues(view = {}) {
+  return {
+    reply: modelPairValue(view?.modelProvider, view?.model),
+    vision: modelPairValue(view?.visionProvider, view?.visionModel),
+  };
+}
+
+function catalogModel(providers, pair, legacy = false) {
+  const rows = providers.flatMap(provider => (provider.models || []).map(model => ({ provider, model })));
+  if (pair.providerId) return rows.find(row => row.provider.id === pair.providerId && row.model.id === pair.modelId) || null;
+  return legacy ? rows.find(row => row.model.id === pair.modelId) || rows[0] || null : null;
+}
+
+const usableModel = row => Boolean(row?.provider.set && !baseUrlProblem(row.provider.base_url) && row.provider.base_url.trim());
+const sameModelPair = (row, pair) => Boolean(row && row.provider.id === pair.providerId && row.model.id === pair.modelId);
+const modelRoleLabel = row => `${providerLabel(row.provider)} · ${row.model.name || row.model.id}${row.model.name && row.model.name !== row.model.id ? `（${row.model.id}）` : ''}`;
+
+// Same primary/fallback boundary as the backend planner; dedicated Image View never becomes implicit text fallback.
+export function modelRolePlan(providers, replyValue, visionValue) {
+  const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
+  const replyPair = modelPair(replyValue);
+  const visionPair = modelPair(visionValue);
+  const chosen = catalogModel(list, replyPair, true);
+  const explicitSame = Boolean(replyPair.modelId && replyPair.modelId === visionPair.modelId && sameModelPair(chosen, visionPair));
+  const dedicated = Boolean(visionPair.providerId && visionPair.modelId && !explicitSame);
+  const allowed = row => !dedicated || !sameModelPair(row, visionPair);
+  const ordered = chosen ? [chosen.provider, ...list.filter(p => p !== chosen.provider)] : list;
+  const routes = [];
+  for (const provider of ordered) {
+    let row;
+    if (chosen?.provider === provider && allowed(chosen)) row = chosen;
+    else {
+      if (replyPair.providerId && provider.id === replyPair.providerId) continue;
+      const models = provider.models.map(model => ({ provider, model })).filter(allowed);
+      row = models.find(candidate => candidate.model.id === replyPair.modelId) || models[0];
+    }
+    if (usableModel(row)) routes.push(row);
+    if (routes.length === 2) break;
+  }
+  const vision = catalogModel(list, visionPair);
+  return { chosen, reply: routes[0] || null, vision: vision?.model.vision && usableModel(vision) ? vision : null };
+}
+
+export function modelRoleOptions(providers, selected, vision = false) {
+  const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
+  const options = [{ value: '', label: vision ? '未设置' : '自动（首个可用回话模型）' }];
+  for (const provider of list) {
+    // A new unsaved card has no durable pair identity.
+    if (!provider.id || provider.id === NEW_PROVIDER_ID) continue;
+    for (const model of provider.models) {
+      if (!model.id || (vision && !model.vision)) continue;
+      const row = { provider, model };
+      options.push({ value: modelPairValue(provider.id, model.id), label: `${modelRoleLabel(row)}${usableModel(row) ? '' : '（未就绪）'}` });
+    }
+  }
+  const value = modelPairValue(modelPair(selected).providerId, modelPair(selected).modelId);
+  if (value && !options.some(option => option.value === value)) {
+    const pair = modelPair(value);
+    const legacy = !vision && !pair.providerId ? catalogModel(list, pair, true) : null;
+    const label = legacy?.model.id === pair.modelId ? `${modelRoleLabel(legacy)}（原设置）`
+      : legacy ? `${pair.modelId}（原型号已失效，自动回退）`
+        : `${pair.providerId || '未选提供商'} · ${pair.modelId || '未选型号'}（选择已失效）`;
+    options.push({ value, label });
+  }
+  return options;
+}
+
+export function modelRolesHelp(providers, replyValue, visionValue) {
+  const plan = modelRolePlan(providers, replyValue, visionValue);
+  if (!plan.reply) return '尚无可用的回话模型；请先保存提供商、型号和密钥。';
+  const selected = modelPair(replyValue);
+  const fallback = selected.providerId && (!plan.chosen || !usableModel(plan.chosen))
+    ? '回话选择暂不可用，会尝试备用提供商。'
+    : selected.modelId && plan.chosen?.model.id !== selected.modelId ? '原回话型号已失效，会自动尝试可用型号。' : '';
+  if (plan.reply.model.vision) return `${fallback}回话模型已能看图，图片会直接交给它。`;
+  if (plan.vision) return sameModelPair(plan.reply, selected)
+    ? '图片先由 Image View 模型理解，再交给回话模型。'
+    : `${fallback}图片先由 ${providerLabel(plan.vision.provider)} 看懂，再由 ${providerLabel(plan.reply.provider)} 回话。`;
+  return `${fallback}${visionValue ? 'Image View 选择暂不可用，请重新选择；' : '未设置 Image View 模型，'}带图消息仍按文字回答。`;
+}
+
+export const LLM_VISION_TEST_PATH = '/api/notify/llm/vision/test';
+export const LLM_VISION_MAX_BYTES = 8 * 1024 * 1024;
+export function visionFileProblem(file) {
+  if (!file) return '先选择一张测试图片。';
+  if (!file.size || file.size > LLM_VISION_MAX_BYTES) return '测试图片需大于 0 字节且不超过 8 MiB。';
+  if (file.type && !['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)) return '请选择 PNG、JPEG、GIF 或 WebP 图片。';
+  return '';
+}
+
+export function visionErrorMessage(error) {
+  const code = error?.body?.data?.code;
+  const messages = {
+    image_too_large: '测试图片不能超过 8 MiB。',
+    vision_unavailable: '所选 Image View 模型暂不可用，请检查型号、看图能力和已保存密钥。',
+    vision_timeout: 'Image View 测试超时，请稍后重试。',
+    vision_rejected: '提供商拒绝了图片测试，请检查型号和密钥。',
+    vision_unreachable: '暂时连不上 Image View 提供商。',
+    vision_response_invalid: '提供商没有返回有效的图片描述。',
+    vision_store_unavailable: '暂时无法读取已保存的提供商设置。',
+    invalid_field: error?.body?.data?.field === 'image_base64' ? '图片无法读取，请选择有效图片。' : '请选择完整的 Image View 提供商和型号。',
+  };
+  return messages[code] || 'Image View 测试未完成，请稍后重试。';
 }
 
 // 「预设」标签 = name 与某个预设 label 相同且 base_url 与它相同；preset 字段已废弃。
@@ -1043,7 +1187,8 @@ export function contextRows(context) {
 export function llmReadiness(current) {
   const view = current && typeof current === 'object' ? current : {};
   const providers = Array.isArray(view.providers) ? view.providers : [];
-  const usable = providers.filter(provider => provider?.set === true && Array.isArray(provider.models) && provider.models.length);
+  const roles = modelRoleValues(view);
+  const usable = modelRolePlan(providers, roles.reply, roles.vision).reply;
   const decide = view.decide && typeof view.decide === 'object' ? view.decide : {};
   const search = view.search && typeof view.search === 'object' ? view.search : {};
   const searchReady = (Array.isArray(search.providers) ? search.providers : []).some(searchProviderReady);
@@ -1052,8 +1197,8 @@ export function llmReadiness(current) {
     {
       key: 'model',
       tab: 'channels',
-      state: usable.length ? 'ok' : 'warn',
-      text: usable.length ? '回话模型' : '回话模型：还没有带密钥的提供商',
+      state: usable ? 'ok' : 'warn',
+      text: usable ? '回话模型' : '回话模型：没有可用的回话选择或备用',
     },
     {
       key: 'auto',
@@ -1279,6 +1424,11 @@ export function llmView(data) {
       stickerItems: [],
       stickerGallery: normalizeStickerGallery(),
       model: '',
+      modelProvider: '',
+      visionProvider: '',
+      visionModel: '',
+      collectImages: false,
+      imageExtraHourly: 6,
       pins: [],
       aliases: [],
       wake: normalizeWake(null),
@@ -1323,6 +1473,11 @@ export function llmView(data) {
     stickerGallery: normalizeStickerGallery(root.llm?.stickers),
     participation: normalizeParticipation(root.llm?.participation),
     model: String(root.llm?.selection ?? llm.model ?? ''),
+    modelProvider: String(llm.model_provider ?? ''),
+    visionProvider: String(llm.vision_provider ?? ''),
+    visionModel: String(llm.vision_model ?? ''),
+    collectImages: llm.collect_images === true,
+    imageExtraHourly: llm.image_extra_hourly ?? 6,
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
     wake: wakeFromView(root),
@@ -2325,6 +2480,11 @@ export function llmPatch(input) {
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
     aliases: Array.isArray(source.aliases) ? source.aliases.map(name => String(name).trim()).filter(Boolean) : [],
   };
+  if (source.modelProvider !== undefined) patch.model_provider = String(source.modelProvider);
+  if (source.visionProvider !== undefined) patch.vision_provider = String(source.visionProvider);
+  if (source.visionModel !== undefined) patch.vision_model = String(source.visionModel);
+  if (source.collectImages !== undefined) patch.collect_images = source.collectImages === true;
+  if (source.imageExtraHourly !== undefined) patch.image_extra_hourly = Number(source.imageExtraHourly);
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
   if (source.wake && typeof source.wake === 'object') patch.wake = normalizeWake(source.wake);
   if (source.talk !== undefined) patch.talk = normalizeTalk(source.talk);
@@ -2379,6 +2539,11 @@ export function llmPatchMatches(patch, savedLlm) {
   if ((savedLlm.knowledge !== false) !== patch.knowledge) return false;
   if ((savedLlm.stickers !== false) !== patch.stickers) return false;
   if (String(savedLlm.model ?? '') !== patch.model) return false;
+  for (const key of ['model_provider', 'vision_provider', 'vision_model']) {
+    if (patch[key] !== undefined && String(savedLlm[key] ?? '') !== patch[key]) return false;
+  }
+  if (patch.collect_images !== undefined && (savedLlm.collect_images === true) !== patch.collect_images) return false;
+  if (patch.image_extra_hourly !== undefined && (savedLlm.image_extra_hourly ?? 6) !== patch.image_extra_hourly) return false;
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
   if (JSON.stringify(pins) !== JSON.stringify(patch.pins)) return false;
   const aliases = Array.isArray(savedLlm.aliases) ? savedLlm.aliases.map(String) : [];
@@ -2546,6 +2711,8 @@ function charLength(value) {
 // 配置补丁现在只管开关/接话模型/置顶；提供商走独立保存路径。
 export function validateLlmPatch(patch) {
   const problems = [];
+  if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) problems.push('Image View 模型需要同时选择提供商和型号。');
+  if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) problems.push('额外 Image View 调用上限需为每小时 1–30 次。');
   const pinIssue = pinsProblem(patch?.pins);
   if (pinIssue) problems.push(pinIssue);
   const aliasIssue = aliasesProblem(patch?.aliases);

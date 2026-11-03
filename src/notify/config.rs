@@ -316,6 +316,10 @@ pub struct LlmConfig {
     pub caption_prefer_docs: Vec<String>,
     /// Let the model pick a sticker by name.
     pub stickers: bool,
+    /// Queue admitted group images for review. Off never persists inputs.
+    pub collect_images: bool,
+    /// Additional Image View calls for collection, across all groups per hour.
+    pub image_extra_hourly: u32,
     /// Add one assistant-written line to a go-live notice. One call per notice,
     /// and the same line goes to the admin and to every group: a notice that
     /// said different things per chat would be a different notice.
@@ -324,8 +328,14 @@ pub struct LlmConfig {
     /// alone. The panel owns this number: a group that would rather have the
     /// notice on time than the line attached can set it to 0.
     pub comment_grace_secs: u64,
-    /// Selected model id. Empty means the first model of the first catalog.
+    /// Selected reply model. A provider id pins it to that card; old bare ids
+    /// still resolve to the first matching model in the catalog.
     pub model: String,
+    pub model_provider: String,
+    /// Optional Image View selection. Both ids must be present; no implicit
+    /// cross-provider choice is made when this pair becomes unavailable.
+    pub vision_provider: String,
+    pub vision_model: String,
     /// Admin-written pins, injected into every turn.
     pub pins: Vec<String>,
     /// Names that count as addressing the bot when nobody typed `@`.
@@ -389,9 +399,14 @@ impl Default for LlmConfig {
             knowledge_prefer_docs: Vec::new(),
             caption_prefer_docs: Vec::new(),
             stickers: true,
+            collect_images: false,
+            image_extra_hourly: 6,
             comment_live: false,
             comment_grace_secs: 30,
             model: String::new(),
+            model_provider: String::new(),
+            vision_provider: String::new(),
+            vision_model: String::new(),
             pins: Vec::new(),
             aliases: default_aliases(),
             providers: Vec::new(),
@@ -451,9 +466,13 @@ impl LlmConfig {
         self.post_bot_judge_secs.clamp(60, 300)
     }
 
-    /// The selected model, or the first one when the selection is stale.
-    /// `None` only when no catalog holds a model at all.
+    /// Resolve the catalog selection without consulting secrets. Explicit
+    /// pairs never rebind when a model or card disappears. Bare legacy ids
+    /// keep their first-match/first-model compatibility.
     pub fn selected(&self) -> Option<(&Provider, &LlmModel)> {
+        if !self.model_provider.trim().is_empty() {
+            return self.model_pair(&self.model_provider, &self.model);
+        }
         let mut first = None;
         for provider in &self.providers {
             for model in &provider.models {
@@ -464,6 +483,23 @@ impl LlmConfig {
             }
         }
         first
+    }
+
+    pub fn vision_selected(&self) -> Option<(&Provider, &LlmModel)> {
+        self.model_pair(&self.vision_provider, &self.vision_model)
+            .filter(|(_, model)| model.vision)
+    }
+
+    fn model_pair(&self, provider_id: &str, model_id: &str) -> Option<(&Provider, &LlmModel)> {
+        let provider = self
+            .providers
+            .iter()
+            .find(|provider| !provider_id.trim().is_empty() && provider.id == provider_id.trim())?;
+        let model = provider
+            .models
+            .iter()
+            .find(|model| model.id == model_id.trim())?;
+        Some((provider, model))
     }
 }
 
@@ -1035,6 +1071,22 @@ fn default_aliases() -> Vec<String> {
 }
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    if !(1..=30).contains(&llm.image_extra_hourly) {
+        return Err("图片收集的额外 Image View 额度应为每小时 1–30 次".into());
+    }
+    for id in [&llm.model_provider, &llm.vision_provider] {
+        if id.chars().count() > 16 || id.chars().any(char::is_control) {
+            return Err("模型提供商 id 应为 1–16 字".into());
+        }
+    }
+    for id in [&llm.model, &llm.vision_model] {
+        if id.chars().count() > 120 || id.chars().any(char::is_control) {
+            return Err("模型 id 最多 120 字，不能含控制字符".into());
+        }
+    }
+    if llm.vision_provider.trim().is_empty() != llm.vision_model.trim().is_empty() {
+        return Err("Image View 模型需要同时选择提供商和型号".into());
+    }
     let decide = &llm.decide;
     if decide.model.trim().chars().count() > 64 {
         return Err("判定模型的名称最多 64 字".to_string());
@@ -1377,6 +1429,56 @@ pub fn llm_base_url_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_collection_defaults_off_and_extra_allowance_is_bounded() {
+        let cfg: LlmConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!cfg.collect_images);
+        assert_eq!(cfg.image_extra_hourly, 6);
+        let mut cfg = NotifyConfig::default();
+        for count in [0, 31, u32::MAX] {
+            cfg.llm.image_extra_hourly = count;
+            assert!(validate(&cfg).is_err());
+        }
+        for count in [1, 6, 30] {
+            cfg.llm.image_extra_hourly = count;
+            assert!(validate(&cfg).is_ok());
+        }
+    }
+
+    #[test]
+    fn old_model_selection_defaults_and_exact_pairs_survive_serialization() {
+        let mut cfg: LlmConfig =
+            serde_json::from_value(serde_json::json!({"model":"same"})).unwrap();
+        assert!(cfg.model_provider.is_empty());
+        assert!(cfg.vision_provider.is_empty());
+        assert!(cfg.vision_model.is_empty());
+        cfg.providers = ["first", "second"]
+            .into_iter()
+            .map(|id| Provider {
+                id: id.into(),
+                models: vec![LlmModel {
+                    id: "same".into(),
+                    vision: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(cfg.selected().unwrap().0.id, "first");
+        cfg.model_provider = "second".into();
+        cfg.vision_provider = "first".into();
+        cfg.vision_model = "same".into();
+        let restored: LlmConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(restored, cfg);
+        assert_eq!(restored.selected().unwrap().0.id, "second");
+        assert_eq!(restored.vision_selected().unwrap().0.id, "first");
+        cfg.providers.remove(1);
+        assert!(cfg.selected().is_none());
+        cfg.providers[0].models[0].vision = false;
+        assert!(cfg.vision_selected().is_none());
+    }
 
     #[test]
     fn wake_defaults_keep_the_bot_quiet() {

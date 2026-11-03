@@ -10,6 +10,8 @@ import { formatUtc8 } from './notify-state.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
+import { modelPair, modelRoleValues, modelRolePlan, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
+
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
 import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
@@ -67,6 +69,8 @@ export function createLlmPanel({ onReload } = {}) {
     decideBusy: false,
     decideKeyTouched: false,
     decideThresholdTouched: false,
+    modelRoleDraft: null,
+    visionProbe: { busy: false, token: 0 },
     picker: {
       open: false,
       token: 0,
@@ -171,7 +175,7 @@ function errorMessage(error) {
 
 
   const handlers = {
-    beginProviderEdit, deleteProvider, cancelProviderEdit, saveProviderEditor,
+    beginProviderEdit, deleteProvider, cancelProviderEdit, saveProviderEditor, fillProviderPreset,
     restoreProviderModels, addProviderModel, removeProviderModel, toggleProviderEfforts,
     addProviderEffort, removeProviderEffort, changeProviderReasoning,
     openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
@@ -192,7 +196,7 @@ function errorMessage(error) {
   const stickerManager = bindStickerManager({
     doc: document, state, getView: () => state.view,
     render: () => screen.renderStickersInto(document, elements(), state.view?.stickerItems || [], state.busy || !state.view?.ready, state.view),
-    setBusy, reload: reloadPanel, notify: showNotification,
+    setBusy, reload: reloadPanel, notify: showNotification, onDirty: markDirty,
   });
   Object.assign(handlers, stickerManager.handlers);
   const presetManager = bindPersonaPresets({
@@ -244,7 +248,7 @@ function collectProviderDom(key) {
       reasoning: providerInput(`notify-llm-model-reasoning-${key}-${index}`)?.value || '',
       efforts: expanded ? readEffortsFromDom(key, index) : (prior?.efforts || []),
     });
-    // 后端按档位名查找；找不到就不发思考参数，所以别让下拉显示一个不存在的档位。
+    // 后端按档位名查找；失效值按首个档位处理，界面同步回到默认选择。
     if (next.reasoning && !next.efforts.some((item) => item.id === next.reasoning)) next.reasoning = '';
     models.push(next);
   }
@@ -276,9 +280,7 @@ function readEffortsFromDom(key, modelIndex) {
 function refreshProviderSection() {
   const els = elements();
   screen.renderProviders(document, els, state.view, { disabled: state.busy, editing: state.editingProvider !== null });
-  const chosen = els.model?.value || state.view?.model || '';
-  const providers = state.editingProvider !== null && state.providerDraft ? state.providerDraft : (state.view?.providers || []);
-  screen.renderModelSelect(document, els.model, providers, chosen, state.busy || !state.view?.ready);
+  refreshModelRoles();
   syncSaveConfigEnabled();
 }
 
@@ -324,6 +326,17 @@ function cancelProviderEdit() {
   state.expandedModels.clear();
   hideError(elements().providerError);
   refreshProviderSection();
+}
+
+function fillProviderPreset(presetKey) {
+  if (state.busy || state.editingProvider !== NEW_PROVIDER_ID) return;
+  const preset = LLM_PRESETS.find(item => item.key === presetKey);
+  const provider = collectProviderDom(NEW_PROVIDER_ID);
+  if (!preset || !provider) return;
+  Object.assign(provider, cloneProvider({ ...preset, id: '', name: preset.label }));
+  state.expandedModels.clear();
+  refreshProviderSection();
+  setText(elements().providerResult, '已填入预设草稿。输入密钥并保存这张卡后，才能选择其中的模型。');
 }
 
 function deleteProvider(key) {
@@ -407,7 +420,7 @@ function removeProviderEffort(key, modelIndex, effortIndex) {
   markDirty();
 }
 
-// 选标准档位时顺手补一条 effort，否则后端按名字找不到就等于没开思考。
+// Only declared model capabilities can be selected; additions live in advanced editing.
 function changeProviderReasoning(key, modelIndex, reasoning) {
   if (state.busy) return;
   collectProviderDom(key);
@@ -418,7 +431,7 @@ function changeProviderReasoning(key, modelIndex, reasoning) {
   const result = ensureReasoningEffort(model, reasoning);
   provider.models[modelIndex] = result.model;
   if (result.rejected) {
-    showError(elements().providerError, `一个模型最多 ${LLM_MAX_EFFORTS} 个思考档。`);
+    showError(elements().providerError, '该型号没有声明这个思考档，请先在「思考档」中配置。');
   }
   refreshProviderSection();
   markDirty();
@@ -537,6 +550,86 @@ function setBusy(next) {
   if (els.providerAdd) els.providerAdd.disabled = next || !state.view?.ready || state.editingProvider !== null;
   setPersonaControls(next || !state.view?.ready);
   setStickerControls(next || !state.view?.ready);
+  stickerManager.collectionControls(next || !state.view?.ready);
+  refreshVisionControls();
+}
+
+function currentModelRoles() {
+  const els = elements();
+  const saved = modelRoleValues(state.view);
+  return { reply: els.model?.value ?? saved.reply, vision: els.visionModel?.value ?? saved.vision };
+}
+
+function refreshModelRoles() {
+  const roles = state.modelRoleDraft || currentModelRoles();
+  screen.renderModelRoles(document, elements(), state.view, { ...roles, disabled: state.busy });
+  refreshVisionControls();
+  stickerManager.refreshStatus();
+}
+
+function refreshVisionControls() {
+  const els = elements();
+  const roles = currentModelRoles();
+  const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision).vision;
+  const unavailable = state.busy || !state.view?.ready || state.editingProvider !== null;
+  for (const select of [els.model, els.visionModel]) if (select) select.disabled = unavailable;
+  if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
+  if (els.visionTest) {
+    els.visionTest.disabled = unavailable || state.visionProbe.busy || !configured || Boolean(visionFileProblem(els.visionFile?.files?.[0]));
+    els.visionTest.textContent = state.visionProbe.busy ? '正在看图…' : '测试 Image View';
+  }
+}
+
+function clearVisionResult() {
+  state.visionProbe.token += 1;
+  setText(elements().visionResult, '');
+  hideError(elements().visionError);
+}
+
+async function testVision() {
+  if (state.visionProbe.busy || state.busy || !state.view?.ready || state.editingProvider !== null) return;
+  const els = elements();
+  const file = els.visionFile?.files?.[0];
+  const issue = visionFileProblem(file);
+  if (issue) { showError(els.visionError, issue); return; }
+  const roles = currentModelRoles();
+  const pair = modelPair(roles.vision);
+  if (!modelRolePlan(state.view.providers, roles.reply, roles.vision).vision) {
+    showError(els.visionError, '请选择已保存且可用的 Image View 模型。');
+    return;
+  }
+  clearVisionResult();
+  const token = state.visionProbe.token;
+  state.visionProbe.busy = true;
+  refreshVisionControls();
+  setText(els.visionResult, '正在读取测试图片…');
+  const current = () => token === state.visionProbe.token
+    && currentModelRoles().vision === roles.vision && elements().visionFile?.files?.[0] === file;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length !== file.size) throw new Error('invalid image bytes');
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    if (!current()) return;
+    setText(els.visionResult, 'Image View 正在看图…');
+    const response = await postJson(LLM_VISION_TEST_PATH, {
+      provider_id: pair.providerId, model_id: pair.modelId, image_base64: btoa(binary),
+    });
+    if (!current()) return;
+    const result = response?.data;
+    if (!result || !String(result.description || '').trim()) throw new Error('missing image description');
+    setText(els.visionResult, `${result.description}（${Number.isFinite(result.elapsed_ms) ? result.elapsed_ms : 0} ms）`);
+  } catch (error) {
+    if (current()) {
+      setText(els.visionResult, '');
+      showError(els.visionError, visionErrorMessage(error));
+    }
+  } finally {
+    state.visionProbe.busy = false;
+    refreshVisionControls();
+  }
 }
 
 function readTalkForm() {
@@ -1304,6 +1397,10 @@ async function saveConfig() {
   hideError(els.configError);
   hideError(els.wakeError);
   const wake = wakePatch(readWakeForm(), state.view.wake);
+  const roles = currentModelRoles();
+  const reply = modelPair(roles.reply);
+  const vision = modelPair(roles.vision);
+  const collection = stickerManager.settings();
   const patch = llmPatch({
     enabled: document.getElementById(IDS.enabled)?.checked === true,
     // 开播通知的一句话与其它 llm 开关共用同一条 patch 保存路径。
@@ -1317,7 +1414,11 @@ async function saveConfig() {
       knowledge: checkedSwitch('knowledge'),
       stickers: checkedSwitch('stickers'),
     },
-    model: els.model?.value || '',
+    model: reply.modelId,
+    modelProvider: reply.providerId,
+    visionProvider: vision.providerId,
+    visionModel: vision.modelId,
+    ...(collection ? { collectImages: collection.enabled, imageExtraHourly: collection.budget } : {}),
     pins: parsePins(els.pins?.value),
     aliases: parseAliases(els.aliases?.value),
     wake,
@@ -1341,6 +1442,7 @@ async function saveConfig() {
   }
   const problems = validateLlmPatch(patch);
   if (problems.length) {
+    if (patch.image_extra_hourly !== undefined && (patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30 || !Number.isInteger(patch.image_extra_hourly))) activateLlmTab('persona');
     showError(els.configError, problems[0]);
     return;
   }
@@ -1357,6 +1459,8 @@ async function saveConfig() {
       await reloadPanel();
       return;
     }
+    state.modelRoleDraft = null;
+    stickerManager.settingsSaved();
     state.view = llmView(saved);
     knowledgeManager.saved();
     state.dirty = false;
@@ -1371,6 +1475,9 @@ async function saveConfig() {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       showNotification('群助手设置冲突，已重新读取', 'warning');
       await reloadPanel();
+      refreshModelRoles();
+      if (state.modelRoleDraft) markDirty();
+      showError(elements().configError, '设置已被其他窗口改动，模型选择与图片收集草稿已保留，请检查后重试。');
     } else if (String(error?.body?.data?.field || '').includes('wake')) {
       showError(els.wakeError, errorMessage(error));
     } else {
@@ -1430,6 +1537,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
       return false;
     }
     state.view.providers = saved.providers;
+    clearVisionResult();
     if (saved.revision !== null) state.view.revision = saved.revision;
     if (saved.secretRevision !== null) state.view.secretRevision = saved.secretRevision;
     state.editingProvider = null;
@@ -1438,6 +1546,8 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     state.expandedModels.clear();
     state.dirty = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
+    refreshModelRoles();
+    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     setText(els.providerResult, successText);
     showNotification(successText, 'success');
     state.busy = false;
@@ -1902,7 +2012,22 @@ function wire() {
     screen.updateAliasesCount(els);
     markDirty();
   });
-  els.model?.addEventListener('change', markDirty);
+  const roleChanged = () => {
+    state.modelRoleDraft = currentModelRoles();
+    clearVisionResult();
+    refreshModelRoles();
+    markDirty();
+  };
+  els.model?.addEventListener('change', roleChanged);
+  els.visionModel?.addEventListener('change', roleChanged);
+  els.visionFile?.addEventListener('change', () => {
+    clearVisionResult();
+    const file = elements().visionFile?.files?.[0];
+    const problem = file ? visionFileProblem(file) : '';
+    if (problem) showError(elements().visionError, problem);
+    refreshVisionControls();
+  });
+  els.visionTest?.addEventListener('click', testVision);
   // 搜索设置单独保存；模式与次数决定当前参与查询的源。
   els.searchEnabled?.addEventListener('change', refreshSearchDirty);
   els.searchMode?.addEventListener('change', refreshSearchProviders);
@@ -2063,6 +2188,9 @@ function wire() {
       state.picker.selected = new Set();
       renderPicker();
     }
+    const previousRoles = currentModelRoles();
+    const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision).vision;
+    const previousSecretRevision = state.view?.secretRevision;
     state.view = llmView(data);
     state.dirty = false;
     state.searchBusy = false;
@@ -2075,12 +2203,19 @@ function wire() {
     state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
     knowledgeManager.updated();
+    refreshModelRoles();
+    const roles = currentModelRoles();
+    const vision = modelRolePlan(state.view.providers, roles.reply, roles.vision).vision;
+    if (roles.vision !== previousRoles.vision || JSON.stringify(vision) !== JSON.stringify(previousVision)
+      || state.view.secretRevision !== previousSecretRevision) clearVisionResult();
+    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
   }
 
   return {
     wire,
     update,
+    imageCollectionStatus: data => stickerManager.status(data),
     state,
     /// 面板元素在不在（notify.js 只在 QQ 通知页渲染时调用）。
     present: () => Boolean(document.getElementById(IDS.panel)),

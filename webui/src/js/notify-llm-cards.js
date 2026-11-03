@@ -5,6 +5,7 @@
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -268,6 +269,23 @@ function providerEditor(doc, provider, options = {}) {
   head.append(nameField, actions);
   editor.append(head);
 
+  if (key === NEW_PROVIDER_ID) {
+    const presets = doc.createElement('div');
+    presets.className = 'notify-llm-provider-presets';
+    const google = doc.createElement('button');
+    google.type = 'button';
+    google.id = 'notify-llm-provider-google-preset';
+    google.className = 'btn-secondary compact-btn';
+    google.textContent = '填入 Google Gemini 预设';
+    google.disabled = disabled;
+    google.addEventListener('click', () => handlers.fillProviderPreset?.('google-gemini'));
+    const hint = doc.createElement('small');
+    hint.className = 'settings-help-text';
+    hint.textContent = '官方 OpenAI 兼容接口；填入后仍需保存这张卡。';
+    presets.append(google, hint);
+    editor.append(presets);
+  }
+
   const keyField = doc.createElement('div');
   keyField.className = 'control-group notify-llm-provider-key-field';
   const keyLabel = doc.createElement('label');
@@ -371,7 +389,7 @@ function providerEditor(doc, provider, options = {}) {
   const list = doc.createElement('div');
   list.className = 'notify-llm-model-list';
   list.id = `notify-llm-provider-models-${key}`;
-  list.replaceChildren(...provider.models.map((model, index) => modelRow(doc, key, model, index, disabled, state.expandedModels.has(`${key}:${index}`))));
+  list.replaceChildren(...provider.models.map((model, index) => modelRow(doc, key, model, index, disabled, state.expandedModels.has(`${key}:${index}`), providerThinkingFormat(provider))));
   section.append(list);
 
   if (!provider.models.length) {
@@ -393,11 +411,11 @@ function providerEditor(doc, provider, options = {}) {
   return editor;
 }
 
-function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
+function effortRow(doc, key, modelIndex, item, effortIndex, disabled, thinkingFormat) {
   const row = doc.createElement('div');
   row.className = 'notify-llm-effort-row';
   row.dataset.effortIndex = String(effortIndex);
-  const choice = effortChoices(item);
+  const choice = effortChoices(item, thinkingFormat);
   const kind = selectInput(doc, `notify-llm-effort-kind-${key}-${modelIndex}-${effortIndex}`, 'notify-llm-effort-kind',
     choice.values, choice.labels, choice.selected);
   kind.setAttribute('aria-label', '档位名');
@@ -413,7 +431,7 @@ function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
   const valueField = compactField(doc, value.id, 'API 参数值', value, 'notify-llm-effort-field');
   const offHint = doc.createElement('span');
   offHint.className = 'notify-llm-effort-off-hint';
-  offHint.textContent = '关闭思考，不需要参数值';
+  offHint.textContent = thinkingFormat === 'deepseek' ? '关闭思考，不需要参数值' : '不发思考参数，使用模型默认行为';
   const sync = () => {
     const selection = kind.value;
     const custom = selection === LLM_EFFORT_CUSTOM;
@@ -456,7 +474,7 @@ function effortRow(doc, key, modelIndex, item, effortIndex, disabled) {
   return row;
 }
 
-function modelRow(doc, key, model, modelIndex, disabled, expanded) {
+function modelRow(doc, key, model, modelIndex, disabled, expanded, thinkingFormat) {
   const row = doc.createElement('div');
   row.className = 'notify-llm-model-row';
   row.dataset.modelIndex = String(modelIndex);
@@ -480,7 +498,7 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded) {
   context.placeholder = '0';
   const maxTokens = numberInput(doc, `notify-llm-model-max-${key}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
   maxTokens.placeholder = '8192';
-  const choices = reasoningChoices(model);
+  const choices = reasoningChoices(model, thinkingFormat);
   const reasoning = selectInput(doc, `notify-llm-model-reasoning-${key}-${modelIndex}`, 'notify-llm-model-reasoning',
     choices.map(choice => choice.value), Object.fromEntries(choices.map(choice => [choice.value, choice.label])), model.reasoning);
   reasoning.addEventListener('change', () => handlers.changeProviderReasoning?.(key, modelIndex, reasoning.value));
@@ -512,11 +530,11 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded) {
     effortButton,
     remove,
   );
-  if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled));
+  if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled, thinkingFormat));
   return row;
 }
 
-function effortTable(doc, key, modelIndex, model, disabled) {
+function effortTable(doc, key, modelIndex, model, disabled, thinkingFormat) {
   const table = doc.createElement('div');
   table.className = 'notify-llm-effort-table';
   table.id = `notify-llm-efforts-${key}-${modelIndex}`;
@@ -527,7 +545,7 @@ function effortTable(doc, key, modelIndex, model, disabled) {
   title.textContent = '思考档：off 不需要参数值；普通档位填档位名与 API 参数值；预算档填 token 数。';
   head.append(title);
   table.append(head);
-  table.append(...model.efforts.map((item, index) => effortRow(doc, key, modelIndex, item, index, disabled)));
+  table.append(...model.efforts.map((item, index) => effortRow(doc, key, modelIndex, item, index, disabled, thinkingFormat)));
   const add = doc.createElement('button');
   add.type = 'button';
   add.id = `notify-llm-effort-add-${key}-${modelIndex}`;
@@ -652,31 +670,34 @@ function renderProviders(doc, els, current, options = {}) {
   if (els.providerAdd) els.providerAdd.disabled = disabled || editing || providers.length >= LLM_MAX_PROVIDERS;
 }
 
-function modelOptions(providers) {
-  const options = [{ value: '', label: '（第一个提供商的第一个模型）' }];
-  for (const provider of Array.isArray(providers) ? providers : []) {
-    for (const model of provider.models || []) {
-      if (model.id) options.push({ value: model.id, label: `${providerLabel(provider)} · ${model.name || model.id}` });
-    }
-  }
-  return options;
-}
-
-function renderModelSelect(doc, select, providers, selected, disabled) {
+function renderModelSelect(doc, select, providers, selected, disabled, vision = false) {
   if (!select) return;
-  const options = modelOptions(providers);
-  if (selected && !options.some(option => option.value === selected)) {
-    options.push({ value: selected, label: `${selected}（已不在目录中）` });
-  }
+  const pair = modelPair(selected);
+  const value = modelPairValue(pair.providerId, pair.modelId);
+  const options = modelRoleOptions(providers, value, vision);
   select.replaceChildren(...options.map(item => {
     const option = doc.createElement('option');
     option.value = item.value;
     option.textContent = item.label;
-    option.selected = item.value === selected;
+    option.selected = item.value === value;
     return option;
   }));
-  select.value = selected || '';
+  select.value = value;
   select.disabled = disabled;
+}
+
+function renderModelRoles(doc, els, current, options = {}) {
+  const providers = current?.ready ? current.providers : [];
+  const saved = modelRoleValues(current);
+  const reply = options.reply ?? saved.reply;
+  const vision = options.vision ?? saved.vision;
+  const disabled = options.disabled === true || !current?.ready || state.editingProvider !== null;
+  renderModelSelect(doc, els.model, providers, reply, disabled);
+  renderModelSelect(doc, els.visionModel, providers, vision, disabled, true);
+  const selectedLabel = (value, image) => modelRoleOptions(providers, value, image).find(item => item.value === value)?.label || '';
+  setText(els.modelSelected, selectedLabel(reply, false));
+  setText(els.visionSelected, selectedLabel(vision, true));
+  setText(els.modelRolesHelp, modelRolesHelp(providers, reply, vision));
 }
 
 function updatePinsCount(els) {
@@ -2274,13 +2295,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderSwitches(doc, els, current, disabled);
   renderReadiness(doc, els, current);
   renderProviders(doc, els, current, { disabled, editing: state.editingProvider !== null });
-  renderModelSelect(
-    doc,
-    els.model,
-    state.editingProvider !== null && state.providerDraft ? state.providerDraft : (ready ? current.providers : []),
-    ready ? current.model : '',
-    disabled || state.editingProvider !== null,
-  );
+  renderModelRoles(doc, els, current, { disabled });
   if (els.pins) {
     els.pins.value = (current?.pins || []).join('\n');
     els.pins.disabled = disabled;
@@ -2314,6 +2329,7 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderLlmInto,
     renderProviders,
     renderModelSelect,
+    renderModelRoles,
     renderModelPicker,
     providerEditor,
     renderPersonaInto,

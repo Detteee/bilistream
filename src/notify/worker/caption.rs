@@ -9,7 +9,6 @@
 use super::super::event::LiveInfo;
 use super::super::llm;
 use super::super::llm::comment::{self, Brief, Miss};
-use super::super::llm::complete::Route;
 use super::super::llm::search::Search;
 use crate::config::Channel;
 use crate::storage::Store;
@@ -39,7 +38,7 @@ pub(super) struct Caption {
     http: reqwest::Client,
     /// The persona card, read once when the caption is prepared.
     card: String,
-    routes: Vec<Route>,
+    plan: llm::ReplyPlan,
     /// The cover to send the model, `None` when the route cannot see images.
     cover: Option<String>,
     /// The lookup tool, when the panel has search on: one lookup is allowed
@@ -66,7 +65,7 @@ impl Caption {
     }
 
     /// The one line itself. Bounded by the caller's deadline, never here.
-    async fn render(&self, now: u64) -> Result<String, Miss> {
+    async fn render(&self, now: u64, deadline: tokio::time::Instant) -> Result<String, Miss> {
         // What this streamer has been doing lately and who with. Both are
         // context, not a dependency: an empty answer means the caption is
         // written from the notice alone.
@@ -102,10 +101,11 @@ impl Caption {
         comment::live(
             &self.http,
             &self.card,
-            &self.routes,
+            &self.plan,
             self.search.as_deref(),
             &brief,
             &knowledge,
+            deadline,
         )
         .await
     }
@@ -200,13 +200,12 @@ impl Captions {
         let caption = caption.clone();
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(super::COMMENT_CAP_SECS),
-                caption.render(now),
-            )
-            .await
-            // The deadline is the caption's own, not the relay's: say so.
-            .unwrap_or(Err(Miss::Late));
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(super::COMMENT_CAP_SECS);
+            let result = tokio::time::timeout_at(deadline, caption.render(now, deadline))
+                .await
+                // The deadline is the caption's own, not the relay's: say so.
+                .unwrap_or(Err(Miss::Late));
             // One record per episode, whoever ended up asking first: the
             // notice text and the log line can never disagree.
             match &result {
@@ -301,13 +300,8 @@ impl super::Worker {
     pub(super) fn caption(&self, live: LiveInfo) -> Caption {
         // A cover makes the line better, not possible: without a vision route
         // the same call runs text-only rather than skipping the caption.
-        let wants_cover = live.thumbnail.is_some();
-        let mut routes = llm::plan_routes(&self.cfg.llm, &self.llm_providers, wants_cover);
-        let mut cover = live.thumbnail.clone();
-        if routes.is_empty() && wants_cover {
-            routes = llm::plan_routes(&self.cfg.llm, &self.llm_providers, false);
-            cover = None;
-        }
+        let plan = llm::plan_routes(&self.cfg.llm, &self.llm_providers);
+        let cover = live.thumbnail.clone();
         let episode = live.episode_keys.first().cloned().unwrap_or_else(|| {
             format!(
                 "stream.live:{}:{}",
@@ -345,7 +339,7 @@ impl super::Worker {
         Caption {
             http: self.llm_http.clone(),
             card: llm::persona(&self.store),
-            routes,
+            plan,
             cover,
             search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             aliases,

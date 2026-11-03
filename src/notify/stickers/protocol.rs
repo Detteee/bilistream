@@ -367,6 +367,7 @@ fn prepare(
             tags: Vec::new(),
             pack_id: manifest.id.clone(),
             category: parts[0].into(),
+            understanding: None,
         });
         blobs.push((asset, body));
         if items.len() > super::MAX_FILES {
@@ -465,7 +466,11 @@ pub fn export_pack(store: &Store, id: &str) -> Result<Vec<u8>, Error> {
         zip.add_directory(format!("{root}memes/{category}/"), options)
             .map_err(zip_error)?;
     }
-    for item in lib.items.iter().filter(|item| item.pack_id == id) {
+    for item in lib
+        .items
+        .iter()
+        .filter(|item| item.pack_id == id && item.understanding.is_none())
+    {
         zip.start_file(
             format!(
                 "{root}memes/{}/{}.{}",

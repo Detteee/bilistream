@@ -64,7 +64,7 @@ impl Worker {
             };
             let store = Arc::clone(&self.store);
             let http = self.http.clone();
-            let routes = super::super::llm::plan_routes(cfg, &self.llm_providers, false);
+            let routes = super::super::llm::plan_routes(cfg, &self.llm_providers).reply;
             let options = ConsolidationOptions {
                 episodes: cfg.episodic,
                 members: cfg.members,

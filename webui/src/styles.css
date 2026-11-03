@@ -4912,6 +4912,13 @@ html.light-theme .analytics {
 .notify-settings .notify-llm-provider-key-field {
   margin-top: var(--sp-3);
 }
+.notify-settings .notify-llm-provider-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-3);
+}
 .notify-settings .notify-llm-provider-details {
   margin-top: var(--sp-3);
 }
@@ -5414,6 +5421,109 @@ html.light-theme .analytics {
 
 #view-notify .settings-inline-value > input {
   width: 6rem;
+}
+
+#view-notify .notify-llm-role-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(20rem, 100%), 1fr));
+  gap: var(--sp-4);
+}
+
+#view-notify .notify-sticker-collection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3);
+  margin-block: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+#view-notify .notify-sticker-collection > .control-group {
+  flex: 1 1 18rem;
+  margin: 0;
+}
+#view-notify .notify-sticker-collection input[type="number"] { max-width: 7rem; }
+#view-notify .notify-sticker-collection > p { flex: 1 1 100%; margin: 0; }
+#view-notify .notify-sticker-review-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(8rem, 100%), 1fr));
+  gap: var(--sp-3);
+  margin-block: var(--sp-3);
+}
+#view-notify .notify-sticker-review-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#view-notify .notify-sticker-review-tile img { width: 100%; height: 7rem; object-fit: contain; border-radius: var(--r-sm); }
+#view-notify .notify-sticker-review-tile[aria-pressed="true"] { border-color: var(--brand); box-shadow: 0 0 0 1px var(--brand); }
+#view-notify :is(.notify-sticker-review-editor, .notify-sticker-meaning-editor) {
+  padding: var(--sp-4);
+  margin-top: var(--sp-4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+#view-notify :is(.notify-sticker-review-editor, .notify-sticker-meaning-editor) h4 { margin: 0 0 var(--sp-3); }
+#view-notify .notify-sticker-facts { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: start; }
+#view-notify .notify-sticker-facts > img { width: 8rem; height: 8rem; object-fit: contain; border-radius: var(--r-sm); }
+#view-notify .notify-sticker-facts > div { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+#view-notify .notify-sticker-facts dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--sp-2); font-size: var(--fs-sm); }
+#view-notify .notify-sticker-facts dt { color: var(--text-muted); }
+#view-notify .notify-sticker-facts dd { margin: 0; white-space: pre-wrap; }
+#view-notify .notify-sticker-review-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: var(--sp-3); margin-block: var(--sp-4); }
+#view-notify .notify-sticker-review-fields > label { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+#view-notify .notify-sticker-review-fields :is(input,select,textarea) { width: 100%; min-width: 0; }
+
+#view-notify .notify-llm-role-grid > .control-group {
+  min-width: 0;
+}
+
+#view-notify .notify-llm-role-grid select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+#view-notify :is(.notify-llm-role-selected, .notify-llm-vision-result, #notify-llm-model-roles-help) {
+  overflow-wrap: anywhere;
+}
+
+#view-notify .notify-llm-vision-test {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--sp-3);
+  padding-top: var(--sp-3);
+  margin-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+
+#view-notify .notify-llm-vision-test > .control-group {
+  flex: 1 1 16rem;
+  min-width: 0;
+  margin: 0;
+}
+
+#view-notify .notify-llm-vision-test input {
+  width: 100%;
+  min-width: 0;
+}
+
+#view-notify .notify-llm-vision-result:not(:empty) {
+  padding: var(--sp-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  color: var(--text);
+  background: var(--surface-2);
 }
 
 #view-notify .notify-llm-provider-head {

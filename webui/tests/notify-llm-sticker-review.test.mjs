@@ -1,0 +1,177 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createStickerFixture } from '../mock/sticker-fixtures.mjs';
+if(!globalThis.document)globalThis.document={addEventListener(){}};
+const {bindStickerManager}=await import('../src/js/notify-llm-sticker-forms.js');
+const {renderStickerManager}=await import('../src/js/notify-llm-sticker-cards.js');
+const {STICKER_IDS,STICKER_PATH,normalizeStickerGallery,normalizeStickerReview,stickerReviewPath,stickerMeaningProblem}=await import('../src/js/notify-llm-sticker-view.js');
+const {llmView,llmPatch,llmPatchMatches,validateLlmPatch}=await import('../src/js/notify-llm-view.js');
+
+class Element {
+  constructor(tag='div') {this.tagName=tag.toUpperCase();this.children=[];this.listeners=new Map();this.dataset={};this.attributes={};this.id='';this.className='';this.value='';this.hidden=false;this.disabled=false;this.checked=false;this._text='';this.classList={toggle(){},add(){},remove(){}};}
+  set textContent(text){this._text=String(text??'');this.children=[];}
+  get textContent(){return this._text+this.children.map(child=>child.textContent).join('');}
+  append(...nodes){for(const node of nodes)if(node){node.parentElement=this;node.parentNode=this;this.children.push(node);}}
+  appendChild(node){this.append(node);return node;}
+  replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
+  setAttribute(key,value){this.attributes[key]=String(value);}
+  getAttribute(key){return this.attributes[key];}
+  addEventListener(key,fn){this.listeners.set(key,fn);}
+  dispatch(key){return this.listeners.get(key)?.({target:this,preventDefault(){},stopPropagation(){}});}
+  click(){return this.dispatch('click');}
+  focus(){}
+  scrollIntoView(){}
+  remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(child=>child!==this);}
+}
+function documentFixture(){
+  const map=new Map(),created=[];const root=new Element();
+  const doc={body:root,createElement(tag){const el=new Element(tag);created.push(el);return el;},getElementById:id=>map.get(id)||created.findLast(el=>el.id===id),querySelectorAll:selector=>selector==='[data-sticker-tab]'?tabs:[],addEventListener(){}};
+  const tabs=['library','review','market','rules'].map(tab=>{const el=new Element('button');el.dataset.stickerTab=tab;return el;});
+  for(const id of Object.values(STICKER_IDS)){const el=new Element();el.id=id;el.parentElement=new Element('label');map.set(id,el);}
+  root.querySelectorAll=()=>[...map.values(),...created].filter(el=>['INPUT','SELECT','TEXTAREA','BUTTON'].includes(el.tagName)||map.has(el.id));
+  map.set('notify-llm-stickers',root);
+  return {doc,tabs,els:Object.fromEntries(Object.entries(STICKER_IDS).map(([key,id])=>[key,map.get(id)]))};
+}
+const reply=(status,body)=>({ok:status<300,status,text:async()=>JSON.stringify(body)});
+const change=(el,value,event='input')=>{el.value=value;return el.dispatch(event);};
+async function harness(run,options={}){
+  const prior={document:globalThis.document,fetch:globalThis.fetch,window:globalThis.window};
+  const {doc,els,tabs}=documentFixture(),fixture=createStickerFixture(()=>1804300000),calls=[],notifications=[],confirmations=[];
+  const state={busy:false};let dirty=0;
+  const current={ready:true,collectImages:false,imageExtraHourly:6,providers:[],stickerGallery:normalizeStickerGallery(fixture.view())};
+  globalThis.document=doc;globalThis.window={confirm:text=>{confirmations.push(text);return options.confirm??true;}};
+  const request=request=>{const url=new URL(request.path,'http://localhost');return fixture.route(request.method,url.pathname,request.body,url.searchParams);};
+  globalThis.fetch=async(path,init={})=>{
+    const req={path:String(path),method:init.method||'GET',body:JSON.parse(init.body||'{}')};calls.push(req);
+    const override=await options.respond?.(req,{fixture,current,request});
+    const [status,body]=override||request(req);return reply(status,body);
+  };
+  let manager;const render=()=>renderStickerManager(doc,state,current,manager.handlers,state.busy);
+  manager=bindStickerManager({doc,state,getView:()=>current,render,setBusy:value=>{state.busy=value;},reload:async()=>{current.stickerGallery=normalizeStickerGallery(fixture.view());},onDirty:()=>dirty++,notify:(text,tone)=>notifications.push({text,tone})});
+  manager.wire();render();
+  try{await run({doc,els,tabs,fixture,current,state,manager,render,calls,notifications,confirmations,dirty:()=>dirty});}
+  finally{globalThis.document=prior.document;globalThis.fetch=prior.fetch;if(prior.window===undefined)delete globalThis.window;else globalThis.window=prior.window;}
+}
+const selectFirst=({els})=>els['review-grid'].children[0].click();
+
+test('collection defaults and explicit patch fields preserve old callers; budget range is enforced',()=>{
+  const view=llmView({config:{llm:{}}});assert.equal(view.collectImages,false);assert.equal(view.imageExtraHourly,6);
+  assert.equal(Object.hasOwn(llmPatch({}), 'collect_images'),false);
+  const patch=llmPatch({collectImages:true,imageExtraHourly:'12'});assert.equal(patch.collect_images,true);assert.equal(patch.image_extra_hourly,12);
+  assert.equal(llmPatchMatches(patch,{...patch}),true);assert.equal(llmPatchMatches(patch,{...patch,image_extra_hourly:6}),false);
+  for(const value of [0,31,1.5,''])assert.match(validateLlmPatch(llmPatch({imageExtraHourly:value}))[0],/1–30/);
+  assert.equal(stickerMeaningProblem('有效用途','self'),'');assert.match(stickerMeaningProblem('','other'),/用途/);
+  assert.equal(normalizeStickerReview({items:[]}),null);assert.equal(stickerReviewPath(2,'3'),`${STICKER_PATH}/review?page=2&local_id=3`);
+});
+test('opening review does not fetch; manual read has 24-row pages and group filtering',async()=>{
+  await harness(async env=>{
+    const {tabs,els,calls}=env;tabs[1].click();assert.equal(calls.length,0);
+    await els['review-refresh'].click();assert.equal(calls.length,1);assert.equal(els['review-grid'].children.length,24);assert.equal(els['review-page'].textContent,'1 / 2');
+    await els['review-next'].click();assert.equal(els['review-grid'].children.length,3);assert.equal(els['review-page'].textContent,'2 / 2');
+    await change(els['review-group'],'1','change');assert.equal(els['review-grid'].children.length,13);assert.equal(els['review-page'].textContent,'1 / 1');
+    assert.match(calls.at(-1).path,/page=1&local_id=1/);
+  });
+});
+test('approval sends exact review DTO and adopts readback without enabling/selecting target pack',async()=>{
+  await harness(async env=>{
+    const {els,current,fixture,calls,notifications}=env;
+    fixture.route('PUT',`${STICKER_PATH}/packs/reactions`,{name:'日常反应',enabled:false});
+    current.stickerGallery=normalizeStickerGallery(fixture.view());env.render();
+    await els['review-refresh'].click();selectFirst(env);
+    assert.match(els['review-context'].textContent,/图中文字.*我先睡了.*来源文字.*今晚又熬夜/);
+    await change(els['review-pack'],'reactions','change');change(els['review-name'],'已审困猫');change(els['review-tags'],'熬夜,自嘲');change(els['review-usage'],'本群熬夜自嘲');change(els['review-perspective'],'self','change');
+    const rules=structuredClone(current.stickerGallery.rules);await els['review-approve'].click();
+    const write=calls.find(call=>call.method==='PUT');assert.deepEqual(Object.keys(write.body).sort(),['action','category','expected_revision','name','pack_id','perspective','tags','usage']);
+    assert.equal(write.body.pack_id,'reactions');assert.equal(write.body.expected_revision,2);
+    const item=current.stickerGallery.items.find(item=>item.name==='已审困猫');assert.equal(item.understanding.local_id,1);assert.equal(item.understanding.usage,'本群熬夜自嘲');
+    assert.equal(current.stickerGallery.packs.find(pack=>pack.id==='reactions').enabled,false);assert.deepEqual(current.stickerGallery.rules,rules);
+    assert.equal(els['review-editor'].hidden,true);assert.match(els['review-result'].textContent,/是否参与回复仍由使用规则决定/);assert.equal(notifications.length,1);
+  });
+});
+test('400 retains fields/filter and safe error; no successful notification',async()=>{
+  await harness(async env=>{
+    const {els,state,notifications}=env;await change(els['review-group'],'1','change');selectFirst(env);change(els['review-usage'],'保留这段用途');
+    await els['review-approve'].click();assert.equal(state.stickersUI.review.group,'1');assert.equal(els['review-usage'].value,'保留这段用途');assert.match(els['review-error'].textContent,/审核内容/);assert.equal(els['review-error'].textContent.includes('secret'),false);assert.equal(notifications.length,0);
+    assert.equal(els['review-approve'].disabled,false);
+  },{respond:req=>req.method==='PUT'?[400,{success:false,message:'secret upstream detail',data:{code:'invalid_field'}}]:null});
+});
+test('409 requires a successful manual refresh before retry, retains draft and filter',async()=>{
+  await harness(async env=>{
+    const {els,fixture,state,calls}=env;await change(els['review-group'],'1','change');selectFirst(env);change(els['review-name'],'草稿名称');change(els['review-usage'],'草稿用途');
+    fixture.route('PUT',`${STICKER_PATH}/tags`,{id:fixture.view().items[0].id,tags:['变化']});
+    await els['review-approve'].click();assert.equal(els['review-approve'].disabled,true);assert.equal(state.stickersUI.review.stale,true);assert.equal(els['review-name'].value,'草稿名称');
+    selectFirst(env);assert.equal(els['review-approve'].disabled,true,'reselect cannot bypass refresh');
+    const writes=calls.filter(call=>call.method==='PUT').length;await els['review-approve'].click();assert.equal(calls.filter(call=>call.method==='PUT').length,writes);
+    await els['review-refresh'].click();assert.equal(els['review-group'].value,'1');assert.equal(els['review-name'].value,'草稿名称');assert.equal(els['review-usage'].value,'草稿用途');assert.equal(els['review-approve'].disabled,false);
+    await els['review-approve'].click();assert.equal(calls.filter(call=>call.method==='PUT').at(-1).body.expected_revision,2);assert.match(els['review-result'].textContent,/已收录/);
+  });
+});
+test('invalid success envelope is not approval success; draft stays and actions require readback',async()=>{
+  await harness(async env=>{
+    const {els,notifications}=env;await els['review-refresh'].click();selectFirst(env);await els['review-approve'].click();
+    assert.equal(els['review-editor'].hidden,false);assert.equal(els['review-approve'].disabled,true);assert.equal(notifications.length,0);assert.equal(els['review-result'].textContent,'');
+  },{respond:req=>req.method==='PUT'?[200,{success:true,data:{}}]:null});
+});
+test('unbound groups cannot approve but can discard; filter preserved and empty state shown',async()=>{
+  await harness(async env=>{
+    const {els,calls}=env;await change(els['review-group'],'3','change');selectFirst(env);assert.equal(els['review-approve'].disabled,true);assert.equal(els['review-discard'].disabled,false);
+    assert.match(els['review-context'].textContent,/已解绑/);await els['review-discard'].click();
+    assert.deepEqual(calls.find(call=>call.method==='DELETE').body,{expected_revision:1});assert.equal(els['review-group'].value,'3');assert.equal(els['review-grid'].children.length,0);assert.equal(els['review-empty'].hidden,false);
+  });
+});
+test('read errors keep prior records and drafts, show safe error and disable mutations',async()=>{
+  let reads=0;
+  await harness(async env=>{
+    const {els}=env;await els['review-refresh'].click();selectFirst(env);change(els['review-usage'],'不可丢失');await els['review-refresh'].click();
+    assert.equal(els['review-grid'].children.length,24);assert.equal(els['review-usage'].value,'不可丢失');assert.equal(els['review-approve'].disabled,true);assert.match(els['review-error'].textContent,/图库暂时无法读取/);
+  },{respond:req=>req.method==='GET'&&++reads===2?[500,{success:false,message:'sensitive',data:{code:'gallery_corrupt'}}]:null});
+});
+test('busy disables repeat requests and re-enables controls after response',async()=>{
+  let release;let announce;const started=new Promise(resolve=>announce=resolve);
+  await harness(async env=>{
+    const {els,calls}=env;await els['review-refresh'].click();selectFirst(env);
+    const pending=els['review-approve'].click();await started;assert.equal(els['review-approve'].disabled,true);assert.equal(els['review-name'].disabled,true);
+    await els['review-approve'].click();assert.equal(calls.filter(call=>call.method==='PUT').length,1);release();await pending;assert.equal(els['review-refresh'].disabled,false);
+  },{respond:(req,{request})=>req.method==='PUT'?new Promise(resolve=>{release=()=>resolve(request(req));announce();}):null});
+});
+test('learned meaning editor saves only usage/perspective with library revision; scope remains fixed',async()=>{
+  await harness(async env=>{
+    const {els,current,manager,calls}=env;await els['review-refresh'].click();selectFirst(env);await els['review-approve'].click();
+    const item=current.stickerGallery.items.find(item=>item.understanding);manager.handlers.stickerMeaningEdit(item);change(els['meaning-usage'],'新的提醒含义');change(els['meaning-perspective'],'other','change');await els['meaning-save'].click();
+    const write=calls.at(-1);assert.match(write.path,/\/items\/.*\/meaning$/);assert.deepEqual(write.body,{expected_revision:2,usage:'新的提醒含义',perspective:'other'});
+    assert.equal(current.stickerGallery.items.find(row=>row.id===item.id).understanding.local_id,1);assert.match(els['meaning-result'].textContent,/已保存/);
+  });
+});
+test('meaning 409 keeps edits, refresh then manual retry uses latest revision',async()=>{
+  await harness(async env=>{
+    const {els,current,manager,fixture,calls}=env;await els['review-refresh'].click();selectFirst(env);await els['review-approve'].click();const item=current.stickerGallery.items.find(row=>row.understanding);manager.handlers.stickerMeaningEdit(item);
+    change(els['meaning-usage'],'保留含义草稿');fixture.route('PUT',`${STICKER_PATH}/tags`,{id:item.id,tags:['新']});await els['meaning-save'].click();
+    assert.equal(els['meaning-save'].disabled,true);assert.equal(els['meaning-usage'].value,'保留含义草稿');manager.handlers.stickerMeaningEdit(item);assert.equal(els['meaning-save'].disabled,true);
+    await els['meaning-refresh'].click();assert.equal(els['meaning-usage'].value,'保留含义草稿');assert.equal(els['meaning-save'].disabled,false);await els['meaning-save'].click();assert.equal(calls.at(-1).body.expected_revision,3);
+  });
+});
+test('authoritative sanitized meaning readback is accepted and shown instead of a false failed save',async()=>{
+  await harness(async env=>{
+    const {els,current,manager}=env;await els['review-refresh'].click();selectFirst(env);change(els['review-usage'],'第一行\n第二行');await els['review-approve'].click();
+    assert.match(els['review-result'].textContent,/已收录/);
+    const item=current.stickerGallery.items.find(row=>row.understanding);assert.equal(item.understanding.usage,'第一行 第二行');
+    manager.handlers.stickerMeaningEdit(item);change(els['meaning-usage'],'提醒\n休息');await els['meaning-save'].click();
+    assert.equal(els['meaning-usage'].value,'提醒 休息');assert.match(els['meaning-result'].textContent,/已保存/);
+  },{respond:(req,{request})=>req.method==='PUT'&&Object.hasOwn(req.body,'usage')?request({...req,body:{...req.body,usage:req.body.usage.replace(/\s+/g,' ')}}):null});
+});
+test('export shows scoped skip count and asks before downloading; cancellation has no request',async()=>{
+  await harness(async env=>{
+    const {els,calls}=env;await els['review-refresh'].click();selectFirst(env);await els['review-approve'].click();
+    assert.match(els['export-note'].textContent,/跳过 1 张/);const count=calls.length;await els['pack-export'].click();assert.equal(calls.length,count);assert.match(env.confirmations.at(-1),/跳过 1 张/);
+  },{confirm:false});
+});
+test('collection uses settings draft and runtime counter updates repaint only status, not review inputs',async()=>{
+  await harness(async env=>{
+    const {els,manager,current,calls,dirty}=env;assert.deepEqual(manager.settings(),{enabled:false,budget:6});
+    els['collect-enabled'].checked=true;els['collect-enabled'].dispatch('change');change(els['collect-budget'],'12');assert.equal(dirty(),2);assert.equal(calls.length,0);assert.deepEqual(manager.settings(),{enabled:true,budget:'12'});assert.match(els['collect-state'].textContent,/尚无可用/);
+    current.collectImages=true;current.imageExtraHourly=12;current.visionProvider='p2';current.visionModel='m';current.providers=[{id:'p2',base_url:'https://example.com',set:true,models:[{id:'m',vision:true}]}];manager.settingsSaved();env.render();
+    await els['review-refresh'].click();selectFirst(env);change(els['review-usage'],'保留焦点文字');const before=els['review-context'].children[0];const count=calls.length;
+    manager.status({extra_used:12,extra_limit:12,extra_remaining:0});assert.match(els['collect-state'].textContent,/额度已用完/);assert.equal(els['review-usage'].value,'保留焦点文字');assert.equal(els['review-context'].children[0],before);assert.equal(calls.length,count);
+    manager.status(null);assert.match(els['collect-state'].textContent,/每小时最多 12 次/);
+  });
+});

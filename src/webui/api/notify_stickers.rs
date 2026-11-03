@@ -1,12 +1,12 @@
 //! Authenticated pack management; image/archive work is kept off Tokio workers.
 use super::notify::{forbidden_origin, mutation_allowed, reply};
 use crate::{
-    notify::stickers::{self, Error, Library, Rules, Source},
+    notify::stickers::{self, understand, Error, Library, Rules, Source},
     storage::Store,
     webui::listen::{AuthGeneration, AuthState},
 };
 use axum::{
-    extract::Path,
+    extract::{rejection::JsonRejection, Path, Query},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Extension, Json,
@@ -16,16 +16,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) fn item_json(item: &stickers::Item) -> Value {
-    json!({"id":item.id,"pack_id":item.pack_id,"category":item.category,"name":item.name,"file":item.file,"bytes":item.bytes,"at":item.at,"tags":item.tags})
+    json!({"id":item.id,"pack_id":item.pack_id,"category":item.category,"name":item.name,"file":item.file,"bytes":item.bytes,"at":item.at,"tags":item.tags,"understanding":item.understanding})
 }
 fn library_json(lib: Library) -> Value {
     let packs=lib.packs.iter().map(|pack| {
         let m=&pack.manifest;
         let preview=pack.preview_file().map(str::to_string)
             .or_else(||lib.items.iter().find(|item|item.pack_id==m.id).map(|item|item.file.clone()));
-        json!({"id":m.id,"name":m.name,"version":m.version,"description":m.description,"author":m.author,"maintainer":pack.maintainer,"license":m.license,"source":m.source,"tags":m.tags,"categories":m.categories,"enabled":pack.enabled,"at":pack.at,"preview":preview,"count":lib.items.iter().filter(|item|item.pack_id==m.id).count()})
+        json!({"id":m.id,"name":m.name,"version":m.version,"description":m.description,"author":m.author,"maintainer":pack.maintainer,"license":m.license,"source":m.source,"tags":m.tags,"categories":m.categories,"enabled":pack.enabled,"at":pack.at,"preview":preview,"count":lib.items.iter().filter(|item|item.pack_id==m.id).count(),"export_skipped":lib.items.iter().filter(|item|item.pack_id==m.id && item.understanding.is_some()).count()})
     }).collect::<Vec<_>>();
-    json!({"items":lib.items.iter().map(item_json).collect::<Vec<_>>(),"packs":packs,"rules":lib.rules,
+    json!({"revision":lib.revision,"items":lib.items.iter().map(item_json).collect::<Vec<_>>(),"packs":packs,"rules":lib.rules,
         "limits":{"file_bytes":stickers::MAX_FILE_BYTES,"files":stickers::MAX_FILES,"total_bytes":stickers::MAX_TOTAL_BYTES,"archive_bytes":stickers::MAX_ARCHIVE_BYTES}})
 }
 fn view_result(store: &Store) -> Result<Value, Error> {
@@ -49,7 +49,7 @@ pub(crate) fn view(store: &Store) -> Value {
 pub(crate) fn error_reply(error: Error) -> Response {
     let status = match &error {
         Error::Io(_) | Error::Corrupt => StatusCode::INTERNAL_SERVER_ERROR,
-        Error::Conflict => StatusCode::CONFLICT,
+        Error::Conflict | Error::RevisionConflict => StatusCode::CONFLICT,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Network(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::BAD_REQUEST,
@@ -70,6 +70,13 @@ async fn blocking(edit: impl FnOnce(&Store) -> Result<Value, Error> + Send + 'st
         Ok(store) => store,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "图库暂不可用"),
     };
+    blocking_on(store, edit).await
+}
+
+async fn blocking_on(
+    store: Arc<Store>,
+    edit: impl FnOnce(&Store) -> Result<Value, Error> + Send + 'static,
+) -> Response {
     match tokio::task::spawn_blocking(move || edit(&store)).await {
         Ok(Ok(data)) => reply(StatusCode::OK, Some(data), ""),
         Ok(Err(error)) => error_reply(error),
@@ -79,6 +86,193 @@ async fn blocking(edit: impl FnOnce(&Store) -> Result<Value, Error> + Send + 'st
 
 pub(crate) async fn list() -> Response {
     blocking(view_result).await
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct ReviewQuery {
+    page: Option<usize>,
+    local_id: Option<u32>,
+}
+
+fn review_view(store: &Store, query: ReviewQuery) -> Result<Value, Error> {
+    let mut lib = stickers::library(store)?;
+    // Reading the panel must not rewrite the library. The next mutation removes
+    // expired assets, but they disappear from review immediately at expiry.
+    lib.pending
+        .retain(|row| row.expires_at > crate::storage::now());
+    let settings = crate::notify::store::load_settings(store).map_err(Error::Io)?;
+    let groups = settings
+        .groups
+        .groups
+        .iter()
+        .map(|entry| json!({"local_id":entry.local_id,"label":entry.display()}))
+        .collect::<Vec<_>>();
+    let mut group_counts = std::collections::BTreeMap::<u32, usize>::new();
+    for row in &lib.pending {
+        *group_counts.entry(row.local_id).or_default() += 1;
+    }
+    let counts = json!({"total":lib.pending.len(),"bytes":understand::pending_bytes(&lib.pending),"groups":group_counts});
+    let mut filtered = lib
+        .pending
+        .iter()
+        .filter(|row| query.local_id.is_none_or(|id| id == row.local_id))
+        .collect::<Vec<_>>();
+    filtered.sort_by(|left, right| {
+        left.first_seen_at
+            .cmp(&right.first_seen_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let total = filtered.len();
+    let pages = total.div_ceil(understand::REVIEW_PAGE_SIZE).max(1);
+    let page = query.page.unwrap_or(1).clamp(1, pages);
+    let items = filtered.into_iter().skip((page - 1) * understand::REVIEW_PAGE_SIZE)
+        .take(understand::REVIEW_PAGE_SIZE).map(|row| {
+            let group = settings.groups.groups.iter().find(|entry| entry.local_id == row.local_id);
+            json!({"id":row.id,"local_id":row.local_id,
+                "group_label":group.map(|entry| entry.display()).unwrap_or_else(|| format!("群 #{}（已解绑）", row.local_id)),
+                "group_bound":group.is_some_and(|entry| entry.present && !entry.openid.is_empty()),"file":row.file(),"bytes":row.bytes(),
+                "first_seen_at":row.first_seen_at,"expires_at":row.expires_at,"facts":row.facts,
+                "source":row.source,"suggested_name":row.suggested_name})
+        }).collect::<Vec<_>>();
+    Ok(
+        json!({"revision":lib.revision,"items":items,"page":page,"pages":pages,"total":total,
+        "groups":groups,"counts":counts,"limits":{"pending":understand::MAX_PENDING,
+        "per_group":understand::MAX_PENDING_PER_GROUP,"bytes":understand::MAX_PENDING_BYTES,
+        "ttl_secs":understand::PENDING_TTL,"page_size":understand::REVIEW_PAGE_SIZE}}),
+    )
+}
+
+pub(crate) async fn review(
+    Extension(auth): Extension<Arc<AuthState>>,
+    Query(query): Query<ReviewQuery>,
+) -> Response {
+    blocking_on(
+        Arc::clone(auth.runtime().membership.store()),
+        move |store| review_view(store, query),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum ReviewDecision {
+    Approve(understand::Approval),
+}
+
+fn review_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Error> {
+    body.map(|Json(body)| body)
+        .map_err(|_| Error::Invalid("审核参数不完整或格式不正确，请检查后重试".into()))
+}
+
+fn review_result(store: &Store) -> Result<Value, Error> {
+    Ok(json!({"gallery":view_result(store)?,"review":review_view(store, ReviewQuery::default())?}))
+}
+
+pub(crate) async fn approve_review(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<ReviewDecision>, JsonRejection>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let ReviewDecision::Approve(approval) = match review_body(body) {
+        Ok(body) => body,
+        Err(error) => return error_reply(error),
+    };
+    blocking_on(
+        Arc::clone(auth.runtime().membership.store()),
+        move |store| {
+            let lib = stickers::library(store)?;
+            if lib.revision != approval.expected_revision {
+                return Err(Error::RevisionConflict);
+            }
+            let row = lib
+                .pending
+                .iter()
+                .find(|row| row.id == id)
+                .ok_or(Error::NotFound)?;
+            let settings = crate::notify::store::load_settings(store).map_err(Error::Io)?;
+            if !settings.groups.groups.iter().any(|group| {
+                group.local_id == row.local_id && group.present && !group.openid.is_empty()
+            }) {
+                return Err(Error::Invalid("这个助手群已解绑，请丢弃待审图片".into()));
+            }
+            understand::approve(store, &id, approval)?;
+            review_result(store)
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewRevision {
+    expected_revision: u64,
+}
+
+pub(crate) async fn reject_review(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<ReviewRevision>, JsonRejection>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let body = match review_body(body) {
+        Ok(body) => body,
+        Err(error) => return error_reply(error),
+    };
+    blocking_on(
+        Arc::clone(auth.runtime().membership.store()),
+        move |store| {
+            understand::reject(store, &id, body.expected_revision)?;
+            review_result(store)
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MeaningUpdate {
+    expected_revision: u64,
+    usage: String,
+    perspective: understand::Perspective,
+}
+
+pub(crate) async fn edit_meaning(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<MeaningUpdate>, JsonRejection>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let body = match review_body(body) {
+        Ok(body) => body,
+        Err(error) => return error_reply(error),
+    };
+    blocking_on(
+        Arc::clone(auth.runtime().membership.store()),
+        move |store| {
+            understand::edit_meaning(
+                store,
+                &id,
+                body.expected_revision,
+                &body.usage,
+                body.perspective,
+            )?;
+            view_result(store)
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -341,5 +535,266 @@ pub(crate) async fn export(Path(id): Path<String>) -> Response {
             .into_response(),
         Ok(Err(error)) => error_reply(error),
         Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "图库导出未完成"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notify::{groups, test_support::TestStore};
+    use axum::{body::Body, http::Request, Router};
+    use std::io::Cursor;
+    use tower::ServiceExt;
+
+    struct Panel {
+        store: TestStore,
+        app: Router,
+    }
+    impl Panel {
+        fn new(password: Option<&str>) -> Self {
+            crate::install_crypto_provider();
+            let store = TestStore::new("sticker-understanding-api");
+            let auth = AuthState::open(Arc::clone(&store.1), password.map(str::to_string)).unwrap();
+            let app = crate::webui::server::build_app(crate::AppState::new(), auth);
+            Self { store, app }
+        }
+
+        async fn request(&self, method: &str, path: &str, body: Value, origin: &str) -> Response {
+            self.app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::HOST, "127.0.0.1:3150")
+                        .header(header::ORIGIN, origin)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn ask(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+            let response = self
+                .request(method, path, body, "http://127.0.0.1:3150")
+                .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        fn queue(&self, group: u32, color: u8) -> String {
+            let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([color, 0, 0, 255]));
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let result = understand::capture_pending(&self.store.1, true, understand::CaptureInput {
+                local_id: group,
+                facts: understand::ImageFacts { visible_text: "我先睡了".into(), visual: "困倦的小猫".into(), suggested_usage: "表示困倦".into(), perspective: understand::Perspective::SelfTarget },
+                source: understand::ImageSource { kind: understand::SourceKind::Quote, text: "<@!synthetic-member-id> 熬夜 https://example.invalid/img?rkey=synthetic-private".into() },
+            }, &bytes.into_inner(), crate::storage::now()).unwrap();
+            let understand::CaptureOutcome::Queued(id) = result else {
+                panic!("{result:?}");
+            };
+            id
+        }
+
+        fn approval(&self) -> Value {
+            json!({"action":"approve","expected_revision":stickers::library(&self.store.1).unwrap().revision,
+                "pack_id":"local","category":"legacy","name":"困猫","tags":["熬夜"],
+                "usage":"本群熬夜自嘲","perspective":"self"})
+        }
+    }
+
+    #[tokio::test]
+    async fn review_routes_use_auth_and_origin_before_any_storage_mutation() {
+        let protected = Panel::new(Some("fixture-password"));
+        let response = protected
+            .request(
+                "GET",
+                "/api/notify/llm/stickers/review",
+                Value::Null,
+                "http://127.0.0.1:3150",
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let panel = Panel::new(None);
+        let id = panel.queue(1, 1);
+        let revision = stickers::library(&panel.store.1).unwrap().revision;
+        for method in ["PUT", "DELETE"] {
+            let body = if method == "PUT" {
+                panel.approval()
+            } else {
+                json!({"expected_revision":revision})
+            };
+            let response = panel
+                .request(
+                    method,
+                    &format!("/api/notify/llm/stickers/review/{id}"),
+                    body,
+                    "https://another.invalid",
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            stickers::library(&panel.store.1).unwrap().revision,
+            revision
+        );
+        assert_eq!(stickers::library(&panel.store.1).unwrap().pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_pages_safe_local_context_and_hides_expired_rows_without_rewriting() {
+        let panel = Panel::new(None);
+        let group1 = groups::discovered(&panel.store.1, "synthetic-group-secret", 1, "fixture")
+            .unwrap()
+            .local_id
+            .unwrap();
+        groups::set_auto_name(&panel.store.1, group1, "夜猫群", "fixture", 2).unwrap();
+        for color in 0..16 {
+            panel.queue(group1, color);
+        }
+        for color in 0..10 {
+            panel.queue(group1 + 1, color);
+        }
+        let (status, first) = panel
+            .ask("GET", "/api/notify/llm/stickers/review", Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["data"]["items"].as_array().unwrap().len(), 24);
+        assert_eq!(first["data"]["total"], 26);
+        assert_eq!(first["data"]["limits"]["page_size"], 24);
+        let (_, second) = panel
+            .ask("GET", "/api/notify/llm/stickers/review?page=2", Value::Null)
+            .await;
+        assert_eq!(second["data"]["items"].as_array().unwrap().len(), 2);
+        let (_, filtered) = panel
+            .ask(
+                "GET",
+                &format!("/api/notify/llm/stickers/review?local_id={group1}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(filtered["data"]["total"], 16);
+        assert_eq!(filtered["data"]["items"][0]["group_label"], "夜猫群");
+        assert_eq!(filtered["data"]["items"][0]["group_bound"], true);
+        let text = filtered.to_string();
+        for private in [
+            "synthetic-group-secret",
+            "synthetic-member-id",
+            "synthetic-private",
+            "openid",
+            "sha256",
+            "rkey",
+        ] {
+            assert!(!text.contains(private));
+        }
+        let file = filtered["data"]["items"][0]["file"].as_str().unwrap();
+        assert!(stickers::read(&panel.store.1, file).is_some());
+        let mut lib = stickers::library(&panel.store.1).unwrap();
+        lib.pending[0].first_seen_at = crate::storage::now() - understand::PENDING_TTL - 1;
+        lib.pending[0].expires_at = lib.pending[0].first_seen_at + understand::PENDING_TTL;
+        let original = serde_json::to_vec(&lib).unwrap();
+        let path = panel.store.1.data_dir().join("stickers.json");
+        std::fs::write(&path, &original).unwrap();
+        let (_, after) = panel
+            .ask("GET", "/api/notify/llm/stickers/review", Value::Null)
+            .await;
+        assert_eq!(after["data"]["total"], 25);
+        assert_eq!(after["data"]["counts"]["total"], 25);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn review_approval_conflict_edit_and_reject_preserve_scope_and_pack_rules() {
+        let panel = Panel::new(None);
+        let group = groups::discovered(&panel.store.1, "fixture-bound-group", 1, "fixture")
+            .unwrap()
+            .local_id
+            .unwrap();
+        let id = panel.queue(group, 8);
+        let path = format!("/api/notify/llm/stickers/review/{id}");
+        let mut stale = panel.approval();
+        stale["expected_revision"] = json!(0);
+        let (status, data) = panel.ask("PUT", &path, stale).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(data["data"]["code"], "revision_conflict");
+        assert_eq!(stickers::library(&panel.store.1).unwrap().pending.len(), 1);
+        let (status, data) = panel.ask("PUT", &path, panel.approval()).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        assert_eq!(data["data"]["gallery"]["packs"][0]["export_skipped"], 1);
+        assert_eq!(data["data"]["review"]["total"], 0);
+        let lib = stickers::library(&panel.store.1).unwrap();
+        assert_eq!(lib.rules, Rules::default());
+        let learned = &lib.items[0];
+        assert_eq!(learned.understanding.as_ref().unwrap().local_id, group);
+        let edit_path = format!("/api/notify/llm/stickers/items/{}/meaning", learned.id);
+        let body =
+            json!({"expected_revision":lib.revision,"usage":"熬夜提醒","perspective":"other"});
+        let mut wrong_scope = body.clone();
+        wrong_scope["local_id"] = json!(group + 1);
+        let (status, rejected) = panel.ask("PUT", &edit_path, wrong_scope).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected["data"]["code"], "invalid_pack");
+        assert_eq!(
+            stickers::library(&panel.store.1).unwrap().revision,
+            lib.revision
+        );
+        let (status, edited) = panel.ask("PUT", &edit_path, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            edited["data"]["items"][0]["understanding"]["local_id"],
+            group
+        );
+        assert_eq!(
+            edited["data"]["items"][0]["understanding"]["perspective"],
+            "other"
+        );
+        let (status, _) = panel.ask("PUT", &edit_path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let doomed = panel.queue(group, 10);
+        let rev = stickers::library(&panel.store.1).unwrap().revision;
+        let (status, _) = panel
+            .ask(
+                "DELETE",
+                &format!("/api/notify/llm/stickers/review/{doomed}"),
+                json!({"expected_revision":rev}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(stickers::library(&panel.store.1)
+            .unwrap()
+            .pending
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_refuses_a_group_that_left_and_reject_remains_available() {
+        let panel = Panel::new(None);
+        let group = groups::discovered(&panel.store.1, "fixture-leaving-group", 1, "fixture")
+            .unwrap()
+            .local_id
+            .unwrap();
+        let id = panel.queue(group, 5);
+        groups::left(&panel.store.1, "fixture-leaving-group", 2, "fixture").unwrap();
+        let before = stickers::library(&panel.store.1).unwrap().revision;
+        let path = format!("/api/notify/llm/stickers/review/{id}");
+        let (status, _) = panel.ask("PUT", &path, panel.approval()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let after = stickers::library(&panel.store.1).unwrap();
+        assert_eq!(after.revision, before);
+        assert!(after.items.is_empty());
+        let (_, review) = panel
+            .ask("GET", "/api/notify/llm/stickers/review", Value::Null)
+            .await;
+        assert_eq!(review["data"]["items"][0]["group_bound"], false);
+        let (status, _) = panel
+            .ask("DELETE", &path, json!({"expected_revision":before}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

@@ -1,14 +1,8 @@
 //! One assistant-written line for a go-live notice.
 //!
-//! This is the only place the assistant speaks without being asked, so the
-//! budget is one call, no history, no search, and a hard length cap: the notice
-//! still has to arrive inside QQ's five-minute passive window, next to the
-//! cover fetch and the send itself.
-//!
-//! No search on purpose. A search turn spends a second relay call and most of
-//! the clock, and the caption only needs a sentence about a streamer the
-//! notice already names. The prompt says what the notice knows; asking the
-//! model to look the streamer up made a slow relay into no caption at all.
+//! No conversation history is mounted. Optional cover description and one
+//! enabled search share the caption's deadline with the reply. The hard
+//! length cap keeps the result a line next to the notice.
 //!
 //! The line is produced once per notice and then travels unchanged to the
 //! admin's private chat and to every group. One notice that said different
@@ -18,9 +12,9 @@
 //! from the outside, "the switch is off", "the relay was too slow" and "the
 //! reply was unusable" all look the same unless the attempt says so.
 
-use super::complete::{self, Fail, Route};
+use super::complete::{self, Fail};
 use super::search::Search;
-use super::{prompt, Message};
+use super::{prompt, visual, Message, ReplyPlan};
 
 /// Long enough for a joke or a fact, short enough to stay a caption.
 pub(crate) const MAX_CHARS: usize = 120;
@@ -97,41 +91,46 @@ pub(crate) struct Brief<'a> {
 /// The line to append, or why there is none. Never fatal: a notice without a
 /// comment is still a notice, and the caller logs the reason and sends it.
 ///
-/// There is no inner deadline here. One budget wraps the whole attempt at the
-/// call site, and the relay call inside carries its own transport timeout
-/// ([`complete::REQUEST_TIMEOUT`]); a second, smaller cap only ever cut off a
-/// relay that was about to answer.
+/// The caller's absolute deadline covers enrichment, images and all relay
+/// calls. It is never restarted for the next model/tool hop.
 pub(crate) async fn live(
     http: &reqwest::Client,
     card: &str,
-    routes: &[Route],
+    plan: &ReplyPlan,
     search: Option<&Search>,
     brief: &Brief<'_>,
     knowledge: &[String],
+    deadline: tokio::time::Instant,
 ) -> Result<String, Miss> {
-    if routes.is_empty() || brief.name.trim().is_empty() {
+    if plan.reply.is_empty() || brief.name.trim().is_empty() {
         return Err(Miss::NoRoute);
     }
-    let picture = match brief.cover {
-        Some(url) => complete::fetch_image(http, url).await,
-        None => None,
-    };
-    let question = Message::user(ask(brief, picture.is_some()));
-    let messages = vec![
-        Message::system(prompt::caption(card, search.is_some(), knowledge)),
-        match picture {
-            Some(image) => question.with_image(image),
-            None => question,
-        },
-    ];
+    let picture = visual::prepare(http, plan, brief.cover, deadline).await;
+    let question = Message::user(ask(brief, picture.image().is_some()));
+    let mut messages = vec![Message::system(prompt::caption(
+        card,
+        search.is_some(),
+        knowledge,
+    ))];
+    if let Some(description) = picture.description() {
+        messages.push(Message::system(prompt::image_reference(description)));
+    }
+    messages.push(match picture.into_image() {
+        Some(image) => question.with_image(image),
+        None => question,
+    });
     // Search is off the table unless the panel turned it on: the model may ask
     // for one lookup when it does not know the channel, and the relay answers
     // inside the same deadline. Caption path never mounts kb_search.
     let turn_tools =
         search.map(|s| super::tools::TurnTools::web_only(std::sync::Arc::new(s.clone())));
-    let reply = complete::chat(http, routes, &messages, turn_tools.as_ref())
-        .await
-        .map_err(Miss::Relay)?;
+    let reply = tokio::time::timeout_at(
+        deadline,
+        complete::chat(http, &plan.reply, &messages, turn_tools.as_ref()),
+    )
+    .await
+    .map_err(|_| Miss::Late)?
+    .map_err(Miss::Relay)?;
     clean(&reply).ok_or(Miss::Unusable)
 }
 

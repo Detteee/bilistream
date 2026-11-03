@@ -1,9 +1,9 @@
 //! The group assistant: one passive text reply per @, through the operator's
 //! own relay.
 //!
-//! Everything here is best effort and off by default. A reply costs at most two
-//! relay calls and never touches the worker tick, the relay loop, or the
-//! heartbeat; a slow or dead relay only loses its own answer.
+//! Everything here is best effort and off by default. A reply uses at most two
+//! reply providers and one optional Image View request within one deadline.
+//! The worker tick, relay loop and heartbeat never wait on a slow model.
 //!
 //! Layer order (each may only depend on the ones above it):
 //!
@@ -21,6 +21,7 @@ pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod context;
 pub(crate) mod decide;
+pub(crate) mod image_state;
 pub(crate) mod knowledge;
 pub(crate) mod meme;
 pub(crate) mod memory;
@@ -32,6 +33,7 @@ pub(crate) mod prompt;
 pub(crate) mod room;
 pub(crate) mod search;
 pub(crate) mod tools;
+pub(crate) mod visual;
 
 use std::sync::{Arc, Mutex};
 
@@ -67,35 +69,79 @@ pub(crate) fn retain_ends(text: &str, cap: usize) -> String {
     format!("{head}\n…\n{tail}\n（部分内容未注入）")
 }
 
-/// Which relay to use for one reply, in order, or nothing at all.
-///
-/// A provider entry and its sealed credentials are paired by `id`: the panel
-/// edits them as one card, so a provider with no key is simply absent rather
-/// than half-configured. Records written before ids existed fall back to the
-/// index, which is the order they were written in. The selection is rebuilt per
-/// reply because `wants_vision` changes which model is the right one.
-pub(crate) fn plan_routes(
-    cfg: &LlmConfig,
-    providers: &[LlmProvider],
-    wants_vision: bool,
-) -> Vec<Route> {
-    let mut routes = Vec::new();
-    for (index, entry) in cfg.providers.iter().enumerate() {
-        let Some(secret) = secret_for(entry, providers, index) else {
-            continue;
+/// Independent reply and Image View roles, resolved together from one catalog.
+#[derive(Clone, Default)]
+pub(crate) struct ReplyPlan {
+    pub(crate) reply: Vec<Route>,
+    pub(crate) vision: Option<Route>,
+}
+
+pub(crate) fn plan_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> ReplyPlan {
+    let selected = cfg.selected();
+    let primary = selected.and_then(|(wanted, _)| {
+        cfg.providers
+            .iter()
+            .position(|entry| std::ptr::eq(entry, wanted))
+    });
+    let resolve = |index: usize, model: &crate::notify::config::LlmModel| {
+        let entry = &cfg.providers[index];
+        let secret = secret_for(entry, providers, index)?;
+        (secret.is_set() && crate::notify::config::llm_base_url_allowed(&secret.base_url))
+            .then(|| Route::new(entry, secret.clone(), model.clone()))
+    };
+    let vision_pick = cfg.vision_selected();
+    // A configured Image View pair keeps its role even if its capability/key
+    // disappears. Only an explicit reply pick may give the same pair both roles.
+    let same_pick = !cfg.model.trim().is_empty()
+        && cfg.model == cfg.vision_model
+        && selected.is_some_and(|(entry, model)| {
+            entry.id == cfg.vision_provider && model.id == cfg.vision_model
+        });
+    let allowed = |entry: &crate::notify::config::Provider,
+                   model: &crate::notify::config::LlmModel| {
+        same_pick
+            || cfg.vision_provider.is_empty()
+            || cfg.vision_model.is_empty()
+            || entry.id != cfg.vision_provider
+            || model.id != cfg.vision_model
+    };
+    let mut reply = Vec::new();
+    for index in primary
+        .into_iter()
+        .chain((0..cfg.providers.len()).filter(|index| Some(*index) != primary))
+    {
+        let entry = &cfg.providers[index];
+        let model = if Some(index) == primary {
+            selected
+                .map(|(_, model)| model)
+                .filter(|model| allowed(entry, model))
+                .or_else(|| entry.models.iter().find(|model| allowed(entry, model)))
+        } else {
+            // A stale exact pick is not a request to silently choose another
+            // model from that same card. Other providers remain ordinary fallback.
+            if !cfg.model_provider.is_empty() && entry.id == cfg.model_provider {
+                continue;
+            }
+            entry
+                .models
+                .iter()
+                .find(|m| m.id == cfg.model && allowed(entry, m))
+                .or_else(|| entry.models.iter().find(|m| allowed(entry, m)))
         };
-        if !secret.is_set() || !crate::notify::config::llm_base_url_allowed(&secret.base_url) {
-            continue;
+        if let Some(route) = model.and_then(|model| resolve(index, model)) {
+            reply.push(route);
         }
-        let Some(model) = pick_model(entry, &cfg.model, wants_vision) else {
-            continue;
-        };
-        routes.push(Route::new(entry, secret.clone(), model.clone()));
-        if routes.len() == complete::MAX_ROUTES {
+        if reply.len() == complete::MAX_ROUTES {
             break;
         }
     }
-    routes
+    let vision = vision_pick.and_then(|(entry, model)| {
+        cfg.providers
+            .iter()
+            .position(|p| std::ptr::eq(p, entry))
+            .and_then(|index| resolve(index, model))
+    });
+    ReplyPlan { reply, vision }
 }
 
 /// The sealed half of a provider entry: by `id` when both sides have one, by
@@ -118,27 +164,7 @@ pub(crate) fn secret_for<'a>(
 /// Whether the assistant could answer right now. One definition, so the panel
 /// and the worker cannot disagree about what "configured" means.
 pub(crate) fn ready(cfg: &LlmConfig, providers: &[LlmProvider]) -> bool {
-    cfg.enabled && !plan_routes(cfg, providers, false).is_empty()
-}
-
-/// The model this catalog should answer with: the operator's pick when it fits
-/// the turn, otherwise the first one that does. A picture outranks the pick,
-/// because a text-only model would reject the whole request.
-fn pick_model<'a>(
-    catalog: &'a crate::notify::config::Provider,
-    wanted: &str,
-    wants_vision: bool,
-) -> Option<&'a crate::notify::config::LlmModel> {
-    let picked = catalog.models.iter().find(|model| model.id == wanted);
-    if wants_vision {
-        if let Some(model) = picked.filter(|model| model.vision) {
-            return Some(model);
-        }
-        if let Some(model) = catalog.models.iter().find(|model| model.vision) {
-            return Some(model);
-        }
-    }
-    picked.or_else(|| catalog.models.first())
+    cfg.enabled && !plan_routes(cfg, providers).reply.is_empty()
 }
 
 #[cfg(test)]
@@ -218,7 +244,7 @@ mod tests {
             !ready(&cfg, &providers[..1]),
             "the first provider has no key"
         );
-        let routes = plan_routes(&cfg, &providers, false);
+        let routes = plan_routes(&cfg, &providers).reply;
         assert_eq!(ids(&routes), ["b"], "only the keyed provider answers");
     }
 
@@ -226,7 +252,7 @@ mod tests {
     fn a_provider_url_that_could_not_be_used_plans_no_route() {
         let cfg = config(vec![entry("p1", vec![model("a", false)])], "a");
         let plain = LlmProvider::new("p1", "http://relay.example.com", "k");
-        assert!(plan_routes(&cfg, &[plain], false).is_empty());
+        assert!(plan_routes(&cfg, &[plain]).reply.is_empty());
         assert!(!ready(&cfg, &[]), "no provider means nothing to call");
     }
 
@@ -236,12 +262,12 @@ mod tests {
         // second one's key would slide onto the first one's address.
         let cfg = config(vec![entry("p2", vec![model("b", false)])], "b");
         let providers = vec![secret("p2", "key-b")];
-        let routes = plan_routes(&cfg, &providers, false);
+        let routes = plan_routes(&cfg, &providers).reply;
         assert_eq!(ids(&routes), ["b"]);
 
         let wrong = vec![secret("p1", "key-a")];
         assert!(
-            plan_routes(&cfg, &wrong, false).is_empty(),
+            plan_routes(&cfg, &wrong).reply.is_empty(),
             "no key under this id and no room to fall back"
         );
     }
@@ -256,25 +282,25 @@ mod tests {
             "b",
         );
         let providers = vec![secret("p1", "k1"), secret("p2", "k2")];
-        assert_eq!(ids(&plan_routes(&cfg, &providers, false)), ["a", "b"]);
+        assert_eq!(ids(&plan_routes(&cfg, &providers).reply), ["b", "a"]);
     }
 
     #[test]
-    fn the_picture_outranks_the_operators_pick() {
+    fn a_picture_does_not_replace_the_operators_reply_pick() {
         let cfg = config(
             vec![entry("p1", vec![model("text", false), model("eyes", true)])],
             "text",
         );
         let providers = vec![secret("p1", "k")];
         assert_eq!(
-            ids(&plan_routes(&cfg, &providers, false)),
+            ids(&plan_routes(&cfg, &providers).reply),
             ["text"],
             "a text turn honours the pick"
         );
         assert_eq!(
-            ids(&plan_routes(&cfg, &providers, true)),
-            ["eyes"],
-            "a text-only model would reject the whole request"
+            ids(&plan_routes(&cfg, &providers).reply),
+            ["text"],
+            "Image View is a separate explicit selection"
         );
     }
 
@@ -282,7 +308,7 @@ mod tests {
     fn a_picture_with_no_vision_model_still_answers_in_text() {
         let cfg = config(vec![entry("p1", vec![model("text", false)])], "text");
         assert_eq!(
-            ids(&plan_routes(&cfg, &[secret("p1", "k")], true)),
+            ids(&plan_routes(&cfg, &[secret("p1", "k")]).reply),
             ["text"]
         );
     }
@@ -299,7 +325,7 @@ mod tests {
         );
         let providers = vec![secret("p1", "k1"), secret("p2", "k2"), secret("p3", "k3")];
         assert_eq!(
-            ids(&plan_routes(&cfg, &providers, false)),
+            ids(&plan_routes(&cfg, &providers).reply),
             ["a", "b"],
             "the third provider is capacity, not a retry budget"
         );
@@ -308,14 +334,100 @@ mod tests {
     #[test]
     fn a_stale_model_pick_falls_back_to_the_first_model() {
         let cfg = config(vec![entry("p1", vec![model("a", false)])], "gone");
-        assert_eq!(ids(&plan_routes(&cfg, &[secret("p1", "k")], false)), ["a"]);
+        assert_eq!(ids(&plan_routes(&cfg, &[secret("p1", "k")]).reply), ["a"]);
     }
 
     #[test]
     fn a_provider_with_no_models_plans_nothing() {
         let cfg = config(vec![entry("p1", Vec::new())], "");
-        assert!(plan_routes(&cfg, &[secret("p1", "k")], false).is_empty());
+        assert!(plan_routes(&cfg, &[secret("p1", "k")]).reply.is_empty());
         assert!(!ready(&cfg, &[secret("p1", "k")]));
+    }
+
+    #[test]
+    fn explicit_pairs_choose_the_card_before_any_text_fallback() {
+        let mut cfg = config(
+            vec![
+                entry("a", vec![model("same", false)]),
+                entry("b", vec![model("same", true)]),
+                entry("c", vec![model("other", false)]),
+            ],
+            "same",
+        );
+        cfg.model_provider = "b".into();
+        cfg.vision_provider = "b".into();
+        cfg.vision_model = "same".into();
+        let keys = [secret("a", "a"), secret("b", "b"), secret("c", "c")];
+        let plan = plan_routes(&cfg, &keys);
+        assert_eq!(
+            plan.reply
+                .iter()
+                .map(|r| r.provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        assert_eq!(plan.vision.unwrap().provider.id, "b");
+        cfg.model_provider = "a".into();
+        assert_eq!(
+            plan_routes(&cfg, &keys)
+                .reply
+                .iter()
+                .map(|r| r.provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+        // Removing vision capability does not turn the dedicated pair into
+        // an ordinary text fallback. Its saved identity still has that role.
+        cfg.providers[1].models[0].vision = false;
+        let plan = plan_routes(&cfg, &keys);
+        assert!(plan.vision.is_none());
+        assert_eq!(
+            plan.reply
+                .iter()
+                .map(|r| r.provider.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn dedicated_image_view_alone_does_not_make_auto_reply_ready() {
+        let mut cfg = config(vec![entry("eyes", vec![model("vision", true)])], "");
+        cfg.vision_provider = "eyes".into();
+        cfg.vision_model = "vision".into();
+        let keys = [secret("eyes", "key")];
+        assert!(!ready(&cfg, &keys));
+        assert!(plan_routes(&cfg, &keys).vision.is_some());
+        cfg.model = "stale-bare-model".into();
+        assert!(
+            !ready(&cfg, &keys),
+            "legacy fallback is not an explicit assignment of both roles"
+        );
+        cfg.providers[0].models.push(model("text", false));
+        assert_eq!(ids(&plan_routes(&cfg, &keys).reply), ["text"]);
+        cfg.model = "vision".into();
+        assert_eq!(ids(&plan_routes(&cfg, &keys).reply), ["vision"]);
+    }
+
+    #[test]
+    fn a_stale_exact_pair_does_not_rebind_within_its_card() {
+        let mut cfg = config(
+            vec![
+                entry("a", vec![model("other", false)]),
+                entry("b", vec![model("chosen", false)]),
+            ],
+            "chosen",
+        );
+        cfg.model_provider = "a".into();
+        assert!(cfg.selected().is_none());
+        let plan = plan_routes(&cfg, &[secret("a", "k"), secret("b", "k")]);
+        assert_eq!(plan.reply.len(), 1);
+        assert_eq!(
+            plan.reply[0].provider.id, "b",
+            "ordinary fallback may answer, but the selection stays a/chosen"
+        );
+        assert_eq!(cfg.model_provider, "a");
+        assert_eq!(cfg.model, "chosen");
     }
 }
 
@@ -377,8 +489,10 @@ pub(crate) struct Job {
     pub(crate) sender: group_send::Sender,
     /// The 25 s, no-redirect client. Separate from the QQ one on purpose.
     pub(crate) http: reqwest::Client,
-    /// At most two relays, in order. Empty means nothing could be tried.
-    pub(crate) routes: Vec<Route>,
+    pub(crate) plan: ReplyPlan,
+    /// One monotonic cutoff derived from the original inbound window, with
+    /// the worker's send allowance reserved. Image stages never renew it.
+    pub(crate) deadline: tokio::time::Instant,
     pub(crate) store: Arc<Store>,
     pub(crate) memory: Arc<Mutex<memory::Memory>>,
     /// Held until `run` returns; dropping it frees the slot even on a panic.
@@ -406,6 +520,9 @@ pub(crate) struct Job {
     /// QQ attachment URL. Fetched only when a vision model is planned, and
     /// never handed to the relay as a URL.
     pub(crate) image_url: Option<String>,
+    /// Group-only selected image and bounded fact/collection policy. Direct
+    /// chat and live covers keep the neutral E description path.
+    pub(crate) group_image: Option<visual::Group>,
     /// Operator switches, copied so a settings save mid-reply cannot change
     /// what this one reply is allowed to do.
     pub(crate) pins: Vec<String>,
@@ -560,140 +677,154 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
     let scope = job.lease.scope();
-    let image = match job.image_url.as_deref() {
-        Some(url) if job.routes.iter().any(|route| route.model.vision) => {
-            complete::fetch_image(&job.http, url).await
-        }
-        _ => None,
-    };
-
-    // A group's transcript already holds the exchange, our side included;
-    // replaying the answered-turn ring on top of it would tell the model the
-    // same conversation twice, under two different names. A private chat has
-    // no room, so its ring is the conversation.
-    let history = match scope {
-        memory::Scope::Group(_) => Vec::new(),
-        memory::Scope::Direct => replay(
-            memory::lock(&job.memory).turns_with(
-                scope,
-                job.now,
-                memory::RingBudgets::from_config(&job.memory_cfg),
-            ),
-            scope,
-        ),
-    };
-    let asked = context::Asked::new(
-        &job.user_text,
-        job.quote.as_ref(),
-        &job.transcript,
-        job.brief.as_ref(),
-    );
-    let recalled = recall(&job, &asked);
-    // Only the speaker's own profile, and only in the group it belongs to: the
-    // lookup is keyed by the salted hash of the openid, so "somebody else's
-    // dossier" is not a mistake this call can make.
-    let member = match job.speaker.as_deref() {
-        Some(openid) if job.members => memory::profile(&job.store, scope, openid),
-        _ => None,
-    };
-    let local_id = match job.scope {
-        memory::Scope::Group(id) => Some(id),
-        _ => None,
-    };
-    let knowledge = {
-        let static_hits = if job.sources.enabled {
-            memory::lock(&job.memory).knowledge(&job.store, &asked.focus())
-        } else {
-            Vec::new()
+    // One clock covers optional image preparation, context and all model/tool
+    // hops. Keep QQ sending outside it: the worker already reserved its cap.
+    let generated = tokio::time::timeout_at(job.deadline, async {
+        let image = match job.group_image.as_ref() {
+            Some(group) => {
+                visual::prepare_group(&job.http, &job.plan, group, &job.store, job.deadline).await
+            }
+            None => {
+                visual::prepare(&job.http, &job.plan, job.image_url.as_deref(), job.deadline).await
+            }
         };
-        job.sources
-            .reply(&job.store, &asked.knowledge_query(), local_id, static_hits)
-    };
-    // A known term anywhere in the member context can help interpret this turn.
-    let meme_hits = meme::match_window_with_sources(
-        &job.store,
-        &asked,
-        &job.transcript,
-        local_id,
-        &job.sources,
-    );
-    let meme_lines = meme::render_inject_lines(&meme_hits.hits);
-    let snapshot = snapshot().await;
-    // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
-    let aliases_body =
-        prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
-    let speaker = match (scope, job.speaker.as_deref()) {
-        (memory::Scope::Group(_), Some(openid)) => {
-            Some(room::Speaker::Member(room::member_label(Some(openid))))
-        }
-        _ => None,
-    };
-    let context = prompt::Context {
-        snapshot: snapshot.as_deref(),
-        aliases: aliases_body.as_deref(),
-        pins: &job.pins,
-        recalled: &recalled,
-        member: member.as_deref(),
-        knowledge: &knowledge,
-        memes: &meme_lines,
-        room: prompt::RoomView::of(&job.transcript, speaker),
-        brief: job.brief.as_ref(),
-        stickers: &job.stickers.hints,
-        picture: image.as_ref().map(|picture| picture.picture),
-        unasked: job.trigger.unasked(),
-        continuing: matches!(job.trigger, Trigger::Continue),
-        force_followup: job.force_followup,
-        search: job.search.is_some(),
-    };
 
-    let (mut messages, sections) =
-        prompt::assemble_with_sections(&card(&job.store), &history, &job.user_text, &context);
-    let injected = sections
-        .iter()
-        .find(|section| section.key == "memes")
-        .map_or(0, |section| section.items);
-    if meme::note_injected(&job.store, &meme_hits, injected, job.now).is_err() {
-        tracing::debug!("梗词表命中计数未保存");
-    }
-    if let Some(local_id) = local_id {
-        let manifest = context::Manifest::new(job.now, job.trigger.label(), sections);
-        tracing::debug!(
-            group_local_id = local_id,
-            trigger = manifest.trigger,
-            total = manifest.total,
-            sections = ?manifest
-                .sections
-                .iter()
-                .map(|section| (section.key, section.chars, section.items))
-                .collect::<Vec<_>>(),
-            "llm.context"
+        // A group's transcript already holds the exchange, our side included;
+        // replaying the answered-turn ring on top of it would tell the model the
+        // same conversation twice, under two different names. A private chat has
+        // no room, so its ring is the conversation.
+        let history = match scope {
+            memory::Scope::Group(_) => Vec::new(),
+            memory::Scope::Direct => replay(
+                memory::lock(&job.memory).turns_with(
+                    scope,
+                    job.now,
+                    memory::RingBudgets::from_config(&job.memory_cfg),
+                ),
+                scope,
+            ),
+        };
+        let asked = context::Asked::new(
+            &job.user_text,
+            job.quote.as_ref(),
+            &job.transcript,
+            job.brief.as_ref(),
         );
-        context::record(local_id, manifest);
-    }
-    // The quote joins the member's turn after assembly: the blank / emoji-only
-    // rules in the reference block are about what the member typed.
-    if let (Some(quote), Some(turn)) = (job.quote.as_ref(), messages.last_mut()) {
-        turn.content = prompt::quoted_turn(quote, &job.user_text);
-    }
-    // Whether the picture actually reached the turn, not merely whether one was
-    // planned: a failed download leaves a blank text turn behind.
-    let picture_seen = image.is_some();
-    if let (Some(image), Some(turn)) = (image, messages.last_mut()) {
-        turn.image = Some(image);
-    }
+        let recalled = recall(&job, &asked);
+        // Only the speaker's own profile, and only in the group it belongs to: the
+        // lookup is keyed by the salted hash of the openid, so "somebody else's
+        // dossier" is not a mistake this call can make.
+        let member = match job.speaker.as_deref() {
+            Some(openid) if job.members => memory::profile(&job.store, scope, openid),
+            _ => None,
+        };
+        let local_id = match job.scope {
+            memory::Scope::Group(id) => Some(id),
+            _ => None,
+        };
+        let knowledge = {
+            let static_hits = if job.sources.enabled {
+                memory::lock(&job.memory).knowledge(&job.store, &asked.focus())
+            } else {
+                Vec::new()
+            };
+            job.sources
+                .reply(&job.store, &asked.knowledge_query(), local_id, static_hits)
+        };
+        // A known term anywhere in the member context can help interpret this turn.
+        let meme_hits = meme::match_window_with_sources(
+            &job.store,
+            &asked,
+            &job.transcript,
+            local_id,
+            &job.sources,
+        );
+        let meme_lines = meme::render_inject_lines(&meme_hits.hits);
+        let snapshot = snapshot().await;
+        // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
+        let aliases_body =
+            prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
+        let speaker = match (scope, job.speaker.as_deref()) {
+            (memory::Scope::Group(_), Some(openid)) => {
+                Some(room::Speaker::Member(room::member_label(Some(openid))))
+            }
+            _ => None,
+        };
+        let context = prompt::Context {
+            snapshot: snapshot.as_deref(),
+            aliases: aliases_body.as_deref(),
+            pins: &job.pins,
+            recalled: &recalled,
+            member: member.as_deref(),
+            knowledge: &knowledge,
+            memes: &meme_lines,
+            room: prompt::RoomView::of(&job.transcript, speaker),
+            brief: job.brief.as_ref(),
+            stickers: &job.stickers.hints,
+            picture: image.image().map(|picture| picture.picture),
+            image_description: image.description(),
+            image_source: image.source.as_deref(),
+            image_meaning: image.meaning.as_deref(),
+            unasked: job.trigger.unasked(),
+            continuing: matches!(job.trigger, Trigger::Continue),
+            force_followup: job.force_followup,
+            search: job.search.is_some(),
+        };
 
-    let mut turn_tools =
-        tools::TurnTools::for_turn(job.search.clone(), &job.tools_cfg, &job.store, local_id);
-    if let Some(turn) = &mut turn_tools {
-        if let Some(kb) = &mut turn.kb {
-            kb.sources = job.sources.clone();
+        let (mut messages, sections) =
+            prompt::assemble_with_sections(&card(&job.store), &history, &job.user_text, &context);
+        let injected = sections
+            .iter()
+            .find(|section| section.key == "memes")
+            .map_or(0, |section| section.items);
+        if meme::note_injected(&job.store, &meme_hits, injected, job.now).is_err() {
+            tracing::debug!("梗词表命中计数未保存");
         }
-        if let Some(meme) = &mut turn.meme {
-            meme.sources = job.sources.clone();
+        if let Some(local_id) = local_id {
+            let manifest = context::Manifest::new(job.now, job.trigger.label(), sections);
+            tracing::debug!(
+                group_local_id = local_id,
+                trigger = manifest.trigger,
+                total = manifest.total,
+                sections = ?manifest
+                    .sections
+                    .iter()
+                    .map(|section| (section.key, section.chars, section.items))
+                    .collect::<Vec<_>>(),
+                "llm.context"
+            );
+            context::record(local_id, manifest);
         }
-    }
-    let text = match complete::chat(&job.http, &job.routes, &messages, turn_tools.as_ref()).await {
-        Ok(text) => text,
+        // The quote joins the member's turn after assembly: the blank / emoji-only
+        // rules in the reference block are about what the member typed.
+        if let (Some(quote), Some(turn)) = (job.quote.as_ref(), messages.last_mut()) {
+            turn.content = prompt::quoted_turn(quote, &job.user_text);
+        }
+        // Whether the picture actually reached the turn, not merely whether one was
+        // planned: a failed download leaves a blank text turn behind.
+        let picture_seen = image.seen();
+        if let (Some(image), Some(turn)) = (image.into_image(), messages.last_mut()) {
+            turn.image = Some(image);
+        }
+
+        let mut turn_tools =
+            tools::TurnTools::for_turn(job.search.clone(), &job.tools_cfg, &job.store, local_id);
+        if let Some(turn) = &mut turn_tools {
+            if let Some(kb) = &mut turn.kb {
+                kb.sources = job.sources.clone();
+            }
+            if let Some(meme) = &mut turn.meme {
+                meme.sources = job.sources.clone();
+            }
+        }
+        complete::chat(&job.http, &job.plan.reply, &messages, turn_tools.as_ref())
+            .await
+            .map(|text| (text, picture_seen))
+    })
+    .await
+    .unwrap_or(Err(complete::Fail::Timeout));
+    let (text, picture_seen) = match generated {
+        Ok(generated) => generated,
         Err(fail) => {
             tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
             let outcome = send(&job, FAILED_LINE).await;

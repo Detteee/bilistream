@@ -2,10 +2,12 @@ import { getJson, postJson, putJson, deleteJson, fetchWithWebUiAuth, readJsonApi
 import { parseStickerTags, stickerTagsProblem } from './notify-llm-view.js';
 import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, STICKER_ARCHIVE_BYTES, stickerUiState,
   stickerPackPath, stickerCategoryPath, stickerUploadTo, stickerBrowseItems, stickerRuleSelection,
-  stickerRuleChange, stickerRuleMove, normalizeStickerRules, stickerGithubSource, stickerImageProblem } from './notify-llm-sticker-view.js';
+  stickerRuleChange, stickerRuleMove, normalizeStickerRules, stickerGithubSource, stickerImageProblem,
+  normalizeStickerGallery, normalizeStickerReview, stickerReviewPath, stickerReviewDraft, stickerMeaningProblem, stickerReviewError, STICKER_APPROVAL_HELP } from './notify-llm-sticker-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
+import { renderStickerCollectionStatus } from './notify-llm-sticker-cards.js';
 
-export function bindStickerManager({doc,state,getView,render,setBusy,reload,notify}) {
+export function bindStickerManager({doc,state,getView,render,setBusy,reload,notify,onDirty}) {
   const ui=stickerUiState(state);
   const elements=()=>Object.fromEntries(Object.entries(STICKER_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
   const gallery=()=>getView()?.stickerGallery || {packs:[],items:[],rules:normalizeStickerRules(),groups:[]};
@@ -110,6 +112,8 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     },'图片已上传。');
   }
   async function exportPack() {
+    const skipped=gallery().packs.find(pack=>pack.id===ui.pack)?.export_skipped||0;
+    if(skipped&&!confirm(`导出将跳过 ${skipped} 张仅供指定群使用的图片及其含义。继续导出其余图片？`))return;
     await run(async()=>{
       const response=await fetchWithWebUiAuth(stickerPackPath(ui.pack,'/export'));
       if(!response.ok || response.headers.get('content-type')?.includes('json')){await readJsonApiResponse(response);throw new Error('导出未完成。');}
@@ -117,7 +121,113 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
       link.href=url;link.download=`${ui.pack}.zip`;doc.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
     },'表情包已导出。');
   }
-  const handlers={stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,
+  function settings() {
+    if(!elements()['collect-enabled'])return null;
+    return ui.collectionDraft || {enabled:getView()?.collectImages===true,budget:getView()?.imageExtraHourly??6};
+  }
+  function changeCollection() {
+    if(!ready())return;
+    const els=elements();
+    ui.collectionDraft={enabled:els['collect-enabled'].checked,budget:els['collect-budget'].value};
+    onDirty?.();render();
+  }
+  function adoptGallery(raw) {
+    if(!Number.isSafeInteger(raw?.revision)||!Array.isArray(raw.items)||!Array.isArray(raw.packs))throw new Error('invalid gallery response');
+    getView().stickerGallery=normalizeStickerGallery(raw);
+  }
+  const confirmedMeaning=(meaning,localId,perspective)=>meaning?.local_id===localId
+    && typeof meaning.usage==='string' && !stickerMeaningProblem(meaning.usage,meaning.perspective)
+    && meaning.perspective===perspective;
+  function acceptReview(raw) {
+    const data=normalizeStickerReview(raw);
+    if(!data)throw new Error('invalid review response');
+    ui.review.data=data;ui.review.page=data.page;
+    const draft=ui.review.draft;
+    if(draft) {
+      const item=data.items.find(item=>item.id===draft.item.id);
+      if(item){draft.item=item;draft.expected_revision=data.revision;ui.review.stale=false;}
+      else {ui.review.stale=false;draft.expected_revision=null;ui.review.error='这张图片已不在当前页，编辑草稿仍保留；请定位条目后再操作。';}
+    } else ui.review.stale=false;
+  }
+  async function readReview() {
+    acceptReview(resultData(await getJson(stickerReviewPath(ui.review.page,ui.review.group))));
+  }
+  async function refreshReview() {
+    if(!ready())return;
+    ui.review.error='';ui.review.result='';setBusy(true);render();
+    try {await readReview();}
+    catch(error){ui.review.stale=true;ui.review.error=stickerReviewError(error);}
+    finally {setBusy(false);render();}
+  }
+  function selectReview(item) {
+    if(!ready())return;
+    if(ui.review.draft?.item.id===item.id){ui.review.draft.item=item;ui.review.draft.expected_revision=ui.review.data.revision;}
+    else {
+      if(ui.review.draft&&!confirm('放弃当前图片的审核草稿，改为查看另一张？'))return;
+      ui.review.draft={...stickerReviewDraft(item,gallery()),expected_revision:ui.review.data.revision};
+    }
+    if(!ui.review.stale)ui.review.error='';ui.review.result='';render();elements()['review-name']?.focus();
+  }
+  async function reviewDecision(approve) {
+    const review=ui.review,draft=review.draft;
+    if(!ready()||!draft||review.stale||!Number.isSafeInteger(draft.expected_revision))return;
+    const tags=parseStickerTags(draft.tags),target=gallery().packs.find(pack=>pack.id===draft.pack_id);
+    const problem=approve?(!draft.item.group_bound?'这个群已解绑，只能丢弃待审图片。':!target?.categories[draft.category]?'请选择现有表情包和分类。':
+      !draft.name.trim()||Array.from(draft.name.trim()).length>64?'图片名称需填写 1–64 个字。':stickerTagsProblem(tags)||stickerMeaningProblem(draft.usage,draft.perspective)):'';
+    if(problem){review.error=problem;render();return;}
+    if(!approve&&!confirm('丢弃这张待审图片？它不会加入表情候选。'))return;
+    review.error='';review.result='';setBusy(true);render();
+    try {
+      const path=`${STICKER_PATH}/review/${encodeURIComponent(draft.item.id)}`;
+      const body={expected_revision:draft.expected_revision};
+      const response=resultData(await (approve?putJson(path,{...body,action:'approve',pack_id:draft.pack_id,category:draft.category,name:draft.name.trim(),tags,usage:draft.usage.trim(),perspective:draft.perspective}):deleteJson(path,body)));
+      if(!normalizeStickerReview(response?.review)||response.gallery?.revision<=draft.expected_revision)throw new Error('unconfirmed review');
+      if(approve&&!response.gallery?.items?.some(item=>!gallery().items.some(previous=>previous.id===item.id)
+        && item.file===draft.item.file && item.pack_id===draft.pack_id && item.category===draft.category
+        && item.name===draft.name.trim() && confirmedMeaning(item.understanding,draft.item.local_id,draft.perspective)))throw new Error('missing approved item');
+      adoptGallery(response.gallery);review.draft=null;review.stale=false;
+      const success=approve?`图片已收录。${STICKER_APPROVAL_HELP}`:'待审图片已丢弃。';
+      if(review.group||review.page!==1) {
+        try {await readReview();}catch {review.stale=true;review.error='操作已完成，列表暂时无法刷新，请重新读取。';}
+      } else acceptReview(response.review);
+      review.result=success;notify?.(success,'success');
+    } catch(error) {
+      review.error=stickerReviewError(error);
+      if(error?.status!==400)review.stale=true;
+    } finally {setBusy(false);render();}
+  }
+  function editMeaning(item) {
+    if(!ready()||!item.understanding)return;
+    if(ui.meaningDraft?.item.id===item.id){render();elements()['meaning-usage']?.focus();return;}
+    if(ui.meaningDraft&&ui.meaningDraft.item.id!==item.id&&!confirm('放弃当前图片的含义草稿？'))return;
+    ui.meaningDraft={item,usage:item.understanding.usage,perspective:item.understanding.perspective,expected_revision:gallery().revision,stale:false,error:'',result:''};
+    render();elements()['meaning-usage']?.focus();
+  }
+  async function refreshMeaning() {
+    const draft=ui.meaningDraft;if(!ready()||!draft)return;
+    draft.error='';draft.result='';setBusy(true);render();
+    try {
+      adoptGallery(resultData(await getJson(STICKER_PATH)));
+      const item=gallery().items.find(item=>item.id===draft.item.id&&item.understanding);
+      if(!item){draft.stale=true;draft.error='这张图片已不存在或不再含群内理解；编辑草稿仍保留。';}
+      else {draft.item=item;draft.expected_revision=gallery().revision;draft.stale=false;draft.result='已重新读取图库，编辑草稿已保留，请检查后保存。';}
+    } catch(error){draft.stale=true;draft.error=stickerReviewError(error);}
+    finally {setBusy(false);render();}
+  }
+  async function saveMeaning() {
+    const draft=ui.meaningDraft;if(!ready()||!draft||draft.stale||!Number.isSafeInteger(draft.expected_revision))return;
+    const problem=stickerMeaningProblem(draft.usage,draft.perspective);if(problem){draft.error=problem;render();return;}
+    draft.error='';draft.result='';setBusy(true);render();
+    try {
+      const raw=resultData(await putJson(`${STICKER_PATH}/items/${encodeURIComponent(draft.item.id)}/meaning`,{expected_revision:draft.expected_revision,usage:draft.usage.trim(),perspective:draft.perspective}));
+      const saved=raw?.items?.find(item=>item.id===draft.item.id)?.understanding;
+      if(raw?.revision<=draft.expected_revision||!confirmedMeaning(saved,draft.item.understanding.local_id,draft.perspective))throw new Error('unconfirmed meaning');
+      adoptGallery(raw);draft.item=gallery().items.find(item=>item.id===draft.item.id);draft.usage=saved.usage;draft.expected_revision=gallery().revision;draft.result='群内理解已保存。';
+      notify?.(draft.result,'success');
+    } catch(error){draft.error=stickerReviewError(error);if(error?.status!==400)draft.stale=true;}
+    finally {setBusy(false);render();}
+  }
+  const handlers={stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
     stickerEditTags:item=>{
       if(!ready() || typeof window==='undefined')return;
       const raw=window.prompt(`修改「${item.name}」的标签：最多 4 个，每个最多 8 字，用逗号分隔。`,item.tags.join(', '));
@@ -136,6 +246,18 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   function wire() {
     const els=elements();if(!els.library)return;
     const on=(key,event,action)=>els[key]?.addEventListener(event,action);
+    on('collect-enabled','change',changeCollection);on('collect-budget','input',changeCollection);
+    on('review-refresh','click',refreshReview);
+    on('review-group','change',()=>{if(!ready())return;ui.review.group=els['review-group'].value;ui.review.page=1;return refreshReview();});
+    on('review-prev','click',()=>{if(!ready()||!ui.review.data||ui.review.page<=1)return;ui.review.page--;return refreshReview();});
+    on('review-next','click',()=>{if(!ready()||!ui.review.data||ui.review.page>=ui.review.data.pages)return;ui.review.page++;return refreshReview();});
+    on('review-pack','change',()=>{if(!ui.review.draft)return;ui.review.draft.pack_id=els['review-pack'].value;ui.review.draft.category=Object.keys(gallery().packs.find(pack=>pack.id===ui.review.draft.pack_id)?.categories||{})[0]||'';render();});
+    for(const field of ['category','name','tags','usage','perspective'])on(`review-${field}`,['category','perspective'].includes(field)?'change':'input',()=>{if(ui.review.draft)ui.review.draft[field]=els[`review-${field}`].value;});
+    on('review-approve','click',()=>reviewDecision(true));on('review-discard','click',()=>reviewDecision(false));
+    on('review-cancel','click',()=>{if(ready()){ui.review.draft=null;ui.review.error='';render();}});
+    for(const field of ['usage','perspective'])on(`meaning-${field}`,field==='usage'?'input':'change',()=>{if(ui.meaningDraft)ui.meaningDraft[field]=els[`meaning-${field}`].value;});
+    on('meaning-save','click',saveMeaning);on('meaning-refresh','click',refreshMeaning);
+    on('meaning-cancel','click',()=>{if(ready()){ui.meaningDraft=null;render();}});
     for(const tab of doc.querySelectorAll('[data-sticker-tab]'))tab.addEventListener('click',()=>{
       if(!ready())return;ui.tab=tab.dataset.stickerTab;if(elements().result)elements().result.textContent='';clearError();render();if(ui.tab==='market' && !ui.communityLoaded)loadCommunity();
     });
@@ -195,5 +317,14 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     on('rule-reset','click',()=>{if(ready()){ui.rulesDraft=null;render();}});
     on('rule-save','click',()=>run(async()=>{await putJson(`${STICKER_PATH}/rules`,rules());ui.rulesDraft=null;},'使用规则已保存。'));
   }
-  return {wire,handlers};
+  function status(raw) {
+    ui.collectionStatus=raw&&['extra_used','extra_limit','extra_remaining'].every(key=>Number.isSafeInteger(raw[key])&&raw[key]>=0)?raw:null;
+    renderStickerCollectionStatus(doc,state,getView());
+  }
+  function collectionControls(disabled) {
+    const els=elements();
+    if(els['collect-enabled'])els['collect-enabled'].disabled=disabled;
+    if(els['collect-budget'])els['collect-budget'].disabled=disabled||!settings()?.enabled;
+  }
+  return {wire,handlers,settings,status,collectionControls,refreshStatus:()=>renderStickerCollectionStatus(doc,state,getView()),settingsDirty:()=>ui.collectionDraft!==null,settingsSaved:()=>{ui.collectionDraft=null;}};
 }

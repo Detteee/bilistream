@@ -70,6 +70,38 @@ fn an_exhausted_message_falls_back_to_an_older_one() {
 }
 
 #[test]
+fn remaining_time_follows_the_borrowed_message_and_includes_judge_delay() {
+    let mut gate = Gate::new();
+    gate.record(100, Chat::Group, GROUP, "old");
+    gate.record(200, Chat::Group, GROUP, "new");
+    for _ in 0..PASSIVE_MAX {
+        gate.admit_passive(210, Chat::Group, GROUP, Some("new"))
+            .unwrap();
+    }
+    let picked = gate
+        .admit_passive(210, Chat::Group, GROUP, Some("new"))
+        .unwrap();
+    assert_eq!(picked.msg_id, "old");
+    assert_eq!(gate.remaining_window(230, Chat::Group, GROUP, &picked), 170);
+    assert_eq!(gate.remaining_window(400, Chat::Group, GROUP, &picked), 0);
+    assert_eq!(gate.remaining_window(230, Chat::C2c, GROUP, &picked), 0);
+    // Reading time cannot consume any of the remaining replies.
+    assert_eq!(
+        gate.admit_passive(230, Chat::Group, GROUP, Some("old")),
+        Ok(ticket("old", 2))
+    );
+    gate.record(100, Chat::C2c, "admin", "dm");
+    assert_eq!(
+        gate.remaining_window(230, Chat::C2c, "admin", &ticket("dm", 1)),
+        PASSIVE_WINDOW_C2C - 130
+    );
+    assert_eq!(
+        gate.remaining_window(230, Chat::C2c, "admin", &ticket("missing", 1)),
+        0
+    );
+}
+
+#[test]
 fn the_pool_keeps_only_the_newest_ten() {
     let mut gate = Gate::new();
     for index in 0..12 {

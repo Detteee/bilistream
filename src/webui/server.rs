@@ -200,6 +200,12 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/decide/test", post(api::test_llm_decide))
         .route("/notify/llm/search/test", post(api::test_llm_search))
         .route(
+            "/notify/llm/vision/test",
+            post(api::notify_vision::test).layer(axum::extract::DefaultBodyLimit::max(
+                api::notify_vision::BODY_LIMIT,
+            )),
+        )
+        .route(
             "/notify/llm/knowledge",
             get(api::list_llm_knowledge)
                 .post(api::upload_llm_knowledge)
@@ -289,6 +295,18 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route(
             "/notify/llm/stickers/items/bulk",
             post(api::notify_stickers::bulk),
+        )
+        .route(
+            "/notify/llm/stickers/review",
+            get(api::notify_stickers::review),
+        )
+        .route(
+            "/notify/llm/stickers/review/{id}",
+            put(api::notify_stickers::approve_review).delete(api::notify_stickers::reject_review),
+        )
+        .route(
+            "/notify/llm/stickers/items/{id}/meaning",
+            put(api::notify_stickers::edit_meaning),
         )
         .route(
             "/notify/llm/stickers/rules",

@@ -2,12 +2,13 @@
 //! Pack resources use the AstrBot interchange format; QQ delivery stays native.
 mod community;
 mod protocol;
+pub mod understand;
 pub use community::{community_index, community_index_view, download_source, CommunityIndexMeta, CommunityIndexView, CommunityPack, CommunitySourceMeta, Source};
 pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -48,6 +49,8 @@ pub struct Item {
     pub pack_id: String,
     #[serde(default = "legacy_category")]
     pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub understanding: Option<understand::ReviewedMeaning>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,19 +108,25 @@ pub struct Library {
     #[serde(default = "legacy_version")]
     version: u32,
     #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
     pub items: Vec<Item>,
     #[serde(default)]
     pub packs: Vec<Pack>,
     #[serde(default)]
     pub rules: Rules,
+    #[serde(default)]
+    pub pending: Vec<understand::PendingImage>,
 }
 impl Default for Library {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: 3,
+            revision: 0,
             items: Vec::new(),
             packs: vec![local_default()],
             rules: Rules::default(),
+            pending: Vec::new(),
         }
     }
 }
@@ -155,6 +164,7 @@ pub enum Error {
     Tag(&'static str),
     Invalid(String),
     Conflict,
+    RevisionConflict,
     NotFound,
     Corrupt,
     Network(String),
@@ -171,6 +181,9 @@ impl std::fmt::Display for Error {
             Self::Invalid(why) | Self::Network(why) => f.write_str(why),
             Self::Conflict => {
                 f.write_str("这个表情包已存在，请先导出或换一个包标识；不会覆盖已有修改")
+            }
+            Self::RevisionConflict => {
+                f.write_str("图库已被其他操作更新，请刷新后重试；未保存的内容仍可保留")
             }
             Self::NotFound => f.write_str("表情包、分类或图片已不存在，请刷新后重试"),
             Self::Corrupt => f.write_str("图库清单或图片损坏，请恢复备份后重试；原数据未覆盖"),
@@ -189,6 +202,7 @@ impl Error {
             Self::Tag(_) => "invalid_tag",
             Self::Invalid(_) => "invalid_pack",
             Self::Conflict => "pack_exists",
+            Self::RevisionConflict => "revision_conflict",
             Self::NotFound => "sticker_missing",
             Self::Corrupt => "gallery_corrupt",
             Self::Network(_) => "sticker_download",
@@ -230,9 +244,26 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     {
         return Err(Error::Corrupt);
     }
-    if raw.get("version") == Some(&serde_json::json!(2))
-        && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
-            || !raw.get("rules").is_some_and(serde_json::Value::is_object))
+    if matches!(
+        raw.get("version").and_then(serde_json::Value::as_u64),
+        Some(2 | 3)
+    ) && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
+        || !raw.get("rules").is_some_and(serde_json::Value::is_object))
+    {
+        return Err(Error::Corrupt);
+    }
+    // v3 is the compatibility fence for group-private learned memberships.
+    // A downgraded version field must never turn them into ordinary pack items.
+    if raw.get("version") != Some(&serde_json::json!(3))
+        && (raw
+            .get("pending")
+            .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
+            || raw["items"].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("understanding")
+                        .is_some_and(|value| !value.is_null())
+                })
+            }))
     {
         return Err(Error::Corrupt);
     }
@@ -245,7 +276,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
             item.category = legacy_category();
             item.id = membership_id(&item.pack_id, &item.category, &item.name, &item.file);
         }
-    } else if lib.version != 2 || lib.packs.is_empty() && !lib.items.is_empty() {
+    } else if !matches!(lib.version, 2 | 3) || lib.packs.is_empty() && !lib.items.is_empty() {
         return Err(Error::Corrupt);
     }
     let mut ids = HashSet::new();
@@ -266,6 +297,10 @@ pub fn library(store: &Store) -> Result<Library, Error> {
         if !ids.insert(&item.id)
             || item.id.is_empty()
             || !valid_asset(&Asset::from(item))
+            || item
+                .understanding
+                .as_ref()
+                .is_some_and(|meaning| !meaning.valid())
             || !lib.packs.iter().any(|pack| {
                 pack.manifest.id == item.pack_id
                     && pack.manifest.categories.contains_key(&item.category)
@@ -274,6 +309,8 @@ pub fn library(store: &Store) -> Result<Library, Error> {
             return Err(Error::Corrupt);
         }
     }
+    understand::validate_pending(&lib.pending)?;
+    quota(&lib).map_err(|_| Error::Corrupt)?;
     Ok(lib)
 }
 
@@ -297,10 +334,12 @@ fn assets(lib: &Library) -> BTreeMap<String, Asset> {
                 .iter()
                 .flat_map(|pack| pack.resources.values().cloned()),
         )
+        .chain(lib.pending.iter().map(|pending| pending.asset.clone()))
         .map(|asset| (asset.file.clone(), asset))
         .collect()
 }
 fn quota(lib: &Library) -> Result<(), Error> {
+    understand::pending_quota(&lib.pending)?;
     if lib.items.len() > MAX_FILES
         || lib.packs.len() > MAX_PACKS
         || lib
@@ -316,35 +355,37 @@ fn quota(lib: &Library) -> Result<(), Error> {
     Ok(())
 }
 fn backup_legacy(store: &Store, old: &Library) -> Result<(), Error> {
-    if old.version != 1 {
+    if !matches!(old.version, 1 | 2) {
         return Ok(());
     }
-    let bytes = fs::read(manifest_path(store))?;
-    let backup = store.data_dir().join("stickers.v1.json.bak");
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(backup)
-    {
-        Ok(mut file) => {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            sync_data_dir(store)?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+    let backup = store
+        .data_dir()
+        .join(format!("stickers.v{}.json.bak", old.version));
+    // MUTATION serializes this check and publication. An interrupted write
+    // must never leave a partial .bak that the next attempt treats as complete.
+    match fs::symlink_metadata(&backup) {
+        Ok(meta) if meta.is_file() => return Ok(()),
+        Ok(_) => return Err(Error::Corrupt),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let bytes = fs::read(manifest_path(store))?;
+    crate::config::write_file_atomic(&backup, &bytes)?;
+    sync_data_dir(store)?;
     Ok(())
 }
+
 fn publish(
     store: &Store,
     old: &Library,
     next: &mut Library,
     blobs: &[(Asset, Vec<u8>)],
 ) -> Result<(), Error> {
+    next.pending.retain(|pending| pending.expires_at > now());
     quota(next)?;
     backup_legacy(store, old)?;
-    next.version = 2;
+    next.version = 3;
+    next.revision = old.revision.checked_add(1).ok_or(Error::Corrupt)?;
     let bytes = serde_json::to_vec_pretty(next).map_err(|_| Error::Corrupt)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(invalid("图库元信息超过 8 MiB，请缩短分类说明或拆分收藏"));
@@ -558,6 +599,10 @@ pub fn bulk_items(
 }
 
 fn image_asset(bytes: &[u8]) -> Result<Asset, Error> {
+    image_asset_hashed(bytes, None)
+}
+
+fn image_asset_hashed(bytes: &[u8], sha256: Option<&str>) -> Result<Asset, Error> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::TooLarge);
     }
@@ -571,13 +616,25 @@ fn image_asset(bytes: &[u8]) -> Result<Asset, Error> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|_| Error::Unsupported)?;
-    let sha256 = hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let sha256 = match sha256 {
+        Some(hash)
+            if hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch)) =>
+        {
+            hash.to_owned()
+        }
+        Some(_) => return Err(invalid("图片内容摘要无效")),
+        None => hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref()),
+    };
     Ok(Asset {
         file: file_for(&sha256, ext),
         sha256,
         bytes: bytes.len() as u64,
     })
 }
+
 fn membership_id(pack: &str, category: &str, name: &str, file: &str) -> String {
     let digest = hex(ring::digest::digest(
         &ring::digest::SHA256,
@@ -612,6 +669,7 @@ pub fn add_to(
             && item.name == name
             && item.pack_id == pack_id
             && item.category == category
+            && item.understanding.is_none()
     }) {
         if !tags.is_empty() {
             next.items[index].tags = tags;
@@ -636,6 +694,7 @@ pub fn add_to(
         tags,
         pack_id: pack_id.into(),
         category: category.into(),
+        understanding: None,
     };
     next.items.push(item.clone());
     publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
@@ -714,6 +773,7 @@ pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
 pub struct Catalog {
     pub keys: Vec<String>,
     pub hints: Vec<String>,
+    local_id: Option<u32>,
     candidates: BTreeMap<String, Vec<Item>>,
 }
 impl Catalog {
@@ -755,12 +815,15 @@ impl Catalog {
     pub fn read(&self, store: &Store, key: &str) -> Option<(Item, Vec<u8>)> {
         let item = self.pick(key)?;
         let current = library(store).ok()?;
-        if !current.items.iter().any(|held| {
-            held.id == item.id
-                && held.file == item.file
-                && held.pack_id == item.pack_id
-                && held.category == item.category
-        }) {
+        // Compare the captured membership, including its meaning, not the
+        // library revision: another group's new pending image is unrelated.
+        if !current.items.contains(&item)
+            || !pack_selected(&current, self.local_id, &item.pack_id)
+            || item
+                .understanding
+                .as_ref()
+                .is_some_and(|meaning| Some(meaning.local_id) != self.local_id)
+        {
             return None;
         }
         let bytes = read_asset(store, &Asset::from(&item))?;
@@ -768,13 +831,66 @@ impl Catalog {
     }
 }
 pub fn catalog(store: &Store, local_id: Option<u32>) -> Catalog {
+    catalog_for(store, local_id, "")
+}
+
+fn pack_selected(lib: &Library, local_id: Option<u32>, pack_id: &str) -> bool {
+    let selected = local_id
+        .and_then(|id| lib.rules.groups.get(&id))
+        .unwrap_or(&lib.rules.default_packs);
+    selected.iter().any(|id| id == pack_id)
+        && lib
+            .packs
+            .iter()
+            .any(|pack| pack.manifest.id == pack_id && pack.enabled)
+}
+
+pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog {
     let Ok(lib) = library(store) else {
         return Catalog::default();
     };
     let selected = local_id
         .and_then(|id| lib.rules.groups.get(&id))
         .unwrap_or(&lib.rules.default_packs);
-    let mut out = Catalog::default();
+    let mut out = Catalog {
+        local_id,
+        ..Catalog::default()
+    };
+    let query = understand::terms(query);
+    let mut learned = lib
+        .items
+        .iter()
+        .filter_map(|item| {
+            let meaning = item.understanding.as_ref()?;
+            if Some(meaning.local_id) != local_id
+                || !pack_selected(&lib, local_id, &item.pack_id)
+                || !dir(store).join(&item.file).is_file()
+            {
+                return None;
+            }
+            let score = understand::score(item, &query);
+            (score > 0).then_some((score, item))
+        })
+        .collect::<Vec<_>>();
+    learned.sort_by(|(left_score, left), (right_score, right)| {
+        right_score
+            .cmp(left_score)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    for (_, item) in learned.into_iter().take(understand::MAX_LEARNED_CANDIDATES) {
+        if let Some(meaning) = &item.understanding {
+            out.offer(
+                format!("item:{}", item.id),
+                format!(
+                    "{} / 视角：{}；本群用途：{}",
+                    item.name.chars().take(32).collect::<String>(),
+                    meaning.perspective.label(),
+                    meaning.usage.chars().take(64).collect::<String>()
+                ),
+                vec![item.clone()],
+            );
+        }
+    }
     for id in selected {
         let Some(pack) = lib
             .packs
@@ -786,7 +902,11 @@ pub fn catalog(store: &Store, local_id: Option<u32>) -> Catalog {
         let members = lib
             .items
             .iter()
-            .filter(|item| &item.pack_id == id && dir(store).join(&item.file).is_file())
+            .filter(|item| {
+                &item.pack_id == id
+                    && item.understanding.is_none()
+                    && dir(store).join(&item.file).is_file()
+            })
             .cloned()
             .collect::<Vec<_>>();
         // Old names/tags remain usable, scoped to the old local pack.
@@ -830,6 +950,7 @@ pub fn catalog(store: &Store, local_id: Option<u32>) -> Catalog {
     }
     out
 }
+
 pub fn names(store: &Store) -> Vec<String> {
     catalog(store, None).keys
 }
@@ -837,7 +958,11 @@ pub fn keys(store: &Store) -> Vec<String> {
     names(store)
 }
 pub fn by_name(store: &Store, name: &str) -> Option<Item> {
-    pick_rotating(items(store).into_iter().filter(|item| item.name == name))
+    pick_rotating(
+        items(store)
+            .into_iter()
+            .filter(|item| item.name == name && item.understanding.is_none()),
+    )
 }
 pub fn by_key(store: &Store, key: &str) -> Option<Item> {
     catalog(store, None).pick(key)

@@ -3152,8 +3152,16 @@
                   </h3>
                   <div class="notify-llm-switches" id="notify-llm-switches-persona"></div>
                   <p class="settings-help-text">按分类整理表情，从资源广场安装，或导入自己的 ZIP。聊天使用哪些包由「使用规则」决定。</p>
+                  <div class="notify-sticker-collection">
+                    <label class="notify-sticker-check"><input id="notify-sticker-collect-enabled" type="checkbox">收集接话中的图片，等待审核</label>
+                    <span class="notify-save-mode" data-mode="dock">随群助手设置保存</span>
+                    <div class="control-group"><label for="notify-sticker-collect-budget">额外 Image View 调用上限（次 / 小时）</label><input id="notify-sticker-collect-budget" type="number" min="1" max="30" step="1" value="6" inputmode="numeric"></div>
+                    <p class="settings-help-text">只收集已获准接话时看到的当前、引用或紧邻上一条图片。回话模型直接看图时，收集可能增加一次 Image View 调用；失败也计入额外额度。收录需人工审核。</p>
+                    <p id="notify-sticker-collect-state" class="settings-help-text" role="status"></p>
+                  </div>
                   <div class="notify-sticker-tabs" role="group" aria-label="表情图库管理">
                     <button type="button" class="btn-ghost compact-btn is-active" data-sticker-tab="library" aria-pressed="true">图库</button>
+                    <button type="button" class="btn-ghost compact-btn" data-sticker-tab="review" aria-pressed="false">待审</button>
                     <button type="button" class="btn-ghost compact-btn" data-sticker-tab="market" aria-pressed="false">资源广场</button>
                     <button type="button" class="btn-ghost compact-btn" data-sticker-tab="rules" aria-pressed="false">使用规则</button>
                   </div>
@@ -3166,6 +3174,7 @@
                       <button type="button" class="btn-ghost compact-btn btn-danger" id="notify-sticker-pack-delete">删除包</button>
                     </div>
                     <p class="settings-help-text" id="notify-sticker-info"></p>
+                    <p class="settings-help-text" id="notify-sticker-export-note" hidden></p>
                     <div class="notify-sticker-editor" id="notify-sticker-pack-editor" hidden>
                       <label>包标识<input id="notify-sticker-pack-id" type="text" maxlength="64" placeholder="my-reactions" autocomplete="off"></label>
                       <label>包名<input id="notify-sticker-pack-name" type="text" maxlength="128" autocomplete="off"></label>
@@ -3189,6 +3198,18 @@
                       <span id="notify-sticker-count" class="settings-help-text"></span>
                     </div>
                     <div id="notify-sticker-grid" class="notify-sticker-grid"></div>
+                    <div id="notify-sticker-meaning-editor" class="notify-sticker-meaning-editor" hidden>
+                      <h4>编辑群内理解</h4>
+                      <div id="notify-sticker-meaning-context" class="notify-sticker-facts"></div>
+                      <div class="notify-sticker-review-fields">
+                        <label>群内用途<textarea id="notify-sticker-meaning-usage" rows="3" maxlength="160"></textarea></label>
+                        <label>视角<select id="notify-sticker-meaning-perspective"></select></label>
+                      </div>
+                      <p class="settings-help-text">只修改这张图片在原群里的含义。图片事实和适用群保持原样。</p>
+                      <div class="notify-sticker-actions"><button id="notify-sticker-meaning-save" type="button" class="btn-primary compact-btn">保存理解</button><button id="notify-sticker-meaning-refresh" type="button" class="btn-secondary compact-btn">重新读取图库</button><button id="notify-sticker-meaning-cancel" type="button" class="btn-ghost compact-btn">关闭编辑</button></div>
+                      <p id="notify-sticker-meaning-error" class="settings-help-text is-invalid" role="alert" hidden></p>
+                      <p id="notify-sticker-meaning-result" class="settings-help-text" role="status"></p>
+                    </div>
                     <div class="notify-sticker-pagination"><button id="notify-sticker-page-prev" type="button" class="btn-ghost compact-btn">上一页</button><span id="notify-sticker-page-label"></span><button id="notify-sticker-page-next" type="button" class="btn-ghost compact-btn">下一页</button></div>
                     <div class="notify-sticker-bulk">
                       <span id="notify-sticker-selected-count">未选择图片</span>
@@ -3224,6 +3245,33 @@
                       <p class="settings-help-text">ZIP 内包含 manifest.json 和 memes/分类/图片。最多 64 MiB；同名包不会覆盖。</p>
                       <div class="notify-sticker-toolbar"><input id="notify-sticker-import-file" type="file" accept=".zip,application/zip" aria-label="选择 ZIP 表情包"><button id="notify-sticker-import" type="button" class="btn-ghost compact-btn">导入 ZIP</button></div>
                     </details>
+                  </div>
+                  <div id="notify-sticker-review" class="notify-sticker-panel" hidden>
+                    <p class="settings-help-text">待审图片只用于本次人工查看，审核前不会加入后续回话的表情候选。列表按需读取，每页 24 张。</p>
+                    <div class="notify-sticker-toolbar">
+                      <label>来源群<select id="notify-sticker-review-group" aria-label="待审图片来源群"></select></label>
+                      <button id="notify-sticker-review-refresh" type="button" class="btn-secondary compact-btn">读取待审图片</button>
+                    </div>
+                    <p id="notify-sticker-review-count" class="settings-help-text" role="status"></p>
+                    <div id="notify-sticker-review-grid" class="notify-sticker-review-grid"></div>
+                    <p id="notify-sticker-review-empty" class="settings-help-text">点击「读取待审图片」查看待审列表。</p>
+                    <div class="notify-sticker-pagination"><button id="notify-sticker-review-prev" type="button" class="btn-ghost compact-btn" disabled>上一页</button><span id="notify-sticker-review-page">—</span><button id="notify-sticker-review-next" type="button" class="btn-ghost compact-btn" disabled>下一页</button></div>
+                    <div id="notify-sticker-review-editor" class="notify-sticker-review-editor" hidden>
+                      <h4>确认这张图片在群里的含义</h4>
+                      <div id="notify-sticker-review-context" class="notify-sticker-facts"></div>
+                      <div class="notify-sticker-review-fields">
+                        <label>收录到表情包<select id="notify-sticker-review-pack"></select></label>
+                        <label>分类<select id="notify-sticker-review-category"></select></label>
+                        <label>图片名称<input id="notify-sticker-review-name" type="text" maxlength="64" autocomplete="off"></label>
+                        <label>标签<input id="notify-sticker-review-tags" type="text" placeholder="最多 4 个，用逗号分隔" autocomplete="off"></label>
+                        <label>群内用途<textarea id="notify-sticker-review-usage" rows="3" maxlength="160"></textarea></label>
+                        <label>视角<select id="notify-sticker-review-perspective"></select></label>
+                      </div>
+                      <p class="settings-help-text">用途与视角由图片初步推测，请结合来源确认。收录到所选表情包，仅供本群使用；是否参与回复仍由使用规则决定。</p>
+                      <div class="notify-sticker-actions"><button id="notify-sticker-review-approve" type="button" class="btn-primary compact-btn">确认收录</button><button id="notify-sticker-review-discard" type="button" class="btn-danger compact-btn">丢弃图片</button><button id="notify-sticker-review-cancel" type="button" class="btn-ghost compact-btn">关闭编辑</button></div>
+                    </div>
+                    <p id="notify-sticker-review-error" class="settings-help-text is-invalid" role="alert" hidden></p>
+                    <p id="notify-sticker-review-result" class="settings-help-text" role="status"></p>
                   </div>
                   <div id="notify-sticker-rules" class="notify-sticker-panel" hidden>
                     <p class="settings-help-text">可以混用多个包，第一项是主包。停用的包不参与选图；指定群选择为空时不发表情。</p>
@@ -3443,13 +3491,31 @@
                   <small class="settings-help-text is-invalid" id="notify-llm-provider-error" role="alert" hidden></small>
                 </section>
 
-                <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-model-title">
-                  <h3 class="subsection-title" id="notify-llm-model-title"><span>回话模型</span></h3>
-                  <div class="control-group">
-                    <label for="notify-llm-model">默认模型</label>
-                    <select id="notify-llm-model"></select>
-                    <small class="settings-help-text">真正写回复的那个模型。留空表示用第一个提供商的第一个模型。</small>
+                <section class="notify-section" aria-labelledby="notify-llm-model-title">
+                  <h3 class="subsection-title" id="notify-llm-model-title"><span>模型分工</span></h3>
+                  <div class="notify-llm-role-grid">
+                    <div class="control-group">
+                      <label for="notify-llm-model">回话模型</label>
+                      <select id="notify-llm-model" aria-describedby="notify-llm-model-selected notify-llm-model-roles-help"></select>
+                      <small class="settings-help-text notify-llm-role-selected" id="notify-llm-model-selected"></small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-vision-model">Image View 模型</label>
+                      <select id="notify-llm-vision-model" aria-describedby="notify-llm-vision-selected notify-llm-model-roles-help"></select>
+                      <small class="settings-help-text notify-llm-role-selected" id="notify-llm-vision-selected"></small>
+                    </div>
                   </div>
+                  <p class="settings-help-text" id="notify-llm-model-roles-help"></p>
+                  <div class="notify-llm-vision-test">
+                    <div class="control-group">
+                      <label for="notify-llm-vision-file">测试图片</label>
+                      <input type="file" id="notify-llm-vision-file" accept="image/png,image/jpeg,image/gif,image/webp" aria-describedby="notify-llm-vision-test-help">
+                    </div>
+                    <button type="button" class="btn-secondary compact-btn" id="notify-llm-vision-test" disabled>测试 Image View</button>
+                  </div>
+                  <p class="settings-help-text" id="notify-llm-vision-test-help">选择一张不超过 8 MiB 的图片，测试当前 Image View 选择。只测试，不保存设置或收录图片。</p>
+                  <p class="settings-help-text notify-llm-vision-result" id="notify-llm-vision-result" role="status" aria-live="polite"></p>
+                  <small class="settings-help-text is-invalid" id="notify-llm-vision-error" role="alert" hidden></small>
                 </section>
 
                 <section class="notify-section notify-llm-half" aria-labelledby="notify-llm-comment-live-title">

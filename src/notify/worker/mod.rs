@@ -398,6 +398,9 @@ pub struct Worker {
     follow_ups: Vec<caption::FollowUp>,
     /// Short-term turns and the per-group job slots. One lock, no await inside.
     llm_memory: std::sync::Arc<std::sync::Mutex<super::llm::memory::Memory>>,
+    /// Pixel-only facts and extra recognition budget. Settings reloads retain
+    /// both; no image bytes or per-group interpretation are cached here.
+    llm_images: super::llm::image_state::Shared,
     /// Every social fact about a group: transcript, attention, fatigue, mute,
     /// sticker streak, unasked streak, heard rate and talk budget. Held only for
     /// short synchronous blocks, never across an await.
@@ -609,6 +612,8 @@ impl Worker {
             "capable_nodes": self.capable_nodes.0,
             "cluster_nodes": self.capable_nodes.1,
             "commands_enabled": self.cfg.commands_enabled,
+            "image_collection": super::llm::image_state::lock(&self.llm_images)
+                .view(self.cfg.llm.image_extra_hourly),
             "live_events_enabled": self.cfg.live_events_enabled,
             "pending_live_events": ledger.live.pending(),
             "active_push": ledger

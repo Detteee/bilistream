@@ -82,6 +82,7 @@ pub(super) struct Asked<'a> {
     pub(super) msg_id: &'a str,
     pub(super) content: &'a str,
     pub(super) attachment: Option<&'a gateway::Attachment>,
+    pub(super) image: Option<super::super::llm::visual::Source>,
     pub(super) author: Option<&'a str>,
     /// What the judge thought the reply should say. Only the judged door has
     /// one, and only that door should pass it.
@@ -163,6 +164,7 @@ pub(super) struct InflightDrain {
     pub(super) author: Option<String>,
     pub(super) content: String,
     pub(super) attachment: Option<gateway::Attachment>,
+    pub(super) image: Option<super::super::llm::visual::Source>,
     pub(super) signal: participation::Signal,
     pub(super) at: u64,
 }
@@ -198,6 +200,7 @@ fn take_inflight_drain(
                 author: slot.author,
                 content: slot.text,
                 attachment,
+                image: slot.image,
                 signal: slot.signal,
                 at: now,
             })
@@ -243,6 +246,12 @@ impl Worker {
     /// Record what the gateway just told us about a group. Roster writes are
     /// small and this path is rare; failures only log.
     pub(super) fn note_group(&mut self, openid: &str, now: u64, change: GroupChange) {
+        if matches!(change, GroupChange::Left) {
+            self.participation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain_images(|group| group != openid);
+        }
         let result = match change {
             GroupChange::Discovered => {
                 super::super::groups::discovered(&self.store, openid, now, &self.node_id)
@@ -285,6 +294,7 @@ impl Worker {
             return;
         }
         let content = super::super::format::plain_text(content);
+        self.observe_group_image(openid, msg_id, &content, attachment, quote, now);
         // Observe before any gate: the transcript is the judge's whole input,
         // and an `@` is the strongest reason the group is paying attention.
         let line = super::super::llm::room::LogLine::member(
@@ -363,6 +373,7 @@ impl Worker {
         signal: participation::Signal,
         author: Option<&str>,
         attachment: Option<&gateway::Attachment>,
+        image: Option<super::super::llm::visual::Source>,
         now: u64,
     ) {
         let (ctype, url) = match attachment {
@@ -373,7 +384,9 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .capture_followup(openid, now, msg_id, content, signal, author, ctype, url);
+            .capture_followup(
+                openid, now, msg_id, content, signal, author, ctype, url, image,
+            );
         let reason = if supersede {
             super::pipeline::Reason::InflightSupersede
         } else {
@@ -404,6 +417,7 @@ impl Worker {
             &drain.msg_id,
             &drain.content,
             drain.attachment.as_ref(),
+            drain.image,
             drain.author.as_deref(),
             drain.signal,
             drain.at,
@@ -427,6 +441,7 @@ impl Worker {
         msg_id: &str,
         content: &str,
         attachment: Option<&gateway::Attachment>,
+        image: Option<super::super::llm::visual::Source>,
         author: Option<&str>,
         signal: participation::Signal,
         now: u64,
@@ -466,6 +481,7 @@ impl Worker {
                     msg_id,
                     content,
                     attachment,
+                    image,
                     author,
                     brief: None,
                     force_followup: false,
@@ -591,6 +607,7 @@ impl Worker {
                     content,
                     snapshot,
                     attachment,
+                    image,
                     author,
                     post_bot_armed_at,
                     true,
@@ -612,6 +629,7 @@ impl Worker {
                         msg_id,
                         content,
                         attachment,
+                        image,
                         author,
                         brief: None,
                         force_followup: false,
@@ -781,6 +799,35 @@ impl Worker {
             .quote_of(group, msg_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn observe_group_image(
+        &self,
+        group: &str,
+        msg_id: &str,
+        content: &str,
+        attachment: Option<&gateway::Attachment>,
+        quote: Option<&gateway::Quote>,
+        now: u64,
+    ) {
+        let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cfg.llm.enabled && self.roster.assistant_target(group).is_some() {
+            book.observe_image(group, msg_id, content, attachment, quote, now);
+        } else {
+            book.retain_images(|candidate| candidate != group);
+        }
+    }
+
+    fn selected_image(
+        &self,
+        group: &str,
+        msg_id: &str,
+    ) -> Option<super::super::llm::visual::Source> {
+        self.participation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .image_for(group, msg_id)
+    }
+
     /// The quote as the transcript keeps it, and whether it is a quote of us:
     /// its handle is one QQ gave a message of ours, or, when the handle is
     /// unknown, its words are one of our recent lines.
@@ -861,6 +908,7 @@ impl Worker {
                 participation::Signal::Addressed,
                 author,
                 attachment,
+                None,
                 now,
             );
             return;
@@ -871,6 +919,7 @@ impl Worker {
                 msg_id,
                 content,
                 attachment,
+                image: None,
                 author,
                 brief: None,
                 force_followup: false,
@@ -932,26 +981,30 @@ impl Worker {
         reply
     }
 
-    /// The sticker names the model may use this turn. Empty when the switch is
-    /// off or the gallery is empty, which is also what keeps the prompt's
-    /// sticker section out of the text.
-    /// The routes for this turn, with the picture only when some relay can
-    /// actually look at it. Falling back to text is not a downgrade the user
-    /// should have to ask for: a model without vision would otherwise leave the
-    /// message unanswered, which reads like the bot is broken.
-    fn routes_for(
+    /// The same role plan feeds private chat, group replies and live captions.
+    /// Reply and Image View keep their independent selections.
+    fn routes_for(&self) -> super::super::llm::ReplyPlan {
+        super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers)
+    }
+
+    pub(super) fn reply_deadline(
         &self,
-        image_url: &mut Option<String>,
-    ) -> Vec<super::super::llm::complete::Route> {
-        if image_url.is_some() {
-            let vision = super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, true);
-            if !vision.is_empty() {
-                return vision;
-            }
-            tracing::info!("这条带图，但没有配能看图的模型，按文字回答");
-            *image_url = None;
-        }
-        super::super::llm::plan_routes(&self.cfg.llm, &self.llm_providers, false)
+        chat: Chat,
+        session: &str,
+        reply: &Reply,
+    ) -> tokio::time::Instant {
+        let remaining = match reply {
+            Reply::Passive(ticket) => self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remaining_window(super::now_secs(), chat, session, ticket),
+            // An active answer has no passive expiry, but must stay bounded
+            // by the same group-response window rather than run indefinitely.
+            Reply::Active => outbound::PASSIVE_WINDOW_GROUP,
+        };
+        tokio::time::Instant::now()
+            + std::time::Duration::from_secs(remaining.saturating_sub(super::SEND_CAP_SECS))
     }
 
     /// Say out loud when a message carried something we cannot hand over: a
@@ -972,13 +1025,14 @@ impl Worker {
     pub(super) fn sticker_catalog(
         &self,
         scope: super::super::llm::memory::Scope,
+        query: &str,
     ) -> super::super::stickers::Catalog {
         if self.cfg.llm.stickers {
             let local_id = match scope {
                 super::super::llm::memory::Scope::Group(id) => Some(id),
                 super::super::llm::memory::Scope::Direct => None,
             };
-            super::super::stickers::catalog(&self.store, local_id)
+            super::super::stickers::catalog_for(&self.store, local_id, query)
         } else {
             super::super::stickers::Catalog::default()
         }
@@ -1017,11 +1071,11 @@ impl Worker {
         };
         // A picture in private chat is the same picture: it reaches the model
         // exactly as a group image does.
-        let mut image_url = attachment
+        let image_url = attachment
             .filter(|attachment| attachment.is_image())
             .map(|attachment| attachment.url.clone());
-        let routes = self.routes_for(&mut image_url);
-        if routes.is_empty() {
+        let plan = self.routes_for();
+        if plan.reply.is_empty() {
             return;
         }
         // Claim the next sequence number *now*, not inside the spawned job:
@@ -1047,7 +1101,8 @@ impl Worker {
         let job = super::super::llm::Job {
             sender,
             http: self.llm_http.clone(),
-            routes,
+            plan,
+            deadline: self.reply_deadline(Chat::C2c, openid, &reply),
             search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             tools_cfg: self.cfg.llm.tools.clone(),
             store: Arc::clone(&self.store),
@@ -1066,6 +1121,7 @@ impl Worker {
             speaker: None,
             members: false,
             image_url,
+            group_image: None,
             pins: self.cfg.llm.pins.clone(),
             // Private chat builds no episodes; `run` also refuses to distil a
             // non-group scope, so this switch only saves the work.
@@ -1075,7 +1131,7 @@ impl Worker {
             transcript: super::super::llm::room::Transcript::default(),
             quote: None,
             brief: None,
-            stickers: self.sticker_catalog(scope),
+            stickers: self.sticker_catalog(scope, content),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
             force_followup: false,
@@ -1127,6 +1183,7 @@ impl Worker {
         let addressed =
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
+        self.observe_group_image(openid, msg_id, &content, attachment, quote, now);
         let sticker = is_sticker(&content, attachment);
         let quoted = self.quoted(openid, quote);
         if addressed {
@@ -1279,7 +1336,9 @@ impl Worker {
             participation::Plan::AskJudge(_) | participation::Plan::Answer(_)
         ) && self.conversation_inflight(openid)
         {
-            self.coalesce_inbound(openid, msg_id, &content, signal, author, attachment, now);
+            self.coalesce_inbound(
+                openid, msg_id, &content, signal, author, attachment, None, now,
+            );
             return;
         }
         match plan {
@@ -1363,6 +1422,7 @@ impl Worker {
                     &content,
                     snapshot,
                     attachment,
+                    self.selected_image(openid, msg_id),
                     author,
                     post_bot_armed_at,
                     followup_arm,
@@ -1383,6 +1443,7 @@ impl Worker {
                         msg_id,
                         content: &content,
                         attachment,
+                        image: None,
                         author,
                         brief: None,
                         force_followup: false,
@@ -1458,7 +1519,9 @@ impl Worker {
     /// hardest thing to debug from the outside, so this line is `info`.
     pub(super) fn log_assistant_readiness(&self) {
         let llm = &self.cfg.llm;
-        let providers = super::super::llm::plan_routes(llm, &self.llm_providers, false).len();
+        let providers = super::super::llm::plan_routes(llm, &self.llm_providers)
+            .reply
+            .len();
         let groups = self.roster.assistant_count();
         let decide_key = !self.llm_decide_key.is_empty();
         let comment = llm.comment_live;
@@ -1564,6 +1627,7 @@ impl Worker {
         content: &str,
         snapshot: participation::JudgeSnapshot,
         attachment: Option<&gateway::Attachment>,
+        image: Option<super::super::llm::visual::Source>,
         author: Option<&str>,
         post_bot_armed_at: Option<u64>,
         followup_arm: bool,
@@ -1798,6 +1862,7 @@ impl Worker {
                             author,
                             content: candidate,
                             attachment,
+                            image,
                             brief,
                             force_followup: followup_arm,
                             at,
@@ -1934,6 +1999,7 @@ impl Worker {
             msg_id,
             content,
             attachment,
+            image,
             author,
             brief,
             force_followup,
@@ -2005,7 +2071,9 @@ impl Worker {
                 super::super::llm::Trigger::Chance => participation::Signal::Chance,
                 _ => participation::Signal::Skip,
             };
-            self.coalesce_inbound(openid, msg_id, content, signal, author, attachment, now);
+            self.coalesce_inbound(
+                openid, msg_id, content, signal, author, attachment, image, now,
+            );
             return;
         };
         let Some(sender) = self.group_sender() else {
@@ -2013,11 +2081,21 @@ impl Worker {
             log_reason(Reason::NoSender, "QQ 群助手无发送身份");
             return;
         };
-        let mut image_url = attachment
-            .filter(|attachment| attachment.is_image())
-            .map(|attachment| attachment.url.clone());
-        let routes = self.routes_for(&mut image_url);
-        if routes.is_empty() {
+        let source = image
+            .or_else(|| self.selected_image(openid, msg_id))
+            .or_else(|| {
+                attachment
+                    .filter(|attachment| attachment.is_image())
+                    .map(|attachment| {
+                        super::super::llm::visual::Source::new(
+                            attachment,
+                            super::super::stickers::understand::SourceKind::Current,
+                            content,
+                        )
+                    })
+            });
+        let plan = self.routes_for();
+        if plan.reply.is_empty() {
             self.drop_decision(openid, now, msg_id, Reason::NoRoute.id());
             log_reason(Reason::NoRoute, "QQ 群助手无可用线路");
             return;
@@ -2032,7 +2110,8 @@ impl Worker {
         let job = super::super::llm::Job {
             sender,
             http: self.llm_http.clone(),
-            routes,
+            plan,
+            deadline: self.reply_deadline(Chat::Group, openid, &reply),
             search: super::super::llm::search_of(&self.cfg.llm, &self.llm_search_keys),
             tools_cfg: self.cfg.llm.tools.clone(),
             store: Arc::clone(&self.store),
@@ -2046,7 +2125,14 @@ impl Worker {
             trigger,
             speaker: author.map(str::to_string),
             members: self.cfg.llm.members,
-            image_url,
+            image_url: None,
+            group_image: source.map(|source| super::super::llm::visual::Group {
+                source,
+                local_id,
+                state: Arc::clone(&self.llm_images),
+                collect: self.cfg.llm.collect_images,
+                extra_limit: self.cfg.llm.image_extra_hourly,
+            }),
             pins: self.cfg.llm.pins.clone(),
             episodic: self.cfg.llm.episodic,
             sources: super::super::llm::knowledge::SourcePlan::of(&self.cfg.llm),
@@ -2054,7 +2140,13 @@ impl Worker {
             quote: self.quote_of(openid, msg_id),
             brief: brief.cloned(),
             // H2: every door sees the sticker catalog.
-            stickers: self.sticker_catalog(scope),
+            stickers: self.sticker_catalog(
+                scope,
+                &match self.quote_of(openid, msg_id) {
+                    Some(quote) => format!("{content} {}", quote.text),
+                    None => content.to_string(),
+                },
+            ),
             memory_cfg: self.cfg.llm.memory.clone(),
             now,
             force_followup,

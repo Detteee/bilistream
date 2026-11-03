@@ -155,6 +155,11 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     direct: true,
     stickers: true,
     model: '',
+    model_provider: '',
+    vision_provider: '',
+    vision_model: '',
+    collect_images: false,
+    image_extra_hourly: 6,
     pins: ['直播公告在主群置顶', '回答尽量两行内'],
     aliases: ['小肥鱼', '鱼鱼'],
     wake: { name: true, topic: true, permille: 30, keywords: ['直播', '开播', '下播', '播什么'] },
@@ -162,8 +167,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     personas: llmPersonas(),
     ...config.llm,
   });
-  const llmReadback = () => ({
-    providers: [{
+  let llmProviders = [{
       id: 'p1',
       name: 'DeepSeek 官方',
       base_url: 'https://api.deepseek.com',
@@ -172,7 +176,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       thinking_format: 'deepseek',
       api_key_set: true,
       models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts: [] }],
-    }],
+    }];
+  const llmReadback = () => ({
+    providers: llmProviders,
     memory: memoryFacts,
     members: memberNotes,
     knowledge: knowledgeDocuments.map(knowledgeMetadata),
@@ -315,6 +321,33 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
+      if (path === '/api/notify/llm/providers' && method === 'PUT') {
+        if (body.expected_revision != null && body.expected_revision !== revision) {
+          return [409, { success: false, data: { code: 'revision_conflict', current_revision: revision } }];
+        }
+        llmProviders = (body.providers || []).map((provider, index) => {
+          const previous = llmProviders.find(saved => saved.id === provider.id);
+          return {
+            id: provider.id || `p${index + 1}`, name: provider.name,
+            base_url: provider.base_url || previous?.base_url || '',
+            protocol: provider.protocol, auth: provider.auth, thinking_format: provider.thinking_format,
+            models: provider.models || [],
+            api_key_set: Object.hasOwn(provider, 'api_key') ? Boolean(provider.api_key?.trim()) : previous?.api_key_set === true,
+          };
+        });
+        revision += 1;
+        return [200, { success: true, data: { revision, secret_revision: 1, providers: llmProviders } }];
+      }
+      if (path === '/api/notify/llm/vision/test' && method === 'POST') {
+        const provider = llmProviders.find(saved => saved.id === body.provider_id);
+        if (!provider?.api_key_set || !provider.models.some(model => model.id === body.model_id && model.vision)) {
+          return [400, { success: false, data: { code: 'vision_unavailable' } }];
+        }
+        if (!body.image_base64 || body.image_base64.startsWith('data:')) {
+          return [400, { success: false, data: { code: 'invalid_field', field: 'image_base64' } }];
+        }
+        return [200, { success: true, data: { description: '示例图片描述（本地测试夹具）', elapsed_ms: 12 } }];
+      }
       if (path === '/api/notify/llm/search' && method === 'PUT') {
         if (body.expected_revision != null && body.expected_revision !== revision) {
           return [409, { success: false, data: { code: 'revision_conflict', current_revision: revision } }];
@@ -467,7 +500,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       }
       if (path === '/api/notify/status' && method === 'GET') {
         const push = activePush();
-        return [200, { success: true, data: { ...(ny() ? nyStatus() : status()), ...(push ? { active_push: push } : {}), ...watchStatus() } }];
+        return [200, { success: true, data: { ...(ny() ? nyStatus() : status()), ...(push ? { active_push: push } : {}), ...watchStatus(), image_collection: { extra_used: 0, extra_limit: llmConfig().image_extra_hourly, extra_remaining: llmConfig().image_extra_hourly } } }];
       }
       if (path !== '/api/notify') return null;
       if (method === 'GET') return [200, { success: true, data: cred() ? credSettings(settings()) : ny() ? nySettings(settings()) : settings() }];

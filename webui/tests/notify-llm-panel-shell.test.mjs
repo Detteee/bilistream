@@ -174,7 +174,7 @@ test('就绪清单：缺密钥是警告，关着是灰的，配好是对勾', ()
   const ready = llmReadiness({
     ready: true,
     switches: { auto: true },
-    providers: [{ set: true, models: [{ id: 'm' }] }],
+    providers: [{ id: 'p1', set: true, base_url: 'https://example.com/v1', models: [{ id: 'm' }] }],
     decide: { enabled: true, key_set: true },
     search: { enabled: true, providers: [{ enabled: true, kind: 'bing', key_set: false }] },
   });

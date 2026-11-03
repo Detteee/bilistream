@@ -5,7 +5,7 @@ import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
 import { createFontLibraryController } from './notify-font-library.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
-import { notifyLlmUpdate } from './notify-llm.js';
+import { notifyLlmUpdate, notifyLlmStatus } from './notify-llm.js';
 import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
@@ -1100,6 +1100,7 @@ export async function loadNotifySettings() {
 function setStatus(data, token) {
   if (!data || token < statusSeq) return false;
   status = data;
+  notifyLlmStatus(data);
   statusAt = Date.now();
   statusSeq = token;
   return true;

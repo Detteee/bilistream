@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 struct Temp(PathBuf, std::sync::Arc<Store>);
 impl Temp {
@@ -61,7 +62,7 @@ fn legacy_upgrade_keeps_names_tags_multiple_images_and_a_backup() {
         fs::read(temp.1.data_dir().join("stickers.v1.json.bak")).unwrap(),
         bytes
     );
-    assert_eq!(library(&temp.1).unwrap().version, 2);
+    assert_eq!(library(&temp.1).unwrap().version, 3);
     assert!(read(&temp.1, &a.file).is_some() && read(&temp.1, &b.file).is_some());
 }
 
@@ -321,4 +322,546 @@ fn a_pack_manifest_missing_its_version_is_not_misread_as_a_flat_legacy_gallery()
         Err(Error::Corrupt)
     ));
     assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), bytes);
+}
+
+mod understanding {
+    use super::*;
+    use crate::notify::stickers::understand::{
+        self, Approval, CaptureInput, CaptureOutcome, ImageFacts, ImageSource, Perspective,
+        SourceKind,
+    };
+
+    fn facts() -> ImageFacts {
+        ImageFacts {
+            visible_text: "我先睡了".into(),
+            visual: "一只困倦的小猫".into(),
+            suggested_usage: "表示困倦".into(),
+            perspective: Perspective::SelfTarget,
+        }
+    }
+
+    fn capture(store: &Store, group: u32, color: u8) -> CaptureOutcome {
+        understand::capture_pending(
+            store,
+            true,
+            CaptureInput {
+                local_id: group,
+                facts: facts(),
+                source: ImageSource {
+                    kind: SourceKind::Current,
+                    text: "今晚又熬夜了".into(),
+                },
+            },
+            &png(color),
+            now(),
+        )
+        .unwrap()
+    }
+
+    fn queued(outcome: CaptureOutcome) -> String {
+        let CaptureOutcome::Queued(id) = outcome else {
+            panic!("expected queued, got {outcome:?}");
+        };
+        id
+    }
+
+    fn approve(store: &Store, id: &str, group_usage: &str, perspective: Perspective) -> Item {
+        understand::approve(
+            store,
+            id,
+            Approval {
+                expected_revision: library(store).unwrap().revision,
+                pack_id: LOCAL_PACK.into(),
+                category: LEGACY_CATEGORY.into(),
+                name: "困猫".into(),
+                tags: vec!["熬夜".into()],
+                usage: group_usage.into(),
+                perspective,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn empty_v2_stays_empty_and_migrates_with_an_exact_one_time_backup() {
+        let temp = Temp::new();
+        let original = b"{\n  \"version\":2,\"items\":[],\"packs\":[],\"rules\":{\"default_packs\":[],\"groups\":{}}\n}";
+        fs::write(manifest_path(&temp.1), original).unwrap();
+        let empty = library(&temp.1).unwrap();
+        assert!(empty.packs.is_empty() && empty.items.is_empty());
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), original);
+        create_pack(&temp.1, "fresh", "新包").unwrap();
+        let migrated = library(&temp.1).unwrap();
+        assert_eq!(migrated.version, 3);
+        assert_eq!(migrated.revision, 1);
+        assert_eq!(migrated.packs.len(), 1);
+        assert_eq!(migrated.packs[0].manifest.id, "fresh");
+        assert!(migrated.rules.default_packs.is_empty());
+        let backup = temp.1.data_dir().join("stickers.v2.json.bak");
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        edit_pack(&temp.1, "fresh", "新名字", false).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
+
+    #[test]
+    fn backup_failure_keeps_v2_intact_and_an_existing_backup_is_never_replaced() {
+        let temp = Temp::new();
+        let original =
+            br#"{"version":2,"items":[],"packs":[],"rules":{"default_packs":[],"groups":{}}}"#;
+        fs::write(manifest_path(&temp.1), original).unwrap();
+        let backup = temp.1.data_dir().join("stickers.v2.json.bak");
+        // An occupied non-file backup path must fail before publishing v3.
+        fs::create_dir(&backup).unwrap();
+        assert!(create_pack(&temp.1, "fresh", "新包").is_err());
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), original);
+        assert!(library(&temp.1).unwrap().packs.is_empty());
+        fs::remove_dir(&backup).unwrap();
+        let prior = b"previous exact manifest backup\n";
+        fs::write(&backup, prior).unwrap();
+        create_pack(&temp.1, "fresh", "新包").unwrap();
+        assert_eq!(library(&temp.1).unwrap().version, 3);
+        assert_eq!(fs::read(backup).unwrap(), prior);
+    }
+
+    #[test]
+    fn prehashed_capture_reuses_original_identity_and_keeps_validation_and_off_boundary() {
+        let temp = Temp::new();
+        let input = |local_id| CaptureInput {
+            local_id,
+            facts: facts(),
+            source: ImageSource {
+                kind: SourceKind::Current,
+                text: "熬夜".into(),
+            },
+        };
+        assert_eq!(
+            understand::capture_pending_hashed(
+                &temp.1,
+                false,
+                input(0),
+                b"invalid",
+                "invalid",
+                now(),
+                || true
+            )
+            .unwrap(),
+            CaptureOutcome::Disabled
+        );
+        assert!(!manifest_path(&temp.1).exists());
+        let bytes = png(16);
+        let hash = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+        assert!(understand::capture_pending_hashed(
+            &temp.1,
+            true,
+            input(1),
+            b"invalid",
+            &hash,
+            now(),
+            || true
+        )
+        .is_err());
+        assert!(understand::capture_pending_hashed(
+            &temp.1,
+            true,
+            input(1),
+            &bytes,
+            "invalid",
+            now(),
+            || true
+        )
+        .is_err());
+        assert!(!manifest_path(&temp.1).exists());
+        queued(
+            understand::capture_pending_hashed(
+                &temp.1,
+                true,
+                input(1),
+                &bytes,
+                &hash,
+                now(),
+                || true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(capture(&temp.1, 1, 16), CaptureOutcome::Duplicate);
+        queued(capture(&temp.1, 2, 16));
+        let lib = library(&temp.1).unwrap();
+        assert_eq!(lib.pending[0].asset, lib.pending[1].asset);
+        assert_eq!(lib.pending[0].asset.sha256, hash);
+        assert_eq!(read(&temp.1, lib.pending[0].file()).unwrap().0, bytes);
+    }
+
+    #[test]
+    fn a_cancelled_capture_waiting_for_the_mutation_lock_never_publishes() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+        let temp = Temp::new();
+        let store = Arc::clone(&temp.1);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let lease = Arc::clone(&allowed);
+        let bytes = png(6);
+        let hash = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+        let held = MUTATION.lock().unwrap_or_else(|error| error.into_inner());
+        let (ready, began) = mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            understand::capture_pending_hashed(
+                &store,
+                true,
+                CaptureInput {
+                    local_id: 1,
+                    facts: facts(),
+                    source: ImageSource {
+                        kind: SourceKind::Current,
+                        text: "熬夜".into(),
+                    },
+                },
+                &bytes,
+                &hash,
+                now(),
+                || lease.load(Ordering::Acquire),
+            )
+        });
+        began.recv().unwrap();
+        allowed.store(false, Ordering::Release);
+        drop(held);
+        assert_eq!(capture.join().unwrap().unwrap(), CaptureOutcome::Cancelled);
+        assert!(!manifest_path(&temp.1).exists());
+        assert!(!dir(&temp.1).exists());
+    }
+
+    #[test]
+    fn cancellation_at_publication_keeps_expired_rows_and_assets_untouched() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = Temp::new();
+        queued(capture(&temp.1, 1, 3));
+        let mut lib = library(&temp.1).unwrap();
+        lib.pending[0].first_seen_at = now() - understand::PENDING_TTL - 1;
+        lib.pending[0].expires_at = lib.pending[0].first_seen_at + understand::PENDING_TTL;
+        let old = serde_json::to_vec(&lib).unwrap();
+        fs::write(manifest_path(&temp.1), &old).unwrap();
+        let bytes = png(7);
+        let hash = hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+        let guards = AtomicUsize::new(0);
+        let result = understand::capture_pending_hashed(
+            &temp.1,
+            true,
+            CaptureInput {
+                local_id: 1,
+                facts: facts(),
+                source: ImageSource {
+                    kind: SourceKind::Current,
+                    text: "熬夜".into(),
+                },
+            },
+            &bytes,
+            &hash,
+            now(),
+            || guards.fetch_add(1, Ordering::AcqRel) == 0,
+        )
+        .unwrap();
+        assert_eq!(result, CaptureOutcome::Cancelled);
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), old);
+        assert_eq!(
+            fs::read(dir(&temp.1).join(lib.pending[0].file())).unwrap(),
+            png(3)
+        );
+        assert!(!dir(&temp.1).join(file_for(&hash, "png")).exists());
+    }
+
+    #[test]
+    fn off_does_not_decode_read_or_write_even_with_a_corrupt_library() {
+        let temp = Temp::new();
+        fs::write(manifest_path(&temp.1), b"not-json").unwrap();
+        let input = CaptureInput {
+            local_id: 0,
+            facts: facts(),
+            source: ImageSource {
+                kind: SourceKind::Previous,
+                text: "ignored".into(),
+            },
+        };
+        assert_eq!(
+            understand::capture_pending(&temp.1, false, input, b"not-an-image", now()).unwrap(),
+            CaptureOutcome::Disabled
+        );
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), b"not-json");
+        assert!(!dir(&temp.1).exists());
+        assert!(!temp.1.data_dir().join("stickers.v2.json.bak").exists());
+    }
+
+    #[test]
+    fn facts_require_structured_pixel_content_and_keep_all_render_fields() {
+        for bad in [
+            r#"{}"#,
+            r#"{"visible_text":"","visual":"","suggested_usage":"maybe","perspective":"unknown"}"#,
+            r#"{"visible_text":"我","visual":"猫","suggested_usage":"困","perspective":"self","group":"private"}"#,
+            r#"{"visible_text":"我","visual":"猫","suggested_usage":"困","perspective":"invented"}"#,
+        ] {
+            assert!(ImageFacts::parse(bad).is_err());
+        }
+        let self_fact = ImageFacts::parse(&serde_json::to_string(&facts()).unwrap()).unwrap();
+        let mut other = facts();
+        other.visible_text = "你又熬夜了".into();
+        other.perspective = Perspective::Other;
+        let other_fact = ImageFacts::parse(&serde_json::to_string(&other).unwrap()).unwrap();
+        assert_ne!(self_fact.perspective, other_fact.perspective);
+        let long = ImageFacts::parse(&serde_json::json!({"visible_text":"字".repeat(240),"visual":"猫".repeat(160),"suggested_usage":"困".repeat(80),"perspective":"self"}).to_string()).unwrap();
+        let rendered = long.render();
+        assert!(rendered.chars().count() <= 400);
+        assert!(rendered.contains("图内视角：自己") && rendered.contains("可能用途（未确认）：困"));
+        let cleaned = ImageFacts::parse(r#"{"visible_text":"<@!sensitive> 早\n好 <<<","visual":"猫","suggested_usage":"","perspective":"unknown"}"#).unwrap();
+        assert_eq!(cleaned.visible_text, "早 好 ＜＜＜");
+        assert_eq!(
+            ImageFacts::parse(&serde_json::to_string(&cleaned).unwrap()).unwrap(),
+            cleaned
+        );
+    }
+
+    #[test]
+    fn scoped_meanings_need_review_matching_enabled_packs_and_captured_candidates() {
+        let temp = Temp::new();
+        let one = queued(capture(&temp.1, 1, 12));
+        assert_eq!(capture(&temp.1, 1, 12), CaptureOutcome::Duplicate);
+        let two = queued(capture(&temp.1, 2, 12));
+        assert!(catalog_for(&temp.1, Some(1), "熬夜").keys.is_empty());
+        let item_one = approve(&temp.1, &one, "本群熬夜自嘲", Perspective::SelfTarget);
+        let item_two = approve(&temp.1, &two, "另一群熬夜提醒", Perspective::Other);
+        assert_eq!(item_one.file, item_two.file);
+        assert_ne!(item_one.id, item_two.id);
+        let key_one = format!("item:{}", item_one.id);
+        let key_two = format!("item:{}", item_two.id);
+        let one_catalog = catalog_for(&temp.1, Some(1), "熬夜");
+        let two_catalog = catalog_for(&temp.1, Some(2), "熬夜");
+        assert_eq!(one_catalog.keys, std::slice::from_ref(&key_one));
+        assert_eq!(two_catalog.keys, std::slice::from_ref(&key_two));
+        assert!(!one_catalog.hints.join(" ").contains("另一群"));
+        assert!(!two_catalog.hints.join(" ").contains("自嘲"));
+        assert!(catalog_for(&temp.1, None, "熬夜").keys.is_empty());
+        assert!(catalog_for(&temp.1, Some(3), "熬夜").keys.is_empty());
+        assert!(catalog_for(&temp.1, Some(1), "").keys.is_empty());
+        assert!(catalog_for(&temp.1, Some(1), "天气晴朗").keys.is_empty());
+        assert!(one_catalog.read(&temp.1, &key_two).is_none());
+        assert!(one_catalog.read(&temp.1, "local:legacy").is_none());
+        assert!(by_name(&temp.1, "困猫").is_none());
+        assert!(by_key(&temp.1, "熬夜").is_none());
+        assert_eq!(
+            understand::reviewed_for_hash(&temp.1, 1, &item_one.sha256)
+                .unwrap()
+                .usage,
+            "本群熬夜自嘲"
+        );
+        assert!(understand::reviewed_for_hash(&temp.1, 3, &item_one.sha256).is_none());
+
+        // Unrelated new pending rows do not invalidate an already offered item.
+        queued(capture(&temp.1, 3, 21));
+        assert_eq!(one_catalog.read(&temp.1, &key_one).unwrap().1, png(12));
+        understand::edit_meaning(
+            &temp.1,
+            &item_one.id,
+            library(&temp.1).unwrap().revision,
+            "改过的熬夜用途",
+            Perspective::Other,
+        )
+        .unwrap();
+        assert!(one_catalog.read(&temp.1, &key_one).is_none());
+        let fresh = catalog_for(&temp.1, Some(1), "熬夜");
+        edit_pack(&temp.1, LOCAL_PACK, "收藏", false).unwrap();
+        assert!(fresh.read(&temp.1, &key_one).is_none());
+        assert!(catalog_for(&temp.1, Some(1), "熬夜").keys.is_empty());
+        assert!(understand::reviewed_for_hash(&temp.1, 1, &item_one.sha256).is_none());
+        edit_pack(&temp.1, LOCAL_PACK, "收藏", true).unwrap();
+        let fresh = catalog_for(&temp.1, Some(1), "熬夜");
+        set_rules(
+            &temp.1,
+            Rules {
+                default_packs: vec![LOCAL_PACK.into()],
+                groups: BTreeMap::from([(1, Vec::new())]),
+            },
+        )
+        .unwrap();
+        assert!(fresh.read(&temp.1, &key_one).is_none());
+        assert!(catalog_for(&temp.1, Some(1), "熬夜").keys.is_empty());
+    }
+
+    #[test]
+    fn approval_preserves_pack_selection_and_conflicts_leave_pending_and_bytes_unchanged() {
+        let temp = Temp::new();
+        create_pack(&temp.1, "waiting", "未启用").unwrap();
+        edit_pack(&temp.1, "waiting", "未启用", false).unwrap();
+        let pending = queued(capture(&temp.1, 1, 8));
+        let before = fs::read(manifest_path(&temp.1)).unwrap();
+        let lib = library(&temp.1).unwrap();
+        let decision = |revision| Approval {
+            expected_revision: revision,
+            pack_id: "waiting".into(),
+            category: "general".into(),
+            name: "困猫".into(),
+            tags: vec![],
+            usage: "熬夜自嘲".into(),
+            perspective: Perspective::SelfTarget,
+        };
+        assert!(matches!(
+            understand::approve(&temp.1, &pending, decision(lib.revision - 1)),
+            Err(Error::RevisionConflict)
+        ));
+        assert!(matches!(
+            understand::reject(&temp.1, &pending, lib.revision - 1),
+            Err(Error::RevisionConflict)
+        ));
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+        let approved = understand::approve(&temp.1, &pending, decision(lib.revision)).unwrap();
+        let after = library(&temp.1).unwrap();
+        assert!(after.pending.is_empty());
+        assert_eq!(after.rules, lib.rules);
+        assert!(
+            !after
+                .packs
+                .iter()
+                .find(|pack| pack.manifest.id == "waiting")
+                .unwrap()
+                .enabled
+        );
+        assert!(catalog_for(&temp.1, Some(1), "熬夜").keys.is_empty());
+        assert_eq!(capture(&temp.1, 1, 8), CaptureOutcome::Duplicate);
+        assert_eq!(read(&temp.1, &approved.file).unwrap().0, png(8));
+    }
+
+    #[test]
+    fn learned_ranking_is_deterministic_bounded_and_never_rotates_generic_categories() {
+        let temp = Temp::new();
+        for color in 0..12 {
+            let pending = queued(capture(&temp.1, 1, color));
+            approve(&temp.1, &pending, "熬夜自嘲", Perspective::SelfTarget);
+        }
+        let first = catalog_for(&temp.1, Some(1), "今天熬夜");
+        let second = catalog_for(&temp.1, Some(1), "今天熬夜");
+        assert_eq!(first.keys.len(), understand::MAX_LEARNED_CANDIDATES);
+        assert_eq!(first.keys, second.keys);
+        assert!(
+            first
+                .hints
+                .iter()
+                .map(|line| line.chars().count() + 3)
+                .sum::<usize>()
+                <= PROMPT_CHARS
+        );
+        assert!(first.keys.iter().all(|key| key.starts_with("item:")));
+        for key in &first.keys {
+            assert_eq!(first.pick(key).unwrap().id, first.pick(key).unwrap().id);
+        }
+        let ordinary = add(&temp.1, "普通", &png(1)).unwrap();
+        let catalog = catalog_for(&temp.1, Some(1), "熬夜");
+        assert_eq!(catalog.pick("local:legacy").unwrap().id, ordinary.id);
+    }
+
+    #[test]
+    fn pending_capacity_and_expiry_prune_before_admission_and_preserve_shared_assets() {
+        let temp = Temp::new();
+        for color in 0..understand::MAX_PENDING_PER_GROUP as u8 {
+            queued(capture(&temp.1, 1, color));
+        }
+        let before = fs::read(manifest_path(&temp.1)).unwrap();
+        assert_eq!(capture(&temp.1, 1, 99), CaptureOutcome::Full);
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+        let ordinary = add(&temp.1, "共用图片", &png(0)).unwrap();
+        let mut lib = library(&temp.1).unwrap();
+        for row in &mut lib.pending {
+            row.first_seen_at = now() - understand::PENDING_TTL - 1;
+            row.expires_at = now() - 1;
+        }
+        fs::write(manifest_path(&temp.1), serde_json::to_vec(&lib).unwrap()).unwrap();
+        let expired_file = lib.pending[1].file().to_owned();
+        queued(capture(&temp.1, 1, 99));
+        assert_eq!(library(&temp.1).unwrap().pending.len(), 1);
+        assert_eq!(read(&temp.1, &ordinary.file).unwrap().0, png(0));
+        assert!(!dir(&temp.1).join(expired_file).exists());
+
+        // Content shared by two groups is accounted once and retained until
+        // the final pending, membership or preview reference disappears.
+        let temp = Temp::new();
+        let first = queued(capture(&temp.1, 1, 44));
+        let second = queued(capture(&temp.1, 2, 44));
+        let lib = library(&temp.1).unwrap();
+        assert_eq!(
+            understand::pending_bytes(&lib.pending),
+            png(44).len() as u64
+        );
+        let file = lib.pending[0].file().to_owned();
+        let asset = lib.pending[0].asset.clone();
+        mutate(&temp.1, |lib| {
+            lib.packs[0]
+                .resources
+                .insert("previews/shared.png".into(), asset);
+            Ok(())
+        })
+        .unwrap();
+        understand::reject(&temp.1, &first, library(&temp.1).unwrap().revision).unwrap();
+        let approved = approve(&temp.1, &second, "熬夜自嘲", Perspective::SelfTarget);
+        bulk_items(&temp.1, LOCAL_PACK, &[approved.id], None).unwrap();
+        assert!(
+            read(&temp.1, &file).is_some(),
+            "preview is still a live reference"
+        );
+        delete_pack(&temp.1, LOCAL_PACK).unwrap();
+        assert!(!dir(&temp.1).join(file).exists());
+    }
+
+    #[test]
+    fn global_and_unique_byte_limits_skip_capture_without_evicting_library_members() {
+        let temp = Temp::new();
+        let ordinary = add(&temp.1, "保留", &png(255)).unwrap();
+        for group in 1..=8 {
+            for color in 0..16 {
+                queued(capture(&temp.1, group, color));
+            }
+        }
+        let before = fs::read(manifest_path(&temp.1)).unwrap();
+        assert_eq!(capture(&temp.1, 9, 99), CaptureOutcome::Full);
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+        assert_eq!(read(&temp.1, &ordinary.file).unwrap().0, png(255));
+        let mut rows = library(&temp.1).unwrap().pending;
+        rows.truncate(8);
+        for row in &mut rows {
+            row.asset.bytes = MAX_FILE_BYTES;
+        }
+        assert!(understand::pending_quota(&rows).is_ok());
+        let mut extra = rows[0].clone();
+        extra.local_id = 2;
+        rows.push(extra);
+        assert!(
+            understand::pending_quota(&rows).is_ok(),
+            "same asset is counted once"
+        );
+        rows.last_mut().unwrap().asset.file = "additional.png".into();
+        assert!(understand::pending_quota(&rows).is_err());
+    }
+
+    #[test]
+    fn scoped_data_cannot_be_downgraded_or_exported_as_an_unscoped_pack() {
+        let temp = Temp::new();
+        let ordinary = add(&temp.1, "普通", &png(1)).unwrap();
+        let pending = queued(capture(&temp.1, 1, 2));
+        let learned = approve(&temp.1, &pending, "私有熬夜含义", Perspective::SelfTarget);
+        let exported = export_pack(&temp.1, LOCAL_PACK).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(exported)).unwrap();
+        let files = zip.file_names().map(str::to_owned).collect::<Vec<_>>();
+        assert!(files.iter().any(|name| name.contains(&ordinary.id)));
+        assert!(!files.iter().any(|name| name.contains(&learned.id)));
+        for name in files.into_iter().filter(|name| name.ends_with(".json")) {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut zip.by_name(&name).unwrap(), &mut bytes).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("私有"));
+        }
+        let mut raw = serde_json::to_value(library(&temp.1).unwrap()).unwrap();
+        raw["version"] = serde_json::json!(2);
+        let downgraded = serde_json::to_vec(&raw).unwrap();
+        fs::write(manifest_path(&temp.1), &downgraded).unwrap();
+        assert!(matches!(library(&temp.1), Err(Error::Corrupt)));
+        assert!(catalog_for(&temp.1, Some(1), "熬夜").keys.is_empty());
+        assert!(edit_pack(&temp.1, LOCAL_PACK, "拒绝", true).is_err());
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), downgraded);
+    }
 }

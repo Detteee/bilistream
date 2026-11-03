@@ -47,6 +47,7 @@ mod manage;
 pub(crate) mod notify;
 pub(crate) mod notify_knowledge;
 pub(crate) mod notify_stickers;
+pub(crate) mod notify_vision;
 mod setup;
 mod setup_data;
 mod status;

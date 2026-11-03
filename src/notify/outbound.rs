@@ -152,6 +152,23 @@ impl Gate {
         (self.cooldown_until > now).then(|| self.cooldown_until - now)
     }
 
+    /// The window of the message actually chosen by admission, including time
+    /// already spent in the participation/judge path. Reading it spends nothing.
+    pub(crate) fn remaining_window(
+        &self,
+        now: u64,
+        chat: Chat,
+        session: &str,
+        ticket: &Ticket,
+    ) -> u64 {
+        self.targets
+            .get(&(chat, session.to_string()))
+            .and_then(|targets| targets.iter().find(|target| target.msg_id == ticket.msg_id))
+            .map_or(0, |target| {
+                chat.window().saturating_sub(now.saturating_sub(target.at))
+            })
+    }
+
     /// Ask to answer passively.
     ///
     /// `explicit` is the message the caller meant to answer; when it cannot
