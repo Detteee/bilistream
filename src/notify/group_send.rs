@@ -189,17 +189,19 @@ pub fn switch_command(
 /// group is not dropped when the first burst trips 40034100. The worker
 /// tick is not blocked. Each group writes one 系统日志 record after the
 /// final HTTP attempt, using the same channel name the QQ copy uses
-/// (`X 开播了`). Openids stay out.
+/// (`X 开播了`). Openids stay out. Successful destinations are reported
+/// immediately, before another group's pacing or retries can delay history.
 pub async fn send_live(
     sender: &Sender,
     targets: &[GroupTarget],
     notice: LiveNotice,
-) -> (String, Vec<(String, bool)>) {
+    mut on_sent: impl FnMut(&GroupTarget, &str),
+) -> Vec<(String, bool)> {
     let Some(token) = token(sender).await else {
         for target in targets {
             log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
         }
-        return (String::new(), Vec::new());
+        return Vec::new();
     };
     let (streams, restreaming) = match crate::webui::public::streams::query_streams().await {
         Ok(query) => (query.streams, query.owner_is_restreaming),
@@ -225,10 +227,13 @@ pub async fn send_live(
         wait_group_gap(index).await;
         let result =
             deliver_group_with_retry(sender, &token, &target.openid, &text, cover.as_deref()).await;
+        if result.ok {
+            on_sent(target, &text);
+        }
         sent.push((target.openid.clone(), result.ok));
         log_group_live(&notice.name, &target.label, &result);
     }
-    (text, sent)
+    sent
 }
 
 /// The line that missed its card: one short text per group, sent right after.
@@ -236,7 +241,13 @@ pub async fn send_live(
 /// No cover, no command and no second card — the notice above it already had
 /// the name, the title and the start time, so this is only the sentence that
 /// was still being written when the card left.
-pub async fn send_comment(sender: &Sender, targets: &[GroupTarget], name: &str, comment: &str) {
+pub async fn send_comment(
+    sender: &Sender,
+    targets: &[GroupTarget],
+    name: &str,
+    comment: &str,
+    mut on_sent: impl FnMut(&GroupTarget, &str),
+) {
     let text = delink(comment.trim());
     if text.trim().is_empty() {
         return;
@@ -250,6 +261,9 @@ pub async fn send_comment(sender: &Sender, targets: &[GroupTarget], name: &str, 
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
         let result = deliver_group_with_retry(sender, &token, &target.openid, &text, None).await;
+        if result.ok {
+            on_sent(target, &text);
+        }
         log_group_comment(name, &target.label, &result);
     }
 }
@@ -1637,6 +1651,7 @@ mod tests {
             (200, json!({"id": "g1"})),
             (200, json!({"id": "g2"})),
         ]);
+        let mut delivered = Vec::new();
         send_live(
             &test_sender(&mock),
             &[
@@ -1650,10 +1665,21 @@ mod tests {
                 },
             ],
             notice(&["youtube"]),
+            |target, text| delivered.push((target.openid.clone(), text.to_string())),
         )
         .await;
-        let ids: Vec<_> = mock.messages().into_iter().map(|(id, _)| id).collect();
+        let messages = mock.messages();
+        let ids: Vec<_> = messages.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["g-a", "g-a", "g-b"]);
+        assert_eq!(
+            delivered.len(),
+            2,
+            "one callback per successful destination"
+        );
+        assert_eq!(delivered[0].0, "g-a");
+        assert_eq!(delivered[0].1, messages[1].1["content"]);
+        assert_eq!(delivered[1].0, "g-b");
+        assert_eq!(delivered[1].1, messages[2].1["content"]);
     }
 
     #[tokio::test]
@@ -1669,6 +1695,78 @@ mod tests {
                 label: "群 1".into(),
             }],
             notice(&["youtube"]),
+            |_, _| panic!("a refused notice must not enter history"),
+        )
+        .await;
+        assert_eq!(mock.messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn comment_success_is_reported_before_the_next_group_retries() {
+        use serde_json::json;
+        let mock = crate::notify::test_support::MockQq::start().await;
+        mock.script([
+            (200, json!({"id": "g1"})),
+            (429, json!({"code": 40034100})),
+            (200, json!({"id": "g2"})),
+        ]);
+        let mut delivered = Vec::new();
+        send_comment(
+            &test_sender(&mock),
+            &[
+                GroupTarget {
+                    openid: "g-a".into(),
+                    label: "群 1".into(),
+                },
+                GroupTarget {
+                    openid: "g-b".into(),
+                    label: "群 2".into(),
+                },
+            ],
+            "主频道",
+            "  看这个 https://example.test 收工  ",
+            |target, text| {
+                let messages = mock.messages();
+                assert_eq!(messages.len(), if target.openid == "g-a" { 1 } else { 3 });
+                assert_eq!(text, messages.last().unwrap().1["content"]);
+                assert!(!text.contains("https://"));
+                delivered.push(target.openid.clone());
+            },
+        )
+        .await;
+        assert_eq!(delivered, ["g-a", "g-b"]);
+    }
+
+    #[tokio::test]
+    async fn empty_failed_and_unsent_comments_do_not_report_success() {
+        use serde_json::json;
+        let mock = crate::notify::test_support::MockQq::start().await;
+        let sender = test_sender(&mock);
+        let targets = [GroupTarget {
+            openid: "g-a".into(),
+            label: "群 1".into(),
+        }];
+        send_comment(&sender, &targets, "主频道", " \n ", |_, _| {
+            panic!("empty content must not enter history")
+        })
+        .await;
+        assert!(mock.messages().is_empty());
+        assert_eq!(mock.state.lock().unwrap().token_calls, 0);
+
+        mock.script([(400, json!({"code": 40034101}))]);
+        send_comment(&sender, &targets, "主频道", "没发出去", |_, _| {
+            panic!("a refused comment must not enter history")
+        })
+        .await;
+        assert_eq!(mock.messages().len(), 1);
+
+        mock.state.lock().unwrap().token_reply = Some((400, json!({"code": 40013})));
+        send_comment(
+            &test_sender(&mock),
+            &targets,
+            "主频道",
+            "未发送",
+            |_, _| panic!("a token failure must not enter history"),
         )
         .await;
         assert_eq!(mock.messages().len(), 1);

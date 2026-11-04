@@ -929,6 +929,21 @@ impl Worker {
         let participation = Arc::clone(&self.participation);
         let grace = self.cfg.llm.caption_grace();
         tokio::spawn(async move {
+            let record = |target: &group_send::GroupTarget, text: &str, notice_id: &str| {
+                let mut book = participation
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                // Retirement revokes the permit before clearing participation.
+                // Check under this lock so a late send cannot re-arm it.
+                if sender.is_current() {
+                    book.note_notice(
+                        &target.openid,
+                        now_secs(),
+                        text,
+                        format!("{notice_id}:{}", target.openid),
+                    );
+                }
+            };
             // Start every caption at once: a slow relay must not hold back the
             // channels that answered quickly.
             let mut pending: Vec<Option<caption::Pending>> = Vec::with_capacity(notices.len());
@@ -949,7 +964,8 @@ impl Worker {
             .await;
             // Cards that went out alone: their line follows as one short text,
             // to the groups that actually got the card.
-            let mut later: Vec<(caption::Pending, Vec<group_send::GroupTarget>)> = Vec::new();
+            let mut later: Vec<(caption::Pending, Vec<group_send::GroupTarget>, String)> =
+                Vec::new();
             for (index, (((mut notice, targets, _, notice_id), line), slot)) in
                 notices.into_iter().zip(lines).zip(pending).enumerate()
             {
@@ -959,10 +975,10 @@ impl Worker {
                 let had_line = line.is_some();
                 notice.comment = line;
                 group_send::wait_group_gap(index).await;
-                let (text, sent) = group_send::send_live(&sender, &targets, notice).await;
-                if text.is_empty() {
-                    continue;
-                }
+                let sent = group_send::send_live(&sender, &targets, notice, |target, text| {
+                    record(target, text, &notice_id);
+                })
+                .await;
                 if let Some(slot) = slot {
                     if !had_line {
                         let reached: Vec<group_send::GroupTarget> = sent
@@ -976,25 +992,20 @@ impl Worker {
                             })
                             .collect();
                         if !reached.is_empty() {
-                            later.push((slot, reached));
+                            later.push((slot, reached, format!("{notice_id}:comment")));
                         }
                     }
                 }
-                let mut book = participation
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                for (openid, ok) in sent {
-                    if ok {
-                        book.note_notice(&openid, now, &text, format!("{notice_id}:{openid}"));
-                    }
-                }
             }
-            for (mut slot, targets) in later {
+            for (mut slot, targets, notice_id) in later {
                 let Ok(line) = slot.line().await else {
                     continue;
                 };
                 let name = slot.name().to_string();
-                group_send::send_comment(&sender, &targets, &name, &line).await;
+                group_send::send_comment(&sender, &targets, &name, &line, |target, text| {
+                    record(target, text, &notice_id);
+                })
+                .await;
             }
         });
     }

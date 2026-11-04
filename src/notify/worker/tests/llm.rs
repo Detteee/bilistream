@@ -35,6 +35,10 @@ mod bot_failover;
 mod talk_participation;
 #[path = "talk_duplicates.rs"]
 mod talk_duplicates;
+#[path = "live_caption_history.rs"]
+mod live_caption_history;
+#[path = "reply_failure.rs"]
+mod reply_failure;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -1549,12 +1553,20 @@ async fn failed_or_missing_image_view_keeps_a_picture_only_reply() {
             eyes.downloads.load(Ordering::Relaxed),
             usize::from(configured)
         );
-        let body = writer.requests()[0].1.to_string();
+        let request = writer.requests().remove(0).1;
+        let body = request.to_string();
         assert!(!body.contains("image_url"));
+        let current = request["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(current["role"], "user");
         assert!(
-            body.contains("没有能看的图"),
-            "pure images must leave a meaningful missing-image turn"
+            current["content"]
+                .as_str()
+                .unwrap()
+                .contains("本条消息没有文字"),
+            "an unavailable picture must still leave a nonempty, factual user turn"
         );
+        assert!(body.contains("结合当前可见的对话和引用"));
+        assert!(!body.contains("多半是个表情"));
     }
 }
 

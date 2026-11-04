@@ -153,6 +153,20 @@ pub enum Fail {
     NoRoute,
 }
 
+impl Fail {
+    /// Safe operator wording, without response bodies or provider identity.
+    pub(super) fn operator_reason(self) -> Cow<'static, str> {
+        match self {
+            Self::Timeout => "生成超时".into(),
+            Self::Connect => "上游传输失败".into(),
+            Self::Http(status) => format!("上游返回错误（HTTP {status}）").into(),
+            Self::BadRequest => "上游拒绝请求（HTTP 400）".into(),
+            Self::Body => "上游未返回可用内容".into(),
+            Self::NoRoute => "没有可用的模型线路".into(),
+        }
+    }
+}
+
 /// Whether another relay is worth trying. A plain 400 is not: it describes the
 /// request, not the relay, and every relay would say the same.
 pub fn failover(fail: Fail) -> bool {

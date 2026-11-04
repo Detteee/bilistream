@@ -172,6 +172,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn terminal_failure_logs_are_safe_and_visible_at_info_after_an_unobserved_call() {
+        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            log_generation_failure(
+                memory::Scope::Group(9),
+                Trigger::Mention,
+                complete::Fail::Timeout,
+                std::time::Duration::from_secs(2),
+            );
+        });
+        let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
+        tracing::dispatcher::with_default(&dispatch, || {
+            for fail in [
+                complete::Fail::Timeout,
+                complete::Fail::Connect,
+                complete::Fail::Http(503),
+                complete::Fail::BadRequest,
+                complete::Fail::Body,
+                complete::Fail::NoRoute,
+            ] {
+                log_generation_failure(
+                    memory::Scope::Group(9),
+                    Trigger::Mention,
+                    fail,
+                    std::time::Duration::from_secs(2),
+                );
+            }
+            log_generation_failure(
+                memory::Scope::Direct,
+                Trigger::Mention,
+                complete::Fail::BadRequest,
+                std::time::Duration::from_secs(3),
+            );
+        });
+        let text = logs.text();
+        assert_eq!(text.lines().count(), 7, "{text}");
+        for reason in [
+            "生成超时",
+            "上游传输失败",
+            "上游返回错误（HTTP 503）",
+            "上游拒绝请求（HTTP 400）",
+            "上游未返回可用内容",
+            "没有可用的模型线路",
+        ] {
+            assert!(text.contains(reason), "{text}");
+        }
+        assert!(text.lines().all(|line| line.contains("WARN")), "{text}");
+        assert!(text.contains("QQ 群助手生成失败："));
+        assert!(text.contains("耗时2秒；触发 @ 呼叫"));
+        let direct = text.lines().last().unwrap();
+        assert!(direct.contains("QQ 私聊助手生成失败："), "{direct}");
+        assert!(direct.contains("耗时3秒；触发 私聊消息"), "{direct}");
+        assert!(!direct.contains('@'), "{direct}");
+        assert!(!text.contains("Group(9)"));
+        assert!(!text.contains('='));
+    }
+
+    #[test]
     fn history_carries_the_speaker_so_rounds_are_not_one_person() {
         let rounds = vec![("在播啥".to_string(), "小A在播".to_string())];
         assert_eq!(
@@ -624,7 +681,7 @@ const EMPTY_FALLBACK: &str = "这句我没接上，你再说一遍？";
 /// 表情本身没有话可复述，换一句接住这个动作就够了。
 const STICKER_ONLY_FALLBACK: &str = "这表情我收下了。";
 
-/// 消息正文是空的、也没有图：平台没转过来，或者对方只发了一个残破的附件。
+/// 消息正文是空的、也没有可见图片时，用短句接住呼叫，不猜附件内容。
 const BLANK_FALLBACK: &str = "嗯？";
 
 /// 只写标记、不写正文时给图配的一句。QQ 的被动消息正文不能是空的，而
@@ -699,6 +756,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     }
     // One clock covers optional image preparation, context and all model/tool
     // hops. Keep QQ sending outside it: the worker already reserved its cap.
+    let generation_started = tokio::time::Instant::now();
     let generated = tokio::time::timeout_at(job.deadline, async {
         let image = match job.group_image.as_ref() {
             Some(group) => {
@@ -817,13 +875,17 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             );
             context::record(local_id, manifest);
         }
-        // The quote joins the member's turn after assembly: the blank / emoji-only
-        // rules in the reference block are about what the member typed.
-        if let (Some(quote), Some(turn)) = (job.quote.as_ref(), messages.last_mut()) {
-            turn.content = prompt::quoted_turn(quote, &job.user_text);
+        // Quotes and blank-turn metadata join only the final request message.
+        // Reference rules, lookup and history still use what the member typed.
+        if let Some(turn) = messages.last_mut() {
+            if let Some(quote) = job.quote.as_ref() {
+                turn.content = prompt::quoted_turn(quote, &job.user_text);
+            } else if job.user_text.trim().is_empty() {
+                turn.content = prompt::empty_turn(context.scene, job.trigger).to_string();
+            }
         }
         // Whether the picture actually reached the turn, not merely whether one was
-        // planned: a failed download leaves a blank text turn behind.
+        // planned: a failed download contributes no pixels.
         let picture_seen = image.seen();
         if let (Some(image), Some(turn)) = (image.into_image(), messages.last_mut()) {
             turn.image = Some(image);
@@ -855,7 +917,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     let (text, picture_seen) = match generated {
         Ok(generated) => generated,
         Err(fail) => {
-            tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
+            log_generation_failure(scope, job.trigger, fail, generation_started.elapsed());
             let (outcome, delivered) = send(&job, FAILED_LINE.to_string()).await;
             log_outcome(&job, &outcome);
             return outcome.sent.then_some(delivered);
@@ -940,6 +1002,35 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         Some(name) => format!("{text}\n[[sticker:{name}]]"),
         None => text,
     })
+}
+
+/// One terminal generation failure, distinct from the subsequent QQ outcome.
+/// Only closed error/scene/trigger values reach the operator log.
+fn log_generation_failure(
+    scope: memory::Scope,
+    trigger: Trigger,
+    fail: complete::Fail,
+    elapsed: std::time::Duration,
+) {
+    let scene = match scope {
+        memory::Scope::Group(_) => "群助手",
+        memory::Scope::Direct => "私聊助手",
+    };
+    let trigger = match (scope, trigger) {
+        (memory::Scope::Direct, _) => "私聊消息",
+        (_, Trigger::Mention) => "@ 呼叫",
+        (_, Trigger::ReplyToBot) => "引用助手",
+        (_, Trigger::NameHit) => "称呼命中",
+        (_, Trigger::TopicHit) => "话题命中",
+        (_, Trigger::Chance) => "随机接话",
+        (_, Trigger::Continue) => "继续对话",
+        (_, Trigger::Judged) => "接话判断",
+    };
+    tracing::warn!(
+        "QQ {scene}生成失败：{}；耗时{}；触发 {trigger}；准备发送兜底短句",
+        fail.operator_reason(),
+        crate::logging::human_elapsed(elapsed),
+    );
 }
 
 /// Say once what actually reached QQ. The judge used to log "接" before the

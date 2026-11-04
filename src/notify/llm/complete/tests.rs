@@ -420,6 +420,43 @@ async fn each_protocol_posts_its_own_shape_and_reads_its_own_text() {
 }
 
 #[tokio::test]
+async fn empty_turn_metadata_is_nonempty_on_all_three_protocol_wires() {
+    use super::super::{prompt, Trigger};
+    for protocol in [
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        Protocol::AnthropicMessages,
+    ] {
+        let relay = Relay::start([Reply::ok(json!({
+            "choices": [{"message": {"content": "在呢"}}],
+            "output": [{"content": [{"type": "output_text", "text": "在呢"}]}],
+            "content": [{"type": "text", "text": "在呢"}],
+        }))])
+        .await;
+        let marker = prompt::empty_turn(prompt::Scene::Group, Trigger::Mention);
+        let messages = [Message::system("人格"), Message::user(marker)];
+        assert_eq!(
+            chat(&client(), &[relay.route(protocol)], &messages, None).await,
+            Ok("在呢".into())
+        );
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 1);
+        let body = &seen[0].body;
+        let turns = match protocol {
+            Protocol::ChatCompletions | Protocol::AnthropicMessages => &body["messages"],
+            Protocol::Responses => &body["input"],
+        };
+        let user = turns.as_array().unwrap().last().unwrap();
+        assert_eq!(user["role"], "user");
+        let text = match protocol {
+            Protocol::ChatCompletions => &user["content"],
+            Protocol::Responses | Protocol::AnthropicMessages => &user["content"][0]["text"],
+        };
+        assert_eq!(text.as_str(), Some(marker), "{protocol:?}: {body}");
+    }
+}
+
+#[tokio::test]
 async fn each_protocol_authenticates_the_way_its_docs_say() {
     for (protocol, wants_bearer) in [
         (Protocol::ChatCompletions, true),
