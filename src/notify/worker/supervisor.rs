@@ -50,9 +50,7 @@ impl Worker {
         // Seeding may canonicalize policy and atomically reassociate controls.
         // Refresh their existing revision caches before apply_digest/take_controls
         // reads the new profile identity; otherwise a correct upgrade looks unknown.
-        if let Ok(snapshot) = store::load_settings(&self.store) {
-            self.apply_settings_snapshot(snapshot);
-        }
+        let _ = self.refresh_settings();
         self.refresh_control_snapshot(now).await;
         self.bot_profile_checked = (
             self.store
@@ -69,7 +67,7 @@ impl Worker {
     }
 
     fn refresh_permit(&mut self, now: u64) {
-        let identity = authority::PermitIdentity::read(&self.store);
+        let identity = authority::PermitIdentity::read(&self.settings);
         let allowed = self.writer.as_ref().is_some_and(|writer| writer.is_local)
             || self.authority == Authority::Fallback;
         if self
@@ -107,6 +105,7 @@ impl Worker {
             if let Some(identity) = identity {
                 self.owner_permit = Some(authority::Permit::new(
                     Arc::clone(&self.store),
+                    Arc::clone(&self.settings),
                     identity,
                     self.cluster_cfg.clone().map(Arc::new),
                     evidence,
@@ -193,17 +192,27 @@ impl Worker {
                 tracing::warn!("QQ 通知关注列表同步初始化失败 ({:?})", error.kind());
             }
         }
-        match store::load_settings(&self.store) {
-            Ok(snapshot) => self.apply_settings_snapshot(snapshot),
-            Err(error) => tracing::warn!("QQ 通知设置读取失败 ({:?})", error.kind()),
+        if let Err(error) = self.refresh_settings() {
+            tracing::warn!("QQ 通知设置读取失败 ({:?})", error.kind());
         }
+    }
+
+    pub(super) fn refresh_settings(&mut self) -> std::io::Result<()> {
+        let snapshot = self.settings.load()?;
+        if self.settings_stamp != Some(snapshot.stamp) {
+            self.apply_settings_snapshot((*snapshot).clone());
+        } else {
+            // Missing group names can become retryable without a settings save.
+            self.fetch_group_names(now_secs());
+        }
+        Ok(())
     }
 
     /// Apply one fully parsed committed set. No field may be re-read from
     /// the live store while an AppID/binding save can be committing.
     pub(super) fn apply_settings_snapshot(&mut self, snapshot: store::SettingsSnapshot) {
         if self.owner_permit.as_ref().is_some_and(|permit| {
-            authority::PermitIdentity::read(&self.store).as_ref() != Some(permit.identity())
+            authority::PermitIdentity::read(&self.settings).as_ref() != Some(permit.identity())
         }) {
             if let Some(permit) = self.owner_permit.take() {
                 permit.revoke();
@@ -216,6 +225,7 @@ impl Worker {
             self.follow_ups.clear();
             self.captions = Arc::new(caption::Captions::default());
         }
+        self.settings_stamp = Some(snapshot.stamp);
         let direct_binding = super::super::llm::DirectBindingStamp::of(&snapshot);
         if direct_binding != self.direct_binding
             || (direct_binding.is_some() && snapshot.openid.openid != self.openid.openid)

@@ -57,6 +57,13 @@ pub struct Document {
     pub updated_at: u64,
 }
 
+/// One atomic observation of a fixed set of committed document revisions.
+/// Bodies are cloned only when the caller's previous revisions differ.
+pub(crate) struct DocumentSnapshot<const N: usize> {
+    pub revisions: [Option<u64>; N],
+    pub documents: HashMap<String, Document>,
+}
+
 type Cache = Arc<RwLock<HashMap<String, Document>>>;
 type Job = Box<dyn FnOnce(&mut Connection, &Key, &str, &Cache) + Send>;
 
@@ -414,6 +421,28 @@ impl Store {
             .collect())
     }
 
+    pub(crate) fn read_many_if_changed<const N: usize>(
+        &self,
+        names: &[&str; N],
+        previous: Option<&[Option<u64>; N]>,
+    ) -> io::Result<Option<DocumentSnapshot<N>>> {
+        let cache = self
+            .cache
+            .read()
+            .map_err(|_| io::Error::other("数据库缓存不可用"))?;
+        let revisions = names.map(|name| cache.get(name).map(|doc| doc.revision));
+        if previous == Some(&revisions) {
+            return Ok(None);
+        }
+        Ok(Some(DocumentSnapshot {
+            revisions,
+            documents: names
+                .iter()
+                .filter_map(|name| cache.get(*name).map(|doc| (name.to_string(), doc.clone())))
+                .collect(),
+        }))
+    }
+
     pub fn snapshot(&self) -> io::Result<HashMap<String, Document>> {
         Ok(self
             .cache
@@ -441,13 +470,31 @@ impl Store {
                 };
                 let value = edit(&mut tx)?;
                 let changed = std::mem::take(&mut tx.changed);
-                // Acquire publication lock before commit; never leave a committed
-                // database with a stale cache because of a poisoned lock.
-                let mut published = cache
+                // This worker is the only cache writer. Reserve publication
+                // storage before COMMIT, then let readers keep observing the
+                // previous complete generation throughout FULL-sync disk I/O.
+                cache
                     .write()
-                    .map_err(|_| io::Error::other("数据库缓存不可用"))?;
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .reserve(changed.len());
+                let mut retired = Vec::with_capacity(changed.len());
                 tx.sql.commit().map_err(sql_error)?;
-                published.extend(changed);
+                {
+                    // Publication cannot fail after a successful commit. No
+                    // caller callback runs under this lock; recover poison and
+                    // publish the whole set before acknowledging the write.
+                    let mut published = cache
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (name, doc) in changed {
+                        if let Some(old) = published.insert(name, doc) {
+                            retired.push(old);
+                        }
+                    }
+                    cache.clear_poison();
+                }
+                // Dropping large JSON documents must not delay cached reads.
+                drop(retired);
                 Ok(value)
             })();
             let _ = reply.send(result);
@@ -536,17 +583,24 @@ impl Store {
     }
 
     fn portable_snapshot(&self) -> io::Result<HashMap<String, Document>> {
-        let mut snapshot = self.snapshot()?;
-        let protected = MANAGED_RECORDS
-            .iter()
-            .any(|name| snapshot.contains_key(*name));
+        let (mut snapshot, protected) = {
+            let cache = self
+                .cache
+                .read()
+                .map_err(|_| io::Error::other("数据库缓存不可用"))?;
+            let protected = MANAGED_RECORDS.iter().any(|name| cache.contains_key(*name));
+            let selected: HashMap<String, Document> = NAMES
+                .iter()
+                .filter_map(|name| cache.get(*name).map(|doc| (name.to_string(), doc.clone())))
+                .collect();
+            (selected, protected)
+        };
         if let Some(config) = snapshot.get_mut("config.json") {
             if protected || config.value["cluster"]["enabled"] == true {
                 sanitize_unjoined_config(&mut config.value)?;
             }
         }
-        // Identity, password, sessions, reservations and recovery journals stay local.
-        snapshot.retain(|name, _| NAMES.contains(&name.as_str()));
+        // Internal records were never cloned into the portable snapshot.
         Ok(snapshot)
     }
 }

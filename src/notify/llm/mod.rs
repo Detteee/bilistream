@@ -508,6 +508,7 @@ pub(crate) struct Job {
     /// the worker's send allowance reserved. Image stages never renew it.
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) store: Arc<Store>,
+    pub(crate) settings: Arc<crate::notify::store::SettingsReader>,
     pub(crate) memory: Arc<Mutex<memory::Memory>>,
     /// Held until `run` returns; dropping it frees the slot even on a panic.
     pub(crate) lease: memory::Lease,
@@ -1064,7 +1065,8 @@ async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send:
 
 impl Job {
     /// One place to compose conversation validity with future owner permits.
-    /// load_settings reads the committed in-memory Store cache, not SQLite.
+    /// The reader checks committed revisions on every call, reusing the typed
+    /// generation only while those revisions remain current.
     pub(crate) fn is_current(&self) -> bool {
         if !self.lease.is_current() || !self.sender.is_current() {
             return false;
@@ -1075,7 +1077,7 @@ impl Job {
         let Some(expected) = self.direct_binding.as_ref() else {
             return false;
         };
-        crate::notify::store::load_settings(&self.store).is_ok_and(|snapshot| {
+        self.settings.load().is_ok_and(|snapshot| {
             DirectBindingStamp::of(&snapshot).as_ref() == Some(expected)
                 && snapshot
                     .openid

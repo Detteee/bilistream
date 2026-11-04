@@ -256,6 +256,8 @@ impl Worker {
         persisted.ledger.local = node_id.clone();
         super::super::card_font::adopt(&store);
         let mut worker = Self {
+            settings: Arc::new(store::SettingsReader::new(Arc::clone(&store))),
+            settings_stamp: None,
             store,
             http: reqwest::Client::new(),
             llm_http: crate::notify::llm::complete::client(),

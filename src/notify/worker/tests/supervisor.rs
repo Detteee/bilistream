@@ -7,6 +7,39 @@ use serde_json::json;
 
 const OPENID: &str = "E4F0A1B2C3D4E5F60718293A4B5C6D7E";
 
+#[tokio::test]
+async fn gateway_events_reuse_settings_until_a_committed_change() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    let mut worker = Worker::new(Arc::clone(&store), "solo".into());
+    let now = now_secs();
+    worker.refresh_profile(now).await;
+    worker.refresh_settings().unwrap();
+    let first = worker.settings.load().unwrap();
+    for n in 0..20 {
+        worker
+            .handle_gateway_event(GatewayEvent::C2c {
+                openid: "A4F0A1B2C3D4E5F60718293A4B5C6D7F".into(),
+                msg_id: format!("cached-settings-{n}"),
+                content: "hello".into(),
+                attachment: None,
+                at: now,
+            })
+            .await;
+        assert!(Arc::ptr_eq(&first, &worker.settings.load().unwrap()));
+    }
+    assert!(mock.messages().is_empty());
+    set_openid(&store, "B4F0A1B2C3D4E5F60718293A4B5C6D7F");
+    worker.refresh_settings().unwrap();
+    assert!(!Arc::ptr_eq(&first, &worker.settings.load().unwrap()));
+    assert_eq!(
+        worker.openid.openid.as_ref().unwrap().expose(),
+        "B4F0A1B2C3D4E5F60718293A4B5C6D7F"
+    );
+}
+
 mod completion;
 
 mod llm;
