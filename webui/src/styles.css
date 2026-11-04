@@ -4962,12 +4962,57 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-model-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
-  align-items: end;
-  gap: var(--sp-2);
-  padding: var(--sp-2);
-  border: 1px dashed var(--line);
+  gap: var(--sp-3);
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
   border-radius: var(--r-sm);
+}
+.notify-settings .notify-llm-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+.notify-settings :is(.notify-llm-model-identity, .notify-llm-model-limits) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: var(--sp-2);
+}
+.notify-settings .notify-llm-model-capabilities {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+}
+.notify-settings .notify-llm-model-capabilities > .notify-llm-model-field {
+  flex: 1 1 10rem;
+}
+.notify-settings .notify-llm-model-token-help {
+  margin: var(--sp-2) 0 0;
+}
+.notify-settings .notify-llm-model-token-hint {
+  color: var(--text-mute);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.notify-settings .notify-llm-model-token-hint[data-error="true"] {
+  color: var(--danger);
+}
+.notify-settings .notify-llm-model-row input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+@media (max-width: 480px) {
+  .notify-settings .notify-llm-model-identity {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .notify-settings .notify-llm-model-limits .notify-llm-model-field-label {
+    min-height: 2.8em;
+    line-height: 1.4;
+  }
 }
 .notify-settings .notify-llm-model-field {
   display: grid;

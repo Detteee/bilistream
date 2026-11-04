@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeStickerGallery, normalizeStickerRules, stickerRuleSelection, stickerRuleChange,
   stickerRuleMove, stickerBrowseItems, stickerUploadTo, stickerGithubSource, stickerImageProblem,
-  filterStickerCommunity, stickerUiState } from '../src/js/notify-llm-sticker-view.js';
+  filterStickerCommunity, stickerUiState, STICKER_IDS, STICKER_ARCHIVE_BYTES } from '../src/js/notify-llm-sticker-view.js';
 
 test('group rules distinguish inheritance from a deliberately empty selection',()=>{
   const rules=normalizeStickerRules({default_packs:['second','first','second'],groups:{1:['first'],2:[]}});
@@ -51,4 +51,55 @@ test('each panel has its own browsing/draft state and malformed rules remain emp
   assert.equal(stickerUiState(b).selected.size,0);
   assert.deepEqual(normalizeStickerRules(null),{default_packs:[],groups:{}});
   assert.deepEqual(normalizeStickerRules({default_packs:[],groups:{0:['a'],bad:['a'],2:[]}}),{default_packs:[],groups:{2:[]}});
+});
+
+test('ZIP import accepts the measured community size and refuses uploads beyond its bound',async()=>{
+  const prior={document:globalThis.document,fetch:globalThis.fetch};
+  const nodes=new Map(Object.values(STICKER_IDS).map(id=>[id,{listeners:new Map(),textContent:'',hidden:false,addEventListener(event,fn){this.listeners.set(event,fn);},scrollIntoView(){}}]));
+  const doc={getElementById:id=>nodes.get(id),querySelectorAll:()=>[],addEventListener(){}};
+  globalThis.document=doc;
+  const calls=[];
+  globalThis.fetch=async(path,options)=>{
+    calls.push({path,options});
+    return Response.json({success:true,data:{installed:'synthetic-pack'}});
+  };
+  try {
+    const {bindStickerManager}=await import('../src/js/notify-llm-sticker-forms.js');
+    const state={busy:false};
+    const manager=bindStickerManager({doc,state,getView:()=>({ready:true,stickerGallery:normalizeStickerGallery({})}),render(){},setBusy:value=>{state.busy=value;},reload:async()=>{}});
+    manager.wire();
+    const input=nodes.get(STICKER_IDS['import-file']),button=nodes.get(STICKER_IDS.import),error=nodes.get(STICKER_IDS.error);
+    for(const size of [70_510_084,STICKER_ARCHIVE_BYTES]) {
+      input.files=[{name:'community.zip',size}];
+      button.listeners.get('click')();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    assert.equal(calls.length,2);
+    assert.ok(calls.every(call=>call.path.endsWith('/stickers/import') && call.options.method==='POST'));
+    input.files=[{name:'oversized.zip',size:STICKER_ARCHIVE_BYTES+1}];
+    button.listeners.get('click')();
+    assert.equal(calls.length,2);
+    assert.match(error.textContent,/128 MiB/);
+    const failed=[];
+    globalThis.fetch=async(path,options)=>{
+      failed.push({path,options});
+      return Response.json({success:false},{status:401});
+    };
+    input.files=[{name:'retry.zip',size:70_510_084}];input.value='retry.zip';
+    button.listeners.get('click')();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(failed.length,1);
+    assert.equal(input.value,'retry.zip','an expired session preserves the selected file for explicit retry');
+    assert.match(error.textContent,/登录已失效.*确认状态/);
+    await manager.handlers.stickerInstallCommunity('synthetic-pack');
+    assert.equal(failed.length,2);
+    nodes.get(STICKER_IDS['github-repo']).value='synthetic/pack';
+    nodes.get(STICKER_IDS['github-ref']).value='main';
+    nodes.get(STICKER_IDS['github-subpath']).value='.';
+    nodes.get(STICKER_IDS['github-install']).listeners.get('click')();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(failed.length,3);
+    assert.ok(failed.every(call=>call.options.method==='POST'),'session expiry never opens a login retry for installs');
+    assert.equal(nodes.get(STICKER_IDS['github-repo']).value,'synthetic/pack');
+  } finally {globalThis.document=prior.document;globalThis.fetch=prior.fetch;}
 });

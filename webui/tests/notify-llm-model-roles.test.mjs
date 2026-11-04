@@ -8,6 +8,7 @@ const {
   llmPatchMatches, llmReadiness, llmView, modelPair, modelPairValue, modelRoleValues,
   modelRoleOptions, modelRolePlan, modelRolesHelp, providerThinkingFormat,
   reasoningChoices, validateLlmPatch, visionFileProblem,
+  parseModelTokens, modelTokensInput, modelTokensHint, cloneProvider, validateProviders, providersPayload,
 } = await import('../src/js/notify-llm-view.js');
 
 class Element {
@@ -261,6 +262,113 @@ test('同步暂未完成时保留提供商编辑及密钥草稿', async () => {
   }, {
     reloadData: () => { reloads += 1; return data(); },
     respond: () => response(409, { success: false, data: { code: 'profile_pending' } }),
+  });
+});
+
+test('模型 token 输入支持十进制 k/m，严格拒绝截断、小数 token 和越界', () => {
+  for (const [input, expected] of [['32k', 32000], ['1m', 1000000], ['1.5M', 1500000],
+    [' 128 K ', 128000], ['1.024k', 1024], ['0.001024m', 1024], ['8192', 8192]]) {
+    assert.deepEqual(parseModelTokens(input, true), { value: expected, error: '' }, input);
+  }
+  assert.deepEqual(parseModelTokens('', true), { value: 0, error: '' });
+  assert.deepEqual(parseModelTokens('0', true), { value: 0, error: '' });
+  for (const input of ['32kb', '1e6', '-32k', 'NaN', '1.0245k', '1023', '2.001m', '9007199254740993']) {
+    assert.equal(parseModelTokens(input, true).value, null, input);
+    assert.ok(parseModelTokens(input, true).error, input);
+  }
+  for (const input of ['', '0', '1.001m', '2.5']) assert.ok(parseModelTokens(input).error, input);
+  assert.equal(parseModelTokens('32K').value, 32000);
+  assert.equal(modelTokensInput(0, true), '');
+  assert.equal(modelTokensInput(32000), '32k');
+  assert.equal(modelTokensInput(1000000), '1m');
+  assert.equal(modelTokensInput(8192), '8192');
+  assert.equal(modelTokensHint('1m', true), '1,000,000 tokens');
+  assert.match(modelTokensHint('', true), /未填写.*未知/);
+});
+
+test('提供商模型 token 的文本草稿在重绘后保留，API 只接收整数', () => {
+  const source = providers()[0];
+  source.models[0] = { ...source.models[0], context_window: 32000, max_tokens: 8000,
+    token_input: { context_window: '32k', max_tokens: '8k' } };
+  const cloned = cloneProvider(source);
+  assert.deepEqual(cloned.models[0].token_input, source.models[0].token_input);
+  assert.deepEqual(validateProviders([cloned]), []);
+  const payload = providersPayload([cloned], new Map())[0].models[0];
+  assert.equal(payload.context_window, 32000);
+  assert.equal(payload.max_tokens, 8000);
+  assert.equal(Object.hasOwn(payload, 'token_input'), false);
+  cloned.models[0].token_input.context_window = '32oops';
+  assert.match(validateProviders([cloned])[0], /上下文窗口/);
+  assert.equal(source.models[0].token_input.context_window, '32k');
+});
+
+test('未知上下文显示留空；输入 shorthand 更新实际值并以整数保存', async () => {
+  await withPanel(async ({ doc, calls }) => {
+    doc.getElementById('notify-llm-provider-edit-p1').click();
+    const context = doc.getElementById('notify-llm-model-ctx-p1-0');
+    const output = doc.getElementById('notify-llm-model-max-p1-0');
+    assert.equal(context.type, 'text');
+    assert.equal(context.value, '');
+    assert.match(context.placeholder, /未填写/);
+    context.value = '1m'; context.dispatch('input');
+    output.value = '32k'; output.dispatch('input');
+    assert.equal(doc.getElementById(`${context.id}-hint`).textContent, '1,000,000 tokens');
+    assert.equal(context.getAttribute('aria-invalid'), 'false');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    const body = calls[0].body;
+    assert.equal(body.expected_revision, 11);
+    assert.equal(body.expected_secret_revision, 3);
+    assert.equal(body.providers[0].models[0].context_window, 1000000);
+    assert.equal(body.providers[0].models[0].max_tokens, 32000);
+    assert.equal(Object.hasOwn(body.providers[0].models[0], 'token_input'), false);
+    assert.equal(Object.hasOwn(body.providers[0], 'api_key'), false);
+  });
+});
+
+test('无效 token 输入阻止网络保存并跨思考档和新增模型重绘保留', async () => {
+  await withPanel(async ({ doc, panel, calls, els }) => {
+    doc.getElementById('notify-llm-provider-edit-p1').click();
+    const context = doc.getElementById('notify-llm-model-ctx-p1-0');
+    context.value = '32garbage'; context.dispatch('input');
+    assert.equal(context.getAttribute('aria-invalid'), 'true');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls.length, 0);
+    assert.match(els.providerError.textContent, /上下文窗口/);
+    doc.getElementById('notify-llm-model-efforts-p1-0').click();
+    assert.equal(doc.getElementById(context.id).value, '32garbage');
+    doc.getElementById('notify-llm-provider-add-model-p1').click();
+    assert.equal(doc.getElementById(context.id).value, '32garbage');
+    assert.equal(panel.state.expandedModels.has('p1:1'), false, 'new models start with ordinary fields');
+    assert.equal(doc.getElementById('notify-llm-model-ctx-p1-1').value, '');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('模型容量 shorthand 在版本冲突后保留，与密钥草稿一起使用新 revision 重试', async () => {
+  let attempts = 0;
+  await withPanel(async ({ doc, panel, calls }) => {
+    doc.getElementById('notify-llm-provider-edit-p1').click();
+    const contextId = 'notify-llm-model-ctx-p1-0';
+    const outputId = 'notify-llm-model-max-p1-0';
+    doc.getElementById(contextId).value = '1M';
+    doc.getElementById(outputId).value = '32k';
+    panel.state.providerKeys.set('p1', 'synthetic-model-editor-key');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(panel.state.editingProvider, 'p1');
+    assert.equal(doc.getElementById(contextId).value, '1M');
+    assert.equal(doc.getElementById(outputId).value, '32k');
+    assert.equal(panel.state.providerKeys.get('p1'), 'synthetic-model-editor-key');
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls[1].body.expected_revision, 19);
+    assert.equal(calls[1].body.providers[0].models[0].context_window, 1000000);
+    assert.equal(calls[1].body.providers[0].models[0].max_tokens, 32000);
+  }, {
+    reloadData: () => data(roleConfig, providers(), 19),
+    respond: request => {
+      if (attempts++ === 0) return response(409, { success: false, data: { code: 'revision_conflict' } });
+      return response(200, { success: true, data: { providers: request.body.providers, revision: 20, secret_revision: 4 } });
+    },
   });
 });
 

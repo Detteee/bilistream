@@ -118,6 +118,132 @@ fn pack_archive_roundtrips_and_invalid_or_duplicate_installs_do_not_publish() {
 }
 
 #[test]
+fn legacy_community_manifest_and_archive_above_sixty_four_mib_import_without_enabling_rules() {
+    let temp = Temp::new();
+    let source = Source {
+        kind: "github".into(),
+        repo: "synthetic/official-pack".into(),
+        reference: "main".into(),
+        subpath: ".".into(),
+    };
+    let mut manifest = serde_json::json!({
+        "id":"legacy-community", "name":"Synthetic legacy pack", "version":"1.0.0",
+        "description":"Compatible base pack", "maintainer":"synthetic-maintainer",
+        "source":source, "license":"CC-BY-NC-SA-4.0", "tags":["starter"],
+        "categories":{"happy":{"description":"表达开心"}}
+    });
+    let make_zip = |manifest: &serde_json::Value, padding: u64| {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("source-main/manifest.json", options)
+            .unwrap();
+        zip.write_all(&[0xef, 0xbb, 0xbf]).unwrap();
+        zip.write_all(&serde_json::to_vec(manifest).unwrap())
+            .unwrap();
+        zip.start_file("source-main/memes/happy/smile.png", options)
+            .unwrap();
+        zip.write_all(&png(17)).unwrap();
+        if padding > 0 {
+            use std::io::Read;
+            zip.start_file("source-main/archive-notes.bin", options)
+                .unwrap();
+            std::io::copy(&mut std::io::repeat(0).take(padding), &mut zip).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    };
+    let bytes = make_zip(&manifest, 64 * 1024 * 1024);
+    assert!(bytes.len() > 64 * 1024 * 1024 && bytes.len() < MAX_ARCHIVE_BYTES);
+    let pack = import_archive(&temp.1, &bytes, Some(&source), Some("legacy-community")).unwrap();
+    assert_eq!(pack.manifest.schema_version, 1);
+    assert_eq!(pack.manifest.source, Some(source.clone()));
+    assert_eq!(pack.maintainer.as_deref(), Some("synthetic-maintainer"));
+    let lib = library(&temp.1).unwrap();
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(read(&temp.1, &lib.items[0].file).unwrap().0, png(17));
+    assert_eq!(lib.rules.default_packs, [LOCAL_PACK]);
+    let before = fs::read(manifest_path(&temp.1)).unwrap();
+    manifest["id"] = serde_json::json!("invalid-version");
+    for version in [
+        serde_json::Value::Null,
+        serde_json::json!(99),
+        serde_json::json!(1.5),
+    ] {
+        manifest["schema_version"] = version;
+        assert!(import_archive(&temp.1, &make_zip(&manifest, 0), None, None).is_err());
+        assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+    }
+    manifest["schema_version"] = serde_json::json!(1);
+    manifest["unknown_field"] = serde_json::json!("invalid");
+    assert!(import_archive(&temp.1, &make_zip(&manifest, 0), None, None).is_err());
+    assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+    let exported = export_pack(&temp.1, "legacy-community").unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(exported)).unwrap();
+    let normalized: serde_json::Value =
+        serde_json::from_reader(zip.by_name("legacy-community/manifest.json").unwrap()).unwrap();
+    assert_eq!(normalized["schema_version"], 1);
+    let mut stored: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let held = stored["packs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|pack| pack["manifest"]["id"] == "legacy-community")
+        .unwrap();
+    held["manifest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version");
+    fs::write(manifest_path(&temp.1), serde_json::to_vec(&stored).unwrap()).unwrap();
+    assert!(matches!(library(&temp.1), Err(Error::Corrupt)));
+}
+
+#[test]
+fn an_imported_jpg_name_with_valid_gif_content_keeps_bytes_and_exports_as_gif() {
+    let temp = Temp::new();
+    let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([17, 0, 0, 255]));
+    let mut gif = Cursor::new(Vec::new());
+    image.write_to(&mut gif, image::ImageFormat::Gif).unwrap();
+    let gif = gif.into_inner();
+    let bytes = archive(
+        "mislabeled",
+        &[("arbitrary-folder/memes/happy/reaction.jpg", &gif)],
+    );
+    import_archive(&temp.1, &bytes, None, None).unwrap();
+    let lib = library(&temp.1).unwrap();
+    let item = lib
+        .items
+        .iter()
+        .find(|item| item.name == "reaction")
+        .unwrap();
+    assert!(item.file.ends_with(".gif"));
+    assert_eq!(read(&temp.1, &item.file).unwrap().0, gif);
+    assert_eq!(lib.rules.default_packs, [LOCAL_PACK]);
+    let mut zip =
+        zip::ZipArchive::new(Cursor::new(export_pack(&temp.1, "mislabeled").unwrap())).unwrap();
+    let mut exported = Vec::new();
+    use std::io::Read;
+    zip.by_name(&format!("mislabeled/memes/happy/{}.gif", item.id))
+        .unwrap()
+        .read_to_end(&mut exported)
+        .unwrap();
+    assert_eq!(exported, gif);
+    let before = fs::read(manifest_path(&temp.1)).unwrap();
+    assert!(matches!(
+        import_archive(
+            &temp.1,
+            &archive(
+                "invalid-image",
+                &[("arbitrary-folder/memes/happy/broken.jpg", b"not an image"),]
+            ),
+            None,
+            None
+        ),
+        Err(Error::Unsupported)
+    ));
+    assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
+}
+
+#[test]
 fn explicit_empty_disabled_and_ordered_group_rules_scope_candidate_sending() {
     let temp = Temp::new();
     for id in ["first", "second"] {

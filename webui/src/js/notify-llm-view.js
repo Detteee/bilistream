@@ -544,6 +544,41 @@ export function intOr(value, fallback) {
   return Number.isInteger(n) ? n : fallback;
 }
 
+// Model token sizes use decimal SI suffixes; the API still receives integers.
+// A missing context window is unknown metadata, not an inferred model limit.
+export function parseModelTokens(input, context = false) {
+  const text = String(input ?? '').trim();
+  if (context && (!text || text === '0')) return { value: 0, error: '' };
+  const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/i.exec(text);
+  const [whole = '', fraction = ''] = match?.[1].split('.') || [];
+  const multiplier = { k: 1000, m: 1000000 }[match?.[2].toLowerCase()] || 1;
+  const numerator = Number(whole + fraction) * multiplier;
+  const value = match && Number.isSafeInteger(numerator) ? numerator / (10 ** fraction.length) : NaN;
+  const minimum = context ? 1024 : 1;
+  const maximum = context ? 2000000 : 1000000;
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
+    return { value: null, error: context
+      ? '填写 1,024–2,000,000 tokens（如 32k、1m），或留空表示未知。'
+      : '填写 1–1,000,000 tokens（如 8k、32k）。' };
+  }
+  return { value, error: '' };
+}
+
+export function modelTokensInput(value, context = false) {
+  const count = Number(value);
+  if (context && !count) return '';
+  if (count >= 1000000 && count % 1000000 === 0) return `${count / 1000000}m`;
+  if (count >= 1000 && count % 1000 === 0) return `${count / 1000}k`;
+  return String(value ?? '');
+}
+
+export function modelTokensHint(input, context = false) {
+  const parsed = parseModelTokens(input, context);
+  if (parsed.error) return parsed.error;
+  if (!parsed.value) return '未填写，按未知保存';
+  return `${parsed.value.toLocaleString('en-US')} tokens`;
+}
+
 // 后端线格式是扁平的 `{ id, kind: 'level', value }`；早期草案用过嵌套
 // `{ kind: { kind, value } }`。两种都收，统一成内部嵌套形状。
 function normalizeEffortKind(kind, value) {
@@ -574,6 +609,12 @@ export function normalizeModel(model = {}) {
     max_tokens: intOr(raw.max_tokens, 128),
     reasoning: String(raw.reasoning ?? ''),
     efforts: Array.isArray(raw.efforts) ? raw.efforts.slice(0, 8).map(normalizeEffort) : [],
+    // Draft-only text survives row rerenders (including incomplete input).
+    // modelPayload explicitly serializes only the canonical API fields.
+    ...(raw.token_input && typeof raw.token_input === 'object' ? { token_input: {
+      context_window: String(raw.token_input.context_window ?? ''),
+      max_tokens: String(raw.token_input.max_tokens ?? ''),
+    } } : {}),
   };
 }
 
@@ -2828,6 +2869,12 @@ export function validateProviders(providers) {
     });
     p.models.forEach((model, modelIndex) => {
       const modelSlot = `${slot} 模型 ${modelIndex + 1}`;
+      if (model.token_input) {
+        for (const [key, label] of [['context_window', '上下文窗口'], ['max_tokens', '输出上限']]) {
+          const parsed = parseModelTokens(model.token_input[key], key === 'context_window');
+          if (parsed.error) problems.push(`${modelSlot} ${label}：${parsed.error}`);
+        }
+      }
       if (!model.id.trim()) problems.push(`${modelSlot}：模型 ID 不能为空。`);
       else if (charLength(model.id) > 120) problems.push(`${modelSlot}：模型 ID 最多 120 个字符。`);
       if (charLength(model.name) > 120) problems.push(`${modelSlot}：显示名最多 120 个字符。`);

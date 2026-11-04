@@ -6,6 +6,7 @@
 import { formatUtc8 } from './notify-state.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
+import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -386,6 +387,10 @@ function providerEditor(doc, provider, options = {}) {
   tools.append(fetchModels, restore);
   board.append(title, meta, tools);
   section.append(board);
+  const tokenHelp = doc.createElement('p');
+  tokenHelp.className = 'settings-help-text notify-llm-model-token-help';
+  tokenHelp.textContent = '数量支持 32k、1m 等写法（k = 千，m = 百万）。上下文窗口用于记录模型规格，留空表示未知；群聊上下文仍由记忆设置管理。';
+  section.append(tokenHelp);
 
   const list = doc.createElement('div');
   list.className = 'notify-llm-model-list';
@@ -495,10 +500,8 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded, thinkingForma
   const visionText = doc.createElement('span');
   visionText.textContent = 'Image View';
   vision.append(visionInput, visionText);
-  const context = numberInput(doc, `notify-llm-model-ctx-${key}-${modelIndex}`, 'notify-llm-model-ctx', model.context_window, 0, 2000000);
-  context.placeholder = '0';
-  const maxTokens = numberInput(doc, `notify-llm-model-max-${key}-${modelIndex}`, 'notify-llm-model-max', model.max_tokens, 1, 1000000);
-  maxTokens.placeholder = '8192';
+  const context = modelTokenField(doc, key, modelIndex, model, true);
+  const maxTokens = modelTokenField(doc, key, modelIndex, model, false);
   const choices = reasoningChoices(model, thinkingFormat);
   const reasoning = selectInput(doc, `notify-llm-model-reasoning-${key}-${modelIndex}`, 'notify-llm-model-reasoning',
     choices.map(choice => choice.value), Object.fromEntries(choices.map(choice => [choice.value, choice.label])), model.reasoning);
@@ -519,20 +522,59 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded, thinkingForma
   remove.disabled = disabled;
   remove.addEventListener('click', () => handlers.removeProviderModel?.(key, modelIndex));
 
-  for (const control of [id, name, visionInput, context, maxTokens, reasoning]) control.disabled = disabled;
+  for (const control of [id, name, visionInput, context.input, maxTokens.input, reasoning]) control.disabled = disabled;
 
-  row.append(
+  const head = doc.createElement('div');
+  head.className = 'notify-llm-model-head';
+  const title = doc.createElement('strong');
+  title.textContent = `模型 ${modelIndex + 1}`;
+  head.append(title, remove);
+  const identity = doc.createElement('div');
+  identity.className = 'notify-llm-model-identity';
+  identity.append(
     compactField(doc, id.id, '模型 ID', id),
     compactField(doc, name.id, '显示名', name),
+  );
+  const limits = doc.createElement('div');
+  limits.className = 'notify-llm-model-limits';
+  limits.append(context.field, maxTokens.field);
+  const capabilities = doc.createElement('div');
+  capabilities.className = 'notify-llm-model-capabilities';
+  capabilities.append(
     vision,
-    compactField(doc, context.id, '上下文', context),
-    compactField(doc, maxTokens.id, '输出上限', maxTokens),
     compactField(doc, reasoning.id, '推理', reasoning),
     effortButton,
-    remove,
   );
+  row.append(head, identity, limits, capabilities);
   if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled, thinkingFormat));
   return row;
+}
+
+function modelTokenField(doc, key, index, model, context) {
+  const property = context ? 'context_window' : 'max_tokens';
+  const part = context ? 'ctx' : 'max';
+  const raw = model.token_input?.[property] ?? modelTokensInput(model[property], context);
+  const input = textInput(doc, `notify-llm-model-${part}-${key}-${index}`, `notify-llm-model-${part}`, raw,
+    context ? '未填写，如 128k' : '如 8k');
+  input.maxLength = 24;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  const field = compactField(doc, input.id, `${context ? '上下文窗口' : '输出上限'}（tokens）`, input);
+  const hint = doc.createElement('small');
+  hint.id = `${input.id}-hint`;
+  hint.className = 'notify-llm-model-token-hint';
+  input.setAttribute('aria-describedby', hint.id);
+  const sync = () => {
+    const parsed = parseModelTokens(input.value, context);
+    input.setCustomValidity?.(parsed.error);
+    input.setAttribute('aria-invalid', parsed.error ? 'true' : 'false');
+    hint.dataset.error = parsed.error ? 'true' : 'false';
+    hint.textContent = modelTokensHint(input.value, context);
+  };
+  input.addEventListener('input', sync);
+  sync();
+  field.append(hint);
+  return { input, field };
 }
 
 function effortTable(doc, key, modelIndex, model, disabled, thinkingFormat) {

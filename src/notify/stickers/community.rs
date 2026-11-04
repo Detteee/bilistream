@@ -135,7 +135,16 @@ async fn fetch(url: reqwest::Url, limit: usize) -> Result<Vec<u8>, Error> {
     }
     crate::plugins::http::response_bytes_limited(response, limit)
         .await
-        .map_err(|_| Error::Network("下载未完成或超过容量上限".into()))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                invalid(&format!(
+                    "下载内容超过 {} MiB 上限，未安装",
+                    limit / (1024 * 1024)
+                ))
+            } else {
+                Error::Network("下载中断，请重试".into())
+            }
+        })
 }
 pub async fn download_source(source: &Source) -> Result<Vec<u8>, Error> {
     fetch(source.archive_url()?, protocol::MAX_ARCHIVE_BYTES).await
@@ -198,7 +207,13 @@ pub(super) fn parse_index(bytes: &[u8]) -> Result<(Vec<CommunityPack>, Option<St
 
 /// Fetch the tip-pinned community index (packs only). Used by install.
 pub async fn community_index() -> Result<Vec<CommunityPack>, Error> {
-    Ok(community_index_view().await.packs)
+    fetch_index(INDEX_URL).await.map(|(packs, _)| packs)
+}
+
+async fn fetch_index(url: &str) -> Result<(Vec<CommunityPack>, Option<String>), Error> {
+    let url = reqwest::Url::parse(url).map_err(|_| invalid("社区地址无效"))?;
+    let bytes = fetch(url, 2 * 1024 * 1024).await?;
+    parse_index(&bytes)
 }
 
 /// Plaza view: packs plus health-bar meta. Index failures return empty packs
@@ -206,40 +221,7 @@ pub async fn community_index() -> Result<Vec<CommunityPack>, Error> {
 /// "loaded 0 packs" success story.
 pub async fn community_index_view() -> CommunityIndexView {
     let refreshed_at = now_rfc3339();
-    let bytes = match fetch(
-        match reqwest::Url::parse(INDEX_URL) {
-            Ok(url) => url,
-            Err(_) => {
-                return CommunityIndexView {
-                    packs: Vec::new(),
-                    meta: CommunityIndexMeta {
-                        sources: vec![source_meta(
-                            0,
-                            false,
-                            Some("社区地址无效".into()),
-                            refreshed_at,
-                        )],
-                        total: 0,
-                    },
-                };
-            }
-        },
-        2 * 1024 * 1024,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return CommunityIndexView {
-                packs: Vec::new(),
-                meta: CommunityIndexMeta {
-                    sources: vec![source_meta(0, false, Some(error.to_string()), refreshed_at)],
-                    total: 0,
-                },
-            };
-        }
-    };
-    match parse_index(&bytes) {
+    match fetch_index(INDEX_URL).await {
         Ok((packs, generated_at)) => {
             let total = packs.len();
             let at = generated_at.unwrap_or(refreshed_at);
@@ -292,6 +274,96 @@ pub fn index_view_failed(error_zh: impl Into<String>, refreshed_at: impl Into<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn index_download_and_parse_failures_remain_errors_instead_of_an_empty_catalog() {
+        crate::install_crypto_provider();
+        let app = axum::Router::new()
+            .route(
+                "/unavailable",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "<!DOCTYPE html><title>synthetic upstream error</title>",
+                    )
+                }),
+            )
+            .route(
+                "/invalid",
+                axum::routing::get(|| async {
+                    "<!DOCTYPE html><title>synthetic challenge</title>"
+                }),
+            )
+            .route(
+                "/empty",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"schema_version":1,"packs":[]}))
+                }),
+            )
+            .route(
+                "/chunked",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(futures_util::stream::iter(
+                        (0..3).map(|_| Ok::<_, std::io::Error>(vec![b'x'; 512 * 1024])),
+                    ))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let unavailable = fetch_index(&format!("{base}/unavailable"))
+            .await
+            .unwrap_err();
+        assert_eq!(unavailable.code(), "sticker_download");
+        assert!(unavailable.to_string().contains("503"));
+        assert!(!unavailable.to_string().contains("synthetic"));
+        let invalid = fetch_index(&format!("{base}/invalid")).await.unwrap_err();
+        assert_eq!(invalid.to_string(), "社区索引格式无效");
+        let (packs, generated_at) = fetch_index(&format!("{base}/empty")).await.unwrap();
+        assert!(packs.is_empty());
+        assert!(generated_at.is_none());
+        let oversized = fetch(
+            reqwest::Url::parse(&format!("{base}/chunked")).unwrap(),
+            1024 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(oversized.code(), "invalid_pack");
+        assert_eq!(oversized.to_string(), "下载内容超过 1 MiB 上限，未安装");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_download_over_the_limit_is_distinct_from_an_interrupted_transfer() {
+        crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 134217729\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let url = reqwest::Url::parse(&format!("http://{address}/archive")).unwrap();
+        let oversized = fetch(url.clone(), protocol::MAX_ARCHIVE_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(oversized.code(), "invalid_pack");
+        assert_eq!(oversized.to_string(), "下载内容超过 128 MiB 上限，未安装");
+        let interrupted = fetch(url, protocol::MAX_ARCHIVE_BYTES).await.unwrap_err();
+        assert_eq!(interrupted.code(), "sticker_download");
+        assert_eq!(interrupted.to_string(), "下载中断，请重试");
+        server.await.unwrap();
+    }
+
     #[test]
     fn sources_cannot_change_the_download_host_and_refs_are_path_segments() {
         let source = Source {

@@ -7,6 +7,7 @@ import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJso
 import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
+import { parseModelTokens } from './notify-llm-view.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
@@ -250,14 +251,17 @@ function collectProviderDom(key) {
     if (!idInput) break;
     const prior = provider.models[index];
     const expanded = state.expandedModels.has(`${key}:${index}`);
-    const contextRaw = Number.parseInt(providerInput(`notify-llm-model-ctx-${key}-${index}`)?.value ?? '', 10);
-    const maxRaw = Number.parseInt(providerInput(`notify-llm-model-max-${key}-${index}`)?.value ?? '', 10);
+    const contextInput = providerInput(`notify-llm-model-ctx-${key}-${index}`)?.value ?? '';
+    const maxInput = providerInput(`notify-llm-model-max-${key}-${index}`)?.value ?? '';
+    const context = parseModelTokens(contextInput, true);
+    const output = parseModelTokens(maxInput);
     const next = normalizeModel({
       id: idInput.value,
       name: providerInput(`notify-llm-model-name-${key}-${index}`)?.value ?? '',
       vision: providerInput(`notify-llm-model-vision-${key}-${index}`)?.checked === true,
-      context_window: Number.isInteger(contextRaw) ? contextRaw : 0,
-      max_tokens: Number.isInteger(maxRaw) ? maxRaw : 128,
+      context_window: context.value ?? prior?.context_window ?? 0,
+      max_tokens: output.value ?? prior?.max_tokens ?? 128,
+      token_input: { context_window: contextInput, max_tokens: maxInput },
       reasoning: providerInput(`notify-llm-model-reasoning-${key}-${index}`)?.value || '',
       efforts: expanded ? readEffortsFromDom(key, index) : (prior?.efforts || []),
     });
@@ -380,8 +384,8 @@ function addProviderModel(key) {
   const provider = draftProvider(key);
   if (!provider || provider.models.length >= LLM_MAX_MODELS) return;
   provider.models.push(normalizeModel({}));
-  state.expandedModels.add(`${key}:${provider.models.length - 1}`);
   refreshProviderSection();
+  providerInput(`notify-llm-model-id-${key}-${provider.models.length - 1}`)?.focus();
   markDirty();
 }
 
@@ -1558,6 +1562,15 @@ async function saveProviderEditor(key) {
   const problems = validateProviders(providers);
   if (problems.length) {
     showError(elements().providerError, problems[0]);
+    for (let index = 0; index < (draftProvider(key)?.models.length || 0); index += 1) {
+      for (const [part, context] of [['ctx', true], ['max', false]]) {
+        const input = providerInput(`notify-llm-model-${part}-${key}-${index}`);
+        if (input && parseModelTokens(input.value, context).error) {
+          input.focus();
+          return;
+        }
+      }
+    }
     return;
   }
   await submitProviderTable(providers, new Map(state.providerKeys), '提供商已保存');

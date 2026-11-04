@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 5000;
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
@@ -214,7 +214,7 @@ fn prepare(
     expected_id: Option<&str>,
 ) -> Result<Prepared, Error> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(super::invalid("ZIP 最多 64 MiB"));
+        return Err(super::invalid("ZIP 最多 128 MiB"));
     }
     if let Some(source) = source {
         source.validate()?;
@@ -272,12 +272,22 @@ fn prepare(
     let manifest_index = *names
         .get(&format!("{root}manifest.json"))
         .ok_or(Error::NotFound)?;
-    let mut raw: serde_json::Value = serde_json::from_slice(&read_entry(
-        &mut archive,
-        manifest_index,
-        MAX_METADATA_BYTES,
-    )?)
+    let manifest_bytes = read_entry(&mut archive, manifest_index, MAX_METADATA_BYTES)?;
+    // Some official archives include a UTF-8 BOM. Only normalize that exact
+    // import prefix; invalid UTF-8 and stored catalog parsing remain strict.
+    let mut raw: serde_json::Value = serde_json::from_slice(
+        manifest_bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(&manifest_bytes),
+    )
     .map_err(|_| super::invalid("manifest.json 不是有效的 UTF-8 JSON"))?;
+    // The official base pack predates this field. Normalize only imported
+    // manifests; a stored catalog still requires its explicit version.
+    if let Some(object) = raw.as_object_mut() {
+        object
+            .entry("schema_version")
+            .or_insert(serde_json::json!(1));
+    }
     // Official packs retain this older extra field. Keep it in local metadata,
     // while the exported manifest follows the interchange schema.
     let maintainer = raw
@@ -344,11 +354,9 @@ fn prepare(
             return Err(Error::Unsupported);
         }
         let body = read_entry(&mut archive, *index, super::MAX_FILE_BYTES)?;
+        // Imported filenames can be mislabeled. Full image validation determines
+        // the content-addressed asset extension used for storage and export.
         let asset = super::image_asset(&body)?;
-        let actual = super::ext_of(&asset.file);
-        if extension != actual && !(extension == "jpg" && actual == "jpeg") {
-            return Err(Error::Unsupported);
-        }
         let name = parts[1]
             .rsplit_once('.')
             .map(|(stem, _)| stem)
@@ -491,7 +499,7 @@ pub fn export_pack(store: &Store, id: &str) -> Result<Vec<u8>, Error> {
     }
     let bytes = zip.finish().map_err(zip_error)?.into_inner();
     if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(super::invalid("导出 ZIP 超过 64 MiB，请拆分表情包后导出"));
+        return Err(super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出"));
     }
     Ok(bytes)
 }

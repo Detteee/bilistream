@@ -27,8 +27,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     } catch(error) {setBusy(false);render();showError(error);}
   }
   async function raw(path,file) {
-    const response=await fetchWithWebUiAuth(path,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});
-    return readJsonApiResponse(response);
+    return fetchWithWebUiAuth(path,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file,replayAfterLogin:false},readJsonApiResponse);
   }
   function closeDrafts() {
     if((ui.packDraft || ui.categoryDraft) && !confirm('放弃当前包或分类的未保存编辑？'))return false;
@@ -236,7 +235,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
       if(problem){showError(new Error(problem));return;}
       return run(()=>putJson(`${STICKER_PATH}/tags`,{id:item.id,tags}),'图片标签已保存。');
     },
-    stickerInstallCommunity:id=>run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{community_id:id})),'安装完成，在「使用规则」选择聊天使用的包。'),
+    stickerInstallCommunity:id=>run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{community_id:id},{replayAfterLogin:false})),'安装完成，在「使用规则」选择聊天使用的包。'),
     stickerEditInstalled:id=>{
       if(!ready() || !closeDrafts())return;
       ui.pack=id;ui.tab='library';ui.category='*';ui.page=0;ui.selected.clear();
@@ -305,11 +304,11 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     on('github-install','click',()=>{
       if(!ready())return;let source;
       try{source=stickerGithubSource(els['github-repo'].value,els['github-ref'].value,els['github-subpath'].value);}catch(error){showError(error);return;}
-      run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{source})),'安装完成，在「使用规则」选择聊天使用的包。');
+      run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{source},{replayAfterLogin:false})),'安装完成，在「使用规则」选择聊天使用的包。');
     });
     on('import','click',()=>{
       const file=els['import-file']?.files?.[0];
-      if(!file || file.size>STICKER_ARCHIVE_BYTES){showError(new Error(file?'ZIP 最多 64 MiB。':'选择 ZIP 表情包。'));return;}
+      if(!file || file.size>STICKER_ARCHIVE_BYTES){showError(new Error(file?'ZIP 最多 128 MiB。':'选择 ZIP 表情包。'));return;}
       run(async()=>{installed(await raw(`${STICKER_PATH}/import`,file));els['import-file'].value='';},'ZIP 已导入，在「使用规则」选择聊天使用的包。');
     });
     on('rule-scope','change',()=>{ui.ruleScope=els['rule-scope'].value;render();});

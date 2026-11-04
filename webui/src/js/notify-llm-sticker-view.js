@@ -2,7 +2,7 @@
 export const STICKER_PATH = '/api/notify/llm/stickers';
 export const STICKER_PAGE_SIZE = 64;
 export const STICKER_FILE_BYTES = 4 * 1024 * 1024;
-export const STICKER_ARCHIVE_BYTES = 64 * 1024 * 1024;
+export const STICKER_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const STICKER_REVIEW_PAGE_SIZE = 24;
 export const STICKER_PERSPECTIVES = { self:'自己 / 自嘲',other:'对方 / 指责',neutral:'中性',unknown:'不确定' };
 export const STICKER_SOURCE_LABELS = { current:'当前消息的图片',quote:'引用的图片',previous:'紧邻上一条图片' };

@@ -35,7 +35,7 @@ fn view_result(store: &Store) -> Result<Value, Error> {
             .groups
             .groups
             .iter()
-            .map(|entry| json!({"local_id":entry.local_id,"label":entry.label()}))
+            .map(|entry| json!({"local_id":entry.local_id,"label":entry.display()}))
             .collect::<Vec<_>>());
     }
     Ok(data)
@@ -547,6 +547,35 @@ mod tests {
     use axum::{body::Body, http::Request, Router};
     use std::io::Cursor;
     use tower::ServiceExt;
+
+    #[test]
+    fn gallery_scopes_show_known_group_names_and_keep_identifiers_private() {
+        let store = TestStore::new("sticker-group-labels");
+        let named_openid = "SYNTHETIC_NAMED_STICKER_GROUP";
+        let unnamed_openid = "SYNTHETIC_UNNAMED_STICKER_GROUP";
+        groups::discovered(&store.1, named_openid, 1, "fixture").unwrap();
+        groups::discovered(&store.1, unnamed_openid, 2, "fixture").unwrap();
+        let roster = groups::load(&store.1).unwrap();
+        let named_id = roster.groups[0].local_id;
+        let unnamed_id = roster.groups[1].local_id;
+        groups::set_auto_name(&store.1, named_id, "深夜读书会", "fixture", 3).unwrap();
+
+        let gallery = view_result(&store.1).unwrap();
+        assert_eq!(
+            gallery["groups"],
+            json!([
+                {"local_id":named_id,"label":"深夜读书会"},
+                {"local_id":unnamed_id,"label":format!("群 {unnamed_id}")},
+            ])
+        );
+        let review = review_view(&store.1, ReviewQuery::default()).unwrap();
+        assert_eq!(gallery["groups"], review["groups"]);
+        for response in [&gallery, &review] {
+            let encoded = response.to_string();
+            assert!(!encoded.contains(named_openid));
+            assert!(!encoded.contains(unnamed_openid));
+        }
+    }
 
     struct Panel {
         store: TestStore,

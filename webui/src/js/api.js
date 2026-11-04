@@ -25,6 +25,10 @@ async function fetchWithDeadline(path, options = {}, consume = response => respo
         ? '请求超时，请刷新确认操作结果后再重试'
         : '连接超时，正在等待重连');
     }
+    if (error?.invalidResponse && request.method && !['GET', 'HEAD'].includes(request.method)) {
+      error.message += '；操作结果尚未确认，请刷新确认后再重试';
+      error.outcomeUncertain = true;
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -202,14 +206,14 @@ async function readManagementResponse(response) {
   const contentType = response.headers.get('content-type') || '';
   const bodyText = await response.text();
   if (!contentType.includes('application/json')) {
-    throw new Error(`Expected JSON, got: ${contentType || 'unknown'}. Response: ${bodyText}`);
+    throw invalidApiResponse(response);
   }
 
   let result = null;
   try {
     result = bodyText ? JSON.parse(bodyText) : null;
   } catch (error) {
-    throw new Error(response.ok ? '服务器返回了无效 JSON' : formatHttpError(response, bodyText));
+    throw invalidApiResponse(response);
   }
 
   if (!response.ok) {
@@ -235,11 +239,22 @@ function deleteManagementResource(path) {
 }
 function formatHttpError(response, bodyText = '') {
   if (response.status === 409) return '配置已被其他操作修改，请重新加载后再保存';
+  if ((response.headers?.get?.('content-type') || '').includes('text/html') || /^\s*</.test(bodyText)) {
+    return `服务或代理返回了错误页面（HTTP ${response.status}），请检查服务与代理状态`;
+  }
   const trimmed = bodyText.trim();
   if (trimmed) {
     return trimmed.length > 200 ? `${trimmed.slice(0, 200)}...` : trimmed;
   }
   return `HTTP ${response.status}: ${response.statusText}`;
+}
+function invalidApiResponse(response) {
+  const message = response.status === 409
+    ? formatHttpError(response)
+    : response.ok
+    ? `服务器返回了无效 JSON（HTTP ${response.status}）`
+    : `服务或代理返回了非 JSON 错误响应（HTTP ${response.status}），请检查服务与代理状态`;
+  return Object.assign(new Error(message), { status: response.status, invalidResponse: response.status !== 409 });
 }
 async function readJsonApiResponse(response) {
   if (response.status === 401) {
@@ -251,14 +266,12 @@ async function readJsonApiResponse(response) {
     try {
       result = JSON.parse(bodyText);
     } catch (error) {
-      if (response.ok) {
-        throw new Error('服务器返回了无效 JSON');
-      }
-      throw new Error(formatHttpError(response, bodyText));
+      throw invalidApiResponse(response);
     }
   }
 
   if (!response.ok) {
+    if (!result) throw invalidApiResponse(response);
     throw Object.assign(new Error(result?.message || formatHttpError(response, bodyText)), { status: response.status, body: result });
   }
   if (!result) {
