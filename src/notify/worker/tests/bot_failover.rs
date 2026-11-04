@@ -271,3 +271,210 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         assert!(bot_profile::status(&sb).unwrap().profile_current);
     });
 }
+
+/// Drive the real writer publication/permit/seed chain. The command receiver
+/// models a live supervisor channel; Shared is populated only by Worker::publish.
+#[test]
+fn a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer() {
+    // Existing Worker tests also publish Shared without the cluster guard.
+    // Reexecute this exact test alone before touching process-wide state.
+    const FIXTURE_ENV: &str = "BILISTREAM_NOTIFY_BOOTSTRAP_FIXTURE";
+    if std::env::var(FIXTURE_ENV).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "notify::worker::tests::llm::bot_failover::a_legacy_pinned_installation_bootstraps_and_keeps_its_repair_writer",
+                "--nocapture",
+            ])
+            .env(FIXTURE_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated bootstrap fixture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let _cluster = crate::cluster::tests::ClusterStateGuard::new();
+    struct PublicationGuard {
+        commands: Option<tokio::sync::mpsc::Sender<crate::notify::Command>>,
+        shared: crate::notify::Shared,
+    }
+    impl Drop for PublicationGuard {
+        fn drop(&mut self) {
+            *crate::notify::COMMANDS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = self.commands.take();
+            *crate::notify::shared() = std::mem::take(&mut self.shared);
+        }
+    }
+    let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+    let _publication = PublicationGuard {
+        commands: crate::notify::COMMANDS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(sender),
+        shared: std::mem::take(&mut *crate::notify::shared()),
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        for enabled in [true, false] {
+            crate::install_crypto_provider();
+            let qq = MockQq::start().await;
+            let relay = Relay::start([]).await;
+            let (_source_dir, source) = store();
+            configure(&source, &qq, OPENID);
+            configure_assistant(&source, &relay, true);
+            tick_the_assistant(&source);
+            let (mut notify, revision) = store::load_config(&source).unwrap();
+            notify.enabled = enabled;
+            store::save_config(&source, &notify, revision).unwrap();
+
+            // A pre-profile installation has the canonical notification records
+            // and QQ generation, but no profile metadata at all.
+            let (_target_dir, target) = store();
+            for (name, doc) in source.read_many(store::EXPORT_RECORDS).unwrap() {
+                if !name.starts_with("notify-bot-profile") && name != bot_control::RECORD {
+                    target.write(&name, doc.value).unwrap();
+                }
+            }
+            assert!(target.read(bot_profile::RECORD).unwrap().is_none());
+            let generation = crate::notify::credentials::load_meta(&target)
+                .unwrap()
+                .generation;
+            assert!(generation > 0);
+            let original_secret = target.read(store::SECRETS_RECORD).unwrap().unwrap().value;
+            let original_binding = store::load_openid(&target).unwrap();
+
+            let mut cfg = crate::test_support::config("ny", 0);
+            cfg.cluster.notify_node = "ny".into();
+            cfg.cluster.heartbeat_interval_secs = 1;
+            cfg.cluster.failover_timeout_secs = 10;
+            cfg.cluster.peers = ["ca", "jp"]
+                .into_iter()
+                .map(|id| crate::config::ClusterPeer {
+                    node_id: id.into(),
+                    name: id.into(),
+                    api_url: "http://127.0.0.1:9".into(),
+                    priority: 0,
+                })
+                .collect();
+            target
+                .write(
+                    crate::cluster::membership::LOCAL_RECORD,
+                    serde_json::to_value(crate::cluster::membership::LocalState {
+                        lifecycle: crate::cluster::membership::Lifecycle::Managed,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            target
+                .write("config.json", serde_json::to_value(&cfg).unwrap())
+                .unwrap();
+            let now = now_secs();
+            let nodes: Vec<_> = ["ny", "ca", "jp"]
+                .into_iter()
+                .map(|id| {
+                    let mut node = crate::cluster::empty_node(id, id, "", 0, id == "ny", now);
+                    node.last_seen = Some(now);
+                    node.health = ClusterHealth::healthy();
+                    node.notify_capable = id != "ny" || enabled;
+                    node.notify_credentials_generation = Some(generation);
+                    node.notify_gateway_held = Some(false);
+                    node
+                })
+                .collect();
+            *crate::cluster::cluster_state_write() = ClusterState {
+                active_owner: Some("ca".into()),
+                local_execution_held: true,
+                nodes: nodes
+                    .iter()
+                    .cloned()
+                    .map(|node| (node.node_id.clone(), node))
+                    .collect(),
+                ..Default::default()
+            };
+            for peer in ["ca", "jp"] {
+                crate::cluster::merge_direct_peer_status(
+                    ClusterStatus {
+                        enabled: true,
+                        local_node_id: peer.into(),
+                        active_owner: Some("ca".into()),
+                        lease_until: None,
+                        config_version: "legacy-rollout".into(),
+                        auto_failover: true,
+                        public_status: Default::default(),
+                        nodes: nodes.clone(),
+                    },
+                    peer,
+                    &cfg,
+                    true,
+                );
+            }
+            let mut worker = Worker::new(target.clone(), "ny".into());
+            worker.cluster_cfg = Some(cfg);
+            worker.started_at = 0;
+            worker.refresh_profile(now).await;
+            assert_eq!(
+                worker.bot_profile.reason.as_deref(),
+                Some("profile_missing")
+            );
+            let digest = worker.digest(now);
+            assert!(digest.quorum && digest.owner_agreed != Some(false));
+            worker.apply_digest(&digest, false, now);
+            worker.publish(now, &digest);
+            assert!(worker
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.is_local && writer.node_id == "ny"));
+            assert!(
+                !worker.gateway_owner
+                    && !worker.bot_resolution.send
+                    && !worker.bot_resolution.assistant
+            );
+            crate::notify::check_writer("迁移测试").unwrap();
+
+            // Same cache interval used by the production supervisor; heartbeat
+            // time stays fresh while the domain refresh is explicitly due.
+            worker.bot_profile_checked.2 = 0;
+            worker.refresh_profile(now).await;
+            let meta = bot_profile::load(&target)
+                .unwrap()
+                .expect("selected writer seeded metadata");
+            assert_eq!(meta.schema, bot_profile::SCHEMA);
+            assert_eq!(meta.stamp.writer, "ny");
+            assert!(worker.bot_profile.profile_current && worker.bot_profile.text_data_current);
+            worker.apply_digest(&worker.digest(now), false, now);
+            worker.publish(now, &worker.digest(now));
+            crate::notify::check_writer("修复设置").unwrap();
+            if enabled {
+                assert!(
+                    worker.gateway_owner
+                        && worker.bot_resolution.send
+                        && worker.bot_resolution.assistant
+                );
+            } else {
+                assert!(
+                    !worker.gateway_owner
+                        && !worker.bot_resolution.send
+                        && !worker.bot_resolution.assistant
+                );
+            }
+            let (mut saved, expected) = store::load_config(&target).unwrap();
+            saved.enabled = true;
+            store::save_config(&target, &saved, expected).unwrap();
+            assert_eq!(
+                target.read(store::SECRETS_RECORD).unwrap().unwrap().value,
+                original_secret
+            );
+            assert_eq!(
+                store::load_openid(&target).unwrap().openid,
+                original_binding.openid
+            );
+            assert_eq!(store::load_config(&target).unwrap().0.llm.model, "m-1");
+        }
+    });
+}

@@ -2084,7 +2084,7 @@ mod aggregate_tests {
 
     #[tokio::test]
     async fn partial_empty_and_failed_sources_have_bounded_combined_outcomes() {
-        for (left, right, expected) in [
+        for (case, (left, right, expected)) in [
             ((200, true), (401, false), Ok(1)),
             ((403, false), (200, true), Ok(1)),
             ((200, true), (200, false), Ok(1)),
@@ -2094,13 +2094,16 @@ mod aggregate_tests {
             ((503, false), (503, false), Err(Error::Unreachable)),
             ((503, false), (403, false), Err(Error::Refused)),
             ((401, false), (503, false), Err(Error::Refused)),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let hit = [("结果", "https://example.test/page")];
             let a = Source::start("s1", left.0, if left.1 { &hit } else { &[] }, false).await;
             let b = Source::start("s2", right.0, if right.1 { &hit } else { &[] }, false).await;
             let third = Source::start("s3", 200, &hit, false).await;
             let (outcome, attempts) = router(&[&a, &b, &third])
-                .run_with_budget(&http(), "partial", 3)
+                .run_with_budget(&http(), &format!("partial-{case}"), 3)
                 .await;
             assert_eq!(
                 outcome.map(|hits| hits.len()),

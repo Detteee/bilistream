@@ -226,14 +226,73 @@ pub(crate) fn resolve(input: OwnerInput<'_>, recovery: &mut Recovery) -> Resolut
     }
     // Repair must be possible before a model/key/profile exists. Do not let a
     // new empty peer seed over a former holder's missing canonical profile.
-    let writer = d
+    let holder = d
         .nodes
         .iter()
         .filter(|node| member(node) && !node.draining)
         .filter(|node| node.notify_authority || node.gateway_held == Some(true))
         .map(|node| node.id.clone())
-        .min()
-        .or_else(|| {
+        .min();
+    // A stale peer cannot run the bot, but its known newer canonical stamp
+    // still prevents a repair writer from publishing over that profile.
+    let latest_known_profile = d
+        .nodes
+        .iter()
+        .filter_map(|node| node.bot_profile.as_ref())
+        .map(profile_key)
+        .chain(std::iter::once(profile_key(input.profile)))
+        .max()
+        .unwrap_or_default();
+    let no_profile_known = latest_known_profile.0 == 0;
+    let pinned = d.notify_node.trim();
+    let pinned_profile = if pinned == d.local {
+        Some(input.profile)
+    } else {
+        d.node(pinned).and_then(|node| node.bot_profile.as_ref())
+    };
+    let canonical_pin = pinned_profile.is_some_and(|profile| {
+        profile.revision > 0
+            && profile.writer == pinned
+            && profile_key(profile) == latest_known_profile
+    });
+    // Before profiles existed, an explicit QQ node was the canonical local
+    // assistant installation. Restart loses its old gateway heartbeat. Let
+    // that configured node publish its first profile instead of selecting a
+    // different stream owner which may still run the old binary/local defaults.
+    // A positive credential generation distinguishes this migration from an
+    // entirely blank first setup, whose existing repair path remains below.
+    // After seeding, retain that exact canonical source as repair writer even
+    // if notification enablement/keys/binding still need operator repair.
+    if holder.is_none()
+        && (no_profile_known || canonical_pin)
+        && latest_generation > 0
+        && !pinned.is_empty()
+    {
+        let candidate = (d.members.is_empty() || d.members.iter().any(|id| id == pinned))
+            && if pinned == d.local {
+                input.generation >= latest_generation && !d.local_draining && !d.local_fault_latched
+            } else {
+                d.node(pinned).is_some_and(|node| {
+                    member(node)
+                        && !node.draining
+                        && node
+                            .credentials_generation
+                            .is_some_and(|generation| generation >= latest_generation)
+                })
+            };
+        // An unready/missing pinned source must wait. Falling through to an
+        // empty stream owner would permit two seeds under lagging heartbeats.
+        // Writer-only: notification enablement, missing QQ keys and binding
+        // are precisely the settings this node must remain able to repair.
+        // Do not advertise a runtime owner hint or open a gateway before the
+        // canonical profile actually commits.
+        return Resolution {
+            writer: candidate.then(|| pinned.to_owned()),
+            reason: Some("profile_pending"),
+            ..Default::default()
+        };
+    }
+    let writer = holder.or_else(|| {
             d.owner
                 .as_ref()
                 .filter(|id| {
@@ -328,11 +387,14 @@ mod tests {
     ) -> Resolution {
         static CLOCK: std::sync::LazyLock<std::time::Instant> =
             std::sync::LazyLock::new(std::time::Instant::now);
-        let local_profile = nodes
-            .iter()
-            .find(|node| node.id == local)
+        let local_node = nodes.iter().find(|node| node.id == local);
+        let local_profile = local_node
             .and_then(|node| node.bot_profile.clone())
             .unwrap_or_default();
+        let capable = local_node.is_some_and(|node| node.notify_capable);
+        let generation = local_node
+            .and_then(|node| node.credentials_generation)
+            .unwrap_or(0);
         let digest = ClusterDigest {
             enabled: true,
             local: local.into(),
@@ -347,9 +409,9 @@ mod tests {
             OwnerInput {
                 digest: &digest,
                 membership_blocked: false,
-                capable: true,
-                credentials_ready: true,
-                generation: 1,
+                capable,
+                credentials_ready: capable,
+                generation,
                 profile: &local_profile,
                 was_holder: held,
                 recovery_secs: 30,
@@ -425,6 +487,7 @@ mod tests {
         for node in &mut nodes {
             node.bot_profile = None;
             node.notify_capable = false;
+            node.credentials_generation = Some(0);
         }
         let mut writers = Vec::new();
         for id in ["a", "b", "c"] {
@@ -466,6 +529,251 @@ mod tests {
                 &mut Recovery::default(),
             );
             assert!(!result.send && !result.assistant, "{kind}");
+        }
+    }
+
+    fn before_profile_rollout(local: &str) -> ClusterDigest {
+        let nodes = ["ny", "ca", "jp"]
+            .into_iter()
+            .map(|id| NodeSlot {
+                id: id.into(),
+                fresh: true,
+                notify_capable: true,
+                credentials_generation: Some(7),
+                gateway_held: Some(false),
+                ..Default::default()
+            })
+            .collect();
+        ClusterDigest {
+            enabled: true,
+            local: local.into(),
+            now: 100,
+            owner: Some("ca".into()),
+            notify_node: "ny".into(),
+            quorum: true,
+            owner_agreed: Some(true),
+            members: vec!["ny".into(), "ca".into(), "jp".into()],
+            nodes,
+            ..Default::default()
+        }
+    }
+
+    fn resolve_rollout(digest: &ClusterDigest, blocked: bool, capable: bool) -> Resolution {
+        let local_profile = digest
+            .node(&digest.local)
+            .and_then(|node| node.bot_profile.clone())
+            .unwrap_or_default();
+        let generation = digest
+            .node(&digest.local)
+            .and_then(|node| node.credentials_generation)
+            .unwrap_or(0);
+        resolve(
+            OwnerInput {
+                digest,
+                membership_blocked: blocked,
+                capable,
+                credentials_ready: capable,
+                generation,
+                profile: &local_profile,
+                was_holder: false,
+                recovery_secs: 30,
+                observed_at: std::time::Instant::now(),
+            },
+            &mut Recovery::default(),
+        )
+    }
+
+    #[test]
+    fn a_restarted_legacy_qq_pin_alone_repairs_before_runtime_admission() {
+        for local in ["ny", "ca", "jp"] {
+            let digest = before_profile_rollout(local);
+            let repair = resolve_rollout(&digest, false, true);
+            assert_eq!(repair.writer.as_deref(), Some("ny"), "{local}");
+            assert!(repair.selected.is_none() && repair.view.selected.is_none());
+            assert!(!repair.send && !repair.gateway && !repair.assistant);
+        }
+        let mut seeded = before_profile_rollout("ny");
+        let mut published = profile();
+        published.writer = "ny".into();
+        published.credentials_generation = 7;
+        seeded.nodes[0].bot_profile = Some(published);
+        let ready = resolve_rollout(&seeded, false, true);
+        assert_eq!(ready.writer.as_deref(), Some("ny"));
+        assert!(ready.send && ready.gateway && ready.assistant);
+    }
+
+    #[test]
+    fn rollout_repair_does_not_claim_a_holder_or_let_a_lagging_observer_seed_elsewhere() {
+        let ny = before_profile_rollout("ny");
+        let initial = resolve_rollout(&ny, false, true);
+        let mut ca = before_profile_rollout("ca");
+        ca.nodes[0].notify_capable = false; // Older heartbeat has not caught up.
+        ca.nodes[0].bot_owner = Some(initial.view.clone());
+        let observer = resolve_rollout(&ca, false, true);
+        assert_eq!(observer.writer.as_deref(), Some("ny"));
+        assert!(!observer.gateway && !observer.send && !observer.assistant);
+        ca.nodes[0].credentials_generation = None;
+        let unconfirmed = resolve_rollout(&ca, false, true);
+        assert!(
+            unconfirmed.writer.is_none(),
+            "a lagging observer must not seed ca instead"
+        );
+        let mut echoed = ny;
+        echoed.nodes[1].bot_owner = Some(observer.view);
+        let retried = resolve_rollout(&echoed, false, true);
+        assert_eq!(retried.writer.as_deref(), Some("ny"));
+        assert_eq!(retried.reason, Some("profile_pending"));
+        assert!(retried.view.selected.is_none());
+    }
+
+    #[test]
+    fn rollout_repair_obeys_hard_holds_and_current_source_evidence() {
+        for condition in [
+            "quorum",
+            "membership",
+            "handoff",
+            "agreement",
+            "drain",
+            "fault",
+            "credentials",
+            "removed",
+        ] {
+            let mut digest = before_profile_rollout("ny");
+            match condition {
+                "quorum" => digest.quorum = false,
+                "handoff" => digest.handoff_pending = true,
+                "agreement" => digest.owner_agreed = Some(false),
+                "drain" => digest.local_draining = true,
+                "fault" => digest.local_fault_latched = true,
+                "credentials" => digest.nodes[1].credentials_generation = Some(8),
+                "removed" => digest.members.retain(|id| id != "ny"),
+                _ => {}
+            }
+            let result = resolve_rollout(&digest, condition == "membership", true);
+            assert!(result.writer.is_none(), "{condition}: {:?}", result.writer);
+            assert!(
+                !result.send && !result.gateway && !result.assistant,
+                "{condition}"
+            );
+        }
+        for condition in [
+            "offline",
+            "stale",
+            "draining",
+            "old_credentials",
+            "unknown_credentials",
+            "missing",
+        ] {
+            let mut digest = before_profile_rollout("ca");
+            match condition {
+                "offline" => digest.nodes[0].fresh = false,
+                "stale" => digest.nodes[0].stale = true,
+                "draining" => digest.nodes[0].draining = true,
+                "old_credentials" => digest.nodes[0].credentials_generation = Some(6),
+                "unknown_credentials" => digest.nodes[0].credentials_generation = None,
+                "missing" => {
+                    digest.nodes.remove(0);
+                }
+                _ => {}
+            }
+            assert!(
+                resolve_rollout(&digest, false, true).writer.is_none(),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn rollout_repair_does_not_override_a_holder_or_known_canonical_profile() {
+        let mut held = before_profile_rollout("ny");
+        held.nodes[1].gateway_held = Some(true);
+        held.nodes[1].notify_authority = true;
+        assert_eq!(
+            resolve_rollout(&held, false, true).writer.as_deref(),
+            Some("ca")
+        );
+
+        let mut known = before_profile_rollout("ny");
+        let mut canonical = profile();
+        canonical.revision = 9;
+        canonical.writer = "ca".into();
+        canonical.profile_current = false;
+        known.nodes[1].bot_profile = Some(canonical);
+        assert_eq!(
+            resolve_rollout(&known, false, true).writer.as_deref(),
+            Some("ca")
+        );
+    }
+
+    #[test]
+    fn existing_pinned_credentials_can_be_repaired_without_notification_or_binding_readiness() {
+        let mut digest = before_profile_rollout("ny");
+        for node in &mut digest.nodes {
+            node.notify_capable = false;
+            node.appid_set = Some(false);
+            node.appsecret_set = Some(false);
+            node.openid_set = Some(false);
+        }
+        let local = resolve_rollout(&digest, false, false);
+        assert_eq!(local.writer.as_deref(), Some("ny"));
+        assert!(!local.send && !local.gateway && !local.assistant);
+        assert!(local.selected.is_none());
+        digest.local = "ca".into();
+        let remote = resolve_rollout(&digest, false, false);
+        assert_eq!(remote.writer, local.writer);
+        assert!(!remote.send && !remote.gateway && !remote.assistant);
+
+        // Seeding must not move the unfinished installation's repair surface
+        // back to the unrelated stream owner.
+        let mut canonical = profile();
+        canonical.writer = "ny".into();
+        canonical.credentials_generation = 7;
+        canonical.text_configured = false;
+        digest.nodes[0].bot_profile = Some(canonical.clone());
+        let after_seed = resolve_rollout(&digest, false, false);
+        assert_eq!(after_seed.writer.as_deref(), Some("ny"));
+        assert!(!after_seed.send && !after_seed.gateway && !after_seed.assistant);
+        digest.local = "ny".into();
+        let local_after_seed = resolve_rollout(&digest, false, false);
+        assert_eq!(local_after_seed.writer, after_seed.writer);
+
+        // A newer copy elsewhere cannot be overwritten by an older local pin.
+        canonical.revision += 1;
+        digest.nodes[1].bot_profile = Some(canonical);
+        assert_ne!(
+            resolve_rollout(&digest, false, false).writer.as_deref(),
+            Some("ny")
+        );
+    }
+
+    #[test]
+    fn canonical_repair_preserves_known_profile_order_even_for_stale_peers() {
+        for (revision, writer, expected_pin) in
+            [(9, "jp", false), (1, "ny", false), (1, "ca", true)]
+        {
+            let mut digest = before_profile_rollout("ca");
+            digest.notify_node = "ca".into();
+            digest.owner = Some("jp".into());
+            for node in &mut digest.nodes {
+                node.notify_capable = false;
+            }
+            let mut canonical = profile();
+            canonical.writer = "ca".into();
+            canonical.credentials_generation = 7;
+            digest.nodes[1].bot_profile = Some(canonical.clone());
+            canonical.revision = revision;
+            canonical.writer = writer.into();
+            digest.nodes[0].bot_profile = Some(canonical);
+            digest.nodes[0].fresh = false;
+            digest.nodes[0].stale = true;
+
+            let repair = resolve_rollout(&digest, false, false);
+            assert_eq!(
+                repair.writer.as_deref() == Some("ca"),
+                expected_pin,
+                "known profile ({revision}, {writer})"
+            );
+            assert!(!repair.send && !repair.gateway && !repair.assistant);
         }
     }
 }
