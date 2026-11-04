@@ -233,58 +233,104 @@ pub async fn run(command: Command, browser: Option<String>, limit: Duration) -> 
 
 async fn run_with_store(
     store: Arc<Store>,
-    mut command: Command,
+    command: Command,
     browser: Option<String>,
     limit: Duration,
 ) -> io::Result<Output> {
     let deadline = tokio::time::Instant::now() + limit;
     let (mut sender, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = async {
-            let queue = queue(&store);
-            let _guard = tokio::select! {
-                biased;
-                _ = sender.closed() => return Err(io::Error::new(io::ErrorKind::Interrupted, "Cookie 查询已取消")),
-                result = tokio::time::timeout_at(deadline, queue.lock()) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cookie 查询等待超时"))?,
-            };
-            let mut jar = None;
-            let mut expected = 0;
-            // Ignore external yt-dlp config; it could override the managed jar.
-            command.args(["--ignore-config", "--no-cookies", "--no-cookies-from-browser"]);
-            if let Some(browser) = browser.filter(|s| !s.trim().is_empty()) {
-                command.arg("--cookies-from-browser").arg(browser);
-            } else if let Some(doc) = store.read(NAME)? {
-                expected = doc.revision;
-                let text = doc.value.as_str().ok_or_else(invalid)?;
-                if validate_netscape(text)?.count > 0 {
-                    let temporary = TemporaryJar::create(&store, text)?;
-                    command.arg("--cookies").arg(&temporary.path);
-                    jar = Some(temporary);
-                }
-            }
-            let mut output = super::subprocess::command_output_cancellable(command, deadline, "yt-dlp", sender.closed(), jar.as_ref().map(|jar| jar.directory.join("child.pid")).as_deref()).await?;
-            if let Some(jar) = jar {
-                let current = store.read(NAME)?.map(|d| d.revision).unwrap_or(0);
-                if current != expected { return Err(io::Error::new(io::ErrorKind::WouldBlock, "Cookie 已更新，请重试查询")); }
-                if output.status.success() {
-                    let metadata = fs::metadata(&jar.path)?;
-                    if metadata.len() > MAX_COOKIE_BYTES as u64 { return Err(invalid()); }
-                    let updated = fs::read_to_string(&jar.path)?;
-                    if updated.is_empty() || !updated.ends_with('\n') { return Err(invalid()); }
-                    validate_netscape(&updated)?;
-                    let store = Arc::clone(&store);
-                    tokio::task::spawn_blocking(move || store.compare_exchange(NAME, expected, Value::String(updated))).await.map_err(io::Error::other)??;
-                }
-                drop(jar);
-            }
-            output.stderr = safe_stderr(&output.stderr);
-            Ok(output)
-        }.await;
+        let result = run_owned(store, command, browser, deadline, sender.closed()).await;
         let _ = sender.send(result);
     });
     receiver
         .await
         .map_err(|_| io::Error::other("Cookie 查询已停止"))?
+}
+
+/// An outer operation owns admission until this completes. Signal cancellation
+/// and await the result; dropping this future would bypass jar/reap ordering.
+pub(crate) async fn run_cancellable(
+    command: Command,
+    browser: Option<String>,
+    deadline: tokio::time::Instant,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> io::Result<Output> {
+    run_owned(storage::global()?, command, browser, deadline, cancelled).await
+}
+
+async fn run_owned(
+    store: Arc<Store>,
+    mut command: Command,
+    browser: Option<String>,
+    deadline: tokio::time::Instant,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> io::Result<Output> {
+    tokio::pin!(cancelled);
+    let queue = queue(&store);
+    let _guard = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(io::Error::new(io::ErrorKind::Interrupted, "Cookie 查询已取消")),
+        result = tokio::time::timeout_at(deadline, queue.lock()) => result.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Cookie 查询等待超时"))?,
+    };
+    let mut jar = None;
+    let mut expected = 0;
+    // Ignore external yt-dlp config; it could override the managed jar.
+    command.args([
+        "--ignore-config",
+        "--no-cookies",
+        "--no-cookies-from-browser",
+    ]);
+    if let Some(browser) = browser.filter(|s| !s.trim().is_empty()) {
+        command.arg("--cookies-from-browser").arg(browser);
+    } else if let Some(doc) = store.read(NAME)? {
+        expected = doc.revision;
+        let text = doc.value.as_str().ok_or_else(invalid)?;
+        if validate_netscape(text)?.count > 0 {
+            let temporary = TemporaryJar::create(&store, text)?;
+            command.arg("--cookies").arg(&temporary.path);
+            jar = Some(temporary);
+        }
+    }
+    let mut output = super::subprocess::command_output_cancellable(
+        command,
+        deadline,
+        "yt-dlp",
+        &mut cancelled,
+        jar.as_ref()
+            .map(|jar| jar.directory.join("child.pid"))
+            .as_deref(),
+    )
+    .await?;
+    if let Some(jar) = jar {
+        let current = store.read(NAME)?.map(|d| d.revision).unwrap_or(0);
+        if current != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Cookie 已更新，请重试查询",
+            ));
+        }
+        if output.status.success() {
+            let metadata = fs::metadata(&jar.path)?;
+            if metadata.len() > MAX_COOKIE_BYTES as u64 {
+                return Err(invalid());
+            }
+            let updated = fs::read_to_string(&jar.path)?;
+            if updated.is_empty() || !updated.ends_with('\n') {
+                return Err(invalid());
+            }
+            validate_netscape(&updated)?;
+            let store = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || {
+                store.compare_exchange(NAME, expected, Value::String(updated))
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+        drop(jar);
+    }
+    output.stderr = safe_stderr(&output.stderr);
+    Ok(output)
 }
 
 fn safe_stderr(bytes: &[u8]) -> Vec<u8> {
@@ -534,6 +580,48 @@ print('synthetic-result')
         .unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(store.read(NAME).unwrap().unwrap().value, INITIAL);
+        clean(&store);
+    }
+
+    #[tokio::test]
+    async fn outer_operation_cancellation_waits_for_reap_and_preserves_cookie_generation() {
+        let dir = Directory::new();
+        let store = dir.store();
+        let copy = Arc::clone(&store);
+        let command = dir.command("sleep");
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let query = tokio::spawn(async move {
+            run_owned(
+                copy,
+                command,
+                None,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                async {
+                    let _ = cancelled.await;
+                },
+            )
+            .await
+        });
+        wait_for(&dir.0.join("started")).await;
+        let job = fs::read_dir(store.runtime_dir())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let pid: i32 = fs::read_to_string(job.join("child.pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        cancel.send(()).unwrap();
+        assert_eq!(
+            query.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert!(!job.exists(), "acknowledgement follows jar cleanup");
         assert_eq!(store.read(NAME).unwrap().unwrap().value, INITIAL);
         clean(&store);
     }

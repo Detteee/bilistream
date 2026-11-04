@@ -2,6 +2,9 @@ use std::io;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+mod download;
+pub(crate) use download::download_file_limited;
+
 /// A small pool of clients keyed by proxy. Client clones share connections;
 /// proxy changes cannot grow this cache without bound.
 pub fn pooled_client(proxy: Option<&str>) -> Result<reqwest::Client, reqwest::Error> {
