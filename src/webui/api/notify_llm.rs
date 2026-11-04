@@ -33,6 +33,7 @@ use crate::notify::{
     store::{self, LlmProvider},
     Refusal,
 };
+use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::{
     extract::{Path, Query},
@@ -288,6 +289,7 @@ pub(crate) async fn upload_llm_sticker(
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Query(query): Query<StickerQuery>,
+    permit: ResourcePermit,
     body: axum::body::Bytes,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
@@ -297,24 +299,30 @@ pub(crate) async fn upload_llm_sticker(
         Ok(store) => store,
         Err(error) => return super::store_error_reply(error),
     };
-    let tags = parse_sticker_tags(&query.tags);
-    let result = tokio::task::spawn_blocking(move || match (query.pack_id, query.category) {
-        (Some(pack), Some(category)) => {
-            stickers::add_to(&store, &pack, &category, &query.name, &tags, &body)
+    crate::notify::media::run_admitted(move || {
+        let _permit = permit;
+        if !mutation_allowed(&auth, &headers, generation) {
+            return forbidden_origin();
         }
-        (None, None) => stickers::add_with_tags(&store, &query.name, &tags, &body),
-        _ => Err(stickers::Error::Invalid("同时选择表情包和分类".into())),
+        let tags = parse_sticker_tags(&query.tags);
+        let result = match (query.pack_id, query.category) {
+            (Some(pack), Some(category)) => {
+                stickers::add_to(&store, &pack, &category, &query.name, &tags, &body)
+            }
+            (None, None) => stickers::add_with_tags(&store, &query.name, &tags, &body),
+            _ => Err(stickers::Error::Invalid("同时选择表情包和分类".into())),
+        };
+        match result {
+            Ok(item) => reply(
+                StatusCode::OK,
+                Some(json!({"sticker": sticker_json(&item)})),
+                "",
+            ),
+            Err(error) => crate::webui::api::notify_stickers::error_reply(error),
+        }
     })
-    .await;
-    match result {
-        Ok(Ok(item)) => reply(
-            StatusCode::OK,
-            Some(json!({ "sticker": sticker_json(&item) })),
-            "",
-        ),
-        Ok(Err(error)) => crate::webui::api::notify_stickers::error_reply(error),
-        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "表情包保存未完成"),
-    }
+    .await
+    .unwrap_or_else(|| reply(StatusCode::INTERNAL_SERVER_ERROR, None, "表情包保存未完成"))
 }
 
 /// One manual tag edit.
@@ -1539,29 +1547,39 @@ pub(crate) struct KnowledgeQuery {
 
 /// `POST /api/notify/llm/knowledge?filename=&title=&scope=` with raw body.
 pub(crate) async fn upload_llm_knowledge(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Query(query): Query<KnowledgeQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let scope = parse_knowledge_scope(&query.scope);
-    match crate::notify::llm::knowledge::upload(&store, &query.filename, &query.title, &body, scope)
-    {
-        Ok(doc) => reply(
-            StatusCode::OK,
-            Some(json!({ "doc": crate::notify::llm::knowledge::meta_json(&doc) })),
-            "",
-        ),
-        Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
-    }
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
+            };
+            let scope = parse_knowledge_scope(&query.scope);
+            match crate::notify::llm::knowledge::upload(
+                &store,
+                &query.filename,
+                &query.title,
+                &body,
+                scope,
+            ) {
+                Ok(doc) => reply(
+                    StatusCode::OK,
+                    Some(json!({ "doc": crate::notify::llm::knowledge::meta_json(&doc) })),
+                    "",
+                ),
+                Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
+            }
+        })
+        .await
 }
 
 fn parse_knowledge_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
@@ -1581,42 +1599,49 @@ fn parse_knowledge_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
 }
 
 /// `GET /api/notify/llm/knowledge` — list metadata, never bodies.
-pub(crate) async fn list_llm_knowledge() -> Response {
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    match crate::notify::llm::knowledge::list(&store) {
-        Ok(docs) => reply(
-            StatusCode::OK,
-            Some(json!({
-                "docs": docs.iter().map(crate::notify::llm::knowledge::meta_json).collect::<Vec<_>>(),
-            })),
-            "",
-        ),
-        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
-    }
+pub(crate) async fn list_llm_knowledge(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+) -> Response {
+    permit.reply(move || {
+        let store = Arc::clone(auth.runtime().membership.store());
+        match crate::notify::llm::knowledge::list(&store) {
+            Ok(docs) => reply(
+                StatusCode::OK,
+                Some(json!({
+                    "docs": docs.iter().map(crate::notify::llm::knowledge::meta_json).collect::<Vec<_>>(),
+                })),
+                "",
+            ),
+            Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+        }
+    }).await
 }
 
 /// `DELETE /api/notify/llm/knowledge/{id}`.
 pub(crate) async fn delete_llm_knowledge(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    match crate::notify::llm::knowledge::delete(&store, &id) {
-        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
-        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这份知识"),
-        Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
-    }
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
+            };
+            match crate::notify::llm::knowledge::delete(&store, &id) {
+                Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
+                Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这份知识"),
+                Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
+            }
+        })
+        .await
 }
 
 // ── MemeGlossary (independent plane ≠ knowledge / packs) ─────────────────
@@ -1676,53 +1701,60 @@ fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
 }
 
 /// `GET /api/notify/llm/meme` — list glossary entries (no openid / secrets).
-pub(crate) async fn list_llm_meme() -> Response {
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    match crate::notify::llm::meme::list(&store) {
-        Ok(entries) => reply(
-            StatusCode::OK,
-            Some(json!({
-                "memes": entries.iter().map(crate::notify::llm::meme::meta_json).collect::<Vec<_>>(),
-            })),
-            "",
-        ),
-        Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
-    }
+pub(crate) async fn list_llm_meme(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+) -> Response {
+    permit.reply(move || {
+        let store = Arc::clone(auth.runtime().membership.store());
+        match crate::notify::llm::meme::list(&store) {
+            Ok(entries) => reply(
+                StatusCode::OK,
+                Some(json!({
+                    "memes": entries.iter().map(crate::notify::llm::meme::meta_json).collect::<Vec<_>>(),
+                })),
+                "",
+            ),
+            Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, error.to_string()),
+        }
+    }).await
 }
 
 /// `POST /api/notify/llm/meme` — create one glossary entry.
 pub(crate) async fn create_llm_meme(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Json(body): Json<MemeBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let scope = parse_meme_scope(&body.scope);
-    match crate::notify::llm::meme::create(
-        &store,
-        &body.term,
-        &body.meaning,
-        &body.how_to_reply,
-        scope,
-        body.enabled,
-    ) {
-        Ok(entry) => reply(
-            StatusCode::OK,
-            Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
-            "",
-        ),
-        Err(error) => meme_error_reply(error),
-    }
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
+            };
+            let scope = parse_meme_scope(&body.scope);
+            match crate::notify::llm::meme::create(
+                &store,
+                &body.term,
+                &body.meaning,
+                &body.how_to_reply,
+                scope,
+                body.enabled,
+            ) {
+                Ok(entry) => reply(
+                    StatusCode::OK,
+                    Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
+                    "",
+                ),
+                Err(error) => meme_error_reply(error),
+            }
+        })
+        .await
 }
 
 /// `POST /api/notify/llm/meme/bulk` — paste local glossary rows.
@@ -1734,6 +1766,7 @@ pub(crate) struct MemeBulkBody {
 }
 
 pub(crate) async fn bulk_llm_meme(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
@@ -1761,10 +1794,9 @@ pub(crate) async fn bulk_llm_meme(
         Ok(store) => store,
         Err(error) => return super::store_error_reply(error),
     };
-    match tokio::task::spawn_blocking(move || {
-        crate::notify::llm::meme::bulk_import(&store, &body.text, scope)
-    })
-    .await
+    match permit
+        .run(move || crate::notify::llm::meme::bulk_import(&store, &body.text, scope))
+        .await
     {
         Ok(Ok(report)) => reply(StatusCode::OK, Some(json!(report)), ""),
         Ok(Err(error)) => meme_error_reply(error),
@@ -1774,69 +1806,83 @@ pub(crate) async fn bulk_llm_meme(
 
 /// `PUT /api/notify/llm/meme/{id}` — update one glossary entry.
 pub(crate) async fn update_llm_meme(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<MemeBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let scope = parse_meme_scope(&body.scope);
-    match crate::notify::llm::meme::update(
-        &store,
-        &id,
-        &body.term,
-        &body.meaning,
-        &body.how_to_reply,
-        scope,
-        body.enabled,
-    ) {
-        Ok(entry) => reply(
-            StatusCode::OK,
-            Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
-            "",
-        ),
-        Err(error) => meme_error_reply(error),
-    }
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
+            };
+            let scope = parse_meme_scope(&body.scope);
+            match crate::notify::llm::meme::update(
+                &store,
+                &id,
+                &body.term,
+                &body.meaning,
+                &body.how_to_reply,
+                scope,
+                body.enabled,
+            ) {
+                Ok(entry) => reply(
+                    StatusCode::OK,
+                    Some(json!({ "meme": crate::notify::llm::meme::meta_json(&entry) })),
+                    "",
+                ),
+                Err(error) => meme_error_reply(error),
+            }
+        })
+        .await
 }
 
 /// `DELETE /api/notify/llm/meme/{id}`.
 pub(crate) async fn delete_llm_meme(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    match crate::notify::llm::meme::delete(&store, &id) {
-        Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
-        Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这条梗"),
-        Err(error) => meme_error_reply(error),
-    }
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
+            };
+            match crate::notify::llm::meme::delete(&store, &id) {
+                Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
+                Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这条梗"),
+                Err(error) => meme_error_reply(error),
+            }
+        })
+        .await
 }
 
 // ── Local knowledge packs ────────────────────────────────────────────────
 
 /// `GET /api/notify/llm/packs` — list local pack manifests (no file bodies).
-pub(crate) async fn list_llm_packs() -> Response {
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let view = crate::notify::llm::packs::list_view(&store);
-    reply(StatusCode::OK, Some(view), "")
+pub(crate) async fn list_llm_packs(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+) -> Response {
+    permit
+        .reply(move || {
+            let store = Arc::clone(auth.runtime().membership.store());
+            let view = crate::notify::llm::packs::list_view(&store);
+            reply(StatusCode::OK, Some(view), "")
+        })
+        .await
 }
 
 #[derive(Deserialize)]
@@ -1851,48 +1897,58 @@ pub(crate) struct ImportPackBody {
 
 /// `POST /api/notify/llm/packs/import` — import selected uploadable files.
 pub(crate) async fn import_llm_pack(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
     Json(body): Json<ImportPackBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
-        return forbidden_origin();
-    }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    let scope = parse_knowledge_scope(&body.scope);
-    match crate::notify::llm::packs::import_paths(&store, &body.pack_id, &body.paths, scope) {
-        Ok(result) => reply(
-            StatusCode::OK,
-            Some(json!({
-                "pack_id": result.pack_id,
-                "pack_version": result.pack_version,
-                "imported": result.imported,
-                "skipped": result.skipped,
-            })),
-            "",
-        ),
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
-                crate::notify::llm::packs::Error::BadPath
-                | crate::notify::llm::packs::Error::BadManifest(_)
-                | crate::notify::llm::packs::Error::Conflict(_) => StatusCode::BAD_REQUEST,
-                crate::notify::llm::packs::Error::Network(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::packs::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    permit
+        .reply(move || {
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let store = match crate::storage::global() {
+                Ok(store) => store,
+                Err(error) => return super::store_error_reply(error),
             };
-            reply(
-                status,
-                Some(json!({"code": error.code(), "field": "packs"})),
-                error.to_string(),
-            )
-        }
-    }
+            let scope = parse_knowledge_scope(&body.scope);
+            match crate::notify::llm::packs::import_paths(&store, &body.pack_id, &body.paths, scope)
+            {
+                Ok(result) => reply(
+                    StatusCode::OK,
+                    Some(json!({
+                        "pack_id": result.pack_id,
+                        "pack_version": result.pack_version,
+                        "imported": result.imported,
+                        "skipped": result.skipped,
+                    })),
+                    "",
+                ),
+                Err(error) => {
+                    let status = match &error {
+                        crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
+                        crate::notify::llm::packs::Error::Capacity(_) => {
+                            StatusCode::PAYLOAD_TOO_LARGE
+                        }
+                        crate::notify::llm::packs::Error::BadPath
+                        | crate::notify::llm::packs::Error::BadManifest(_)
+                        | crate::notify::llm::packs::Error::Conflict(_) => StatusCode::BAD_REQUEST,
+                        crate::notify::llm::packs::Error::Network(_) => StatusCode::BAD_GATEWAY,
+                        crate::notify::llm::packs::Error::Io(_) => {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    };
+                    reply(
+                        status,
+                        Some(json!({"code": error.code(), "field": "packs"})),
+                        error.to_string(),
+                    )
+                }
+            }
+        })
+        .await
 }
-
 
 /// `GET /api/notify/llm/packs/community` — public OperatorDocs index (null today).
 pub(crate) async fn community_llm_packs() -> Response {
@@ -1921,6 +1977,7 @@ pub(crate) async fn install_llm_pack(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
+    permit: ResourcePermit,
     Json(body): Json<InstallPackBody>,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
@@ -1930,49 +1987,75 @@ pub(crate) async fn install_llm_pack(
         Ok(store) => store,
         Err(error) => return super::store_error_reply(error),
     };
-    let result = match (body.url.as_deref(), body.zip_base64.as_deref()) {
+    let downloaded = match (&body.url, &body.zip_base64) {
         (Some(url), None) if !url.trim().is_empty() => {
-            crate::notify::llm::packs::install_url(&store, url.trim(), body.overwrite).await
-        }
-        (None, Some(b64)) if !b64.trim().is_empty() => {
-            use base64::Engine;
-            match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                Ok(bytes) => crate::notify::llm::packs::install_zip(&store, &bytes, body.overwrite),
-                Err(_) => Err(crate::notify::llm::packs::Error::BadManifest(
-                    "ZIP Base64 无效".into(),
-                )),
+            match crate::notify::llm::packs::download_archive(url.trim()).await {
+                Ok(bytes) => Some(bytes),
+                Err(error) => return pack_error_reply(error),
             }
         }
-        _ => Err(crate::notify::llm::packs::Error::BadPath),
+        (None, Some(b64)) if !b64.trim().is_empty() => None,
+        _ => return pack_error_reply(crate::notify::llm::packs::Error::BadPath),
     };
-    match result {
-        Ok(summary) => reply(
-            StatusCode::OK,
-            Some(json!({
-                "installed": summary.id,
-                "pack": crate::notify::llm::packs::pack_json(&summary),
-                "packs": crate::notify::llm::packs::list_view(&store),
-                "enabled": false,
-                "note_zh": "已安装到本机 · 可编辑 · 尚未导入到知识库",
-            })),
-            "",
-        ),
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
-                crate::notify::llm::packs::Error::BadPath
-                | crate::notify::llm::packs::Error::BadManifest(_)
-                | crate::notify::llm::packs::Error::Conflict(_) => StatusCode::BAD_REQUEST,
-                crate::notify::llm::packs::Error::Network(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::packs::Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    permit
+        .reply(move || {
+            // Download/queue time must not preserve a revoked browser generation.
+            if !mutation_allowed(&auth, &headers, generation) {
+                return forbidden_origin();
+            }
+            let bytes = match downloaded {
+                Some(bytes) => bytes,
+                None => {
+                    use base64::Engine;
+                    let b64 = body.zip_base64.as_deref().unwrap_or("").trim();
+                    let max = crate::notify::llm::packs::MAX_PACK_ARCHIVE_BYTES;
+                    if b64.len() > max.div_ceil(3) * 4 {
+                        return pack_error_reply(crate::notify::llm::packs::Error::Capacity(
+                            "archive",
+                        ));
+                    }
+                    match base64::engine::general_purpose::STANDARD.decode(b64) {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            return pack_error_reply(crate::notify::llm::packs::Error::BadManifest(
+                                "ZIP Base64 无效".into(),
+                            ))
+                        }
+                    }
+                }
             };
-            reply(
-                status,
-                Some(json!({"code": error.code(), "field": "packs"})),
-                error.to_string(),
-            )
-        }
-    }
+            match crate::notify::llm::packs::install_zip(&store, &bytes, body.overwrite) {
+                Ok(summary) => reply(
+                    StatusCode::OK,
+                    Some(json!({
+                        "installed": summary.id,
+                        "pack": crate::notify::llm::packs::pack_json(&summary),
+                        "packs": crate::notify::llm::packs::list_view(&store),
+                        "enabled": false,
+                        "note_zh": "已安装到本机 · 可编辑 · 尚未导入到知识库",
+                    })),
+                    "",
+                ),
+                Err(error) => pack_error_reply(error),
+            }
+        })
+        .await
+}
+
+fn pack_error_reply(error: crate::notify::llm::packs::Error) -> Response {
+    use crate::notify::llm::packs::Error;
+    let status = match error {
+        Error::MissingPack => StatusCode::NOT_FOUND,
+        Error::Capacity(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        Error::BadPath | Error::BadManifest(_) | Error::Conflict(_) => StatusCode::BAD_REQUEST,
+        Error::Network(_) => StatusCode::BAD_GATEWAY,
+        Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    reply(
+        status,
+        Some(json!({"code": error.code(), "field": "packs"})),
+        error.to_string(),
+    )
 }
 
 /// `GET /api/notify/llm/personas/presets` — ChatLuna public preset index.

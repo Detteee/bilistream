@@ -1,12 +1,9 @@
 use std::error::Error;
-#[cfg(target_os = "windows")]
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::LockResult;
 
-#[cfg(target_os = "windows")]
-use std::io::Write;
+use std::time::Duration;
 
 // Global download progress tracking
 lazy_static::lazy_static! {
@@ -54,9 +51,20 @@ pub fn refresh_bundled_assets() -> Result<usize, Box<dyn Error>> {
     Ok(crate::webui::assets::install_missing_assets(&exe_dir)?)
 }
 
+// A failed or cancelled setup cannot leave the panel stuck at "downloading".
+struct DownloadProgress;
+impl Drop for DownloadProgress {
+    fn drop(&mut self) {
+        DOWNLOAD_IN_PROGRESS.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Ensure all required files and dependencies are present
 pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
-    DOWNLOAD_IN_PROGRESS.store(true, Ordering::Relaxed);
+    if DOWNLOAD_IN_PROGRESS.swap(true, Ordering::Relaxed) {
+        return Err("依赖检查已在进行".into());
+    }
+    let _progress = DownloadProgress;
     DOWNLOAD_COMPLETE.store(false, Ordering::Relaxed);
 
     // Count total items to download
@@ -99,7 +107,6 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
     if total_items == 0 {
         set_download_message("所有依赖已就绪");
         DOWNLOAD_COMPLETE.store(true, Ordering::Relaxed);
-        DOWNLOAD_IN_PROGRESS.store(false, Ordering::Relaxed);
         return Ok(());
     }
 
@@ -117,7 +124,6 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
 
     set_download_message("所有依赖已就绪！");
     DOWNLOAD_COMPLETE.store(true, Ordering::Relaxed);
-    DOWNLOAD_IN_PROGRESS.store(false, Ordering::Relaxed);
 
     Ok(())
 }
@@ -168,7 +174,7 @@ async fn ensure_windows_dependencies() -> Result<(), Box<dyn Error>> {
     }
 
     // Check for streamlink (needs to be installed separately)
-    if !check_streamlink_installed() {
+    if !check_command_installed("streamlink").await {
         println!("streamlink 未安装");
         println!("   对于 Twitch 支持，请安装 streamlink：");
         println!("   1. 下载：https://github.com/streamlink/windows-builds/releases");
@@ -180,7 +186,7 @@ async fn ensure_windows_dependencies() -> Result<(), Box<dyn Error>> {
     }
 
     // Check for Deno (required by yt-dlp)
-    if !check_deno_installed() {
+    if !check_command_installed("deno").await {
         println!("Deno 未安装");
         println!("   yt-dlp 需要 Deno 获取 m3u8");
         println!("   正在自动安装 Deno…");
@@ -206,62 +212,52 @@ async fn ensure_windows_dependencies() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(target_os = "windows")]
-fn check_streamlink_installed() -> bool {
-    // Check if streamlink is in PATH
-    std::process::Command::new("streamlink")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
-fn check_deno_installed() -> bool {
-    // Check if deno is in PATH
-    std::process::Command::new("deno")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "windows")]
 async fn install_deno_windows() -> Result<(), Box<dyn Error>> {
-    use std::io::Write;
-
     println!("下载 Deno 安装脚本…");
-
-    // Download the Deno install script
-    let install_script_url = "https://deno.land/install.ps1";
-    let response = reqwest::get(install_script_url).await?;
-    let script_content = response.text().await?;
-
-    // Save script to temp file
-    let temp_dir = std::env::temp_dir();
-    let script_path = temp_dir.join("install_deno.ps1");
-    let mut file = fs::File::create(&script_path)?;
-    file.write_all(script_content.as_bytes())?;
-    drop(file);
-
+    let client = dependency_client()?;
+    let script = crate::plugins::http::download_file_limited(
+        client.get("https://deno.land/install.ps1"),
+        &std::env::temp_dir(),
+        "ps1",
+        1024 * 1024,
+        DEPENDENCY_TIMEOUT,
+    )
+    .await?;
     println!("运行安装脚本…");
-
-    // Run PowerShell script
-    let output = std::process::Command::new("powershell")
-        .arg("-ExecutionPolicy")
-        .arg("Bypass")
-        .arg("-File")
-        .arg(&script_path)
-        .output()?;
-
-    // Clean up temp file
-    let _ = fs::remove_file(&script_path);
-
+    let deadline = tokio::time::Instant::now() + DEPENDENCY_TIMEOUT;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Keep the script until the installer/tree has stopped even if setup
+        // is cancelled. The subprocess boundary owns output/deadline cleanup.
+        let mut command = std::process::Command::new("powershell");
+        crate::plugins::subprocess::configure_no_window(&mut command);
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script.path());
+        let output = crate::plugins::subprocess::command_output_cancellable(
+            command,
+            deadline,
+            "Deno installer",
+            sender.closed(),
+            None,
+        )
+        .await;
+        drop(script);
+        let _ = sender.send(output);
+    });
+    let output = receiver
+        .await
+        .map_err(|_| std::io::Error::other("安装任务已停止"))??;
     if output.status.success() {
         println!("安装输出：");
         println!("{}", String::from_utf8_lossy(&output.stdout));
         Ok(())
     } else {
-        Err(format!("安装失败：{}", String::from_utf8_lossy(&output.stderr)).into())
+        Err(format!(
+            "安装失败：{}",
+            crate::logging::safe_diagnostic(&String::from_utf8_lossy(&output.stderr))
+        )
+        .into())
     }
 }
 
@@ -271,7 +267,7 @@ async fn ensure_linux_dependencies() -> Result<(), Box<dyn Error>> {
     println!("检查 Linux 依赖项…");
 
     // Check for yt-dlp
-    if !check_command_installed("yt-dlp") {
+    if !check_command_installed("yt-dlp").await {
         println!("yt-dlp 未安装");
         println!("   安装方法：");
         println!("   sudo curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp");
@@ -283,7 +279,7 @@ async fn ensure_linux_dependencies() -> Result<(), Box<dyn Error>> {
     }
 
     // Check for ffmpeg
-    if !check_command_installed("ffmpeg") {
+    if !check_command_installed("ffmpeg").await {
         println!("ffmpeg 未安装");
         println!("   安装方法：");
         println!("   Ubuntu/Debian: sudo apt install ffmpeg");
@@ -295,7 +291,7 @@ async fn ensure_linux_dependencies() -> Result<(), Box<dyn Error>> {
     }
 
     // Check for streamlink
-    if !check_command_installed("streamlink") {
+    if !check_command_installed("streamlink").await {
         println!("streamlink 未安装");
         println!("   对于 Twitch 支持，请安装 streamlink：");
         println!("   pip install streamlink");
@@ -306,7 +302,7 @@ async fn ensure_linux_dependencies() -> Result<(), Box<dyn Error>> {
     }
 
     // Check for Deno
-    if !check_command_installed("deno") {
+    if !check_command_installed("deno").await {
         println!("Deno 未安装");
         println!("   yt-dlp 需要 Deno 来处理某些网站（如 YouTube）");
         println!("   安装方法：");
@@ -322,59 +318,136 @@ async fn ensure_linux_dependencies() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn check_command_installed(command: &str) -> bool {
-    std::process::Command::new(command)
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "windows")]
+const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(300);
+// Release metadata recorded in task research; leave generous headroom without
+// treating large executable/archive payloads as in-memory response bodies.
+#[cfg(target_os = "windows")]
+const MAX_YT_DLP_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const MAX_FFMPEG_BYTES: u64 = 512 * 1024 * 1024;
+
+async fn check_command_installed(command: &str) -> bool {
+    let mut process = std::process::Command::new(command);
+    crate::plugins::subprocess::configure_no_window(&mut process);
+    process.arg(if command == "ffmpeg" {
+        "-version"
+    } else {
+        "--version"
+    });
+    crate::plugins::subprocess::command_output_with_timeout(
+        process,
+        VERSION_TIMEOUT,
+        "dependency version",
+    )
+    .await
+    .map(|output| output.status.success())
+    .unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
-async fn download_file_to_path(url: &str, dest: &PathBuf) -> Result<(), Box<dyn Error>> {
-    let response = reqwest::get(url).await?;
-    let bytes = response.bytes().await?;
+fn dependency_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(DEPENDENCY_TIMEOUT)
+        .build()
+}
 
-    let mut file = fs::File::create(dest)?;
-    file.write_all(&bytes)?;
-
+#[cfg(target_os = "windows")]
+async fn download_file_to_path(url: &str, dest: &Path) -> Result<(), Box<dyn Error>> {
+    let parent = dest.parent().ok_or("依赖文件目录无效")?;
+    let download = crate::plugins::http::download_file_limited(
+        dependency_client()?.get(url),
+        parent,
+        "exe",
+        MAX_YT_DLP_BYTES,
+        DEPENDENCY_TIMEOUT,
+    )
+    .await?;
+    let dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || download.persist(&dest)).await??;
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-async fn download_and_extract_ffmpeg(dest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    // Download the zip file
-    let response = reqwest::get(FFMPEG_URL).await?;
-    let bytes = response.bytes().await?;
+async fn download_and_extract_ffmpeg(dest_dir: &Path) -> Result<(), Box<dyn Error>> {
+    let download = crate::plugins::http::download_file_limited(
+        dependency_client()?.get(FFMPEG_URL),
+        dest_dir,
+        "zip",
+        MAX_FFMPEG_BYTES,
+        DEPENDENCY_TIMEOUT,
+    )
+    .await?;
+    let dest_dir = dest_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || extract_ffmpeg(download.path(), &dest_dir)).await??;
+    Ok(())
+}
 
-    // Save to temporary file
-    let temp_zip = dest_dir.join("ffmpeg_temp.zip");
-    let mut file = fs::File::create(&temp_zip)?;
-    file.write_all(&bytes)?;
-    drop(file);
+#[cfg(any(windows, test))]
+fn extract_ffmpeg(archive_path: &Path, dest_dir: &Path) -> std::io::Result<()> {
+    extract_ffmpeg_limited(archive_path, dest_dir, MAX_FFMPEG_BYTES)
+}
 
-    // Extract ffmpeg.exe from the zip
-    let file = fs::File::open(&temp_zip)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-
-    // Find and extract ffmpeg.exe
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        let file_name = file.name();
-
-        if file_name.ends_with("ffmpeg.exe") && !file_name.contains("..") {
-            let dest_path = dest_dir.join("ffmpeg.exe");
-            let mut outfile = fs::File::create(&dest_path)?;
-            std::io::copy(&mut file, &mut outfile)?;
-            break;
+#[cfg(any(windows, test))]
+fn extract_ffmpeg_limited(archive_path: &Path, dest_dir: &Path, limit: u64) -> std::io::Result<()> {
+    use std::io::{self, Read};
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(archive_path)?)?;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index)?;
+        if entry
+            .enclosed_name()
+            .is_none_or(|path| path.file_name().is_none_or(|name| name != "ffmpeg.exe"))
+        {
+            continue;
         }
+        if entry.size() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ffmpeg.exe 超过容量上限",
+            ));
+        }
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| io::Error::other("无法创建依赖临时文件"))?;
+        let suffix = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let temporary = StagedExecutable(dest_dir.join(format!(".ffmpeg-{suffix}.part")));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(&temporary.0)?;
+        let written = io::copy(
+            &mut entry.by_ref().take(limit.saturating_add(1)),
+            &mut output,
+        )?;
+        if written > limit || written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ffmpeg.exe 大小无效",
+            ));
+        }
+        output.sync_all()?;
+        drop(output);
+        std::fs::rename(&temporary.0, dest_dir.join("ffmpeg.exe"))?;
+        return Ok(());
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "下载包内缺少 ffmpeg.exe",
+    ))
+}
 
-    // Clean up temp file
-    let _ = fs::remove_file(&temp_zip);
-
-    Ok(())
+#[cfg(any(windows, test))]
+struct StagedExecutable(PathBuf);
+#[cfg(any(windows, test))]
+impl Drop for StagedExecutable {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 pub fn check_files_exist() -> bool {
@@ -410,6 +483,76 @@ fn recover_lock<T>(lock: LockResult<T>, name: &str) -> T {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    struct ExtractionFixture(PathBuf);
+    impl ExtractionFixture {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            use std::io::Write;
+            let mut nonce = [0u8; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "bilistream-extract-test-{:x}",
+                u64::from_le_bytes(nonce)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let file = std::fs::File::create(path.join("ffmpeg.zip")).unwrap();
+            let mut archive = zip::ZipWriter::new(file);
+            archive
+                .start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+            archive.finish().unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ExtractionFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn dependency_extraction_publishes_only_a_complete_nonempty_executable() {
+        let fixture =
+            ExtractionFixture::new("ffmpeg-master/bin/ffmpeg.exe", b"completed executable");
+        extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).unwrap();
+        assert_eq!(
+            std::fs::read(fixture.0.join("ffmpeg.exe")).unwrap(),
+            b"completed executable"
+        );
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn invalid_missing_or_oversized_executable_preserves_installed_binary() {
+        for (name, bytes, limit) in [
+            ("../ffmpeg.exe", b"new".as_slice(), 100),
+            ("bin/ffprobe.exe", b"new", 100),
+            ("bin/ffmpeg.exe", b"large", 4),
+            ("bin/ffmpeg.exe", b"", 100),
+        ] {
+            let fixture = ExtractionFixture::new(name, bytes);
+            std::fs::write(fixture.0.join("ffmpeg.exe"), b"existing").unwrap();
+            assert!(
+                extract_ffmpeg_limited(&fixture.0.join("ffmpeg.zip"), &fixture.0, limit).is_err()
+            );
+            assert_eq!(
+                std::fs::read(fixture.0.join("ffmpeg.exe")).unwrap(),
+                b"existing"
+            );
+            assert_eq!(
+                std::fs::read_dir(&fixture.0).unwrap().count(),
+                2,
+                "no incomplete executable remains"
+            );
+        }
+    }
+
     #[test]
     fn zip_archives_round_trip_deflate() {
         use std::io::{Cursor, Read, Write};

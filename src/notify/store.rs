@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 pub const CONFIG_RECORD: &str = "notify-config";
@@ -34,23 +35,42 @@ pub const OPENID_RECORD: &str = "notify-openid";
 pub const STATE_RECORD: &str = "notify-state";
 pub const MAX_SECRET_LEN: usize = 256;
 
+const SETTINGS_RECORDS: [&str; 9] = [
+    CONFIG_RECORD,
+    SECRETS_RECORD,
+    OPENID_RECORD,
+    super::credentials::CREDENTIALS_RECORD,
+    super::watch_sync::WATCH_RECORD,
+    super::watch_sync::GROUP_WATCH_RECORD,
+    super::groups::GROUPS_RECORD,
+    super::bot_profile::RECORD,
+    super::bot_profile::PENDING_META_RECORD,
+];
+
+// Permit identity already depends on these three revisions. Observe them in
+// the same committed generation as the bot, rather than reading them later.
+const SETTINGS_AND_AUTHORITY: [&str; 12] = [
+    SETTINGS_RECORDS[0],
+    SETTINGS_RECORDS[1],
+    SETTINGS_RECORDS[2],
+    SETTINGS_RECORDS[3],
+    SETTINGS_RECORDS[4],
+    SETTINGS_RECORDS[5],
+    SETTINGS_RECORDS[6],
+    SETTINGS_RECORDS[7],
+    SETTINGS_RECORDS[8],
+    "config.json",
+    crate::cluster::membership::MANIFEST_RECORD,
+    crate::cluster::membership::LOCAL_RECORD,
+];
+pub(crate) type SettingsStamp = [Option<u64>; SETTINGS_AND_AUTHORITY.len()];
+
 /// Config, secret, recipient and association must be consumed from one
 /// committed generation; individual reads are only for single-record work.
 pub(crate) fn settings_records(
     store: &Store,
 ) -> io::Result<std::collections::HashMap<String, Document>> {
-    let names = [
-        CONFIG_RECORD,
-        SECRETS_RECORD,
-        OPENID_RECORD,
-        super::credentials::CREDENTIALS_RECORD,
-        super::watch_sync::WATCH_RECORD,
-        super::watch_sync::GROUP_WATCH_RECORD,
-        super::groups::GROUPS_RECORD,
-        super::bot_profile::RECORD,
-        super::bot_profile::PENDING_META_RECORD,
-    ];
-    store.read_many(&names)
+    store.read_many(&SETTINGS_RECORDS)
 }
 
 pub(crate) const EXPORT_RECORDS: &[&str] = &[
@@ -72,7 +92,9 @@ fn export_records(store: &Store) -> io::Result<std::collections::HashMap<String,
     store.read_many(EXPORT_RECORDS)
 }
 
+#[derive(Clone)]
 pub struct SettingsSnapshot {
+    pub(crate) stamp: SettingsStamp,
     pub config: (NotifyConfig, Option<u64>),
     pub secret: (Option<AppSecret>, Option<u64>),
     /// Relay credentials from the SAME record revision as `secret`, so a
@@ -91,15 +113,67 @@ pub struct SettingsSnapshot {
 }
 
 pub fn load_settings(store: &Store) -> io::Result<SettingsSnapshot> {
-    let mut records = settings_records(store)?;
+    let records = store
+        .read_many_if_changed(&SETTINGS_AND_AUTHORITY, None)?
+        .ok_or_else(|| io::Error::other("通知设置记录不可用"))?;
+    parse_settings(records)
+}
+
+/// One typed generation shared by a Worker and its permits/jobs. This cache
+/// belongs to exactly one Store; no process-global path or revision registry.
+pub(crate) struct SettingsReader {
+    store: Arc<Store>,
+    cached: Mutex<Option<Arc<SettingsSnapshot>>>,
+}
+
+impl SettingsReader {
+    pub(crate) fn new(store: Arc<Store>) -> Self {
+        Self {
+            store,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn load(&self) -> io::Result<Arc<SettingsSnapshot>> {
+        // Serialize the uncommon parse/publication so an older refresh cannot
+        // replace a newer one. No I/O or caller callback runs under this lock.
+        let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        let observed = self.store.read_many_if_changed(
+            &SETTINGS_AND_AUTHORITY,
+            cached.as_ref().map(|snapshot| &snapshot.stamp),
+        );
+        match observed.and_then(|changed| changed.map(parse_settings).transpose()) {
+            Ok(Some(snapshot)) => {
+                let snapshot = Arc::new(snapshot);
+                *cached = Some(Arc::clone(&snapshot));
+                Ok(snapshot)
+            }
+            Ok(None) => cached
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(|| io::Error::other("通知设置记录不可用")),
+            Err(error) => {
+                // A malformed/revoked new generation must never fall back to
+                // previously valid credentials or binding at dispatch.
+                *cached = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn parse_settings(snapshot: crate::storage::DocumentSnapshot<12>) -> io::Result<SettingsSnapshot> {
+    let mut records = snapshot.documents;
     let secrets = records.remove(SECRETS_RECORD);
-    let sealed = SecretDocState::from_doc(secrets.clone())?;
+    let secret_revision = secrets.as_ref().map(|doc| doc.revision);
+    let sealed = SecretDocState::from_doc(secrets)?;
     let llm_providers = with_ids(sealed.llm);
     let llm_search_keys = sealed.search_keys;
     let llm_decide_key = sealed.decide;
     Ok(SettingsSnapshot {
+        stamp: snapshot.revisions,
         config: parse_config(records.remove(CONFIG_RECORD))?,
-        secret: parse_secret(secrets)?,
+        secret: (sealed.qq, secret_revision),
         llm_providers,
         llm_search_keys,
         llm_decide_key,
@@ -584,7 +658,9 @@ pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
     // A standby cannot seed over an existing holder; refusal simply leaves
     // this optional capability uninitialized until the holder's copy arrives.
     if let Err(error) = super::bot_profile::seed(store) {
-        if error.kind() != io::ErrorKind::WouldBlock { return Err(error) }
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
     }
     let _publication = super::llm::knowledge::replication::publication(store)?;
     let receipt = super::llm::knowledge::replication::receipt(store)?;
@@ -1670,6 +1746,9 @@ pub fn save_personas(
         tx.write(PERSONA_RECORD, value)
     })
 }
+
+#[cfg(test)]
+mod settings_tests;
 
 #[cfg(test)]
 mod tests {

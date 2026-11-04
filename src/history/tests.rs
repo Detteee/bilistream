@@ -24,6 +24,9 @@ mod completion;
 #[path = "performance_tests.rs"]
 mod performance;
 
+#[path = "notification_bucket_tests.rs"]
+mod notification_buckets;
+
 fn tmp(name: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(

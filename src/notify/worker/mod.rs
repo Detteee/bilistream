@@ -281,6 +281,8 @@ pub(crate) fn next_pull(
 
 pub struct Worker {
     store: Arc<Store>,
+    settings: Arc<store::SettingsReader>,
+    settings_stamp: Option<store::SettingsStamp>,
     http: reqwest::Client,
     /// 25 s, no redirects: the group assistant's own client. Built once and
     /// kept, because its settings (timeouts, policy) are not operator-tunable.

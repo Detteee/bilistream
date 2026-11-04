@@ -174,54 +174,41 @@ pub async fn download_and_install_update(
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
-    let response = client.get(download_url).send().await?;
-
-    if !response.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", response.status()).into());
-    }
-
-    let total_size = response.content_length().unwrap_or(0);
-
     // Create temp directory
     let exe_dir = std::env::current_exe()?
         .parent()
         .ok_or("无法获取可执行文件目录")?
         .to_path_buf();
     let temp_dir = exe_dir.join(".update_temp");
-    fs::create_dir_all(&temp_dir)?;
+    tokio::fs::create_dir_all(&temp_dir).await?;
 
     // Determine file extension
     let file_ext = if download_url.ends_with(".zip") {
         "zip"
     } else if download_url.ends_with(".tar.gz") {
-        "tar.gz"
+        "tgz"
     } else {
         "bin"
     };
 
-    let temp_file = temp_dir.join(format!("update.{}", file_ext));
-    let mut file = fs::File::create(&temp_file)?;
-
-    // Download with progress
-    use std::io::Write;
-
-    tracing::info!("下载中…（大小 {} MB）", total_size / 1024 / 1024);
-    let bytes = crate::plugins::http::response_bytes_limited(response, 256 * 1024 * 1024).await?;
-    file.write_all(&bytes)?;
-    let downloaded = bytes.len() as u64;
-
-    tracing::info!("下载完成：{} bytes", downloaded);
-
-    file.sync_all()?;
-    drop(file);
+    let download = crate::plugins::http::download_file_limited(
+        client.get(download_url),
+        &temp_dir,
+        file_ext,
+        256 * 1024 * 1024,
+        std::time::Duration::from_secs(300),
+    )
+    .await?;
+    tracing::info!("下载完成：{} bytes", download.bytes());
 
     tracing::info!("下载完成，开始更新…");
 
     set_update_status("installing", "正在安装更新");
-    tokio::task::spawn_blocking(move || install_update(&temp_file, &exe_dir)).await??;
+    tokio::task::spawn_blocking(move || install_update(&download.path().to_path_buf(), &exe_dir))
+        .await??;
 
     // Clean up
-    let _ = fs::remove_dir_all(&temp_dir);
+    let _ = tokio::fs::remove_dir(&temp_dir).await;
 
     tracing::info!("更新完成！");
     tracing::info!("请重启程序以使用新版本");
@@ -303,6 +290,8 @@ fn install_staged_update(
         "webui/dist/index.html",
         "webui/dist/js/main.js",
         "webui/dist/js/analytics.js",
+        "webui/dist/js/notify.js",
+        "webui/dist/js/shared.js",
         "webui/public-dist/index.html",
     ] {
         if !root.join(required).is_file() || fs::metadata(root.join(required))?.len() == 0 {
@@ -420,6 +409,8 @@ mod tests {
                 "webui/dist/index.html",
                 "webui/dist/js/main.js",
                 "webui/dist/js/analytics.js",
+                "webui/dist/js/notify.js",
+                "webui/dist/js/shared.js",
                 "webui/public-dist/index.html",
             ] {
                 let path = root.join(name);
@@ -484,17 +475,27 @@ mod tests {
     }
 
     #[test]
-    fn package_without_analytics_chunk_is_refused() {
-        let fixture = Fixture::new();
-        let package = fixture.package();
-        let target = fixture.0.join("installed");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("bilistream"), b"old binary").unwrap();
-        fs::remove_file(package.join("webui/dist/js/analytics.js")).unwrap();
-        let err = install_staged_update(&package, &target, "bilistream").unwrap_err();
-        assert!(err.to_string().contains("更新包不完整"));
-        assert!(err.to_string().contains("webui/dist/js/analytics.js"));
-        assert_eq!(fs::read(target.join("bilistream")).unwrap(), b"old binary");
+    fn package_without_a_required_chunk_is_refused() {
+        for chunk in ["analytics", "notify", "shared"] {
+            for missing in [true, false] {
+                let fixture = Fixture::new();
+                let package = fixture.package();
+                let target = fixture.0.join("installed");
+                fs::create_dir(&target).unwrap();
+                fs::write(target.join("bilistream"), b"old binary").unwrap();
+                let relative = format!("webui/dist/js/{chunk}.js");
+                if missing {
+                    fs::remove_file(package.join(&relative)).unwrap();
+                } else {
+                    fs::write(package.join(&relative), b"").unwrap();
+                }
+                let err = install_staged_update(&package, &target, "bilistream").unwrap_err();
+                assert!(err.to_string().contains("更新包不完整"));
+                assert!(err.to_string().contains(&relative));
+                assert_eq!(fs::read(target.join("bilistream")).unwrap(), b"old binary");
+                assert!(!target.join("bilistream.old").exists());
+            }
+        }
     }
 
     #[test]

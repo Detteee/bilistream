@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::notify::media;
+
 /// One row of the card.
 #[derive(Debug, Clone, Default)]
 pub struct CardEntry {
@@ -52,25 +54,25 @@ pub struct CardData {
 /// falls back to the text list). Never panics, never blocks on IO beyond
 /// reading a font/avatar once.
 pub fn render(data: &CardData) -> Option<Vec<u8>> {
+    canvas_dimensions(data.live.len(), data.upcoming.len())?;
     render_with_faces(data, faces()?)
 }
 
 /// Draw `data` with an explicit installed face. Does **not** change the active
 /// production pool ([`set_font_pool`]); used for 「我的字体」 preview.
 pub fn render_with_font(path: &Path, data: &CardData) -> Option<Vec<u8>> {
+    let _permit = media::try_acquire()?;
+    canvas_dimensions(data.live.len(), data.upcoming.len())?;
     let primary = Arc::new(load_font(path)?);
     let emoji = emoji_font();
     render_with_faces(data, Faces { primary, emoji })
 }
 
 fn render_with_faces(data: &CardData, faces: Faces) -> Option<Vec<u8>> {
+    let (width, height) = canvas_dimensions(data.live.len(), data.upcoming.len())?;
     let plans = plan_sections(data);
     let columns = columns_for(data.live.len() + data.upcoming.len());
-    let mut canvas = Canvas::new(
-        canvas_width(columns),
-        card_height(&plans, columns).max(MIN_HEIGHT),
-        BACKGROUND,
-    );
+    let mut canvas = Canvas::new(width, height, BACKGROUND);
     let mut y = PAD_TOP as f32;
     for (index, plan) in plans.iter().enumerate() {
         if index > 0 {
@@ -139,6 +141,8 @@ const SECTION_GAP: u32 = 12;
 const MIN_HEIGHT: u32 = 120;
 /// Total live+upcoming rows that switch the card to two columns.
 const TWO_COL_MIN: usize = 10;
+/// Final RGBA pixels, checked before fetching row media or loading fonts.
+const MAX_CANVAS_BYTES: u64 = 32 * 1024 * 1024;
 
 const ELLIPSIS: &str = "…";
 
@@ -219,6 +223,7 @@ fn section_row_lines(rows: usize, columns: usize) -> u32 {
     rows.div_ceil(columns.max(1)) as u32
 }
 
+#[cfg(test)]
 fn card_height(plans: &[SectionPlan<'_>], columns: usize) -> u32 {
     let lines: u32 = plans
         .iter()
@@ -230,6 +235,27 @@ fn card_height(plans: &[SectionPlan<'_>], columns: usize) -> u32 {
         + plans.len() as u32 * HEADER_HEIGHT
         + lines * ROW_HEIGHT
         + gaps as u32 * SECTION_GAP
+}
+
+pub(crate) fn canvas_dimensions(live: usize, upcoming: usize) -> Option<(u32, u32)> {
+    let total = live.checked_add(upcoming)?;
+    let columns = columns_for(total);
+    let sections = usize::from(live > 0) + usize::from(upcoming > 0);
+    let lines = live
+        .div_ceil(columns)
+        .checked_add(upcoming.div_ceil(columns))?;
+    let height = u64::from(PAD_TOP + PAD_BOTTOM)
+        .checked_add(sections as u64 * u64::from(HEADER_HEIGHT))?
+        .checked_add(
+            u64::try_from(lines)
+                .ok()?
+                .checked_mul(u64::from(ROW_HEIGHT))?,
+        )?
+        .checked_add(sections.saturating_sub(1) as u64 * u64::from(SECTION_GAP))?
+        .max(u64::from(MIN_HEIGHT));
+    let width = canvas_width(columns);
+    (u64::from(width).checked_mul(height)?.checked_mul(4)? <= MAX_CANVAS_BYTES)
+        .then_some((width, height as u32))
 }
 
 #[derive(Clone, Copy)]
@@ -706,7 +732,7 @@ fn decode_avatar(bytes: &[u8]) -> Option<RgbaImage> {
     if bytes.is_empty() {
         return None;
     }
-    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let decoded = media::decode_rgba(bytes)?;
     if decoded.width() == 0 || decoded.height() == 0 {
         return None;
     }
@@ -724,19 +750,40 @@ fn fill_crop(bytes: &[u8], target_width: u32, target_height: u32) -> Option<Rgba
     if bytes.is_empty() || target_width == 0 || target_height == 0 {
         return None;
     }
-    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let decoded = media::decode_rgba(bytes)?;
     let (width, height) = (decoded.width(), decoded.height());
     if width == 0 || height == 0 {
         return None;
     }
-    let scale = (target_width as f32 / width as f32).max(target_height as f32 / height as f32);
-    let scaled_width = ((width as f32 * scale).ceil() as u32).max(target_width);
-    let scaled_height = ((height as f32 * scale).ceil() as u32).max(target_height);
-    let scaled =
-        image::imageops::resize(&decoded, scaled_width, scaled_height, FilterType::Triangle);
-    let left = (scaled_width - target_width) / 2;
-    let top = (scaled_height - target_height) / 2;
-    Some(image::imageops::crop_imm(&scaled, left, top, target_width, target_height).to_image())
+    // Crop in source coordinates before resizing. Scaling a 128×1 source to
+    // fill 640×360 first would allocate 46,080×360 pixels that are then discarded.
+    let (crop_width, crop_height) = if u64::from(width) * u64::from(target_height)
+        > u64::from(height) * u64::from(target_width)
+    {
+        (
+            ((u64::from(height) * u64::from(target_width)) / u64::from(target_height)).max(1)
+                as u32,
+            height,
+        )
+    } else {
+        (
+            width,
+            ((u64::from(width) * u64::from(target_height)) / u64::from(target_width)).max(1) as u32,
+        )
+    };
+    let cropped = image::imageops::crop_imm(
+        &decoded,
+        (width - crop_width) / 2,
+        (height - crop_height) / 2,
+        crop_width,
+        crop_height,
+    );
+    Some(image::imageops::resize(
+        &*cropped,
+        target_width,
+        target_height,
+        FilterType::Triangle,
+    ))
 }
 
 /// Scale to fill the 16:9 slot, then crop the middle so covers are not
@@ -762,10 +809,38 @@ pub(crate) fn live_cover_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Crop when the bytes decode; otherwise keep the original so a broken
-/// cover still falls through to QQ's text fallback.
-pub(crate) fn prepare_live_cover(bytes: Vec<u8>) -> Vec<u8> {
-    live_cover_jpeg(&bytes).unwrap_or(bytes)
+/// A busy/invalid/over-budget cover uses the caller's existing text fallback.
+/// The worker retains its permit even if the send deadline cancels its waiter.
+pub(crate) async fn prepare_live_cover(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    media::run(move || live_cover_jpeg(&bytes)).await.flatten()
+}
+
+/// Retain only final-size row media while the rest of the card is fetched.
+/// Called within the one shared CPU slot, never while awaiting the network.
+pub(crate) fn prepare_entry_images(mut entry: CardEntry) -> CardEntry {
+    fn encode(image: RgbaImage) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                ExtendedColorType::Rgba8,
+            )
+            .ok()?;
+        Some(bytes)
+    }
+    entry.avatar = entry
+        .avatar
+        .take()
+        .and_then(|bytes| decode_avatar(&bytes))
+        .and_then(encode);
+    entry.thumbnail = entry
+        .thumbnail
+        .take()
+        .and_then(|bytes| decode_cover(&bytes))
+        .and_then(encode);
+    entry
 }
 
 static FONT: OnceLock<RwLock<FontCache>> = OnceLock::new();
@@ -1209,6 +1284,68 @@ mod tests {
     }
 
     #[test]
+    fn canvas_budget_preserves_normal_rows_and_rejects_overflow_before_rendering() {
+        assert_eq!(canvas_dimensions(20, 0), Some((1440, 850)));
+        assert_eq!(canvas_dimensions(60, 40), Some((1440, 3944)));
+        assert_eq!(canvas_dimensions(150, 0), Some((1440, 5790)));
+        assert_eq!(canvas_dimensions(151, 0), None);
+        assert_eq!(canvas_dimensions(74, 74), Some((1440, 5768)));
+        assert_eq!(canvas_dimensions(75, 74), None);
+        assert_eq!(canvas_dimensions(usize::MAX, 1), None);
+        assert_eq!(canvas_dimensions(usize::MAX, 0), None);
+        assert!(render(&CardData {
+            live: rows(151, true),
+            upcoming: Vec::new(),
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn thin_sources_crop_the_center_before_resizing_in_both_directions() {
+        for (width, height) in [(128, 1), (1, 128)] {
+            let mut image = RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 0, 255]));
+            image.put_pixel(
+                (width - 1) / 2,
+                (height - 1) / 2,
+                image::Rgba([0, 255, 0, 255]),
+            );
+            let cover = fill_crop(&encode_png(image), LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT).unwrap();
+            assert_eq!(cover.dimensions(), (LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT));
+            assert!(cover.pixels().all(|pixel| pixel.0 == [0, 255, 0, 255]));
+        }
+        let too_wide = encode_png(RgbaImage::new(media::MAX_PIXEL_SIDE + 1, 1));
+        assert!(live_cover_jpeg(&too_wide).is_none());
+    }
+
+    #[test]
+    fn card_rows_retain_only_final_size_media_and_keep_their_text() {
+        let source = encode_png(RgbaImage::from_fn(512, 384, |x, y| {
+            image::Rgba([x as u8, y as u8, (x.wrapping_mul(y)) as u8, 255])
+        }));
+        let original_len = source.len();
+        let row = prepare_entry_images(CardEntry {
+            title: "retained row".into(),
+            avatar: Some(source.clone()),
+            thumbnail: Some(source),
+            ..CardEntry::default()
+        });
+        assert_eq!(row.title, "retained row");
+        for (bytes, dimensions) in [
+            (row.avatar.unwrap(), (AVATAR_SIZE, AVATAR_SIZE)),
+            (row.thumbnail.unwrap(), (THUMB_WIDTH, THUMB_HEIGHT)),
+        ] {
+            assert!(bytes.len() < original_len);
+            assert_eq!(
+                image::load_from_memory(&bytes)
+                    .unwrap()
+                    .to_rgba8()
+                    .dimensions(),
+                dimensions
+            );
+        }
+    }
+
+    #[test]
     fn every_live_and_upcoming_row_is_kept() {
         let data = CardData {
             live: rows(9, true),
@@ -1403,10 +1540,7 @@ mod tests {
             (decoded.width(), decoded.height()),
             (LIVE_COVER_WIDTH, LIVE_COVER_HEIGHT)
         );
-        assert_eq!(
-            prepare_live_cover(b"not-an-image".to_vec()),
-            b"not-an-image"
-        );
+        assert!(live_cover_jpeg(b"not-an-image").is_none());
     }
 
     #[test]

@@ -12,26 +12,26 @@ export const CHUNK_ERROR_BODY = '页面可能已更新，请重新加载后再�
 export const CHUNK_ERROR_BUTTON = '重新加载页面';
 
 // Replaces the view's content with the error panel and focuses the button.
-export function renderChunkError(view, { doc = view.ownerDocument, reload } = {}) {
+export function renderChunkError(view, { doc = view.ownerDocument, reload, prefix = 'analytics', title: heading = CHUNK_ERROR_TITLE } = {}) {
   const el = (tag, className, text) => {
     const node = doc.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
   };
-  const panel = el('section', 'panel analytics-chunk-error');
+  const panel = el('section', `panel ${prefix}-chunk-error`);
   panel.setAttribute('role', 'alert');
-  panel.setAttribute('aria-labelledby', 'analytics-chunk-error-title');
+  panel.setAttribute('aria-labelledby', `${prefix}-chunk-error-title`);
   const head = el('div', 'panel__head');
-  const title = el('h2', 'panel__title', CHUNK_ERROR_TITLE);
-  title.id = 'analytics-chunk-error-title';
+  const title = el('h2', 'panel__title', heading);
+  title.id = `${prefix}-chunk-error-title`;
   head.append(title);
   const body = el('div', 'panel__body');
   const text = el('p', 'hint', CHUNK_ERROR_BODY);
   text.dataset.tone = 'danger';
-  const button = el('button', 'btn-primary analytics-reload-btn', CHUNK_ERROR_BUTTON);
+  const button = el('button', `btn-primary ${prefix}-reload-btn`, CHUNK_ERROR_BUTTON);
   button.type = 'button';
-  button.id = 'analytics-reload-btn';
+  button.id = `${prefix}-reload-btn`;
   button.addEventListener('click', () => reload());
   body.append(text, button);
   panel.append(head, body);

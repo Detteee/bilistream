@@ -27,105 +27,111 @@ fn youtube_crop_ytdlp_command(
     cmd
 }
 
+const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(55);
+const EXTRACTOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+static CAPTURE_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 pub async fn capture_frame(
     axum::extract::Path(platform): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Json<ApiResponse<()>> {
-    let cfg = match load_config().await {
-        Ok(c) => c,
-        Err(e) => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some(format!("配置读取失败：{}", e)),
-            });
-        }
+    let Ok(permit) = CAPTURE_SLOT.try_acquire() else {
+        return capture_error("正在截取画面，请稍后重试".into());
     };
+    let deadline = tokio::time::Instant::now() + CAPTURE_TIMEOUT;
+    let (mut sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // The operation owns admission through child reap, including when the
+        // HTTP caller disappears. Nothing waits while retaining another capture.
+        let _permit = permit;
+        let result = capture_frame_owned(&platform, &params, deadline, &mut sender).await;
+        let _ = sender.send(result);
+    });
+    match receiver.await {
+        Ok(Ok(image_data)) => Json(ApiResponse {
+            success: true,
+            data: Some(()),
+            message: Some(format!(
+                "data:image/jpeg;base64,{}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image_data)
+            )),
+        }),
+        Ok(Err(error)) => capture_error(error),
+        Err(_) => capture_error("截取画面任务已停止".into()),
+    }
+}
 
-    // Get m3u8 URL based on platform
-    let m3u8_url: String;
-    let proxy: Option<String>;
+fn capture_error(message: String) -> Json<ApiResponse<()>> {
+    Json(ApiResponse {
+        success: false,
+        data: None,
+        message: Some(message),
+    })
+}
 
-    match platform.as_str() {
+async fn capture_frame_owned(
+    platform: &str,
+    params: &std::collections::HashMap<String, String>,
+    deadline: tokio::time::Instant,
+    sender: &mut tokio::sync::oneshot::Sender<Result<Vec<u8>, String>>,
+) -> Result<Vec<u8>, String> {
+    use crate::plugins::subprocess::{
+        command_output_cancellable, configure_no_window, executable_command,
+    };
+    let cfg = load_config()
+        .await
+        .map_err(|e| format!("配置读取失败：{e}"))?;
+    let extractor_deadline = deadline.min(tokio::time::Instant::now() + EXTRACTOR_TIMEOUT);
+    let (m3u8_url, proxy) = match platform {
         "youtube" => {
-            // Use channel_id from query params if provided, otherwise use config
             let channel_id = params
                 .get("channel_id")
-                .map(|s| s.as_str())
+                .map(String::as_str)
                 .unwrap_or(&cfg.youtube.channel_id);
-
-            // Use yt-dlp to get m3u8 URL with specific quality
-            let channel_url = format!("https://www.youtube.com/channel/{}/live", channel_id);
+            let channel_url = format!("https://www.youtube.com/channel/{channel_id}/live");
             let cmd = youtube_crop_ytdlp_command(
-                &crate::plugins::subprocess::executable_command("yt-dlp.exe", "yt-dlp"),
+                &executable_command("yt-dlp.exe", "yt-dlp"),
                 &cfg.youtube.quality,
                 &channel_url,
                 cfg.youtube.proxy.as_deref(),
                 &cfg.youtube.deno_path,
             );
-
-            match crate::plugins::youtube_cookies::run(
+            let output = crate::plugins::youtube_cookies::run_cancellable(
                 cmd,
                 cfg.youtube.cookies_from_browser.clone(),
-                std::time::Duration::from_secs(45),
+                extractor_deadline,
+                sender.closed(),
             )
             .await
-            {
-                Ok(output) if output.status.success() => {
-                    m3u8_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if m3u8_url.is_empty() {
-                        return Json(ApiResponse {
-                            success: false,
-                            data: None,
-                            message: Some("未取到 YouTube 直播流地址，请确认正在直播".to_string()),
-                        });
-                    }
-                    proxy = cfg.youtube.proxy.clone();
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    tracing::error!(
-                        "yt-dlp 取流失败：{}",
-                        crate::logging::safe_diagnostic(&stderr)
-                    );
-
-                    // Check if it's a "not live" error
-                    let message = if stderr.contains("will begin in")
+            .map_err(|e| {
+                format!(
+                    "yt-dlp 取流失败：{}",
+                    crate::logging::safe_diagnostic(&e.to_string())
+                )
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(
+                    if stderr.contains("will begin in")
                         || stderr.contains("not live")
                         || stderr.contains("Premieres in")
                     {
-                        "该频道未在直播".to_string()
+                        "该频道未在直播".into()
                     } else {
                         format!(
                             "获取直播流失败：{}",
-                            stderr.lines().next().unwrap_or("未知错误")
+                            crate::logging::safe_diagnostic(&stderr)
                         )
-                    };
-
-                    return Json(ApiResponse {
-                        success: false,
-                        data: None,
-                        message: Some(message),
-                    });
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "yt-dlp 启动失败：{}",
-                        crate::logging::safe_diagnostic(&e.to_string())
-                    );
-                    return Json(ApiResponse {
-                        success: false,
-                        data: None,
-                        message: Some(format!(
-                            "yt-dlp 启动失败：{}；请确认已安装 yt-dlp 并位于 PATH 中",
-                            e
-                        )),
-                    });
-                }
+                    },
+                );
             }
+            let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if url.is_empty() {
+                return Err("未取到 YouTube 直播流地址，请确认正在直播".into());
+            }
+            (url, cfg.youtube.proxy.clone())
         }
         "twitch" => {
-            // Use streamlink with proxy URL like in twitch.rs
             let proxy_region = &cfg.twitch.proxy_region;
             let proxy_url = match proxy_region.as_str() {
                 "na" => "--twitch-proxy-playlist=https://lb-na.cdn-perfprod.com",
@@ -142,162 +148,106 @@ pub async fn capture_frame(
                 "" => "",
                 _ => "asl", // Default to asl if invalid
             };
-
             let channel_id = params
                 .get("channel_id")
                 .filter(|id| !id.is_empty())
-                .map(|s| s.as_str())
+                .map(String::as_str)
                 .unwrap_or(&cfg.twitch.channel_id);
-            let channel_url = format!("https://twitch.tv/{}", channel_id);
-
-            let mut cmd = tokio::process::Command::new("streamlink");
-
-            // Add proxy URL if not empty
+            let mut cmd =
+                std::process::Command::new(executable_command("streamlink.exe", "streamlink"));
+            configure_no_window(&mut cmd);
             if !proxy_url.is_empty() {
                 cmd.arg(proxy_url);
             }
-
-            // Use configured quality instead of "best"
             cmd.arg("--stream-url")
-                .arg(&channel_url)
+                .arg(format!("https://twitch.tv/{channel_id}"))
                 .arg(&cfg.twitch.quality);
-
-            if let Some(ref http_proxy) = cfg.twitch.proxy {
-                cmd.arg("--http-proxy").arg(http_proxy);
+            if let Some(proxy) = &cfg.twitch.proxy {
+                cmd.arg("--http-proxy").arg(proxy);
             }
-
-            match cmd.output().await {
-                Ok(output) if output.status.success() => {
-                    m3u8_url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if m3u8_url.is_empty() {
-                        return Json(ApiResponse {
-                            success: false,
-                            data: None,
-                            message: Some("未取到 Twitch 直播流地址，请确认正在直播".to_string()),
-                        });
-                    }
-                    proxy = cfg.twitch.proxy.clone();
-                }
-                _ => {
-                    return Json(ApiResponse {
-                        success: false,
-                        data: None,
-                        message: Some(
-                            "未取到 Twitch 直播流地址，请确认已安装 streamlink 与 streamlink-ttvlol 插件"
-                                .to_string(),
-                        ),
-                    });
-                }
+            let output = command_output_cancellable(
+                cmd,
+                extractor_deadline,
+                "streamlink",
+                sender.closed(),
+                None,
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Twitch 取流失败：{}",
+                    crate::logging::safe_diagnostic(&e.to_string())
+                )
+            })?;
+            if !output.status.success() {
+                return Err(
+                    "未取到 Twitch 直播流地址，请确认已安装 streamlink 与 streamlink-ttvlol 插件"
+                        .into(),
+                );
             }
+            let url = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if url.is_empty() {
+                return Err("未取到 Twitch 直播流地址，请确认正在直播".into());
+            }
+            (url, cfg.twitch.proxy.clone())
         }
-        "niconico" => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some(
-                    "Niconico 无法从 HLS 抓帧，请手动上传一张静帧图片进行裁剪".to_string(),
-                ),
-            });
-        }
-        _ => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some("不支持的平台".to_string()),
-            });
-        }
+        "niconico" => return Err("Niconico 无法从 HLS 抓帧，请手动上传一张静帧图片进行裁剪".into()),
+        _ => return Err("不支持的平台".into()),
+    };
+    let command = crop_ffmpeg_command(
+        &executable_command("ffmpeg.exe", "ffmpeg"),
+        &m3u8_url,
+        proxy.as_deref(),
+    );
+    capture_image(command, deadline, sender.closed()).await
+}
+
+fn crop_ffmpeg_command(executable: &str, url: &str, proxy: Option<&str>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    crate::plugins::subprocess::configure_no_window(&mut cmd);
+    cmd.args(["-nostdin", "-live_start_index", "-1"]);
+    if let Some(proxy) = proxy {
+        cmd.arg("-http_proxy").arg(proxy);
     }
+    // Preserve source dimensions. The existing supervisor bounds this JPEG
+    // stdout at 8 MiB; no shared filename or unbounded image read is involved.
+    cmd.arg("-i").arg(url).args([
+        "-vframes",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]);
+    cmd
+}
 
-    // Capture frame using ffmpeg
-    let output_path = match crate::storage::cache_file("pic_for_crop.jpg") {
-        Ok(path) => path,
-        Err(_) => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some("未取到程序所在目录".to_string()),
-            });
-        }
-    };
-
-    // Get ffmpeg command (handles Windows .exe)
-    let ffmpeg_cmd = if cfg!(target_os = "windows") {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let local_ffmpeg = exe_dir.join("ffmpeg.exe");
-                if local_ffmpeg.exists() {
-                    local_ffmpeg.to_string_lossy().to_string()
-                } else {
-                    "ffmpeg".to_string()
-                }
-            } else {
-                "ffmpeg".to_string()
-            }
-        } else {
-            "ffmpeg".to_string()
-        }
-    } else {
-        "ffmpeg".to_string()
-    };
-
-    let mut cmd = tokio::process::Command::new(ffmpeg_cmd);
-    cmd.arg("-y")
-        .arg("-live_start_index")
-        .arg("-1")
-        .arg("-i")
-        .arg(&m3u8_url)
-        .arg("-vframes")
-        .arg("1")
-        .arg(&output_path);
-
-    if let Some(proxy_url) = proxy {
-        cmd.arg("-http_proxy").arg(proxy_url);
-    }
-
-    let output = match cmd.output().await {
-        Ok(o) => o,
-        Err(e) => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some(format!("ffmpeg 执行失败：{}", e)),
-            });
-        }
-    };
-
+async fn capture_image(
+    command: std::process::Command,
+    deadline: tokio::time::Instant,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<Vec<u8>, String> {
+    let output = crate::plugins::subprocess::command_output_cancellable(
+        command, deadline, "ffmpeg", cancelled, None,
+    )
+    .await
+    .map_err(|e| {
+        format!(
+            "ffmpeg 执行失败：{}",
+            crate::logging::safe_diagnostic(&e.to_string())
+        )
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Json(ApiResponse {
-            success: false,
-            data: None,
-            message: Some(format!(
-                "ffmpeg 取帧失败：{}",
-                crate::logging::safe_diagnostic(&stderr)
-            )),
-        });
+        return Err(format!(
+            "ffmpeg 取帧失败：{}",
+            crate::logging::safe_diagnostic(&String::from_utf8_lossy(&output.stderr))
+        ));
     }
-
-    // Read the image and convert to base64
-    let image_data = match tokio::fs::read(&output_path).await {
-        Ok(data) => data,
-        Err(e) => {
-            return Json(ApiResponse {
-                success: false,
-                data: None,
-                message: Some(format!("读取截取的画面失败：{}", e)),
-            });
-        }
-    };
-
-    let base64_image =
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &image_data);
-
-    // Return base64 image in message field since data field must be ()
-    Json(ApiResponse {
-        success: true,
-        data: Some(()),
-        message: Some(format!("data:image/jpeg;base64,{}", base64_image)),
-    })
+    if output.stdout.is_empty() {
+        return Err("未截取到画面，请稍后重试".into());
+    }
+    Ok(output.stdout)
 }
 
 // Update crop configuration
@@ -502,7 +452,7 @@ pub async fn get_ffmpeg_cache(
 
 #[cfg(test)]
 mod tests {
-    use super::youtube_crop_ytdlp_command;
+    use super::*;
 
     fn args(command: &std::process::Command) -> Vec<String> {
         command
@@ -566,5 +516,72 @@ mod tests {
                 "https://www.youtube.com/channel/UCtest/live"
             ]
         );
+    }
+
+    #[test]
+    fn capture_uses_a_bounded_pipe_without_resizing_or_shared_output() {
+        let command = crop_ffmpeg_command(
+            "ffmpeg",
+            "https://example.invalid/live.m3u8",
+            Some("http://127.0.0.1:9"),
+        );
+        assert_eq!(
+            args(&command),
+            [
+                "-nostdin",
+                "-live_start_index",
+                "-1",
+                "-http_proxy",
+                "http://127.0.0.1:9",
+                "-i",
+                "https://example.invalid/live.m3u8",
+                "-vframes",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_capture_is_refused_before_configuration_or_process_work() {
+        let _permit = CAPTURE_SLOT.acquire().await.unwrap();
+        let response = capture_frame(
+            axum::extract::Path("youtube".into()),
+            axum::extract::Query(std::collections::HashMap::new()),
+        )
+        .await;
+        assert!(!response.0.success);
+        assert_eq!(
+            response.0.message.as_deref(),
+            Some("正在截取画面，请稍后重试")
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_execution_enforces_deadline_and_output_cap() {
+        for (mode, limit) in [
+            ("sleep", std::time::Duration::from_millis(100)),
+            ("oversize", std::time::Duration::from_secs(5)),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "plugins::subprocess::process_tests::subprocess_fixture",
+                "--ignored",
+                "--nocapture",
+            ]);
+            command.env("BILISTREAM_PROCESS_TEST", mode);
+            let result = capture_image(
+                command,
+                tokio::time::Instant::now() + limit,
+                std::future::pending(),
+            )
+            .await;
+            assert!(result.is_err(), "{mode} capture must not return an image");
+        }
     }
 }

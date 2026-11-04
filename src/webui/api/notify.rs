@@ -316,28 +316,36 @@ pub(crate) fn live_events_view(view: &mut Value, status: &Value) {
     }
 }
 
-pub async fn get_notify() -> Response {
+pub(crate) async fn get_notify(
+    permit: super::notify_resources::ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+) -> Response {
     let cfg = crate::config::load_config().await.ok();
-    let result = crate::storage::global().and_then(|store| settings_view(&store));
-    match result {
-        Ok(mut view) => {
-            view["watch_candidates"] = json!(watch_candidates(cfg.as_ref()));
-            live_events_view(&mut view, &notify::status_view());
-            if let Some(cfg) = cfg.as_ref() {
-                let status = notify::status_view();
-                let digest = notify::authority::read_digest(cfg, crate::storage::now());
-                let local_authority = matches!(
-                    status.get("authority").and_then(Value::as_str),
-                    Some("primary" | "delegate")
-                );
-                if let (_, Some(set)) = readiness_view(&status, &digest, local_authority) {
-                    view["writer_openid_set"] = json!(set);
+    let store = Arc::clone(auth.runtime().membership.store());
+    permit
+        .reply(move || {
+            let result = settings_view(&store);
+            match result {
+                Ok(mut view) => {
+                    view["watch_candidates"] = json!(watch_candidates(cfg.as_ref()));
+                    live_events_view(&mut view, &notify::status_view());
+                    if let Some(cfg) = cfg.as_ref() {
+                        let status = notify::status_view();
+                        let digest = notify::authority::read_digest(cfg, crate::storage::now());
+                        let local_authority = matches!(
+                            status.get("authority").and_then(Value::as_str),
+                            Some("primary" | "delegate")
+                        );
+                        if let (_, Some(set)) = readiness_view(&status, &digest, local_authority) {
+                            view["writer_openid_set"] = json!(set);
+                        }
+                    }
+                    reply(StatusCode::OK, Some(view), "")
                 }
+                Err(error) => reply(io_status(&error), None, error.to_string()),
             }
-            reply(StatusCode::OK, Some(view), "")
-        }
-        Err(error) => reply(io_status(&error), None, error.to_string()),
-    }
+        })
+        .await
 }
 
 #[derive(Deserialize, Default)]

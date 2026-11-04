@@ -13,7 +13,14 @@ use super::qq::token::TokenCache;
 use super::sink::AttemptContext;
 use crate::config::Channel;
 use crate::webui::public::streams::{OnAirStream, PublicStream};
+use futures_util::StreamExt;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+static QUERY_ASSEMBLY: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+// Each row fetches avatar + thumbnail concurrently: two rows mean four GETs.
+const QUERY_FETCH_ROWS: usize = 2;
 
 /// Serial fan-out pause between groups (QQ 主动消息 pacing).
 pub(crate) const GROUP_SEND_GAP_SECS: u64 = 2;
@@ -182,17 +189,19 @@ pub fn switch_command(
 /// group is not dropped when the first burst trips 40034100. The worker
 /// tick is not blocked. Each group writes one 系统日志 record after the
 /// final HTTP attempt, using the same channel name the QQ copy uses
-/// (`X 开播了`). Openids stay out.
+/// (`X 开播了`). Openids stay out. Successful destinations are reported
+/// immediately, before another group's pacing or retries can delay history.
 pub async fn send_live(
     sender: &Sender,
     targets: &[GroupTarget],
     notice: LiveNotice,
-) -> (String, Vec<(String, bool)>) {
+    mut on_sent: impl FnMut(&GroupTarget, &str),
+) -> Vec<(String, bool)> {
     let Some(token) = token(sender).await else {
         for target in targets {
             log_group_live_unsent(&notice.name, &target.label, "未能取得访问令牌");
         }
-        return (String::new(), Vec::new());
+        return Vec::new();
     };
     let (streams, restreaming) = match crate::webui::public::streams::query_streams().await {
         Ok(query) => (query.streams, query.owner_is_restreaming),
@@ -208,17 +217,23 @@ pub async fn send_live(
             .filter(|url| format::is_public_image_url(url)),
         COVER_MAX,
     )
-    .await
-    .map(card::prepare_live_cover);
+    .await;
+    let cover = match cover {
+        Some(bytes) => card::prepare_live_cover(bytes).await,
+        None => None,
+    };
     let mut sent = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
         let result =
             deliver_group_with_retry(sender, &token, &target.openid, &text, cover.as_deref()).await;
+        if result.ok {
+            on_sent(target, &text);
+        }
         sent.push((target.openid.clone(), result.ok));
         log_group_live(&notice.name, &target.label, &result);
     }
-    (text, sent)
+    sent
 }
 
 /// The line that missed its card: one short text per group, sent right after.
@@ -226,7 +241,13 @@ pub async fn send_live(
 /// No cover, no command and no second card — the notice above it already had
 /// the name, the title and the start time, so this is only the sentence that
 /// was still being written when the card left.
-pub async fn send_comment(sender: &Sender, targets: &[GroupTarget], name: &str, comment: &str) {
+pub async fn send_comment(
+    sender: &Sender,
+    targets: &[GroupTarget],
+    name: &str,
+    comment: &str,
+    mut on_sent: impl FnMut(&GroupTarget, &str),
+) {
     let text = delink(comment.trim());
     if text.trim().is_empty() {
         return;
@@ -240,6 +261,9 @@ pub async fn send_comment(sender: &Sender, targets: &[GroupTarget], name: &str, 
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
         let result = deliver_group_with_retry(sender, &token, &target.openid, &text, None).await;
+        if result.ok {
+            on_sent(target, &text);
+        }
         log_group_comment(name, &target.label, &result);
     }
 }
@@ -547,29 +571,56 @@ async fn query_answer(sender: &Sender, scope: QueryScope) -> QueryAnswer {
         return QueryAnswer::Empty;
     }
     let fallback = text_list(&live, &upcoming, &channels);
-    if !card::available() {
+    if !card::available() || card::canvas_dimensions(live.len(), upcoming.len()).is_none() {
         return QueryAnswer::Text(fallback);
     }
-    let entries = futures_util::future::join_all(
-        live.iter()
-            .copied()
-            .chain(upcoming.iter().copied())
-            .map(|stream| card_entry(sender, stream, restream.as_ref(), &channels)),
-    )
-    .await;
-    let (live_entries, upcoming_entries) = entries.split_at(live.len());
-    let data = CardData {
-        live: live_entries.to_vec(),
-        upcoming: upcoming_entries.to_vec(),
+    let Ok(assembly) = Arc::clone(&QUERY_ASSEMBLY).try_acquire_owned() else {
+        return QueryAnswer::Text(fallback);
     };
-    let png = tokio::task::spawn_blocking(move || card::render(&data))
-        .await
-        .ok()
-        .flatten();
+    let assembly = Arc::new(assembly);
+    let jobs = live
+        .iter()
+        .copied()
+        .chain(upcoming.iter().copied())
+        .map(|stream| {
+            card_entry(
+                sender,
+                stream,
+                restream.as_ref(),
+                &channels,
+                Arc::clone(&assembly),
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(mut entries) = collect_entries(jobs).await else {
+        return QueryAnswer::Text(fallback);
+    };
+    let upcoming_entries = entries.split_off(live.len());
+    let data = CardData {
+        live: entries,
+        upcoming: upcoming_entries,
+    };
+    let png = super::media::run(move || {
+        let _assembly = assembly;
+        card::render(&data)
+    })
+    .await
+    .flatten();
     match png {
         Some(png) if png.len() <= 5 * 1024 * 1024 => QueryAnswer::Image { png, fallback },
         _ => QueryAnswer::Text(fallback),
     }
+}
+
+async fn collect_entries(
+    jobs: Vec<impl std::future::Future<Output = Option<CardEntry>>>,
+) -> Option<Vec<CardEntry>> {
+    futures_util::stream::iter(jobs)
+        .buffered(QUERY_FETCH_ROWS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
 }
 
 async fn card_entry(
@@ -577,7 +628,8 @@ async fn card_entry(
     stream: &PublicStream,
     restream: Option<&OnAirStream>,
     channels: &[Channel],
-) -> CardEntry {
+    assembly: Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Option<CardEntry> {
     let live = stream.status == "live";
     let now = chrono::Utc::now();
     let (on_air, elapsed) = card_live_marks(stream, restream, now);
@@ -585,7 +637,7 @@ async fn card_entry(
         fetch_image(&sender.http, stream.channel_photo.as_deref(), 512 * 1024),
         fetch_image(&sender.http, stream.thumbnail.as_deref(), COVER_MAX),
     );
-    CardEntry {
+    let entry = CardEntry {
         title: stream.title.clone(),
         channel_name: card_channel_name(stream, channels),
         viewers: live.then(|| stream.live_viewers.unwrap_or(0)),
@@ -595,7 +647,12 @@ async fn card_entry(
         elapsed,
         scheduled: card_schedule(stream, now),
         is_premiere: stream.is_premiere,
-    }
+    };
+    super::media::run_admitted(move || {
+        let _assembly = assembly;
+        card::prepare_entry_images(entry)
+    })
+    .await
 }
 
 fn sql_channels() -> Vec<Channel> {
@@ -1253,7 +1310,7 @@ pub(crate) async fn fetch_image(
     let bytes = crate::plugins::http::response_bytes_limited(response, limit)
         .await
         .ok()?;
-    jpeg_or_png(&bytes).then_some(bytes.to_vec())
+    jpeg_or_png(&bytes).then_some(bytes)
 }
 
 fn jpeg_or_png(bytes: &[u8]) -> bool {
@@ -1263,6 +1320,72 @@ fn jpeg_or_png(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn card_rows_keep_order_with_at_most_four_image_requests_in_progress() {
+        use axum::{extract::Path, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::install_crypto_provider();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let batch = Arc::new(tokio::sync::Barrier::new(4));
+        let app = Router::new().route(
+            "/{id}",
+            get({
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move |Path(id): Path<usize>| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let batch = Arc::clone(&batch);
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        batch.wait().await;
+                        // Later rows finish first, so unordered collection is visible.
+                        tokio::time::sleep(Duration::from_millis(if id % 2 == 0 { 20 } else { 1 }))
+                            .await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        id.to_string()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let jobs = (0..6)
+            .map(|id| {
+                let http = http.clone();
+                async move {
+                    let url = format!("http://{address}/{id}");
+                    let (avatar, thumbnail) =
+                        tokio::join!(http.get(&url).send(), http.get(&url).send());
+                    let avatar = avatar.unwrap().text().await.unwrap();
+                    let thumbnail = thumbnail.unwrap().text().await.unwrap();
+                    assert_eq!(avatar, thumbnail);
+                    Some(CardEntry {
+                        title: avatar,
+                        ..CardEntry::default()
+                    })
+                }
+            })
+            .collect();
+        let result = tokio::time::timeout(Duration::from_secs(3), collect_entries(jobs)).await;
+        server.abort();
+        let entries = result.unwrap().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1", "2", "3", "4", "5"]
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 
     fn stream(
         channel: &str,
@@ -1528,6 +1651,7 @@ mod tests {
             (200, json!({"id": "g1"})),
             (200, json!({"id": "g2"})),
         ]);
+        let mut delivered = Vec::new();
         send_live(
             &test_sender(&mock),
             &[
@@ -1541,10 +1665,21 @@ mod tests {
                 },
             ],
             notice(&["youtube"]),
+            |target, text| delivered.push((target.openid.clone(), text.to_string())),
         )
         .await;
-        let ids: Vec<_> = mock.messages().into_iter().map(|(id, _)| id).collect();
+        let messages = mock.messages();
+        let ids: Vec<_> = messages.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["g-a", "g-a", "g-b"]);
+        assert_eq!(
+            delivered.len(),
+            2,
+            "one callback per successful destination"
+        );
+        assert_eq!(delivered[0].0, "g-a");
+        assert_eq!(delivered[0].1, messages[1].1["content"]);
+        assert_eq!(delivered[1].0, "g-b");
+        assert_eq!(delivered[1].1, messages[2].1["content"]);
     }
 
     #[tokio::test]
@@ -1560,6 +1695,78 @@ mod tests {
                 label: "群 1".into(),
             }],
             notice(&["youtube"]),
+            |_, _| panic!("a refused notice must not enter history"),
+        )
+        .await;
+        assert_eq!(mock.messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn comment_success_is_reported_before_the_next_group_retries() {
+        use serde_json::json;
+        let mock = crate::notify::test_support::MockQq::start().await;
+        mock.script([
+            (200, json!({"id": "g1"})),
+            (429, json!({"code": 40034100})),
+            (200, json!({"id": "g2"})),
+        ]);
+        let mut delivered = Vec::new();
+        send_comment(
+            &test_sender(&mock),
+            &[
+                GroupTarget {
+                    openid: "g-a".into(),
+                    label: "群 1".into(),
+                },
+                GroupTarget {
+                    openid: "g-b".into(),
+                    label: "群 2".into(),
+                },
+            ],
+            "主频道",
+            "  看这个 https://example.test 收工  ",
+            |target, text| {
+                let messages = mock.messages();
+                assert_eq!(messages.len(), if target.openid == "g-a" { 1 } else { 3 });
+                assert_eq!(text, messages.last().unwrap().1["content"]);
+                assert!(!text.contains("https://"));
+                delivered.push(target.openid.clone());
+            },
+        )
+        .await;
+        assert_eq!(delivered, ["g-a", "g-b"]);
+    }
+
+    #[tokio::test]
+    async fn empty_failed_and_unsent_comments_do_not_report_success() {
+        use serde_json::json;
+        let mock = crate::notify::test_support::MockQq::start().await;
+        let sender = test_sender(&mock);
+        let targets = [GroupTarget {
+            openid: "g-a".into(),
+            label: "群 1".into(),
+        }];
+        send_comment(&sender, &targets, "主频道", " \n ", |_, _| {
+            panic!("empty content must not enter history")
+        })
+        .await;
+        assert!(mock.messages().is_empty());
+        assert_eq!(mock.state.lock().unwrap().token_calls, 0);
+
+        mock.script([(400, json!({"code": 40034101}))]);
+        send_comment(&sender, &targets, "主频道", "没发出去", |_, _| {
+            panic!("a refused comment must not enter history")
+        })
+        .await;
+        assert_eq!(mock.messages().len(), 1);
+
+        mock.state.lock().unwrap().token_reply = Some((400, json!({"code": 40013})));
+        send_comment(
+            &test_sender(&mock),
+            &targets,
+            "主频道",
+            "未发送",
+            |_, _| panic!("a token failure must not enter history"),
         )
         .await;
         assert_eq!(mock.messages().len(), 1);

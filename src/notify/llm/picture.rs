@@ -20,10 +20,13 @@ use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
 use image::{
     AnimationDecoder, DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat, ImageReader,
-    Limits, Rgba, RgbaImage,
+    Rgba, RgbaImage,
 };
 
 use super::{Image, Picture};
+#[cfg(test)]
+use crate::notify::media::MAX_PIXEL_SIDE;
+use crate::notify::media::{limits, MAX_PIXELS};
 
 /// The long side every provider ends up scaling to anyway.
 const MAX_SIDE: u32 = 2048;
@@ -36,14 +39,6 @@ const SEND_BYTES: usize = 3 * 1024 * 1024;
 const JPEG_QUALITY: u8 = 90;
 const FALLBACK_SIDE: u32 = 1024;
 const FALLBACK_QUALITY: u8 = 75;
-/// Decoding a 100-megapixel PNG is how a reply turns into an OOM.
-const MAX_PIXEL_SIDE: u32 = 16_384;
-/// The area that actually matters: a 16000×16000 picture is inside the side
-/// limit and still 1 GiB as RGBA. `Limits::max_alloc` does not cover the
-/// decoder's output buffer (image-rs#1052), so the only cheap guard is the
-/// pixel count from the header. 32 MP is 128 MB — one reply's whole budget.
-const MAX_PIXELS: u64 = 32_000_000;
-const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// Contact-sheet geometry: four frames in a 2×2 grid, white gutters.
 const THUMB: u32 = 256;
 const GAP: u32 = 4;
@@ -356,14 +351,6 @@ fn jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
         )
         .ok()?;
     Some(out)
-}
-
-fn limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_PIXEL_SIDE);
-    limits.max_image_height = Some(MAX_PIXEL_SIDE);
-    limits.max_alloc = Some(MAX_ALLOC);
-    limits
 }
 
 fn reader(bytes: &[u8], format: Format) -> ImageReader<Cursor<&[u8]>> {

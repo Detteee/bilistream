@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { budgetSegments, renderLiveEventsInto, setLiveEventsError, STATUS_STALE_MS, LIVE_EVENTS_TICK_MS } from '../src/js/live-events-view.js';
 import { createNotifyState } from '../mock/notify-fixtures.mjs';
 import { wakeupBudgetView } from '../src/js/notify-state.js';
+import { createNotifyStatusRequest } from '../src/js/notify-status-request.js';
 
 // Minimal fake DOM: enough for textContent, hidden, dataset, attributes, children.
 class El {
@@ -31,8 +32,11 @@ test('B1: a blocked /status falls back to — after 90 s, driven by failed polls
   let blocked = false;
   const fetchStatus = async () => { if (blocked) throw new Error('blocked'); return mock.route('GET', '/api/notify/status')[1].data; };
   const draw = () => renderLiveEventsInto(doc, e, { status, settings, statusAt, now: clock });
-  // Mirrors refreshNotifyStatus: success stores the status, failure still redraws.
-  const poll = async () => { try { status = await fetchStatus(); statusAt = clock; } catch {} draw(); };
+  const poll = createNotifyStatusRequest({
+    isActive: () => true,
+    run: async () => { status = await fetchStatus(); statusAt = clock; draw(); },
+    onError: draw,
+  });
   await poll();
   assert.equal(e.main.textContent, '唤醒推送 3/4 · 保留 2 用于故障通知');
   assert.equal(e.next.hidden, false);
@@ -54,7 +58,7 @@ test('B1: a blocked /status falls back to — after 90 s, driven by failed polls
   // These three assert the wiring still exists in source. They fail on a rename
   // and cannot catch a behaviour break; the behavioural checks above carry that
   // weight.
-  assert.match(src, /catch \(error\) \{[^}]*renderLiveEvents\(\);/, 'poll catch still redraws');
+  assert.match(src, /createNotifyStatusRequest/, 'status refresh uses the shared request path');
   assert.match(src, /liveTick = setInterval\(liveTickFn, LIVE_EVENTS_TICK_MS\)/, 'live tick still wired to the shared interval constant');
   assert.match(src, /function liveTickFn\(\) \{ if \(liveTickActive\(\)\) \{ renderStatus\(\); renderLiveEvents\(\); \} \}/, 'tick still gated on liveTickActive()');
 });

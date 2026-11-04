@@ -251,11 +251,57 @@ mod tests {
             "shared/js/settings.js",
             "shared/index.html",
             "../dist/js/api.js",
+            "js/notify.js",
+            "js/shared.js",
+            "shared/js/notify.js",
+            "shared/js/shared.js",
         ] {
             assert!(!assets.files.contains_key(path));
         }
         assert!(!assets.files.contains_key("shared/js/dom.js"));
         assert!(assets.files.contains_key("shared/js/theme.js"));
         assert!(assets.files.contains_key("js/main.js"));
+    }
+
+    #[test]
+    fn admin_snapshot_serves_both_lazy_views_and_shared_services_from_one_version() {
+        let assets = StaticAssets::load(false);
+        let html = std::str::from_utf8(&assets.files["index.html"].bytes).unwrap();
+        assert!(html.contains(&format!("/_assets/{}/js/main.js", assets.version)));
+        for name in ["analytics", "notify", "shared"] {
+            let path = format!("js/{name}.js");
+            let response = assets.serve(
+                Request::builder()
+                    .uri(format!("/_assets/{}/{path}", assets.version))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+                false,
+            );
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/javascript; charset=utf-8"
+            );
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "public, max-age=31536000, immutable"
+            );
+            let stale = assets.serve(
+                Request::builder()
+                    .uri(format!("/_assets/old/{path}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+                false,
+            );
+            assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        }
+        let main = std::str::from_utf8(&assets.files["js/main.js"].bytes).unwrap();
+        assert!(main.contains("import(\"./notify.js\")"));
+        assert!(main.contains("import(\"./analytics.js\")"));
+        for name in ["main", "notify"] {
+            let source =
+                std::str::from_utf8(&assets.files[&format!("js/{name}.js")].bytes).unwrap();
+            assert!(source.contains("from\"./shared.js\""));
+        }
     }
 }

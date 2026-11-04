@@ -1976,14 +1976,6 @@ pub(crate) fn summary(
     let off = q.tz_offset_min * 60;
     let mut buckets = Vec::new();
     let mut start = align(q.from, size, off);
-    let mut sends: Vec<(i64, bool)> = Vec::new();
-    {
-        let mut stmt =
-            conn.prepare_cached("SELECT at, ok FROM notify_sends WHERE at>=?1 AND at<?2")?;
-        for r in stmt.query_map(params![q.from, q.to], |r| Ok((r.get(0)?, r.get(1)?)))? {
-            sends.push(r?);
-        }
-    }
     while start < q.to && buckets.len() < MAX_BUCKETS {
         let end = start + size;
         let from = start.max(q.from);
@@ -2016,17 +2008,25 @@ pub(crate) fn summary(
                 }
             }
         }
-        for (at, ok) in &sends {
-            if *at >= start && *at < end {
-                b.notify_sent += 1;
-                if !ok {
-                    b.notify_failed += 1;
-                }
-            }
-        }
         b.sessions = b.broadcasts.len() as i64;
         buckets.push(b);
         start = end;
+    }
+    // Visit each displayed send once, using only the bounded bucket vector.
+    // The range-wide KPIs below still include sends beyond MAX_BUCKETS.
+    if let Some(first) = buckets.first().map(|bucket| bucket.start) {
+        let mut stmt =
+            conn.prepare_cached("SELECT at, ok FROM notify_sends WHERE at>=?1 AND at<?2")?;
+        let mut rows = stmt.query(params![q.from, q.to.min(start)])?;
+        while let Some(row) = rows.next()? {
+            let at: i64 = row.get(0)?;
+            let ok: bool = row.get(1)?;
+            let bucket = &mut buckets[((at - first) / size) as usize];
+            bucket.notify_sent += 1;
+            if !ok {
+                bucket.notify_failed += 1;
+            }
+        }
     }
     let k = kpis(conn, &list, q.from, q.to, now)?;
     let prev_to = q.query_from.unwrap_or(q.from);

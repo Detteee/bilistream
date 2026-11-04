@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::notify::{forbidden_origin, mutation_allowed, reply};
+use super::notify_resources::ResourcePermit;
 use crate::notify::{
     llm::{self, complete, prompt},
     store,
@@ -104,6 +105,7 @@ pub(crate) async fn test(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
+    permit: ResourcePermit,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
@@ -118,6 +120,7 @@ pub(crate) async fn test(
     };
     let store = Arc::clone(auth.runtime().membership.store());
     respond(
+        permit,
         store,
         body,
         complete::IMAGE_TIMEOUT + complete::REQUEST_TIMEOUT,
@@ -161,14 +164,19 @@ fn prepare_request(store: &Store, body: &[u8]) -> Result<(complete::Route, Vec<u
     Ok((route, bytes))
 }
 
-async fn probe(store: Arc<Store>, body: Bytes) -> Result<String, Error> {
-    let (route, bytes) = tokio::task::spawn_blocking(move || prepare_request(&store, &body))
-        .await
-        .map_err(|_| Error::Store)??;
-    let image = complete::prepare_image(bytes).await.ok_or(Error::Invalid(
-        "image_base64",
-        "图片格式不支持、已损坏或尺寸过大，请换一张图片",
-    ))?;
+async fn probe(permit: ResourcePermit, store: Arc<Store>, body: Bytes) -> Result<String, Error> {
+    // This single admitted worker parses and decodes; cancellation cannot drop
+    // the upload permit before its image buffers and CPU work are released.
+    let (route, image, _permit) = crate::notify::media::run_admitted(move || {
+        let (route, bytes) = prepare_request(&store, &body)?;
+        let image = llm::picture::prepare(&bytes).ok_or(Error::Invalid(
+            "image_base64",
+            "图片格式不支持、已损坏或尺寸过大，请换一张图片",
+        ))?;
+        Ok((route, image, permit))
+    })
+    .await
+    .ok_or(Error::Store)??;
     let description = complete::describe_image(&complete::client(), &route, image)
         .await
         .map_err(Error::Model)?;
@@ -179,10 +187,15 @@ async fn probe(store: Arc<Store>, body: Bytes) -> Result<String, Error> {
     Ok(description)
 }
 
-async fn respond(store: Arc<Store>, body: Bytes, timeout: Duration) -> Response {
+async fn respond(
+    permit: ResourcePermit,
+    store: Arc<Store>,
+    body: Bytes,
+    timeout: Duration,
+) -> Response {
     let started = Instant::now();
     // Queueing, decoding and the one image request all consume this deadline.
-    match tokio::time::timeout(timeout, probe(store, body)).await {
+    match tokio::time::timeout(timeout, probe(permit, store, body)).await {
         Ok(Ok(description)) => reply(
             StatusCode::OK,
             Some(json!({
@@ -331,7 +344,8 @@ mod tests {
             )
             .unwrap();
             let auth = AuthState::open(Arc::clone(&store.1), password.map(str::to_string)).unwrap();
-            let app = crate::webui::server::build_app(crate::AppState::new(), auth);
+            let app = crate::webui::server::build_app(crate::AppState::new(), auth)
+                .layer(Extension(Arc::new(tokio::sync::Semaphore::new(1))));
             Self { store, app }
         }
 
@@ -564,7 +578,10 @@ mod tests {
         )
         .await;
         let panel = Panel::new(&relay, None);
+        let permit = ResourcePermit::admit(Arc::new(tokio::sync::Semaphore::new(1)))
+            .unwrap_or_else(|_| panic!("free resource slot"));
         let reply = respond(
+            permit,
             Arc::clone(&panel.store.1),
             Bytes::from(payload().to_string()),
             Duration::from_millis(100),

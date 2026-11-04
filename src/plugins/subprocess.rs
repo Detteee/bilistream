@@ -117,11 +117,15 @@ pub(crate) async fn command_output_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn()?;
-    if let (Some(path), Some(pid)) = (pid_file, child.id()) {
+    // wait() may reap the root before a descendant closes its inherited pipe.
+    // Keep the process-group identity for timeout/output-limit cleanup.
+    let pid = child.id();
+    if let (Some(path), Some(pid)) = (pid_file, pid) {
         if let Err(error) = crate::storage::paths::write_private(path, pid.to_string().as_bytes()) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_and_reap(&mut child, Some(pid)).await;
             return Err(error);
         }
     }
@@ -151,14 +155,82 @@ pub(crate) async fn command_output_cancellable(
         Err(error) => error,
     };
     // The supervisor owns this child until reap, including caller cancellation.
+    kill_and_reap(&mut child, pid).await;
+    Err(error)
+}
+
+async fn kill_and_reap(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        #[cfg(unix)]
+        // Each one-shot child was spawned as its own process-group leader.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            // Match the ingest supervisor's tree cleanup, before killing the
+            // root so taskkill can still discover installer descendants. If
+            // the root has already exited Windows cannot reconstruct its tree.
+            let mut command = tokio::process::Command::new("taskkill");
+            configure_tokio_no_window(&mut command);
+            command
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if let Ok(mut terminator) = command.spawn() {
+                if tokio::time::timeout(Duration::from_secs(5), terminator.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = terminator.kill().await;
+                    let _ = terminator.wait().await;
+                }
+            }
+        }
+    }
     let _ = child.kill().await;
     let _ = child.wait().await;
-    Err(error)
 }
 
 #[cfg(test)]
 mod process_tests {
     use super::*;
+
+    #[cfg(unix)]
+    struct Marker(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Marker {
+        fn new() -> Self {
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            Self(std::env::temp_dir().join(format!(
+                "bilistream-process-{:x}.pid",
+                u64::from_le_bytes(nonce)
+            )))
+        }
+        async fn pid(&self) -> i32 {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&self.0) {
+                        if let Ok(pid) = pid.parse() {
+                            break pid;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     fn fixture(mode: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -194,7 +266,25 @@ mod process_tests {
                     }
                 }
             }
-            Ok("sleep") => std::thread::sleep(Duration::from_secs(30)),
+            Ok("sleep") => {
+                if let Ok(path) = std::env::var("BILISTREAM_PROCESS_PID") {
+                    std::fs::write(path, std::process::id().to_string()).unwrap();
+                }
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Ok("orphan-pipe") => {
+                // The descendant inherits stdout/stderr and the supervisor's
+                // process group. Its direct parent exits before the deadline.
+                // Waiting here would remove the exact parent-exit condition
+                // this isolated fixture is meant to exercise.
+                #[allow(clippy::zombie_processes)]
+                let _child = fixture("sleep").spawn().unwrap();
+            }
+            Ok("image") => {
+                std::io::stdout()
+                    .write_all(b"\xff\xd8synthetic-frame\xff\xd9")
+                    .unwrap();
+            }
             _ => {}
         }
     }
@@ -228,5 +318,62 @@ mod process_tests {
                 .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_waiter_reaps_its_child() {
+        let marker = Marker::new();
+        let mut command = fixture("sleep");
+        command.env("BILISTREAM_PROCESS_PID", &marker.0);
+        let task = tokio::spawn(command_output_with_timeout(
+            command,
+            Duration::from_secs(10),
+            "cancel fixture",
+        ));
+        let pid = marker.pid().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn timeout_kills_pipe_holding_descendant_after_parent_exits() {
+        let marker = Marker::new();
+        let mut command = fixture("orphan-pipe");
+        command.env("BILISTREAM_PROCESS_PID", &marker.0);
+        let task = tokio::spawn(command_output_with_timeout(
+            command,
+            Duration::from_secs(1),
+            "orphan fixture",
+        ));
+        let pid = marker.pid().await;
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Ok(stat)
+                        if stat
+                            .rsplit_once(')')
+                            .is_some_and(|(_, tail)| tail.starts_with(" Z ")) =>
+                    {
+                        break
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("descendant remained live after the parent had already exited");
     }
 }

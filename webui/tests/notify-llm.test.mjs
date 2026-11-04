@@ -990,8 +990,8 @@ test('页面骨架与接线：提供商区块、保存入口、名册助手列',
   assert.match(html, /还没有长期记忆/);
   assert.equal(html.includes('id="notify-llm-relays"'), false);
 
-  const main = await readFile(new URL('../src/js/main.js', import.meta.url), 'utf8');
-  assert.match(main, /initNotifyLlm\(loadNotifySettings\)/);
+  const panel = await readFile(new URL('../src/js/notify-panel.js', import.meta.url), 'utf8');
+  assert.match(panel, /initNotifyLlm\(loadNotifySettings\)/, 'the lazy panel wires the LLM reload callback');
 
   const notify = await readFile(new URL('../src/js/notify.js', import.meta.url), 'utf8');
   assert.match(notify, /notify-assistant-option/);

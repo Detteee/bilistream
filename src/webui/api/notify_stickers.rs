@@ -1,5 +1,6 @@
 //! Authenticated pack management; image/archive work is kept off Tokio workers.
 use super::notify::{forbidden_origin, mutation_allowed, reply};
+use super::notify_resources::ResourcePermit;
 use crate::{
     notify::stickers::{self, understand, Error, Library, Rules, Source},
     storage::Store,
@@ -469,6 +470,7 @@ pub(crate) async fn install(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
+    permit: ResourcePermit,
     Json(body): Json<InstallBody>,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
@@ -493,27 +495,60 @@ pub(crate) async fn install(
         Ok(bytes) => bytes,
         Err(error) => return error_reply(error),
     };
-    blocking(move |store| {
-        let pack = stickers::import_archive(store, &bytes, Some(&source), expected.as_deref())?;
-        Ok(json!({"installed":pack.manifest.id,"gallery":view(store)}))
-    })
+    import_ready(
+        permit,
+        auth,
+        generation,
+        headers,
+        bytes.into(),
+        Some(source),
+        expected,
+    )
     .await
 }
 pub(crate) async fn import(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
+    permit: ResourcePermit,
     body: axum::body::Bytes,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
     }
-    blocking(move |store| {
-        let pack = stickers::import_archive(store, &body, None, None)?;
-        Ok(json!({"installed":pack.manifest.id,"gallery":view(store)}))
+    import_ready(permit, auth, generation, headers, body, None, None).await
+}
+
+async fn import_ready(
+    permit: ResourcePermit,
+    auth: Arc<AuthState>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+    source: Option<Source>,
+    expected: Option<String>,
+) -> Response {
+    // The HTTP permit bounds retained uploads while the shared image worker is
+    // busy. Both admissions survive cancellation until decoding/publication ends.
+    crate::notify::media::run_admitted(move || {
+        let _permit = permit;
+        if !mutation_allowed(&auth, &headers, generation) {
+            return forbidden_origin();
+        }
+        let store = auth.runtime().membership.store();
+        match stickers::import_archive(store, &bytes, source.as_ref(), expected.as_deref()) {
+            Ok(pack) => reply(
+                StatusCode::OK,
+                Some(json!({"installed":pack.manifest.id,"gallery":view(store)})),
+                "",
+            ),
+            Err(error) => error_reply(error),
+        }
     })
     .await
+    .unwrap_or_else(|| reply(StatusCode::INTERNAL_SERVER_ERROR, None, "图库操作未完成"))
 }
+
 pub(crate) async fn export(Path(id): Path<String>) -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,

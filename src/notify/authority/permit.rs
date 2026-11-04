@@ -20,34 +20,31 @@ pub(crate) struct Identity {
 }
 
 impl Identity {
-    pub(crate) fn read(store: &Store) -> Option<Self> {
-        let snapshot = store::load_settings(store).ok()?;
-        Self::of(store, &snapshot)
+    pub(crate) fn read(settings: &store::SettingsReader) -> Option<Self> {
+        let snapshot = settings.load().ok()?;
+        Some(Self::of(&snapshot))
     }
 
-    fn of(store: &Store, snapshot: &store::SettingsSnapshot) -> Option<Self> {
+    fn of(snapshot: &store::SettingsSnapshot) -> Self {
         let meta = &snapshot.bot_profile;
-        Some(Self {
+        Self {
             send_revision: meta.as_ref().map_or(0, |meta| meta.send_revision),
             generation: snapshot.credentials.generation,
             binding: bot_profile::Stamp {
                 revision: snapshot.openid.revision,
                 writer: snapshot.openid.writer.clone(),
             },
-            config: store.revision("config.json").ok()?,
-            membership: store
-                .revision(crate::cluster::membership::MANIFEST_RECORD)
-                .ok()?,
-            local_membership: store
-                .revision(crate::cluster::membership::LOCAL_RECORD)
-                .ok()?,
-        })
+            config: snapshot.stamp[9],
+            membership: snapshot.stamp[10],
+            local_membership: snapshot.stamp[11],
+        }
     }
 }
 
 struct Held {
     valid: AtomicBool,
     store: Arc<Store>,
+    settings: Arc<store::SettingsReader>,
     identity: Identity,
     config: Option<Arc<crate::config::Config>>,
     evidence: Mutex<Evidence>,
@@ -83,6 +80,7 @@ impl Eq for Permit {}
 impl Permit {
     pub(crate) fn new(
         store: Arc<Store>,
+        settings: Arc<store::SettingsReader>,
         identity: Identity,
         config: Option<Arc<crate::config::Config>>,
         evidence: Evidence,
@@ -91,6 +89,7 @@ impl Permit {
             held: Arc::new(Held {
                 valid: AtomicBool::new(true),
                 store,
+                settings,
                 identity,
                 config,
                 evidence: Mutex::new(evidence),
@@ -145,12 +144,10 @@ impl Permit {
         {
             return false;
         }
-        let Ok(snapshot) = store::load_settings(&held.store) else {
+        let Ok(snapshot) = held.settings.load() else {
             return false;
         };
-        let Some(current) = Identity::of(&held.store, &snapshot) else {
-            return false;
-        };
+        let current = Identity::of(&snapshot);
         if current.config != held.identity.config
             || current.membership != held.identity.membership
             || current.local_membership != held.identity.local_membership
@@ -196,11 +193,11 @@ impl Permit {
                 }) == super::Authority::Fallback;
         }
         let mut profile = evidence.profile.clone();
-        if let Some(meta) = snapshot.bot_profile {
+        if let Some(meta) = &snapshot.bot_profile {
             // Content-only publication may advance the profile while this
             // reply remains valid under the unchanged send revision.
             profile.revision = meta.stamp.revision;
-            profile.writer = meta.stamp.writer;
+            profile.writer = meta.stamp.writer.clone();
             profile.profile_current = meta.schema == crate::notify::bot_profile::SCHEMA
                 && meta.credentials_generation == current.generation
                 && meta.binding == current.binding

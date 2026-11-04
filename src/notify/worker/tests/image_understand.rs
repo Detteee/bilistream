@@ -311,7 +311,16 @@ async fn invalid_facts_never_cache_or_capture_but_text_still_replies() {
         assert_eq!(wait_messages(&mock, 1).await.len(), 1);
         wait_idle(&worker).await;
         assert!(stickers::library(&store).unwrap().pending.is_empty());
-        assert!(writer.requests()[0].1.to_string().contains("没有能看的图"));
+        let requests = writer.requests();
+        let messages = requests[0].1["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.last().unwrap()["content"],
+            "（本条消息没有文字；成员 @ 了你。）"
+        );
+        assert!(messages[messages.len() - 2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("结合当前可见的对话和引用"));
         worker.handle_gateway_event(with_image(at("", "valid-two", now + 5), &eyes)).await;
         assert_eq!(wait_messages(&mock, 2).await.len(), 2);
         wait_idle(&worker).await;

@@ -1,6 +1,153 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+fn selective_snapshot_observes_one_generation_and_skips_unchanged_bodies() {
+    let dir = Directory::new();
+    let store = dir.open().unwrap();
+    let names = ["a", "b", "missing"];
+    let first = store.read_many_if_changed(&names, None).unwrap().unwrap();
+    assert_eq!(first.revisions, [None; 3]);
+    assert!(first.documents.is_empty());
+    store.write("unrelated", json!("ignored")).unwrap();
+    assert!(store
+        .read_many_if_changed(&names, Some(&first.revisions))
+        .unwrap()
+        .is_none());
+    let writer = Arc::clone(&store);
+    let writes = std::thread::spawn(move || {
+        for value in 1..=100 {
+            writer
+                .transaction(move |tx| {
+                    tx.write("a", json!(value))?;
+                    tx.write("b", json!(value))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+    });
+    let mut previous = first.revisions;
+    while !writes.is_finished() {
+        if let Some(snapshot) = store.read_many_if_changed(&names, Some(&previous)).unwrap() {
+            assert_eq!(snapshot.documents["a"].value, snapshot.documents["b"].value);
+            assert_eq!(
+                snapshot.revisions[0],
+                Some(snapshot.documents["a"].revision)
+            );
+            assert_eq!(
+                snapshot.revisions[1],
+                Some(snapshot.documents["b"].revision)
+            );
+            assert_eq!(snapshot.revisions[2], None);
+            previous = snapshot.revisions;
+        }
+        std::thread::yield_now();
+    }
+    writes.join().unwrap();
+    let final_state = store.read_many_if_changed(&names, None).unwrap().unwrap();
+    assert_eq!(final_state.documents["a"].value, json!(100));
+    assert_eq!(final_state.documents["b"].value, json!(100));
+    assert!(store
+        .read_many_if_changed(&names, Some(&final_state.revisions))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn cached_readers_progress_during_commit_and_ack_observes_complete_publication() {
+    let dir = Directory::new();
+    let store = dir.open().unwrap();
+    store
+        .transaction(|tx| {
+            tx.write("a", json!("old"))?;
+            tx.write("b", json!("old"))?;
+            Ok(())
+        })
+        .unwrap();
+    let old_revision = store.revision("a").unwrap();
+    let (committing, commit_started) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let writer = Arc::clone(&store);
+    let write = std::thread::spawn(move || {
+        writer.transaction(move |tx| {
+            tx.write("a", json!("new"))?;
+            tx.write("b", json!("new"))?;
+            tx.sql
+                .commit_hook(Some(move || {
+                    committing.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                    false
+                }))
+                .map_err(sql_error)?;
+            Ok(())
+        })?;
+        // The reply cannot precede publishing every changed record.
+        writer.read_many(&["a", "b"])
+    });
+    commit_started.recv_timeout(Duration::from_secs(5)).unwrap();
+    let reader = Arc::clone(&store);
+    let (read_done, read_result) = mpsc::sync_channel(1);
+    let read = std::thread::spawn(move || {
+        read_done
+            .send((reader.revision("a"), reader.read_many(&["a", "b"])))
+            .unwrap();
+    });
+    let observed = read_result.recv_timeout(Duration::from_secs(1));
+    // Always unblock the writer before asserting, including the regression
+    // where it still holds cache.write across the commit hook.
+    release.send(()).unwrap();
+    let committed = write.join().unwrap().unwrap();
+    read.join().unwrap();
+    let (revision, old) = observed.expect("cached reads waited for SQLite COMMIT");
+    let old = old.unwrap();
+    assert_eq!(revision.unwrap(), old_revision);
+    assert_eq!(old["a"].value, json!("old"));
+    assert_eq!(old["b"].value, json!("old"));
+    assert_eq!(committed["a"].value, json!("new"));
+    assert_eq!(committed["b"].value, json!("new"));
+    drop(store);
+    let reopened = dir.open().unwrap();
+    assert_eq!(reopened.read("a").unwrap().unwrap().value, json!("new"));
+    assert_eq!(reopened.read("b").unwrap().unwrap().value, json!("new"));
+}
+
+#[test]
+fn commit_failure_keeps_old_cache_and_success_recovers_publication_poison() {
+    let dir = Directory::new();
+    let store = dir.open().unwrap();
+    let revision = store.write("a", json!("old")).unwrap();
+    let rejected = store.transaction(|tx| {
+        tx.write("a", json!("uncommitted"))?;
+        tx.sql.commit_hook(Some(|| true)).map_err(sql_error)?;
+        Ok(())
+    });
+    assert!(rejected.is_err());
+    assert_eq!(store.revision("a").unwrap(), Some(revision));
+    assert_eq!(store.read("a").unwrap().unwrap().value, json!("old"));
+    let cache = Arc::clone(&store.cache);
+    assert!(std::thread::spawn(move || {
+        let _held = cache.write().unwrap();
+        panic!("synthetic cache publication poison");
+    })
+    .join()
+    .is_err());
+    assert!(store.cache.is_poisoned());
+    store
+        .transaction(|tx| {
+            tx.sql
+                .commit_hook(None::<fn() -> bool>)
+                .map_err(sql_error)?;
+            tx.write("a", json!("published"))?;
+            tx.write("b", json!("published"))?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.cache.is_poisoned());
+    let published = store.read_many(&["a", "b"]).unwrap();
+    assert_eq!(published["a"].value, json!("published"));
+    assert_eq!(published["b"].value, json!("published"));
+}
+
 fn schema_version(store: &Store) -> u32 {
     Connection::open(store.data_dir().join("bilistream.db"))
         .unwrap()

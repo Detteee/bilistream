@@ -1235,65 +1235,76 @@ pub fn run_danmaku() {
 
     set_danmaku_stop_signal(false);
 
-    let running_guard = DanmakuRunningGuard;
-    let spawned = std::thread::Builder::new()
-        .name("bilistream-danmaku".to_string())
-        .spawn(move || {
-            let _running_guard = running_guard;
-            let rt = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
+    if let Err(error) = spawn_danmaku_thread(|| async {
+        tracing::info!("启动弹幕客户端");
+        until_danmaku_stopped(async {
+            let cfg = match load_config().await {
+                Ok(cfg) => cfg,
                 Err(e) => {
-                    tracing::error!("创建弹幕客户端运行时失败：{}", e);
+                    tracing::error!("加载弹幕客户端配置失败：{}", e);
                     return;
                 }
             };
-            rt.block_on(async {
-                tracing::info!("启动弹幕客户端");
-                until_danmaku_stopped(async {
-                    let cfg = match load_config().await {
-                        Ok(cfg) => cfg,
-                        Err(e) => {
-                            tracing::error!("加载弹幕客户端配置失败：{}", e);
-                            return;
-                        }
-                    };
-                    let room_id = cfg.bililive.room;
+            let room_id = cfg.bililive.room;
 
-                    // Create danmaku client config
-                    let danmaku_config = crate::plugins::danmaku_client::DanmakuConfig {
-                        room_id: room_id as u64,
-                        sessdata: cfg.bililive.credentials.sessdata.clone(),
-                        bili_jct: cfg.bililive.credentials.bili_jct.clone(),
-                        dede_user_id: cfg.bililive.credentials.dede_user_id.clone(),
-                        dede_user_id_ckmd5: cfg.bililive.credentials.dede_user_id_ckmd5.clone(),
-                        buvid3: cfg.bililive.credentials.buvid3.clone(),
-                    };
+            // Create danmaku client config
+            let danmaku_config = crate::plugins::danmaku_client::DanmakuConfig {
+                room_id: room_id as u64,
+                sessdata: cfg.bililive.credentials.sessdata.clone(),
+                bili_jct: cfg.bililive.credentials.bili_jct.clone(),
+                dede_user_id: cfg.bililive.credentials.dede_user_id.clone(),
+                dede_user_id_ckmd5: cfg.bililive.credentials.dede_user_id_ckmd5.clone(),
+                buvid3: cfg.bililive.credentials.buvid3.clone(),
+            };
 
-                    // Wrap config in Arc for sharing across tasks
-                    let cfg_arc = Arc::new(cfg);
-                    // Use the global DANMAKU_COMMANDS_ENABLED Arc
-                    let enable_commands = DANMAKU_COMMANDS_ENABLED.clone();
+            // Wrap config in Arc for sharing across tasks
+            let cfg_arc = Arc::new(cfg);
+            // Use the global DANMAKU_COMMANDS_ENABLED Arc
+            let enable_commands = DANMAKU_COMMANDS_ENABLED.clone();
 
-                    // Run danmaku client - it will keep running
-                    if let Err(e) = crate::plugins::danmaku_client::run_native_danmaku_client(
-                        danmaku_config,
-                        cfg_arc,
-                        enable_commands,
-                    )
-                    .await
-                    {
-                        tracing::error!("弹幕客户端错误：{}", e);
-                    }
-                })
-                .await;
-            });
-            // A cancelled DNS lookup can leave a blocking resolver task behind.
-            // It must not hold up stopping this client or starting its replacement.
-            rt.shutdown_timeout(Duration::from_secs(1));
-        });
-    if let Err(error) = spawned {
+            // Run danmaku client - it will keep running
+            if let Err(e) = crate::plugins::danmaku_client::run_native_danmaku_client(
+                danmaku_config,
+                cfg_arc,
+                enable_commands,
+            )
+            .await
+            {
+                tracing::error!("弹幕客户端错误：{}", e);
+            }
+        })
+        .await;
+    }) {
         tracing::error!("创建弹幕客户端线程失败：{}", error);
     }
+}
+
+/// Own one reactor thread for the socket, timers and spawned command tasks.
+/// Construct the future on that thread so it need not be Send.
+fn spawn_danmaku_thread<F, Fut>(operation: F) -> io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    let running_guard = DanmakuRunningGuard;
+    std::thread::Builder::new()
+        .name("bilistream-danmaku".to_string())
+        .spawn(move || {
+            let _running_guard = running_guard;
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    tracing::error!("创建弹幕客户端运行时失败：{}", error);
+                    return;
+                }
+            };
+            rt.block_on(operation());
+            // A cancelled DNS lookup must not hold up a replacement client.
+            rt.shutdown_timeout(Duration::from_secs(1));
+        })
 }
 
 /// Enable or disable danmaku command processing.
@@ -1949,6 +1960,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_cancels_inflight_setup_and_leaves_the_signal_set() {
+        let _serial = warning_test_support::SERIAL.lock().await;
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -1985,6 +1997,120 @@ mod tests {
 
         set_danmaku_stop_signal(false);
         assert_eq!(until_danmaku_stopped(async { 42 }).await, Some(42));
+    }
+
+    #[tokio::test]
+    async fn owned_runtime_drives_socket_and_timer_tasks_and_stops_repeatedly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _serial = warning_test_support::SERIAL.lock().await;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_danmaku_running(false);
+                set_danmaku_stop_signal(false);
+            }
+        }
+        let _reset = Reset;
+        for _ in 0..3 {
+            set_danmaku_running(true);
+            set_danmaku_stop_signal(false);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let thread = spawn_danmaku_thread(move || async move {
+                let owner = std::thread::current().id();
+                until_danmaku_stopped(async move {
+                    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let task_thread = tokio::spawn(async move {
+                        let mut heartbeat = tokio::time::interval(Duration::from_millis(1));
+                        for _ in 0..3 {
+                            heartbeat.tick().await;
+                            socket.write_all(b"h").await.unwrap();
+                        }
+                        std::thread::current().id()
+                    })
+                    .await
+                    .unwrap();
+                    started.send((owner, task_thread)).unwrap();
+                    std::future::pending::<()>().await;
+                })
+                .await;
+            })
+            .unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut beats = [0; 3];
+            tokio::time::timeout(Duration::from_secs(1), socket.read_exact(&mut beats))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&beats, b"hhh");
+            let (owner, task) = ready.await.unwrap();
+            assert_eq!(
+                owner, task,
+                "spawned tasks must use the owned reactor, not a worker pool"
+            );
+            tokio::time::timeout(Duration::from_secs(1), stop_danmaku())
+                .await
+                .unwrap();
+            thread.join().unwrap();
+            assert!(!is_danmaku_running());
+            assert!(should_stop_danmaku());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "isolated thread/RSS measurement; run with --exact --ignored --nocapture"]
+    fn danmaku_runtime_resource_probe() {
+        fn sample() -> (usize, usize, usize) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let field = |name: &str| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with(name))
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            (field("Threads:"), field("VmRSS:"), field("VmSize:"))
+        }
+        let baseline = std::env::var_os("BILISTREAM_DANMAKU_BASELINE").is_some();
+        let before = sample();
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            let (started, ready) = std::sync::mpsc::channel();
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let operation = move || async move {
+                tokio::spawn(async {}).await.unwrap();
+                started.send(()).unwrap();
+                let _ = stopped.await;
+            };
+            let thread = if baseline {
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    runtime.block_on(operation());
+                    runtime.shutdown_timeout(Duration::from_secs(1));
+                })
+            } else {
+                spawn_danmaku_thread(operation).unwrap()
+            };
+            ready.recv_timeout(Duration::from_secs(1)).unwrap();
+            active.push(sample());
+            stop.send(()).unwrap();
+            thread.join().unwrap();
+            assert_eq!(
+                sample().0,
+                before.0,
+                "all scheduler/owner threads must stop"
+            );
+        }
+        eprintln!("danmaku baseline={baseline} (threads, RSS KiB, virtual KiB) before={before:?} active={active:?} after={:?}", sample());
+        if !baseline {
+            assert!(active.iter().all(|value| value.0 == before.0 + 1));
+        }
     }
 
     fn config_with_public_url(url: &str) -> Config {

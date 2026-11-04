@@ -1,8 +1,4 @@
 use crate::logging::{exit_status, safe_diagnostic, safe_text};
-use reqwest_middleware::ClientBuilder;
-use reqwest_middleware::ClientWithMiddleware;
-use reqwest_retry::policies::ExponentialBackoff;
-use reqwest_retry::RetryTransientMiddleware;
 use serde_json::json;
 use std::error::Error;
 use std::future::Future;
@@ -38,34 +34,17 @@ pub(crate) fn channel_id_from_url(link: &str) -> Option<String> {
 
 pub struct Twitch {
     pub channel_id: String,
-    pub client: ClientWithMiddleware,
     pub proxy_region: String,
     pub proxy: Option<String>,
 }
 
 impl Twitch {
-    pub fn new(
-        channel_id: &str,
-        proxy_region: String,
-        proxy: Option<String>,
-    ) -> Result<Self, reqwest::Error> {
-        // 设置最大重试次数为5次
-        let retry_policy = ExponentialBackoff::builder().build_with_max_retries(5);
-        let raw_client = reqwest::Client::builder()
-            .cookie_store(true)
-            // 设置超时时间为30秒
-            .timeout(Duration::new(30, 0))
-            .build()?;
-        let client = ClientBuilder::new(raw_client.clone())
-            .with(RetryTransientMiddleware::new_with_policy(retry_policy))
-            .build();
-
-        Ok(Twitch {
-            channel_id: channel_id.to_string(),
-            client,
+    pub fn new(channel_id: &str, proxy_region: String, proxy: Option<String>) -> Self {
+        Twitch {
+            channel_id: channel_id.trim().to_ascii_lowercase(),
             proxy_region,
             proxy,
-        })
+        }
     }
 
     pub async fn get_status(&self) -> Result<SourceStatus, Box<dyn Error>> {
@@ -79,32 +58,43 @@ impl Twitch {
     }
 
     async fn get_status_mode(&self, strict: bool) -> Result<SourceStatus, Box<dyn Error>> {
+        let observed = self.observe_status_mode(strict).await?;
+        self.resolve_status(observed).await
+    }
+
+    /// A monitor observation never starts streamlink. Missing GraphQL data is
+    /// an error, so it cannot release a warning hold as an offline observation.
+    pub(crate) async fn observe_status(&self) -> Result<SourceStatus, Box<dyn Error>> {
+        self.observe_status_mode(true).await
+    }
+
+    async fn observe_status_mode(&self, strict: bool) -> Result<SourceStatus, Box<dyn Error>> {
         let (is_live, game_name, title, stream_id) =
             get_twitch_status_mode(&self.channel_id, strict).await?;
-        if is_live {
+        Ok(SourceStatus {
+            is_live,
+            topic: is_live.then(|| game_name.unwrap_or_default()),
+            title: is_live.then(|| title.unwrap_or_default()),
+            m3u8_url: None,
+            start_time: None,
+            video_id: stream_id,
+        })
+    }
+
+    /// Resolve only an eligible live observation; keep its stream identity
+    /// paired with the URL instead of repeating the metadata request.
+    pub(crate) async fn resolve_status(
+        &self,
+        mut status: SourceStatus,
+    ) -> Result<SourceStatus, Box<dyn Error>> {
+        if status.is_live {
             let cfg = crate::config::load_config().await?;
-            let quality = cfg.twitch.quality.clone();
-            let m3u8_url = self
-                .get_streamlink_url(Some(&quality), &cfg.cluster.node_id)
-                .await?;
-            Ok(SourceStatus {
-                is_live,
-                topic: Some(game_name.unwrap_or_default()),
-                title: Some(title.unwrap_or_default()),
-                m3u8_url: Some(m3u8_url),
-                start_time: None,
-                video_id: stream_id,
-            })
-        } else {
-            Ok(SourceStatus {
-                is_live,
-                topic: None,
-                title: None,
-                m3u8_url: None,
-                start_time: None,
-                video_id: stream_id,
-            })
+            status.m3u8_url = Some(
+                self.get_streamlink_url(Some(&cfg.twitch.quality), &cfg.cluster.node_id)
+                    .await?,
+            );
         }
+        Ok(status)
     }
     async fn get_streamlink_url(
         &self,

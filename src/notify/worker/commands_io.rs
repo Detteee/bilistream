@@ -186,13 +186,10 @@ impl Worker {
     pub async fn handle_gateway_event(&mut self, event: GatewayEvent) {
         let now = now_secs();
         let connection = self.gateway_tx.clone();
-        match store::load_settings(&self.store) {
-            Ok(snapshot) => self.apply_settings_snapshot(snapshot),
-            Err(error) => {
-                self.binder.cancel();
-                tracing::warn!("QQ 网关事件暂未处理：通知设置读取失败 ({:?})", error.kind());
-                return;
-            }
+        if let Err(error) = self.refresh_settings() {
+            self.binder.cancel();
+            tracing::warn!("QQ 网关事件暂未处理：通知设置读取失败 ({:?})", error.kind());
+            return;
         }
         if !connection.same_channel(&self.gateway_tx) {
             // This event was received just before a credential save/reload;

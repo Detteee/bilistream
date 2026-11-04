@@ -383,6 +383,16 @@ pub(crate) fn quoted_turn(quote: &room::Quoted, user: &str) -> String {
     format!("{head}\n{user}")
 }
 
+/// Platform metadata for a current message without text. This is only a wire
+/// placeholder: history and picture-only rules still read the original body.
+pub(crate) fn empty_turn(scene: Scene, trigger: super::Trigger) -> &'static str {
+    if scene == Scene::Group && trigger == super::Trigger::Mention {
+        "（本条消息没有文字；成员 @ 了你。）"
+    } else {
+        "（本条消息没有文字。）"
+    }
+}
+
 /// The card plus the rules a go-live caption needs.
 ///
 /// Deliberately not [`head`]: that overlay is written for answering a group,
@@ -556,13 +566,12 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> (String, Vec<Section>) {
              只根据描述理解这条消息，别补编没有提到的画面；自然接话，不必复述画面。",
         );
     } else if user.trim().is_empty() {
-        // Some stickers arrive as an empty body with no attachment at all.
-        // Left alone the model sees a blank turn and answers with a blank.
+        // Missing text alone says nothing about attachments or a specific topic.
         out.line(
             "turn",
             "【本轮】",
-            "对方这条没有文字，也没有能看的图，多半是个表情或平台没转过来的附件。\
-             随口接一句，或者问一句「发的啥」；必须说一句，别留空，也别让对方再说一遍。",
+            "对方这条没有文字。结合当前可见的对话和引用自然回应；\
+             指向不清时问一个具体的短问题，不要猜附件或编出话题；别留空，也别要求重发已说过的内容。",
         );
     } else if emoji_only(user) {
         // A face-only message arrives as `[表情]` / `[表情:名字]`. The model
@@ -2027,6 +2036,40 @@ mod tests {
         let blank = systems(&assemble("", &[], "", &empty())).join("\n");
         assert!(blank.contains("没有文字"), "{blank}");
         assert!(blank.contains("别留空"), "{blank}");
+        assert!(!blank.contains("多半是个表情"), "{blank}");
+        assert!(!blank.contains("平台没转过来的附件"), "{blank}");
+        assert!(blank.contains("结合当前可见的对话和引用"), "{blank}");
+    }
+
+    #[test]
+    fn empty_turn_metadata_keeps_scene_truth_and_image_reference_rules() {
+        use super::super::Trigger;
+        assert_eq!(
+            empty_turn(Scene::Group, Trigger::Mention),
+            "（本条消息没有文字；成员 @ 了你。）"
+        );
+        for (scene, trigger) in [
+            (Scene::Direct, Trigger::Mention),
+            (Scene::Group, Trigger::ReplyToBot),
+            (Scene::Group, Trigger::Continue),
+        ] {
+            assert_eq!(empty_turn(scene, trigger), "（本条消息没有文字。）");
+        }
+        let image = Context {
+            picture: Some(Picture::Still),
+            ..empty()
+        };
+        let reference = reference_block(&image, "").0;
+        assert!(reference.contains("只发了这张图"), "{reference}");
+        assert!(!reference.contains("指向不清时"), "{reference}");
+        let description = Context {
+            image_description: Some("画面里有一只猫"),
+            ..empty()
+        };
+        let reference = reference_block(&description, "").0;
+        assert!(reference.contains("画面里有一只猫"), "{reference}");
+        assert!(reference.contains("像素没有直接交给你"), "{reference}");
+        assert!(!reference.contains("指向不清时"), "{reference}");
     }
 
     #[test]

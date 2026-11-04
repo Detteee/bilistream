@@ -5,6 +5,7 @@ import { getJson, putJson, postJson, deleteJson, jsonRequest } from './api.js';
 import { createFontLibraryController } from './notify-font-library.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { isViewActive } from './state.js';
+import { createNotifyStatusRequest } from './notify-status-request.js';
 import { notifyLlmUpdate, notifyLlmStatus } from './notify-llm.js';
 import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
@@ -1088,28 +1089,31 @@ function setResult(text) {
 }
 
 export async function loadNotifySettings() {
-  if (!$('notify-settings')) return;
+  if (!$('notify-settings')) return false;
   const token = settingsReq.next();
-  const stToken = statusReq.next();
   loading = true;
   render();
   try {
-    const [config, st] = await Promise.all([
+    const [config] = await Promise.all([
       getJson('/api/notify'),
-      getJson('/api/notify/status').catch(() => null),
+      requestStatus(),
     ]);
     // L1: a newer load has started; this response is stale.
     if (!settingsReq.isCurrent(token)) return;
     applySettings(config.data, { force: !isDirty() });
     // 群助手区块共用这份 view；只有 applySettings 真的接受了它才转交。
-    if (settings === config.data) notifyLlmUpdate(config.data);
-    setStatus(st?.data, stToken);
+    if (settings === config.data) {
+      notifyLlmUpdate(config.data);
+      notifyLlmStatus(status);
+    }
     loadError = null;
+    return settings === config.data;
   } catch (error) {
     if (settingsReq.isCurrent(token)) loadError = error;
+    return false;
   } finally {
     if (settingsReq.isCurrent(token)) loading = false;
-    render();
+    if (notifyVisible()) render();
   }
 }
 
@@ -1146,12 +1150,16 @@ function applySettings(data, { force }) {
   }
 }
 
-export async function refreshNotifyStatus() {
-  if (!$('notify-settings') || !settings) return;
-  try {
+function notifyVisible() {
+  return isViewActive('notify') && !document.hidden && Boolean($('notify-settings'));
+}
+
+const requestStatus = createNotifyStatusRequest({
+  isActive: notifyVisible,
+  run: async () => {
     const stToken = statusReq.next();
     const st = await getJson('/api/notify/status');
-    if (!setStatus(st.data, stToken)) return;
+    if (!notifyVisible() || !setStatus(st.data, stToken)) return;
     updateUnbindProgress();
     const bindState = status?.bind?.state || 'idle';
     if (bindState === 'bound' && lastBindState === 'waiting') {
@@ -1162,14 +1170,19 @@ export async function refreshNotifyStatus() {
       if (settingsReq.isCurrent(token)) applySettings(config.data, { force: false });
     }
     lastBindState = bindState;
-  } catch (error) {
+    if (notifyVisible()) render();
+  },
+  onError: () => {
     // Keep the last status; the next poll retries. Review B1: still redraw
     // the budget line (and 主动推送) so they fall back to — once the status is 90 s old.
     renderStatus();
     renderLiveEvents();
-    return;
-  }
-  render();
+  },
+});
+
+export function refreshNotifyStatus() {
+  if (!settings && !loading) return Promise.resolve();
+  return requestStatus();
 }
 
 async function save() {
@@ -1468,9 +1481,11 @@ function wireWatchPicker(view) {
   });
 }
 
+let initialized = false;
 export function initNotifySettings() {
   const panel = $('notify-settings');
-  if (!panel) return;
+  if (!panel || initialized) return;
+  initialized = true;
   panel.addEventListener('input', event => {
     // 群助手区块有自己的草稿与保存路径，别让它的输入触发整页 render/dirty。
     if (event.target.closest('#notify-llm')) return;

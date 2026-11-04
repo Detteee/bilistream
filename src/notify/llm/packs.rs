@@ -4,6 +4,8 @@
 //! files land in the same FTS store as panel uploads. Bodies never appear in
 //! list/API/SSE responses; openids never appear either.
 
+mod archive;
+
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -161,6 +163,7 @@ pub enum Error {
     BadPath,
     Network(String),
     Conflict(String),
+    Capacity(&'static str),
 }
 
 impl std::fmt::Display for Error {
@@ -172,6 +175,7 @@ impl std::fmt::Display for Error {
             Self::BadPath => write!(f, "路径不合法"),
             Self::Network(msg) => write!(f, "{msg}"),
             Self::Conflict(msg) => write!(f, "{msg}"),
+            Self::Capacity(kind) => write!(f, "知识包超过容量上限（{kind}）"),
         }
     }
 }
@@ -185,6 +189,7 @@ impl Error {
             Self::BadPath => "packs_bad_path",
             Self::Network(_) => "packs_network",
             Self::Conflict(_) => "packs_conflict",
+            Self::Capacity(_) => "packs_capacity",
         }
     }
 }
@@ -192,6 +197,13 @@ impl Error {
 /// Scan `{data_dir}/knowledge-packs/*/manifest.json`. Bad manifests are skipped
 /// with a warn log event; they do not fail the whole list.
 pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
+    let _publication = match archive::read_guard(store) {
+        Ok(guard) => guard,
+        Err(error) => {
+            tracing::warn!(error = %error, "packs.recover");
+            return (Vec::new(), 1);
+        }
+    };
     let root = packs_root(store);
     let mut packs = Vec::new();
     let mut errors = 0usize;
@@ -226,9 +238,9 @@ pub fn list_packs(store: &Store) -> (Vec<PackSummary>, usize) {
 }
 
 fn load_manifest(dir: &Path, dir_name: &str) -> Result<PackManifest, Error> {
-    let raw = fs::read_to_string(dir.join(MANIFEST)).map_err(|e| Error::Io(e.to_string()))?;
+    let raw = archive::read_manifest_file(&dir.join(MANIFEST))?;
     let parsed: PackManifest =
-        serde_json::from_str(&raw).map_err(|e| Error::BadManifest(e.to_string()))?;
+        serde_json::from_slice(&raw).map_err(|e| Error::BadManifest(e.to_string()))?;
     Ok(parsed.normalize(dir_name))
 }
 
@@ -316,6 +328,7 @@ pub fn import_paths(
     paths: &[String],
     scope: Scope,
 ) -> Result<ImportResult, Error> {
+    let _publication = archive::read_guard(store)?;
     let pack_id = pack_id.trim();
     if pack_id.is_empty() || pack_id.contains('/') || pack_id.contains('\\') {
         return Err(Error::BadPath);
@@ -585,126 +598,11 @@ pub fn install_zip(
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<PackSummary, Error> {
-    if bytes.len() > MAX_PACK_ARCHIVE_BYTES {
-        return Err(Error::BadManifest("知识包 ZIP 超过 32 MiB".into()));
-    }
-    use std::io::{Cursor, Read};
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|_| Error::BadManifest("无法打开知识包 ZIP".into()))?;
-    if archive.is_empty() {
-        return Err(Error::BadManifest("知识包 ZIP 为空".into()));
-    }
-
-    // Find manifest.json (possibly under one top-level folder).
-    let mut manifest_idx = None;
-    let mut manifest_prefix = String::new();
-    for i in 0..archive.len() {
-        let file = archive.by_index(i).map_err(|e| Error::Io(e.to_string()))?;
-        let name = file.name().replace('\\', "/");
-        if name.ends_with('/') {
-            continue;
-        }
-        let trimmed = name.trim_start_matches('/');
-        if trimmed == MANIFEST {
-            manifest_idx = Some(i);
-            manifest_prefix.clear();
-            break;
-        }
-        if let Some((prefix, rest)) = trimmed.split_once('/') {
-            if rest == MANIFEST && !prefix.is_empty() && !prefix.contains("..") {
-                manifest_idx = Some(i);
-                manifest_prefix = format!("{prefix}/");
-                // Prefer shallowest; keep first.
-                break;
-            }
-        }
-    }
-    let Some(manifest_idx) = manifest_idx else {
-        return Err(Error::BadManifest("ZIP 内缺少 manifest.json".into()));
-    };
-    let manifest_bytes = {
-        let mut file = archive
-            .by_index(manifest_idx)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        buf
-    };
-    let parsed: PackManifest = serde_json::from_slice(&manifest_bytes)
-        .map_err(|e| Error::BadManifest(e.to_string()))?;
-    let desired = if !parsed.id.trim().is_empty() {
-        parsed.id.trim().to_string()
-    } else if !parsed.name.trim().is_empty() {
-        parsed.name.trim().to_string()
-    } else if !manifest_prefix.is_empty() {
-        manifest_prefix.trim_end_matches('/').to_string()
-    } else {
-        "pack".into()
-    };
-
-    let root = packs_root(store);
-    fs::create_dir_all(&root).map_err(|e| Error::Io(e.to_string()))?;
-    let dir_id = if overwrite {
-        let id = sanitize_pack_id(&desired)?;
-        let target = root.join(&id);
-        if target.exists() {
-            fs::remove_dir_all(&target).map_err(|e| Error::Io(e.to_string()))?;
-        }
-        id
-    } else {
-        unique_dir_id(&root, &desired)?
-    };
-    let target = root.join(&dir_id);
-    fs::create_dir_all(&target).map_err(|e| Error::Io(e.to_string()))?;
-
-    // Re-open archive after reading manifest (indices still valid on Cursor).
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|_| Error::BadManifest("无法打开知识包 ZIP".into()))?;
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(|e| Error::Io(e.to_string()))?;
-        let name = file.name().replace('\\', "/");
-        if name.ends_with('/') {
-            continue;
-        }
-        let trimmed = name.trim_start_matches('/');
-        let rel = if !manifest_prefix.is_empty() {
-            match trimmed.strip_prefix(&manifest_prefix) {
-                Some(rest) if !rest.is_empty() => rest,
-                _ => continue, // skip sibling trees
-            }
-        } else {
-            trimmed
-        };
-        let rel_path = safe_rel_path(rel)?;
-        let out = target.join(&rel_path);
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::Io(e.to_string()))?;
-        }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        if buf.len() > MAX_PACK_ARCHIVE_BYTES {
-            let _ = fs::remove_dir_all(&target);
-            return Err(Error::BadManifest("知识包内文件过大".into()));
-        }
-        fs::write(&out, &buf).map_err(|e| Error::Io(e.to_string()))?;
-    }
-
-    // Ensure manifest id matches directory for stable list/import.
-    let mut manifest = load_manifest(&target, &dir_id)?;
-    if manifest.id != dir_id {
-        manifest.id = dir_id.clone();
-        let encoded = serde_json::to_vec_pretty(&manifest)
-            .map_err(|e| Error::BadManifest(e.to_string()))?;
-        fs::write(target.join(MANIFEST), encoded).map_err(|e| Error::Io(e.to_string()))?;
-    }
-    tracing::info!(pack_id = %dir_id, overwrite, "packs.install_ok");
-    Ok(summary_from_manifest(&target, manifest))
+    archive::install(store, bytes, overwrite, archive::Limits::DEFAULT)
 }
 
-/// Download a HTTPS ZIP URL and install to disk only (no FTS).
-pub async fn install_url(store: &Store, url: &str, overwrite: bool) -> Result<PackSummary, Error> {
+/// Download a bounded HTTPS ZIP; callers install it on an admitted blocking worker.
+pub async fn download_archive(url: &str) -> Result<Vec<u8>, Error> {
     let parsed = reqwest::Url::parse(url).map_err(|_| Error::BadPath)?;
     if parsed.scheme() != "https"
         || !parsed.username().is_empty()
@@ -735,7 +633,7 @@ pub async fn install_url(store: &Store, url: &str, overwrite: bool) -> Result<Pa
     let bytes = crate::plugins::http::response_bytes_limited(response, MAX_PACK_ARCHIVE_BYTES)
         .await
         .map_err(|_| Error::Network("下载未完成或超过容量上限".into()))?;
-    install_zip(store, &bytes, overwrite)
+    Ok(bytes)
 }
 
 /// Public community index is **null** (Foreman lock). Honest empty meta.

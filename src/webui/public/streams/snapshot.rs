@@ -126,7 +126,7 @@ async fn rebuild_public_streams() -> bool {
     let banned = danmaku_banned_keywords();
     let mut public = build_public_streams(list.items.clone(), &channels, danmaku_enabled, &banned);
 
-    prepare_images(&mut public, &cfg).await;
+    prepare_images(&mut public, &cfg);
 
     store_snapshot(&public, list.holodex_ok_at, list.holodex_every);
     true
@@ -153,7 +153,7 @@ pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
     let banned = crate::plugins::banned_keywords::danmaku_banned_keywords();
     let mut streams =
         build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
-    super::images::hydrate_query_images(&mut streams, &cfg).await;
+    super::images::hydrate_query_images(&mut streams, &cfg);
     Ok(QueryStreams {
         streams,
         owner_is_restreaming: cluster.owner_is_restreaming(),
