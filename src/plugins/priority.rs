@@ -303,36 +303,34 @@ pub async fn resolve_playable_priority_channel(cfg: &Config) -> PriorityChannelL
     }
 
     if !cfg.priority_channel.twitch_channel_id.is_empty() {
-        match Twitch::new(
+        let client = Twitch::new(
             &cfg.priority_channel.twitch_channel_id,
             cfg.twitch.proxy_region.clone(),
             cfg.twitch.proxy.clone(),
-        ) {
-            Ok(client) => match client.get_status().await {
-                Ok(SourceStatus {
+        );
+        match client.get_status().await {
+            Ok(SourceStatus {
+                is_live,
+                topic,
+                title,
+                m3u8_url,
+                video_id: stream_id,
+                ..
+            }) => {
+                if let Some(liveness) = playable_liveness(
+                    PriorityChannelPlatform::Twitch,
                     is_live,
                     topic,
                     title,
                     m3u8_url,
-                    video_id: stream_id,
-                    ..
-                }) => {
-                    if let Some(liveness) = playable_liveness(
-                        PriorityChannelPlatform::Twitch,
-                        is_live,
-                        topic,
-                        title,
-                        m3u8_url,
-                        stream_id,
-                    ) {
-                        if liveness.banned_streaming_keyword(&keywords).is_none() {
-                            return liveness;
-                        }
+                    stream_id,
+                ) {
+                    if liveness.banned_streaming_keyword(&keywords).is_none() {
+                        return liveness;
                     }
                 }
-                Err(e) => tracing::warn!("[TW] 优先频道监控：流地址获取失败：{}", e),
-            },
-            Err(e) => tracing::warn!("[TW] 优先频道监控：客户端初始化失败：{}", e),
+            }
+            Err(e) => tracing::warn!("[TW] 优先频道监控：流地址获取失败：{}", e),
         }
     }
 

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -37,12 +38,19 @@ const ALLOWED_HOSTS: &[&str] = &[
 const MAX_BYTES: usize = 512 * 1024;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const FETCH_CONCURRENCY: usize = 2;
+/// Finish and publish each batch even when a long list has stalled images.
+const RECONCILE_BUDGET: Duration = Duration::from_secs(30);
+const IMAGE_RETRY: Duration = Duration::from_secs(4 * 60);
 /// After the Holodex channel-image host fails, skip it for one public-list
 /// lease so every rebuild does not wait out `FETCH_TIMEOUT`.
 const HOLODEX_IMAGE_BACKOFF: Duration = Duration::from_secs(4 * 60);
 const HOLODEX_CHANNEL_IMAGE: &str = "https://holodex.net/statics/channelImg/";
 
 static HOLODEX_IMAGES_DOWN_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+/// Keys are allowlist entries (at most ALLOWED_HOSTS.len()), not arbitrary
+/// subdomains. A failed CDN should not consume every image's request deadline.
+static HOST_RETRIES: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
 
 /// A url must be missing from this many consecutive good responses before its
 /// file is removed, so a stream flickering out of the list does not cause a
@@ -63,6 +71,19 @@ struct CacheIndex {
 }
 
 static INDEX: RwLock<Option<CacheIndex>> = RwLock::new(None);
+
+#[derive(Default)]
+struct Reconciler {
+    failed: HashMap<String, Instant>,
+}
+
+static RECONCILER: OnceLock<tokio::sync::Mutex<Reconciler>> = OnceLock::new();
+
+#[derive(Default)]
+pub(super) struct Reconciled {
+    pub changed: bool,
+    pub pending: bool,
+}
 
 /// Content-addressed by url, so a changed thumbnail is a new key and the
 /// stored bytes can be served as immutable.
@@ -96,12 +117,15 @@ fn file_path(dir: &Path, key: &str) -> PathBuf {
 
 /// True when the url is one this node will fetch.
 pub(crate) fn host_is_allowed(url: &str) -> bool {
-    let Some(host) = host_of(url) else {
-        return false;
-    };
+    allowed_host(url).is_some()
+}
+
+fn allowed_host(url: &str) -> Option<&'static str> {
+    let host = host_of(url)?;
     ALLOWED_HOSTS
         .iter()
-        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+        .copied()
+        .find(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -175,38 +199,98 @@ pub(crate) async fn bytes_for(url: &str) -> Option<Vec<u8>> {
 /// `urls` must come from a *successful* Holodex fetch. An empty list from a
 /// failed poll would delete the whole cache and leave the page on placeholders
 /// until the next success, so callers skip this entirely on failure.
-pub(super) async fn reconcile(urls: &[String]) {
+pub(super) async fn reconcile(urls: &[String]) -> Reconciled {
+    // Only this owner reads/modifies/publishes the index, including disk I/O.
+    // Callers share completed files and failure backoff across overlapping lists.
+    let mut reconciler = RECONCILER.get_or_init(Default::default).lock().await;
     let Some(dir) = cache_dir() else {
-        return;
+        return Reconciled::default();
     };
     if tokio::fs::create_dir_all(&dir).await.is_err() {
-        return;
+        return Reconciled::default();
     }
 
-    let mut index = match INDEX.read().ok().and_then(|guard| guard.clone()) {
+    let cached_index = INDEX.read().ok().and_then(|guard| guard.clone());
+    let first_load = cached_index.is_none();
+    let mut index = match cached_index {
         Some(index) => index,
         None => reconcile_index_with_disk(&dir).await,
     };
 
-    let wanted: Vec<(String, String)> = urls
+    let mut wanted: Vec<(String, String)> = urls
         .iter()
         .filter(|url| host_is_allowed(url))
         .map(|url| (thumbnail_key(url), url.clone()))
         .collect();
+    wanted.sort_unstable();
+    wanted.dedup_by(|a, b| a.0 == b.0);
+    let now = Instant::now();
+    reconciler
+        .failed
+        .retain(|key, retry| *retry > now && wanted.iter().any(|(wanted, _)| wanted == key));
 
-    for (key, url) in &wanted {
+    for (key, _) in &wanted {
         if let Some(entry) = index.entries.get_mut(key) {
             entry.missing_rounds = 0;
-            continue;
-        }
-        if let Some(entry) = fetch_thumbnail(&dir, key, url).await {
-            index.entries.insert(key.clone(), entry);
         }
     }
-
+    let result = reconcile_missing(&mut reconciler, &mut index, &wanted, |key, url| {
+        let dir = &dir;
+        async move { fetch_thumbnail(dir, &key, &url).await }
+    })
+    .await;
+    let before_delete = index.entries.len();
     delete_unreferenced(&dir, &mut index, &wanted).await;
+    let changed = first_load || result.changed || before_delete != index.entries.len();
     save_index(&dir, &index).await;
     store_index(index);
+    Reconciled { changed, ..result }
+}
+
+/// At most two missing images are admitted at once. Each completed result is
+/// retained when the cycle deadline cancels remaining requests. A next cycle
+/// continues missing work, while failures wait out their retry interval.
+async fn reconcile_missing<F, Fut>(
+    reconciler: &mut Reconciler,
+    index: &mut CacheIndex,
+    wanted: &[(String, String)],
+    mut fetch: F,
+) -> Reconciled
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: std::future::Future<Output = Option<CacheEntry>>,
+{
+    let missing: Vec<_> = wanted
+        .iter()
+        .filter(|(key, _)| !index.entries.contains_key(key) && !reconciler.failed.contains_key(key))
+        .cloned()
+        .collect();
+    let deadline = tokio::time::Instant::now() + RECONCILE_BUDGET;
+    let downloads = stream::iter(missing)
+        .map(|(key, url)| {
+            let download = fetch(key.clone(), url);
+            async move { (key, download.await) }
+        })
+        .buffer_unordered(FETCH_CONCURRENCY);
+    tokio::pin!(downloads);
+    let mut result = Reconciled::default();
+    loop {
+        match tokio::time::timeout_at(deadline, downloads.next()).await {
+            Ok(Some((key, Some(entry)))) => {
+                index.entries.insert(key, entry);
+                result.changed = true;
+            }
+            Ok(Some((key, None))) => {
+                reconciler.failed.insert(key, Instant::now() + IMAGE_RETRY);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                result.pending = true;
+                break;
+            }
+        }
+    }
+    result
 }
 
 fn store_index(index: CacheIndex) {
@@ -311,8 +395,24 @@ fn upstream_outage(transport_error: bool, status: Option<reqwest::StatusCode>) -
     transport_error || status.is_some_and(|status| status.is_server_error())
 }
 
+fn host_waiting(url: &str, failed: bool) -> bool {
+    let Some(host) = allowed_host(url) else {
+        return false;
+    };
+    let now = Instant::now();
+    let mut guard = HOST_RETRIES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let retries = guard.get_or_insert_with(HashMap::new);
+    retries.retain(|_, until| *until > now);
+    if failed {
+        retries.insert(host, now + IMAGE_RETRY);
+    }
+    retries.contains_key(host)
+}
+
 async fn fetch_thumbnail(dir: &Path, key: &str, url: &str) -> Option<CacheEntry> {
-    if holodex_channel_image(url) && holodex_channel_images_down() {
+    if host_waiting(url, false) || (holodex_channel_image(url) && holodex_channel_images_down()) {
         return None;
     }
     let client = thumbnail_client().ok()?;
@@ -331,6 +431,7 @@ async fn fetch_thumbnail(dir: &Path, key: &str, url: &str) -> Option<CacheEntry>
     {
         Ok(response) => response,
         Err(_) => {
+            host_waiting(url, true);
             if holodex_channel_image(url) {
                 note_holodex_channel_images_down();
             }
@@ -338,6 +439,9 @@ async fn fetch_thumbnail(dir: &Path, key: &str, url: &str) -> Option<CacheEntry>
         }
     };
     if !response.status().is_success() {
+        if upstream_outage(false, Some(response.status())) {
+            host_waiting(url, true);
+        }
         if holodex_channel_image(url) && upstream_outage(false, Some(response.status())) {
             note_holodex_channel_images_down();
         }
@@ -390,6 +494,93 @@ fn thumbnail_client() -> Result<reqwest::Client, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn image_batches_bound_concurrency_and_reuse_successes_and_failures() {
+        let mut reconciler = Reconciler::default();
+        let mut index = CacheIndex::default();
+        let wanted: Vec<_> = (0..6)
+            .map(|n| (n.to_string(), format!("fixture-{n}")))
+            .collect();
+        let active = std::cell::Cell::new(0);
+        let peak = std::cell::Cell::new(0);
+        let calls = std::cell::Cell::new(0);
+        let result = reconcile_missing(&mut reconciler, &mut index, &wanted, |key, _| {
+            calls.set(calls.get() + 1);
+            let active = &active;
+            let peak = &peak;
+            async move {
+                active.set(active.get() + 1);
+                peak.set(peak.get().max(active.get()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                active.set(active.get() - 1);
+                (key != "2").then(|| CacheEntry {
+                    content_type: "image/jpeg".into(),
+                    missing_rounds: 0,
+                })
+            }
+        })
+        .await;
+        assert_eq!(calls.get(), 6);
+        assert_eq!(peak.get(), FETCH_CONCURRENCY);
+        assert_eq!(active.get(), 0);
+        assert!(result.changed);
+        assert!(!result.pending);
+        assert_eq!(index.entries.len(), 5);
+        assert_eq!(reconciler.failed.len(), 1);
+        let again = reconcile_missing(&mut reconciler, &mut index, &wanted, |_, _| async {
+            panic!("an overlapping list must reuse cached files and failure backoff");
+        })
+        .await;
+        assert!(!again.changed);
+        assert!(!again.pending);
+        assert_eq!(
+            index.entries.len(),
+            5,
+            "a later batch cannot overwrite completed entries"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cycle_deadline_retains_completed_files_and_drops_stalled_downloads() {
+        struct Active<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        let active = std::cell::Cell::new(0);
+        let mut reconciler = Reconciler::default();
+        let mut index = CacheIndex::default();
+        let wanted: Vec<_> = (0..8)
+            .map(|n| (n.to_string(), format!("fixture-{n}")))
+            .collect();
+        let result = reconcile_missing(&mut reconciler, &mut index, &wanted, |key, _| {
+            let active = &active;
+            async move {
+                active.set(active.get() + 1);
+                let _active = Active(active);
+                if key == "0" {
+                    Some(CacheEntry {
+                        content_type: "image/png".into(),
+                        missing_rounds: 0,
+                    })
+                } else {
+                    std::future::pending().await
+                }
+            }
+        })
+        .await;
+        assert!(result.pending);
+        assert!(result.changed);
+        assert_eq!(index.entries.len(), 1);
+        assert!(index.entries.contains_key("0"));
+        assert_eq!(
+            active.get(),
+            0,
+            "the deadline must drop every admitted download"
+        );
+    }
 
     #[tokio::test]
     async fn thumbnail_redirects_never_contact_the_destination() {

@@ -141,6 +141,41 @@ impl Youtube {
         get_youtube_status_with(&self.channel_id, Probe::Throttled).await
     }
 
+    /// Observe the monitor's metadata, deferring only a live index answer's
+    /// playable confirmation. Rescue/safety probes keep their URL result so a
+    /// later selection never repeats an extractor that already ran.
+    pub(crate) async fn observe_status(&self) -> Result<(SourceStatus, bool), Box<dyn Error>> {
+        observe_youtube_status(&self.channel_id, Probe::Throttled, true).await
+    }
+
+    pub(crate) async fn resolve_status(
+        &self,
+        status: SourceStatus,
+    ) -> Result<SourceStatus, Box<dyn Error>> {
+        let cfg = load_config().await?;
+        let confirmed = get_status_with_yt_dlp(
+            &self.channel_id,
+            cfg.youtube.proxy.clone(),
+            status.title.clone(),
+            Some(&cfg.youtube.quality),
+            &cfg.youtube.cookies_file,
+            &cfg.youtube.cookies_from_browser,
+            &cfg.youtube.deno_path,
+            false,
+        )
+        .await?;
+        Ok(confirmed_index_status(
+            youtube_channel_status_from_probe(
+                status.is_live,
+                status.topic,
+                status.title,
+                status.start_time,
+                status.video_id,
+            ),
+            confirmed,
+        ))
+    }
+
     /// The push loop's m3u8 refetch: always a fresh yt-dlp run (never the
     /// throttled index or cached probe), and "not live" only when yt-dlp says
     /// the channel is offline or the stream is scheduled. Other yt-dlp errors
@@ -729,28 +764,36 @@ pub(crate) async fn get_youtube_warning_status(
     channel_id: &str,
     held_episode: Option<&str>,
 ) -> Result<YoutubeChannelStatus, Box<dyn Error>> {
+    let status = get_youtube_warning_source_status(channel_id, held_episode).await?;
+    Ok(youtube_channel_status_from_probe(
+        status.is_live,
+        status.topic,
+        status.title,
+        status.start_time,
+        status.video_id,
+    ))
+}
+
+/// Retain any URL obtained by the strict rescue/new-episode confirmation.
+pub(crate) async fn get_youtube_warning_source_status(
+    channel_id: &str,
+    held_episode: Option<&str>,
+) -> Result<SourceStatus, Box<dyn Error>> {
     let cfg = load_config().await?;
     if monitor_mode(&cfg) == MonitorMode::Index {
         let status = get_youtube_channel_status(channel_id).await?;
         if !warning_metadata_needs_confirmation(&status, held_episode) {
-            return Ok(status);
+            return Ok(SourceStatus {
+                is_live: status.is_live,
+                topic: status.topic,
+                title: status.title,
+                m3u8_url: None,
+                start_time: status.scheduled_start,
+                video_id: status.video_id,
+            });
         }
     }
-    let SourceStatus {
-        is_live,
-        topic,
-        title,
-        start_time: scheduled_start,
-        video_id,
-        ..
-    } = get_youtube_status_with(channel_id, Probe::Refetch).await?;
-    Ok(youtube_channel_status_from_probe(
-        is_live,
-        topic,
-        title,
-        scheduled_start,
-        video_id,
-    ))
+    get_youtube_status_with(channel_id, Probe::Refetch).await
 }
 
 fn warning_metadata_needs_confirmation(
@@ -846,6 +889,16 @@ async fn get_youtube_status_with(
     channel_id: &str,
     probe: Probe,
 ) -> Result<SourceStatus, Box<dyn Error>> {
+    observe_youtube_status(channel_id, probe, false)
+        .await
+        .map(|(status, _)| status)
+}
+
+async fn observe_youtube_status(
+    channel_id: &str,
+    probe: Probe,
+    defer_confirmation: bool,
+) -> Result<(SourceStatus, bool), Box<dyn Error>> {
     let cfg = load_config().await?;
     let proxy = cfg.youtube.proxy.clone();
     let quality = cfg.youtube.quality.clone();
@@ -907,14 +960,17 @@ async fn get_youtube_status_with(
         skipped_video(channel_id).as_deref(),
         status.video_id.as_deref(),
     ) {
-        return Ok(SourceStatus {
-            is_live: true,
-            topic: status.topic,
-            title: status.title,
-            m3u8_url: None,
-            start_time: None,
-            video_id: status.video_id,
-        });
+        return Ok((
+            SourceStatus {
+                is_live: true,
+                topic: status.topic,
+                title: status.title,
+                m3u8_url: None,
+                start_time: None,
+                video_id: status.video_id,
+            },
+            defer_confirmation,
+        ));
     }
     drop_skipped_live_if_stale(channel_id, view, status.video_id.as_deref());
 
@@ -933,6 +989,19 @@ async fn get_youtube_status_with(
         }
     }
     match action {
+        MonitorAction::ConfirmLive if defer_confirmation => {
+            return Ok((
+                SourceStatus {
+                    is_live: true,
+                    topic: status.topic,
+                    title: status.title,
+                    m3u8_url: None,
+                    start_time: None,
+                    video_id: status.video_id,
+                },
+                true,
+            ));
+        }
         MonitorAction::ConfirmLive => {
             // The index knows the stream; yt-dlp resolves the playable URL and
             // has the final say on whether it is actually live.
@@ -1014,6 +1083,7 @@ async fn get_youtube_status_with(
             Ok(result)
         }
     }
+    .map(|status| (status, false))
 }
 
 /// yt-dlp's own words for a channel that is offline or whose stream has

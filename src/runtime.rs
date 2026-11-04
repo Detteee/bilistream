@@ -924,6 +924,7 @@ struct ProbedSource {
     channel: ChannelProbe,
     client: Option<ProbedClient>,
     status: Result<SourceStatus, String>,
+    needs_resolution: bool,
 }
 
 /// The plan is the sole owner of per-pass provider checks and prefetch takes.
@@ -932,84 +933,52 @@ async fn probe_sources(cfg: &Config, plan: &SourceProbePlan) -> Option<Vec<Probe
     let mut probes = Vec::with_capacity(plan.channels.len());
     for channel in &plan.channels {
         let client = match channel.platform {
-            StreamPlatform::Youtube => Ok(ProbedClient::Youtube(YoutubeClient::new(
+            StreamPlatform::Youtube => ProbedClient::Youtube(YoutubeClient::new(
                 &channel.channel_name,
                 &channel.channel_id,
                 cfg.youtube.proxy.clone(),
-            ))),
-            StreamPlatform::Twitch => TwitchClient::new(
+            )),
+            StreamPlatform::Twitch => ProbedClient::Twitch(TwitchClient::new(
                 &channel.channel_id,
                 cfg.twitch.proxy_region.clone(),
                 cfg.twitch.proxy.clone(),
-            )
-            .map(ProbedClient::Twitch)
-            .map_err(|error| error.to_string()),
+            )),
             StreamPlatform::Niconico => unreachable!("Niconico uses its listing/ingest path"),
         };
-        let (client, status) = match client {
-            Ok(client) => {
-                let platform = match channel.platform {
-                    StreamPlatform::Youtube => PriorityChannelPlatform::Youtube,
-                    _ => PriorityChannelPlatform::Twitch,
-                };
-                let warning = warning_tracker().snapshot();
-                let source = BroadcastSource::new(
-                    channel.platform.code(),
-                    &channel.channel_name,
-                    &channel.channel_id,
-                    None,
-                );
-                let held = bilistream::plugins::danmaku::source_is_held(cfg, &warning, &source);
-                let status = if held {
-                    match channel.platform {
-                        StreamPlatform::Youtube => {
-                            bilistream::plugins::youtube::get_youtube_warning_status(
-                                &channel.channel_id,
-                                warning.episode_id_for(&source),
-                            )
-                            .await
-                            .map(|status| SourceStatus {
-                                is_live: status.is_live,
-                                topic: status.topic,
-                                title: status.title,
-                                m3u8_url: None,
-                                start_time: status.scheduled_start,
-                                video_id: status.video_id,
-                            })
-                            .map_err(|error| error.to_string())
-                        }
-                        _ => bilistream::plugins::twitch::get_twitch_warning_status(
-                            &channel.channel_id,
-                        )
-                        .await
-                        .map(|(is_live, topic, title, id)| SourceStatus {
-                            is_live,
-                            topic,
-                            title,
-                            m3u8_url: None,
-                            start_time: None,
-                            video_id: id,
-                        })
-                        .map_err(|error| error.to_string()),
-                    }
-                } else if let Some(status) =
-                    take_prefetched_source_status(platform, &channel.channel_id)
-                {
-                    Ok(status)
-                } else {
-                    match &client {
-                        ProbedClient::Youtube(client) => {
-                            client.get_status().await.map_err(|error| error.to_string())
-                        }
-                        ProbedClient::Twitch(client) => {
-                            client.get_status().await.map_err(|error| error.to_string())
-                        }
-                    }
-                };
-                (Some(client), status)
-            }
-            Err(error) => (None, Err(error)),
+        let platform = match channel.platform {
+            StreamPlatform::Youtube => PriorityChannelPlatform::Youtube,
+            _ => PriorityChannelPlatform::Twitch,
         };
+        let warning = warning_tracker().snapshot();
+        let source = BroadcastSource::new(
+            channel.platform.code(),
+            &channel.channel_name,
+            &channel.channel_id,
+            None,
+        );
+        let held = bilistream::plugins::danmaku::source_is_held(cfg, &warning, &source);
+        let observed = if held && channel.platform == StreamPlatform::Youtube {
+            bilistream::plugins::youtube::get_youtube_warning_source_status(
+                &channel.channel_id,
+                warning.episode_id_for(&source),
+            )
+            .await
+            .map(|status| {
+                let deferred = status.is_live && status.m3u8_url.is_none();
+                (status, deferred)
+            })
+            .map_err(|error| error.to_string())
+        } else if !held {
+            if let Some(status) = take_prefetched_source_status(platform, &channel.channel_id) {
+                Ok((status, false))
+            } else {
+                observe_client(&client).await
+            }
+        } else {
+            observe_client(&client).await
+        };
+        let needs_resolution = observed.as_ref().is_ok_and(|(_, deferred)| *deferred);
+        let status = observed.map(|(status, _)| status);
         if let Err(error) = &status {
             tracing::warn!(
                 "[{}] {} 状态检查失败；{}",
@@ -1023,11 +992,23 @@ async fn probe_sources(cfg: &Config, plan: &SourceProbePlan) -> Option<Vec<Probe
         }
         probes.push(ProbedSource {
             channel: channel.clone(),
-            client,
+            client: Some(client),
             status,
+            needs_resolution,
         });
     }
     Some(probes)
+}
+
+async fn observe_client(client: &ProbedClient) -> Result<(SourceStatus, bool), String> {
+    match client {
+        ProbedClient::Youtube(client) => client.observe_status().await,
+        ProbedClient::Twitch(client) => client.observe_status().await.map(|status| {
+            let deferred = status.is_live;
+            (status, deferred)
+        }),
+    }
+    .map_err(|error| error.to_string())
 }
 
 fn probed_status(probes: &[ProbedSource], index: Option<usize>) -> SourceStatus {
@@ -1567,6 +1548,26 @@ async fn observe_bili_room(
 /// `load_pass_config` clearing it at the top of the next pass.
 fn config_changed_since_pass(cfg: &bilistream::config::Config) -> bool {
     is_config_updated() || !bilistream::config::config_is_current(cfg)
+}
+
+/// Dropping a stale source future also drops its managed extractor handle.
+/// Preserve each provider's existing retry budget; a target change cancels the
+/// whole pass instead of silently shortening a region's allowed attempt.
+async fn while_source_current<T>(
+    work: impl std::future::Future<Output = T>,
+    changed: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = changed => None,
+        value = work => Some(value),
+    }
+}
+
+async fn source_config_changed(cfg: &Config) {
+    while !config_changed_since_pass(cfg) {
+        wait_config_update_or_timeout(Duration::from_secs(1)).await;
+    }
 }
 
 /// This pass's probe answers, still unfiltered.
@@ -2734,6 +2735,93 @@ async fn filter_stream_candidates(
     }
 }
 
+/// Resolve eligible slots in rank order, stopping at the first playable one.
+/// Shared ordinary/priority IDs reuse both successful and failed resolutions.
+async fn resolve_in_order<F, Fut>(
+    slots: &mut [&mut StreamCandidate],
+    resolved: &mut Vec<StreamCandidate>,
+    mut resolve: F,
+) -> Option<()>
+where
+    F: FnMut(StreamCandidate) -> Fut,
+    Fut: std::future::Future<Output = Option<StreamCandidate>>,
+{
+    for slot in slots {
+        if !slot.is_live {
+            continue;
+        }
+        if !slot.is_playable() && slot.platform != StreamPlatform::Niconico {
+            let result = match resolved.iter().find(|previous| {
+                previous.platform == slot.platform && previous.channel_id == slot.channel_id
+            }) {
+                Some(previous) => previous.clone(),
+                None => {
+                    let result = resolve((**slot).clone()).await?;
+                    resolved.push(result.clone());
+                    result
+                }
+            };
+            slot.is_live = result.is_live;
+            slot.topic = result.topic;
+            slot.title = result.title;
+            slot.m3u8_url = result.m3u8_url;
+            slot.stream_id = result.stream_id;
+        }
+        if slot.is_playable() {
+            break;
+        }
+    }
+    Some(())
+}
+
+async fn resolve_candidate(
+    cfg: &Config,
+    warnings: &bilistream::plugins::danmaku::warning::WarningTracker,
+    keywords: &[String],
+    probes: &[ProbedSource],
+    mut candidate: StreamCandidate,
+) -> Option<StreamCandidate> {
+    let Some(probe) = probes.iter().find(|probe| {
+        probe.channel.platform == candidate.platform
+            && probe.channel.channel_id == candidate.channel_id
+            && probe.needs_resolution
+    }) else {
+        return Some(candidate);
+    };
+    let status = probe.status.as_ref().ok()?.clone();
+    let resolution = async {
+        match probe.client.as_ref()? {
+            ProbedClient::Youtube(client) => Some(client.resolve_status(status).await),
+            ProbedClient::Twitch(client) => Some(client.resolve_status(status).await),
+        }
+    };
+    let result = while_source_current(resolution, source_config_changed(cfg)).await??;
+    match result {
+        Ok(status) => {
+            candidate.is_live = status.is_live;
+            candidate.topic = status.topic;
+            candidate.title = status.title;
+            candidate.m3u8_url = status.m3u8_url;
+            candidate.stream_id = status.video_id;
+            // Confirmation may identify a newer episode. Recheck the hold and
+            // title against that result before granting priority or starting.
+            let was_live = candidate.is_live;
+            skip_stream_if_previously_warned(&mut candidate, cfg, warnings).await;
+            skip_stream_if_banned_keyword(&mut candidate, keywords, cfg).await;
+            if candidate.platform == StreamPlatform::Youtube {
+                mark_youtube_skipped_live(&candidate, was_live);
+            }
+        }
+        Err(error) => tracing::warn!(
+            "[{}] {} 流地址获取失败；{}",
+            candidate.platform.code(),
+            safe_text(&candidate.channel_name, 64),
+            safe_diagnostic(&error.to_string()),
+        ),
+    }
+    Some(candidate)
+}
+
 async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error::Error>> {
     // Initialize the logger with timestamp format : 2024-11-21 12:00:00
     // Only init if not already initialized (webui mode initializes it earlier)
@@ -2792,7 +2880,9 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
             sources,
             nico_live,
             nico_status,
-        }) = probe_pass_sources(&cfg).await
+        }) = while_source_current(probe_pass_sources(&cfg), source_config_changed(&cfg))
+            .await
+            .flatten()
         else {
             clear_config_updated();
             continue 'outer;
@@ -2836,27 +2926,75 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
             clear_config_updated();
             continue 'outer;
         }
-        let needs_refetch = refetch_skipped_youtube(&candidates.youtube)
-            | refetch_skipped_youtube(&candidates.priority_youtube);
-        let mut yt_stream = overlay_priority(candidates.youtube, candidates.priority_youtube);
-        let mut tw_stream = overlay_priority(candidates.twitch, candidates.priority_twitch);
-        let nico_stream = candidates.niconico;
-        let priority_selected = select_stream(&yt_stream, &tw_stream, &nico_stream)
-            .is_some_and(|stream| stream.is_priority);
+        refetch_skipped_youtube(&candidates.youtube);
+        refetch_skipped_youtube(&candidates.priority_youtube);
+        let mut resolved = Vec::new();
+        if resolve_in_order(
+            &mut [
+                &mut candidates.priority_youtube,
+                &mut candidates.priority_twitch,
+            ],
+            &mut resolved,
+            |candidate| {
+                resolve_candidate(
+                    &cfg,
+                    &warnings,
+                    &streaming_banned_keywords,
+                    &probes,
+                    candidate,
+                )
+            },
+        )
+        .await
+        .is_none()
+        {
+            clear_config_updated();
+            continue 'outer;
+        }
+        let priority_selected =
+            candidates.priority_youtube.is_playable() || candidates.priority_twitch.is_playable();
         if cfg.enable_anti_collision && !priority_selected {
-            let mut yt_is_live = yt_stream.is_live;
-            let mut tw_is_live = tw_stream.is_live;
-            match handle_collisions(&mut yt_is_live, &mut tw_is_live).await? {
+            match handle_collisions(
+                &mut candidates.youtube.is_live,
+                &mut candidates.twitch.is_live,
+            )
+            .await?
+            {
                 CollisionResult::Continue => continue 'outer,
                 CollisionResult::Proceed => (),
             }
-            yt_stream.is_live = yt_is_live;
-            tw_stream.is_live = tw_is_live;
         }
-
-        if needs_refetch && select_stream(&yt_stream, &tw_stream, &nico_stream).is_none() {
+        if !priority_selected
+            && resolve_in_order(
+                &mut [
+                    &mut candidates.niconico,
+                    &mut candidates.youtube,
+                    &mut candidates.twitch,
+                ],
+                &mut resolved,
+                |candidate| {
+                    resolve_candidate(
+                        &cfg,
+                        &warnings,
+                        &streaming_banned_keywords,
+                        &probes,
+                        candidate,
+                    )
+                },
+            )
+            .await
+            .is_none()
+        {
+            clear_config_updated();
             continue 'outer;
         }
+        if config_changed_since_pass(&cfg) {
+            clear_config_updated();
+            continue 'outer;
+        }
+        let yt_stream = overlay_priority(candidates.youtube, candidates.priority_youtube);
+        let tw_stream = overlay_priority(candidates.twitch, candidates.priority_twitch);
+        let nico_stream = candidates.niconico;
         report_danmaku_selection(
             &cfg,
             &probes,
@@ -4154,6 +4292,126 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn ready_preferred_sources_never_start_a_stalled_lower_extractor() {
+        for platform in [StreamPlatform::Youtube, StreamPlatform::Niconico] {
+            let mut preferred = test_stream_candidate(platform, true);
+            if platform == StreamPlatform::Youtube {
+                preferred.m3u8_url = None;
+            }
+            let mut lower = test_stream_candidate(StreamPlatform::Twitch, true);
+            lower.m3u8_url = None;
+            let calls = std::cell::RefCell::new(Vec::new());
+            tokio::time::timeout(
+                Duration::from_millis(10),
+                resolve_in_order(
+                    &mut [&mut preferred, &mut lower],
+                    &mut Vec::new(),
+                    |mut candidate| {
+                        calls.borrow_mut().push(candidate.platform);
+                        async move {
+                            if candidate.platform == StreamPlatform::Twitch {
+                                tokio::time::sleep(Duration::from_secs(315)).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                                candidate.m3u8_url = Some("https://example.invalid/ready.m3u8".into());
+                            }
+                            Some(candidate)
+                        }
+                    },
+                ),
+            )
+            .await
+            .expect("a ready source must not wait for streamlink")
+            .unwrap();
+            assert!(preferred.is_playable());
+            assert!(!calls.borrow().contains(&StreamPlatform::Twitch));
+            assert_eq!(calls.borrow().len(), usize::from(platform == StreamPlatform::Youtube));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_priority_resolution_is_reused_and_keeps_ordinary_fallback() {
+        let mut priority = test_stream_candidate(StreamPlatform::Youtube, true);
+        priority.m3u8_url = None;
+        let mut shared = priority.clone();
+        shared.area_v2 = 86;
+        let mut ordinary = test_stream_candidate(StreamPlatform::Youtube, true);
+        ordinary.channel_id = "other-channel".into();
+        ordinary.m3u8_url = None;
+        let mut lower = test_stream_candidate(StreamPlatform::Twitch, true);
+        lower.m3u8_url = None;
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut resolved = Vec::new();
+        let resolve = |mut candidate: StreamCandidate| {
+            calls.borrow_mut().push(candidate.channel_id.clone());
+            if candidate.channel_id == "other-channel" {
+                candidate.m3u8_url = Some("https://example.invalid/current.m3u8".into());
+                candidate.stream_id = Some("confirmed-new-episode".into());
+            }
+            std::future::ready(Some(candidate))
+        };
+        resolve_in_order(&mut [&mut priority], &mut resolved, resolve)
+            .await
+            .unwrap();
+        resolve_in_order(
+            &mut [&mut shared, &mut ordinary, &mut lower],
+            &mut resolved,
+            resolve,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&*calls.borrow(), &["channel-id", "other-channel"]);
+        assert!(!priority.is_playable());
+        assert_eq!(shared.area_v2, 86, "reuse must preserve the slot's area");
+        assert!(ordinary.is_playable());
+        assert_eq!(ordinary.stream_id.as_deref(), Some("confirmed-new-episode"));
+        assert!(!lower.is_playable());
+    }
+
+    #[tokio::test]
+    async fn changed_source_pass_drops_pending_resolver_and_never_tries_fallback() {
+        struct InFlight<'a>(&'a std::cell::Cell<bool>);
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let active = std::cell::Cell::new(false);
+        let calls = std::cell::Cell::new(0);
+        let mut first = test_stream_candidate(StreamPlatform::Youtube, true);
+        first.m3u8_url = None;
+        let mut fallback = test_stream_candidate(StreamPlatform::Twitch, true);
+        fallback.m3u8_url = None;
+        let (changed, change) = tokio::sync::oneshot::channel();
+        let change = std::cell::RefCell::new(Some(change));
+        let mut slots = [&mut first, &mut fallback];
+        let mut resolved = Vec::new();
+        let work = resolve_in_order(&mut slots, &mut resolved, |_| {
+            calls.set(calls.get() + 1);
+            let change = change.borrow_mut().take().unwrap();
+            let active = &active;
+            async move {
+                active.set(true);
+                let _in_flight = InFlight(active);
+                while_source_current(std::future::pending(), async {
+                    let _ = change.await;
+                })
+                .await
+            }
+        });
+        tokio::pin!(work);
+        tokio::select! {
+            _ = &mut work => panic!("resolver must be pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(active.get());
+        changed.send(()).unwrap();
+        assert!(work.await.is_none());
+        assert!(!active.get());
+        assert_eq!(calls.get(), 1);
+    }
+
     #[tokio::test]
     async fn an_exempt_hold_releases_once_and_a_second_event_holds() {
         use bilistream::plugins::danmaku::warning::{BroadcastSource, WarningTracker};
@@ -4255,6 +4513,7 @@ mod tests {
             },
             client: Some(ProbedClient::Youtube(client)),
             status: Ok(SourceStatus::OFFLINE),
+            needs_resolution: false,
         }];
         let Some(SourceClient::Youtube(selected_client)) =
             selected_source_client(&selected, &probes, &None)
@@ -4414,7 +4673,7 @@ mod tests {
                 assert_eq!(plan.channels.len(), 2);
                 assert_eq!(plan.youtube, plan.priority_youtube);
                 let probes: Vec<_> = plan.channels.iter().map(|channel| ProbedSource {
-                    channel: channel.clone(), client: None,
+                    channel: channel.clone(), client: None, needs_resolution: false,
                     status: Ok(if channel.platform == StreamPlatform::Youtube { a_status.clone() } else { b_status.clone() }),
                 }).collect();
                 let mut yt = StreamCandidate::from_status(StreamPlatform::Youtube, &cfg.youtube.channel_name, &cfg.youtube.channel_id, cfg.youtube.area_v2, a_status.clone());
@@ -4565,6 +4824,7 @@ mod tests {
                 .map(|channel| ProbedSource {
                     channel: channel.clone(),
                     client: None,
+                    needs_resolution: false,
                     status: Ok(if channel.platform == StreamPlatform::Twitch {
                         tw_status.clone()
                     } else {

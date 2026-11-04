@@ -201,8 +201,15 @@ fn image_urls(streams: &[PublicStream]) -> Vec<String> {
 /// upstream address would never paint.
 fn rewrite_thumbnails(streams: &mut [PublicStream]) {
     for stream in streams {
-        rewrite_image(&mut stream.thumbnail);
-        rewrite_image(&mut stream.channel_photo);
+        for image in [&mut stream.thumbnail, &mut stream.channel_photo] {
+            if image.as_deref().is_some_and(thumbnails::thumbnail_cached) {
+                rewrite_image(image);
+            } else {
+                // Missing images use the page's existing placeholder. When
+                // hydration completes, the new /t/ URL changes the row/ETag.
+                *image = None;
+            }
+        }
     }
 }
 
@@ -217,39 +224,149 @@ fn rewrite_image(url: &mut Option<String>) {
     }
 }
 
-/// Fetch missing covers/avatars into the thumbnail cache and replace a Holodex
-/// channel image miss with the YouTube CDN url. Leaves upstream https URLs in
-/// place so the 「查询」 card can read the cache or GET the same address.
-pub(crate) async fn hydrate_query_images(
-    streams: &mut [PublicStream],
-    cfg: &crate::config::Config,
-) {
-    // Channel photos use the same cache: the page's CSP only allows same-origin
-    // images, and those CDNs are often unreachable from the viewer's network.
-    // A Holodex channel image that did not cache is replaced with the YouTube
-    // CDN url before the page is served.
-    if thumbnails::holodex_channel_images_down() {
-        let known = with_cdn_avatars(|cache| cache.urls.clone());
-        apply_cdn_avatars(streams, &known, thumbnails::thumbnail_cached);
-    }
-    let fetched = image_urls(streams);
-    thumbnails::reconcile(&fetched).await;
-    use_youtube_cdn_avatars(streams, cfg).await;
-    let resolved = image_urls(streams);
-    if resolved != fetched {
-        thumbnails::reconcile(&resolved).await;
+/// Use known avatar fallbacks and enqueue missing images without delaying
+/// metadata. Query cards retain upstream URLs for their bounded image loader.
+pub(crate) fn hydrate_query_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
+    let known = with_cdn_avatars(|cache| cache.urls.clone());
+    apply_cdn_avatars(streams, &known, thumbnails::thumbnail_cached);
+    schedule_images(ImageRequest {
+        streams: streams.to_vec(),
+        cfg: cfg.clone(),
+    });
+}
+
+pub(super) fn prepare_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
+    hydrate_query_images(streams, cfg);
+    rewrite_thumbnails(streams);
+}
+
+#[derive(Clone)]
+struct ImageRequest {
+    streams: Vec<PublicStream>,
+    cfg: crate::config::Config,
+}
+
+/// One worker and one replaceable latest request. Rebuilds/remaps/query cards
+/// never add tasks or queues proportional to callers. A stopped runtime drops
+/// the receiver, allowing the next backend runtime to start a new owner.
+static IMAGE_REQUESTS: Mutex<Option<tokio::sync::watch::Sender<ImageRequest>>> = Mutex::new(None);
+
+fn schedule_images(request: ImageRequest) {
+    let mut slot = IMAGE_REQUESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let request = match slot.as_ref() {
+        Some(sender) => match sender.send(request) {
+            Ok(()) => return,
+            Err(error) => error.0,
+        },
+        None => request,
+    };
+    let (sender, receiver) = tokio::sync::watch::channel(request);
+    *slot = Some(sender);
+    tokio::spawn(refresh_images(receiver));
+}
+
+fn refresh_images(
+    requests: tokio::sync::watch::Receiver<ImageRequest>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(coalesced_refresh(requests, refresh_image_request))
+}
+
+async fn coalesced_refresh<T, F, Fut>(mut requests: tokio::sync::watch::Receiver<T>, mut refresh: F)
+where
+    T: Clone,
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    loop {
+        let request = requests.borrow_and_update().clone();
+        if !refresh(request).await && requests.changed().await.is_err() {
+            return;
+        }
     }
 }
 
-pub(super) async fn prepare_images(streams: &mut [PublicStream], cfg: &crate::config::Config) {
-    hydrate_query_images(streams, cfg).await;
-    rewrite_thumbnails(streams);
+async fn refresh_image_request(mut request: ImageRequest) -> bool {
+    let fetched = image_urls(&request.streams);
+    let mut result = thumbnails::reconcile(&fetched).await;
+    use_youtube_cdn_avatars(&mut request.streams, &request.cfg).await;
+    let resolved = image_urls(&request.streams);
+    if resolved != fetched {
+        let fallback = thumbnails::reconcile(&resolved).await;
+        result.pending |= fallback.pending;
+        result.changed = true;
+    }
+    if result.changed {
+        super::snapshot::remap_after_areas_change();
+    }
+    result.pending
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{build, stream};
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_refresh_coalesces_overlapping_metadata_requests() {
+        use std::sync::Arc;
+        let (sender, receiver) = tokio::sync::watch::channel(0);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let work = tokio::spawn(coalesced_refresh(receiver, {
+            let started = started.clone();
+            let release = release.clone();
+            let calls = calls.clone();
+            move |request| {
+                let started = started.clone();
+                let release = release.clone();
+                calls.lock().unwrap().push(request);
+                async move {
+                    if request == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    false
+                }
+            }
+        }));
+        started.notified().await;
+        for request in 1..=20 {
+            sender.send(request).unwrap();
+        }
+        assert_eq!(
+            &*calls.lock().unwrap(),
+            &[0],
+            "metadata submissions do not wait on the image worker"
+        );
+        release.notify_one();
+        drop(sender);
+        work.await.unwrap();
+        assert_eq!(
+            &*calls.lock().unwrap(),
+            &[0, 20],
+            "only the latest pending list is hydrated"
+        );
+    }
+
+    #[test]
+    fn missing_images_publish_placeholders_without_changing_stream_metadata() {
+        let mut streams = build(
+            vec![stream("new title", None, "UCimage-fixture")],
+            true,
+            &[],
+        );
+        let before = streams[0].clone();
+        rewrite_thumbnails(&mut streams);
+        assert!(streams[0].thumbnail.is_none());
+        assert!(streams[0].channel_photo.is_none());
+        let mut expected = before;
+        expected.thumbnail = None;
+        expected.channel_photo = None;
+        assert_eq!(streams[0], expected);
+    }
     /// Holodex leaves these null, and a card with no image is what the page
     /// showed before the fallback existed.
     #[test]
