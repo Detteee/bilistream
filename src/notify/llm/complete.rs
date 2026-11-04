@@ -1098,24 +1098,11 @@ async fn load_image(http: &reqwest::Client, url: &str, hash: bool) -> Result<Loa
         .ok_or_else(|| "图片格式不支持或已损坏".to_string())
 }
 
-/// Uploaded test images and downloaded attachments share the same size,
-/// decoding limits and single CPU/memory slot.
-pub(crate) async fn prepare_image(bytes: Vec<u8>) -> Option<Image> {
-    prepare_image_bytes(bytes, false)
-        .await
-        .map(|loaded| loaded.image)
-}
-
 async fn prepare_image_bytes(bytes: Vec<u8>, hash: bool) -> Option<LoadedImage> {
     if bytes.len() > IMAGE_LIMIT {
         return None;
     }
-    // Downscaling and re-encoding a phone photo costs a hundred milliseconds of
-    // CPU and, at the 32 MP ceiling, 128 MB of RGBA. Two replies arriving at
-    // once would double that, so the decode path is serialised across the
-    // process — it is the only place that allocates hundreds of megabytes.
-    let permit = pictures().acquire().await.ok()?;
-    tokio::task::spawn_blocking(move || {
+    crate::notify::media::run_admitted(move || {
         // Only group fact reuse needs a digest. Compute it once from original
         // bytes before any scaling/contact-sheet transform; failed validation
         // discards it with the image and cannot populate the fact cache.
@@ -1123,22 +1110,14 @@ async fn prepare_image_bytes(bytes: Vec<u8>, hash: bool) -> Option<LoadedImage> 
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(&bytes))
         });
-        let prepared = super::picture::prepare(&bytes).map(|image| LoadedImage {
+        super::picture::prepare(&bytes).map(|image| LoadedImage {
             original: bytes,
             image,
             sha256,
-        });
-        drop(permit);
-        prepared
+        })
     })
     .await
-    .ok()?
-}
-
-/// One decoding slot for the whole process, created on first use.
-fn pictures() -> &'static tokio::sync::Semaphore {
-    static SLOT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| tokio::sync::Semaphore::new(1))
+    .flatten()
 }
 
 /// Attachment URLs come from QQ, so they may carry a query string, but the host

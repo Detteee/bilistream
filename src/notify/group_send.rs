@@ -13,7 +13,14 @@ use super::qq::token::TokenCache;
 use super::sink::AttemptContext;
 use crate::config::Channel;
 use crate::webui::public::streams::{OnAirStream, PublicStream};
+use futures_util::StreamExt;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+static QUERY_ASSEMBLY: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(1)));
+// Each row fetches avatar + thumbnail concurrently: two rows mean four GETs.
+const QUERY_FETCH_ROWS: usize = 2;
 
 /// Serial fan-out pause between groups (QQ 主动消息 pacing).
 pub(crate) const GROUP_SEND_GAP_SECS: u64 = 2;
@@ -208,8 +215,11 @@ pub async fn send_live(
             .filter(|url| format::is_public_image_url(url)),
         COVER_MAX,
     )
-    .await
-    .map(card::prepare_live_cover);
+    .await;
+    let cover = match cover {
+        Some(bytes) => card::prepare_live_cover(bytes).await,
+        None => None,
+    };
     let mut sent = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
@@ -547,29 +557,56 @@ async fn query_answer(sender: &Sender, scope: QueryScope) -> QueryAnswer {
         return QueryAnswer::Empty;
     }
     let fallback = text_list(&live, &upcoming, &channels);
-    if !card::available() {
+    if !card::available() || card::canvas_dimensions(live.len(), upcoming.len()).is_none() {
         return QueryAnswer::Text(fallback);
     }
-    let entries = futures_util::future::join_all(
-        live.iter()
-            .copied()
-            .chain(upcoming.iter().copied())
-            .map(|stream| card_entry(sender, stream, restream.as_ref(), &channels)),
-    )
-    .await;
-    let (live_entries, upcoming_entries) = entries.split_at(live.len());
-    let data = CardData {
-        live: live_entries.to_vec(),
-        upcoming: upcoming_entries.to_vec(),
+    let Ok(assembly) = Arc::clone(&QUERY_ASSEMBLY).try_acquire_owned() else {
+        return QueryAnswer::Text(fallback);
     };
-    let png = tokio::task::spawn_blocking(move || card::render(&data))
-        .await
-        .ok()
-        .flatten();
+    let assembly = Arc::new(assembly);
+    let jobs = live
+        .iter()
+        .copied()
+        .chain(upcoming.iter().copied())
+        .map(|stream| {
+            card_entry(
+                sender,
+                stream,
+                restream.as_ref(),
+                &channels,
+                Arc::clone(&assembly),
+            )
+        })
+        .collect::<Vec<_>>();
+    let Some(mut entries) = collect_entries(jobs).await else {
+        return QueryAnswer::Text(fallback);
+    };
+    let upcoming_entries = entries.split_off(live.len());
+    let data = CardData {
+        live: entries,
+        upcoming: upcoming_entries,
+    };
+    let png = super::media::run(move || {
+        let _assembly = assembly;
+        card::render(&data)
+    })
+    .await
+    .flatten();
     match png {
         Some(png) if png.len() <= 5 * 1024 * 1024 => QueryAnswer::Image { png, fallback },
         _ => QueryAnswer::Text(fallback),
     }
+}
+
+async fn collect_entries(
+    jobs: Vec<impl std::future::Future<Output = Option<CardEntry>>>,
+) -> Option<Vec<CardEntry>> {
+    futures_util::stream::iter(jobs)
+        .buffered(QUERY_FETCH_ROWS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect()
 }
 
 async fn card_entry(
@@ -577,7 +614,8 @@ async fn card_entry(
     stream: &PublicStream,
     restream: Option<&OnAirStream>,
     channels: &[Channel],
-) -> CardEntry {
+    assembly: Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Option<CardEntry> {
     let live = stream.status == "live";
     let now = chrono::Utc::now();
     let (on_air, elapsed) = card_live_marks(stream, restream, now);
@@ -585,7 +623,7 @@ async fn card_entry(
         fetch_image(&sender.http, stream.channel_photo.as_deref(), 512 * 1024),
         fetch_image(&sender.http, stream.thumbnail.as_deref(), COVER_MAX),
     );
-    CardEntry {
+    let entry = CardEntry {
         title: stream.title.clone(),
         channel_name: card_channel_name(stream, channels),
         viewers: live.then(|| stream.live_viewers.unwrap_or(0)),
@@ -595,7 +633,12 @@ async fn card_entry(
         elapsed,
         scheduled: card_schedule(stream, now),
         is_premiere: stream.is_premiere,
-    }
+    };
+    super::media::run_admitted(move || {
+        let _assembly = assembly;
+        card::prepare_entry_images(entry)
+    })
+    .await
 }
 
 fn sql_channels() -> Vec<Channel> {
@@ -1253,7 +1296,7 @@ pub(crate) async fn fetch_image(
     let bytes = crate::plugins::http::response_bytes_limited(response, limit)
         .await
         .ok()?;
-    jpeg_or_png(&bytes).then_some(bytes.to_vec())
+    jpeg_or_png(&bytes).then_some(bytes)
 }
 
 fn jpeg_or_png(bytes: &[u8]) -> bool {
@@ -1263,6 +1306,72 @@ fn jpeg_or_png(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn card_rows_keep_order_with_at_most_four_image_requests_in_progress() {
+        use axum::{extract::Path, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::install_crypto_provider();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let batch = Arc::new(tokio::sync::Barrier::new(4));
+        let app = Router::new().route(
+            "/{id}",
+            get({
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move |Path(id): Path<usize>| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let batch = Arc::clone(&batch);
+                    async move {
+                        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(count, Ordering::SeqCst);
+                        batch.wait().await;
+                        // Later rows finish first, so unordered collection is visible.
+                        tokio::time::sleep(Duration::from_millis(if id % 2 == 0 { 20 } else { 1 }))
+                            .await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        id.to_string()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let jobs = (0..6)
+            .map(|id| {
+                let http = http.clone();
+                async move {
+                    let url = format!("http://{address}/{id}");
+                    let (avatar, thumbnail) =
+                        tokio::join!(http.get(&url).send(), http.get(&url).send());
+                    let avatar = avatar.unwrap().text().await.unwrap();
+                    let thumbnail = thumbnail.unwrap().text().await.unwrap();
+                    assert_eq!(avatar, thumbnail);
+                    Some(CardEntry {
+                        title: avatar,
+                        ..CardEntry::default()
+                    })
+                }
+            })
+            .collect();
+        let result = tokio::time::timeout(Duration::from_secs(3), collect_entries(jobs)).await;
+        server.abort();
+        let entries = result.unwrap().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1", "2", "3", "4", "5"]
+        );
+        assert_eq!(peak.load(Ordering::SeqCst), 4);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
 
     fn stream(
         channel: &str,

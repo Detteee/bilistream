@@ -468,10 +468,16 @@ impl Worker {
             }
         }
         let outcome = match tokio::time::timeout(Duration::from_secs(SEND_CAP_SECS), async {
-            rendered.cover =
-                group_send::fetch_image(&self.http, live_cover_url(&batch), group_send::COVER_MAX)
-                    .await
-                    .map(super::super::qq::card::prepare_live_cover);
+            rendered.cover = match group_send::fetch_image(
+                &self.http,
+                live_cover_url(&batch),
+                group_send::COVER_MAX,
+            )
+            .await
+            {
+                Some(bytes) => super::super::qq::card::prepare_live_cover(bytes).await,
+                None => None,
+            };
             self.send(&rendered, now).await
         })
         .await

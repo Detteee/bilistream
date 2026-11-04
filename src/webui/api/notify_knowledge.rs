@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::notify::{forbidden_origin, mutation_allowed, reply};
+use super::notify_resources::{ResourcePermit, ResourceReadPermit};
 use crate::notify::llm::knowledge::{self, DocDraft, DocKind, Error, Scope};
 use crate::webui::listen::{AuthGeneration, AuthState};
 
@@ -87,6 +88,7 @@ impl DocumentBody {
 }
 
 pub(crate) async fn create_document(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
@@ -103,7 +105,10 @@ pub(crate) async fn create_document(
         Ok(store) => store,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
     };
-    match tokio::task::spawn_blocking(move || knowledge::create_document(&store, draft)).await {
+    match permit
+        .run(move || knowledge::create_document(&store, draft))
+        .await
+    {
         Ok(Ok(meta)) => reply(
             StatusCode::OK,
             Some(json!({"document":knowledge::meta_json(&meta)})),
@@ -118,12 +123,16 @@ pub(crate) async fn create_document(
     }
 }
 
-pub(crate) async fn get_document(Path(id): Path<String>) -> Response {
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
-    };
-    match tokio::task::spawn_blocking(move || knowledge::get_document(&store, &id)).await {
+pub(crate) async fn get_document(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = Arc::clone(auth.runtime().membership.store());
+    match permit
+        .run(move || knowledge::get_document(&store, &id))
+        .await
+    {
         Ok(Ok(doc)) => reply(
             StatusCode::OK,
             Some(json!({"document":knowledge::meta_json(&doc.meta),"body":doc.body})),
@@ -139,6 +148,7 @@ pub(crate) async fn get_document(Path(id): Path<String>) -> Response {
 }
 
 pub(crate) async fn save_document(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
@@ -159,10 +169,9 @@ pub(crate) async fn save_document(
         Ok(store) => store,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
     };
-    match tokio::task::spawn_blocking(move || {
-        knowledge::save_document(&store, &id, revision, draft)
-    })
-    .await
+    match permit
+        .run(move || knowledge::save_document(&store, &id, revision, draft))
+        .await
     {
         Ok(Ok(meta)) => reply(
             StatusCode::OK,
@@ -178,12 +187,16 @@ pub(crate) async fn save_document(
     }
 }
 
-pub(crate) async fn download_document(Path(id): Path<String>) -> Response {
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
-    };
-    match tokio::task::spawn_blocking(move || knowledge::get_document(&store, &id)).await {
+pub(crate) async fn download_document(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let store = Arc::clone(auth.runtime().membership.store());
+    match permit
+        .run(move || knowledge::get_document(&store, &id))
+        .await
+    {
         Ok(Ok(doc)) => {
             let filename = percent_encoding::utf8_percent_encode(
                 &doc.meta.filename,
@@ -223,6 +236,7 @@ pub(crate) struct PreviewBody {
 }
 
 pub(crate) async fn preview(
+    permit: ResourcePermit,
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
@@ -242,7 +256,7 @@ pub(crate) async fn preview(
         Ok(store) => store,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
     };
-    match tokio::task::spawn_blocking(move|| {
+    match permit.run(move|| {
         let (cfg,_)=crate::notify::store::load_config(&store)?;
         let plan=knowledge::SourcePlan::of(&cfg.llm);
         let knowledge=plan.reply(&store,&body.text,body.local_id,Vec::new());

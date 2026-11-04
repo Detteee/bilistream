@@ -46,6 +46,7 @@ pub(crate) mod holodex_auth;
 mod manage;
 pub(crate) mod notify;
 pub(crate) mod notify_knowledge;
+pub(crate) mod notify_resources;
 pub(crate) mod notify_stickers;
 pub(crate) mod notify_vision;
 mod setup;
@@ -61,6 +62,7 @@ pub use cluster_membership::*;
 pub use config::*;
 pub use crop::*;
 pub use manage::*;
+pub(crate) use notify::get_notify;
 pub(crate) use notify::llm_api::{
     bulk_llm_meme, community_llm_packs, create_llm_meme, delete_llm_knowledge, delete_llm_member,
     delete_llm_meme, delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack,
@@ -70,7 +72,7 @@ pub(crate) use notify::llm_api::{
     update_llm_providers, update_llm_search, update_llm_sticker_tags, upload_llm_knowledge,
     upload_llm_sticker,
 };
-pub use notify::{get_notify, notify_status};
+pub use notify::notify_status;
 pub(crate) use notify::{
     peer_bot_text, notify_bind, notify_cancel_bind, notify_test, notify_unbind,
     peer_credentials_save, peer_openid_pull, peer_openid_push, update_card_fonts, update_notify,
