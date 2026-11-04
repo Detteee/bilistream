@@ -70,6 +70,7 @@ fn filter_streams_at(
     }
 
     let thirty_hours_later = now + chrono::Duration::hours(30);
+    let mut retained_twitch_logins = HashSet::new();
 
     streams
         .into_iter()
@@ -83,7 +84,11 @@ fn filter_streams_at(
             }
 
             if stream.status == "live" {
-                return true;
+                return stream
+                    .link
+                    .as_deref()
+                    .and_then(channel_id_from_url)
+                    .is_none_or(|login| retained_twitch_logins.insert(login));
             }
 
             if live_slots.contains(&live_slot_key(stream)) {
@@ -285,6 +290,140 @@ mod tests {
             niconico_upcoming("niconico-lv2"),
         ];
         assert_eq!(kept(streams, now), vec!["yt-live", "niconico-lv2"]);
+    }
+
+    fn twitch_live(id: &str, link: &str) -> StreamItem {
+        let mut item = stream(id, "live", None, Some("2026-09-02T14:00:00Z"));
+        item.stream_type = "placeholder".to_string();
+        item.link = Some(link.to_string());
+        item
+    }
+
+    #[test]
+    fn duplicate_twitch_live_items_keep_the_first_cards_metadata() {
+        let now = at("2026-09-02T15:00:00Z");
+        let mut current = twitch_live(
+            "tw-live",
+            " HTTPS://WWW.TWITCH.TV/Example_Channel_001?x=1#live ",
+        );
+        current.live_viewers = Some(262);
+        current.topic_id = Some("Just Chatting".to_string());
+        current.thumbnail = Some("https://example.com/preview.jpg".to_string());
+        let filtered = filter_streams_at(
+            vec![
+                current.clone(),
+                current.clone(),
+                twitch_live(
+                    "holodex-repeat",
+                    "http://twitch.tv/example_channel_001/videos",
+                ),
+            ],
+            ids(),
+            now,
+        );
+
+        assert_eq!(filtered.len(), 1);
+        let retained = &filtered[0];
+        assert_eq!(retained.id, current.id);
+        assert_eq!(retained.title, current.title);
+        assert_eq!(retained.link, current.link);
+        assert_eq!(retained.live_viewers, current.live_viewers);
+        assert_eq!(retained.topic_id, current.topic_id);
+        assert_eq!(retained.thumbnail, current.thumbnail);
+        assert_eq!(retained.start_actual, current.start_actual);
+    }
+
+    #[test]
+    fn twitch_live_deduplication_is_local_to_each_refresh() {
+        let now = at("2026-09-02T15:00:00Z");
+        for refresh in 1..=4 {
+            let mut current = twitch_live(
+                &format!("tw-snapshot-{refresh}"),
+                "https://twitch.tv/example_channel_001",
+            );
+            current.live_viewers = Some(refresh as i32 * 10);
+            let filtered = filter_streams_at(vec![current.clone(); refresh], ids(), now);
+
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].id, current.id);
+            assert_eq!(filtered[0].live_viewers, current.live_viewers);
+        }
+    }
+
+    #[test]
+    fn rejected_twitch_items_do_not_hide_an_eligible_live_item() {
+        let now = at("2026-09-02T15:00:00Z");
+        let link = "https://twitch.tv/example_channel_001";
+        let mut disallowed = twitch_live("disallowed", link);
+        disallowed.channel.id = "outside-roster".to_string();
+        let mut stale = twitch_live("stale", link);
+        stale.start_actual = None;
+        stale.start_scheduled = Some("2026-09-02T12:00:00Z".to_string());
+
+        assert_eq!(
+            kept(
+                vec![
+                    disallowed,
+                    stale,
+                    twitch_live("current", link),
+                    twitch_live("duplicate", link),
+                ],
+                now,
+            ),
+            vec!["current"],
+        );
+    }
+
+    #[test]
+    fn twitch_live_deduplication_keeps_other_logins_and_platforms_in_order() {
+        let now = at("2026-09-02T15:00:00Z");
+        let streams = vec![
+            twitch_live("tw-first", "https://twitch.tv/first_login"),
+            stream("yt-first", "live", None, None),
+            twitch_live("tw-second", "https://twitch.tv/second_login"),
+            niconico_live("nc-first"),
+            stream("yt-second", "live", None, None),
+            niconico_live("nc-second"),
+            twitch_live(
+                "external-first",
+                "https://example.com/twitch.tv/first_login",
+            ),
+            twitch_live(
+                "external-second",
+                "https://example.com/twitch.tv/first_login",
+            ),
+        ];
+
+        assert_eq!(
+            kept(streams, now),
+            vec![
+                "tw-first",
+                "yt-first",
+                "tw-second",
+                "nc-first",
+                "yt-second",
+                "nc-second",
+                "external-first",
+                "external-second",
+            ],
+        );
+    }
+
+    #[test]
+    fn twitch_upcoming_items_on_the_same_login_are_not_deduplicated() {
+        let now = at("2026-09-02T15:00:00Z");
+        let streams = ["tw-next", "tw-later"]
+            .into_iter()
+            .map(|id| {
+                let mut item = twitch_live(id, "https://twitch.tv/example_channel_001");
+                item.status = "upcoming".to_string();
+                item.start_actual = None;
+                item.start_scheduled = Some("2026-09-02T20:00:00Z".to_string());
+                item
+            })
+            .collect();
+
+        assert_eq!(kept(streams, now), vec!["tw-next", "tw-later"]);
     }
 
     #[test]
