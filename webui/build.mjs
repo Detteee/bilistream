@@ -25,25 +25,51 @@ export function validatePublicModules(inputs) {
   }
 }
 
-// The one runtime import a page bundle may have: the admin main.js loading the
-// 统计 chunk with import('./analytics.js'). Everything else stays a single
-// self-contained file, and the admin page has exactly these two outputs.
-export const LAZY_CHUNKS = new Map([['dist', 'dist/js/analytics.js']]);
+// Explicit admin graph: two optional views reuse one authenticated app client.
+// Fixed names remain inside the server's /_assets/<version>/ snapshot.
+const adminImports = {
+  'dist/js/main.js': [
+    ['dynamic-import', 'dist/js/analytics.js'],
+    ['dynamic-import', 'dist/js/notify.js'],
+    ['import-statement', 'dist/js/shared.js'],
+  ],
+  'dist/js/analytics.js': [],
+  'dist/js/notify.js': [['import-statement', 'dist/js/shared.js']],
+  'dist/js/shared.js': [],
+};
 
 export function validateRuntimeImports(destination, outputs) {
-  const lazy = LAZY_CHUNKS.get(destination);
-  const main = `${destination}/js/main.js`;
+  const graph = destination === 'dist' ? adminImports : { [`${destination}/js/main.js`]: [] };
   for (const [name, output] of Object.entries(outputs)) {
-    for (const dependency of output.imports || []) {
-      if (name !== main || dependency.kind !== 'dynamic-import' || dependency.path !== lazy) {
-        throw new Error(`Page bundles must not depend on runtime JavaScript imports: ${name} → ${dependency.path}`);
-      }
+    const actual = (output.imports || []).map(({ kind, path }) => `${kind}:${path}`).sort();
+    const expected = (graph[name] || []).map(([kind, path]) => `${kind}:${path}`).sort();
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      throw new Error(`Unexpected runtime JavaScript imports: ${name} → ${actual.join(', ')}`);
     }
   }
-  const expected = [main, ...(lazy ? [lazy] : [])].sort();
+  const expected = Object.keys(graph).sort();
   const produced = Object.keys(outputs).sort();
   if (JSON.stringify(produced) !== JSON.stringify(expected)) {
     throw new Error(`Unexpected page bundle outputs for ${destination}: ${produced.join(', ')}`);
+  }
+}
+
+export function validateAdminModules(outputs) {
+  const shared = ['src/js/api.js', 'src/js/dialog.js', 'src/js/dom.js', 'src/js/state.js'];
+  const actual = Object.keys(outputs['dist/js/shared.js'].inputs).sort();
+  if (JSON.stringify(actual) !== JSON.stringify(shared)) {
+    throw new Error(`Unexpected shared admin modules: ${actual.join(', ')}`);
+  }
+  const eagerNotify = new Set(['src/js/notify-loader.js', 'src/js/notify-logs.js']);
+  for (const [output, { inputs }] of Object.entries(outputs)) {
+    for (const input of Object.keys(inputs)) {
+      if (shared.includes(input) && output !== 'dist/js/shared.js') {
+        throw new Error(`Duplicated app service: ${input} in ${output}`);
+      }
+      if (input.startsWith('src/js/notify') && !eagerNotify.has(input) && output !== 'dist/js/notify.js') {
+        throw new Error(`Notification settings must stay lazy: ${input} in ${output}`);
+      }
+    }
   }
 }
 
@@ -61,22 +87,27 @@ async function filesIn(directory) {
 export async function generateAssets() {
   const outputs = new Map();
   const reports = [];
+  const metafiles = new Map();
   for (const [source, destination] of [['src', 'dist'], ['public-src', 'public-dist']]) {
-    // Admin only: ESM splitting so the 统计 view (analytics.js + uPlot) is a
-    // lazy chunk. No hash in the names: the server serves every file under
+    // Admin only: ESM splitting for 统计 and 通知. No hash in the names:
+    // the server serves every file under
     // /_assets/<snapshot hash>/, so a relative import() stays in one version.
     const admin = source === 'src';
     const result = await build({
       absWorkingDir: root,
-      entryPoints: { main: `${source}/js/main.js` },
+      entryPoints: admin ? {
+        main: 'src/js/main.js', analytics: 'src/js/analytics.js', notify: 'src/js/notify-panel.js',
+      } : { main: `${source}/js/main.js` },
       outdir: `${destination}/js`,
-      splitting: admin, entryNames: '[name]', chunkNames: '[name]',
+      splitting: admin, entryNames: '[name]', chunkNames: 'shared',
       bundle: true, minify: true, format: 'esm', target: targets,
       charset: 'utf8', legalComments: 'eof', write: false, metafile: true,
       logLevel: 'silent',
     });
     if (result.warnings.length) throw new Error(result.warnings.map(w => w.text).join('\n'));
     validateRuntimeImports(destination, result.metafile.outputs);
+    if (admin) validateAdminModules(result.metafile.outputs);
+    metafiles.set(destination, result.metafile);
     const inputs = Object.keys(result.metafile.inputs).map(path => path.replaceAll('\\', '/'));
     if (source === 'public-src') {
       validatePublicModules(inputs);
@@ -110,10 +141,10 @@ export async function generateAssets() {
       outputs.set(`${destination}/${name}`, bytes);
     }
   }
-  for (const name of ['dist/index.html', 'public-dist/index.html', 'dist/js/theme.js', 'dist/js/main.js', 'dist/js/analytics.js', 'public-dist/js/main.js']) {
+  for (const name of ['dist/index.html', 'public-dist/index.html', 'dist/js/theme.js', ...Object.keys(adminImports), 'public-dist/js/main.js']) {
     if (!outputs.has(name)) throw new Error(`Missing required UI source for ${name}`);
   }
-  return { outputs, reports };
+  return { outputs, reports, metafiles };
 }
 
 export async function checkOutputs(directory, outputs) {

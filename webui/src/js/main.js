@@ -12,6 +12,7 @@ import { ensureWebUiAccess, getJson, postJson } from './api.js';
 import { initAccountMenu } from './account-menu.js';
 import { formatNetworkRate, formatSpeedRatio, formatFps } from './format.js';
 import { createAnalyticsLoader } from './analytics-loader.js';
+import { createNotifyLoader } from './notify-loader.js';
 import { configureEventStream, initEventStream } from './events.js';
 import { startLogRefresh, initLogControls, refreshLogs } from './logs.js';
 import { initNotifyLogs, startNotifyLogRefresh, refreshNotifyLogs } from './notify-logs.js';
@@ -31,9 +32,6 @@ import { checkSetupStatus, initSetupControls } from './setup.js';
 import { initCropModalControls } from './crop.js';
 import { initClusterControls, startClusterRefresh, refreshClusterStatus } from './cluster.js';
 import { initClusterMembership, refreshMembership } from './cluster-membership.js';
-import { initNotifySettings, loadNotifySettings, refreshNotifyStatus } from './notify.js';
-import { initNotifyNode } from './notify-node.js';
-import { initNotifyLlm } from './notify-llm.js';
 import {
   applyStreamListConfig,
   initDashboardControls,
@@ -67,6 +65,15 @@ const analytics = createAnalyticsLoader({
   isActive: () => isViewActive('analytics'),
 });
 
+const notify = createNotifyLoader({
+  importer: () => import('./notify-panel.js'),
+  getView: () => document.getElementById('view-notify'),
+  // Saved-view activation waits for the setup gate to reveal the dashboard.
+  // Otherwise an import error can focus a button while its ancestor is hidden.
+  isActive: () => isViewActive('notify') && isDashboardVisible() && document.documentElement.classList.contains('app-ready'),
+  reload: () => window.location.reload(),
+});
+
 function loadViewData(name) {
   switch (name) {
     case 'overview':
@@ -82,7 +89,7 @@ function loadViewData(name) {
     case 'notify':
       // QQ 通知 has its own endpoint and save contract, so it owns its own
       // view and its own first-load fetch instead of riding on 系统设置.
-      loadNotifySettings();
+      notify.mount();
       break;
     case 'logs':
       // 系统日志 and QQ 日志 are two halves of one stream; both live here now,
@@ -128,7 +135,7 @@ function activateView(name, options = {}) {
   if (!viewsLoaded.has(name)) {
     viewsLoaded.add(name);
     loadViewData(name);
-  } else if (options.reload || name === 'overview' || name === 'analytics') {
+  } else if (options.reload || name === 'overview' || name === 'analytics' || name === 'notify') {
     // 统计 refetches on every activation, like 日志.
     // The 直播与预告 panel catches up every time the overview comes back.
     loadViewData(name);
@@ -198,7 +205,7 @@ function bindEventStream() {
   configureEventStream({
     onStatus: () => {
       refreshStatus();
-      if (isViewActive('notify')) refreshNotifyStatus();
+      notify.noteStatus();
     },
     onConfig: () => {
       invalidateManagedData();
@@ -253,9 +260,6 @@ function boot() {
   initFaceAuthModalControls();
   initClusterControls();
   initClusterMembership();
-  initNotifySettings();
-  initNotifyNode({ reload: loadNotifySettings });
-  initNotifyLlm(loadNotifySettings);
   initTooltips();
   initPlatformCardLinks();
   initAccountBadge();
@@ -268,6 +272,7 @@ function boot() {
         refreshNotifyLogs();
       }
       if (isViewActive('analytics')) analytics.refreshIfVisible();
+      if (isViewActive('notify')) notify.mount();
       refreshStatus();
       maybeLoadStreamList();
     } else {
@@ -281,6 +286,7 @@ function boot() {
     return checkSetupStatus();
   }).then(needsSetup => {
     if (!needsSetup) {
+      if (isViewActive('notify')) notify.mount();
       loadVersion();
       initStatusRefresh();
       startClusterRefresh();
