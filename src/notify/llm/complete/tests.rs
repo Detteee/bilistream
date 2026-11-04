@@ -215,10 +215,7 @@ async fn page(State((_, _, lookups)): State<MockState>, uri: axum::http::Uri) ->
         .into_response()
 }
 
-async fn brave_page(
-    State((_, _, lookups)): State<MockState>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn brave_page(State((_, _, lookups)): State<MockState>, uri: axum::http::Uri) -> Response {
     lookups.lock().unwrap().push(uri.to_string());
     axum::Json(json!({"web": {"results": [{
         "title": "另一来源的资料",
@@ -256,8 +253,7 @@ impl ToolStore {
             bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
         ));
         let store =
-            crate::storage::Store::open(root.join("data"), root.join("keys/master.key"))
-                .unwrap();
+            crate::storage::Store::open(root.join("data"), root.join("keys/master.key")).unwrap();
         super::super::knowledge::upload(
             &store,
             "rules.md",
@@ -1247,7 +1243,8 @@ async fn chat_tool_batches_preserve_raw_metadata_and_answer_every_call() {
 
 #[test]
 fn malformed_chat_tool_envelopes_cannot_leave_unanswered_calls() {
-    let good = json!({"id":"call","type":"function","function":{"name":"web_search","arguments":"{}"}});
+    let good =
+        json!({"id":"call","type":"function","function":{"name":"web_search","arguments":"{}"}});
     for calls in [
         json!([{"type":"function","function":{"name":"web_search","arguments":"{}"}}]),
         json!([{"id":"call","type":"function","function":{"name":"","arguments":"{}"}}]),
@@ -1438,9 +1435,9 @@ async fn a_page_from_the_results_can_be_read_after_the_search() {
     let tool = seen[2].body["messages"]
         .as_array()
         .and_then(|messages| {
-            messages.iter().find(|message| {
-                message["role"] == "tool" && message["tool_call_id"] == "call_2"
-            })
+            messages
+                .iter()
+                .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_2")
         })
         .expect("第三次请求要带 read_page 的结果");
     let content = tool["content"].as_str().unwrap();
@@ -1484,9 +1481,9 @@ async fn a_page_not_in_the_results_is_refused_without_a_request() {
     let tool = seen[2].body["messages"]
         .as_array()
         .and_then(|messages| {
-            messages.iter().find(|message| {
-                message["role"] == "tool" && message["tool_call_id"] == "call_2"
-            })
+            messages
+                .iter()
+                .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_2")
         })
         .expect("模型编的链接也要回一条 tool 结果");
     assert!(

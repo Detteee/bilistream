@@ -1764,12 +1764,7 @@ fn continuation_uses_actual_identity_and_ends_on_quote_pruning_disable_or_owner_
 
 #[test]
 fn seeded_quiet_and_busy_replays_record_candidates_judgements_starts_and_sends() {
-    fn replay(
-        willingness: u8,
-        hours: u64,
-        gap: u64,
-        seed: u64,
-    ) -> (usize, usize, usize, usize) {
+    fn replay(willingness: u8, hours: u64, gap: u64, seed: u64) -> (usize, usize, usize, usize) {
         let mut state = seed;
         let mut attention = Attention::new(1000);
         let mut heard = VecDeque::new();

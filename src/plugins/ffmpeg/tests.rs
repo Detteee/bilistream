@@ -985,8 +985,7 @@ async fn replacing_session_cancels_its_sleeping_workers() {
 #[test]
 fn stale_session_cannot_register_a_worker_for_replacement() {
     run_supervisor_test(async {
-        *FFMPEG_SUPERVISOR.lock().await =
-            Some(empty_process(FfmpegSession { run: 2, ordinal: 2 }));
+        *FFMPEG_SUPERVISOR.lock().await = Some(empty_process(FfmpegSession { run: 2, ordinal: 2 }));
         assert!(
             crate::webui::api::current_network_status()
                 .await
@@ -1004,8 +1003,7 @@ fn stale_session_cannot_register_a_worker_for_replacement() {
             .await
         );
         assert!(
-            !transition_ffmpeg_session(FfmpegSession { run: 2, ordinal: 2 }, async { false })
-                .await
+            !transition_ffmpeg_session(FfmpegSession { run: 2, ordinal: 2 }, async { false }).await
         );
         spawn_session_task(FfmpegSession { run: 1, ordinal: 1 }, async move {
             worker_called.store(true, Ordering::SeqCst);
@@ -1032,11 +1030,10 @@ lazy_static::lazy_static! {
 async fn wait_exited(pid: u32) -> bool {
     for _ in 0..100 {
         // A zombie no longer publishes; only its parent's reaper is pending.
-        let exited =
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-                stat.rsplit_once(')')
-                    .is_some_and(|(_, fields)| fields.trim_start().starts_with('Z'))
-            });
+        let exited = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, fields)| fields.trim_start().starts_with('Z'))
+        });
         if exited {
             return true;
         }
@@ -1221,9 +1218,7 @@ fn fence_ffmpeg_kills_a_publisher_while_preparation_holds_the_process_supervisor
         held_rx.await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), fence_ffmpeg())
             .await
-            .expect(
-                "fence_ffmpeg must not wait for preparation holding the process supervisor",
-            );
+            .expect("fence_ffmpeg must not wait for preparation holding the process supervisor");
         assert!(!preparing.await.unwrap());
         assert!(FFMPEG_SUPERVISOR.lock().await.is_none());
         assert!(

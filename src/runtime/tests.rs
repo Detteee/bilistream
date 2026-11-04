@@ -184,7 +184,10 @@ async fn ready_preferred_sources_never_start_a_stalled_lower_extractor() {
         .unwrap();
         assert!(preferred.is_playable());
         assert!(!calls.borrow().contains(&StreamPlatform::Twitch));
-        assert_eq!(calls.borrow().len(), usize::from(platform == StreamPlatform::Youtube));
+        assert_eq!(
+            calls.borrow().len(),
+            usize::from(platform == StreamPlatform::Youtube)
+        );
     }
 }
 
@@ -487,9 +490,7 @@ fn shared_youtube_and_twitch_ids_each_emit_one_banned_notice_across_passes() {
 
 #[test]
 fn cut_then_danmaku_twitch_switch_holds_youtube_until_real_push_output() {
-    use bilistream::plugins::danmaku::{
-        warning::WarningTracker, warning_test_support as command,
-    };
+    use bilistream::plugins::danmaku::{warning::WarningTracker, warning_test_support as command};
     use bilistream::plugins::danmaku_client::{capture_warning_message, DanmakuMessage};
     use bilistream::plugins::ffmpeg::warning_test_support::{run, ReaderFixture};
     use tracing::instrument::WithSubscriber;
@@ -498,8 +499,7 @@ fn cut_then_danmaku_twitch_switch_holds_youtube_until_real_push_output() {
         let _commands = command::SERIAL.lock().await;
         // Register after the shared producer/test locks; unobserved callers
         // may already have reached these tracing callsites in this suite.
-        let (dispatch, logs) =
-            bilistream::logging::test_capture::subscriber(tracing::Level::INFO);
+        let (dispatch, logs) = bilistream::logging::test_capture::subscriber(tracing::Level::INFO);
         async {
             command::reset_trace();
             let mut cfg = test_config();
@@ -603,9 +603,7 @@ fn cut_then_danmaku_twitch_switch_holds_youtube_until_real_push_output() {
 
 #[tokio::test]
 async fn cut_then_same_channel_danmaku_keeps_the_twitch_live_id_skipped() {
-    use bilistream::plugins::danmaku::{
-        warning::WarningTracker, warning_test_support as command,
-    };
+    use bilistream::plugins::danmaku::{warning::WarningTracker, warning_test_support as command};
     use bilistream::plugins::danmaku_client::{capture_warning_message, DanmakuMessage};
     use tracing::instrument::WithSubscriber;
 
@@ -836,8 +834,7 @@ fn select_stream_skips_live_candidate_without_stream_url() {
     let tw = test_stream_candidate(StreamPlatform::Twitch, true);
     let nico = test_stream_candidate(StreamPlatform::Niconico, false);
 
-    let selected =
-        select_stream(&yt, &tw, &nico).expect("playable fallback should be selected");
+    let selected = select_stream(&yt, &tw, &nico).expect("playable fallback should be selected");
 
     assert_eq!(selected.platform, StreamPlatform::Twitch);
 }
