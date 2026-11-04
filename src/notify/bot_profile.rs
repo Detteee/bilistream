@@ -20,7 +20,11 @@ pub const RECORD: &str = "notify-bot-profile";
 pub const PENDING_RECORD: &str = "notify-bot-profile-pending";
 pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
-const SCHEMA: u8 = 1;
+pub(crate) const SCHEMA: u8 = 2;
+
+fn legacy_schema() -> u8 {
+    1
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +42,10 @@ impl Stamp {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
+    /// Persisted semantics, distinct from the transport envelope. Only the
+    /// selected writer may upgrade an existing installation's policy.
+    #[serde(default = "legacy_schema")]
+    pub schema: u8,
     pub stamp: Stamp,
     pub send_revision: u64,
     pub credentials_generation: u64,
@@ -104,7 +112,8 @@ pub fn status(store: &Store) -> io::Result<Status> {
     let credentials =
         credentials::parse_meta(snapshot.get(credentials::CREDENTIALS_RECORD).cloned())?;
     let binding = store::parse_openid(snapshot.get(store::OPENID_RECORD).cloned())?;
-    result.profile_current = meta.credentials_generation == credentials.generation
+    result.profile_current = meta.schema == SCHEMA
+        && meta.credentials_generation == credentials.generation
         && meta.binding
             == (Stamp {
                 revision: binding.revision,
@@ -117,6 +126,8 @@ pub fn status(store: &Store) -> io::Result<Status> {
         Some("text_publication_pending")
     } else if !result.text_data_current {
         Some("text_data_pending")
+    } else if meta.schema != SCHEMA {
+        Some("profile_pending")
     } else if !result.profile_current {
         Some("credentials_pending")
     } else if result.assistant_enabled && !result.text_configured {
@@ -270,7 +281,8 @@ pub(crate) fn valid_receipt(receipt: &str) -> bool {
 pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
     doc.map(|doc| {
         let meta: Meta = serde_json::from_value(doc.value).map_err(|_| invalid())?;
-        if !meta.stamp.valid()
+        if !(1..=SCHEMA).contains(&meta.schema)
+            || !meta.stamp.valid()
             || meta.send_revision == 0
             || meta.send_revision > meta.stamp.revision
             || !valid_receipt(&meta.knowledge_receipt)
@@ -419,11 +431,14 @@ fn bump_tx(
     receipt: &str,
     send_changed: bool,
     resources: Option<&resources::Snapshot>,
+    unchanged_control_groups: Option<&HashSet<u32>>,
 ) -> io::Result<()> {
     if !valid_receipt(receipt) || !valid_node(writer) {
         return Err(invalid());
     }
     let previous = parse_meta(tx.read(RECORD)?)?;
+    let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != SCHEMA);
+    canonicalize_policy_tx(tx)?;
     let revision = previous
         .as_ref()
         .map_or(0, |meta| meta.stamp.revision)
@@ -435,11 +450,12 @@ fn bump_tx(
         None => resources.ok_or_else(invalid)?.ensure_binding(tx)?,
     };
     let meta = Meta {
+        schema: SCHEMA,
         stamp: Stamp {
             revision,
             writer: writer.to_string(),
         },
-        send_revision: if send_changed || previous.is_none() {
+        send_revision: if send_changed || policy_changed || previous.is_none() {
             revision
         } else {
             previous
@@ -456,7 +472,57 @@ fn bump_tx(
         resources: resource_stamp,
     };
     write_meta(tx, &meta)?;
+    if let Some(previous) = &previous {
+        super::bot_control::reassociate_tx(tx, previous, &meta, unchanged_control_groups)?;
+    }
     validate_size_tx(tx)
+}
+
+/// Existing projections already carry the before/after roster. Build this
+/// narrow map only after an actual shared change, never for last-seen traffic.
+fn control_group_ids(before: &Value, after: &Value) -> io::Result<HashSet<u32>> {
+    fn bindings(value: &Value) -> io::Result<BTreeMap<u32, &str>> {
+        value
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|group| {
+                let id = group["local_id"]
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or_else(invalid)?;
+                let openid = group["openid"].as_str().ok_or_else(invalid)?;
+                Ok((id, openid))
+            })
+            .collect()
+    }
+    let old = bindings(before)?;
+    let new = bindings(after)?;
+    Ok(old
+        .into_iter()
+        .filter_map(|(id, openid)| (new.get(&id) == Some(&openid)).then_some(id))
+        .collect())
+}
+
+/// Called only inside an already authorized profile transaction. Reads keep
+/// legacy preferences usable but never manufacture a new profile revision.
+fn canonicalize_policy_tx(tx: &mut Transaction<'_>) -> io::Result<bool> {
+    let Some(doc) = tx.read(store::CONFIG_RECORD)? else { return Ok(false) };
+    if doc.value.pointer("/llm/talk").is_some_and(Value::is_u64)
+        && doc.value.pointer("/llm/reply_tasks_per_hour").is_some()
+        && doc
+            .value
+            .pointer("/llm/decide/hourly_limit_enabled")
+            .is_some()
+    {
+        return Ok(false);
+    }
+    let cfg = store::parse_config(Some(doc))?.0;
+    tx.write(
+        store::CONFIG_RECORD,
+        serde_json::to_value(cfg).map_err(|_| invalid())?,
+    )?;
+    Ok(true)
 }
 
 fn validate_size_tx(tx: &Transaction<'_>) -> io::Result<()> {
@@ -529,15 +595,29 @@ where
         let before = projection(tx)?;
         let memory_before = tx.revision(memory::MEMORY_RECORD)?;
         let result = edit(tx)?;
-        let send_changed = before != projection(tx)?;
+        let policy_changed =
+            parse_meta(tx.read(RECORD)?)?.is_some_and(|meta| meta.schema != SCHEMA);
+        let after = projection(tx)?;
+        let send_changed = before != after || policy_changed;
         let changed = send_changed || memory_before != tx.revision(memory::MEMORY_RECORD)?;
         if changed {
+            let control_groups = if tx.revision(super::bot_control::RECORD)?.is_some() {
+                let (before, after) = if roster_only {
+                    (&before, &after)
+                } else {
+                    (&before["groups"], &after["groups"])
+                };
+                Some(control_group_ids(before, after)?)
+            } else {
+                None
+            };
             bump_tx(
                 tx,
                 &guard.writer,
                 &receipt,
                 send_changed,
                 resources.as_ref(),
+                control_groups.as_ref(),
             )?;
         }
         Ok((result, changed))
@@ -571,7 +651,7 @@ pub(crate) fn begin_text_edit(store: &Store, current_receipt: &str) -> io::Resul
     store.transaction(move |tx| {
         guard.check(tx)?;
         if parse_meta(tx.read(RECORD)?)?.is_none() {
-            bump_tx(tx, &guard.writer, &receipt, true, resources.as_ref())?;
+            bump_tx(tx, &guard.writer, &receipt, true, resources.as_ref(), None)?;
         }
         let mut meta = parse_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
         meta.text_pending = true;
@@ -591,7 +671,7 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     };
     store.transaction(move |tx| {
         guard.check(tx)?;
-        bump_tx(tx, &guard.writer, &receipt, false, resources.as_ref())
+        bump_tx(tx, &guard.writer, &receipt, false, resources.as_ref(), None)
     })?;
     schedule_push(store);
     Ok(())
@@ -600,7 +680,7 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
 /// Only the selected writer seeds existing installations. A never-saved empty
 /// standby cannot invent the canonical bot while waiting for its first copy.
 pub fn seed(store: &Store) -> io::Result<bool> {
-    if load(store)?.is_some() {
+    if load(store)?.is_some_and(|meta| meta.schema == SCHEMA) {
         return Ok(false);
     }
     let guard = WriteGuard::capture(store)?;
@@ -612,7 +692,7 @@ pub fn seed(store: &Store) -> io::Result<bool> {
         if tx.read(store::CONFIG_RECORD)?.is_none() {
             return Ok(false);
         }
-        bump_tx(tx, &guard.writer, &receipt, true, Some(&resources))?;
+        bump_tx(tx, &guard.writer, &receipt, true, Some(&resources), None)?;
         Ok(true)
     })
 }
@@ -621,7 +701,8 @@ pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Resul
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         return Ok(None);
     };
-    if meta.text_pending
+    if meta.schema != SCHEMA
+        || meta.text_pending
         || pending_stamp(snapshot.get(PENDING_META_RECORD).cloned())?
             .is_some_and(|stamp| stamp > meta.stamp)
     {
@@ -659,6 +740,7 @@ pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Resul
 impl Copy {
     pub fn validate(&self) -> io::Result<()> {
         if self.schema != SCHEMA
+            || self.meta.schema != SCHEMA
             || !self.meta.stamp.valid()
             || self.meta.text_pending
             || self.meta.send_revision == 0
@@ -859,7 +941,10 @@ pub(crate) fn apply_tx(
     if copy.meta.knowledge_receipt != knowledge_receipt {
         return Ok(false);
     }
-    if parse_meta(tx.read(RECORD)?)?.is_some_and(|meta| meta.stamp >= copy.meta.stamp)
+    let previous = parse_meta(tx.read(RECORD)?)?;
+    if previous
+        .as_ref()
+        .is_some_and(|meta| meta.stamp >= copy.meta.stamp)
         || pending_stamp(tx.read(PENDING_META_RECORD)?)?
             .is_some_and(|stamp| stamp > copy.meta.stamp)
     {
@@ -877,6 +962,11 @@ pub(crate) fn apply_tx(
         return Ok(false);
     }
     let mut cfg = store::parse_config(tx.read(store::CONFIG_RECORD)?)?.0;
+    let before_roster = tx
+        .revision(super::bot_control::RECORD)?
+        .is_some()
+        .then(|| roster_projection(tx))
+        .transpose()?;
     copy.settings.apply(&mut cfg);
     tx.write(
         store::CONFIG_RECORD,
@@ -893,6 +983,12 @@ pub(crate) fn apply_tx(
     )?;
     tx.write(memory::MEMORY_RECORD, copy.memory.clone())?;
     write_meta(tx, &copy.meta)?;
+    if let Some(previous) = previous {
+        let control_groups = before_roster
+            .map(|before| control_group_ids(&before, &roster_projection(tx)?))
+            .transpose()?;
+        super::bot_control::reassociate_tx(tx, &previous, &copy.meta, control_groups.as_ref())?;
+    }
     tx.write(PENDING_RECORD, Value::Null)?;
     tx.write(PENDING_META_RECORD, Value::Null)?;
     Ok(true)

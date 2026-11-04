@@ -628,7 +628,8 @@ impl TestCluster {
                     snapshot.notify_capable = node.worker.capable();
                     snapshot.notify_authority = node.worker.authority != Authority::None;
                     snapshot.notify_gateway_held = Some(false);
-                    snapshot.notify_bot_profile_sync = Some(true);
+                    snapshot.notify_bot_profile_sync_version =
+                        Some(crate::notify::bot_profile::SCHEMA);
                     snapshot.notify_bot_profile = Some(node.worker.bot_profile.clone());
                     snapshot.notify_bot_owner = Some(node.worker.bot_resolution.view.clone());
                     snapshot.notify_credentials_generation = Some(node.worker.cred_meta.generation);

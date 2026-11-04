@@ -169,8 +169,8 @@ export const LLM_SWITCHES = [
   {
     key: 'auto',
     home: 'gate',
-    label: '自动接话',
-    help: '名字命中、续话交给 Jev；其他消息按活跃度抽样。话量限制自动搭话的次数，@ 与引用机器人原话仍可直接答。需要 QQ 群管理员放开机器人可读消息范围。',
+    label: '未 @ 的群消息',
+    help: '开启后识别点名、续话，并按插话意愿考虑其他消息；关闭后仅回应 @ 和引用它的消息。需要 QQ 群管理员放开机器人可读消息范围。',
   },
   {
     key: 'direct',
@@ -326,10 +326,15 @@ export const IDS = {
   wakeChance: 'notify-llm-wake-chance',
   wakeError: 'notify-llm-wake-error',
   wakeNote: 'notify-llm-wake-note',
-  talkQuiet: 'notify-llm-talk-quiet',
-  talkNormal: 'notify-llm-talk-normal',
-  talkChatty: 'notify-llm-talk-chatty',
-  talkBudget: 'notify-llm-talk-budget',
+  talkRange: 'notify-llm-talk-range',
+  talkValue: 'notify-llm-talk-value',
+  talkHelp: 'notify-llm-talk-help',
+  talkMigration: 'notify-llm-talk-migration',
+  talkMigrationDismiss: 'notify-llm-talk-migration-dismiss',
+  talkJudgeNote: 'notify-llm-talk-judge-note',
+  postBotSeconds: 'notify-llm-post-bot-seconds',
+  replyLimitEnabled: 'notify-llm-reply-limit-enabled',
+  replyLimit: 'notify-llm-reply-limit',
   postBotNote: 'notify-llm-post-bot-note',
   providerList: 'notify-llm-provider-list',
   providerCount: 'notify-llm-provider-count',
@@ -393,6 +398,7 @@ export const IDS = {
   decideThreshold: 'notify-llm-decide-threshold',
   decideThresholdValue: 'notify-llm-decide-threshold-value',
   decidePerHour: 'notify-llm-decide-per-hour',
+  decideHourlyEnabled: 'notify-llm-decide-hourly-enabled',
   decideKey: 'notify-llm-decide-key',
   decideKeyState: 'notify-llm-decide-key-state',
   decideSave: 'notify-llm-decide-save',
@@ -957,6 +963,31 @@ export function groupReasonsByLayer(reasons) {
  * Decline after post-bot arm stays reason=judge_no + post_bot_next (no new id).
  * Drain Force-Jev reuses post_bot_jev/judge_* + inflight_followup (no inflight_force_jev).
  */
+function participationPolicyFields(row) {
+  return {
+    purpose: ['conversation', 'interjection'].includes(row.purpose) ? row.purpose : null,
+    willingness: Number.isInteger(row.willingness) && row.willingness >= 0 && row.willingness <= 100 ? row.willingness : null,
+    density_suppressed: row.density_suppressed === true,
+    next_at: Number.isSafeInteger(row.next_at) && row.next_at > 0 ? row.next_at : null,
+  };
+}
+
+export function participationPolicyLine(row, now = 0) {
+  const policy = participationPolicyFields(row);
+  const parts = [];
+  // Purpose identifies the recipient; judged only means a verdict was received.
+  // The actual verdict/admission/send result remains in the decision's reason.
+  if (policy.purpose === 'conversation') parts.push('对机器人说话');
+  if (policy.purpose === 'interjection') parts.push('主动插话');
+  if (policy.willingness !== null && policy.purpose !== 'conversation') parts.push(`插话意愿 ${policy.willingness}`);
+  if (policy.density_suppressed && policy.purpose !== 'conversation') parts.push('群消息或近期回复较密，插话机会降低');
+  if (policy.next_at && ['judge_hourly', 'judge_soon', 'budget_hourly', 'budget_soon'].includes(row.reason)) {
+    const wait = Math.max(0, policy.next_at - now);
+    if (wait > 0) parts.push(wait < 60 ? `约 ${Math.ceil(wait)} 秒后恢复` : `约 ${Math.ceil(wait / 60)} 分钟后恢复`);
+  }
+  return parts.join(' · ');
+}
+
 export function decisionStripRow(decision, catalog = []) {
   const row = decision && typeof decision === 'object' ? decision : {};
   const catalogList = Array.isArray(catalog) ? catalog : [];
@@ -1022,6 +1053,7 @@ export function decisionStripRow(decision, catalog = []) {
     : null;
 
   return {
+    ...participationPolicyFields(row),
     local_id: row.local_id,
     label: String(row.label ?? ''),
     at: row.at,
@@ -1096,6 +1128,7 @@ export function normalizeParticipation(value) {
     const localId = intOr(row.local_id, null);
     if (localId === null) return [];
     const base = {
+      ...participationPolicyFields(row),
       local_id: localId,
       label: String(row.label ?? ''),
       at: intOr(row.at, 0),
@@ -1433,7 +1466,8 @@ export function llmView(data) {
       pins: [],
       aliases: [],
       wake: normalizeWake(null),
-      talk: 'normal',
+      talk: 50,
+      replyTasksPerHour: null,
       search: normalizeSearch(null),
       knowledge: [],
       knowledgeSources: null,
@@ -1483,6 +1517,7 @@ export function llmView(data) {
     aliases: Array.isArray(llm.aliases) ? llm.aliases.map(String) : [],
     wake: wakeFromView(root),
     talk: normalizeTalk(llm.talk),
+    replyTasksPerHour: normalizeReplyTasksLimit(llm.reply_tasks_per_hour),
     // GET 的回读视图带 key_set；config 快照里没有，不能拿来判断密钥状态。
     search: normalizeSearch(root.llm?.search ?? llm.search),
     knowledge: normalizeKnowledgeDocs(root.llm?.knowledge),
@@ -1513,7 +1548,7 @@ export function llmView(data) {
     commentLive: (root.llm?.comment_live ?? llm.comment_live) === true,
     // 等评论的秒数也是普通配置字段，回读视图里没有时就落在 config 快照上。
     commentGrace: clampCommentGrace(root.llm?.comment_grace_secs ?? llm.comment_grace_secs),
-    // Read-only TTL for post-bot arm (backend knob); no panel control this chunk.
+    // Existing bounded follow-up window, edited with the shared settings dock.
     postBotJudgeSecs: clampPostBotJudgeSecs(root.llm?.post_bot_judge_secs ?? llm.post_bot_judge_secs),
     personas: normalizePersonas(root.llm?.personas ?? llm.personas),
     revision: intOr(root.revision, 0),
@@ -2212,7 +2247,8 @@ export function normalizeDecide(raw) {
     endpoint: String(source.endpoint ?? '').trim(),
     model: source.model === undefined ? LLM_DECIDE_DEFAULT_MODEL : String(source.model).trim(),
     confidence_permille: clampDecideConfidence(source.confidence_permille),
-    per_hour: clampDecidePerHour(source.per_hour),
+    per_hour: source.per_hour === 0 ? LLM_DECIDE_DEFAULT_PER_HOUR : clampDecidePerHour(source.per_hour),
+    hourly_limit_enabled: source.hourly_limit_enabled !== false,
     style: decideStyle(source.style),
     key_set: source.key_set === true,
   };
@@ -2264,6 +2300,7 @@ function decideFormValues(form = {}, saved = undefined) {
     model: form.model === undefined ? base.model : String(form.model).trim(),
     confidence_permille: confidence,
     per_hour: clampDecidePerHour(form.perHour, base.per_hour),
+    hourly_limit_enabled: form.hourlyLimitEnabled === undefined ? base.hourly_limit_enabled : form.hourlyLimitEnabled === true,
     style: form.style === undefined ? base.style : decideStyle(form.style),
   };
 }
@@ -2293,6 +2330,7 @@ export function decideDirty(saved, form = {}, keyTouched = false) {
     || values.model !== base.model
     || decidePercent(values.confidence_permille) !== decidePercent(base.confidence_permille)
     || values.per_hour !== base.per_hour
+    || values.hourly_limit_enabled !== base.hourly_limit_enabled
     || values.style !== base.style
     || keyTouched
     || form.apiKey !== undefined
@@ -2306,7 +2344,7 @@ export function decideErrorMessage(error) {
   if (error?.status === 409 || data.code === 'revision_conflict') {
     const current = intOr(data.current_revision, null);
     const suffix = current === null ? '' : `（服务器版本 ${current}）`;
-    return `判定设置已被其他页面改过${suffix}，刷新后再保存。`;
+    return `判定设置已被其他页面改过${suffix}，草稿已保留，请核对后重试。`;
   }
   const message = error?.body?.message || data.message || error?.message || '保存失败，稍后再试。';
   if (data.code === 'invalid_field' && data.field) return `${message}（${data.field}）`;
@@ -2457,19 +2495,27 @@ export function modelCatalogErrorMessage(error) {
   return body.message || error?.message || '获取可用模型失败，请稍后重试。';
 }
 
-export const TALK_PRESETS = {
-  quiet: { label: '话少', per5min: 2, minGap: 90, perHour: 6 },
-  normal: { label: '适中', per5min: 3, minGap: 45, perHour: 10 },
-  chatty: { label: '话多', per5min: 5, minGap: 20, perHour: 20 },
-};
-
+// Legacy words are read only; canonical writes use one continuous integer.
 export function normalizeTalk(value) {
-  return typeof value === 'string' && Object.hasOwn(TALK_PRESETS, value) ? value : 'normal';
+  if (Number.isInteger(value) && value >= 0 && value <= 100) return value;
+  return ({ quiet: 25, normal: 50, chatty: 100 })[value] ?? 50;
 }
 
-export function talkBudgetLine(value) {
-  const budget = TALK_PRESETS[normalizeTalk(value)];
-  return `每 5 分钟最多 ${budget.per5min} 句 · 普通消息至少隔 ${budget.minGap} 秒 · 每小时最多 ${budget.perHour} 句`;
+export function normalizeReplyTasksLimit(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 600 ? value : null;
+}
+
+export function talkHelpLine(value, auto = true, judge = true) {
+  if (!auto) return '未 @ 的群消息已关闭；只回应 @ 和引用它的消息，插话意愿会保留。';
+  if (normalizeTalk(value) === 0) return judge
+    ? '不主动插话；叫到它或接着聊时，仍由 Jev 判断是否回应。'
+    : '不主动插话；启用接话判定后，才能识别未 @ 的点名与续话。';
+  return '只调节主动加入别人聊天的意愿；群里越忙、最近回复越密，插话机会越低。点名和接着聊单独判断。';
+}
+
+function formInteger(value) {
+  if (typeof value === 'string' && !value.trim()) return NaN;
+  return Number(value);
 }
 
 export function llmPatch(input) {
@@ -2496,7 +2542,9 @@ export function llmPatch(input) {
   if (source.imageExtraHourly !== undefined) patch.image_extra_hourly = Number(source.imageExtraHourly);
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
   if (source.wake && typeof source.wake === 'object') patch.wake = normalizeWake(source.wake);
-  if (source.talk !== undefined) patch.talk = normalizeTalk(source.talk);
+  if (source.talk !== undefined) patch.talk = typeof source.talk === 'number' ? source.talk : formInteger(source.talk);
+  if (source.replyTasksPerHour !== undefined) patch.reply_tasks_per_hour = source.replyTasksPerHour === null ? null : formInteger(source.replyTasksPerHour);
+  if (source.postBotJudgeSecs !== undefined) patch.post_bot_judge_secs = formInteger(source.postBotJudgeSecs);
   // memory knobs 同理：只有显式带上才写入，避免旧保存路径抹掉后端默认。
   if (source.memory && typeof source.memory === 'object') {
     patch.memory = memoryKnobsPatch(source.memory, source.memoryFallback || null);
@@ -2559,6 +2607,8 @@ export function llmPatchMatches(patch, savedLlm) {
   if (JSON.stringify(aliases) !== JSON.stringify(patch.aliases)) return false;
   if (!(patch.wake === undefined || wakeMatches(patch.wake, savedLlm.wake))) return false;
   if (patch.talk !== undefined && normalizeTalk(savedLlm.talk) !== patch.talk) return false;
+  if (patch.reply_tasks_per_hour !== undefined && normalizeReplyTasksLimit(savedLlm.reply_tasks_per_hour) !== patch.reply_tasks_per_hour) return false;
+  if (patch.post_bot_judge_secs !== undefined && clampPostBotJudgeSecs(savedLlm.post_bot_judge_secs) !== patch.post_bot_judge_secs) return false;
   if (patch.memory !== undefined && !memoryKnobsMatches(patch.memory, savedLlm.memory)) return false;
   if (patch.tools !== undefined && !toolsMatches(patch.tools, savedLlm.tools)) return false;
   if (patch.knowledge_sources !== undefined && !sourceMapsMatch(patch.knowledge_sources, savedLlm.knowledge_sources)) return false;
@@ -2720,6 +2770,9 @@ function charLength(value) {
 // 配置补丁现在只管开关/接话模型/置顶；提供商走独立保存路径。
 export function validateLlmPatch(patch) {
   const problems = [];
+  if (patch?.talk !== undefined && (!Number.isInteger(patch.talk) || patch.talk < 0 || patch.talk > 100)) problems.push('插话意愿请填写 0–100 的整数。');
+  if (patch?.reply_tasks_per_hour !== undefined && patch.reply_tasks_per_hour !== null && (!Number.isInteger(patch.reply_tasks_per_hour) || patch.reply_tasks_per_hour < 1 || patch.reply_tasks_per_hour > 600)) problems.push('回话任务启动上限请填写每群每小时 1–600 次，或关闭限制。');
+  if (patch?.post_bot_judge_secs !== undefined && (!Number.isInteger(patch.post_bot_judge_secs) || patch.post_bot_judge_secs < 60 || patch.post_bot_judge_secs > 300)) problems.push('留意后续请填写 60–300 秒的整数。');
   if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) problems.push('Image View 模型需要同时选择提供商和型号。');
   if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) problems.push('额外 Image View 调用上限需为每小时 1–30 次。');
   const pinIssue = pinsProblem(patch?.pins);

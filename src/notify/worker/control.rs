@@ -90,8 +90,7 @@ impl Worker {
                 .restore_control(&copy.outbound, &self.roster, now);
             let mut memory = memory::lock(&self.llm_memory);
             memory.restore_asked(memory::Scope::Direct, &copy.direct_asked, now);
-            let mut mentions = self.llm_queries.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automatic = self.llm_auto.lock().unwrap_or_else(|p| p.into_inner());
+            let mut tasks = self.llm_tasks.lock().unwrap_or_else(|p| p.into_inner());
             let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
             for entry in &self.roster.groups {
                 let Some(group) = copy.groups.get(&entry.local_id) else {
@@ -101,14 +100,10 @@ impl Worker {
                     .entry(entry.openid.clone())
                     .or_default()
                     .restore_control(&group.queries, now);
-                mentions
+                tasks
                     .entry(entry.openid.clone())
                     .or_default()
-                    .restore_control(&group.mentions, now);
-                automatic
-                    .entry(entry.openid.clone())
-                    .or_default()
-                    .restore_control(&group.automatic, now);
+                    .restore_control(&group.tasks, now);
                 self.judge_calls
                     .entry(entry.openid.clone())
                     .or_default()
@@ -207,8 +202,7 @@ impl Worker {
         {
             let memory = memory::lock(&self.llm_memory);
             snapshot.direct_asked = memory.control_asked(memory::Scope::Direct, now);
-            let mentions = self.llm_queries.lock().unwrap_or_else(|p| p.into_inner());
-            let automatic = self.llm_auto.lock().unwrap_or_else(|p| p.into_inner());
+            let tasks = self.llm_tasks.lock().unwrap_or_else(|p| p.into_inner());
             let book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
             for entry in &self.roster.groups {
                 snapshot.groups.insert(
@@ -218,10 +212,7 @@ impl Worker {
                             .group_queries
                             .get(&entry.openid)
                             .map_or_else(Vec::new, |budget| budget.control(now)),
-                        mentions: mentions
-                            .get(&entry.openid)
-                            .map_or_else(Vec::new, |budget| budget.control(now)),
-                        automatic: automatic
+                        tasks: tasks
                             .get(&entry.openid)
                             .map_or_else(Vec::new, |budget| budget.control(now)),
                         judge: self

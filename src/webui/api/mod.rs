@@ -484,7 +484,7 @@ mod tests {
             notify_openid_rebind: None,
             notify_watch_sync: None,
             notify_group_watch_sync: None,
-            notify_bot_profile_sync: None,
+            notify_bot_profile_sync_version: None,
             notify_bot_profile: None,
             notify_bot_owner: None,
             bili_live: None,

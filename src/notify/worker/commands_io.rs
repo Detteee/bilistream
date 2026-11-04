@@ -365,8 +365,12 @@ impl Worker {
                 image,
                 brief,
                 force_followup,
+                route,
                 at,
             } => {
+                if !route.permit.is_current() {
+                    return;
+                }
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
                 self.answer_group_judged(
                     events::Asked {
@@ -378,8 +382,11 @@ impl Worker {
                         author: author.as_deref(),
                         brief: brief.as_ref(),
                         force_followup,
+                        purpose: route.purpose,
+                        sampling: Some(route.sampling),
+                        judged_trigger: Some(route.trigger),
                     },
-                    at,
+                    now.max(at),
                 );
             }
             GatewayEvent::FriendAdd {

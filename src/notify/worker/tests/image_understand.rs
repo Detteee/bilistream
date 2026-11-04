@@ -561,11 +561,17 @@ async fn a_judged_turn_keeps_its_selected_source_when_new_human_text_arrives() {
     // intentionally retires the gateway channel and its previous image slot.
     configure_judge(&store, &judge);
     tick_the_assistant(&store);
+    // Save policy before observation too: a later send-policy change retires
+    // local conversation/image state, which is separate from this test's
+    // immutable in-flight source contract.
+    switch_auto(&store);
     let (mut worker, now) = worker_with(&store).await;
+    worker.sample_roll = Some(0.999);
     worker
         .handle_gateway_event(with_image(chat("最初图片语境", "before-judge", now), &eyes))
         .await;
-    switch_auto(&store);
+    assert!(judge.requests().is_empty());
+    worker.sample_roll = Some(0.0);
     worker
         .handle_gateway_event(chat("这张是什么意思？", "judged-picture", now + 1))
         .await;
@@ -574,11 +580,21 @@ async fn a_judged_turn_keeps_its_selected_source_when_new_human_text_arrives() {
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(
+        &verdict,
+        GatewayEvent::Judged { image: Some(_), .. }
+    ));
     // The immutable candidate already belongs to the judged message. New text
     // consumes the one recent association but must not replace that candidate.
     worker
         .handle_gateway_event(chat("嗯", "later-human", now + 2))
         .await;
+    assert!(worker
+        .participation
+        .lock()
+        .unwrap()
+        .image_for(GROUP, "judged-picture")
+        .is_none());
     worker.handle_gateway_event(verdict).await;
     assert_eq!(wait_messages(&mock, 1).await.len(), 1);
     let body = writer.requests()[0].1.to_string();

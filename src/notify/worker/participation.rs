@@ -1,42 +1,29 @@
 //! Whether the assistant should join a group conversation, and how much the
 //! room is paying attention to it.
 //!
-//! One [`ParticipationBook`] owns every social fact about a group: the recent
-//! transcript, attention and fatigue, the mute a stop request opens, the
-//! sticker streak, sampling rate and the replies that really reached the group.
-//! The worker keeps only the pure rate limits.
-//!
-//! The distinction this module exists for is the one the old worker missed: a
-//! decision is not a send. [`ParticipationBook::plan`] says whether a line may
-//! be considered, [`ParticipationBook::can_answer_judged`] re-checks the
-//! ceiling when the judge comes back, and only
-//! [`ParticipationBook::note_sent`] — called after a real send — spends the talk
-//! budget, moves the streak or appends the bot's own transcript line.
+//! One book owns the transcript, exact-identity continuation anchor and soft
+//! activity/fatigue feedback. Worker owns attempt-based infrastructure limits.
+//! A judgement is not a send: only `record_reply` applies social pressure and
+//! opens a continuation. Late unsolicited verdicts reuse their original roll.
 
 use std::collections::{HashMap, VecDeque};
 
 pub(crate) use crate::notify::bot_control::MUTE_SECS;
 use crate::notify::config::Talk;
 use crate::notify::llm::decide::Hints;
+use super::pipeline::{Purpose, Sampling};
 use crate::notify::llm::memory::{
     ConsolidationCounts, ConsolidationWindow, CONSOLIDATION_COOLDOWN_SECS,
 };
 use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, TranscriptBudget};
 use crate::notify::llm::Trigger;
 
-/// A follow-up is only a continuation while it stays this short. A long
-/// message is a new thought even when it arrives right after our own line.
-pub(super) const SHORT_LINE_CHARS: usize = 8;
-/// A continuation must arrive this soon after our reply.
-pub(super) const CONTINUE_SECS: u64 = 120;
 /// Attention the room has for the assistant when nothing happened.
 pub(super) const ATTENTION_BASELINE: f32 = 0.15;
 /// Attention above the baseline halves every four minutes.
 pub(super) const ATTENTION_HALF_LIFE_SECS: f32 = 240.0;
 /// Fatigue halves every five minutes.
 pub(super) const FATIGUE_HALF_LIFE_SECS: f32 = 300.0;
-const TALK_WINDOW_SECS: u64 = 300;
-const HOUR_SECS: u64 = 3600;
 const HEARD_WINDOW_SECS: u64 = 600;
 const HEARD_CAP: usize = 600;
 const CONSOLIDATION_LINES: u64 = 20;
@@ -130,6 +117,8 @@ impl Signal {
 pub(crate) enum Entry {
     /// The line was recorded and may be considered.
     Proceed,
+    /// Already observed, without a newly recognized @ or quote of this bot.
+    Duplicate,
     /// The group asked the assistant to stop (or it still is muted).
     /// `requested` is true only for the line that asked.
     Muted { until: u64, requested: bool },
@@ -139,6 +128,7 @@ pub(crate) enum Entry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Answer {
     pub(super) trigger: Trigger,
+    pub(super) purpose: Purpose,
 }
 
 /// Why a line is not answered.
@@ -154,8 +144,6 @@ pub(super) enum Ignore {
     JudgeOff,
     /// The sticker streak is already being answered.
     Sticker,
-    /// The speaking cap or the cold-line gap has been reached.
-    Budget,
 }
 
 /// Inputs to one participation decision. Wake switches only select no-Jev doors.
@@ -164,7 +152,6 @@ pub(super) struct Gate {
     pub(super) judge_ready: bool,
     pub(super) post_bot_ttl: u64,
     pub(super) talk: Talk,
-    pub(super) target: u32,
     pub(super) hints: Hints,
     pub(super) roll: f32,
 }
@@ -176,29 +163,23 @@ impl Gate {
             auto,
             judge_ready,
             post_bot_ttl,
-            talk: Talk::Normal,
-            target: 60,
+            talk: Talk::default(),
             hints: Hints::default(),
             roll: 0.0,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Pull {
-    Plain,
-    Lifted,
-    Certain,
-}
-
-fn sample(pull: Pull, rate: usize, fatigue: f32, talk: Talk, target: u32) -> f32 {
-    let base = (talk.budget().share * target as f32 / rate.max(30) as f32).clamp(0.03, 0.5)
-        * (1.0 - fatigue.clamp(0.0, 1.0) / 2.0);
-    match pull {
-        Pull::Certain => 1.0,
-        Pull::Lifted => base.max(0.6),
-        Pull::Plain => base,
-    }
+/// Continuous social consideration. The paid judge limit does not change it.
+fn sample(informative: bool, rate: usize, fatigue: f32, talk: Talk) -> f32 {
+    let willingness = f32::from(talk.value()) / 100.0;
+    let opportunity = if informative {
+        1.0 - (1.0 - willingness).powi(2)
+    } else {
+        willingness
+    };
+    let activity = (120.0 / rate.max(1) as f32).min(1.0);
+    (opportunity * activity * (1.0 - fatigue.clamp(0.0, 1.0)).powi(2)).clamp(0.0, 1.0)
 }
 
 /// What the worker should do with an unaddressed line.
@@ -220,9 +201,11 @@ pub(super) struct JudgeSnapshot {
     pub(super) attention: f32,
     pub(super) fatigue: f32,
     pub(super) unasked_streak: u32,
-    pub(super) budget_left: u32,
     pub(super) recent_share: f32,
     pub(super) sampled_p: f32,
+    pub(super) sampling: Sampling,
+    pub(super) trigger: Trigger,
+    pub(super) followup: bool,
     pub(super) hints: Hints,
 }
 
@@ -464,6 +447,10 @@ pub(crate) struct Decision {
     pub(crate) judged: bool,
     pub(crate) probability: Option<u32>,
     pub(crate) sampled_permille: Option<u32>,
+    pub(crate) purpose: Option<Purpose>,
+    pub(crate) willingness: Option<u8>,
+    pub(crate) density_suppressed: bool,
+    pub(crate) next_at: Option<u64>,
     pub(crate) intent: Option<String>,
     pub(crate) outcome: DecisionOutcome,
     /// True when this row is the post-bot armed next (Jev force / decline flag).
@@ -683,6 +670,12 @@ impl std::fmt::Debug for RecentImage {
 }
 
 #[derive(Debug)]
+struct Continuation {
+    source_msg: String,
+    replied_at: u64,
+}
+
+#[derive(Debug)]
 pub(super) struct GroupState {
     log: RoomLog,
     attention: Attention,
@@ -690,7 +683,7 @@ pub(super) struct GroupState {
     sticker_streak: u32,
     unasked_streak: u32,
     last_reply_at: Option<u64>,
-    spoken: VecDeque<u64>,
+    continuation: Option<Continuation>,
     heard: VecDeque<u64>,
     identities: Identities,
     consolidation: ConsolidationClock,
@@ -716,7 +709,7 @@ impl GroupState {
             sticker_streak: 0,
             unasked_streak: 0,
             last_reply_at: None,
-            spoken: VecDeque::new(),
+            continuation: None,
             heard: VecDeque::new(),
             identities: Identities::default(),
             consolidation: ConsolidationClock::default(),
@@ -745,17 +738,18 @@ pub(crate) struct ParticipationBook {
 impl ParticipationBook {
     /// Only restrictive social state survives takeover. Transcript, attention,
     /// speaker identities and conversation arms remain local to this process.
+    /// Bounded heard timestamps preserve the sampling density after takeover.
     pub(crate) fn control(&self, group: &str, now: u64) -> crate::notify::bot_control::Social {
         let Some(state) = self.groups.get(group) else { return Default::default() };
         let mut attention = state.attention;
         attention.decay(now);
         crate::notify::bot_control::Social {
             mute_until: state.mute_until,
-            spoken: state
-                .spoken
+            heard: state
+                .heard
                 .iter()
                 .copied()
-                .filter(|at| *at <= now && now.saturating_sub(*at) < HOUR_SECS)
+                .filter(|at| *at <= now && now.saturating_sub(*at) < HEARD_WINDOW_SECS)
                 .collect(),
             last_reply_at: state.last_reply_at,
             fatigue: attention.fatigue,
@@ -778,7 +772,7 @@ impl ParticipationBook {
             .entry(group.into())
             .or_insert_with(|| GroupState::new(now));
         state.mute_until = held.mute_until;
-        state.spoken = held.spoken.into();
+        state.heard = held.heard.into();
         state.last_reply_at = held.last_reply_at;
         state.attention.decay(now);
         state.attention.fatigue = held.fatigue;
@@ -796,8 +790,18 @@ impl ParticipationBook {
             state.inflight_followup = None;
             state.force_jev_once = false;
             state.recent_image = None;
+            state.continuation = None;
         }
     }
+    pub(super) fn clear_continuations(&mut self) {
+        for state in self.groups.values_mut() {
+            state.continuation = None;
+            clear_post_bot(state);
+            state.inflight_followup = None;
+            state.force_jev_once = false;
+        }
+    }
+
     /// Observe only a human message, before entry_from inserts its log line.
     /// No bytes are fetched here. RoomLog's existing message identities make
     /// duplicate gateway deliveries incapable of consuming/resetting the slot.
@@ -886,6 +890,9 @@ impl ParticipationBook {
     pub(super) fn retain_images(&mut self, mut allowed: impl FnMut(&str) -> bool) {
         for (group, state) in &mut self.groups {
             if !allowed(group) {
+                state.continuation = None;
+                clear_post_bot(state);
+                state.inflight_followup = None;
                 state.recent_image = None;
                 if let Some(followup) = &mut state.inflight_followup {
                     followup.image = None;
@@ -924,7 +931,15 @@ impl ParticipationBook {
         // `GROUP_MESSAGE_CREATE`. The log merges the second copy, and a merge
         // must not charge attention, advance the sticker run or grow the
         // streak a second time.
-        let had_stop = existing_stop(&state.log, &line.msg_id);
+        let existing = state
+            .log
+            .lines()
+            .find(|held| !line.msg_id.is_empty() && held.msg_id == line.msg_id);
+        let had_stop = existing.is_some_and(|held| held.stop);
+        // QQ may deliver the ordinary sighting before its official @ event.
+        // That stronger recipient evidence is the only duplicate that may
+        // enter admission again; a declined/failed judge is not a new message.
+        let newly_addressed = signal.addressed() && existing.is_some_and(|held| !held.addressed);
         // A muted group is being observed, not courted: its `@`s still enter
         // the transcript, but they must not refill the attention the stop
         // request emptied. Expiry is checked here so the first line after the
@@ -973,6 +988,9 @@ impl ParticipationBook {
             state.mute_until = state.mute_until.max(now.saturating_add(MUTE_SECS));
             state.attention.level = 0.0;
             state.attention.fatigue = 1.0;
+            state.continuation = None;
+            clear_post_bot(state);
+            state.inflight_followup = None;
             return Entry::Muted {
                 until: state.mute_until,
                 requested: true,
@@ -983,13 +1001,14 @@ impl ParticipationBook {
                 until,
                 requested: false,
             },
+            None if !inserted && !newly_addressed => Entry::Duplicate,
             None => Entry::Proceed,
         }
     }
 
     /// The bot posted an automated go-live notice. It enters the transcript
     /// (so memory recall and the judge can see what the group was told) but it
-    /// is not a reply and spends no talk budget.
+    /// is not a reply and applies no reply-density feedback.
     pub(super) fn note_notice(
         &mut self,
         group: &str,
@@ -1018,10 +1037,10 @@ impl ParticipationBook {
 
     /// Decide what an already-recorded line may do next.
     ///
-    /// Addressed lines answer directly. With Jev ready, every other door feeds
-    /// sampling; the talk budget is checked before a paid judgement.
+    /// Explicit addresses answer directly. Implicit conversation cues bypass
+    /// sampling only until Jev determines their actual recipient.
     pub(super) fn plan(&mut self, group: &str, now: u64, signal: Signal, gate: Gate) -> Plan {
-        let post_bot_ttl = clamp_post_bot_judge_secs(gate.post_bot_ttl);
+        let ttl = clamp_post_bot_judge_secs(gate.post_bot_ttl);
         let state = self
             .groups
             .entry(group.to_string())
@@ -1030,39 +1049,35 @@ impl ParticipationBook {
         if let Some(until) = muted_until(state, now) {
             return Plan::Ignore(Ignore::Muted(until));
         }
-        // TTL: expired arm clears before any door; then the ordinary ladder.
-        expire_post_bot(state, now, post_bot_ttl);
-        // `entry` records the line before this is called; without one there is
-        // nothing to answer.
-        let Some(line) = state.log.last() else {
-            return Plan::Ignore(Ignore::Disabled);
-        };
-        // Layer 2 wake + hard auto: `@` / ReplyToBot always answer; D3 consume.
+        expire_post_bot(state, now, ttl);
+        expire_continuation(state, now, ttl);
+        let Some(line) = state.log.last() else { return Plan::Ignore(Ignore::Disabled) };
         if signal.addressed() {
-            let Some(trigger) = signal.trigger() else {
-                return Plan::Ignore(Ignore::Disabled);
-            };
+            let Some(trigger) = signal.trigger() else { return Plan::Ignore(Ignore::Disabled) };
             clear_post_bot(state);
-            return Plan::Answer(Answer { trigger });
+            return Plan::Answer(Answer {
+                trigger,
+                purpose: Purpose::Conversation,
+            });
         }
-        // One sticker is a joke; the rest of the run is the same joke.
-        // Hard Ignore — does not consume the arm (sticker_streak stays armed).
         if line.sticker && state.sticker_streak > 1 {
             return Plan::Ignore(Ignore::Sticker);
         }
-        // NameHit / Topic / Chance / Continue / Judged need 自动接话.
-        // auto_off: do not burn Jev; do not consume the arm (R13).
         if !gate.auto {
+            state.continuation = None;
             return Plan::Ignore(Ignore::Disabled);
         }
-        // Force Jev: post_bot arm OR one-shot drain flag (D3 / Q3 — same
-        // AskJudge path; observibility uses post_bot_jev or judge_* + flag).
-        let force_jev = state.post_bot_next || state.force_jev_once;
-        if state.force_jev_once {
-            state.force_jev_once = false;
+        let continuing = continue_ready(state, line);
+        if same_continuing_person(state, &line.msg_id)
+            && line.quote.as_ref().is_some_and(|quote| !quote.ours)
+            && signal != Signal::NameHit
+            && !gate.hints.named
+        {
+            state.continuation = None;
         }
-        let continuing = continue_ready(state, now, line, signal);
-        let warm = force_jev || gate.hints.named || signal == Signal::NameHit || continuing;
+        let forced = state.post_bot_next || state.force_jev_once;
+        state.force_jev_once = false;
+        let warm = forced || gate.hints.named || signal == Signal::NameHit || continuing;
         let trigger = match signal {
             Signal::NameHit => Some(Trigger::NameHit),
             Signal::TopicHit => Some(Trigger::TopicHit),
@@ -1073,44 +1088,50 @@ impl ParticipationBook {
         if !gate.judge_ready && trigger.is_none() {
             return Plan::Ignore(Ignore::JudgeOff);
         }
-        if !talk_check(state, now, gate.talk, warm) {
-            return Plan::Ignore(Ignore::Budget);
+        let informative = gate.hints.topic
+            || gate.hints.question
+            || !gate.hints.memes.is_empty()
+            || signal == Signal::TopicHit;
+        let p = sample(
+            informative,
+            recent(&state.heard, now, HEARD_WINDOW_SECS) * 6,
+            state.attention.fatigue,
+            gate.talk,
+        );
+        if (!gate.judge_ready || !warm) && (!gate.roll.is_finite() || gate.roll >= p) {
+            return Plan::Ignore(Ignore::Sampled(p));
         }
         if gate.judge_ready {
-            let pull = if warm {
-                Pull::Certain
-            } else if gate.hints.topic
-                || gate.hints.question
-                || !gate.hints.memes.is_empty()
-                || signal == Signal::TopicHit
-            {
-                Pull::Lifted
-            } else {
-                Pull::Plain
-            };
-            let rate = recent(&state.heard, now, HEARD_WINDOW_SECS) * 6;
-            let p = sample(pull, rate, state.attention.fatigue, gate.talk, gate.target);
-            if !gate.roll.is_finite() || gate.roll >= p {
-                return Plan::Ignore(Ignore::Sampled(p));
-            }
-            let mut view = snapshot(state, now, gate.talk);
+            let mut view = snapshot(state, now);
             view.sampled_p = p;
+            view.sampling = Sampling {
+                roll: gate.roll,
+                probability: p,
+                informative,
+            };
+            view.trigger = trigger.unwrap_or(Trigger::Judged);
+            view.followup = forced || continuing;
             view.hints = gate.hints;
             return Plan::AskJudge(view);
         }
         match trigger {
-            Some(trigger) => Plan::Answer(Answer { trigger }),
+            Some(trigger) => Plan::Answer(Answer {
+                trigger,
+                purpose: Purpose::Interjection,
+            }),
             None => Plan::Ignore(Ignore::JudgeOff),
         }
     }
 
-    /// The judge said yes. Re-check everything that could have changed while
-    /// it was thinking; nothing is consumed here, only [`Self::note_sent`] is.
+    /// A late interjection must still pass the original roll under the stricter
+    /// of its captured/current social state. A confirmed conversation bypasses it.
     pub(super) fn can_answer_judged(
         &mut self,
         group: &str,
         now: u64,
         talk: Talk,
+        purpose: Purpose,
+        sampling: Option<Sampling>,
     ) -> Result<Answer, Ignore> {
         let state = self
             .groups
@@ -1120,17 +1141,52 @@ impl ParticipationBook {
         if let Some(until) = muted_until(state, now) {
             return Err(Ignore::Muted(until));
         }
-        if !talk_check(state, now, talk, true) {
-            return Err(Ignore::Budget);
+        if purpose == Purpose::Interjection {
+            let Some(saved) = sampling else { return Err(Ignore::Sampled(0.0)) };
+            let current = sample(saved.informative, recent(&state.heard, now, HEARD_WINDOW_SECS) * 6, state.attention.fatigue, talk);
+            let p = saved.probability.min(current);
+            if !saved.roll.is_finite() || saved.roll >= p {
+                return Err(Ignore::Sampled(p));
+            }
         }
         Ok(Answer {
             trigger: Trigger::Judged,
+            purpose,
         })
+    }
+
+    /// A semantic no/third-party answer ends only the anchored person's exchange.
+    /// Failed judges never call this method, so their original TTL remains intact.
+    pub(super) fn judged_recipient(&mut self, group: &str, msg_id: &str, judged_at: u64, speak: bool, purpose: Purpose) {
+        let Some(state) = self.groups.get_mut(group) else { return };
+        if (!speak || purpose != Purpose::Conversation)
+            && state
+                .continuation
+                .as_ref()
+                .is_some_and(|anchor| anchor.replied_at <= judged_at)
+            && same_continuing_person(state, msg_id)
+        {
+            state.continuation = None;
+        }
     }
 
     /// A reply really reached the group. `text` is what the group saw, so the
     /// judge's transcript contains the same line its own prompt produced.
+    #[cfg(test)]
     pub(super) fn note_sent(&mut self, group: &str, now: u64, trigger: Trigger, text: &str) {
+        let source = self.groups.get(group).and_then(|state| state.log.lines().filter(|line| matches!(line.speaker, Speaker::Member(_))).last()).map(|line| line.msg_id.clone()).unwrap_or_default();
+        self.record_reply(group, now, trigger, Purpose::for_trigger(trigger), &source, text);
+    }
+
+    pub(super) fn record_reply(
+        &mut self,
+        group: &str,
+        now: u64,
+        trigger: Trigger,
+        purpose: Purpose,
+        source_msg: &str,
+        text: &str,
+    ) {
         let state = self
             .groups
             .entry(group.to_string())
@@ -1142,9 +1198,8 @@ impl ParticipationBook {
         let msg_id = format!("bot:{now}:{}", state.log.len());
         state.log.push(LogLine::bot(now, text, msg_id));
         state.last_reply_at = Some(now);
-        if proactive(trigger) {
+        if purpose == Purpose::Interjection {
             state.unasked_streak = state.unasked_streak.saturating_add(1);
-            state.spoken.push_back(now);
         } else {
             state.unasked_streak = 0;
         }
@@ -1152,7 +1207,15 @@ impl ParticipationBook {
         if matches!(trigger, Trigger::Continue) {
             state.metrics.continues = state.metrics.continues.saturating_add(1);
         }
-        prune(&mut state.spoken, now, HOUR_SECS);
+        state.continuation = state
+            .identities
+            .0
+            .get(source_msg)
+            .and_then(|identity| identity.openid.as_ref())
+            .map(|_| Continuation {
+                source_msg: source_msg.into(),
+                replied_at: now,
+            });
         arm_post_bot(state, now);
     }
 
@@ -1403,6 +1466,12 @@ impl ParticipationBook {
             judged,
             probability,
             sampled_permille: None,
+            purpose: trigger
+                .filter(|trigger| matches!(trigger, Trigger::Mention | Trigger::ReplyToBot))
+                .map(Purpose::for_trigger),
+            willingness: None,
+            density_suppressed: false,
+            next_at: None,
             intent: intent.map(str::to_string),
             outcome,
             post_bot_next,
@@ -1487,6 +1556,34 @@ impl ParticipationBook {
             .find(|row| row.group == group && row.msg_id == msg_id)
         {
             row.sampled_permille = Some((p.clamp(0.0, 1.0) * 1000.0).round() as u32);
+        }
+    }
+
+    pub(super) fn note_policy(
+        &mut self,
+        group: &str,
+        msg_id: &str,
+        purpose: Option<Purpose>,
+        willingness: u8,
+        next_at: Option<u64>,
+    ) {
+        let density = self
+            .groups
+            .get(group)
+            .is_some_and(|state| state.attention.fatigue > 0.0 || state.heard.len() > 20);
+        if let Some(row) = self
+            .decisions
+            .iter_mut()
+            .find(|row| row.group == group && row.msg_id == msg_id)
+        {
+            if purpose.is_some() {
+                row.purpose = purpose;
+            }
+            row.willingness = Some(willingness);
+            row.density_suppressed = density;
+            if next_at.is_some() {
+                row.next_at = next_at;
+            }
         }
     }
 
@@ -1645,8 +1742,8 @@ impl ParticipationBook {
     #[cfg(test)]
     pub(super) fn judge_snapshot(&self, group: &str, now: u64) -> JudgeSnapshot {
         match self.groups.get(group) {
-            Some(state) => snapshot(state, now, Talk::Normal),
-            None => snapshot(&GroupState::new(now), now, Talk::Normal),
+            Some(state) => snapshot(state, now),
+            None => snapshot(&GroupState::new(now), now),
         }
     }
 
@@ -1687,25 +1784,6 @@ pub(super) fn stop_request(text: &str, addressed: bool) -> bool {
     STOP_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
-/// Whether the recent tail already holds this message with a stop request.
-/// Mirrors the window `RoomLog::push` merges into, so both agree on what a
-/// duplicate is before the push changes the answer.
-fn existing_stop(log: &RoomLog, msg_id: &str) -> bool {
-    if msg_id.is_empty() {
-        return false;
-    }
-    let skip = log.lines().count().saturating_sub(8);
-    log.lines()
-        .skip(skip)
-        .find(|line| line.msg_id == msg_id)
-        .is_some_and(|line| line.stop)
-}
-
-/// Unaddressed sends: table-driven ([`super::pipeline::DoorPolicy`]).
-fn proactive(trigger: Trigger) -> bool {
-    super::pipeline::DoorPolicy::for_trigger(trigger).spends_talk
-}
-
 /// The mute, after dropping one that has expired. `now >= until` ends it.
 fn muted_until(state: &mut GroupState, now: u64) -> Option<u64> {
     if state.mute_until == 0 {
@@ -1740,25 +1818,28 @@ fn expire_post_bot(state: &mut GroupState, now: u64, ttl: u64) -> bool {
     }
 }
 
-/// Continue is an adjacency rule, not a mood: the line immediately before
-/// this one must be the bot, the line must be short, recent and the same
-/// exchange, and the bot must not already have answered unasked in this burst.
-fn continue_ready(state: &GroupState, now: u64, line: &LogLine, signal: Signal) -> bool {
-    signal == Signal::Skip
-        && !line.sticker
-        && line.quote.as_ref().is_none_or(|quote| quote.ours)
-        && line.text.chars().count() <= SHORT_LINE_CHARS
-        && state
-            .log
-            .penultimate()
-            .is_some_and(|before| before.speaker == Speaker::Bot && !before.notice)
-        && state
-            .last_reply_at
-            .is_some_and(|at| now.saturating_sub(at) <= CONTINUE_SECS)
-        && state.unasked_streak == 0
+fn same_continuing_person(state: &GroupState, msg_id: &str) -> bool {
+    let Some(anchor) = &state.continuation else { return false };
+    let source = state.identities.0.get(&anchor.source_msg).and_then(|identity| identity.openid.as_deref());
+    let current = state.identities.0.get(msg_id).and_then(|identity| identity.openid.as_deref());
+    source.is_some() && source == current
 }
 
-fn snapshot(state: &GroupState, now: u64, talk: Talk) -> JudgeSnapshot {
+fn continue_ready(state: &GroupState, line: &LogLine) -> bool {
+    !line.sticker
+        && line.quote.as_ref().is_none_or(|quote| quote.ours)
+        && same_continuing_person(state, &line.msg_id)
+}
+
+fn expire_continuation(state: &mut GroupState, now: u64, ttl: u64) {
+    if state.continuation.as_ref().is_some_and(|anchor| now.saturating_sub(anchor.replied_at) > ttl
+        || !state.log.lines().any(|line| line.msg_id == anchor.source_msg)
+        || state.identities.0.get(&anchor.source_msg).is_none_or(|identity| identity.openid.is_none())) {
+        state.continuation = None;
+    }
+}
+
+fn snapshot(state: &GroupState, now: u64) -> JudgeSnapshot {
     let mut attention = state.attention;
     attention.decay(now);
     let (ours, ours_age_secs) = match state.log.last_ours() {
@@ -1779,32 +1860,17 @@ fn snapshot(state: &GroupState, now: u64, talk: Talk) -> JudgeSnapshot {
         attention: attention.level,
         fatigue: attention.fatigue,
         unasked_streak: state.unasked_streak,
-        budget_left: talk_left(state, now, talk),
         recent_share,
         sampled_p: 0.0,
+        sampling: Sampling {
+            roll: 1.0,
+            probability: 0.0,
+            informative: false,
+        },
+        trigger: Trigger::Judged,
+        followup: false,
         hints: Hints::default(),
     }
-}
-
-fn talk_left(state: &GroupState, now: u64, talk: Talk) -> u32 {
-    let budget = talk.budget();
-    budget
-        .per_5min
-        .saturating_sub(recent(&state.spoken, now, TALK_WINDOW_SECS))
-        .min(
-            budget
-                .per_hour
-                .saturating_sub(recent(&state.spoken, now, HOUR_SECS)),
-        ) as u32
-}
-
-fn talk_check(state: &GroupState, now: u64, talk: Talk, warm: bool) -> bool {
-    talk_left(state, now, talk) > 0
-        && (warm
-            || state
-                .spoken
-                .back()
-                .is_none_or(|at| now.saturating_sub(*at) >= talk.budget().min_gap_secs))
 }
 
 fn recent(times: &VecDeque<u64>, now: u64, window: u64) -> usize {
@@ -1888,7 +1954,8 @@ mod tests {
         target.restore_control(GROUP, &control, 1030);
         let state = &target.groups[GROUP];
         assert_eq!(state.mute_until, 1002 + MUTE_SECS);
-        assert_eq!(state.spoken, VecDeque::from([1001]));
+        assert_eq!(state.heard, VecDeque::from([1000, 1002]));
+        assert!(state.continuation.is_none());
         assert!(state.log.lines().next().is_none());
         assert!(!state.post_bot_next);
         assert!(state.inflight_followup.is_none());
@@ -1921,7 +1988,8 @@ mod tests {
         matches!(
             plan,
             Plan::Answer(Answer {
-                trigger: Trigger::Continue
+                trigger: Trigger::Continue,
+                ..
             })
         )
     }
@@ -1999,7 +2067,7 @@ mod tests {
             Plan::Ignore(Ignore::Muted(1_600))
         ));
         assert!(matches!(
-            book.can_answer_judged(GROUP, 1_100, Talk::Normal),
+            book.can_answer_judged(GROUP, 1_100, Talk::default(), Purpose::Conversation, None),
             Err(Ignore::Muted(1_600))
         ));
     }
@@ -2184,7 +2252,6 @@ mod tests {
         };
         assert!(close(view.sampled_p, 0.5));
         assert!(close(view.attention, ATTENTION_BASELINE));
-        assert_eq!(view.budget_left, 3);
         let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
         gate.roll = 0.5;
         assert!(
@@ -2193,20 +2260,25 @@ mod tests {
     }
 
     #[test]
-    fn fatigue_scales_sampling_and_hints_lift_it() {
-        assert!(close(sample(Pull::Plain, 30, 0.6, Talk::Normal, 60), 0.35));
-        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Normal, 60), 0.1));
-        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Quiet, 60), 0.05));
-        assert!(close(sample(Pull::Plain, 600, 0.0, Talk::Chatty, 60), 0.2));
-        assert!(close(
-            sample(Pull::Plain, 6000, 1.0, Talk::Normal, 60),
-            0.015
-        ));
-        assert!(close(
-            sample(Pull::Lifted, 6000, 1.0, Talk::Normal, 60),
-            0.6
-        ));
-        assert_eq!(sample(Pull::Certain, 6000, 1.0, Talk::Quiet, 60), 1.0);
+    fn continuous_sampling_is_monotonic_without_positive_floors() {
+        assert!(close(sample(false, 30, 0.6, Talk::default()), 0.08));
+        assert!(close(sample(true, 600, 0.6, Talk::default()), 0.024));
+        for informative in [false, true] {
+            for rate in [1, 30, 120, 600, 6000] {
+                for fatigue in [0.0, 0.2, 0.6, 1.0] {
+                    let mut prior = 0.0;
+                    for value in 0..=100 {
+                        let p = sample(informative, rate, fatigue, Talk::new(value).unwrap());
+                        assert!(p >= prior && (0.0..=1.0).contains(&p));
+                        if value == 0 {
+                            assert_eq!(p, 0.0);
+                        }
+                        prior = p;
+                    }
+                }
+            }
+        }
+        assert!(sample(false, 600, 0.6, Talk::new(100).unwrap()) < 0.04);
     }
 
     #[test]
@@ -2260,30 +2332,40 @@ mod tests {
     }
 
     #[test]
-    fn continue_needs_a_short_line_right_after_our_own_reply() {
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
-        assert!(is_continue(&book.plan(
+    fn same_person_long_followup_is_considered_at_zero_willingness() {
+        let mut book = ParticipationBook::default();
+        book.entry_from(
             GROUP,
-            1_010,
-            Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
-
-        // A long line is a new thought, not the second half of ours.
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(
-            GROUP,
-            1_010,
-            member(1_010, "这是一句明显超过八个字的回复", "m1"),
-            Signal::Skip,
+            1000,
+            member(1000, "在吗", "root"),
+            Signal::Addressed,
+            Some("actual-a"),
         );
-        assert!(!is_continue(&book.plan(
+        book.record_reply(
             GROUP,
-            1_010,
+            1001,
+            Trigger::Mention,
+            Purpose::Conversation,
+            "root",
+            "在",
+        );
+        book.clear_post_bot(GROUP);
+        book.entry_from(
+            GROUP,
+            1010,
+            member(1010, "我还想继续请教刚才的很长一个问题", "long"),
             Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
+            Some("actual-a"),
+        );
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        gate.roll = 0.99;
+        let Plan::AskJudge(view) = book.plan(GROUP, 1010, Signal::Skip, gate) else {
+            panic!("valid continuation must reach recipient judgement")
+        };
+        assert_eq!(view.trigger, Trigger::Continue);
+        assert_eq!(view.sampled_p, 0.0);
+        assert!(view.followup);
     }
 
     #[test]
@@ -2322,58 +2404,156 @@ mod tests {
     }
 
     #[test]
-    fn continue_ends_when_a_human_line_comes_in_between() {
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_005, member(1_005, "嗯", "m1"), Signal::Skip);
-        book.entry(GROUP, 1_010, member(1_010, "可爱", "m2"), Signal::Skip);
-        // The line before the candidate is the human's, not ours.
-        assert!(!is_continue(&book.plan(
+    fn other_people_do_not_extend_or_steal_the_continuation() {
+        let mut book = ParticipationBook::default();
+        book.entry_from(
             GROUP,
-            1_010,
+            1000,
+            member(1000, "在吗", "root"),
+            Signal::Addressed,
+            Some("actual-a"),
+        );
+        book.record_reply(
+            GROUP,
+            1001,
+            Trigger::Mention,
+            Purpose::Conversation,
+            "root",
+            "在",
+        );
+        book.clear_post_bot(GROUP);
+        book.entry_from(
+            GROUP,
+            1010,
+            member(1010, "别的话题", "other"),
             Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
+            Some("actual-b"),
+        );
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        assert!(matches!(
+            book.plan(GROUP, 1010, Signal::Skip, gate),
+            Plan::Ignore(Ignore::Sampled(0.0))
+        ));
+        assert_eq!(
+            book.groups[GROUP].continuation.as_ref().unwrap().replied_at,
+            1001
+        );
+        book.entry_from(
+            GROUP,
+            1020,
+            member(1020, "我继续问之前那件事情", "follow"),
+            Signal::Skip,
+            Some("actual-a"),
+        );
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        assert!(matches!(
+            book.plan(GROUP, 1020, Signal::Skip, gate),
+            Plan::AskJudge(_)
+        ));
     }
 
     #[test]
-    fn continue_expires_after_two_minutes() {
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_120, member(1_120, "可爱", "m1"), Signal::Skip);
-        assert!(is_continue(&book.plan(
-            GROUP,
-            1_120,
-            Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
-
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_121, member(1_121, "可爱", "m1"), Signal::Skip);
-        assert!(!is_continue(&book.plan(
-            GROUP,
-            1_121,
-            Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
+    fn continuation_expires_at_original_ttl_or_missing_identity() {
+        for (at, keep_identity, expected) in [
+            (1121, true, true),
+            (1122, true, false),
+            (1010, false, false),
+        ] {
+            let mut book = ParticipationBook::default();
+            book.entry_from(
+                GROUP,
+                1000,
+                member(1000, "在吗", "root"),
+                Signal::Addressed,
+                Some("actual-a"),
+            );
+            book.record_reply(
+                GROUP,
+                1001,
+                Trigger::Mention,
+                Purpose::Conversation,
+                "root",
+                "在",
+            );
+            book.clear_post_bot(GROUP);
+            if !keep_identity {
+                book.groups.get_mut(GROUP).unwrap().identities.0.clear();
+            }
+            book.entry_from(
+                GROUP,
+                at,
+                member(at, "接着解释这个问题", "follow"),
+                Signal::Skip,
+                Some("actual-a"),
+            );
+            let mut gate = Gate::test(true, true, 120);
+            gate.talk = Talk::new(0).unwrap();
+            assert_eq!(
+                matches!(book.plan(GROUP, at, Signal::Skip, gate), Plan::AskJudge(_)),
+                expected
+            );
+        }
     }
 
     #[test]
-    fn continue_is_never_given_twice_in_a_row() {
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
-        assert!(is_continue(&book.plan(
+    fn continuation_renews_only_after_a_real_answer_and_semantic_no_ends_it() {
+        let mut book = ParticipationBook::default();
+        book.entry_from(
             GROUP,
-            1_010,
-            Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
-        book.note_sent(GROUP, 1_010, Trigger::Continue, "可爱");
-        book.entry(GROUP, 1_020, member(1_020, "再发", "m2"), Signal::Skip);
-        assert!(!is_continue(&book.plan(
+            1000,
+            member(1000, "在吗", "root"),
+            Signal::Addressed,
+            Some("actual-a"),
+        );
+        book.record_reply(
             GROUP,
-            1_020,
+            1001,
+            Trigger::Mention,
+            Purpose::Conversation,
+            "root",
+            "在",
+        );
+        for step in 1..=4 {
+            let at = 1001 + step * 20;
+            let id = format!("follow-{step}");
+            book.entry_from(
+                GROUP,
+                at,
+                member(at, "继续解释后面的内容", &id),
+                Signal::Skip,
+                Some("actual-a"),
+            );
+            book.clear_post_bot(GROUP);
+            let mut gate = Gate::test(true, true, 120);
+            gate.talk = Talk::new(0).unwrap();
+            assert!(matches!(
+                book.plan(GROUP, at, Signal::Skip, gate),
+                Plan::AskJudge(_)
+            ));
+            book.record_reply(
+                GROUP,
+                at,
+                Trigger::Continue,
+                Purpose::Conversation,
+                &id,
+                "继续答",
+            );
+            assert_eq!(
+                book.groups[GROUP].continuation.as_ref().unwrap().replied_at,
+                at
+            );
+        }
+        book.entry_from(
+            GROUP,
+            1100,
+            member(1100, "谢谢哈哈", "end"),
             Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
+            Some("actual-a"),
+        );
+        book.judged_recipient(GROUP, "end", 1100, false, Purpose::Conversation);
+        assert!(book.groups[GROUP].continuation.is_none());
     }
 
     #[test]
@@ -2425,36 +2605,45 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_line_waits_for_the_preset_gap_but_a_name_hit_does_not() {
-        for talk in [Talk::Quiet, Talk::Normal, Talk::Chatty] {
-            let mut book = ParticipationBook::default();
-            book.note_sent(GROUP, 1_000, Trigger::Judged, "前一句");
-            book.clear_post_bot(GROUP);
-            let gap = talk.budget().min_gap_secs;
-            book.entry(
+    fn no_cold_gap_or_named_probability_bypass_remains() {
+        let mut book = ParticipationBook::default();
+        book.note_sent(GROUP, 1000, Trigger::Mention, "前一句");
+        book.clear_post_bot(GROUP);
+        book.entry(
+            GROUP,
+            1001,
+            member(1001, "普通长消息", "candidate"),
+            Signal::Skip,
+        );
+        assert!(matches!(
+            book.plan(GROUP, 1001, Signal::Skip, Gate::test(true, true, 120)),
+            Plan::AskJudge(_)
+        ));
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        gate.roll = 0.8;
+        let Plan::AskJudge(view) = book.plan(GROUP, 1001, Signal::NameHit, gate) else {
+            panic!("name is worth judging")
+        };
+        assert!(matches!(
+            book.can_answer_judged(
                 GROUP,
-                1_000 + gap - 1,
-                member(1_000 + gap - 1, "普通的一条很长的群聊消息", "m1"),
-                Signal::Skip,
-            );
-            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
-            gate.talk = talk;
-            assert!(matches!(
-                book.plan(GROUP, 1_000 + gap - 1, Signal::Skip, gate),
-                Plan::Ignore(Ignore::Budget)
-            ));
-            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
-            gate.talk = talk;
-            assert!(matches!(
-                book.plan(GROUP, 1_000 + gap, Signal::Skip, gate),
-                Plan::AskJudge(_)
-            ));
-            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
-            gate.talk = talk;
-            assert!(
-                matches!(book.plan(GROUP, 1_010, Signal::NameHit, gate), Plan::AskJudge(view) if view.sampled_p == 1.0)
-            );
-        }
+                1001,
+                Talk::new(0).unwrap(),
+                Purpose::Interjection,
+                Some(view.sampling)
+            ),
+            Err(Ignore::Sampled(0.0))
+        ));
+        assert!(book
+            .can_answer_judged(
+                GROUP,
+                1001,
+                Talk::new(0).unwrap(),
+                Purpose::Conversation,
+                Some(view.sampling)
+            )
+            .is_ok());
     }
 
     #[test]
@@ -2497,25 +2686,42 @@ mod tests {
     }
 
     #[test]
-    fn continue_waits_for_the_automatic_door_too() {
-        let mut book = after_our_reply_clear_arm(1_000);
-        book.entry(GROUP, 1_010, member(1_010, "可爱", "m1"), Signal::Skip);
-        // Eligible for Continue, but Continue is an automatic door.
+    fn disabling_automatic_messages_clears_the_continuation_anchor() {
+        let mut book = ParticipationBook::default();
+        book.entry_from(
+            GROUP,
+            1000,
+            member(1000, "在吗", "root"),
+            Signal::Addressed,
+            Some("actual-a"),
+        );
+        book.record_reply(
+            GROUP,
+            1001,
+            Trigger::Mention,
+            Purpose::Conversation,
+            "root",
+            "在",
+        );
+        book.clear_post_bot(GROUP);
+        book.entry_from(
+            GROUP,
+            1010,
+            member(1010, "继续解释这个问题", "follow"),
+            Signal::Skip,
+            Some("actual-a"),
+        );
         assert!(matches!(
-            book.plan(
-                GROUP,
-                1_010,
-                Signal::Skip,
-                Gate::test(false, false, POST_BOT_JUDGE_SECS)
-            ),
+            book.plan(GROUP, 1010, Signal::Skip, Gate::test(false, true, 120)),
             Plan::Ignore(Ignore::Disabled)
         ));
-        assert!(is_continue(&book.plan(
-            GROUP,
-            1_010,
-            Signal::Skip,
-            Gate::test(true, false, POST_BOT_JUDGE_SECS)
-        )));
+        assert!(book.groups[GROUP].continuation.is_none());
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        assert!(matches!(
+            book.plan(GROUP, 1010, Signal::Skip, gate),
+            Plan::Ignore(Ignore::Sampled(0.0))
+        ));
     }
 
     #[test]
@@ -2556,7 +2762,8 @@ mod tests {
                 Gate::test(true, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
-                trigger: Trigger::TopicHit
+                trigger: Trigger::TopicHit,
+                ..
             })
         ));
 
@@ -2571,7 +2778,8 @@ mod tests {
                 Gate::test(true, false, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
-                trigger: Trigger::Chance
+                trigger: Trigger::Chance,
+                ..
             })
         ));
 
@@ -2606,7 +2814,6 @@ mod tests {
         assert_eq!(snapshot.ours.as_deref(), Some("在"));
         assert_eq!(snapshot.ours_age_secs, Some(8));
         assert_eq!(snapshot.unasked_streak, 0);
-        assert_eq!(snapshot.budget_left, 3);
     }
 
     #[test]
@@ -2734,7 +2941,9 @@ mod tests {
         let before = book.judge_snapshot(GROUP, 1_000);
         assert_eq!(before.log.len(), 1);
         assert_eq!(before.ours, None);
-        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
+        assert!(book
+            .can_answer_judged(GROUP, 1_000, Talk::default(), Purpose::Conversation, None)
+            .is_ok());
         // Deciding still has not written a line of ours.
         assert_eq!(book.judge_snapshot(GROUP, 1_000).log.len(), 1);
 
@@ -2749,108 +2958,163 @@ mod tests {
     }
 
     #[test]
-    fn every_unaddressed_send_spends_talk_but_addressed_sends_do_not() {
-        for trigger in [
-            Trigger::NameHit,
-            Trigger::Continue,
-            Trigger::TopicHit,
-            Trigger::Chance,
-            Trigger::Judged,
-        ] {
+    fn every_actual_reply_suppresses_later_interjections_once() {
+        for purpose in [Purpose::Conversation, Purpose::Interjection] {
             let mut book = ParticipationBook::default();
-            book.note_sent(GROUP, 1_000, Trigger::Mention, "在");
-            book.note_sent(GROUP, 1_000, Trigger::ReplyToBot, "哦");
-            assert_eq!(book.judge_snapshot(GROUP, 1_000).budget_left, 3);
-            book.note_sent(GROUP, 1_000, trigger, "嗯");
-            assert_eq!(
-                book.judge_snapshot(GROUP, 1_000).budget_left,
-                2,
-                "{trigger:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_talk_cap_counts_sends_and_reopens_on_the_window_boundary() {
-        let mut book = ParticipationBook::default();
-        for at in [1_000, 1_001] {
-            assert!(book.can_answer_judged(GROUP, at, Talk::Normal).is_ok());
-        }
-        for step in 0..3 {
-            book.note_sent(GROUP, 1_000 + step * 10, Trigger::Judged, "嗯");
-        }
-        assert_eq!(
-            book.can_answer_judged(GROUP, 1_030, Talk::Normal),
-            Err(Ignore::Budget)
-        );
-        assert!(book.can_answer_judged(GROUP, 1_300, Talk::Normal).is_ok());
-        assert_eq!(book.judge_snapshot(GROUP, 1_300).budget_left, 1);
-        assert_eq!(book.judge_snapshot(GROUP, 1_320).budget_left, 3);
-    }
-
-    #[test]
-    fn spent_caps_stop_the_judge_even_on_a_warm_line() {
-        for talk in [Talk::Quiet, Talk::Normal, Talk::Chatty] {
-            let mut book = ParticipationBook::default();
-            for step in 0..talk.budget().per_5min as u64 {
-                book.note_sent(GROUP, 1_000 + step * 3, Trigger::Judged, "嗯");
-            }
-            book.entry(
+            book.record_reply(
                 GROUP,
-                1_030,
-                member(1_030, "今晚直播", "m1"),
-                Signal::TopicHit,
+                1000,
+                Trigger::Judged,
+                purpose,
+                "source",
+                "一条逻辑回复",
             );
-            let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
-            gate.talk = talk;
-            assert!(matches!(
-                book.plan(GROUP, 1_030, Signal::TopicHit, gate),
-                Plan::Ignore(Ignore::Budget)
-            ));
+            assert!(close(book.judge_snapshot(GROUP, 1000).fatigue, 0.2));
+            assert_eq!(book.snapshot(1000).groups[0].metrics.replies, 1);
+            assert!(
+                sample(
+                    false,
+                    120,
+                    book.judge_snapshot(GROUP, 1000).fatigue,
+                    Talk::default()
+                ) < 0.5
+            );
         }
     }
 
     #[test]
-    fn sampling_and_judgements_do_not_spend_talk() {
+    fn confirmed_conversations_are_not_cut_by_old_social_caps() {
         let mut book = ParticipationBook::default();
-        book.entry(GROUP, 1_000, member(1_000, "随便说说", "m1"), Signal::Skip);
-        let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
+        for step in 0..21 {
+            let now = 1000 + step * 10;
+            assert!(book
+                .can_answer_judged(
+                    GROUP,
+                    now,
+                    Talk::new(0).unwrap(),
+                    Purpose::Conversation,
+                    None
+                )
+                .is_ok());
+            book.record_reply(
+                GROUP,
+                now,
+                Trigger::Judged,
+                Purpose::Conversation,
+                "source",
+                "回复",
+            );
+        }
+        assert_eq!(book.snapshot(1210).groups[0].metrics.replies, 21);
+        assert!(book.judge_snapshot(GROUP, 1210).fatigue > 0.9);
+    }
+
+    #[test]
+    fn high_density_still_considers_names_but_does_not_approve_interjections() {
+        let mut book = ParticipationBook::default();
+        for step in 0..5 {
+            book.note_sent(GROUP, 1000 + step, Trigger::Mention, "回复");
+        }
+        book.entry(
+            GROUP,
+            1005,
+            member(1005, "叫机器人名字", "name"),
+            Signal::NameHit,
+        );
+        let mut gate = Gate::test(true, true, 120);
+        gate.roll = 0.8;
+        let Plan::AskJudge(view) = book.plan(GROUP, 1005, Signal::NameHit, gate) else {
+            panic!("must ask recipient")
+        };
+        assert!(book
+            .can_answer_judged(
+                GROUP,
+                1005,
+                Talk::default(),
+                Purpose::Conversation,
+                Some(view.sampling)
+            )
+            .is_ok());
+        assert!(matches!(
+            book.can_answer_judged(
+                GROUP,
+                1005,
+                Talk::default(),
+                Purpose::Interjection,
+                Some(view.sampling)
+            ),
+            Err(Ignore::Sampled(_))
+        ));
+    }
+
+    #[test]
+    fn sampling_and_judgements_do_not_create_social_pressure() {
+        let mut book = ParticipationBook::default();
+        book.entry(
+            GROUP,
+            1000,
+            member(1000, "随便说说", "candidate"),
+            Signal::Skip,
+        );
+        let mut gate = Gate::test(true, true, 120);
         gate.roll = 1.0;
         assert!(matches!(
-            book.plan(GROUP, 1_000, Signal::Skip, gate),
+            book.plan(GROUP, 1000, Signal::Skip, gate),
             Plan::Ignore(Ignore::Sampled(_))
         ));
-        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
-        assert!(book.groups.get(GROUP).unwrap().spoken.is_empty());
-        assert_eq!(book.judge_snapshot(GROUP, 1_000).budget_left, 3);
+        assert!(book
+            .can_answer_judged(GROUP, 1000, Talk::default(), Purpose::Conversation, None)
+            .is_ok());
+        assert_eq!(book.judge_snapshot(GROUP, 1000).fatigue, 0.0);
+        assert_eq!(book.snapshot(1000).groups[0].metrics.replies, 0);
     }
 
     #[test]
-    fn a_judged_yes_rechecks_caps_and_mutes_but_not_decayed_attention() {
+    fn late_interjection_reuses_its_roll_under_stricter_density_and_mute() {
         let mut book = ParticipationBook::default();
         book.entry(
             GROUP,
-            1_000,
-            member(1_000, "今晚直播", "m1"),
-            Signal::TopicHit,
+            1000,
+            member(1000, "普通消息", "candidate"),
+            Signal::Skip,
         );
-        assert!(book.can_answer_judged(GROUP, 1_000, Talk::Normal).is_ok());
-        assert!(book.can_answer_judged(GROUP, 1_240, Talk::Normal).is_ok());
-        for step in 0..3 {
-            book.note_sent(GROUP, 1_240 + step * 3, Trigger::Judged, "嗯");
-        }
-        assert_eq!(
-            book.can_answer_judged(GROUP, 1_250, Talk::Normal),
-            Err(Ignore::Budget)
-        );
-        book.entry(
-            GROUP,
-            1_251,
-            member(1_251, "闭嘴", "stop"),
-            Signal::Addressed,
-        );
+        let saved = Sampling {
+            roll: 0.4,
+            probability: 0.5,
+            informative: false,
+        };
+        assert!(book
+            .can_answer_judged(
+                GROUP,
+                1000,
+                Talk::default(),
+                Purpose::Interjection,
+                Some(saved)
+            )
+            .is_ok());
+        book.note_sent(GROUP, 1000, Trigger::Mention, "其他回复");
         assert!(matches!(
-            book.can_answer_judged(GROUP, 1_251, Talk::Normal),
+            book.can_answer_judged(
+                GROUP,
+                1001,
+                Talk::default(),
+                Purpose::Interjection,
+                Some(saved)
+            ),
+            Err(Ignore::Sampled(_))
+        ));
+        assert!(book
+            .can_answer_judged(
+                GROUP,
+                1001,
+                Talk::default(),
+                Purpose::Conversation,
+                Some(saved)
+            )
+            .is_ok());
+        book.entry(GROUP, 1002, member(1002, "闭嘴", "stop"), Signal::Addressed);
+        assert!(matches!(
+            book.can_answer_judged(GROUP, 1002, Talk::default(), Purpose::Conversation, None),
             Err(Ignore::Muted(_))
         ));
     }
@@ -2881,7 +3145,6 @@ mod tests {
         assert!(close(snapshot.attention, ATTENTION_BASELINE));
         assert_eq!(snapshot.fatigue, 0.0);
         assert_eq!(snapshot.unasked_streak, 0);
-        assert_eq!(snapshot.budget_left, 3);
     }
 
     #[test]
@@ -2997,24 +3260,24 @@ mod tests {
     }
 
     #[test]
-    fn a_post_bot_arm_skips_the_cold_gap_but_not_the_cap() {
-        let mut book = after_our_reply(1_000);
-        book.note_sent(GROUP, 1_000, Trigger::Judged, "第一句");
-        book.entry(GROUP, 1_010, member(1_010, "这是什么", "m1"), Signal::Skip);
-        assert!(
-            matches!(book.plan(GROUP, 1_010, Signal::Skip, Gate::test(true, true, POST_BOT_JUDGE_SECS)), Plan::AskJudge(view) if view.sampled_p == 1.0)
-        );
-        book.note_sent(GROUP, 1_010, Trigger::Continue, "第二句");
-        book.note_sent(GROUP, 1_020, Trigger::NameHit, "第三句");
-        book.entry(GROUP, 1_030, member(1_030, "再说", "m2"), Signal::NameHit);
+    fn a_post_bot_arm_never_bypasses_zero_for_a_judged_interjection() {
+        let mut book = after_our_reply(1000);
+        book.entry(GROUP, 1010, member(1010, "随便说说", "next"), Signal::Skip);
+        let mut gate = Gate::test(true, true, 120);
+        gate.talk = Talk::new(0).unwrap();
+        gate.roll = 0.7;
+        let Plan::AskJudge(view) = book.plan(GROUP, 1010, Signal::Skip, gate) else {
+            panic!("post-bot candidate")
+        };
         assert!(matches!(
-            book.plan(
+            book.can_answer_judged(
                 GROUP,
-                1_030,
-                Signal::NameHit,
-                Gate::test(true, true, POST_BOT_JUDGE_SECS)
+                1010,
+                Talk::new(0).unwrap(),
+                Purpose::Interjection,
+                Some(view.sampling)
             ),
-            Plan::Ignore(Ignore::Budget)
+            Err(Ignore::Sampled(0.0))
         ));
     }
 
@@ -3035,7 +3298,8 @@ mod tests {
                 Gate::test(true, true, POST_BOT_JUDGE_SECS)
             ),
             Plan::Answer(Answer {
-                trigger: Trigger::Mention
+                trigger: Trigger::Mention,
+                ..
             })
         ));
         assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
@@ -3076,7 +3340,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_inbound_does_not_consume_post_bot_arm() {
+    fn a_stop_clears_conversation_arms_before_any_later_input() {
         let mut book = after_our_reply(1_000);
         // Stop request mutes; entry returns Muted (worker would stop — R10).
         let entry = book.entry(GROUP, 1_010, member(1_010, "闭嘴", "m1"), Signal::Addressed);
@@ -3087,7 +3351,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+        assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
         // plan while muted still does not clear (and returns Muted).
         assert!(matches!(
             book.plan(
@@ -3098,7 +3362,7 @@ mod tests {
             ),
             Plan::Ignore(Ignore::Muted(_))
         ));
-        assert!(book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
+        assert!(!book.is_post_bot_armed(GROUP, 1_010, POST_BOT_JUDGE_SECS));
     }
 
     #[test]
@@ -3174,7 +3438,7 @@ mod tests {
         let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
         gate.roll = 0.9;
         assert!(
-            matches!(book.plan(GROUP, 1_010, Signal::Skip, gate), Plan::AskJudge(view) if view.sampled_p == 1.0)
+            matches!(book.plan(GROUP, 1_010, Signal::Skip, gate), Plan::AskJudge(view) if view.sampled_p < 1.0)
         );
         let mut gate = Gate::test(true, true, POST_BOT_JUDGE_SECS);
         gate.roll = 0.9;
@@ -3325,5 +3589,179 @@ mod tests {
                 "RAM identities must have opaque Debug"
             );
         }
+    }
+    #[test]
+    fn continuation_uses_actual_identity_and_ends_on_quote_pruning_disable_or_owner_loss() {
+        for cause in [
+            "collision",
+            "anonymous",
+            "third_party",
+            "pruned",
+            "disabled",
+            "owner",
+        ] {
+            let mut book = ParticipationBook::default();
+            book.entry_from(
+                GROUP,
+                1000,
+                member(1000, "在吗", "root"),
+                Signal::Addressed,
+                Some("actual-a"),
+            );
+            book.record_reply(
+                GROUP,
+                1001,
+                Trigger::Mention,
+                Purpose::Conversation,
+                "root",
+                "在",
+            );
+            book.clear_post_bot(GROUP);
+            let mut line = member(1010, "继续刚刚的那个长问题", "follow");
+            if cause == "third_party" {
+                line = line.quoting(Some(Quoted {
+                    text: "第三方说的内容".into(),
+                    ours: false,
+                }));
+            }
+            let author = match cause {
+                "collision" => Some("actual-b"),
+                "anonymous" => None,
+                _ => Some("actual-a"),
+            };
+            // All lines deliberately use the same model-visible tag. Raw-map
+            // identity remains decisive; the tag never authorizes continuation.
+            book.entry_from(GROUP, 1010, line, Signal::Skip, author);
+            if cause == "pruned" {
+                book.groups
+                    .get_mut(GROUP)
+                    .unwrap()
+                    .identities
+                    .0
+                    .remove("root");
+            }
+            if cause == "owner" {
+                book.retire_owner();
+            }
+            let mut gate = Gate::test(cause != "disabled", true, 120);
+            gate.talk = Talk::new(0).unwrap();
+            assert!(
+                matches!(book.plan(GROUP, 1010, Signal::Skip, gate), Plan::Ignore(_)),
+                "{cause}"
+            );
+            if matches!(cause, "third_party" | "pruned" | "disabled" | "owner") {
+                assert!(book.groups[GROUP].continuation.is_none(), "{cause}");
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_quiet_and_busy_replays_record_candidates_judgements_starts_and_sends() {
+        fn replay(
+            willingness: u8,
+            hours: u64,
+            gap: u64,
+            seed: u64,
+        ) -> (usize, usize, usize, usize) {
+            let mut state = seed;
+            let mut attention = Attention::new(1000);
+            let mut heard = VecDeque::new();
+            let mut candidates = 0;
+            let mut judgements = 0;
+            let mut starts = 0;
+            let mut sends = 0;
+            let mut last_judge = None;
+            let mut last_task = None;
+            for step in 0..hours * 3600 / gap {
+                let now = 1000 + step * gap;
+                attention.decay(now);
+                prune(&mut heard, now, HEARD_WINDOW_SECS);
+                heard.push_back(now);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let roll = (state >> 40) as f32 / 16_777_216.0;
+                let p = sample(
+                    false,
+                    heard.len() * 6,
+                    attention.fatigue,
+                    Talk::new(willingness).unwrap(),
+                );
+                if roll >= p {
+                    continue;
+                }
+                candidates += 1;
+                if last_judge.is_some_and(|at| now - at < 5) {
+                    continue;
+                }
+                last_judge = Some(now);
+                judgements += 1;
+                // A fixed independent semantic fixture admits every third
+                // considered input, not a tuned function of willingness.
+                if step % 3 != 0 {
+                    continue;
+                }
+                if last_task.is_some_and(|at| now - at < 3) {
+                    continue;
+                }
+                last_task = Some(now);
+                starts += 1;
+                sends += 1;
+                attention.pay();
+            }
+            (candidates, judgements, starts, sends)
+        }
+        for hours in [1, 6] {
+            for gap in [3, 60] {
+                let mut totals = Vec::new();
+                for value in [0, 25, 50, 75, 100] {
+                    let mut all = (0, 0, 0, 0);
+                    for seed in 1..=16 {
+                        let n = replay(value, hours, gap, seed);
+                        all.0 += n.0;
+                        all.1 += n.1;
+                        all.2 += n.2;
+                        all.3 += n.3;
+                    }
+                    assert!(all.0 >= all.1 && all.1 >= all.2 && all.2 == all.3);
+                    if value == 0 {
+                        assert_eq!(all, (0, 0, 0, 0));
+                    }
+                    totals.push(all);
+                }
+                assert!(
+                    totals.windows(2).all(|pair| pair[1].3 >= pair[0].3),
+                    "{hours}h gap={gap}: {totals:?}"
+                );
+                eprintln!("synthetic {hours}h gap={gap} (candidate,judge,start,send): {totals:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn retiring_a_send_policy_clears_pending_judges_without_resetting_restrictions() {
+        let mut book = ParticipationBook::default();
+        book.entry_from(
+            GROUP,
+            1000,
+            member(1000, "在吗", "root"),
+            Signal::Addressed,
+            Some("actual-a"),
+        );
+        book.record_reply(
+            GROUP,
+            1001,
+            Trigger::Mention,
+            Purpose::Conversation,
+            "root",
+            "在",
+        );
+        book.set_judge_inflight(GROUP, 1002, true);
+        let before = book.control(GROUP, 1002);
+        book.retire_owner();
+        assert!(!book.groups[GROUP].judge_inflight);
+        assert!(book.groups[GROUP].continuation.is_none());
+        assert!(!book.groups[GROUP].post_bot_next);
+        assert_eq!(book.control(GROUP, 1002), before);
     }
 }

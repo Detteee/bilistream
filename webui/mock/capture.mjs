@@ -12,6 +12,7 @@ import { checkPlatformEditors } from './platform-edit-checks.mjs';
 import { checkStreamActions } from './stream-action-checks.mjs';
 import { checkNotifyWatch } from './notify-watch-checks.mjs';
 import { checkNotifyBot } from './notify-bot-checks.mjs';
+import { checkNotifyTalk } from './notify-talk-checks.mjs';
 // Owner-decided record fixtures (log wording ratchet): session numbers fuse
 // as `频道_N` one tone before the first `：`/`；` separator, platform codes
 // stay bracket tokens for the chip pass, and no ASCII `( )`, `，` chains or
@@ -646,6 +647,7 @@ async function main() {
     });
     await checkNotifyWatch({ base, context, command, evaluate, waitFor, captureDir, capture: process.argv[2] ? capture : async () => {} });
     await checkNotifyBot({ base, context, command, evaluate, waitFor, captureDir, capture: process.argv[2] ? capture : async () => {} });
+    await checkNotifyTalk({ base, context, command, evaluate, waitFor, captureDir, capture: process.argv[2] ? capture : async () => {} });
     await command('session.end', {});
   } finally {
     ws?.close(); browser.kill(); server.closeAllConnections(); server.close();

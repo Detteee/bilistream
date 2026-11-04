@@ -571,8 +571,17 @@ pub fn peer_supports_bot_profile(node: &str) -> bool {
     crate::cluster::cluster_state_read()
         .nodes
         .get(node)
-        .and_then(|status| status.notify_bot_profile_sync)
-        .unwrap_or(false)
+        .and_then(|status| status.notify_bot_profile_sync_version)
+        .is_some_and(|version| version >= super::bot_profile::SCHEMA)
+}
+
+/// The authenticated pull header covers a just-upgraded peer whose new
+/// heartbeat has not arrived. Version 1 is the retired preset policy.
+pub fn pull_sends_bot_profile(advertised: bool, request_version: Option<&str>) -> bool {
+    advertised
+        || request_version
+            .and_then(|version| version.parse::<u8>().ok())
+            .is_some_and(|version| version >= super::bot_profile::SCHEMA)
 }
 
 pub fn peer_supports_group_watch(node: &str) -> bool {

@@ -2975,7 +2975,7 @@ fn the_assistant_has_its_own_budget_so_chatter_cannot_eat_a_query() {
     use crate::notify::worker::budget::Allowed;
     let mut query = Budget::default();
     let mut chatter = Budget::default();
-    let at = |budget: &mut Budget, now| budget.allow(now, LLM_AT_MIN_SECS, LLM_AT_PER_HOUR);
+    let at = |budget: &mut Budget, now| budget.allow_optional(now, LLM_TASK_MIN_SECS, None);
     let ask =
         |budget: &mut Budget, now| budget.allow(now, GROUP_QUERY_MIN_SECS, GROUP_QUERY_PER_HOUR);
     assert_eq!(at(&mut chatter, 1_000), Allowed::Ok);

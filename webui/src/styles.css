@@ -6206,47 +6206,94 @@ html.light-theme .analytics {
   font-weight: 600;
 }
 
-#view-notify .notify-llm-talk-options {
+#view-notify .notify-llm-talk-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5.5rem;
+  align-items: center;
+  gap: var(--sp-4);
+}
+
+#view-notify .notify-llm-talk-scale {
+  min-width: 0;
+}
+
+#view-notify .notify-llm-talk-scale input[type="range"] {
+  width: 100%;
+  min-height: 1.5rem;
+  margin: 0;
+  accent-color: var(--brand);
+}
+
+#view-notify .notify-llm-talk-controls input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  text-align: center;
+  font-size: 1.1rem;
+  font-variant-numeric: tabular-nums;
+}
+
+#view-notify .notify-llm-talk-notice {
   display: flex;
+  gap: var(--sp-3);
+  align-items: center;
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--line);
+}
+
+#view-notify .notify-llm-talk-notice > small { flex: 1; }
+#view-notify .notify-llm-talk-notice > button { flex-shrink: 0; }
+#view-notify .notify-llm-talk-notice[hidden] { display: none; }
+
+#view-notify .notify-llm-talk-endpoints {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  color: var(--text-mute);
+  font-size: .76rem;
+  margin-top: var(--sp-2);
+}
+
+#view-notify .notify-llm-talk input:focus-visible,
+#view-notify .notify-llm-talk-advanced summary:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 3px;
+}
+
+#view-notify .notify-llm-talk-advanced {
+  margin: var(--sp-4) 0;
+  border-block: 1px solid var(--line);
+}
+
+#view-notify .notify-llm-talk-advanced > summary {
+  padding: var(--sp-3) 0;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-weight: 550;
+}
+
+#view-notify .notify-llm-talk-advanced-body {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(17rem, 100%), 1fr));
+  gap: var(--sp-4);
+  padding-bottom: var(--sp-4);
+}
+
+#view-notify .notify-llm-unit-input {
+  display: flex;
+  align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
 }
 
-#view-notify .notify-llm-talk-options label {
-  position: relative;
-  flex: 1;
-  max-width: 8rem;
-  min-width: 4rem;
-  cursor: pointer;
+#view-notify .notify-llm-unit-input input {
+  width: 6.5rem;
+  min-width: 0;
 }
 
-#view-notify .notify-llm-talk-options input {
-  position: absolute;
-  opacity: 0;
-}
-
-#view-notify .notify-llm-talk-options span {
-  display: block;
-  padding: var(--sp-2) var(--sp-3);
-  text-align: center;
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
-  background: var(--surface-2);
-}
-
-#view-notify .notify-llm-talk-options input:checked + span {
-  color: var(--brand);
-  border-color: var(--brand);
-  background: color-mix(in srgb, var(--brand) 8%, var(--surface));
-}
-
-#view-notify .notify-llm-talk-options input:focus-visible + span {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
-}
-
-#view-notify .notify-llm-talk-options input:disabled + span {
-  opacity: 0.5;
+#view-notify .notify-llm-unit-input > span {
+  color: var(--text-mute);
+  font-size: .8rem;
 }
 
 #view-notify .notify-llm-pipeline {
@@ -7276,6 +7323,10 @@ html.light-theme .analytics {
   padding-top: var(--sp-1);
   border-top: 1px dashed var(--line);
   font-size: var(--fs-xs);
+}
+.notify-settings .notify-llm-decision-policy {
+  flex-basis: 100%;
+  color: var(--text-dim);
 }
 .notify-settings .notify-llm-decision-group {
   font-weight: 600;

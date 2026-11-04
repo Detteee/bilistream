@@ -164,6 +164,16 @@ fn scene_ext(data: &serde_json::Value, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Opaque local-only routing proof carried through the gateway queue.
+/// Public event consumers cannot manufacture or inspect a worker admission.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JudgedRoute {
+    pub(crate) purpose: crate::notify::llm::decide::Purpose,
+    pub(crate) sampling: crate::notify::llm::decide::Sampling,
+    pub(crate) permit: crate::notify::authority::Permit,
+    pub(crate) trigger: crate::notify::llm::Trigger,
+}
+
 /// `Debug` is manual: openids and message text (which may be the pairing
 /// code) never reach a log or panic message.
 #[derive(Clone, PartialEq, Eq)]
@@ -226,6 +236,7 @@ pub enum GatewayEvent {
         /// Judge call was on a Force-Jev / post_bot / inflight arm: reply prompt
         /// gets the force 【怎么聊】 line.
         force_followup: bool,
+        route: JudgedRoute,
         at: u64,
     },
     /// GROUP_DEL_ROBOT: the bot was removed or the group stopped accepting.
@@ -397,6 +408,7 @@ impl std::fmt::Debug for GatewayEvent {
                 brief,
                 image: _,
                 force_followup,
+                route,
                 at,
             } => f
                 .debug_struct("Judged")
@@ -408,6 +420,8 @@ impl std::fmt::Debug for GatewayEvent {
                 // The brief is model text: log whether it exists, not what it says.
                 .field("brief", &brief.is_some())
                 .field("force_followup", force_followup)
+                .field("purpose", &route.purpose)
+                .field("trigger", &route.trigger)
                 .field("at", at)
                 .finish(),
         }

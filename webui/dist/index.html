@@ -2895,7 +2895,7 @@
                     <span>接话闸门</span>
                     <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
                   </h3>
-                  <p class="settings-help-text" id="notify-llm-participation-help">消息按五步走：消息检查 → 接话条件 → 话量预算 → Jev判断 → 回复与发送。颜色只辅助，原因文字为准；静音到期会自动恢复，也可点「恢复」立即解除。</p>
+                  <p class="settings-help-text" id="notify-llm-participation-help">消息按五步走：消息检查 → 接话条件 → 调用检查 → Jev判断 → 回复与发送。颜色只辅助，原因文字为准；静音到期会自动恢复，也可点「恢复」立即解除。</p>
 
                   <div class="notify-llm-gate-live" id="notify-llm-gate-live" hidden>
                     <div class="notify-llm-gate-live-head">
@@ -2941,26 +2941,44 @@
               <div class="notify-llm-tabpanel" id="notify-llm-panel-gate" role="tabpanel" aria-labelledby="notify-llm-tab-gate" tabindex="0" hidden>
                 <section class="notify-section" aria-labelledby="notify-llm-gate-title">
                   <h3 class="subsection-title" id="notify-llm-gate-title">
-                    <span>自动搭话</span>
+                    <span>插话与接着聊</span>
                     <span class="notify-save-mode" data-mode="dock" title="随「保存群助手设置」一起提交">应用后生效</span>
                   </h3>
                   <ol class="notify-llm-pipeline" aria-label="一条群消息怎么走">
-                    <li class="notify-llm-pipeline-step is-must"><strong>@ / 引用它</strong><span>必回</span></li>
+                    <li class="notify-llm-pipeline-step is-must"><strong>@ / 引用它</strong><span>直接回应</span></li>
                     <li class="notify-llm-pipeline-step"><strong>叫名字 / 接着它的话</strong><span>交给 Jev</span></li>
                     <li class="notify-llm-pipeline-step"><strong>其他消息</strong><span>抽样 → Jev</span></li>
-                    <li class="notify-llm-pipeline-step is-limit"><strong>说话额度</strong><span>用完就不说</span></li>
+                    <li class="notify-llm-pipeline-step is-limit"><strong>调用与发送</strong><span>按独立限制执行</span></li>
                   </ol>
                   <div class="notify-llm-switches" id="notify-llm-switches-gate"></div>
-                  <fieldset class="notify-llm-talk" aria-describedby="notify-llm-talk-budget">
-                    <legend>话量</legend>
-                    <div class="notify-llm-talk-options">
-                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-quiet" value="quiet"><span>话少</span></label>
-                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-normal" value="normal" checked><span>适中</span></label>
-                      <label><input type="radio" name="notify-llm-talk" id="notify-llm-talk-chatty" value="chatty"><span>话多</span></label>
+                  <fieldset class="notify-llm-talk" aria-describedby="notify-llm-talk-help">
+                    <legend>插话意愿</legend>
+                    <div class="notify-llm-talk-controls">
+                      <div class="notify-llm-talk-scale">
+                        <input type="range" id="notify-llm-talk-range" min="0" max="100" step="1" value="50" aria-label="插话意愿" aria-describedby="notify-llm-talk-help">
+                      </div>
+                      <input type="number" id="notify-llm-talk-value" min="0" max="100" step="1" value="50" inputmode="numeric" aria-label="插话意愿数值" aria-describedby="notify-llm-talk-help">
                     </div>
-                    <p class="settings-help-text" id="notify-llm-talk-budget">每 5 分钟最多 3 句 · 普通消息至少隔 45 秒 · 每小时最多 10 句</p>
-                    <small class="settings-help-text">点名、续话也计入话量；@ 和引用机器人的话另有额度。</small>
+                    <div class="notify-llm-talk-endpoints" aria-hidden="true"><span>0 · 不主动插话</span><span>100 · 更积极</span></div>
+                    <p class="settings-help-text" id="notify-llm-talk-help">只调节主动加入别人聊天的意愿；点名和接着聊单独判断。</p>
+                    <small class="settings-help-text" id="notify-llm-talk-judge-note" hidden>点名与续话识别需要接话判定；关闭判定时，未 @ 消息按插话处理。</small>
+                    <div class="notify-llm-talk-notice" id="notify-llm-talk-migration" hidden><small class="settings-help-text">插话意愿已改为连续刻度；旧版话少／适中／话多对应 25／50／100，旧句数上限不再适用。</small><button type="button" class="btn-ghost compact-btn" id="notify-llm-talk-migration-dismiss">知道了</button></div>
                   </fieldset>
+                  <details class="notify-llm-talk-advanced" id="notify-llm-talk-advanced">
+                    <summary>高级 · 留意后续与调用限制</summary>
+                    <div class="notify-llm-talk-advanced-body">
+                      <div class="control-group">
+                        <label for="notify-llm-post-bot-seconds">留意后续</label>
+                        <div class="notify-llm-unit-input"><input type="number" id="notify-llm-post-bot-seconds" min="60" max="300" step="1" value="120" inputmode="numeric" aria-describedby="notify-llm-post-bot-help"><span>秒</span></div>
+                        <small class="settings-help-text" id="notify-llm-post-bot-help">回复后这段时间内，优先判断是否在继续和它说话；无需回应时仍会收尾。</small>
+                      </div>
+                      <div class="control-group">
+                        <label class="notify-llm-check-row" for="notify-llm-reply-limit-enabled"><input type="checkbox" id="notify-llm-reply-limit-enabled"><span>限制回话任务启动次数</span></label>
+                        <div class="notify-llm-unit-input"><input type="number" id="notify-llm-reply-limit" min="1" max="600" step="1" value="60" inputmode="numeric" aria-label="回话任务启动上限" aria-describedby="notify-llm-reply-limit-help" disabled><span>次／群／小时</span></div>
+                        <small class="settings-help-text" id="notify-llm-reply-limit-help">默认不设上限。启动后失败也计数；一次任务可能调用多次模型或工具，这不是请求数或费用上限。</small>
+                      </div>
+                    </div>
+                  </details>
                   <div class="notify-llm-wake">
                     <h4 class="notify-llm-wake-title">没有 Jev 时</h4>
                     <p class="settings-help-text notify-llm-wake-note" id="notify-llm-wake-note">Jev 关闭时按这些规则插话；开启后由 Jev 判断，名字和话题词只作线索。</p>
@@ -2970,15 +2988,11 @@
                           <input type="checkbox" id="notify-llm-wake-name" aria-describedby="notify-llm-wake-name-help">
                           <span>名字命中</span>
                         </label>
-                        <small class="settings-help-text" id="notify-llm-wake-name-help">文本里出现「它的名字」里任一个，就算在叫它。</small>
+                        <small class="settings-help-text" id="notify-llm-wake-name-help">名字出现时可作为插话线索；启用 Jev 后会进一步判断是在叫它，还是只在谈论它。</small>
                       </div>
                       <div class="control-group">
-                        <label for="notify-llm-wake-chance">随机插话</label>
-                        <div class="notify-llm-wake-chance">
-                          <input type="number" id="notify-llm-wake-chance" min="0" max="200" step="10" inputmode="numeric">
-                          <span class="notify-llm-wake-unit" aria-hidden="true">‰</span>
-                        </div>
-                        <small class="settings-help-text">每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。</small>
+                        <label class="notify-llm-check-row" for="notify-llm-wake-chance"><input type="checkbox" id="notify-llm-wake-chance"><span>考虑其他群消息</span></label>
+                        <small class="settings-help-text">没有名字或话题线索时，也可考虑插话。所有候选都按上方插话意愿和近期回复密度抽样。</small>
                       </div>
                       <div class="control-group notify-llm-wake-wide">
                         <div class="notify-llm-wake-topic-head">
@@ -3004,7 +3018,7 @@
                   <div class="control-group">
                     <label for="notify-llm-aliases">群里怎么叫它</label>
                     <textarea id="notify-llm-aliases" rows="3" spellcheck="false" aria-describedby="notify-llm-aliases-help"></textarea>
-                    <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。打开「自动接话」时，群里提到其中任意一个就算在叫它；关掉自动接话后名字命中也不再接，只认 @ 和引用。名字跟人格卡走，换卡记得改这里。</small>
+                    <small class="settings-help-text" id="notify-llm-aliases-help">一行一个，最多 8 个、每个 12 字以内。开启「未 @ 的群消息」后，Jev 会区分叫它和谈论它；关闭后只回应 @ 和引用。名字跟人格卡走，换卡记得改这里。</small>
                   </div>
                 </section>
 
@@ -3014,7 +3028,7 @@
                   <p class="settings-help-text">先判断这句话在对谁说，再决定要不要接；群友引用别人时默认是他们之间的对话。</p>
                   <label class="notify-llm-check-row" for="notify-llm-decide-enabled">
                     <input type="checkbox" id="notify-llm-decide-enabled">
-                    <span>用 Jev 判断要不要接话（需先打开「自动搭话」）</span>
+                    <span>用 Jev 判断要不要接话（需先开启「未 @ 的群消息」）</span>
                   </label>
                   <div class="notify-llm-decide-grid">
                     <div class="control-group notify-llm-decide-wide">
@@ -3033,9 +3047,9 @@
                       <small class="settings-help-text">判定用的小模型。OpenAI 兼容填中转上的模型名（如 <code>gpt-4o-mini</code>）；TypeSafe 填 <code>jev-latest</code>。</small>
                     </div>
                     <div class="control-group">
-                      <label for="notify-llm-decide-per-hour">每小时最多问几次</label>
-                      <input type="number" id="notify-llm-decide-per-hour" min="1" max="600" step="1" value="60">
-                      <small class="settings-help-text">每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。</small>
+                      <label class="notify-llm-check-row" for="notify-llm-decide-hourly-enabled"><input type="checkbox" id="notify-llm-decide-hourly-enabled" checked><span>限制每小时判定次数</span></label>
+                      <div class="notify-llm-unit-input"><input type="number" id="notify-llm-decide-per-hour" min="1" max="600" step="1" value="60" aria-label="判定次数上限" aria-describedby="notify-llm-decide-hourly-help"><span>次／群／小时</span></div>
+                      <small class="settings-help-text" id="notify-llm-decide-hourly-help">包含点名和续话判定；用完会暂停这些判定，@ 和引用仍走直接回应。关闭小时限制会保留填写的数值。</small>
                     </div>
                     <div class="control-group notify-llm-decide-wide">
                       <div class="notify-llm-decide-label-row">
@@ -3043,7 +3057,7 @@
                         <span class="cluster-badge" id="notify-llm-decide-threshold-value" role="status">70%</span>
                       </div>
                       <input type="range" id="notify-llm-decide-threshold" min="0" max="100" step="1" value="70">
-                      <small class="settings-help-text">把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。</small>
+                      <small class="settings-help-text">判定把握达到阈值后才能回应，默认 70%。主动插话的积极程度由上方「插话意愿」调节。</small>
                     </div>
                     <div class="control-group notify-llm-decide-wide">
                       <label for="notify-llm-decide-key">判定服务密钥</label>
@@ -3064,7 +3078,7 @@
                 </section>
                 <section class="notify-section" aria-labelledby="notify-llm-post-bot-title">
                   <h3 class="subsection-title" id="notify-llm-post-bot-title"><span>说完以后</span></h3>
-                  <p class="settings-help-text" id="notify-llm-post-bot-note">机器人发言或开播通知后，120 秒内的下一句都交给 Jev；仍受话量额度限制，群友引用别人时照样按他们之间的对话理解。</p>
+                  <p class="settings-help-text" id="notify-llm-post-bot-note">机器人回复后优先留意后续；开播通知可触发下一句判定。Jev 会判断对话是否继续，引用别人仍按他们之间的对话理解。</p>
                 </section>
               </div>
 

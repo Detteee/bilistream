@@ -13,7 +13,7 @@ pub(crate) const HOUR: u64 = 3600;
 pub(crate) const DAY: u64 = 86_400;
 /// A stop request mutes the group for this long, including after takeover.
 pub(crate) const MUTE_SECS: u64 = 600;
-pub(crate) const MAX_ROLLING: usize = 600;
+pub(crate) const MAX_ROLLING: usize = 1200;
 pub(crate) const MAX_ASKED: usize = super::llm::memory::ASKED_IDS;
 const MAX_GROUPS: usize = 1000;
 pub(crate) const MAX_WIRE_BYTES: usize = 512 * 1024;
@@ -56,7 +56,7 @@ impl std::fmt::Debug for Asked {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Social {
     pub mute_until: u64,
-    pub spoken: Vec<u64>,
+    pub heard: Vec<u64>,
     pub last_reply_at: Option<u64>,
     pub fatigue: f32,
     pub fatigue_at: u64,
@@ -68,8 +68,7 @@ pub(crate) struct Social {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Group {
     pub queries: Vec<u64>,
-    pub mentions: Vec<u64>,
-    pub automatic: Vec<u64>,
+    pub tasks: Vec<u64>,
     pub judge: Vec<u64>,
     pub social: Social,
     pub asked: Vec<Asked>,
@@ -221,7 +220,7 @@ fn asked_valid(asked: &[Asked], at: u64) -> bool {
 impl Snapshot {
     pub(crate) fn new(source: &str, now: u64, sequence: u64, identity: Identity) -> Self {
         Self {
-            version: 1,
+            version: 2,
             source: source.into(),
             at: now,
             sequence,
@@ -238,7 +237,7 @@ impl Snapshot {
     }
 
     pub(crate) fn validate_at(&self, now: u64) -> io::Result<()> {
-        if self.version != 1
+        if self.version != 2
             || !node(&self.source)
             || self.at > now.saturating_add(CLOCK_SKEW)
             || self.sequence == 0
@@ -265,15 +264,9 @@ impl Snapshot {
         for (id, group) in &self.groups {
             let social = &group.social;
             if *id == 0
-                || [
-                    &group.queries,
-                    &group.mentions,
-                    &group.automatic,
-                    &group.judge,
-                    &social.spoken,
-                ]
-                .iter()
-                .any(|times| !rolling_valid(times, self.at))
+                || [&group.queries, &group.tasks, &group.judge, &social.heard]
+                    .iter()
+                    .any(|times| !rolling_valid(times, self.at))
                 || !asked_valid(&group.asked, self.at)
                 || social.mute_until > self.at.saturating_add(MUTE_SECS)
                 || social.last_reply_at.is_some_and(|at| at > self.at)
@@ -322,10 +315,9 @@ impl Snapshot {
         for group in self.groups.values_mut() {
             for times in [
                 &mut group.queries,
-                &mut group.mentions,
-                &mut group.automatic,
+                &mut group.tasks,
                 &mut group.judge,
-                &mut group.social.spoken,
+                &mut group.social.heard,
             ] {
                 retain_hour(times, now);
             }
@@ -357,8 +349,7 @@ impl Snapshot {
         for (id, incoming) in &other.groups {
             let held = self.groups.entry(*id).or_default();
             merge_hour(&mut held.queries, &incoming.queries, self.at);
-            merge_hour(&mut held.mentions, &incoming.mentions, self.at);
-            merge_hour(&mut held.automatic, &incoming.automatic, self.at);
+            merge_hour(&mut held.tasks, &incoming.tasks, self.at);
             merge_hour(&mut held.judge, &incoming.judge, self.at);
             merge_asked(&mut held.asked, &incoming.asked, self.at);
             merge_social(&mut held.social, &incoming.social, self.at);
@@ -442,7 +433,11 @@ pub(crate) fn merge_asked(held: &mut Vec<Asked>, incoming: &[Asked], now: u64) {
 pub(crate) fn merge_social(held: &mut Social, incoming: &Social, now: u64) {
     held.mute_until = held.mute_until.max(incoming.mute_until);
     held.last_reply_at = held.last_reply_at.max(incoming.last_reply_at);
-    merge_hour(&mut held.spoken, &incoming.spoken, now);
+    merge_hour(&mut held.heard, &incoming.heard, now);
+    held.heard.retain(|at| now.saturating_sub(*at) < 600);
+    if held.heard.len() > 600 {
+        held.heard.drain(..held.heard.len() - 600);
+    }
     let decay = |social: &Social| {
         social.fatigue * 0.5_f32.powf(now.saturating_sub(social.fatigue_at) as f32 / 300.0)
     };
@@ -453,8 +448,136 @@ pub(crate) fn merge_social(held: &mut Social, incoming: &Social, now: u64) {
 }
 
 fn parse(doc: Option<&Document>) -> io::Result<Option<Snapshot>> {
-    doc.map(|doc| serde_json::from_value(doc.value.clone()).map_err(|_| invalid()))
-        .transpose()
+    doc.map(|doc| {
+        if doc.value.get("version").and_then(serde_json::Value::as_u64) == Some(1) {
+            upgrade_legacy(&doc.value)
+        } else {
+            serde_json::from_value(doc.value.clone()).map_err(|_| invalid())
+        }
+    })
+    .transpose()
+}
+
+/// Local persisted v1 counted successful group sends, not task starts. Preserve
+/// every unchanged domain and its observation time; only group task history is
+/// unknown for the remainder of that original hour. The wire accepts v2 only.
+fn upgrade_legacy(value: &serde_json::Value) -> io::Result<Snapshot> {
+    const LEGACY_MAX_ROLLING: usize = 600;
+    if serde_json::to_vec(value).map_err(|_| invalid())?.len() > MAX_WIRE_BYTES {
+        return Err(invalid());
+    }
+    let at = value
+        .get("at")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(invalid)?;
+    let legacy_times = |value: &serde_json::Value| -> io::Result<()> {
+        let times: Vec<u64> = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        if times.len() > LEGACY_MAX_ROLLING || !rolling_valid(&times, at) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    legacy_times(value.get("direct").ok_or_else(invalid)?)?;
+    let mut upgraded = value.clone();
+    let groups = upgraded
+        .get_mut("groups")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(invalid)?;
+    for group in groups.values_mut() {
+        let group = group.as_object_mut().ok_or_else(invalid)?;
+        for key in ["queries", "judge"] {
+            legacy_times(group.get(key).ok_or_else(invalid)?)?;
+        }
+        for key in ["mentions", "automatic"] {
+            legacy_times(&group.remove(key).ok_or_else(invalid)?)?;
+        }
+        // Reject an already mixed schema instead of hiding an injected field.
+        if group
+            .insert("tasks".into(), serde_json::json!([]))
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        let social = group
+            .get_mut("social")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(invalid)?;
+        legacy_times(&social.remove("spoken").ok_or_else(invalid)?)?;
+        if social
+            .insert("heard".into(), serde_json::json!([]))
+            .is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    upgraded["version"] = serde_json::json!(2);
+    let mut snapshot: Snapshot = serde_json::from_value(upgraded).map_err(|_| invalid())?;
+    // Validate the original restrictions before adding conservative unknowns;
+    // malformed fields may not be normalized into a usable checkpoint.
+    snapshot.validate_at(crate::storage::now())?;
+    snapshot.unknown.passive = snapshot.unknown.passive.max(at.saturating_add(HOUR));
+    snapshot.unknown.talk = snapshot.unknown.talk.max(at.saturating_add(HOUR));
+    Ok(snapshot)
+}
+
+/// A settings edit retires sends, not already spent limits. Reassociate only
+/// inside that profile transaction, from the exact prior bot and unchanged
+/// credential/binding. Scope changes discard only affected group restrictions;
+/// their uncertainty keeps the original observation's expiry, never a new TTL.
+pub(crate) fn reassociate_tx(
+    tx: &mut Transaction<'_>,
+    previous: &bot_profile::Meta,
+    next: &bot_profile::Meta,
+    unchanged_groups: Option<&std::collections::HashSet<u32>>,
+) -> io::Result<()> {
+    if previous.credentials_generation != next.credentials_generation
+        || previous.binding != next.binding
+    {
+        return Ok(());
+    }
+    let document = tx.read(RECORD)?;
+    let Some(mut snapshot) = parse(document.as_ref())? else {
+        return Ok(());
+    };
+    snapshot.validate_at(crate::storage::now())?;
+    if !snapshot.same_bot(&Identity::of(previous)) {
+        return Ok(());
+    }
+    if let Some(unchanged) = unchanged_groups {
+        let changed = snapshot.groups.keys().any(|id| !unchanged.contains(id));
+        let active_changed = snapshot
+            .outbound
+            .active
+            .keys()
+            .any(|id| !unchanged.contains(id));
+        snapshot.groups.retain(|id, _| unchanged.contains(id));
+        snapshot
+            .outbound
+            .active
+            .retain(|id, _| unchanged.contains(id));
+        if changed {
+            snapshot.unknown.passive = snapshot
+                .unknown
+                .passive
+                .max(snapshot.at.saturating_add(HOUR));
+            snapshot.unknown.talk = snapshot.unknown.talk.max(snapshot.at.saturating_add(HOUR));
+        }
+        if active_changed {
+            snapshot.unknown.active = snapshot
+                .unknown
+                .active
+                .max((snapshot.at / DAY).saturating_add(1).saturating_mul(DAY));
+        }
+    }
+    snapshot.identity = Identity::of(next);
+    let value = serde_json::to_value(snapshot).map_err(|_| invalid())?;
+    if document
+        .as_ref()
+        .is_none_or(|document| document.value != value)
+    {
+        tx.write(RECORD, value)?;
+    }
+    Ok(())
 }
 
 pub fn export(store: &Store) -> io::Result<Option<Snapshot>> {
@@ -623,6 +746,95 @@ mod tests {
         copy
     }
 
+    fn legacy_value(snapshot: &Snapshot) -> serde_json::Value {
+        let mut value = serde_json::to_value(snapshot).unwrap();
+        value["version"] = json!(1);
+        for group in value["groups"].as_object_mut().unwrap().values_mut() {
+            let object = group.as_object_mut().unwrap();
+            object.remove("tasks");
+            object.insert("mentions".into(), json!([snapshot.at - 5]));
+            object.insert("automatic".into(), json!([snapshot.at - 3]));
+            let social = object.get_mut("social").unwrap().as_object_mut().unwrap();
+            social.remove("heard");
+            social.insert("spoken".into(), json!([snapshot.at - 3]));
+        }
+        value
+    }
+
+    #[test]
+    fn legacy_upgrade_preserves_known_private_and_platform_controls_at_original_times() {
+        let mut original = copy("a", 1000, 8);
+        original.direct = vec![990];
+        original.direct_asked = vec![Asked {
+            hash: "b".repeat(64),
+            at: 995,
+        }];
+        original.groups.get_mut(&1).unwrap().queries = vec![980];
+        original.groups.get_mut(&1).unwrap().judge = vec![985];
+        original.groups.get_mut(&1).unwrap().social.mute_until = 1550;
+        original.groups.get_mut(&1).unwrap().social.fatigue = 0.6;
+        original.groups.get_mut(&1).unwrap().social.fatigue_at = 999;
+        original.outbound.cooldown_until = 1300;
+        original.outbound.active.insert(1, 9);
+        let value = legacy_value(&original);
+        let projected = upgrade_legacy(&value).unwrap();
+        assert_eq!((projected.at, projected.sequence), (1000, 8));
+        assert_eq!(projected.source, original.source);
+        assert_eq!(projected.identity, original.identity);
+        assert_eq!(projected.direct, original.direct);
+        assert_eq!(projected.direct_asked, original.direct_asked);
+        assert_eq!(projected.groups[&1].queries, vec![980]);
+        assert_eq!(projected.groups[&1].judge, vec![985]);
+        assert_eq!(projected.groups[&1].social, original.groups[&1].social);
+        assert_eq!(projected.outbound, original.outbound);
+        assert!(projected.groups[&1].tasks.is_empty());
+        let waits = projected.takeover(&identity(), "a", 1010, 30).unwrap();
+        assert!(waits.allows(Path::Direct, 1010));
+        assert!(waits.allows(Path::Active, 1010));
+        assert_eq!(waits.until(Path::Passive), 4600);
+        assert_eq!(waits.until(Path::Talk), 4600);
+        assert_eq!(upgrade_legacy(&value).unwrap(), projected);
+        assert!(waits.allows(Path::Talk, 4600));
+        let stale = projected.takeover(&identity(), "a", 1100, 30).unwrap();
+        assert!(
+            !stale.allows(Path::Direct, 1100),
+            "a real stale tail still waits conservatively"
+        );
+    }
+
+    #[test]
+    fn legacy_upgrade_refuses_invalid_or_mixed_shapes_before_discarding_old_counts() {
+        let original = legacy_value(&copy("a", 1000, 1));
+        for pointer in [
+            "/direct",
+            "/groups/1/mentions",
+            "/groups/1/automatic",
+            "/groups/1/judge",
+            "/groups/1/social/spoken",
+        ] {
+            let mut malformed = original.clone();
+            *malformed.pointer_mut(pointer).unwrap() = json!([1001]);
+            assert!(upgrade_legacy(&malformed).is_err(), "{pointer}");
+            *malformed.pointer_mut(pointer).unwrap() = json!(vec![999; 601]);
+            assert!(
+                upgrade_legacy(&malformed).is_err(),
+                "legacy bound: {pointer}"
+            );
+        }
+        let mut malformed = original.clone();
+        malformed["groups"]["1"]["tasks"] = json!([]);
+        assert!(upgrade_legacy(&malformed).is_err());
+        let mut malformed = original.clone();
+        malformed["groups"]["1"]["social"]["heard"] = json!([]);
+        assert!(upgrade_legacy(&malformed).is_err());
+        let mut malformed = original.clone();
+        malformed["unknown"]["direct"] = json!(10_000);
+        assert!(upgrade_legacy(&malformed).is_err());
+        let mut malformed = original;
+        malformed["groups"]["1"]["social"]["fatigue"] = json!(1.5);
+        assert!(upgrade_legacy(&malformed).is_err());
+    }
+
     #[test]
     fn original_timestamps_merge_without_double_debit_or_expiry_renewal() {
         let mut held = vec![1000, 1000, 1100];
@@ -683,7 +895,7 @@ mod tests {
             .unwrap();
         assert_eq!(held.groups[&1].social.mute_until, 0);
         let mut next_owner = copy("b", 1001, 1);
-        next_owner.groups.get_mut(&1).unwrap().mentions = vec![1001];
+        next_owner.groups.get_mut(&1).unwrap().tasks = vec![1001];
         assert!(put(&fixture.1, &next_owner, 1001).unwrap());
         assert!(!put(&fixture.1, &unmuted, 1002).unwrap());
     }
@@ -692,20 +904,20 @@ mod tests {
     fn cross_owner_overlap_keeps_later_mute_and_higher_day_spend() {
         let fixture = fixture();
         let mut old = copy("a", 1000, 1);
-        old.groups.get_mut(&1).unwrap().mentions = vec![900, 950];
+        old.groups.get_mut(&1).unwrap().tasks = vec![900, 950];
         old.groups.get_mut(&1).unwrap().social.mute_until = 1500;
         old.outbound.active.insert(1, 9);
         old.outbound.cooldown_until = 1300;
         assert!(put(&fixture.1, &old, 1000).unwrap());
         let mut new = copy("b", 1001, 1);
-        new.groups.get_mut(&1).unwrap().mentions = vec![950, 1001];
+        new.groups.get_mut(&1).unwrap().tasks = vec![950, 1001];
         new.groups.get_mut(&1).unwrap().social.mute_until = 1200;
         new.outbound.active.insert(1, 2);
         assert!(put(&fixture.1, &new, 1001).unwrap());
         let held = parse(fixture.1.read(RECORD).unwrap().as_ref())
             .unwrap()
             .unwrap();
-        assert_eq!(held.groups[&1].mentions, vec![900, 950, 1001]);
+        assert_eq!(held.groups[&1].tasks, vec![900, 950, 1001]);
         assert_eq!(held.groups[&1].social.mute_until, 1500);
         assert_eq!(held.outbound.active[&1], 9);
         assert_eq!(held.outbound.cooldown_until, 1300);

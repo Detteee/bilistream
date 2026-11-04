@@ -14,8 +14,8 @@ const {
   decisionStripRow,
   normalizeParticipation,
   normalizeTalk,
-  talkBudgetLine,
-  TALK_PRESETS,
+  talkHelpLine,
+  validateLlmPatch,
   llmPatch,
   llmPatchMatches,
   llmView,
@@ -180,21 +180,26 @@ test('normalizeParticipation folds catalog + strip fields', () => {
 });
 
 
-test('talk presets survive view, patch and save readback with old-config defaults', () => {
-  for (const [talk, budget] of Object.entries(TALK_PRESETS)) {
-    const view = llmView({ config: { llm: { talk } } });
-    assert.equal(view.talk, talk);
+test('continuous talk values and legacy preferences round-trip as numbers', () => {
+  for (const [legacy, value] of [['quiet', 25], ['normal', 50], ['chatty', 100]]) {
+    const view = llmView({ config: { llm: { talk: legacy } } });
+    assert.equal(view.talk, value);
     const patch = llmPatch({ talk: view.talk });
-    assert.equal(patch.talk, talk);
-    assert.equal(llmPatchMatches(patch, { ...patch, talk }), true);
-    assert.match(talkBudgetLine(talk), new RegExp(`最多 ${budget.per5min} 句`));
-    assert.match(talkBudgetLine(talk), new RegExp(`隔 ${budget.minGap} 秒`));
-    assert.match(talkBudgetLine(talk), new RegExp(`每小时最多 ${budget.perHour} 句`));
+    assert.equal(patch.talk, value);
+    assert.equal(llmPatchMatches(patch, { ...patch, talk: value }), true);
   }
-  for (const value of [null, undefined, 'loud', {}]) assert.equal(normalizeTalk(value), 'normal');
-  assert.equal(llmView({ config: { llm: {} } }).talk, 'normal');
-  const patch = llmPatch({ talk: 'quiet' });
-  assert.equal(llmPatchMatches(patch, { ...patch, talk: 'normal' }), false);
+  for (let value = 0; value <= 100; value += 1) {
+    assert.equal(normalizeTalk(value), value);
+    assert.equal(llmPatch({ talk: value }).talk, value);
+  }
+  for (const value of [null, undefined, 'loud', {}]) assert.equal(normalizeTalk(value), 50);
+  assert.equal(llmView({ config: { llm: {} } }).talk, 50);
+  const patch = llmPatch({ talk: 25 });
+  assert.equal(llmPatchMatches(patch, { ...patch, talk: 26 }), false);
+  assert.match(talkHelpLine(0, true, true), /不主动插话.*仍由 Jev/);
+  assert.match(talkHelpLine(0, true, false), /启用接话判定/);
+  assert.match(talkHelpLine(50, false, true), /只回应 @ 和引用.*会保留/);
+  for (const value of ['', -1, 101, 50.5]) assert.match(validateLlmPatch(llmPatch({ talk: value }))[0], /0–100/);
 });
 
 test('sampled-out decisions retain p separately from the judge probability', () => {

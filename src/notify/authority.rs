@@ -423,7 +423,10 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
                 openid_set: node.notify_openid_set,
                 credentials_generation: node.notify_credentials_generation,
                 openid_rebind: node.notify_openid_rebind,
-                bot_profile: node.notify_bot_profile.clone(),
+                bot_profile: node
+                    .notify_bot_profile_sync_version
+                    .filter(|version| *version >= super::bot_profile::SCHEMA)
+                    .and(node.notify_bot_profile.clone()),
                 bot_owner: node.notify_bot_owner.clone(),
             }
         })
@@ -512,6 +515,82 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_one_heartbeat_stays_decodable_but_cannot_be_a_new_policy_owner() {
+        let _guard = crate::cluster::tests::ClusterStateGuard::new();
+        let now = 10_000;
+        let mut cfg = demoted_cluster("jp", now);
+        cfg.cluster.notify_node = "ca".into();
+        let profile = crate::notify::bot_profile::Status {
+            revision: 5,
+            writer: "jp".into(),
+            send_revision: 5,
+            credentials_generation: 1,
+            profile_current: true,
+            assistant_enabled: true,
+            text_configured: true,
+            text_data_current: true,
+            ..Default::default()
+        };
+        {
+            let mut state = crate::cluster::cluster_state_write();
+            for node in state.nodes.values_mut() {
+                node.notify_capable = true;
+                node.notify_credentials_generation = Some(1);
+                node.notify_bot_profile = Some(profile.clone());
+                node.notify_bot_profile_sync_version = Some(crate::notify::bot_profile::SCHEMA);
+            }
+            let legacy = state.nodes.get_mut("ca").unwrap();
+            let mut wire = serde_json::to_value(&*legacy).unwrap();
+            wire.as_object_mut()
+                .unwrap()
+                .remove("notify_bot_profile_sync_version");
+            wire["notify_bot_profile_sync"] = serde_json::json!(true);
+            *legacy = serde_json::from_value(wire).unwrap();
+            assert_eq!(legacy.notify_bot_profile_sync_version, None);
+        }
+        let digest = read_digest(&cfg, now);
+        assert!(digest.node("ca").unwrap().bot_profile.is_none());
+        assert!(digest.node("jp").unwrap().bot_profile.is_some());
+        let result = owner::resolve(
+            owner::OwnerInput {
+                digest: &digest,
+                membership_blocked: false,
+                capable: true,
+                credentials_ready: true,
+                generation: 1,
+                profile: &profile,
+                was_holder: true,
+                recovery_secs: 30,
+                observed_at: std::time::Instant::now(),
+            },
+            &mut owner::Recovery::default(),
+        );
+        assert_eq!(result.selected.as_deref(), Some("jp"));
+        assert_eq!(result.writer.as_deref(), Some("jp"));
+
+        // The retired build's exact known-field type remains bool. A new
+        // version field is ignored; reusing the old key with integer2 would
+        // make this decoder fail the whole heartbeat.
+        #[derive(serde::Deserialize)]
+        struct LegacyCapability {
+            #[serde(default)]
+            notify_bot_profile_sync: Option<bool>,
+            notify_credentials_generation: Option<u64>,
+        }
+        let wire = serde_json::to_value(
+            crate::cluster::cluster_state_read()
+                .nodes
+                .get("jp")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.get("notify_bot_profile_sync").is_none());
+        let legacy: LegacyCapability = serde_json::from_value(wire).unwrap();
+        assert_eq!(legacy.notify_bot_profile_sync, None);
+        assert_eq!(legacy.notify_credentials_generation, Some(1));
+    }
 
     #[test]
     fn qq_source_fence_uses_direct_monotonic_age_and_restarts_for_unknown_sources() {

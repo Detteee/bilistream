@@ -102,8 +102,6 @@ pub(crate) struct Situation {
     pub fatigue: f32,
     /// Unasked replies sent back-to-back. The next unasked yes is worth less.
     pub unasked_streak: u32,
-    /// Unaddressed replies the bot may still send before the 话量 cap.
-    pub budget_left: u32,
     /// The bot's own share of the lines in `log`, `0..=1`.
     pub recent_share: f32,
     /// The chance this line had of being shown to the judge at all.
@@ -134,6 +132,81 @@ pub(crate) struct Hints {
 /// smaller, sharper reply prompt.
 const BRIEF_CHARS: usize = 160;
 
+/// The recipient decision is independent of the trigger that reached the judge.
+/// Kept below Worker so gateway queue messages never import their consumer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Purpose {
+    Conversation,
+    Interjection,
+}
+
+impl Purpose {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Interjection => "interjection",
+        }
+    }
+
+    pub(crate) fn for_trigger(trigger: super::Trigger) -> Self {
+        match trigger {
+            super::Trigger::Mention | super::Trigger::ReplyToBot => Self::Conversation,
+            _ => Self::Interjection,
+        }
+    }
+}
+
+/// One saved random draw follows the candidate through an asynchronous verdict.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sampling {
+    pub roll: f32,
+    pub probability: f32,
+    pub informative: bool,
+}
+
+impl PartialEq for Sampling {
+    fn eq(&self, other: &Self) -> bool {
+        self.roll.to_bits() == other.roll.to_bits()
+            && self.probability.to_bits() == other.probability.to_bits()
+            && self.informative == other.informative
+    }
+}
+impl Eq for Sampling {}
+
+#[derive(Clone, Copy)]
+enum Intent {
+    AskingTheBot,
+    AboutStreams,
+    Smalltalk,
+    Other,
+}
+
+impl Intent {
+    fn parse(value: &str) -> Self {
+        match value {
+            "asking_the_bot" => Self::AskingTheBot,
+            "about_streams" => Self::AboutStreams,
+            "smalltalk" => Self::Smalltalk,
+            _ => Self::Other,
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Self::AskingTheBot => "asking_the_bot",
+            Self::AboutStreams => "about_streams",
+            Self::Smalltalk => "smalltalk",
+            Self::Other => "other",
+        }
+    }
+    fn purpose(self) -> Purpose {
+        match self {
+            Self::AskingTheBot => Purpose::Conversation,
+            _ => Purpose::Interjection,
+        }
+    }
+}
+
 /// The judge's answer, already reduced to what the worker needs.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Verdict {
@@ -142,6 +215,7 @@ pub(crate) struct Verdict {
     pub probability: u16,
     /// Which of the four readings the judge picked.
     pub intent: String,
+    pub purpose: Purpose,
     /// How the reply should be pitched, when the wire shape can carry one.
     pub brief: Option<super::brief::Brief>,
 }
@@ -300,7 +374,7 @@ macro_rules! state_preamble {
             "be welcome if it adds something; do not assume every message is for the assistant. ",
             "room.attention (0..1) is how much the room is paying attention to the assistant; ",
             "room.fatigue (0..1) rises as it speaks; room.recent_share is the assistant's share of the ",
-            "log; room.budget_left is how many unasked replies it may still send soon. hints are cheap ",
+            "log. Fatigue suppresses unsolicited interjections, not valid conversation with the bot. hints are cheap ",
             "local guesses about the candidate (named: one of its names appears; topic: a stream ",
             "keyword appears; question: it reads as a question; memes: glossary terms it contains) and ",
             "may be wrong. "
@@ -320,8 +394,8 @@ const SHOULD_REPLY_UNARMED: &str = concat!(
     "assistant to stop or be quiet (闭嘴, 别说话, shut up); the candidate merely continues a ",
     "human-to-human thread, even when the candidate follows or reacts to the assistant's last line; ",
     "members are venting or joking among themselves; someone already answered it; or the ",
-    "assistant has spoken a lot recently (high fatigue or recent_share, budget_left near 0, low ",
-    "attention). When unsure, answer false."
+    "assistant has spoken a lot recently and this would be an unsolicited interjection (high fatigue or recent_share, low ",
+    "attention). High fatigue alone is not a reason to refuse a person addressing the bot. Mere name mentions may be third-person discussion. When unsure, answer false."
 );
 
 /// Armed (Force-Jev / post_bot / inflight drain): the bot just spoke, so a
@@ -334,9 +408,9 @@ const SHOULD_REPLY_ARMED: &str = concat!(
     "line — treat continue/react-to-assistant as a positive signal when the member is engaging ",
     "the bot (asking more, pushing back, asking it to go on). Answer false when: the log shows ",
     "somebody asking the assistant to stop or be quiet (闭嘴, 别说话, shut up); the reaction needs ",
-    "no answer (a laugh, thanks, ok); fatigue is high; or members are in pure side-chat that does ",
+    "no answer (a laugh, thanks, ok); or members are in pure side-chat that does ",
     "not engage the bot. Answer true when a person asks the bot something, quotes it, continues ",
-    "or reacts to its last line while engaging it, or clearly wants its answer."
+    "or reacts to its last line while engaging it, or clearly wants its answer. High fatigue alone does not reject a valid conversation; an alias mentioned in third person is not an address."
 );
 
 pub(crate) fn request(model: &str, situation: &Situation) -> Value {
@@ -401,11 +475,11 @@ fn chat_url(endpoint: &str) -> String {
 const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n\
 {\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\", \
 \"brief\": {\"reference\": <string>, \"style\": \"brief\" | \"normal\" | \"long\", \"focus\": <string>, \"avoid\": <string>, \"need_search\": <bool>, \"search_query\": <string>}}\n\n\
-room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. A line with quoting is a QQ reply: quoting.said is the quoted text and quoting.assistant_line says whether it was the assistant's. First identify who the candidate is addressing. A reply or quote is addressed to the quoted speaker by default; only quoting.assistant_line=true, an explicit mention, or naming the assistant means the person is addressing it. Members quoting a third party to argue or share a meme are talking to each other, not asking the assistant to defend itself or take the joke personally. A brief relevant interjection may still be welcome if it adds something; do not assume every message is for the assistant. room.recent_share is the assistant's share of the log and room.budget_left how many unasked replies it may still send soon; hints are cheap guesses about the candidate (named, topic, question, memes) and may be wrong. The candidate is the newest line. should_reply is the chance that the assistant, as a considerate member of the group, should answer it. Score high when a person addresses the bot, asks it something or quotes it; when an open question about streams, channels or something the log covers went unanswered and the assistant can answer it; or when the room is light and one short line would clearly add something. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when they are venting or joking with each other, when someone already answered, when room.attention is low or room.fatigue, recent_share is high or budget_left is near 0, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). When unsure, score low.\n\n\
+room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. A line with quoting is a QQ reply: quoting.said is the quoted text and quoting.assistant_line says whether it was the assistant's. First identify who the candidate is addressing. A reply or quote is addressed to the quoted speaker by default; only quoting.assistant_line=true, an explicit mention, or naming the assistant means the person is addressing it. Members quoting a third party to argue or share a meme are talking to each other, not asking the assistant to defend itself or take the joke personally. A brief relevant interjection may still be welcome if it adds something; do not assume every message is for the assistant. room.recent_share is the assistant's share of the log; room.attention is how much the group is attending to it and informs unsolicited interjections, not refusal of a direct question; hints are cheap guesses about the candidate (named, topic, question, memes) and may be wrong. The candidate is the newest line. should_reply is the chance that the assistant, as a considerate member of the group, should answer it. Score high when a person addresses the bot, asks it something or quotes it; when an open question about streams, channels or something the log covers went unanswered and the assistant can answer it; or when the room is light and one short line would clearly add something. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when they are venting or joking with each other, when someone already answered, when an unsolicited interjection would add to high room.fatigue or recent_share, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). High fatigue alone does not reject a valid question to the bot. A name mentioned in third-person discussion is not a direct address. When unsure, score low.\n\n\
 brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Also set need_search true when a web lookup would help, and put a short search_query (keywords, under 40 characters) when you do; leave both false/empty when the room already has the answer. Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
 
 /// ≤2 EN sentences appended when `followup_arm` is set. Unarmed path keeps CHAT_SYSTEM alone.
-const CHAT_FOLLOWUP_ADDENDUM: &str = "This turn is on a post-bot / Force-Jev / inflight follow-up arm: the assistant spoke moments ago, so scoring a continuation of its last turn high is appropriate when the member is engaging the bot; the arm does not change who a third-party quote is addressed to. Still score low on stop/quiet requests, reactions that need no answer (a laugh, thanks, ok), high fatigue, and pure side-chat that does not engage the bot.";
+const CHAT_FOLLOWUP_ADDENDUM: &str = "This turn is on a post-bot / Force-Jev / inflight follow-up arm: the assistant spoke moments ago, so scoring a continuation of its last turn high is appropriate when the member is engaging the bot; the arm does not change who a third-party quote is addressed to. Still score low on stop/quiet requests, reactions that need no answer (a laugh, thanks, ok), and pure side-chat that does not engage the bot.";
 
 /// The same question in chat-completions clothes.
 pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
@@ -534,7 +608,6 @@ pub(crate) fn state(situation: &Situation) -> Value {
         "attention": rounded(situation.attention),
         "fatigue": rounded(situation.fatigue),
         "unasked_streak": situation.unasked_streak,
-        "budget_left": situation.budget_left,
         "recent_share": rounded(situation.recent_share),
     });
     if let Some(age) = situation.ours_age_secs {
@@ -601,15 +674,17 @@ fn grade(probability: f64, intent: &str, confidence: u16) -> Verdict {
     let probability = probability.clamp(0.0, 1_000.0).round() as i64;
     // A line the judge reads as plain chatter has to clear a higher bar than a
     // line it reads as aimed at the bot: the same 0.7 means different things.
+    let intent = Intent::parse(intent);
     let bar = match intent {
-        "asking_the_bot" => i64::from(confidence).saturating_sub(100),
-        "other" => i64::from(confidence).saturating_add(100),
+        Intent::AskingTheBot => i64::from(confidence).saturating_sub(100),
+        Intent::Other => i64::from(confidence).saturating_add(100),
         _ => i64::from(confidence),
     };
     Verdict {
         speak: probability >= bar,
         probability: probability.clamp(0, 1_000) as u16,
-        intent: intent.to_string(),
+        intent: intent.id().to_string(),
+        purpose: intent.purpose(),
         // The typed wire shape has no free-text primitive, so only the chat
         // reader below ever fills this in.
         brief: None,
@@ -633,7 +708,6 @@ mod tests {
             attention: 0.62,
             fatigue: 0.2,
             unasked_streak: 1,
-            budget_left: 2,
             recent_share: 0.333,
             sampled_p: 0.5,
             hints: Hints {
@@ -769,7 +843,7 @@ mod tests {
         assert_eq!(rendered["room"]["fatigue"], json!(0.2));
         assert_eq!(rendered["room"]["unasked_streak"], 1);
         assert_eq!(rendered["room"]["assistant_last_seconds_ago"], 45);
-        assert_eq!(rendered["room"]["budget_left"], 2);
+        assert!(rendered["room"].get("budget_left").is_none());
         assert_eq!(rendered["room"]["recent_share"], json!(0.33));
         assert_eq!(
             rendered["hints"],
@@ -835,7 +909,7 @@ mod tests {
         // a bot that spoke a lot recently is told so by the numbers it gets.
         for text in [SHOULD_REPLY_UNARMED, SHOULD_REPLY_ARMED, CHAT_SYSTEM] {
             let lower = text.to_lowercase();
-            for needle in ["budget_left", "recent_share", "hints"] {
+            for needle in ["recent_share", "hints"] {
                 assert!(lower.contains(needle), "misses {needle}: {text}");
             }
         }
@@ -1165,5 +1239,32 @@ mod tests {
         let quiet = state(&situation());
         assert!(quiet.get("followup_arm").is_none(), "{quiet}");
         assert!(quiet.get("trigger_reason").is_none(), "{quiet}");
+    }
+    #[test]
+    fn both_protocols_normalize_unknown_intent_without_conversation_privilege() {
+        for intent in [
+            "asking_the_bot",
+            "about_streams",
+            "smalltalk",
+            "unknown-user-text",
+        ] {
+            let typed = read(
+                &json!({"answers":{"should_reply":{"noul":1.0},"intent":{"choice":intent}}}),
+                650,
+            )
+            .unwrap();
+            let chat = read_chat(&json!({"choices":[{"message":{"content":json!({"should_reply":1.0,"intent":intent}).to_string()}}]}),650).unwrap();
+            assert_eq!(typed.purpose, chat.purpose);
+            assert_eq!(typed.intent, chat.intent);
+            assert_eq!(
+                typed.purpose == Purpose::Conversation,
+                intent == "asking_the_bot"
+            );
+            if intent == "unknown-user-text" {
+                assert_eq!(typed.intent, "other");
+            }
+        }
+        let missing = read(&json!({"answers":{"should_reply":{"noul":1.0}}}), 650).unwrap();
+        assert_eq!(missing.purpose, Purpose::Interjection);
     }
 }

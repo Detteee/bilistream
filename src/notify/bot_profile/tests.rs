@@ -286,6 +286,297 @@ fn unadvertised_peers_receive_legacy_shape_and_empty_install_cannot_seed() {
 }
 
 #[test]
+fn legacy_policy_is_read_without_writes_then_migrated_once_by_the_writer() {
+    let source = configured("profile-policy-migration");
+    let mut config = source.1.read(store::CONFIG_RECORD).unwrap().unwrap().value;
+    config["llm"]["talk"] = json!("quiet");
+    config["llm"]["auto"] = json!(true);
+    config["llm"]["post_bot_judge_secs"] = json!(180);
+    config["llm"]["decide"]["per_hour"] = json!(0);
+    config["llm"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reply_tasks_per_hour");
+    config["llm"]["decide"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hourly_limit_enabled");
+    source.1.write(store::CONFIG_RECORD, config).unwrap();
+    let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
+    meta.as_object_mut().unwrap().remove("schema");
+    source.1.write(RECORD, meta).unwrap();
+    let before = load(&source.1).unwrap().unwrap();
+    let config_revision = source.1.revision(store::CONFIG_RECORD).unwrap();
+    let parsed = store::load_config(&source.1).unwrap().0;
+    assert_eq!(parsed.llm.talk.value(), 25);
+    assert!(parsed.llm.auto && parsed.llm.decide.hourly_limit_enabled);
+    assert_eq!(parsed.llm.decide.hourly(), 60);
+    assert_eq!(parsed.llm.post_bot_judge_secs, 180);
+    assert!(!status(&source.1).unwrap().profile_current);
+    assert_eq!(load(&source.1).unwrap().unwrap(), before);
+    assert_eq!(
+        source.1.revision(store::CONFIG_RECORD).unwrap(),
+        config_revision
+    );
+
+    assert!(seed(&source.1).unwrap());
+    let migrated = load(&source.1).unwrap().unwrap();
+    assert_eq!(migrated.schema, SCHEMA);
+    assert_eq!(migrated.stamp.revision, before.stamp.revision + 1);
+    assert_eq!(migrated.send_revision, migrated.stamp.revision);
+    let config = source.1.read(store::CONFIG_RECORD).unwrap().unwrap();
+    assert_eq!(config.value["llm"]["talk"], 25);
+    assert_eq!(config.value["llm"]["decide"]["per_hour"], 0);
+    assert_eq!(config.value["llm"]["decide"]["hourly_limit_enabled"], true);
+    assert_eq!(config.value["llm"]["reply_tasks_per_hour"], Value::Null);
+    assert!(status(&source.1).unwrap().profile_current);
+    assert!(!seed(&source.1).unwrap());
+    assert_eq!(load(&source.1).unwrap().unwrap(), migrated);
+    assert_eq!(
+        source.1.revision(store::CONFIG_RECORD).unwrap(),
+        Some(config.revision)
+    );
+}
+
+#[test]
+fn a_held_member_cannot_publish_its_readable_legacy_policy() {
+    let source = configured("profile-policy-held");
+    let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
+    meta.as_object_mut().unwrap().remove("schema");
+    source.1.write(RECORD, meta).unwrap();
+    source
+        .1
+        .write(
+            crate::cluster::membership::LOCAL_RECORD,
+            serde_json::to_value(crate::cluster::membership::LocalState {
+                hold: Some("removed".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let before = load(&source.1).unwrap();
+    let config_revision = source.1.revision(store::CONFIG_RECORD).unwrap();
+    assert_eq!(
+        seed(&source.1).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(load(&source.1).unwrap(), before);
+    assert_eq!(
+        source.1.revision(store::CONFIG_RECORD).unwrap(),
+        config_revision
+    );
+}
+
+fn checkpoint(store: &Store, now: u64) -> crate::notify::bot_control::Snapshot {
+    use crate::notify::bot_control as control;
+    let identity = control::Identity::of(&load(store).unwrap().unwrap());
+    let mut copy = control::Snapshot::new("original-owner", now, 3, identity);
+    copy.direct = vec![now - 10];
+    copy.outbound.cooldown_until = now + 40;
+    copy.outbound.active.insert(1, 4);
+    copy.groups.insert(
+        1,
+        control::Group {
+            tasks: vec![now - 5],
+            judge: vec![now - 6],
+            asked: vec![control::Asked {
+                hash: "a".repeat(64),
+                at: now - 5,
+            }],
+            social: control::Social {
+                mute_until: now + 300,
+                fatigue: 0.4,
+                fatigue_at: now,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    control::save(store, &copy).unwrap();
+    copy
+}
+
+#[test]
+fn policy_save_keeps_spent_tasks_on_restart_and_rejects_old_generation_tail() {
+    use crate::notify::bot_control as control;
+    let source = configured("profile-control-settings");
+    groups::discovered(&source.1, "group-a", 1, "local").unwrap();
+    let now = crate::storage::now();
+    let original = checkpoint(&source.1, now);
+    let (mut cfg, revision) = store::load_config(&source.1).unwrap();
+    cfg.llm.reply_tasks_per_hour = Some(1);
+    store::save_config(&source.1, &cfg, revision).unwrap();
+    let restored = control::export(&source.1).unwrap().unwrap();
+    assert_ne!(restored.identity, original.identity);
+    let mut expected = original.clone();
+    expected.identity = control::Identity::of(&load(&source.1).unwrap().unwrap());
+    assert_eq!(
+        restored, expected,
+        "only policy association changes, never spent times or freshness"
+    );
+    let mut late = original;
+    late.sequence += 1;
+    assert!(!control::accept(&source.1, &late).unwrap());
+    assert_eq!(control::export(&source.1).unwrap().unwrap(), restored);
+}
+
+#[test]
+fn policy_upgrade_atomically_reassociates_legacy_controls_without_private_cooldown_reset() {
+    use crate::notify::bot_control as control;
+    let source = configured("profile-control-upgrade");
+    groups::discovered(&source.1, "group-a", 1, "local").unwrap();
+    let now = crate::storage::now();
+    let original = checkpoint(&source.1, now);
+    let mut legacy = serde_json::to_value(&original).unwrap();
+    legacy["version"] = json!(1);
+    let group = legacy["groups"]["1"].as_object_mut().unwrap();
+    let tasks = group.remove("tasks").unwrap();
+    group.insert("mentions".into(), tasks.clone());
+    group.insert("automatic".into(), json!([]));
+    let social = group.get_mut("social").unwrap().as_object_mut().unwrap();
+    social.remove("heard");
+    social.insert("spoken".into(), tasks);
+    source.1.write(control::RECORD, legacy).unwrap();
+    let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
+    meta.as_object_mut().unwrap().remove("schema");
+    source.1.write(RECORD, meta).unwrap();
+    let mut cfg = source.1.read(store::CONFIG_RECORD).unwrap().unwrap().value;
+    cfg["llm"]["talk"] = json!("quiet");
+    source.1.write(store::CONFIG_RECORD, cfg).unwrap();
+
+    assert!(seed(&source.1).unwrap());
+    let saved = source.1.read(control::RECORD).unwrap().unwrap();
+    assert_eq!(saved.value["version"], 2);
+    let restored = control::export(&source.1).unwrap().unwrap();
+    assert_eq!(restored.at, original.at);
+    assert_eq!(restored.source, original.source);
+    assert_eq!(restored.sequence, original.sequence);
+    assert_eq!(restored.direct, original.direct);
+    assert_eq!(restored.outbound, original.outbound);
+    assert_eq!(restored.groups[&1].judge, original.groups[&1].judge);
+    assert_eq!(restored.groups[&1].asked, original.groups[&1].asked);
+    assert!(restored.groups[&1].tasks.is_empty());
+    assert_eq!(restored.unknown.passive, now + control::HOUR);
+    assert_eq!(restored.unknown.talk, now + control::HOUR);
+    assert_eq!(restored.unknown.direct, 0);
+    assert_eq!(restored.unknown.active, 0);
+    assert!(!seed(&source.1).unwrap());
+    assert_eq!(
+        source.1.read(control::RECORD).unwrap().unwrap().revision,
+        saved.revision
+    );
+}
+
+#[test]
+fn identical_numeric_send_revision_cannot_assign_old_group_controls_to_replacement_group() {
+    use crate::notify::bot_control as control;
+    let source = configured("profile-control-remap-source");
+    let receiver = configured("profile-control-remap-target");
+    groups::discovered(&source.1, "group-a", 1, "local").unwrap();
+    groups::discovered(&receiver.1, "group-b", 1, "local").unwrap();
+    groups::discovered(&source.1, "shared-group", 2, "local").unwrap();
+    groups::discovered(&receiver.1, "shared-group", 2, "local").unwrap();
+    let now = crate::storage::now();
+    let mut original = checkpoint(&receiver.1, now);
+    original.sequence += 1;
+    original.groups.insert(
+        2,
+        control::Group {
+            tasks: vec![now - 2],
+            ..Default::default()
+        },
+    );
+    original.outbound.active.insert(2, 5);
+    control::save(&receiver.1, &original).unwrap();
+    let mut copy = store::export_copy(&source.1)
+        .unwrap()
+        .bot_profile
+        .take()
+        .unwrap();
+    copy.meta.send_revision = original.identity.send_revision;
+    copy.meta.stamp.revision = load(&receiver.1).unwrap().unwrap().stamp.revision + 1;
+    let receipt = copy.meta.knowledge_receipt.clone();
+    receiver
+        .1
+        .transaction(move |tx| apply_tx(tx, &copy, &receipt))
+        .unwrap();
+    let restored = control::export(&receiver.1).unwrap().unwrap();
+    assert_eq!(
+        restored.identity.send_revision,
+        original.identity.send_revision
+    );
+    assert_eq!(restored.direct, original.direct);
+    assert_eq!(
+        restored.outbound.cooldown_until,
+        original.outbound.cooldown_until
+    );
+    assert!(!restored.groups.contains_key(&1));
+    assert!(!restored.outbound.active.contains_key(&1));
+    assert_eq!(restored.groups[&2], original.groups[&2]);
+    assert_eq!(restored.outbound.active[&2], original.outbound.active[&2]);
+    assert_eq!(restored.unknown.passive, now + control::HOUR);
+    assert_eq!(restored.unknown.talk, now + control::HOUR);
+    assert_eq!(
+        restored.unknown.active,
+        (now / control::DAY + 1) * control::DAY
+    );
+    assert_eq!(restored.unknown.direct, 0);
+}
+
+#[test]
+fn a_local_roster_mutation_checks_the_original_scope_before_reassociating_controls() {
+    use crate::notify::bot_control as control;
+    let source = configured("profile-control-local-remap");
+    groups::discovered(&source.1, "group-a", 1, "local").unwrap();
+    let now = crate::storage::now();
+    let original = checkpoint(&source.1, now);
+    mutate_roster(&source.1, |tx| {
+        let mut roster = groups::load_tx(tx)?;
+        roster.groups[0].openid = "replacement-group".into();
+        tx.write(groups::GROUPS_RECORD, serde_json::to_value(roster).unwrap())
+    })
+    .unwrap();
+    let restored = control::export(&source.1).unwrap().unwrap();
+    assert_eq!(restored.direct, original.direct);
+    assert_eq!(restored.at, original.at);
+    assert!(restored.groups.is_empty());
+    assert_eq!(restored.unknown.talk, now + control::HOUR);
+}
+
+#[test]
+fn schema_one_copies_are_refused_and_legacy_pull_cannot_receive_schema_two() {
+    let source = configured("profile-policy-wire");
+    let target = TestStore::new("profile-policy-wire-target");
+    let mut copy = store::export_copy(&source.1).unwrap();
+    assert_eq!(copy.bot_profile.as_ref().unwrap().schema, 2);
+    let old = copy.bot_profile.as_mut().unwrap();
+    old.schema = 1;
+    old.meta.schema = 1;
+    assert!(store::accept_copy_as(&target.1, &copy, None, 1).is_err());
+    assert!(target.1.read(store::CONFIG_RECORD).unwrap().is_none());
+    assert!(target.1.read(store::SECRETS_RECORD).unwrap().is_none());
+    use crate::notify::openid_sync::pull_sends_bot_profile;
+    for version in [None, Some("1"), Some("true"), Some("garbage")] {
+        assert!(!pull_sends_bot_profile(false, version));
+    }
+    assert!(pull_sends_bot_profile(false, Some("2")));
+    assert!(pull_sends_bot_profile(true, None));
+    let legacy = crate::notify::openid_sync::serve_pull(
+        &source.1,
+        "peer",
+        &["peer".into()],
+        true,
+        true,
+        true,
+        false,
+    )
+    .unwrap();
+    let wire = serde_json::to_value(legacy).unwrap();
+    assert!(wire.get("bot_profile").is_none() && wire.get("bot_control").is_none());
+}
+
+#[test]
 fn bounded_high_capacity_profile_fits_and_oversized_local_write_rolls_back() {
     let source = configured("profile-capacity");
     for id in 1..=5 {
@@ -343,7 +634,11 @@ fn received_copy_cannot_commit_after_member_lifecycle_changes() {
         .1
         .write(
             crate::cluster::membership::LOCAL_RECORD,
-            json!({"hold":"removed"}),
+            serde_json::to_value(crate::cluster::membership::LocalState {
+                hold: Some("removed".into()),
+                ..Default::default()
+            })
+            .unwrap(),
         )
         .unwrap();
     let result = store::accept_copy_guarded(&receiver.1, &copy, guard);

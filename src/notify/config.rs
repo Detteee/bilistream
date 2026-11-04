@@ -373,9 +373,13 @@ pub struct LlmConfig {
     /// the operator is the one who knows which.
     #[serde(default)]
     pub wake: Wake,
-    /// 话量: the unaddressed speaking budget and how many lines the judge sees.
+    /// Continuous willingness to join an unaddressed group conversation.
     #[serde(default)]
     pub talk: Talk,
+    /// Optional group reply-task starts per hour. A started failure counts;
+    /// this does not count HTTP calls or successful messages.
+    #[serde(default)]
+    pub reply_tasks_per_hour: Option<u32>,
     /// 短轮 Memory ring / Episode / Profile knobs (not RoomLog).
     #[serde(default)]
     pub memory: LlmMemory,
@@ -416,6 +420,7 @@ impl Default for LlmConfig {
             tools: LlmTools::default(),
             wake: Wake::default(),
             talk: Talk::default(),
+            reply_tasks_per_hour: None,
             memory: LlmMemory::default(),
             post_bot_judge_secs: default_post_bot_judge_secs(),
         }
@@ -686,6 +691,10 @@ pub struct LlmDecide {
     pub confidence_permille: u16,
     /// Ceiling per group per hour: every judged line is one request.
     pub per_hour: u32,
+    /// Separate from the historical per_hour=0 default. Turning this off
+    /// preserves the last configured number and its recent attempt history.
+    #[serde(default = "default_hourly_limit_enabled")]
+    pub hourly_limit_enabled: bool,
     /// How the endpoint wants to be asked. TypeSafe answers with a typed
     /// object at the address itself; every relay in the world speaks
     /// `/chat/completions` instead. Two shapes, one switch.
@@ -713,6 +722,7 @@ impl Default for LlmDecide {
             model: "jev-latest".to_string(),
             confidence_permille: DEFAULT_DECIDE_CONFIDENCE,
             per_hour: DEFAULT_DECIDE_PER_HOUR,
+            hourly_limit_enabled: true,
             style: DecideStyle::default(),
         }
     }
@@ -740,6 +750,11 @@ impl LlmDecide {
 pub const DEFAULT_DECIDE_CONFIDENCE: u16 = 700;
 pub const DEFAULT_DECIDE_PER_HOUR: u32 = 60;
 pub const MAX_DECIDE_PER_HOUR: u32 = 600;
+pub const MAX_REPLY_TASKS_PER_HOUR: u32 = 600;
+
+pub(crate) fn default_hourly_limit_enabled() -> bool {
+    true
+}
 
 /// One search opens one extra round trip, so the ceiling is about latency and
 /// cost, not about politeness.
@@ -800,66 +815,45 @@ impl Wake {
     }
 }
 
-/// 话量: how much the bot may say in a group that did not address it. One
-/// preset instead of four numbers, because the numbers only make sense
-/// together. `@` and quotes of the bot have their own budget and ignore this.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Talk {
-    Quiet,
-    #[default]
-    Normal,
-    Chatty,
-}
+/// Willingness scale, not a percentage promise or a message quota. Legacy
+/// presets are read only; every new stored/wire value is numeric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Talk(u8);
 
-/// What a [`Talk`] preset allows, per group.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TalkBudget {
-    /// Scales how many ordinary lines are sampled for the judge.
-    pub share: f32,
-    /// Unaddressed replies inside any five minutes.
-    pub per_5min: usize,
-    /// Seconds between two unaddressed replies nobody asked for.
-    pub min_gap_secs: u64,
-    /// Unaddressed replies inside any hour.
-    pub per_hour: usize,
-}
-
-impl Talk {
-    pub fn budget(self) -> TalkBudget {
-        match self {
-            Self::Quiet => TalkBudget {
-                share: 0.5,
-                per_5min: 2,
-                min_gap_secs: 90,
-                per_hour: 6,
-            },
-            Self::Normal => TalkBudget {
-                share: 1.0,
-                per_5min: 3,
-                min_gap_secs: 45,
-                per_hour: 10,
-            },
-            Self::Chatty => TalkBudget {
-                share: 2.0,
-                per_5min: 5,
-                min_gap_secs: 20,
-                per_hour: 20,
-            },
-        }
+impl Default for Talk {
+    fn default() -> Self {
+        Self(50)
     }
 }
 
-/// A hand-edited or future value reads as the default instead of failing the
-/// whole notify record.
+impl Talk {
+    pub fn new(value: u8) -> Option<Self> {
+        (value <= 100).then_some(Self(value))
+    }
+
+    pub fn value(self) -> u8 {
+        self.0
+    }
+}
+
 impl<'de> Deserialize<'de> for Talk {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
-        Ok(match raw.trim() {
-            "quiet" => Self::Quiet,
-            "chatty" => Self::Chatty,
-            _ => Self::Normal,
-        })
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        match raw {
+            serde_json::Value::Null => Ok(Self::default()),
+            serde_json::Value::String(value) => Ok(Self(match value.trim() {
+                "quiet" => 25,
+                "chatty" => 100,
+                _ => 50,
+            })),
+            serde_json::Value::Number(value) => value
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .and_then(Self::new)
+                .ok_or_else(|| serde::de::Error::custom("插话意愿应为 0–100 的整数")),
+            _ => Err(serde::de::Error::custom("插话意愿应为 0–100 的整数")),
+        }
     }
 }
 
@@ -1073,6 +1067,12 @@ fn default_aliases() -> Vec<String> {
 }
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    if llm
+        .reply_tasks_per_hour
+        .is_some_and(|limit| !(1..=MAX_REPLY_TASKS_PER_HOUR).contains(&limit))
+    {
+        return Err("回话任务启动上限应为每群每小时 1–600 次，或关闭限制".into());
+    }
     if !(1..=30).contains(&llm.image_extra_hourly) {
         return Err("图片收集的额外 Image View 额度应为每小时 1–30 次".into());
     }
@@ -1654,32 +1654,64 @@ mod tests {
     }
 
     #[test]
-    fn old_configs_talk_normally_and_an_unknown_preset_does_too() {
-        let old: LlmConfig = serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
-        assert_eq!(old.talk, Talk::Normal);
-        let odd: LlmConfig = serde_json::from_value(serde_json::json!({"talk": "loud"})).unwrap();
-        assert_eq!(odd.talk, Talk::Normal);
-        let null: LlmConfig = serde_json::from_value(serde_json::json!({"talk": null})).unwrap();
-        assert_eq!(null.talk, Talk::Normal);
-        let quiet: LlmConfig =
-            serde_json::from_value(serde_json::json!({"talk": "quiet"})).unwrap();
-        assert_eq!(quiet.talk, Talk::Quiet);
-        assert_eq!(serde_json::to_value(Talk::Chatty).unwrap(), "chatty");
-        let normal = Talk::Normal.budget();
+    fn legacy_talk_reads_preserve_preference_and_serialize_only_numbers() {
+        use serde_json::json;
+        let old: LlmConfig = serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert_eq!(old.talk.value(), 50);
+        assert_eq!(old.reply_tasks_per_hour, None);
+        for (raw, expected) in [
+            (json!("quiet"), 25),
+            (json!("normal"), 50),
+            (json!("chatty"), 100),
+            (json!("loud"), 50),
+            (json!(null), 50),
+            (json!(0), 0),
+            (json!(37), 37),
+            (json!(100), 100),
+        ] {
+            let config: LlmConfig = serde_json::from_value(json!({"talk":raw})).unwrap();
+            assert_eq!(config.talk.value(), expected);
+            assert_eq!(serde_json::to_value(config).unwrap()["talk"], expected);
+        }
+        for raw in [
+            json!(-1),
+            json!(101),
+            json!(0.5),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(serde_json::from_value::<LlmConfig>(json!({"talk":raw})).is_err());
+        }
+    }
+
+    #[test]
+    fn optional_task_limit_and_judge_limit_have_distinct_disable_semantics() {
+        use serde_json::json;
+        let mut llm = LlmConfig::default();
+        llm.decide.per_hour = 0;
+        let mut legacy = serde_json::to_value(&llm).unwrap();
+        legacy["decide"]
+            .as_object_mut()
+            .unwrap()
+            .remove("hourly_limit_enabled");
+        let mut decoded: LlmConfig = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.decide.hourly_limit_enabled);
+        assert_eq!(decoded.decide.hourly(), 60);
+        decoded.decide.hourly_limit_enabled = false;
+        assert_eq!(decoded.decide.hourly(), 60);
         assert_eq!(
-            (normal.per_5min, normal.min_gap_secs, normal.per_hour),
-            (3, 45, 10)
+            serde_json::to_value(&decoded).unwrap()["reply_tasks_per_hour"],
+            json!(null)
         );
-        let quiet = Talk::Quiet.budget();
-        assert_eq!(
-            (quiet.per_5min, quiet.min_gap_secs, quiet.per_hour),
-            (2, 90, 6)
-        );
-        let chatty = Talk::Chatty.budget();
-        assert_eq!(
-            (chatty.per_5min, chatty.min_gap_secs, chatty.per_hour),
-            (5, 20, 20)
-        );
+        for limit in [Some(1), Some(600), None] {
+            decoded.reply_tasks_per_hour = limit;
+            assert!(validate_llm(&decoded).is_ok());
+        }
+        for limit in [0, 601] {
+            decoded.reply_tasks_per_hour = Some(limit);
+            assert!(validate_llm(&decoded).is_err());
+        }
     }
 
     #[test]

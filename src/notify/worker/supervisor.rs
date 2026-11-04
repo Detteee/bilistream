@@ -47,7 +47,24 @@ impl Worker {
                     reason: Some("profile_pending".into()),
                     ..Default::default()
                 });
-        self.bot_profile_checked = (revision, pending, now);
+        // Seeding may canonicalize policy and atomically reassociate controls.
+        // Refresh their existing revision caches before apply_digest/take_controls
+        // reads the new profile identity; otherwise a correct upgrade looks unknown.
+        if let Ok(snapshot) = store::load_settings(&self.store) {
+            self.apply_settings_snapshot(snapshot);
+        }
+        self.refresh_control_snapshot(now).await;
+        self.bot_profile_checked = (
+            self.store
+                .revision(super::super::bot_profile::RECORD)
+                .ok()
+                .flatten(),
+            self.store
+                .revision(super::super::bot_profile::PENDING_META_RECORD)
+                .ok()
+                .flatten(),
+            now,
+        );
         self.update_control_status(now);
     }
 
@@ -63,6 +80,11 @@ impl Worker {
             if let Some(permit) = self.owner_permit.take() {
                 permit.revoke();
             }
+            // Retired judge futures leave without touching a newer lifecycle.
+            self.participation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_owner();
             self.follow_ups.clear();
             self.captions = Arc::new(caption::Captions::default());
         }
@@ -186,6 +208,11 @@ impl Worker {
             if let Some(permit) = self.owner_permit.take() {
                 permit.revoke();
             }
+            // Retired judge futures leave without touching a newer lifecycle.
+            self.participation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_owner();
             self.follow_ups.clear();
             self.captions = Arc::new(caption::Captions::default());
         }
@@ -319,6 +346,12 @@ impl Worker {
                     && self.cfg.llm.enabled
                     && self.roster.assistant_target(group).is_some()
             });
+        if !self.cfg.llm.auto {
+            self.participation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_continuations();
+        }
         self.fetch_group_names(now_secs());
     }
 

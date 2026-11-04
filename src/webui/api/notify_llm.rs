@@ -134,6 +134,10 @@ pub(crate) fn participation_view(
                 "judged": row.judged,
                 "probability": row.probability,
                 "sampled_permille": row.sampled_permille,
+                "purpose": row.purpose.map(|purpose| purpose.id()),
+                "willingness": row.willingness,
+                "density_suppressed": row.density_suppressed,
+                "next_at": row.next_at,
                 "intent": row.intent,
                 "outcome": row.outcome.label(),
                 "outcome_label": row.label(),
@@ -939,6 +943,7 @@ pub(super) fn decide_view(cfg: &LlmDecide, key: &str) -> Value {
         "model": cfg.model,
         "confidence_permille": cfg.confidence().mul_add(1_000.0, 0.0).round() as u16,
         "per_hour": cfg.hourly(),
+        "hourly_limit_enabled": cfg.hourly_limit_enabled,
         "style": cfg.style,
         "key_set": !key.trim().is_empty(),
     })
@@ -978,6 +983,8 @@ pub(crate) struct DecideUpdate {
     pub(crate) confidence_permille: u16,
     #[serde(default)]
     pub(crate) per_hour: u32,
+    #[serde(default = "crate::notify::config::default_hourly_limit_enabled")]
+    pub(crate) hourly_limit_enabled: bool,
     #[serde(default)]
     pub(crate) api_key: Option<String>,
     /// Which wire shape the endpoint speaks; both are one POST.
@@ -1086,7 +1093,6 @@ pub(crate) async fn test_llm_decide(
         attention: 0.5,
         fatigue: 0.2,
         unasked_streak: 1,
-        budget_left: 2,
         recent_share: 0.5,
         sampled_p: 1.0,
         hints: crate::notify::llm::decide::Hints::default(),
@@ -1303,6 +1309,7 @@ fn apply_decide(
         model: update.model.trim().to_string(),
         confidence_permille: update.confidence_permille,
         per_hour: update.per_hour,
+        hourly_limit_enabled: update.hourly_limit_enabled,
         style: update.style,
     };
     if let Err(message) = crate::notify::config::validate(&cfg) {
@@ -2582,6 +2589,28 @@ fn apply_personas(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn judge_hourly_limit_switch_round_trips_without_reinterpreting_legacy_zero() {
+        let store = TestStore::new("llm-api-judge-hourly-switch");
+        let mut update: DecideUpdate = serde_json::from_value(json!({
+            "model":"fixture","confidence_permille":700,"per_hour":0,
+        }))
+        .unwrap();
+        assert!(update.hourly_limit_enabled);
+        let saved = apply_decide(&store.1, &mut update).unwrap();
+        assert_eq!(saved["decide"]["per_hour"], 60);
+        assert_eq!(saved["decide"]["hourly_limit_enabled"], true);
+        update.expected_revision = saved["revision"].as_u64();
+        update.hourly_limit_enabled = false;
+        update.per_hour = 137;
+        let saved = apply_decide(&store.1, &mut update).unwrap();
+        assert_eq!(saved["decide"]["hourly_limit_enabled"], false);
+        assert_eq!(saved["decide"]["per_hour"], 137);
+        let config = store::load_config(&store.1).unwrap().0;
+        assert!(!config.llm.decide.hourly_limit_enabled);
+        assert_eq!(config.llm.decide.hourly(), 137);
+    }
+
     fn card(id: &str, name: &str, content: &str) -> CardUpdate {
         CardUpdate {
             id: id.to_string(),
@@ -3786,7 +3815,7 @@ mod probe_tests {
         assert_eq!(view["decisions"][0]["layer"], "reply");
         assert!(view["reasons"].as_array().is_some_and(|rows| rows
             .iter()
-            .any(|r| r["reason"] == "budget_hourly" && r["reason_zh"] == "额度已用完")));
+            .any(|r| r["reason"] == "budget_hourly" && r["reason_zh"] == "回话任务启动次数已用完")));
         assert!(!view.to_string().contains("group-openid-1"));
 
         let empty = participation_view(None, &[], 1);

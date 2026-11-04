@@ -468,15 +468,6 @@ impl Trigger {
             Self::Judged => "judged",
         }
     }
-
-    /// Whether this turn counts as density-proactive (DoorPolicy). Matches the
-    /// unasked streak / density window; `@` / quote / name are direct calls.
-    pub(crate) fn unasked(self) -> bool {
-        matches!(
-            self,
-            Self::Continue | Self::TopicHit | Self::Chance | Self::Judged
-        )
-    }
 }
 
 /// Logical private-chat identity, independent of provider/credential saves.
@@ -535,6 +526,7 @@ pub(crate) struct Job {
     /// Why the bot is answering. Only shapes the prompt: whether to answer at
     /// all was already decided.
     pub(crate) trigger: Trigger,
+    pub(crate) purpose: decide::Purpose,
     /// `author.member_openid` of the person being answered, if the frame named
     /// one. Hashed once and never logged: it is the input to a member profile,
     /// not a field the record may carry.
@@ -793,8 +785,9 @@ pub(crate) async fn run(job: Job) -> Option<String> {
             image_description: image.description(),
             image_source: image.source.as_deref(),
             image_meaning: image.meaning.as_deref(),
-            unasked: job.trigger.unasked(),
-            continuing: matches!(job.trigger, Trigger::Continue),
+            unasked: job.purpose == decide::Purpose::Interjection,
+            continuing: job.purpose == decide::Purpose::Conversation
+                && matches!(job.trigger, Trigger::Continue),
             force_followup: job.force_followup,
             search: job.search.is_some(),
         };
@@ -862,20 +855,20 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         Ok(generated) => generated,
         Err(fail) => {
             tracing::debug!("LLM 助手：中转未答（{:?}），回短句", fail);
-            let outcome = send(&job, FAILED_LINE).await;
+            let (outcome, delivered) = send(&job, FAILED_LINE.to_string()).await;
             log_outcome(&job, &outcome);
-            return outcome.sent.then(|| FAILED_LINE.to_string());
+            return outcome.sent.then_some(delivered);
         }
     };
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
     let (mut text, sticker) = split_sticker(&text);
     let mut sticker_sent: Option<String> = None;
-    let outcome = match sticker.as_deref() {
+    let (outcome, text) = match sticker.as_deref() {
         Some(name) if matches!(scope, memory::Scope::Group(_)) => {
             match send_sticker(&job, &text, name).await {
                 Some(outcome) => {
                     sticker_sent = Some(name.to_string());
-                    outcome
+                    (outcome, text)
                 }
                 None => {
                     // 只写了标记、没写正文时，标记被吃掉就是一条空消息：QQ 拒收，
@@ -883,7 +876,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
                     if text.trim().is_empty() {
                         text = STICKER_FALLBACK.to_string();
                     }
-                    send(&job, &text).await
+                    send(&job, text).await
                 }
             }
         }
@@ -897,7 +890,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
                     EMPTY_FALLBACK.to_string()
                 };
             }
-            send(&job, &text).await
+            send(&job, text).await
         }
     };
     if !job.is_current() {
@@ -973,21 +966,24 @@ fn log_outcome(job: &Job, outcome: &group_send::Outcome) {
 /// other bucket answers in its group. Sending a `Direct` reply to a group (or
 /// the reverse) would look like a delivery in the logs and reach nobody, so the
 /// channel is derived from the scope rather than passed in beside it.
-async fn send(job: &Job, text: &str) -> group_send::Outcome {
+/// Returns only the delivered prefix when a later chunk fails or the passive
+/// window is spent. One logical reply still records social pressure once.
+async fn send(job: &Job, text: String) -> (group_send::Outcome, String) {
     if text.trim().is_empty() {
         // A blank passive message is refused by QQ: refuse it here instead, so
         // the log says why nothing reached the group.
         tracing::warn!("LLM 助手：正文为空，不发空消息");
-        return group_send::Outcome::refused(None, 0);
+        return (group_send::Outcome::refused(None, 0), String::new());
     }
     // Long answers go out in pieces, one reply each: a single passive message
     // carries far less than a model can write, and truncating it loses the
     // point of the answer. `reply_for` stops at the window's budget.
-    let parts = format::chunk(text, format::CHUNK_CHARS);
+    let parts = format::chunk(&text, format::CHUNK_CHARS);
     let mut outcome = group_send::Outcome::refused(None, 0);
+    let mut delivered = 0;
     for (index, part) in parts.iter().enumerate() {
         if !job.is_current() {
-            return group_send::Outcome::refused(None, 0);
+            return (group_send::Outcome::refused(None, 0), String::new());
         }
         let Some(reply) = reply_for(job, index) else {
             break;
@@ -995,11 +991,21 @@ async fn send(job: &Job, text: &str) -> group_send::Outcome {
         let step = send_one(job, &reply, part).await;
         if !step.sent {
             job.observe(&step);
-            return step;
+            return if outcome.sent {
+                (outcome, parts[..delivered].join("\n"))
+            } else {
+                (step, String::new())
+            };
         }
         outcome = step;
+        delivered += 1;
     }
-    outcome
+    let delivered_text = if delivered == parts.len() {
+        text
+    } else {
+        parts[..delivered].join("\n")
+    };
+    (outcome, delivered_text)
 }
 
 /// The reply a chunk goes out on. Every chunk needs its own number: QQ counts

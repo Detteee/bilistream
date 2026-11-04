@@ -214,7 +214,7 @@ pub(crate) fn changed_locked(store: &Store) -> io::Result<()> {
         if let Some(guard) = guard.ok().filter(|_| changed) {
             guard.check(tx)?;
             if super::parse_meta(tx.read(super::RECORD)?)?.is_some() {
-                super::bump_tx(tx, &guard.writer, &receipt, true, Some(&resources))?;
+                super::bump_tx(tx, &guard.writer, &receipt, true, Some(&resources), None)?;
                 let mut meta = super::parse_meta(tx.read(super::RECORD)?)?.ok_or_else(invalid)?;
                 meta.resources = stamp;
                 super::write_meta(tx, &meta)?;

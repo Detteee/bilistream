@@ -87,19 +87,15 @@ const SUPERVISOR_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A group's 「查询」 budget: at most one reply every 3 s and 20 an hour.
 const GROUP_QUERY_MIN_SECS: u64 = 3;
 const GROUP_QUERY_PER_HOUR: u32 = 20;
-/// The assistant's own @ budget. Same floor as 查询 and the same hourly cap:
-/// a group that talks a lot must not spend more than it would on queries.
-const LLM_AT_MIN_SECS: u64 = 3;
+/// A group task start has one short infrastructure floor, independent of intent.
+const LLM_TASK_MIN_SECS: u64 = 3;
 /// Two judgements of the same group within five seconds share one conversation.
 const JUDGE_MIN_SECS: u64 = 5;
-const LLM_AT_PER_HOUR: u32 = 20;
 /// Admin private chat: one reply per 5 s, 60 per hour. Slower than a group `@`
 /// on purpose — a person typing to the bot directly deserves the headroom, and
 /// there is only one of them, so the hourly cap is the real guard.
 const LLM_DIRECT_MIN_SECS: u64 = 5;
 const LLM_DIRECT_PER_HOUR: u32 = 60;
-/// Commit-on-send floor. The book applies the preset's cold-line gap and caps.
-const LLM_AUTO_FLOOR_SECS: u64 = 3;
 /// The whitelisted group-info call is attempted at most this often per group.
 const GROUP_NAME_RETRY_SECS: u64 = 3600;
 
@@ -380,9 +376,8 @@ pub struct Worker {
     roster: super::groups::Roster,
     /// Per-group query rate limits: 3 s apart and 20 per hour.
     group_queries: HashMap<String, Budget>,
-    /// The assistant's own budget, kept apart so chatter can never eat the
-    /// 3 s window a 查询 needs.
-    llm_queries: std::sync::Arc<std::sync::Mutex<HashMap<String, Budget>>>,
+    /// All group reply task starts, separate from query and private budgets.
+    llm_tasks: std::sync::Arc<std::sync::Mutex<HashMap<String, Budget>>>,
     /// Every assistant reply passes here first: QQ lends at most four passive
     /// replies per message, and a throttled call pauses all of them.
     gate: Arc<std::sync::Mutex<Gate>>,
@@ -391,10 +386,6 @@ pub struct Worker {
     llm_direct: Budget,
     direct_binding: Option<super::llm::DirectBindingStamp>,
     direct_task: Option<tokio::task::AbortHandle>,
-    /// Unasked replies, per group and on their own budget: the full-message
-    /// stream can be busy, so a slow group must not be starved by a chatty one
-    /// and one chatty group must not starve itself.
-    llm_auto: std::sync::Arc<std::sync::Mutex<HashMap<String, Budget>>>,
     /// Relay endpoints and keys, carried by the same record revision as the
     /// AppSecret. Never logged, never projected as plaintext.
     llm_providers: Vec<super::store::LlmProvider>,
@@ -417,7 +408,7 @@ pub struct Worker {
     /// both; no image bytes or per-group interpretation are cached here.
     llm_images: super::llm::image_state::Shared,
     /// Every social fact about a group: transcript, attention, fatigue, mute,
-    /// sticker streak, unasked streak, heard rate and talk budget. Held only for
+    /// sticker streak, unasked streak, heard rate and continuation anchor. Held only for
     /// short synchronous blocks, never across an await.
     pub(super) participation: std::sync::Arc<std::sync::Mutex<participation::ParticipationBook>>,
     /// Local attempt clock for `GET /v2/groups/{id}/info`, so a group without

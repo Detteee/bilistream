@@ -31,6 +31,10 @@ mod image_understand;
 mod session_boundaries;
 #[path = "bot_failover.rs"]
 mod bot_failover;
+#[path = "talk_participation.rs"]
+mod talk_participation;
+#[path = "talk_duplicates.rs"]
+mod talk_duplicates;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -420,6 +424,13 @@ fn judged<'a>(
         author: None,
         brief,
         force_followup: false,
+        purpose: crate::notify::llm::decide::Purpose::Interjection,
+        sampling: Some(crate::notify::llm::decide::Sampling {
+            roll: 0.0,
+            probability: 1.0,
+            informative: true,
+        }),
+        judged_trigger: Some(crate::notify::llm::Trigger::Judged),
     }
 }
 
@@ -506,7 +517,7 @@ async fn a_quiet_room_question_reaches_jev_and_the_real_reply_path() {
         serde_json::from_str(seen[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(state["hints"]["question"], true);
     assert!(state["hints"]["sampled_p"].as_f64().unwrap() >= 0.6);
-    assert_eq!(state["room"]["budget_left"], 3);
+    assert!(state["room"].get("budget_left").is_none());
     let event = tokio::time::timeout(Duration::from_secs(2), worker.gateway_rx.recv())
         .await
         .unwrap()
@@ -515,7 +526,7 @@ async fn a_quiet_room_question_reaches_jev_and_the_real_reply_path() {
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages[0].1["content"], "可以聊这个");
     let book = worker.participation.lock().unwrap().snapshot(now);
-    assert_eq!(book.decisions[0].sampled_permille, Some(600));
+    assert_eq!(book.decisions[0].sampled_permille, Some(750));
     assert_eq!(book.decisions[0].probability, Some(950));
 }
 
@@ -729,49 +740,39 @@ async fn two_hundred_busy_lines_in_ten_minutes_stay_within_jev_share_and_an_at_a
 }
 
 #[tokio::test]
-async fn spent_speaking_caps_skip_jev_while_an_at_still_answers() {
-    for hourly in [false, true] {
-        crate::install_crypto_provider();
-        let mock = MockQq::start().await;
-        let relay = Relay::start([(200, answer("@ 还是会回"))]).await;
-        let judge = JudgeMock::start([]).await;
-        let (_temp, store) = store();
-        configure(&store, &mock, OPENID);
-        configure_assistant(&store, &relay, true);
-        configure_judge(&store, &judge);
-        switch_auto(&store);
-        tick_the_assistant(&store);
-        let (mut worker, now) = worker_with(&store).await;
-        worker.cfg.llm.talk = crate::notify::config::Talk::Quiet;
-        {
-            let mut book = worker.participation.lock().unwrap();
-            let count = if hourly { 6 } else { 2 };
-            for step in 0..count {
-                let at = if hourly {
-                    now - (count - step) * 400
-                } else {
-                    now - (count - step) * 10
-                };
-                book.note_sent(GROUP, at, crate::notify::llm::Trigger::Judged, "已经说过");
-            }
-        }
+async fn exhausted_judge_limit_does_not_block_an_explicit_at() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer("@ 还是会回"))]).await;
+    let judge = JudgeMock::start([]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_judge(&store, &judge);
+    switch_auto(&store);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    for i in 0..worker.cfg.llm.decide.hourly() {
         worker
-            .handle_gateway_event(chat("大肥鱼这个怎么说", "cap-question", now))
-            .await;
-        settle().await;
-        assert!(
-            judge.requests().is_empty(),
-            "a spent cap must avoid a paid call"
-        );
-        assert_eq!(relay.calls(), 0);
-        let view = worker.participation.lock().unwrap().snapshot(now);
-        assert_eq!(view.decisions[0].reason_id(), Some("budget"));
-        worker
-            .handle_gateway_event(at("<@!BOTID> 还在吗", "cap-at", now + 10))
-            .await;
-        assert_eq!(wait_messages(&mock, 1).await.len(), 1);
-        assert!(judge.requests().is_empty());
+            .judge_calls
+            .entry(GROUP.into())
+            .or_default()
+            .commit(now - 10 - u64::from(i) * 5);
     }
+    worker
+        .handle_gateway_event(chat("大肥鱼这个怎么说", "cap-question", now))
+        .await;
+    settle().await;
+    assert!(judge.requests().is_empty());
+    assert_eq!(relay.calls(), 0);
+    assert_eq!(
+        worker.participation.lock().unwrap().snapshot(now).decisions[0].reason_id(),
+        Some("judge_hourly")
+    );
+    worker
+        .handle_gateway_event(at("<@!BOTID> 还在吗", "cap-at", now + 10))
+        .await;
+    assert_eq!(wait_messages(&mock, 1).await.len(), 1);
 }
 
 #[tokio::test]
@@ -893,7 +894,7 @@ async fn jev_reads_names_and_topics_even_when_the_fallback_switches_are_off() {
     let second: Value =
         serde_json::from_str(seen[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(first["hints"]["named"], true);
-    assert_eq!(first["hints"]["sampled_p"], 1.0);
+    assert_eq!(first["hints"]["sampled_p"], 0.5);
     assert_eq!(second["hints"]["topic"], true);
     assert_eq!(relay.calls(), 0);
 }
@@ -1194,7 +1195,7 @@ async fn a_query_still_wins_and_never_reaches_the_relay() {
         "the query took its own budget"
     );
     assert!(
-        worker.llm_queries.lock().unwrap().is_empty(),
+        worker.llm_tasks.lock().unwrap().is_empty(),
         "and none of the assistant's"
     );
     assert_eq!(
@@ -1267,7 +1268,7 @@ async fn an_unticked_group_is_silent_and_costs_nothing() {
     assert_eq!(relay.calls(), 0);
     assert!(mock.messages().is_empty());
     assert!(
-        worker.llm_queries.lock().unwrap().is_empty(),
+        worker.llm_tasks.lock().unwrap().is_empty(),
         "an unticked group must not grow a budget entry"
     );
 }
@@ -1289,7 +1290,7 @@ async fn a_disabled_assistant_is_silent_even_for_a_ticked_group() {
     settle().await;
     assert_eq!(relay.calls(), 0);
     assert!(mock.messages().is_empty());
-    assert!(worker.llm_queries.lock().unwrap().is_empty());
+    assert!(worker.llm_tasks.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2817,7 +2818,7 @@ async fn an_unknown_sticker_name_is_sent_as_plain_text() {
 }
 
 #[tokio::test]
-async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
+async fn adjacency_without_identity_or_jev_does_not_claim_a_conversation() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([(200, answer("到十一点")), (200, answer("给了"))]).await;
@@ -2844,11 +2845,17 @@ async fn a_line_right_after_our_own_is_answered_as_the_same_exchange() {
     worker
         .handle_gateway_event(chat("再发", "g-cont-2", now + 10))
         .await;
-    let messages = wait_messages(&mock, 2).await;
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    assert_eq!(messages[1].0, GROUP);
-    assert_eq!(messages[1].1["msg_id"], "g-cont-2");
-    assert_eq!(relay.calls(), 2, "接续的话要真的走一次模型");
+    settle().await;
+    assert_eq!(
+        mock.messages().len(),
+        1,
+        "adjacency alone is not recipient evidence"
+    );
+    assert_eq!(
+        relay.calls(),
+        1,
+        "without Jev or a candidate wake door no paid reply starts"
+    );
 }
 
 #[tokio::test]
@@ -2859,6 +2866,7 @@ async fn a_judged_line_is_answered_through_the_same_door_as_an_at() {
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
+    switch_auto(&store);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
     // 判定只决定「要不要接」，不负责证明群里在听：注意力得先由真实的对话
@@ -3076,40 +3084,41 @@ fn a_spoken_line_ends_the_sticker_streak() {
 }
 
 #[tokio::test]
-async fn a_judged_reply_rechecks_the_selected_talk_preset() {
-    crate::install_crypto_provider();
-    let mock = MockQq::start().await;
-    let (_temp, store) = store();
-    configure(&store, &mock, OPENID);
-    let (worker, now) = worker_with(&store).await;
-    let mut book = worker.participation.lock().unwrap();
-    for step in 0..2 {
-        book.note_sent(
+async fn a_judged_interjection_rechecks_the_current_willingness_with_original_roll() {
+    use crate::notify::llm::decide::{Purpose, Sampling};
+    let mut book = participation::ParticipationBook::default();
+    let saved = Sampling {
+        roll: 0.3,
+        probability: 0.5,
+        informative: false,
+    };
+    assert!(book
+        .can_answer_judged(
             GROUP,
-            now + step * 10,
-            crate::notify::llm::Trigger::Judged,
-            "嗯",
-        );
-    }
-    assert!(book
-        .can_answer_judged(GROUP, now + 20, crate::notify::config::Talk::Normal)
+            1000,
+            crate::notify::config::Talk::default(),
+            Purpose::Interjection,
+            Some(saved)
+        )
         .is_ok());
-    assert_eq!(
-        book.can_answer_judged(GROUP, now + 20, crate::notify::config::Talk::Quiet),
-        Err(participation::Ignore::Budget)
-    );
-    book.note_sent(
-        GROUP,
-        now + 20,
-        crate::notify::llm::Trigger::Continue,
-        "第三句",
-    );
-    assert_eq!(
-        book.can_answer_judged(GROUP, now + 30, crate::notify::config::Talk::Normal),
-        Err(participation::Ignore::Budget)
-    );
+    assert!(matches!(
+        book.can_answer_judged(
+            GROUP,
+            1000,
+            crate::notify::config::Talk::new(25).unwrap(),
+            Purpose::Interjection,
+            Some(saved)
+        ),
+        Err(participation::Ignore::Sampled(_))
+    ));
     assert!(book
-        .can_answer_judged(GROUP, now + 320, crate::notify::config::Talk::Normal)
+        .can_answer_judged(
+            GROUP,
+            1000,
+            crate::notify::config::Talk::new(0).unwrap(),
+            Purpose::Conversation,
+            Some(saved)
+        )
         .is_ok());
 }
 
@@ -3200,7 +3209,7 @@ async fn an_unaddressed_stop_word_does_not_mute_the_group() {
 }
 
 #[tokio::test]
-async fn a_long_line_breaks_continuation_but_a_short_one_still_answers_once() {
+async fn without_jev_neither_short_nor_long_side_chat_becomes_a_conversation() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
     let relay = Relay::start([
@@ -3249,8 +3258,12 @@ async fn a_long_line_breaks_continuation_but_a_short_one_still_answers_once() {
     worker
         .handle_gateway_event(chat("可爱", "cont-short-1", now + 30))
         .await;
-    wait_messages(&mock, 3).await;
-    assert_eq!(relay.calls(), 3, "the first short continuation answers");
+    settle().await;
+    assert_eq!(
+        relay.calls(),
+        2,
+        "shortness alone does not establish a conversation"
+    );
 
     // The next one is the bot talking to itself: one continuation is enough.
     worker
@@ -3259,10 +3272,10 @@ async fn a_long_line_breaks_continuation_but_a_short_one_still_answers_once() {
     settle().await;
     assert_eq!(
         mock.messages().len(),
-        3,
-        "a second short line must not ride the same reply"
+        2,
+        "an unknown implicit recipient stays silent without Jev"
     );
-    assert_eq!(relay.calls(), 3);
+    assert_eq!(relay.calls(), 2);
 }
 
 #[tokio::test]
@@ -3430,79 +3443,39 @@ async fn an_addressed_line_carries_no_judges_brief() {
 }
 
 #[tokio::test]
-async fn a_dropped_reply_does_not_spend_the_talk_budget() {
+async fn a_task_floor_drop_does_not_book_another_start_or_social_pressure() {
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
-    let relay = Relay::start([(200, answer("本来不该发出去"))]).await;
+    let relay = Relay::start([(200, answer("不该发"))]).await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
+    switch_auto(&store);
     tick_the_assistant(&store);
     let (mut worker, now) = worker_with(&store).await;
-
-    worker.participation.lock().unwrap().entry(
-        GROUP,
-        now,
-        crate::notify::llm::room::LogLine::member(now, None, "在吗", true, false, "burst-seed"),
-        participation::Signal::Addressed,
-    );
-
-    // The rare budget already has one send; the judged reply must be dropped
-    // before the model, and the talk budget must stay full because nothing went out.
-    assert!(matches!(
-        worker
-            .llm_auto
-            .lock()
-            .unwrap()
-            .entry(GROUP.to_string())
-            .or_default()
-            .allow(
-                now,
-                super::super::LLM_AUTO_FLOOR_SECS,
-                crate::notify::config::Talk::Normal.budget().per_hour as u32,
-            ),
-        super::super::budget::Allowed::Ok
-    ));
-    worker.answer_group_judged(judged("burst-budget", "你们在聊啥呢", None), now);
+    worker
+        .llm_tasks
+        .lock()
+        .unwrap()
+        .entry(GROUP.into())
+        .or_default()
+        .commit(now);
+    worker.answer_group_judged(judged("floor-drop", "你们在聊啥呢", None), now);
     settle().await;
-    assert!(mock.messages().is_empty(), "a budget drop sends nothing");
+    assert!(mock.messages().is_empty());
     assert_eq!(relay.calls(), 0);
+    assert_eq!(
+        worker.llm_tasks.lock().unwrap()[GROUP].control(now),
+        vec![now]
+    );
     assert_eq!(
         worker
             .participation
             .lock()
             .unwrap()
-            .judge_snapshot(GROUP, now + 1)
-            .budget_left,
-        3,
-        "a dropped reply is not a judged answer"
-    );
-
-    // A full talk cap likewise stops the reply before note_sent, so no extra talk
-    // is spent.
-    {
-        let mut book = worker.participation.lock().unwrap();
-        for at in [
-            now.saturating_sub(10),
-            now.saturating_sub(20),
-            now.saturating_sub(30),
-        ] {
-            book.note_sent(GROUP, at, crate::notify::llm::Trigger::TopicHit, "嗯");
-        }
-    }
-    worker.answer_group_judged(judged("burst-density", "你们在聊啥呢", None), now);
-    settle().await;
-    assert!(mock.messages().is_empty(), "a talk cap sends nothing");
-    assert_eq!(relay.calls(), 0);
-    assert_eq!(
-        worker
-            .participation
-            .lock()
-            .unwrap()
-            .judge_snapshot(GROUP, now + 1)
-            .budget_left,
-        0,
-        "a talk cap dropping the reply must not count as a judged send"
+            .judge_snapshot(GROUP, now)
+            .fatigue,
+        0.0
     );
 }
 
@@ -4015,7 +3988,11 @@ async fn ordinary_glossary_slang_reaches_jev_and_the_reply_reference() {
         .handle_gateway_event(chat("草 这就是OTBN", "meme-window", now))
         .await;
     let seen = wait_judge(&judge, 1).await;
-    assert_eq!(seen.len(), 1, "known slang raises sampling to 0.6");
+    assert_eq!(
+        seen.len(),
+        1,
+        "known slang raises the continuous opportunity"
+    );
     let state: Value =
         serde_json::from_str(seen[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(state["hints"]["memes"], json!(["OTBN"]));
@@ -4032,5 +4009,8 @@ async fn ordinary_glossary_slang_reaches_jev_and_the_reply_reference() {
     assert!(reference.contains("群里用来接这个梗"));
     let glossary = crate::notify::llm::meme::list(&store).unwrap();
     assert_eq!(glossary[0].hit_count, 1);
-    assert_eq!(glossary[0].last_hit_at, now);
+    assert!(
+        (now..=now_secs().max(now)).contains(&glossary[0].last_hit_at),
+        "the hit belongs to actual reply admission after the judge"
+    );
 }

@@ -151,7 +151,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     knowledge: true,
     members: true,
     auto: true,
-    talk: 'normal',
+    talk: 50,
+    reply_tasks_per_hour: null,
+    post_bot_judge_secs: 120,
     direct: true,
     stickers: true,
     model: '',
@@ -177,6 +179,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       api_key_set: true,
       models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', vision: true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts: [] }],
     }];
+  let decideSettings = { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, hourly_limit_enabled: true, style: 'chat', key_set: true };
   const llmReadback = () => ({
     providers: llmProviders,
     memory: memoryFacts,
@@ -189,7 +192,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     selection: llmConfig().model,
     personas: llmPersonas(),
     search: searchSettings,
-    decide: { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, style: 'chat', key_set: true },
+    decide: decideSettings,
     comment_live: true,
     wake: llmConfig().wake,
     participation: {
@@ -200,9 +203,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         { local_id: 2, label: '示例群 002', messages: 36, replies: 2, judged: 3, judged_passed: 1, replies_per_100: 5.6, judge_pass_rate: 0.33, memory: { at: now() - 3600, outcome: 'failed', episodes: 0, members: 0, pending: 8 } },
       ],
       decisions: [
-        { local_id: 1, label: '示例群 001', at: now() - 90, trigger: 'mention', outcome: 'sent', outcome_label: '已发送', reason: 'sent', reason_zh: '已发送', layer: 'reply' },
+        { local_id: 1, label: '示例群 001', at: now() - 90, trigger: 'mention', purpose: 'conversation', outcome: 'sent', outcome_label: '已发送', reason: 'sent', reason_zh: '已发送', layer: 'reply' },
         { local_id: 2, label: '示例群 002', at: now() - 400, trigger: 'judged', judged: true, sampled_permille: 600, probability: 640, outcome: 'judge_no', outcome_label: '判定不接', reason: 'judge_no', reason_zh: '判定不接', layer: 'jev' },
-        { local_id: 1, label: '示例群 001', at: now() - 450, judged: false, sampled_permille: 80, outcome: 'sampled_out', outcome_label: '本句未被抽中', reason: 'sampled_out', reason_zh: '本句未被抽中', layer: 'wake' },
+        { local_id: 1, label: '示例群 001', at: now() - 450, judged: false, purpose: 'interjection', willingness: 50, density_suppressed: true, sampled_permille: 80, outcome: 'sampled_out', outcome_label: '本句未被抽中', reason: 'sampled_out', reason_zh: '本句未被抽中', layer: 'wake' },
       ],
       reasons: [],
       // Section names, sizes and counts only, the same shape the backend sends.
@@ -378,6 +381,19 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
           return [400, { success: false, data: { code: 'invalid_field', field: 'image_base64' } }];
         }
         return [200, { success: true, data: { description: '示例图片描述（本地测试夹具）', elapsed_ms: 12 } }];
+      }
+      if (path === '/api/notify/llm/decide' && method === 'PUT') {
+        if (body.expected_revision != null && body.expected_revision !== revision) {
+          return [409, { success: false, data: { code: 'revision_conflict', current_revision: revision } }];
+        }
+        decideSettings = {
+          enabled: body.enabled === true, endpoint: body.endpoint, model: body.model,
+          confidence_permille: body.confidence_permille, per_hour: body.per_hour,
+          hourly_limit_enabled: body.hourly_limit_enabled !== false, style: body.style,
+          key_set: Object.hasOwn(body, 'api_key') ? Boolean(body.api_key?.trim()) : decideSettings.key_set,
+        };
+        revision += 1;
+        return [200, { success: true, data: { revision, secret_revision: 1, decide: decideSettings } }];
       }
       if (path === '/api/notify/llm/search' && method === 'PUT') {
         if (body.expected_revision != null && body.expected_revision !== revision) {

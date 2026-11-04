@@ -1,9 +1,9 @@
-// 接话闸门五段过程 — Owner chrome helpers (zero policy change).
+// 接话闸门五段过程：展示准入与判定事实，不在前端执行策略。
 
 export const GATE_PROCESS_STAGES = [
   { id: 'hard', title: '消息检查' },
   { id: 'wake', title: '接话条件' },
-  { id: 'rate', title: '话量预算' },
+  { id: 'rate', title: '调用检查' },
   { id: 'jev', title: 'Jev判断' },
   { id: 'reply', title: '回复与发送' },
 ];
@@ -11,7 +11,7 @@ export const GATE_PROCESS_STAGES = [
 const ACTIVE_COPY = {
   hard: { checking: '检查中…' },
   wake: { checking: '抽样中…' },
-  rate: { checking: '核对预算…' },
+  rate: { checking: '核对调用限制…' },
   jev: { judging: '正在读空气…', checking: '正在读空气…' },
   reply: {
     generating: '生成中…',
@@ -23,14 +23,14 @@ const ACTIVE_COPY = {
 const PASSED_COPY = {
   hard: '群助手已启用',
   wake: '本句已抽中',
-  rate: '还有回复余量',
+  rate: '调用检查通过',
   jev: '决定接话',
   reply: '已发送',
 };
 
 const LIVE_TITLE = {
   checking: { title: '正在检查', detail: '消息仍在闸门前段' },
-  judging: { title: '正在判断要不要接话', detail: '普通群聊 · 已通过话量检查' },
+  judging: { title: '正在判断要不要接话', detail: '确认收件人与回应需要' },
   generating: { title: '正在生成回复', detail: '已决定接话' },
   sending: { title: '正在发送回复', detail: '生成完成' },
   terminal_sent: { title: '这一句已经发出', detail: '' },

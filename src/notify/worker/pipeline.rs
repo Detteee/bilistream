@@ -5,6 +5,7 @@
 //! translate the gateway. See `10-30-llm-reply-gate`.
 
 use crate::notify::llm::Trigger;
+pub(crate) use crate::notify::llm::decide::{Purpose, Sampling};
 
 /// Fail-closed ladder layer. Strip columns left→right match this order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,7 +111,7 @@ impl Reason {
             Self::StopPhrase => "停止词",
             Self::StickerStreak => "连续表情跳过",
             Self::SampledOut => "本句未被抽中",
-            Self::Budget => "话量限制",
+            Self::Budget => "限制状态待恢复",
             Self::AutoOff => "自动接话关闭",
             Self::WakeMiss => "未命中唤醒",
             Self::JudgeOff => "判定未启用",
@@ -119,8 +120,8 @@ impl Reason {
             Self::JudgeHourly => "判定额度已用完",
             Self::JudgeNo => "判定不接",
             Self::JudgeFail => "判定失败(静默)",
-            Self::BudgetSoon => "过于频繁",
-            Self::BudgetHourly => "额度已用完",
+            Self::BudgetSoon => "回话任务启动过于频繁",
+            Self::BudgetHourly => "回话任务启动次数已用完",
             Self::Busy => "群内生成中",
             Self::NoRoute => "无可用线路",
             Self::NoSender => "无发送身份",
@@ -258,41 +259,16 @@ const ALL_REASONS: [Reason; 32] = [
     Reason::InflightExpired,
 ];
 
-/// Which hourly bucket a door spends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BudgetBucket {
-    /// `@` / ReplyToBot — addressed-reply budget.
-    At,
-    /// Every unaddressed reply, including Continue — automatic budget.
-    Auto,
-}
-
-/// Table-driven door policy. One place; no third “directness” axis.
+/// Trigger controls automatic-message permission; purpose controls social policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DoorPolicy {
     pub(crate) needs_auto: bool,
-    pub(crate) budget: BudgetBucket,
-    /// Every unaddressed send spends the shared speaking budget.
-    pub(crate) spends_talk: bool,
 }
 
 impl DoorPolicy {
     pub(crate) fn for_trigger(trigger: Trigger) -> Self {
-        match trigger {
-            Trigger::Mention | Trigger::ReplyToBot => Self {
-                needs_auto: false,
-                budget: BudgetBucket::At,
-                spends_talk: false,
-            },
-            Trigger::NameHit
-            | Trigger::Continue
-            | Trigger::TopicHit
-            | Trigger::Chance
-            | Trigger::Judged => Self {
-                needs_auto: true,
-                budget: BudgetBucket::Auto,
-                spends_talk: true,
-            },
+        Self {
+            needs_auto: !matches!(trigger, Trigger::Mention | Trigger::ReplyToBot),
         }
     }
 }
@@ -348,8 +324,8 @@ mod tests {
         }
         // budget_soon and budget_hourly must stay distinct Chinese copy
         assert_ne!(Reason::BudgetSoon.zh(), Reason::BudgetHourly.zh());
-        assert_eq!(Reason::BudgetSoon.zh(), "过于频繁");
-        assert_eq!(Reason::BudgetHourly.zh(), "额度已用完");
+        assert_eq!(Reason::BudgetSoon.zh(), "回话任务启动过于频繁");
+        assert_eq!(Reason::BudgetHourly.zh(), "回话任务启动次数已用完");
     }
 
     #[test]
@@ -378,8 +354,7 @@ mod tests {
         ] {
             let door = DoorPolicy::for_trigger(trigger);
             assert!(door.needs_auto);
-            assert!(door.spends_talk);
-            assert_eq!(door.budget, BudgetBucket::Auto);
+            assert_eq!(Purpose::for_trigger(trigger), Purpose::Interjection);
         }
     }
 
@@ -388,8 +363,7 @@ mod tests {
         for trigger in [Trigger::Mention, Trigger::ReplyToBot] {
             let door = DoorPolicy::for_trigger(trigger);
             assert!(!door.needs_auto);
-            assert!(!door.spends_talk);
-            assert_eq!(door.budget, BudgetBucket::At);
+            assert_eq!(Purpose::for_trigger(trigger), Purpose::Conversation);
         }
     }
 

@@ -1,4 +1,4 @@
-//! The per-hour budgets (query, `@`, auto chatter, direct chat, judge calls).
+//! Rolling attempt budgets for query, group reply tasks, private chat and Jev.
 
 use std::collections::VecDeque;
 
@@ -15,13 +15,9 @@ pub(super) enum Allowed {
 }
 
 /// A rolling-hour budget for one conversation: at most one reply every
-/// `min_secs`, and at most `per_hour` inside any hour. One struct for the four
-/// tables (查询 / 助手 @ / 自动搭话 / 私聊) because the arithmetic is identical
-/// and four copies would drift apart.
-///
-/// Reply paths use [`Self::try_allow`] then [`Self::commit`] only on a real
-/// send (H3). Judge / query / direct still use [`Self::allow`] (check+commit
-/// at the call site) so a storm of judge spawns still pays the gap.
+/// `min_secs`, and optionally at most `per_hour` inside a rolling hour.
+/// Group replies check first and commit only after lease/owner/outbound admission;
+/// a task that later fails still counts. Query/private policies stay independent.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Budget {
     sent: VecDeque<u64>,
@@ -44,10 +40,19 @@ impl Budget {
         self.sent = held.into();
     }
 
-    /// Check without booking. Pair with [`Self::commit`] on real send.
+    /// Check without booking. Pair with commit only at actual admission.
     pub(super) fn try_allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
+        self.try_allow_optional(now, min_secs, Some(per_hour))
+    }
+
+    pub(super) fn try_allow_optional(
+        &mut self,
+        now: u64,
+        min_secs: u64,
+        per_hour: Option<u32>,
+    ) -> Allowed {
         self.prune(now);
-        if self.sent.len() >= per_hour as usize {
+        if per_hour.is_some_and(|limit| self.sent.len() >= limit as usize) {
             return Allowed::Hourly;
         }
         if self
@@ -60,10 +65,13 @@ impl Budget {
         Allowed::Ok
     }
 
-    /// Book one use after a real send (or after a judge spawn — see callers).
+    /// Book one admitted task/call. A later model or send failure does not refund it.
     pub(super) fn commit(&mut self, now: u64) {
         self.prune(now);
         self.sent.push_back(now);
+        while self.sent.len() > crate::notify::bot_control::MAX_ROLLING {
+            self.sent.pop_front();
+        }
     }
 
     /// Check and book in one step. Prefer for judge/query; reply tails use
@@ -76,6 +84,36 @@ impl Budget {
             }
             other => other,
         }
+    }
+
+    pub(super) fn allow_optional(
+        &mut self,
+        now: u64,
+        min_secs: u64,
+        per_hour: Option<u32>,
+    ) -> Allowed {
+        match self.try_allow_optional(now, min_secs, per_hour) {
+            Allowed::Ok => {
+                self.commit(now);
+                Allowed::Ok
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn next_at(&self, now: u64, min_secs: u64, per_hour: Option<u32>) -> Option<u64> {
+        let held: Vec<_> = self
+            .sent
+            .iter()
+            .copied()
+            .filter(|at| now.saturating_sub(*at) < 3600)
+            .collect();
+        let gap = held.last().copied().map(|at| at.saturating_add(min_secs));
+        let hourly = per_hour
+            .filter(|cap| held.len() >= *cap as usize)
+            .and_then(|cap| held.get(held.len().saturating_sub(cap as usize)).copied())
+            .map(|at| at.saturating_add(3600));
+        gap.into_iter().chain(hourly).filter(|at| *at > now).max()
     }
 
     /// Undo a same-`now` booking if a later gate failed before spawn/send.
@@ -175,5 +213,38 @@ mod tests {
         assert_eq!(target.try_allow(1300, 3, 2), Allowed::Hourly);
         assert_eq!(target.try_allow(4600, 3, 2), Allowed::Ok);
         assert_eq!(target.count(), 1);
+    }
+    #[test]
+    fn optional_task_limit_retains_failed_starts_while_disabled_and_reenabled() {
+        let mut budget = Budget::default();
+        assert_eq!(budget.allow_optional(1000, 3, None), Allowed::Ok);
+        assert_eq!(budget.try_allow_optional(1001, 3, None), Allowed::TooSoon);
+        assert_eq!(budget.next_at(1001, 3, None), Some(1003));
+        assert_eq!(budget.try_allow_optional(1010, 3, Some(1)), Allowed::Hourly);
+        assert_eq!(budget.next_at(1010, 3, Some(1)), Some(4600));
+        // A model failure after startup never rolls this timestamp back.
+        assert_eq!(budget.count(), 1);
+        assert_eq!(budget.try_allow_optional(4600, 3, Some(1)), Allowed::Ok);
+    }
+
+    #[test]
+    fn an_unlimited_hour_remains_bounded_and_does_not_refill_when_limit_enabled() {
+        let mut budget = Budget::default();
+        for step in 0..1200 {
+            assert_eq!(budget.allow_optional(1000 + step * 3, 3, None), Allowed::Ok);
+        }
+        assert_eq!(budget.control(4597).len(), 1200);
+        assert_eq!(
+            budget.try_allow_optional(4599, 3, Some(600)),
+            Allowed::Hourly
+        );
+        let checkpoint = budget.control(4599);
+        let mut backup = Budget::default();
+        backup.restore_control(&checkpoint, 4599);
+        assert_eq!(
+            backup.try_allow_optional(4599, 3, Some(600)),
+            Allowed::Hourly
+        );
+        assert_eq!(backup.next_at(4599, 3, Some(600)), Some(6400));
     }
 }

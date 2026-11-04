@@ -110,7 +110,7 @@ pub struct ClusterNodeSnapshot {
     /// Full bot settings/text-state capability. Unknown older peers cannot
     /// claim to be synchronized assistant standbys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notify_bot_profile_sync: Option<bool>,
+    pub notify_bot_profile_sync_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_bot_profile: Option<crate::notify::bot_profile::Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -233,11 +233,11 @@ pub(crate) struct RoomLog {
 impl RoomLog {
     /// Append a line and say whether it was new. A message can arrive twice —
     /// once as `GROUP_AT_MESSAGE` and once as `GROUP_MESSAGE_CREATE` — so an id
-    /// already in the recent tail updates that line instead of adding a second
+    /// already in the bounded transcript updates that line instead of adding a second
     /// copy. Callers must not charge attention twice for one message.
     pub(crate) fn push(&mut self, line: LogLine) -> bool {
         if !line.msg_id.is_empty() {
-            for old in self.lines.iter_mut().rev().take(8) {
+            for old in self.lines.iter_mut().rev() {
                 if old.msg_id == line.msg_id {
                     old.addressed |= line.addressed;
                     old.stop |= line.stop;
@@ -390,14 +390,6 @@ impl RoomLog {
 
     pub(crate) fn last(&self) -> Option<&LogLine> {
         self.lines.back()
-    }
-
-    /// The line before the current one. Continue is an adjacency rule: the
-    /// bot's own line must be the message immediately before this one.
-    pub(crate) fn penultimate(&self) -> Option<&LogLine> {
-        let mut iter = self.lines.iter().rev();
-        iter.next()?;
-        iter.next()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -644,15 +636,6 @@ mod tests {
         assert_eq!(rendered.len(), 2);
         assert!(rendered[0].contains("（对你说的）"), "{}", rendered[0]);
         assert!(rendered[1].starts_with("-7s 你:"), "{}", rendered[1]);
-    }
-
-    #[test]
-    fn the_penultimate_line_is_the_one_before_the_current_one() {
-        let mut log = RoomLog::default();
-        log.push(LogLine::member(1, Some("a"), "一", false, false, "1"));
-        log.push(LogLine::bot(2, "二", "2"));
-        log.push(LogLine::member(3, Some("b"), "三", false, false, "3"));
-        assert_eq!(log.penultimate().map(|line| line.text.as_str()), Some("二"));
     }
 
     fn member(at: u64, who: &str, text: &str, id: &str) -> LogLine {

@@ -261,13 +261,13 @@ test('renderWakeInto 按 id 填充勾选、词表、计数与禁用态', () => {
   assert.equal(els.wakeName.checked, false);
   assert.equal(els.wakeTopic.checked, true);
   assert.equal(els.wakeKeywords.value, '直播\n开播');
-  assert.equal(els.wakeChance.value, '30');
+  assert.equal(els.wakeChance.checked, true);
   assert.equal(els.wakeKeywordCount.textContent, '2/12');
   assert.equal(els.wakeKeywordCount.dataset.tone, '');
   assert.equal(els.wakeError.hidden, true);
 
   renderWakeInto(doc, els, normalizeWake({ permille: 500, keywords: Array.from({ length: 13 }, (_, i) => `w${i}`) }), true);
-  assert.equal(els.wakeChance.value, '200');
+  assert.equal(els.wakeChance.checked, true);
   assert.equal(els.wakeKeywordCount.textContent, '13/12');
   assert.equal(els.wakeKeywordCount.dataset.tone, 'warn');
   assert.equal(els.wakeName.disabled, true);
@@ -300,14 +300,14 @@ test('页面骨架有 wake 控件、默认占位与关键文案', async () => {
   }
   assert.match(html, /没有 Jev 时/);
   assert.match(html, /名字命中/);
-  assert.match(html, /文本里出现「它的名字」里任一个，就算在叫它。/);
+  assert.match(html, /名字出现时可作为插话线索/);
   assert.match(html, /话题命中/);
   assert.match(html, /关闭时勾选后才按词接话/);
-  assert.match(html, /随机插话/);
-  assert.match(html, /每条群消息有千分之几的概率接一句，0 = 从不。算在每小时自动接话的次数里，别调太大。/);
+  assert.match(html, /考虑其他群消息/);
+  assert.match(html, /所有候选都按上方插话意愿和近期回复密度抽样/);
   assert.match(html, /Jev 关闭时按这些规则插话/);
-  assert.match(html, /min="0" max="200" step="10"/);
-  assert.match(html, />‰</);
+  assert.match(html, /type="checkbox" id="notify-llm-wake-chance"/);
+  assert.doesNotMatch(html, /class="notify-llm-wake-unit"/);
   for (const word of WAKE_DEFAULT_KEYWORDS) assert.match(html, new RegExp(word));
 });
 
@@ -317,7 +317,7 @@ test('面板加载填 wake；改动标脏并随保存发出，回读后重渲染
   await withPanel(undefined, async ({ els, calls }) => {
     assert.equal(els.wakeName.checked, true);
     assert.equal(els.wakeTopic.checked, false);
-    assert.equal(els.wakeChance.value, '0');
+    assert.equal(els.wakeChance.checked, false);
     assert.equal(els.wakeKeywords.value, WAKE_DEFAULT_KEYWORDS.join('\n'));
     assert.equal(els.wakeKeywordCount.textContent, '6/12');
 
@@ -325,8 +325,8 @@ test('面板加载填 wake；改动标脏并随保存发出，回读后重渲染
     els.wakeName.dispatch('change');
     els.wakeTopic.checked = true;
     els.wakeTopic.dispatch('change');
-    els.wakeChance.value = '250';
-    els.wakeChance.dispatch('input');
+    els.wakeChance.checked = true;
+    els.wakeChance.dispatch('change');
     els.wakeKeywords.value = ' 直播 \n\n开播\n';
     els.wakeKeywords.dispatch('input');
 
@@ -340,14 +340,14 @@ test('面板加载填 wake；改动标脏并随保存发出，回读后重渲染
     assert.deepEqual(calls[0].body.config.llm.wake, {
       name: false,
       topic: true,
-      permille: 200,
+      permille: 1,
       keywords: ['直播', '开播'],
     });
     assert.equal(calls[0].body.expected_revision, 11);
     // 回读后的视图重新画进表单。
     assert.equal(els.wakeName.checked, false);
     assert.equal(els.wakeTopic.checked, true);
-    assert.equal(els.wakeChance.value, '200');
+    assert.equal(els.wakeChance.checked, true);
     assert.equal(els.wakeKeywordCount.textContent, '2/12');
     assert.equal(els.wakeError.hidden, true);
   });

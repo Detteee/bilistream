@@ -4,7 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
-import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkBudgetLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
+import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
 import {
   GATE_PROCESS_STAGES,
@@ -154,6 +154,7 @@ function renderSwitchRows(doc, container, items, current, disabled) {
     input.id = `notify-llm-switch-${item.key}`;
     input.checked = switches[item.key] === true;
     input.disabled = disabled || item.pending === true;
+    input.addEventListener('change', () => handlers.switchChanged?.(item.key));
     const label = doc.createElement('span');
     label.className = 'notify-llm-switch-label';
     label.textContent = item.label;
@@ -730,14 +731,25 @@ function updateWakeKeywordCount(els) {
   els.wakeKeywordCount.dataset.tone = over ? 'warn' : '';
 }
 
-function renderTalkInto(els, talk, disabled) {
-  const selected = normalizeTalk(talk);
-  for (const [value, radio] of [['quiet', els.talkQuiet], ['normal', els.talkNormal], ['chatty', els.talkChatty]]) {
-    if (!radio) continue;
-    radio.checked = value === selected;
-    radio.disabled = disabled;
+function renderTalkControls(els, { auto = true, judge = true, disabled = false } = {}) {
+  for (const key of ['talkRange', 'talkValue', 'postBotSeconds']) {
+    if (els[key]) els[key].disabled = disabled || !auto;
   }
-  setText(els.talkBudget, talkBudgetLine(selected));
+  if (els.replyLimitEnabled) els.replyLimitEnabled.disabled = disabled;
+  if (els.replyLimit) els.replyLimit.disabled = disabled || els.replyLimitEnabled?.checked !== true;
+  setText(els.talkHelp, talkHelpLine(Number(els.talkValue?.value), auto, judge));
+  setHidden(els.talkJudgeNote, judge || !auto);
+}
+
+function renderTalkInto(els, current, disabled) {
+  const selected = normalizeTalk(current?.talk);
+  if (els.talkRange) els.talkRange.value = String(selected);
+  if (els.talkValue) els.talkValue.value = String(selected);
+  if (els.postBotSeconds) els.postBotSeconds.value = String(current?.postBotJudgeSecs ?? POST_BOT_JUDGE_SECS_DEFAULT);
+  if (els.replyLimitEnabled) els.replyLimitEnabled.checked = current?.replyTasksPerHour != null;
+  if (els.replyLimit) els.replyLimit.value = String(current?.replyTasksPerHour ?? 60);
+  setHidden(els.talkMigration, state.talkNoticeVisible !== true);
+  renderTalkControls(els, { auto: current?.switches?.auto === true, judge: current?.decide?.enabled === true, disabled });
 }
 
 function renderWakeInto(doc, els, wake, disabled = false) {
@@ -754,7 +766,7 @@ function renderWakeInto(doc, els, wake, disabled = false) {
     els.wakeKeywords.disabled = disabled;
   }
   if (els.wakeChance) {
-    els.wakeChance.value = String(value.permille);
+    els.wakeChance.checked = value.permille > 0;
     els.wakeChance.disabled = disabled;
   }
   updateWakeKeywordCount(els);
@@ -1238,6 +1250,13 @@ function renderParticipationInto(doc, els, participation, options = {}) {
       layer.hidden = !strip.layer;
 
       row.append(time, who, trigger, judge, send, why, layer);
+      const policyLine = participationPolicyLine(strip, now);
+      if (policyLine) {
+        const policy = doc.createElement('small');
+        policy.className = 'notify-llm-decision-policy';
+        policy.textContent = policyLine;
+        row.append(policy);
+      }
       // judge_no + post_bot_next keeps reason id; badge carries post-bot decline context.
       if (strip.post_bot_next) {
         const mark = doc.createElement('span');
@@ -2222,9 +2241,10 @@ function renderDecideThreshold(els) {
 function renderDecideControls(els, current, options = {}) {
   if (!els?.decideEnabled) return;
   const disabled = options.busy === true || current?.ready !== true;
-  for (const key of ['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideKey', 'decideSave', 'decideTest']) {
+  for (const key of ['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decideHourlyEnabled', 'decidePerHour', 'decideKey', 'decideSave', 'decideTest']) {
     if (els[key]) els[key].disabled = disabled;
   }
+  if (els.decidePerHour) els.decidePerHour.disabled = disabled || els.decideHourlyEnabled?.checked === false;
 }
 
 function renderDecideStyle(doc, els, style) {
@@ -2256,6 +2276,7 @@ function renderDecideInto(doc, els, current, options = {}) {
   if (els.decideThreshold) els.decideThreshold.value = String(decidePercent(decide.confidence_permille));
   renderDecideThreshold(els);
   if (els.decidePerHour) els.decidePerHour.value = String(decide.per_hour);
+  if (els.decideHourlyEnabled) els.decideHourlyEnabled.checked = decide.hourly_limit_enabled;
   // 密钥从不回显；每次重画都清空输入框，状态只看 key_set。
   if (els.decideKey) els.decideKey.value = '';
   setText(els.decideKeyState, decide.key_set ? '已配置' : '未配置');
@@ -2311,8 +2332,8 @@ function renderLlmInto(doc, els, current, options = {}) {
   renderMemeToolsInto(els, current, { disabled: disabled });
   renderDecideInto(doc, els, current, { busy: options.busy, dirty: options.dirty });
   renderWakeInto(doc, els, current?.wake, disabled);
-  renderTalkInto(els, current?.talk, disabled);
-  setText(els.postBotNote, `机器人发言或开播通知后，${current?.postBotJudgeSecs ?? POST_BOT_JUDGE_SECS_DEFAULT} 秒内的下一句都交给 Jev；仍受话量额度限制，群友引用别人时照样按他们之间的对话理解。`);
+  renderTalkInto(els, current, disabled);
+  setText(els.postBotNote, `回复后 ${current?.postBotJudgeSecs ?? POST_BOT_JUDGE_SECS_DEFAULT} 秒内优先留意后续；开播通知可触发下一句判定。Jev 会判断是否还在对它说话，引用别人仍按他们之间的对话理解。`);
   renderMemoryKnobsInto(doc, els, current, { disabled: disabled });
   renderMemoryInto(doc, els, current, disabled);
   renderParticipationInto(doc, els, current?.participation, { disabled, handlers });
@@ -2352,6 +2373,7 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderDecideDirty,
     renderDecideThreshold,
     renderWakeInto,
+    renderTalkControls,
     updateWakeKeywordCount,
     renderSearchDirty,
     setText,

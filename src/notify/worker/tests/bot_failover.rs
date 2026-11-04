@@ -34,7 +34,7 @@ fn snapshot(worker: &Worker, now: u64, legacy: bool) -> ClusterNodeSnapshot {
     node.notify_gateway_held = Some(worker.gateway.is_some());
     node.notify_credentials_generation = Some(worker.cred_meta.generation);
     if !legacy {
-        node.notify_bot_profile_sync = Some(true);
+        node.notify_bot_profile_sync_version = Some(crate::notify::bot_profile::SCHEMA);
         node.notify_bot_profile = Some(worker.bot_profile.clone());
         node.notify_bot_owner = Some(worker.bot_resolution.view.clone());
     }
@@ -166,7 +166,7 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         a.publish_controls(now);
         assert!(a.control_save.take().unwrap().await.unwrap().unwrap());
         let control = bot_control::export(&sa).unwrap().unwrap();
-        assert_eq!(control.groups[&1].mentions.len(), 1);
+        assert_eq!(control.groups[&1].tasks.len(), 1);
         assert_eq!(control.groups[&1].asked.len(), 1);
         openid_sync::push_all(&sa, &network.link("a"), fast_policy(1))
             .await
@@ -215,8 +215,8 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         assert!(b.gateway.is_some() && b.bot_resolution.assistant);
         assert_eq!(b.bot_profile.control_current, Some(true));
         assert_eq!(
-            b.llm_queries.lock().unwrap()[GROUP].control(now),
-            control.groups[&1].mentions
+            b.llm_tasks.lock().unwrap()[GROUP].control(now),
+            control.groups[&1].tasks
         );
         assert!(b.llm_memory.lock().unwrap().was_asked_at(
             memory::Scope::Group(1),

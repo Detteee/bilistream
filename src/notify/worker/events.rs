@@ -2,16 +2,7 @@
 //! assistant's turn, and the admin's private chat.
 
 use super::*;
-
-/// A number in `0..1000` for the "join anyway" dice. A generator failure reads
-/// as 1000, which can never be below a permitted chance: no dice, no talking.
-fn wake_roll() -> u16 {
-    let mut bytes = [0u8; 2];
-    match getrandom::fill(&mut bytes) {
-        Ok(()) => u16::from_le_bytes(bytes) % 1000,
-        Err(_) => 1000,
-    }
-}
+use super::pipeline::{Purpose, Sampling};
 
 /// Whether a line is a sticker for the transcript: an emoji-only message, or
 /// a sticker attachment carrying no words. This only feeds the book's streak;
@@ -43,7 +34,6 @@ fn ignore_reason(reason: participation::Ignore) -> &'static str {
         Ignore::Sampled(_) => Reason::SampledOut.id(),
         Ignore::JudgeOff => Reason::JudgeOff.id(),
         Ignore::Sticker => Reason::StickerStreak.id(),
-        Ignore::Budget => Reason::Budget.id(),
     }
 }
 
@@ -67,13 +57,6 @@ fn log_reason(reason: super::pipeline::Reason, detail: &str) {
     }
 }
 
-/// Reply-budget commit handle handed to [`Worker::spawn_reply`] (H3).
-type ReplyBudgetCommit = (
-    Arc<std::sync::Mutex<std::collections::HashMap<String, super::budget::Budget>>>,
-    String,
-    u64,
-);
-
 /// One group line the assistant is about to answer: what came in, and how it
 /// got here. Bundling the tail keeps the shared door from taking eight
 /// positional arguments, two of which are easy to swap by accident.
@@ -89,6 +72,9 @@ pub(super) struct Asked<'a> {
     pub(super) brief: Option<&'a super::super::llm::brief::Brief>,
     /// Force-Jev / post_bot / inflight arm produced this reply: shapes 【怎么聊】.
     pub(super) force_followup: bool,
+    pub(super) purpose: Purpose,
+    pub(super) sampling: Option<Sampling>,
+    pub(super) judged_trigger: Option<super::super::llm::Trigger>,
 }
 
 /// The decision fields that move independently of its outcome. Bundled so
@@ -336,6 +322,7 @@ impl Worker {
     fn entry_stops(&self, entry: participation::Entry) -> bool {
         match entry {
             participation::Entry::Proceed => false,
+            participation::Entry::Duplicate => true,
             participation::Entry::Muted { until, requested } => {
                 if requested {
                     tracing::info!("QQ 群助手被要求安静，静默到 {until} 之前不再接话");
@@ -486,6 +473,9 @@ impl Worker {
                     author,
                     brief: None,
                     force_followup: false,
+                    purpose: Purpose::Conversation,
+                    sampling: None,
+                    judged_trigger: None,
                 },
                 trigger,
                 now,
@@ -518,10 +508,7 @@ impl Worker {
         match plan {
             participation::Plan::Ignore(reason) => {
                 if signal != participation::Signal::Skip
-                    || matches!(
-                        reason,
-                        participation::Ignore::Sampled(_) | participation::Ignore::Budget
-                    )
+                    || matches!(reason, participation::Ignore::Sampled(_))
                 {
                     let note = match reason {
                         participation::Ignore::Sampled(p) => {
@@ -581,6 +568,7 @@ impl Worker {
                         note,
                         participation::DecisionOutcome::Dropped(reason.id()),
                     );
+                    self.note_judge_limit(openid, msg_id, now, reason);
                     log_reason(reason, "续话快判预检未过");
                     return;
                 }
@@ -634,6 +622,9 @@ impl Worker {
                         author,
                         brief: None,
                         force_followup: false,
+                        purpose: answer.purpose,
+                        sampling: None,
+                        judged_trigger: None,
                     },
                     answer.trigger,
                     now,
@@ -671,6 +662,7 @@ impl Worker {
         if let Some(p) = note.sampled_p {
             book.note_sampled(group, msg_id, p);
         }
+        book.note_policy(group, msg_id, None, self.cfg.llm.talk.value(), None);
     }
 
     fn drop_decision(&self, group: &str, now: u64, msg_id: &str, reason: &'static str) {
@@ -685,16 +677,15 @@ impl Worker {
 
     /// The one exit every assistant reply goes through. `llm::run` is the
     /// authority on whether anything was actually sent; only then does the
-    /// book learn about it (transcript, density, fatigue, judged burst) and
-    /// the reply budget commit (H3). A budget try or gate drop returns before
-    /// spawning, so it never grows those numbers.
+    /// book learn about it (transcript, density, fatigue and continuation).
+    /// The task-start debit has already committed; later failure retains it.
     fn spawn_reply(
         &self,
         group: &str,
         msg_id: &str,
         trigger: super::super::llm::Trigger,
         job: super::super::llm::Job,
-        budget: Option<ReplyBudgetCommit>,
+        purpose: Purpose,
     ) {
         let book = Arc::clone(&self.participation);
         let tx = self.inflight_drain_tx.clone();
@@ -748,10 +739,6 @@ impl Worker {
             if !sender.is_current() {
                 return;
             }
-            if let Some((map, openid, reserved_at)) = budget {
-                let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                map.entry(openid).or_default().commit(reserved_at);
-            }
             let now = super::now_secs();
             let event = {
                 let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -762,7 +749,7 @@ impl Worker {
                     participation::ProcessStage::Reply,
                     participation::ProcessActivity::Sending,
                 );
-                book.note_sent(&group, now, trigger, &text);
+                book.record_reply(&group, now, trigger, purpose, &msg_id, &text);
                 book.note_decision(
                     &group,
                     now,
@@ -931,6 +918,9 @@ impl Worker {
                 author,
                 brief: None,
                 force_followup: false,
+                purpose: Purpose::Conversation,
+                sampling: None,
+                judged_trigger: None,
             },
             super::super::llm::Trigger::Mention,
             now,
@@ -1134,6 +1124,7 @@ impl Worker {
             // Private chat is someone talking to the bot directly: as
             // addressed as an `@`, so it keeps the full-length budget.
             trigger: super::super::llm::Trigger::Mention,
+            purpose: Purpose::Conversation,
             // Member profiles are per group: the panel lists them by group, and
             // one-to-one talk never becomes a group's profile.
             speaker: None,
@@ -1286,9 +1277,15 @@ impl Worker {
                         super::super::routing::Unprompted {
                             topic: wake.topic,
                             keywords: &wake.keywords,
-                            permille: super::super::routing::priced(wake.permille, bare_picture),
+                            permille: if super::super::routing::priced(wake.permille, bare_picture)
+                                > 0
+                            {
+                                1000
+                            } else {
+                                0
+                            },
                         },
-                        wake_roll(),
+                        0,
                     )
                 }
                 other => other,
@@ -1362,10 +1359,7 @@ impl Worker {
         match plan {
             participation::Plan::Ignore(reason) => {
                 if signal != participation::Signal::Skip
-                    || matches!(
-                        reason,
-                        participation::Ignore::Sampled(_) | participation::Ignore::Budget
-                    )
+                    || matches!(reason, participation::Ignore::Sampled(_))
                 {
                     let note = match reason {
                         participation::Ignore::Sampled(p) => {
@@ -1414,6 +1408,7 @@ impl Worker {
                         note,
                         participation::DecisionOutcome::Dropped(reason.id()),
                     );
+                    self.note_judge_limit(openid, msg_id, now, reason);
                     log_reason(reason, "接话判定预检未过");
                     return;
                 }
@@ -1465,6 +1460,9 @@ impl Worker {
                         author,
                         brief: None,
                         force_followup: false,
+                        purpose: answer.purpose,
+                        sampling: None,
+                        judged_trigger: None,
                     },
                     answer.trigger,
                     now,
@@ -1487,7 +1485,6 @@ impl Worker {
             judge_ready: self.judge_ready(),
             post_bot_ttl: llm.post_bot_judge_secs(),
             talk: llm.talk,
-            target: super::super::llm::decide::Judge::hourly(&llm.decide),
             hints: super::super::llm::decide::Hints {
                 named: super::super::routing::calls_bot(content, &llm.aliases),
                 topic: super::super::routing::asks_about_stream(content, &llm.wake.keywords),
@@ -1528,7 +1525,6 @@ impl Worker {
             Ignore::Sampled(p) => tracing::debug!(sampled_p = p, "本句未被抽中，先听群里聊"),
             Ignore::JudgeOff => tracing::debug!("没有判定服务，这条不搭话"),
             Ignore::Sticker => tracing::info!("[notify] 群里连着发表情包，这次不接"),
-            Ignore::Budget => tracing::debug!("话量额度已满或间隔未到，这次不再搭话"),
         }
     }
 
@@ -1612,28 +1608,47 @@ impl Worker {
             return Err(Reason::JudgeOff);
         }
         let mut speaking = self
-            .llm_auto
+            .llm_tasks
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|p| p.into_inner())
             .get(openid)
             .cloned()
             .unwrap_or_default();
-        if speaking.try_allow(
-            now,
-            LLM_AUTO_FLOOR_SECS,
-            self.cfg.llm.talk.budget().per_hour as u32,
-        ) != super::budget::Allowed::Ok
+        match speaking.try_allow_optional(now, LLM_TASK_MIN_SECS, self.cfg.llm.reply_tasks_per_hour)
         {
-            return Err(Reason::Budget);
+            super::budget::Allowed::Ok => {}
+            super::budget::Allowed::TooSoon => return Err(Reason::BudgetSoon),
+            super::budget::Allowed::Hourly => return Err(Reason::BudgetHourly),
         }
-        let hourly = super::super::llm::decide::Judge::hourly(cfg);
+        let hourly = cfg
+            .hourly_limit_enabled
+            .then(|| super::super::llm::decide::Judge::hourly(cfg));
         // Peek without booking; spawn_judge commits.
         let mut peek = self.judge_calls.get(openid).cloned().unwrap_or_default();
-        match peek.try_allow(now, JUDGE_MIN_SECS, hourly) {
+        match peek.try_allow_optional(now, JUDGE_MIN_SECS, hourly) {
             super::budget::Allowed::Ok => Ok(()),
             super::budget::Allowed::TooSoon => Err(Reason::JudgeSoon),
             super::budget::Allowed::Hourly => Err(Reason::JudgeHourly),
         }
+    }
+
+    fn note_judge_limit(
+        &self,
+        openid: &str,
+        msg_id: &str,
+        now: u64,
+        reason: super::pipeline::Reason,
+    ) {
+        use super::pipeline::Reason;
+        let next = match reason {
+            Reason::JudgeSoon | Reason::JudgeHourly => self.judge_calls.get(openid).and_then(|budget| budget.next_at(now, JUDGE_MIN_SECS, self.cfg.llm.decide.hourly_limit_enabled.then(|| self.cfg.llm.decide.hourly()))),
+            Reason::BudgetSoon | Reason::BudgetHourly => self.llm_tasks.lock().unwrap_or_else(|p| p.into_inner()).get(openid).and_then(|budget| budget.next_at(now, LLM_TASK_MIN_SECS, self.cfg.llm.reply_tasks_per_hour)),
+            _ => None,
+        };
+        self.participation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note_policy(openid, msg_id, None, self.cfg.llm.talk.value(), next);
     }
 
     /// Ask the decision model about one unaddressed line, off the event loop.
@@ -1739,12 +1754,24 @@ impl Worker {
             tracing::info!("接话判定没跑：判定服务地址或密钥没保存完整");
             return;
         };
-        let hourly = super::super::llm::decide::Judge::hourly(cfg);
+        let Some(permit) = self
+            .owner_permit
+            .as_ref()
+            .map(authority::Permit::assistant)
+            .filter(authority::Permit::is_current)
+        else {
+            let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
+            settle_early(&mut book, snapshot.now);
+            return;
+        };
+        let hourly = cfg
+            .hourly_limit_enabled
+            .then(|| super::super::llm::decide::Judge::hourly(cfg));
         let allowed = self
             .judge_calls
             .entry(openid.to_string())
             .or_default()
-            .allow(snapshot.now, JUDGE_MIN_SECS, hourly);
+            .allow_optional(snapshot.now, JUDGE_MIN_SECS, hourly);
         match allowed {
             super::budget::Allowed::Ok => {}
             super::budget::Allowed::TooSoon => {
@@ -1811,6 +1838,10 @@ impl Worker {
         // The book already built the transcript, including the line being
         // judged and the other bot's lines. It is the only view the judge gets:
         // no openids, no memory, no roster.
+        let sampling = snapshot.sampling;
+        let origin_trigger = snapshot.trigger;
+        let followup_arm = followup_arm || snapshot.followup;
+        let willingness = self.cfg.llm.talk.value();
         let candidate = content.to_string();
         let situation = super::super::llm::decide::Situation {
             now: snapshot.now,
@@ -1820,7 +1851,6 @@ impl Worker {
             attention: snapshot.attention,
             fatigue: snapshot.fatigue,
             unasked_streak: snapshot.unasked_streak,
-            budget_left: snapshot.budget_left,
             recent_share: snapshot.recent_share,
             sampled_p: snapshot.sampled_p,
             hints: snapshot.hints,
@@ -1835,9 +1865,6 @@ impl Worker {
         let author = author.map(str::to_string);
         let attachment = attachment.cloned();
         let ttl = self.cfg.llm.post_bot_judge_secs();
-        let Some(permit) = self.owner_permit.as_ref().map(authority::Permit::assistant) else {
-            return;
-        };
         tokio::spawn(async move {
             let finish = |book: &mut participation::ParticipationBook,
                           outcome: participation::DecisionOutcome,
@@ -1883,6 +1910,14 @@ impl Worker {
                             Some(u32::from(verdict.probability)),
                             Some(&verdict.intent),
                         );
+                        book.judged_recipient(&openid, &msg_id, at, true, verdict.purpose);
+                        book.note_policy(
+                            &openid,
+                            &msg_id,
+                            Some(verdict.purpose),
+                            willingness,
+                            None,
+                        );
                         book.note_judge_passed(&openid);
                     }
                     let brief = verdict.brief;
@@ -1899,6 +1934,12 @@ impl Worker {
                             image,
                             brief,
                             force_followup: followup_arm,
+                            route: gateway::JudgedRoute {
+                                purpose: verdict.purpose,
+                                sampling,
+                                permit: permit.clone(),
+                                trigger: origin_trigger,
+                            },
                             at,
                         })
                         .await
@@ -1939,6 +1980,14 @@ impl Worker {
                     );
                     let drain = {
                         let mut book = book.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        book.judged_recipient(&openid, &msg_id, at, false, verdict.purpose);
+                        book.note_policy(
+                            &openid,
+                            &msg_id,
+                            Some(verdict.purpose),
+                            willingness,
+                            None,
+                        );
                         // Decline = judge_no + post_bot_next flag (Q4) — no new id.
                         finish(
                             &mut book,
@@ -1979,9 +2028,8 @@ impl Worker {
     }
 
     /// A line the judge approved. It enters the same tail as every other door,
-    /// so budgets and the reply slot are paid exactly once. The social ceiling
-    /// is re-checked here, not when the verdict was formed, because the room
-    /// may have moved on during the request.
+    /// so the task-start limit and reply slot are paid exactly once. A late
+    /// interjection rechecks current social pressure with its original roll.
     pub(super) fn answer_group_judged(&mut self, asked: Asked<'_>, now: u64) {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
@@ -1990,7 +2038,13 @@ impl Worker {
             .participation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .can_answer_judged(asked.openid, now, self.cfg.llm.talk);
+            .can_answer_judged(
+                asked.openid,
+                now,
+                self.cfg.llm.talk,
+                asked.purpose,
+                asked.sampling,
+            );
         match allowed {
             Ok(_) => {}
             Err(reason) => {
@@ -2002,15 +2056,15 @@ impl Worker {
                     Ignore::Muted(until) => {
                         tracing::debug!("接话判定结果到了，但群里正安静（到 {until}）");
                     }
-                    Ignore::Budget => {
-                        tracing::debug!("接话判定结果到了，但话量额度已经用完");
-                    }
                     other => tracing::debug!(?other, "接话判定结果被忽略"),
                 }
                 return;
             }
         }
-        self.answer_group_line(asked, super::super::llm::Trigger::Judged, now);
+        let trigger = asked
+            .judged_trigger
+            .unwrap_or(super::super::llm::Trigger::Judged);
+        self.answer_group_line(asked, trigger, now);
     }
 
     /// Shared reply tail for every door (`@`, name, continue, judged, …).
@@ -2024,14 +2078,14 @@ impl Worker {
         self.shared_tail(asked, trigger, now);
     }
 
-    /// Layer 5: note_asked → try_budget → lease → stickers → send; budget
-    /// commit only on real send inside [`Self::spawn_reply`].
+    /// Layer 5: dedupe → optional task budget → lease/owner/outbound → start.
+    /// Only actual starts debit the attempt budget, including later failures.
     fn shared_tail(&mut self, asked: Asked<'_>, trigger: super::super::llm::Trigger, now: u64) {
-        use super::pipeline::{BudgetBucket, DoorPolicy, Reason};
+        use super::pipeline::{DoorPolicy, Reason};
         if !self.control_baseline {
             return;
         }
-        let control_path = if trigger.unasked() {
+        let control_path = if asked.purpose == Purpose::Interjection {
             super::super::bot_control::Path::Talk
         } else {
             super::super::bot_control::Path::Passive
@@ -2048,6 +2102,9 @@ impl Worker {
             author,
             brief,
             force_followup,
+            purpose,
+            sampling: _,
+            judged_trigger: _,
         } = asked;
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
             return;
@@ -2070,19 +2127,23 @@ impl Worker {
             log_reason(Reason::NotReady, "QQ 群助手线路未就绪");
             return;
         }
-        let door = DoorPolicy::for_trigger(trigger);
-        let (budget_map, min_secs, per_hour) = match door.budget {
-            BudgetBucket::At => (
-                Arc::clone(&self.llm_queries),
-                LLM_AT_MIN_SECS,
-                LLM_AT_PER_HOUR,
-            ),
-            BudgetBucket::Auto => (
-                Arc::clone(&self.llm_auto),
-                LLM_AUTO_FLOOR_SECS,
-                self.cfg.llm.talk.budget().per_hour as u32,
-            ),
-        };
+        if DoorPolicy::for_trigger(trigger).needs_auto && !self.cfg.llm.auto {
+            self.drop_decision(openid, now, msg_id, Reason::AutoOff.id());
+            return;
+        }
+        self.participation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note_policy(
+                openid,
+                msg_id,
+                Some(purpose),
+                self.cfg.llm.talk.value(),
+                None,
+            );
+        let budget_map = Arc::clone(&self.llm_tasks);
+        let min_secs = LLM_TASK_MIN_SECS;
+        let per_hour = self.cfg.llm.reply_tasks_per_hour;
         {
             let mut map = budget_map
                 .lock()
@@ -2090,17 +2151,43 @@ impl Worker {
             match map
                 .entry(openid.to_string())
                 .or_default()
-                .try_allow(now, min_secs, per_hour)
+                .try_allow_optional(now, min_secs, per_hour)
             {
                 super::budget::Allowed::Ok => {}
                 super::budget::Allowed::TooSoon => {
                     self.drop_decision(openid, now, msg_id, Reason::BudgetSoon.id());
-                    log_reason(Reason::BudgetSoon, "QQ 群助手过于频繁，已忽略");
+                    let next = map
+                        .get(openid)
+                        .and_then(|budget| budget.next_at(now, min_secs, per_hour));
+                    self.participation
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .note_policy(
+                            openid,
+                            msg_id,
+                            Some(purpose),
+                            self.cfg.llm.talk.value(),
+                            next,
+                        );
+                    log_reason(Reason::BudgetSoon, "QQ 群助手任务启动过于频繁，已忽略");
                     return;
                 }
                 super::budget::Allowed::Hourly => {
                     self.drop_decision(openid, now, msg_id, Reason::BudgetHourly.id());
-                    log_reason(Reason::BudgetHourly, "QQ 群助手额度已用完，已忽略");
+                    let next = map
+                        .get(openid)
+                        .and_then(|budget| budget.next_at(now, min_secs, per_hour));
+                    self.participation
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .note_policy(
+                            openid,
+                            msg_id,
+                            Some(purpose),
+                            self.cfg.llm.talk.value(),
+                            next,
+                        );
+                    log_reason(Reason::BudgetHourly, "QQ 群助手任务启动次数已用完，已忽略");
                     return;
                 }
             }
@@ -2150,10 +2237,20 @@ impl Worker {
             log_reason(Reason::Outbound, "QQ 群助手出站繁忙");
             return;
         };
+        let sender = sender.assistant();
+        if !sender.is_current() {
+            return;
+        }
+        budget_map
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(openid.into())
+            .or_default()
+            .commit(now);
         // H1: mark before spawn so a twin event cannot double-answer.
         super::super::llm::memory::lock(&self.llm_memory).note_asked_at(scope, msg_id, now);
         let job = super::super::llm::Job {
-            sender: sender.assistant(),
+            sender,
             http: self.llm_http.clone(),
             plan,
             deadline: self.reply_deadline(Chat::Group, openid, &reply),
@@ -2169,6 +2266,7 @@ impl Worker {
             gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
             trigger,
+            purpose,
             speaker: author.map(str::to_string),
             members: self.cfg.llm.members,
             image_url: None,
@@ -2197,12 +2295,6 @@ impl Worker {
             now,
             force_followup,
         };
-        self.spawn_reply(
-            openid,
-            msg_id,
-            trigger,
-            job,
-            Some((Arc::clone(&budget_map), openid.to_string(), now)),
-        );
+        self.spawn_reply(openid, msg_id, trigger, job, purpose);
     }
 }

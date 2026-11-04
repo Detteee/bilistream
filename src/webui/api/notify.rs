@@ -532,6 +532,25 @@ pub(crate) fn updated_config(
     if let Some(llm) = patch.get_mut("llm").and_then(Value::as_object_mut) {
         llm.remove("providers");
         llm.remove("catalogs");
+        if llm.get("talk").is_some_and(|value| {
+            serde_json::from_value::<notify::config::Talk>(value.clone()).is_err()
+        }) {
+            return Err(UpdateError::InvalidField(
+                "llm.talk",
+                "插话意愿应为 0–100 的整数".into(),
+            ));
+        }
+        if llm.get("reply_tasks_per_hour").is_some_and(|value| {
+            !value.is_null()
+                && !value
+                    .as_u64()
+                    .is_some_and(|limit| (1..=600).contains(&limit))
+        }) {
+            return Err(UpdateError::InvalidField(
+                "llm.reply_tasks_per_hour",
+                "回话任务启动上限应为每群每小时 1–600 次，或关闭限制".into(),
+            ));
+        }
     }
     let watch_saved = patch.get("watch").is_some();
     let group_saved = patch.get("group_watch").is_some();
@@ -1568,11 +1587,12 @@ pub(crate) async fn peer_openid_pull(
         notify::openid_sync::peer_supports_group_watch(&from),
         group_flag,
     );
-    let bot_profile_sync = notify::openid_sync::peer_supports_bot_profile(&from)
-        || headers
+    let bot_profile_sync = notify::openid_sync::pull_sends_bot_profile(
+        notify::openid_sync::peer_supports_bot_profile(&from),
+        headers
             .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
-            .and_then(|value| value.to_str().ok())
-            == Some("1");
+            .and_then(|value| value.to_str().ok()),
+    );
     let local = local_node_id().await;
     let result = tokio::task::spawn_blocking(move || {
         // A list saved before this build has revision 0. Seed it before the
@@ -2063,6 +2083,77 @@ mod tests {
     }
 
     const OPENID: &str = "SAMPLE0OPENID0VALUE0ABCDEF012345";
+
+    #[tokio::test]
+    async fn continuous_talk_and_optional_task_limit_round_trip_with_precise_errors() {
+        use axum::extract::FromRequest;
+        let (_root, store) = temp_store();
+        let view = settings_view(&store).unwrap();
+        assert_eq!(view["config"]["llm"]["talk"], 50);
+        assert_eq!(view["config"]["llm"]["reply_tasks_per_hour"], Value::Null);
+        for (willingness, limit) in [(0, Value::Null), (73, json!(123)), (100, Value::Null)] {
+            let revision = settings_view(&store).unwrap()["revision"].as_u64().unwrap();
+            update(
+                &store,
+                UpdateNotify {
+                    expected_revision: Some(revision),
+                    config: Some(json!({"llm":{"talk":willingness,"reply_tasks_per_hour":limit}})),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let saved = settings_view(&store).unwrap();
+            assert_eq!(saved["config"]["llm"]["talk"], willingness);
+            assert_eq!(saved["config"]["llm"]["reply_tasks_per_hour"], limit);
+        }
+        let before = store
+            .read(crate::notify::store::CONFIG_RECORD)
+            .unwrap()
+            .unwrap();
+        for (field, bad) in [
+            ("talk", json!(-1)),
+            ("talk", json!(101)),
+            ("talk", json!(0.5)),
+            ("talk", json!(true)),
+            ("reply_tasks_per_hour", json!(0)),
+            ("reply_tasks_per_hour", json!(601)),
+            ("reply_tasks_per_hour", json!("20")),
+        ] {
+            let request = axum::http::Request::builder()
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({"config":{"llm":{field:bad}}})).unwrap(),
+                ))
+                .unwrap();
+            // Exercise the same JSON extractor as the real handler: nested
+            // numeric errors must reach field validation, never a serde422.
+            let Json(decoded) = Json::<UpdateNotify>::from_request(request, &())
+                .await
+                .unwrap();
+            let error = update(&store, decoded).unwrap_err();
+            let (status, refusal) = body(error.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(refusal["data"]["code"], "invalid_field");
+            assert_eq!(refusal["data"]["field"], format!("llm.{field}"));
+            let after = store
+                .read(crate::notify::store::CONFIG_RECORD)
+                .unwrap()
+                .unwrap();
+            assert_eq!(after.value, before.value);
+            assert_eq!(after.revision, before.revision);
+        }
+        let stale = update(
+            &store,
+            UpdateNotify {
+                expected_revision: Some(before.revision - 1),
+                config: Some(json!({"llm":{"talk":13}})),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refusal(stale).code(), "revision_conflict");
+        assert_eq!(settings_view(&store).unwrap()["config"]["llm"]["talk"], 100);
+    }
 
     #[test]
     fn fresh_config_always_sends_live_events_enabled_true_and_the_budget() {

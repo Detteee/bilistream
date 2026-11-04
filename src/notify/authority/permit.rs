@@ -72,6 +72,14 @@ pub(crate) struct Permit {
     assistant: bool,
 }
 
+impl PartialEq for Permit {
+    fn eq(&self, other: &Self) -> bool {
+        self.assistant == other.assistant && Arc::ptr_eq(&self.held, &other.held)
+    }
+}
+
+impl Eq for Permit {}
+
 impl Permit {
     pub(crate) fn new(
         store: Arc<Store>,
@@ -154,7 +162,8 @@ impl Permit {
             return false;
         }
         if self.assistant
-            && (snapshot
+            && (snapshot.bot_profile.as_ref().is_none_or(|meta| meta.schema != crate::notify::bot_profile::SCHEMA)
+                || snapshot
                 .bot_profile
                 .as_ref()
                 .is_some_and(|meta| meta.text_pending)
@@ -192,7 +201,8 @@ impl Permit {
             // reply remains valid under the unchanged send revision.
             profile.revision = meta.stamp.revision;
             profile.writer = meta.stamp.writer;
-            profile.profile_current = meta.credentials_generation == current.generation
+            profile.profile_current = meta.schema == crate::notify::bot_profile::SCHEMA
+                && meta.credentials_generation == current.generation
                 && meta.binding == current.binding
                 && !snapshot.profile_pending;
         }

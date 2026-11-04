@@ -1014,12 +1014,12 @@ test('自动接话是已接线的开关，文案讲清触发与节奏', async ()
   assert.ok(auto, '必须有自动接话这一项');
   assert.equal(auto.pending, undefined, '后端接线完成后不该再置灰');
   // NameHit 需 auto；@ / 引用仍可直接答。名字不能写死「大肥鱼」。
-  assert.match(auto.help, /名字/, '要提到名字命中');
+  assert.match(auto.help, /点名/, '要提到点名识别');
   assert.doesNotMatch(auto.help, /大肥鱼/, '名字跟人格卡走，不能写死');
   assert.match(auto.help, /@/, '@ 豁免自动接话');
   assert.match(auto.help, /引用/, '引用也豁免');
-  assert.match(auto.help, /话量/, '自动回复的节奏由话量选择');
-  assert.match(auto.help, /抽样/, '普通消息按活跃度抽样');
+  assert.match(auto.help, /插话意愿/, '主动参与使用连续意愿');
+  assert.match(auto.help, /关闭后仅回应/, '关闭总开关只保留显式呼叫');
   assert.match(auto.help, /消息范围/, '要提醒群里得先放开消息范围');
 });
 
@@ -1045,7 +1045,7 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
   assert.match(html, /id="notify-llm-aliases"/);
   assert.match(html, /id="notify-llm-aliases-count"/);
   assert.match(html, /换卡记得改这里|人格卡换了记得改这里/);
-  assert.match(html, /关掉自动接话后名字命中也不再接/);
+  assert.match(html, /关闭后只回应 @ 和引用/);
 });
 
 test('群助手六页签与底部保存条：按任务分页，保存入口常驻', async () => {

@@ -73,7 +73,7 @@ test('mergeLibraryIntoCard keeps fullwidth label and maps fonts=entries', () => 
 
 test('U-B1 five stage titles locked', () => {
   assert.deepEqual(GATE_PROCESS_STAGES.map(s => s.title), [
-    '消息检查', '接话条件', '话量预算', 'Jev判断', '回复与发送',
+    '消息检查', '接话条件', '调用检查', 'Jev判断', '回复与发送',
   ]);
 });
 

@@ -125,6 +125,7 @@ const DECIDE = {
   model: 'judge-1',
   confidence_permille: 835,
   per_hour: 42,
+  hourly_limit_enabled: true,
       style: 'chat',
   key_set: true,
 };
@@ -147,6 +148,7 @@ function decideResponse(body, previous) {
     model: body.model,
     confidence_permille: body.confidence_permille,
     per_hour: body.per_hour,
+    hourly_limit_enabled: body.hourly_limit_enabled,
     key_set: body.api_key === undefined ? previous.key_set : body.api_key.trim() !== '',
   };
 }
@@ -170,7 +172,7 @@ async function withPanel(decide, run, options = {}) {
       data: { revision: 12, secret_revision: 5, decide: state.decide },
     });
   };
-  const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; } });
+  const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; if (options.reloadData) panel.update(options.reloadData); } });
   panel.wire();
   panel.update(notifyData(decide));
   try {
@@ -192,6 +194,7 @@ test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () =>
     model: 'jev-latest',
     confidence_permille: 700,
     per_hour: 60,
+    hourly_limit_enabled: true,
       style: 'chat',
     key_set: false,
   });
@@ -208,7 +211,8 @@ test('normalizeDecide：缺字段用默认值，越界值先夹再取整', () =>
     endpoint: '',
     model: '',
     confidence_permille: 1000,
-    per_hour: 1,
+    per_hour: 60,
+    hourly_limit_enabled: true,
       style: 'chat',
     key_set: false,
   });
@@ -272,6 +276,7 @@ test('decidePatch：revision、阈值边界与密钥三态', () => {
     model: 'judge-1',
     confidence_permille: 0,
     per_hour: 600,
+    hourly_limit_enabled: true,
       style: 'chat',
   }, '阈值 0 与频率上限都要夹住');
 
@@ -312,7 +317,7 @@ test('decideDirty：只认真改过的字段，密钥碰过才算脏', () => {
 test('decideErrorMessage：409 建议刷新，400 带 data.field', () => {
   assert.equal(
     decideErrorMessage({ status: 409, body: { data: { code: 'revision_conflict', current_revision: 99 } } }),
-    '判定设置已被其他页面改过（服务器版本 99），刷新后再保存。',
+    '判定设置已被其他页面改过（服务器版本 99），草稿已保留，请核对后重试。',
   );
   assert.equal(
     decideErrorMessage({ status: 400, body: { message: '判定地址不合法', data: { code: 'invalid_field', field: 'llm.decide' } } }),
@@ -393,6 +398,7 @@ test('保存：改动标脏，滑杆实时更新，PUT body 带齐字段并回�
       model: 'judge-1',
       confidence_permille: 900,
       per_hour: 42,
+      hourly_limit_enabled: true,
       style: 'chat',
       api_key: 'sk-1',
     });
@@ -443,7 +449,7 @@ test('保存：400 显示后端中文提示，409 显示冲突并触发重新读
   await withPanel(DECIDE, async ({ els, state }) => {
     await els.decideSave.click();
     assert.match(els.decideError.textContent, /判定设置已被其他页面改过（服务器版本 99）/);
-    assert.match(els.decideError.textContent, /刷新后再保存/);
+    assert.match(els.decideError.textContent, /草稿已保留/);
     assert.equal(state.reloads, 1, '409 后应重新读取');
   }, {
     respond: () => jsonResponse(409, {
@@ -495,8 +501,8 @@ test('接话判定在判定页签内，id、默认值与关键文案齐全', asy
   assert.match(html, /<span>接话判定<\/span>/);
   assert.match(html, /用 Jev 判断要不要接话/);
   assert.match(html, /先判断这句话在对谁说/);
-  assert.match(html, /把握过了这条线才开口。调高它更沉默，调低它更爱插话；70% 是默认。/);
-  assert.match(html, /每群每小时最多问判定模型多少次。每次是一笔小请求，按输入计费。/);
+  assert.match(html, /判定把握达到阈值后才能回应，默认 70%/);
+  assert.match(html, /包含点名和续话判定/);
   assert.match(html, /placeholder="https:\/\/api\.example\.com\/v1"/);
   assert.match(html, /id="notify-llm-decide-style"/);
   assert.match(html, /placeholder="留空使用已保存凭据"/);
@@ -510,4 +516,57 @@ test('接话判定在判定页签内，id、默认值与关键文案齐全', asy
   const decide = html.indexOf('id="notify-llm-decide-title"');
   const next = html.indexOf('id="notify-llm-panel-persona"');
   assert.ok(gate > 0 && gate < decide && decide < next, '接话判定在「何时说话」页签内');
+});
+
+
+test('Jev hourly limit disables explicitly, preserves the number, and round-trips independently', async () => {
+  assert.equal(normalizeDecide({ per_hour: 0 }).per_hour, 60);
+  await withPanel(DECIDE, async ({ els, calls }) => {
+    assert.equal(els.decideHourlyEnabled.checked, true);
+    els.decideHourlyEnabled.checked = false;
+    await els.decideHourlyEnabled.dispatch('change');
+    assert.equal(els.decidePerHour.disabled, true);
+    assert.equal(els.decidePerHour.value, '42');
+    await els.decideSave.click();
+    assert.equal(calls[0].body.hourly_limit_enabled, false);
+    assert.equal(calls[0].body.per_hour, 42);
+    assert.equal(els.decideHourlyEnabled.checked, false);
+    els.decideHourlyEnabled.checked = true;
+    await els.decideHourlyEnabled.dispatch('change');
+    assert.equal(els.decidePerHour.disabled, false);
+    assert.equal(els.decidePerHour.value, '42');
+  });
+});
+
+
+test('Jev revision refresh retains limit toggle, threshold and write-only key until explicit retry', async () => {
+  const reloadData = notifyData({ ...DECIDE, per_hour: 60 });
+  reloadData.revision = 99;
+  await withPanel(DECIDE, async ({ els, state, calls, panel }) => {
+    els.decideHourlyEnabled.checked = false;
+    await els.decideHourlyEnabled.dispatch('change');
+    els.decidePerHour.value = '133';
+    await els.decidePerHour.dispatch('input');
+    els.decideThreshold.value = '61';
+    await els.decideThreshold.dispatch('input');
+    els.decideKey.value = 'synthetic-draft-key';
+    await els.decideKey.dispatch('input');
+    await els.decideSave.click();
+    assert.equal(state.reloads, 1);
+    assert.equal(panel.state.view.revision, 99);
+    assert.equal(els.decideHourlyEnabled.checked, false);
+    assert.equal(els.decidePerHour.value, '133');
+    assert.equal(els.decidePerHour.disabled, true);
+    assert.equal(els.decideThreshold.value, '61');
+    assert.equal(els.decideKey.value, 'synthetic-draft-key');
+    assert.equal(panel.state.decideKeyTouched, true);
+    await els.decideSave.click();
+    assert.equal(calls[1].body.expected_revision, 99);
+    assert.equal(calls[1].body.api_key, 'synthetic-draft-key');
+    assert.equal(calls[1].body.hourly_limit_enabled, false);
+    assert.equal(calls[1].body.per_hour, 133);
+  }, {
+    reloadData,
+    respond: () => jsonResponse(409, { success: false, data: { code: 'revision_conflict', current_revision: 99 } }),
+  });
 });

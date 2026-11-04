@@ -8,7 +8,7 @@ import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
 
-import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, talkBudgetLine, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
+import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
 import { modelPair, modelRoleValues, modelRolePlan, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
 
@@ -61,9 +61,15 @@ export function showPersonaError(els, error) {
   if (els.personaResult) setText(els.personaResult, '');
 }
 
+const TALK_NOTICE_KEY = 'notifyTalkContinuousSeen';
+function showTalkNotice() {
+  try { return typeof window === 'undefined' || window.localStorage?.getItem(TALK_NOTICE_KEY) !== '1'; } catch { return true; }
+}
+
 export function createLlmPanel({ onReload } = {}) {
   const state = {
     ...createCardsState(),
+    talkNoticeVisible: showTalkNotice(),
     view: null,
     reload: null,
     busy: false,
@@ -191,6 +197,7 @@ function errorMessage(error) {
     beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
     applySearchProviderEditor, setSearchActive, moveSearchProvider, refreshSearchProviders, deleteKnowledge,
     editMeme, deleteMeme,
+    switchChanged: () => { refreshTalkControls(); markDirty(); },
   };
   const screen = bindCards(state, handlers);
   const knowledgeManager = bindKnowledgeManager({
@@ -558,6 +565,7 @@ function setBusy(next) {
   setStickerControls(next || !state.view?.ready);
   stickerManager.collectionControls(next || !state.view?.ready);
   refreshVisionControls();
+  refreshTalkControls();
 }
 
 function currentModelRoles() {
@@ -638,11 +646,34 @@ async function testVision() {
   }
 }
 
+// Preserve only this form's controls across a revision refresh. Independent
+// provider/search/persona forms retain their own draft lifecycles.
+function controlDraft(ids) {
+  return ids.flatMap(id => {
+    const el = document.getElementById(id);
+    return el ? [{ id, value: el.value, checked: el.checked }] : [];
+  });
+}
+
+function restoreControlDraft(draft) {
+  for (const item of draft) {
+    const el = document.getElementById(item.id);
+    if (el) { el.value = item.value; el.checked = item.checked; }
+  }
+}
+
 function readTalkForm() {
+  const value = elements().talkValue?.value;
+  return value === undefined ? normalizeTalk(state.view?.talk) : value.trim() === '' ? NaN : Number(value);
+}
+
+function refreshTalkControls() {
   const els = elements();
-  if (els.talkQuiet?.checked) return 'quiet';
-  if (els.talkChatty?.checked) return 'chatty';
-  return els.talkNormal?.checked ? 'normal' : normalizeTalk(state.view?.talk);
+  screen.renderTalkControls(els, {
+    auto: document.getElementById('notify-llm-switch-auto')?.checked ?? state.view?.switches?.auto === true,
+    judge: els.decideEnabled?.checked ?? state.view?.decide?.enabled === true,
+    disabled: state.busy || !state.view?.ready,
+  });
 }
 
 // ---------- 什么时候能插话 ----------
@@ -653,7 +684,7 @@ function readWakeForm() {
   const form = {};
   if (els.wakeName) form.name = els.wakeName.checked === true;
   if (els.wakeTopic) form.topic = els.wakeTopic.checked === true;
-  if (els.wakeChance) form.permille = els.wakeChance.value;
+  if (els.wakeChance) form.permille = els.wakeChance.checked ? Math.max(1, state.view?.wake?.permille || 0) : 0;
   if (els.wakeKeywords) form.keywords = parseWakeKeywords(els.wakeKeywords.value);
   return form;
 }
@@ -1306,6 +1337,7 @@ function readDecideForm() {
   // 滑杆只有 0–100 的精度；没碰过就不送，避免把 83.5% 这样的旧值抹成 84%。
   if (state.decideThresholdTouched && els.decideThreshold) form.threshold = els.decideThreshold.value;
   if (els.decidePerHour) form.perHour = els.decidePerHour.value;
+  if (els.decideHourlyEnabled) form.hourlyLimitEnabled = els.decideHourlyEnabled.checked;
   // 密钥只写不读：没碰过就不带字段；碰过则以当前输入为准（空串 = 清空）。
   if (state.decideKeyTouched) form.apiKey = els.decideKey?.value ?? '';
   return form;
@@ -1314,6 +1346,8 @@ function readDecideForm() {
 function refreshDecideDirty() {
   const els = elements();
   screen.renderDecideThreshold(els);
+  screen.renderDecideControls(els, state.view, { busy: state.decideBusy });
+  refreshTalkControls();
   screen.renderDecideDirty(els, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
   hideError(els.decideError);
 }
@@ -1364,6 +1398,9 @@ async function testDecide() {
 async function saveDecide() {
   if (state.decideBusy || !state.view?.ready) return;
   const els = elements();
+  const draft = controlDraft(['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideHourlyEnabled', 'decideKey'].map(key => IDS[key]));
+  const keyTouched = state.decideKeyTouched;
+  const thresholdTouched = state.decideThresholdTouched;
   hideError(els.decideError);
   state.decideBusy = true;
   screen.renderDecideControls(els, state.view, { busy: true });
@@ -1382,12 +1419,19 @@ async function saveDecide() {
     state.decideThresholdTouched = false;
     const next = elements();
     screen.renderDecideInto(document, next, state.view, { busy: false, dirty: false });
+    refreshTalkControls();
     // renderDecideInto 会清空 result，先重画再写「已保存」。
     setText(next.decideResult, '已保存');
     showNotification('判定设置已保存', 'success');
   } catch (error) {
-    // 409 时先刷新到服务器的新版本，再显示冲突提示；刷新会重置 touched。
-    if (isConflict(error)) await reloadPanel();
+    // Read the new revision while preserving this independent form, including
+    // write-only key draft and its touched state, for an explicit retry.
+    if (isConflict(error)) {
+      await reloadPanel();
+      restoreControlDraft(draft);
+      state.decideKeyTouched = keyTouched;
+      state.decideThresholdTouched = thresholdTouched;
+    }
     state.decideBusy = false;
     const next = elements();
     screen.renderDecideControls(next, state.view, { busy: false });
@@ -1400,6 +1444,14 @@ async function saveDecide() {
 async function saveConfig() {
   if (state.busy || !state.view?.ready) return;
   const els = elements();
+  const draft = controlDraft([
+    ...['enabled', 'commentLive', 'commentGrace', 'pins', 'aliases', 'talkRange', 'talkValue',
+      'postBotSeconds', 'replyLimitEnabled', 'replyLimit', 'wakeName', 'wakeTopic', 'wakeChance', 'wakeKeywords',
+      'memoryRoomLines', 'memoryRoomChars', 'memoryIdleSecs', 'memoryShortTurns', 'memoryShortChars',
+      'memoryImportance', 'memoryFreshHalfDays', 'memoryEpisodesPerGroup', 'memoryEpisodesTotal',
+      'kbSearchEnabled', 'memeGlossaryEnabled', 'memeLookupEnabled'].map(key => IDS[key]),
+    ...LLM_SWITCHES.map(item => `notify-llm-switch-${item.key}`),
+  ]);
   hideError(els.configError);
   hideError(els.wakeError);
   const wake = wakePatch(readWakeForm(), state.view.wake);
@@ -1429,6 +1481,8 @@ async function saveConfig() {
     aliases: parseAliases(els.aliases?.value),
     wake,
     talk: readTalkForm(),
+    postBotJudgeSecs: els.postBotSeconds?.value ?? state.view.postBotJudgeSecs,
+    replyTasksPerHour: els.replyLimitEnabled ? (els.replyLimitEnabled.checked ? els.replyLimit?.value : null) : state.view.replyTasksPerHour,
     memory: readMemoryKnobsForm(),
     memoryFallback: state.view.memoryKnobs,
     tools: readToolsForm(),
@@ -1484,9 +1538,11 @@ async function saveConfig() {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       showNotification('群助手设置冲突，已重新读取', 'warning');
       await reloadPanel();
+      restoreControlDraft(draft);
       refreshModelRoles();
-      if (state.modelRoleDraft) markDirty();
-      showError(elements().configError, '设置已被其他窗口改动，模型选择与图片收集草稿已保留，请检查后重试。');
+      refreshTalkControls();
+      markDirty();
+      showError(elements().configError, '设置已被其他窗口改动，当前设置草稿已保留，请核对后重试。');
     } else if (String(error?.body?.data?.field || '').includes('wake')) {
       showError(els.wakeError, errorMessage(error));
     } else {
@@ -1996,19 +2052,32 @@ function wire() {
   els.enabled?.addEventListener('change', markDirty);
   els.commentLive?.addEventListener('change', markDirty);
   els.commentGrace?.addEventListener('input', markDirty);
-  for (const radio of [els.talkQuiet, els.talkNormal, els.talkChatty]) {
-    radio?.addEventListener('change', () => {
-      setText(els.talkBudget, talkBudgetLine(readTalkForm()));
-      markDirty();
-    });
-  }
+  els.talkMigrationDismiss?.addEventListener('click', () => {
+    state.talkNoticeVisible = false;
+    setHidden(els.talkMigration, true);
+    try { window.localStorage?.setItem(TALK_NOTICE_KEY, '1'); } catch { /* browser storage may be unavailable */ }
+  });
+  els.talkRange?.addEventListener('input', () => {
+    if (els.talkValue) els.talkValue.value = els.talkRange.value;
+    refreshTalkControls();
+    markDirty();
+  });
+  els.talkValue?.addEventListener('input', () => {
+    const value = readTalkForm();
+    if (els.talkRange && Number.isInteger(value) && value >= 0 && value <= 100) els.talkRange.value = String(value);
+    refreshTalkControls();
+    markDirty();
+  });
+  els.postBotSeconds?.addEventListener('input', markDirty);
+  els.replyLimitEnabled?.addEventListener('change', () => { refreshTalkControls(); markDirty(); });
+  els.replyLimit?.addEventListener('input', markDirty);
   const wakeChanged = () => {
     hideError(els.wakeError);
     markDirty();
   };
   els.wakeName?.addEventListener('change', wakeChanged);
   els.wakeTopic?.addEventListener('change', wakeChanged);
-  els.wakeChance?.addEventListener('input', wakeChanged);
+  els.wakeChance?.addEventListener('change', wakeChanged);
   els.wakeKeywords?.addEventListener('input', () => {
     screen.updateWakeKeywordCount(els);
     wakeChanged();
@@ -2121,6 +2190,7 @@ function wire() {
     refreshDecideDirty();
   });
   els.decidePerHour?.addEventListener('input', refreshDecideDirty);
+  els.decideHourlyEnabled?.addEventListener('change', refreshDecideDirty);
   els.decideKey?.addEventListener('input', () => {
     state.decideKeyTouched = true;
     refreshDecideDirty();

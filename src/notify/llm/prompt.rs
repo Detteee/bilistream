@@ -263,12 +263,11 @@ pub(crate) struct Context<'a> {
     /// the overlay: everything else the model needs to know about searching is
     /// either in the tool description or in that rule.
     pub search: bool,
-    /// The bot was not `@`-ed: it is answering because its name came up or
-    /// because the message quotes it. Those replies are shorter and must not
-    /// read as if they had been addressed.
+    /// The typed recipient purpose is Interjection. A name occurrence alone
+    /// does not mean direct engagement; confirmed Conversation leaves this off.
     pub unasked: bool,
-    /// The line arrives right after ours with nobody in between: it is the
-    /// other half of the same exchange, not a new topic.
+    /// A confirmed conversation continues the bounded same-person exchange;
+    /// intervening third-party chat does not establish or replace its recipient.
     pub continuing: bool,
     /// Reply originated from a Force-Jev / post_bot / inflight yes — tone is
     /// "pick up your last line", not a fresh topic. Wins over [`Self::continuing`]
@@ -535,8 +534,8 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> (String, Vec<Section>) {
         out.line(
             "how",
             "【怎么聊】",
-            "上一句是你说的，这条是接着你的话来的（没人再 @ 你，别人也没插话）。\
-             直接接住往下聊，别当成新话题，也别问「你是在跟我说话吗」。",
+            "接话判断确认这条是在继续和你聊。按对方这次的问题接着回答；\
+             中间其他人的聊天不代表这句换了收件人，也别问「你是在跟我说话吗」。",
         );
     } else if ctx.scene == Scene::Group && ctx.unasked {
         out.line(
