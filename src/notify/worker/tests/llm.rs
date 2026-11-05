@@ -3816,7 +3816,7 @@ async fn one_episode_is_one_relay_call_however_many_destinations_ask() {
     // notices carry the identical line.
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
-    let relay = Relay::start([(200, answer("这标题一看就是要做黑暗料理"))]).await;
+    let relay = Relay::start([(200, answer("拉面店开张了，先替顾客捏把汗"))]).await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);

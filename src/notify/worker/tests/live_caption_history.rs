@@ -218,6 +218,36 @@ async fn an_inline_caption_is_recorded_once_as_part_of_its_notice() {
     assert_eq!(relay.calls(), 1);
 }
 
+#[tokio::test]
+async fn rejected_title_comment_leaves_the_original_notice_and_history_intact() {
+    let title = "【LoL】心に皇帝を宿す #LTK 【空澄セナ/ぶいすぽっ！】";
+    let caption = "LTK 这几位又凑一起了，标题那句“把皇帝宿在心里”还挺中二的";
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer(caption))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    configure_captions(&store, 10);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    let mut event = live();
+    event[0].title = Some(title.into());
+    worker.channel_live(now, &event);
+
+    let lines = wait_notices(&worker, GROUP, 1).await;
+    let messages = mock.messages();
+    assert_eq!(messages.len(), 1);
+    let notice = messages[0].1["content"].as_str().unwrap();
+    assert!(notice.starts_with("🟢 主频道 开播了\n"), "{notice}");
+    assert!(notice.contains(title), "{notice}");
+    assert!(!notice.contains(caption), "{notice}");
+    assert!(!notice.contains(crate::notify::llm::prompt::CAPTION_SKIP));
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].notice);
+    assert_eq!(lines[0].text, notice);
+    assert_eq!(relay.calls(), 1);
+}
+
 #[test]
 fn retiring_during_a_card_or_caption_send_does_not_record_or_rearm_its_completion() {
     let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
