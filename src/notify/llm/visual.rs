@@ -90,10 +90,6 @@ impl Prepared {
         self.description.as_deref()
     }
 
-    pub(crate) fn image(&self) -> Option<&Image> {
-        self.image.as_ref()
-    }
-
     pub(crate) fn picture(&self) -> Option<Picture> {
         self.picture.filter(|_| self.seen())
     }

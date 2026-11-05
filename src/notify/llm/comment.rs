@@ -342,7 +342,6 @@ fn narrates_title(text: &str) -> bool {
         })
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

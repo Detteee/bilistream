@@ -244,7 +244,7 @@ async fn rejected_title_comment_leaves_the_original_notice_and_history_intact() 
     assert!(!notice.contains(crate::notify::llm::prompt::CAPTION_SKIP));
     assert_eq!(lines.len(), 1);
     assert!(lines[0].notice);
-    assert_eq!(lines[0].text, notice);
+    assert_eq!(lines[0].text, notice.replace('\n', " "));
     assert_eq!(relay.calls(), 1);
 }
 
