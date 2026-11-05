@@ -68,7 +68,7 @@ impl<'a> From<&'a Job> for Request<'a> {
 
 pub(crate) async fn run(
     job: &Request<'_>,
-    current: impl Fn() -> bool,
+    current: impl Fn() -> bool + Sync,
 ) -> Result<(String, bool), complete::Fail> {
     let scope = job.lease.scope();
     if !current() {
@@ -234,7 +234,7 @@ pub(crate) async fn run(
         if !current() {
             return Err(complete::Fail::NoRoute);
         }
-        complete::chat(job.http, &job.plan.reply, &messages, turn_tools.as_ref())
+        complete::chat_guarded(job.http, &job.plan.reply, &messages, turn_tools.as_ref(), &current)
             .await
             .map(|text| (text, picture_seen))
     })

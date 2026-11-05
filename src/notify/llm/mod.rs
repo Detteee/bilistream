@@ -33,6 +33,7 @@ pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;
 pub(crate) mod search;
+pub(crate) mod streams;
 pub(crate) mod tools;
 pub(crate) mod visual;
 
@@ -1083,7 +1084,7 @@ fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> 
 /// failure is `None` rather than an error: a reply without the snapshot is
 /// still a reply.
 async fn snapshot() -> Option<String> {
-    let query = crate::webui::public::streams::query_streams().await.ok()?;
+    let query = crate::webui::public::streams::query_stream_facts().await.ok()?;
     // 群里的叫法（面板「频道」里的别名）。没有它，模型只会念频道全称，
     // 群里说的是 kamito，它答的是「紡木こかげ」。
     let alias_text: std::collections::HashMap<String, String> =

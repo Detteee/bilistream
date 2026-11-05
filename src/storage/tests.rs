@@ -532,6 +532,7 @@ fn bili_domain_records_are_encrypted_and_survive_reopen() {
         crate::danmaku_bot::policy::RECORD,
         crate::notify::llm::memory::bilibili::RECORD,
         crate::notify::stickers::bilibili::RECORD,
+        crate::danmaku_bot::notices::state::RECORD,
     ];
     let value = json!({"marker":"synthetic-bili-private-meaning"});
     for name in names {

@@ -173,6 +173,7 @@ pub async fn supervise(
     commands: mpsc::Receiver<Command>,
     events: mpsc::Receiver<Arc<crate::events::Event>>,
     wake: &'static Notify,
+    watch: watch_index::WatchIndex,
 ) {
     crate::events::wait_sealed().await;
     supervise_loop(
@@ -180,6 +181,7 @@ pub async fn supervise(
         events,
         SUPERVISOR_BACKOFF_MIN,
         move |commands, events| {
+            let watch = watch.clone();
             Box::pin(async move {
                 let store = match crate::storage::global() {
                     Ok(store) => store,
@@ -196,7 +198,7 @@ pub async fn supervise(
                     .map(|cfg| cfg.cluster.node_id)
                     .filter(|id| !id.is_empty())
                     .unwrap_or_else(|| "local".to_string());
-                let mut worker = Worker::new(store, node_id);
+                let mut worker = Worker::with_watch_index(store, node_id, watch);
                 worker.run(commands, events, wake).await;
                 true
             })
@@ -440,6 +442,7 @@ pub struct Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.watch_index.follow(false, &[]);
         if let Some(permit) = &self.owner_permit {
             permit.revoke();
         }

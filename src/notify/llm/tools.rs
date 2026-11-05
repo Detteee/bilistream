@@ -1,10 +1,7 @@
 //! Tiny allowlisted tool registry for one reply turn.
 //!
-//! Members: `web_search` | `read_page` | optional `kb_search` | optional `meme_lookup`.
+//! Web, operator docs, memes and configured stream facts share one turn budget.
 //! Not MCP / plugins / computer-use / multi-agent / `tool_search`.
-//!
-//! Reserved future allowlist ids (**not mounted** — no schema, exec, or offer):
-//! - `live_status` → optional StreamKnowledge read later
 //!
 //! Unknown names fail-closed: short refuse, no invented executor.
 
@@ -15,6 +12,7 @@ use serde_json::{json, Value};
 use super::knowledge;
 use super::meme;
 use super::search::Search;
+use super::streams;
 use crate::notify::config::{LlmTools, MAX_TOOL_STEPS};
 use crate::storage::Store;
 
@@ -117,6 +115,7 @@ pub(crate) struct TurnTools {
     pub search: Option<Arc<Search>>,
     pub kb: Option<KbHandle>,
     pub meme: Option<MemeHandle>,
+    pub streams: Option<streams::Streams>,
     pub max_steps: u8,
     pub web_uses: u8,
     pub kb_uses: u8,
@@ -163,16 +162,22 @@ impl TurnTools {
             None
         };
         let meme_uses = if meme.is_some() { 1 } else { 0 };
+        let streams = streams::Streams::from_store(store);
+        if let Some(streams) = &streams {
+            schemas.push(streams::schema(false));
+            if streams.history_available() {
+                schemas.push(streams::schema(true));
+            }
+        }
         if schemas.is_empty() {
             return None;
         }
-        // Silence unused reserved-id constant in release.
-        let _ = RESERVED_UNMOUNTED;
         Some(Self {
             schemas,
             search,
             kb,
             meme,
+            streams,
             max_steps: MAX_TOOL_STEPS,
             web_uses,
             kb_uses,
@@ -188,6 +193,7 @@ impl TurnTools {
             search: Some(search),
             kb: None,
             meme: None,
+            streams: None,
             max_steps: MAX_TOOL_STEPS,
             web_uses: uses,
             kb_uses: 0,
@@ -196,20 +202,24 @@ impl TurnTools {
     }
 
     /// Whether any remaining budget can still run a mounted tool.
-    pub fn can_offer(&self, spent: u8, web_spent: u8, kb_spent: u8, meme_spent: u8) -> bool {
+    pub fn can_offer(
+        &self,
+        spent: u8,
+        web_spent: u8,
+        kb_spent: u8,
+        meme_spent: u8,
+        stream_spent: u8,
+    ) -> bool {
         if spent >= self.max_steps {
             return false;
         }
         let web_left = self.search.is_some() && web_spent < self.web_uses;
         let kb_left = self.kb.is_some() && kb_spent < self.kb_uses;
         let meme_left = self.meme.is_some() && meme_spent < self.meme_uses;
-        web_left || kb_left || meme_left
+        let stream_left = self.streams.is_some() && stream_spent < streams::MAX_USES;
+        web_left || kb_left || meme_left || stream_left
     }
 }
-
-/// Document-only reserve: never schema / exec / offer in this chunk.
-#[allow(dead_code)]
-const RESERVED_UNMOUNTED: &[&str] = &["live_status"];
 
 fn kb_schema() -> Value {
     json!({
@@ -453,9 +463,9 @@ mod tests {
 
     #[test]
     fn refuse_unknown_does_not_invent_executor() {
-        let text = refuse_unknown("live_status");
+        let text = refuse_unknown("unlisted_tool");
         assert!(text.contains("未知工具"), "{text}");
-        assert!(text.contains("live_status"), "{text}");
+        assert!(text.contains("unlisted_tool"), "{text}");
     }
 
     #[test]
@@ -473,10 +483,19 @@ mod tests {
         let empty_meme = Call::new("4", "meme_lookup", &json!({"query": "  "}));
         assert!(empty_meme.is_some());
         assert!(empty_meme.unwrap().arg.is_empty());
-        let unk = Call::new("5", "live_status", &json!({}));
+        let live = Call::new("5", "live_status", &json!({"query":""})).unwrap();
+        assert_eq!(live.tool, Tool::Live);
+        assert!(live.arg.is_empty());
+        assert_eq!(live.arguments_value(), json!({"query":""}));
+        let history = Call::new("6", "stream_history", &json!({"query":"小龙"})).unwrap();
+        assert_eq!(history.tool, Tool::History);
+        assert_eq!(history.arg, "小龙");
+        assert!(Call::new("bad", "live_status", &json!({"query":123})).is_none());
+        assert!(Call::new("bad", "stream_history", &json!({})).is_none());
+        let unk = Call::new("7", "unlisted_tool", &json!({}));
         assert!(unk.is_some());
         assert_eq!(unk.as_ref().unwrap().tool, Tool::Unknown);
-        assert_eq!(unk.unwrap().name(), "live_status");
+        assert_eq!(unk.unwrap().name(), "unlisted_tool");
     }
 
     #[test]

@@ -43,6 +43,61 @@ pub(crate) fn normalize(text: &str) -> String {
         .collect()
 }
 
+/// A watched opening is one mechanical message. Reserve the identity and
+/// event before spending any remaining allowance on a title.
+pub(crate) fn watch_notice(info: &crate::notify::event::LiveInfo, limit: usize) -> Option<String> {
+    let limit = limit.min(1000);
+    let platforms = [("youtube", "YT"), ("twitch", "TW"), ("niconico", "NC")]
+        .into_iter()
+        .filter_map(|(name, short)| {
+            info.platforms
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case(name) || value.eq_ignore_ascii_case(short))
+                .then_some(short)
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if platforms.is_empty() {
+        return None;
+    }
+    let event = if info.is_premiere { "首映" } else { "开播" };
+    let reserved = units(&platforms) + units(event) + 2;
+    let name = truncate(&normalize(&info.name), limit.checked_sub(reserved)?)?;
+    let mut message = format!("{platforms} {name} {event}");
+    let title = info.title.as_deref().map(normalize).unwrap_or_default();
+    if let Some(remaining) = limit.checked_sub(units(&message) + units("：")) {
+        if let Some(title) = truncate(&title, remaining) {
+            message.push('：');
+            message.push_str(&title);
+        }
+    }
+    Some(message)
+}
+
+/// A true prefix, including the ellipsis in its allowance. Never skip an
+/// oversized grapheme and then claim a later part is the original prefix.
+fn truncate(value: &str, limit: usize) -> Option<String> {
+    if value.is_empty() {
+        return None;
+    }
+    if units(value) <= limit {
+        return Some(value.to_owned());
+    }
+    let remaining = limit.checked_sub(units("…"))?;
+    let mut prefix = String::new();
+    let mut used = 0;
+    for grapheme in value.graphemes(true) {
+        let width = units(grapheme);
+        if used + width > remaining {
+            break;
+        }
+        prefix.push_str(grapheme);
+        used += width;
+    }
+    let prefix = prefix.trim_end();
+    (!prefix.is_empty()).then(|| format!("{prefix}…"))
+}
+
 /// Splits complete graphemes only. A grapheme larger than the entire allowance
 /// cannot be sent; omit it instead of emitting malformed emoji/combining text.
 pub(crate) fn render(text: &str, limit: usize) -> Vec<String> {
@@ -107,5 +162,93 @@ mod tests {
             normalize("看 youtube.com/a 和 twitch.tv/b，已经开播"),
             "看 和 ，已经开播"
         );
+    }
+
+    fn live(name: &str, title: &str) -> crate::notify::event::LiveInfo {
+        crate::notify::event::LiveInfo {
+            platforms: vec!["youtube".into()],
+            name: name.into(),
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watch_title_uses_only_space_left_after_normalized_identity_and_event() {
+        let info = live("小龙", "YouTube TWITCH https://example.invalid/a 新赛季");
+        assert_eq!(
+            watch_notice(&info, 40).as_deref(),
+            Some("YT 小龙 开播：YT TW 新赛季")
+        );
+        assert_eq!(
+            watch_notice(&info, 21).as_deref(),
+            Some("YT 小龙 开播：YT TW…")
+        );
+        assert_eq!(watch_notice(&info, 15).as_deref(), Some("YT 小龙 开播"));
+        let exact = live("小龙", "APEX");
+        assert_eq!(
+            watch_notice(&exact, 18).as_deref(),
+            Some("YT 小龙 开播：APEX")
+        );
+        assert_eq!(
+            watch_notice(&exact, 17).as_deref(),
+            Some("YT 小龙 开播：A…")
+        );
+        assert_eq!(
+            watch_notice(&live("小龙", "https://example.invalid"), 80).as_deref(),
+            Some("YT 小龙 开播")
+        );
+    }
+
+    #[test]
+    fn watch_name_and_title_truncation_preserves_complete_grapheme_prefixes() {
+        let info = live("A🇨🇳e\u{301}👨‍👩‍👧‍👦Z", "新赛季");
+        for limit in 0..100 {
+            if let Some(message) = watch_notice(&info, limit) {
+                assert!(units(&message) <= limit, "{limit}: {message}");
+                let name = message
+                    .strip_prefix("YT ")
+                    .unwrap()
+                    .split(" 开播")
+                    .next()
+                    .unwrap();
+                let prefix = name.strip_suffix('…').unwrap_or(name);
+                assert!(info.name.starts_with(prefix));
+                assert!(
+                    info.name
+                        .grapheme_indices(true)
+                        .any(|(at, _)| at == prefix.len())
+                        || prefix == info.name
+                );
+            }
+        }
+        assert!(watch_notice(&live("👨‍👩‍👧‍👦Z", "title"), 20).is_none());
+        assert!(watch_notice(&live("https://example.invalid", "title"), 80).is_none());
+        assert!(watch_notice(&live("小龙", "title"), 9).is_none());
+        assert_eq!(
+            watch_notice(&live("名字特别长的主播", "title"), 20).as_deref(),
+            Some("YT 名字特别长… 开播")
+        );
+        let title = live("A", "🇨🇳e\u{301}👨‍👩‍👧‍👦Z");
+        assert_eq!(watch_notice(&title, 23).as_deref(), Some("YT A 开播：🇨🇳…"));
+    }
+
+    #[test]
+    fn watch_premiere_and_multiple_platforms_are_bounded_without_unknown_labels() {
+        let mut info = live("A", "B");
+        info.platforms = vec![
+            "Twitch".into(),
+            "YouTube".into(),
+            "YT".into(),
+            "NICONICO".into(),
+            "https".into(),
+        ];
+        info.is_premiere = true;
+        assert_eq!(
+            watch_notice(&info, 40).as_deref(),
+            Some("YT/TW/NC A 首映：B")
+        );
+        info.platforms = vec!["unknown".into()];
+        assert!(watch_notice(&info, 40).is_none());
     }
 }

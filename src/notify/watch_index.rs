@@ -36,22 +36,54 @@ const POLL_EVERY: Duration = Duration::from_secs(45);
 /// that a stream ended, but it must not keep an episode open either.
 const STALE_AFTER: u64 = 600;
 
-#[derive(Default)]
-pub struct WatchIndex {
+/// Runtime ownership of the single provider poller. QQ and Bili keep separate
+/// interests; neither consumer waits for the other's network or model work.
+pub(crate) struct Service {
     shared: Arc<Shared>,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 
-impl Drop for WatchIndex {
+impl Service {
+    pub(crate) fn start() -> (Self, WatchIndex, WatchIndex) {
+        let shared = Arc::new(Shared::default());
+        let qq = WatchIndex::handle(Arc::clone(&shared), 0);
+        let bili = WatchIndex::handle(Arc::clone(&shared), 1);
+        let task = tokio::spawn(poll(Arc::clone(&shared)));
+        (Self { shared, task }, qq, bili)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.task.abort();
+        self.shared.stop();
+    }
+}
+impl Drop for Service {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        // This is the only owner of the "scan the roster with no list lease"
-        // flag. A worker teardown (or a test ending) must not leave GQL /
-        // listing passes running.
-        crate::plugins::twitch_live::keep_roster(false);
-        crate::plugins::niconico_live::keep_roster(false);
+        self.stop();
+    }
+}
+
+/// Clones share one fixed consumer interest. Dropping an arbitrary reader clone
+/// cannot stop discovery; the final handle releases only its own interest.
+#[derive(Clone)]
+pub struct WatchIndex {
+    shared: Arc<Shared>,
+    interest: Arc<Interest>,
+}
+
+impl Default for WatchIndex {
+    fn default() -> Self {
+        Self::handle(Arc::new(Shared::default()), 0)
+    }
+}
+
+struct Interest {
+    shared: Arc<Shared>,
+    slot: usize,
+}
+impl Drop for Interest {
+    fn drop(&mut self) {
+        self.shared.follow(self.slot, Wanted::default());
     }
 }
 
@@ -65,31 +97,139 @@ struct Wanted {
     niconico: Vec<(String, String)>,
 }
 
+impl Wanted {
+    fn union(interests: &[Self; 2]) -> Self {
+        let mut result = Self::default();
+        for interest in interests {
+            result.youtube.extend_from_slice(&interest.youtube);
+            result.twitch.extend_from_slice(&interest.twitch);
+            result.niconico.extend_from_slice(&interest.niconico);
+        }
+        result.youtube.sort();
+        result.youtube.dedup();
+        result.twitch.sort();
+        result.twitch.dedup();
+        result.niconico.sort();
+        result.niconico.dedup();
+        result
+    }
+}
+
+#[derive(Default)]
+struct Interests {
+    slots: [Wanted; 2],
+    union: Wanted,
+    youtube_generation: u64,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    /// Positive index updates only refresh the rows they actually returned.
+    rows: Vec<(u64, LiveObservation)>,
+    /// A complete poll answers exactly its captured roster. Adding a new
+    /// interest cannot turn an older snapshot's omissions into offline proof.
+    answered: HashMap<String, u64>,
+}
+
 #[derive(Default)]
 struct Shared {
-    /// Watched account ids; empty when this node does not send or the watch
-    /// list is off. YouTube ids feed this poller; Twitch/Niconico only filter
-    /// overlay cards.
-    wanted: Mutex<Wanted>,
-    /// `(read at, live rows)` of the last successful YouTube poll.
-    snapshot: Mutex<Option<(u64, Vec<LiveObservation>)>>,
-    /// Wakes the YouTube poller when that roster changes.
+    wanted: Mutex<Interests>,
+    snapshot: Mutex<Snapshot>,
     wake: Notify,
 }
 
 impl Shared {
+    #[cfg(test)]
     fn wanted(&self) -> Wanted {
-        lock_or_recover(&self.wanted, "notify watch roster").clone()
+        lock_or_recover(&self.wanted, "notify watch roster")
+            .union
+            .clone()
     }
 
-    /// `true` when the live rows changed (the read time always moves).
-    fn publish(&self, at: u64, rows: Vec<LiveObservation>) -> bool {
+    fn interest(&self, slot: usize) -> Wanted {
+        let held = lock_or_recover(&self.wanted, "notify watch roster");
+        held.slots[slot].clone()
+    }
+
+    fn follow(&self, slot: usize, wanted: Wanted) {
+        let mut held = lock_or_recover(&self.wanted, "notify watch roster");
+        if held.closed || held.slots[slot] == wanted {
+            return;
+        }
+        held.slots[slot] = wanted;
+        let union = Wanted::union(&held.slots);
+        if held.union == union {
+            return;
+        }
+        let youtube_changed = held.union.youtube != union.youtube;
+        if youtube_changed {
+            held.youtube_generation = held.youtube_generation.wrapping_add(1);
+            let mut snapshot = lock_or_recover(&self.snapshot, "notify watch snapshot");
+            snapshot
+                .rows
+                .retain(|(_, row)| union.youtube.contains(&row.channel_id));
+            snapshot.answered.retain(|id, _| union.youtube.contains(id));
+        }
+        crate::plugins::twitch_live::keep_roster(!union.twitch.is_empty());
+        crate::plugins::niconico_live::keep_roster(!union.niconico.is_empty());
+        held.union = union;
+        if youtube_changed {
+            self.wake.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        let mut held = lock_or_recover(&self.wanted, "notify watch roster");
+        if held.closed {
+            return;
+        }
+        held.closed = true;
+        held.slots = Default::default();
+        held.union = Default::default();
+        *lock_or_recover(&self.snapshot, "notify watch snapshot") = Snapshot::default();
+        crate::plugins::twitch_live::keep_roster(false);
+        crate::plugins::niconico_live::keep_roster(false);
+    }
+
+    fn query(&self) -> (Vec<String>, u64) {
+        let held = lock_or_recover(&self.wanted, "notify watch roster");
+        (held.union.youtube.clone(), held.youtube_generation)
+    }
+
+    /// Publication checks the queried roster under the same lock as following.
+    /// An index wake is positive evidence only, never a full offline inventory.
+    fn publish(
+        &self,
+        at: u64,
+        wanted: &[String],
+        generation: u64,
+        rows: Vec<LiveObservation>,
+        complete: bool,
+    ) -> bool {
+        let held = lock_or_recover(&self.wanted, "notify watch roster");
+        if held.closed || held.youtube_generation != generation || held.union.youtube != wanted {
+            return false;
+        }
         let mut snapshot = lock_or_recover(&self.snapshot, "notify watch snapshot");
-        let changed = snapshot
-            .as_ref()
-            .is_none_or(|(_, previous)| previous != &rows);
-        *snapshot = Some((at, rows));
-        changed
+        let before: Vec<_> = snapshot.rows.iter().map(|(_, row)| row.clone()).collect();
+        if complete {
+            snapshot.rows.clear();
+            snapshot.answered = wanted.iter().map(|id| (id.clone(), at)).collect();
+        }
+        for row in rows
+            .into_iter()
+            .filter(|row| wanted.contains(&row.channel_id))
+        {
+            snapshot
+                .rows
+                .retain(|(_, previous)| previous.channel_id != row.channel_id);
+            snapshot.rows.push((at, row));
+        }
+        snapshot
+            .rows
+            .sort_by(|(_, a), (_, b)| a.channel_id.cmp(&b.channel_id));
+        !before.iter().eq(snapshot.rows.iter().map(|(_, row)| row))
     }
 }
 
@@ -107,24 +247,14 @@ fn lock_or_recover<'a, T>(lock: &'a Mutex<T>, name: &str) -> std::sync::MutexGua
 }
 
 impl WatchIndex {
-    /// Start the poller. Called from the worker loop, so a runtime exists;
-    /// workers built without one keep an empty snapshot.
-    ///
-    /// A finished poller is restarted: this is called once at worker boot, so
-    /// a panic inside the task would otherwise stop watched-channel 开播
-    /// notices for the worker's lifetime.
-    pub fn start(&mut self) {
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
+    fn handle(shared: Arc<Shared>, slot: usize) -> Self {
+        Self {
+            interest: Arc::new(Interest {
+                shared: Arc::clone(&shared),
+                slot,
+            }),
+            shared,
         }
-        if let Some(task) = self.task.as_ref() {
-            if !task.is_finished() {
-                return;
-            }
-            tracing::warn!("QQ 关注频道轮询任务已退出，重新启动");
-        }
-        let shared = Arc::clone(&self.shared);
-        self.task = Some(tokio::spawn(poll(shared)));
     }
 
     /// Follow the private and/or group lists through one poller.
@@ -172,22 +302,7 @@ impl WatchIndex {
         } else {
             Wanted::default()
         };
-        crate::plugins::twitch_live::keep_roster(!wanted.twitch.is_empty());
-        crate::plugins::niconico_live::keep_roster(!wanted.niconico.is_empty());
-        let youtube_empty = wanted.youtube.is_empty();
-        let youtube_changed = {
-            let mut guard = lock_or_recover(&self.shared.wanted, "notify watch roster");
-            let youtube_changed = guard.youtube != wanted.youtube;
-            *guard = wanted;
-            youtube_changed
-        };
-        if !youtube_changed {
-            return;
-        }
-        if youtube_empty {
-            self.shared.publish(now_secs(), Vec::new());
-        }
-        self.shared.wake.notify_one();
+        self.shared.follow(self.interest.slot, wanted);
     }
 
     /// Rows to treat as live now. YouTube comes from the last poll; Twitch
@@ -198,12 +313,15 @@ impl WatchIndex {
     /// YouTube snapshot; overlay freshness is `Instant`-based inside the
     /// plugins, so the two sources are aged by their own clocks.
     pub fn observations(&self, now: u64) -> Vec<LiveObservation> {
-        let wanted = self.shared.wanted();
+        let wanted = self.shared.interest(self.interest.slot);
         let mut rows = lock_or_recover(&self.shared.snapshot, "notify watch snapshot")
-            .as_ref()
-            .filter(|(at, _)| now.saturating_sub(*at) <= STALE_AFTER)
-            .map(|(_, rows)| rows.clone())
-            .unwrap_or_default();
+            .rows
+            .iter()
+            .filter(|(at, row)| {
+                now.saturating_sub(*at) <= STALE_AFTER && wanted.youtube.contains(&row.channel_id)
+            })
+            .map(|(_, row)| row.clone())
+            .collect::<Vec<_>>();
         rows.extend(twitch_overlay_rows(&wanted.twitch));
         rows.extend(niconico_overlay_rows(&wanted.niconico));
         rows
@@ -215,36 +333,39 @@ impl WatchIndex {
     /// is unknown — no answer yet, a stale answer or a failed poll — and
     /// unknown is never offline, so it cannot end an episode.
     pub fn silent(&self, now: u64, live: &[LiveObservation]) -> HashMap<String, u64> {
-        let wanted = self.shared.wanted();
+        let wanted = self.shared.interest(self.interest.slot);
         let mut silent = HashMap::new();
         // Compare through the ident so a status card's `SomeLogin` matches the
         // roster's `somelogin`, exactly as the ledger does.
         let live: HashSet<String> = live.iter().map(LiveObservation::ident).collect();
         let answered =
             |platform: &str, id: &str| !live.contains(&watch_account_ident(platform, id));
-        let youtube_at = lock_or_recover(&self.shared.snapshot, "notify watch snapshot")
-            .as_ref()
-            .filter(|(at, _)| now.saturating_sub(*at) <= STALE_AFTER)
-            .map(|(at, _)| *at);
-        if let Some(at) = youtube_at {
+        {
+            let snapshot = lock_or_recover(&self.shared.snapshot, "notify watch snapshot");
             for id in &wanted.youtube {
-                if answered("youtube", id) {
-                    silent.insert(watch_account_ident("youtube", id), at);
+                if let Some(at) = snapshot
+                    .answered
+                    .get(id)
+                    .filter(|at| now.saturating_sub(**at) <= STALE_AFTER)
+                {
+                    if answered("youtube", id) {
+                        silent.insert(watch_account_ident("youtube", id), *at);
+                    }
                 }
             }
         }
-        if let Some(at) = crate::plugins::twitch_live::roster_answered() {
-            let at = now.saturating_sub(at.elapsed().as_secs());
-            for login in &wanted.twitch {
-                if answered("twitch", login) {
+        for login in &wanted.twitch {
+            if answered("twitch", login) {
+                if let Some(at) = crate::plugins::twitch_live::offline_at(login) {
+                    let at = now.saturating_sub(at.elapsed().as_secs());
                     silent.insert(watch_account_ident("twitch", login), at);
                 }
             }
         }
-        if let Some(at) = crate::plugins::niconico_live::roster_answered() {
-            let at = now.saturating_sub(at.elapsed().as_secs());
-            for (_, niconico) in &wanted.niconico {
-                if answered("niconico", niconico) {
+        for (_, niconico) in &wanted.niconico {
+            if answered("niconico", niconico) {
+                if let Some(at) = crate::plugins::niconico_live::offline_at(niconico) {
+                    let at = now.saturating_sub(at.elapsed().as_secs());
                     silent.insert(watch_account_ident("niconico", niconico), at);
                 }
             }
@@ -255,7 +376,8 @@ impl WatchIndex {
     /// Test seam: publish rows the poller would have produced.
     #[cfg(test)]
     pub(crate) fn publish_rows(&self, at: u64, rows: Vec<LiveObservation>) {
-        self.shared.publish(at, rows);
+        let (wanted, generation) = self.shared.query();
+        self.shared.publish(at, &wanted, generation, rows, true);
     }
 }
 
@@ -314,7 +436,7 @@ async fn poll(shared: Arc<Shared>) {
 }
 
 async fn poll_once(shared: &Shared, from_index: bool) {
-    let wanted = shared.wanted().youtube;
+    let (wanted, generation) = shared.query();
     if wanted.is_empty() {
         return;
     }
@@ -323,10 +445,6 @@ async fn poll_once(shared: &Shared, from_index: bool) {
     } else {
         crate::plugins::youtube::watch_live_rows(&wanted).await
     };
-    // Drop a poll whose roster was replaced while it ran.
-    if shared.wanted().youtube != wanted {
-        return;
-    }
     match result {
         Ok(rows) => {
             if from_index && rows.is_empty() {
@@ -335,7 +453,7 @@ async fn poll_once(shared: &Shared, from_index: bool) {
                 return;
             }
             let rows = rows.into_iter().filter_map(observation).collect();
-            if shared.publish(now_secs(), rows) {
+            if shared.publish(now_secs(), &wanted, generation, rows, !from_index) {
                 crate::notify::watch_rows_changed();
             }
         }
@@ -660,6 +778,36 @@ mod tests {
     }
 
     #[test]
+    fn another_roster_account_cannot_answer_a_watched_account_offline() {
+        let _lock = isolate();
+        let mut live = WatchIndex::default();
+        live.follow(
+            true,
+            &watched(&[
+                ("youtube", "UCa"),
+                ("twitch", "login"),
+                ("niconico", "vspo"),
+            ]),
+        );
+        crate::plugins::twitch_live::publish_offline(Instant::now(), &[("other", "UCother")]);
+        crate::plugins::niconico_live::publish_offline(Instant::now(), &[("other", "UCother")]);
+        assert!(live.silent(1_000, &[]).is_empty());
+
+        crate::plugins::twitch_live::publish_live(Instant::now(), "login", "UCa", "live", None);
+        crate::plugins::niconico_live::publish_live(
+            Instant::now(),
+            "vspo",
+            "UCa",
+            "lv-watch-live-proof",
+            "live",
+        );
+        assert!(
+            live.silent(1_000, &[]).is_empty(),
+            "missing display rows are not offline proof"
+        );
+    }
+
+    #[test]
     fn youtube_only_watch_does_not_keep_the_twitch_or_niconico_roster() {
         let _lock = isolate();
         let mut live = WatchIndex::default();
@@ -817,6 +965,12 @@ mod tests {
             "激ロー",
         );
         assert_eq!(live.observations(1_000), vec![row("UCa")]);
+        assert!(
+            !live
+                .silent(1_000, &live.observations(1_000))
+                .contains_key("niconico:watchvspo"),
+            "a withheld program card is not a fresh channel-wide offline answer"
+        );
     }
 
     #[test]
@@ -881,5 +1035,107 @@ mod tests {
         assert!(live.shared.wanted().youtube.is_empty());
         assert!(live.observations(100).is_empty());
         assert!(!crate::plugins::twitch_live::roster_kept());
+    }
+
+    #[tokio::test]
+    async fn shared_service_keeps_independent_interests_and_clone_lifetimes() {
+        let _lock = isolate();
+        let (mut service, mut qq, mut bili) = Service::start();
+        qq.follow_lists(
+            Some(&watched(&[("youtube", "UCprivate")])),
+            Some(&watched(&[("youtube", "UCgroup"), ("twitch", "group")])),
+        );
+        bili.follow(
+            true,
+            &watched(&[("youtube", "UCgroup"), ("twitch", "group")]),
+        );
+        assert_eq!(service.shared.wanted().youtube, ["UCgroup", "UCprivate"]);
+        assert!(crate::plugins::twitch_live::roster_kept());
+        qq.publish_rows(100, vec![row("UCprivate"), row("UCgroup")]);
+        assert_eq!(qq.observations(100).len(), 2);
+        assert_eq!(bili.observations(100), vec![row("UCgroup")]);
+
+        let reader = bili.clone();
+        drop(bili);
+        assert_eq!(reader.observations(100), vec![row("UCgroup")]);
+        // The supervisor keeps a reader while its Worker retires. That
+        // retirement clears only QQ's interest, leaving Bili discovery alive.
+        qq.follow(false, &[]);
+        drop(qq);
+        assert_eq!(service.shared.wanted().youtube, ["UCgroup"]);
+        assert!(crate::plugins::twitch_live::roster_kept());
+        drop(reader);
+        assert!(service.shared.wanted().youtube.is_empty());
+        assert!(!crate::plugins::twitch_live::roster_kept());
+        service.stop();
+        assert!((&mut service.task).await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stopped_service_cannot_be_revived_by_surviving_readers() {
+        let _lock = isolate();
+        let (mut service, mut qq, mut bili) = Service::start();
+        let wanted = watched(&[("youtube", "UCa"), ("twitch", "login")]);
+        qq.follow(true, &wanted);
+        qq.publish_rows(100, vec![row("UCa")]);
+        service.stop();
+        bili.follow(true, &wanted);
+        qq.follow(true, &wanted);
+        assert!(qq.observations(100).is_empty());
+        assert!(bili.observations(100).is_empty());
+        assert!(service.shared.wanted().youtube.is_empty());
+        assert!(!crate::plugins::twitch_live::roster_kept());
+        assert!((&mut service.task).await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn added_interest_does_not_borrow_an_older_poll_as_offline_evidence() {
+        let _lock = isolate();
+        let shared = Arc::new(Shared::default());
+        let mut qq = WatchIndex::handle(Arc::clone(&shared), 0);
+        let mut bili = WatchIndex::handle(Arc::clone(&shared), 1);
+        qq.follow(true, &watched(&[("youtube", "UCa")]));
+        qq.publish_rows(100, Vec::new());
+        let (old_wanted, old_generation) = shared.query();
+        bili.follow(true, &watched(&[("youtube", "UCb")]));
+        assert_eq!(qq.silent(100, &[]).get("youtube:UCa"), Some(&100));
+        assert!(bili.silent(100, &[]).is_empty());
+        assert!(!shared.publish(101, &old_wanted, old_generation, vec![row("UCa")], true));
+        assert!(
+            qq.observations(101).is_empty(),
+            "stale roster response must not publish"
+        );
+        let (wanted, generation) = shared.query();
+        shared.publish(102, &wanted, generation, vec![row("UCa")], true);
+        assert_eq!(bili.silent(102, &[]).get("youtube:UCb"), Some(&102));
+    }
+
+    #[test]
+    fn positive_index_updates_never_refresh_unanswered_or_stale_accounts() {
+        let _lock = isolate();
+        let mut index = WatchIndex::default();
+        index.follow(true, &watched(&[("youtube", "UCa"), ("youtube", "UCb")]));
+        index.publish_rows(100, vec![row("UCb")]);
+        let (wanted, generation) = index.shared.query();
+        index
+            .shared
+            .publish(800, &wanted, generation, vec![row("UCa")], false);
+        assert_eq!(index.observations(800), vec![row("UCa")]);
+        assert!(
+            index.silent(800, &index.observations(800)).is_empty(),
+            "an index update for UCa cannot renew UCb's old offline evidence"
+        );
+
+        let mut fresh = WatchIndex::default();
+        fresh.follow(true, &watched(&[("youtube", "UCa"), ("youtube", "UCb")]));
+        let (wanted, generation) = fresh.shared.query();
+        fresh
+            .shared
+            .publish(900, &wanted, generation, vec![row("UCa")], false);
+        assert_eq!(fresh.observations(900), vec![row("UCa")]);
+        assert!(
+            fresh.silent(900, &fresh.observations(900)).is_empty(),
+            "positive-only snapshot has no offline inventory for UCb"
+        );
     }
 }

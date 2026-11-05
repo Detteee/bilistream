@@ -9,7 +9,7 @@ mod payload;
 mod snapshot;
 
 pub(crate) use payload::{OnAirStream, PublicStream};
-pub(crate) use snapshot::query_streams;
+pub(crate) use snapshot::{query_stream_facts, query_streams};
 pub use snapshot::remap_after_areas_change;
 pub(super) use snapshot::{current_public_streams, start_streams_watch};
 

@@ -3,7 +3,9 @@
 //! This module never grants, queues or forwards an individual send.
 
 use crate::config::Config;
-use crate::danmaku_bot::{account, events, policy, sync as account_sync, PROTOCOL_VERSION};
+use crate::danmaku_bot::{
+    account, events, notices::state as notices, policy, sync as account_sync, PROTOCOL_VERSION,
+};
 use crate::notify::{bilibili::sync as conversation_sync, openid_sync, stickers::bilibili as emotes};
 use crate::storage::Store;
 use futures_util::{stream, StreamExt};
@@ -13,9 +15,9 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-// 64 KiB account + 256 KiB memory + 512 KiB meanings, with room for the
-// bounded outcomes and envelope. No image bytes cross this channel.
-pub(crate) const MAX_WIRE_BYTES: usize = 1024 * 1024;
+// Account/policy + watch marks + 256 KiB memory + 512 KiB meanings, with room
+// for bounded outcomes and envelope. No image bytes cross this channel.
+pub(crate) const MAX_WIRE_BYTES: usize = 1280 * 1024;
 const PERIOD: Duration = Duration::from_secs(5);
 const PEER_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -24,7 +26,7 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) struct Head {
     version: u8,
     boot: String,
-    revisions: [Option<u64>; 4],
+    revisions: [Option<u64>; 5],
     outcomes: u64,
 }
 
@@ -69,6 +71,7 @@ pub(crate) fn head(store: &Store) -> io::Result<Head> {
             store.revision(policy::RECORD)?,
             conversation_sync::revision(store)?,
             store.revision(emotes::RECORD)?,
+            store.revision(notices::RECORD)?,
         ],
         outcomes: events::outcome_revision(),
     })
@@ -77,7 +80,9 @@ pub(crate) fn head(store: &Store) -> io::Result<Head> {
 pub(crate) fn export(store: &Store, request: Pull) -> io::Result<Copy> {
     let before = head(store)?;
     let known = request.known.filter(|h| h.version == before.version && h.boot == before.boot);
-    let account_changed = known.as_ref().is_none_or(|h| h.revisions[..2] != before.revisions[..2]);
+    let account_changed = known.as_ref().is_none_or(|h| {
+        h.revisions[..2] != before.revisions[..2] || h.revisions[4] != before.revisions[4]
+    });
     let conversation_changed = known.as_ref().is_none_or(|h| h.revisions[2] != before.revisions[2]);
     let emotes_changed = known.as_ref().is_none_or(|h| h.revisions[3] != before.revisions[3]);
     let outcomes_changed = known.as_ref().is_none_or(|h| h.outcomes != before.outcomes);
@@ -358,6 +363,53 @@ mod tests {
         assert!(body["emotes"].get("permissions").is_none());
         assert!(body["emotes"].get("images").is_none());
         assert!(export(&temp.1, Pull { known: Some(copy.head) }).unwrap().emotes.is_none());
+    }
+
+    #[test]
+    fn watched_episode_checkpoint_is_an_active_owned_delta_with_versioned_shape() {
+        let temp = TestStore::new("bili-watch-sync-delta");
+        let initial = head(&temp.1).unwrap();
+        temp.1
+            .write(
+                notices::RECORD,
+                serde_json::json!({
+                    "schema":1, "stamp":{"sequence":3,"writer":"active"},
+                    "room_id":42,"marks":[]
+                }),
+            )
+            .unwrap();
+        let copy = export(
+            &temp.1,
+            Pull {
+                known: Some(initial),
+            },
+        )
+        .unwrap();
+        let checkpoint = copy.account.as_ref().unwrap().notices.as_ref().unwrap();
+        assert_eq!(checkpoint.room_id, 42);
+        assert_eq!(checkpoint.stamp.sequence, 3);
+        assert_eq!(copy.head.version, PROTOCOL_VERSION);
+        assert_eq!(copy.head.revisions.len(), 5);
+        assert!(copy.conversation.is_none());
+        assert!(copy.emotes.is_none());
+        assert!(
+            export(
+                &temp.1,
+                Pull {
+                    known: Some(copy.head)
+                }
+            )
+            .unwrap()
+            .account
+            .is_none()
+        );
+        assert!(
+            serde_json::from_value::<Head>(serde_json::json!({
+                "version":1,"boot":"old","revisions":[null,null,null,null],"outcomes":0
+            }))
+            .is_err(),
+            "wire v1 is never parsed as the new five-domain head"
+        );
     }
 
     #[test]

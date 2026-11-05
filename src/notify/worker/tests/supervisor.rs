@@ -1245,6 +1245,7 @@ async fn watched_channel_without_relay_reports_live_from_the_index() {
     worker.apply_digest(&single_node(), false, now);
     // Nothing is relayed here, so the status card is empty: only the index
     // poll knows that the watched channel is live.
+    worker.channel_live(now, &[]);
     worker.watch_index.publish_rows(
         now,
         vec![crate::notify::live::LiveObservation {
@@ -1299,6 +1300,7 @@ async fn group_watch_without_private_watch_reports_live_from_the_index() {
     let mut worker = ready_worker(&store, "solo").await;
     let now = now_secs();
     worker.apply_digest(&single_node(), false, now);
+    worker.channel_live(now, &[]);
     worker.watch_index.publish_rows(
         now,
         vec![crate::notify::live::LiveObservation {

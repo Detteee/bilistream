@@ -289,7 +289,7 @@ async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains()
     .unwrap();
     assert_eq!(response.status, 200);
     let head: Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(head["version"], 1);
+    assert_eq!(head["version"], crate::danmaku_bot::PROTOCOL_VERSION);
     assert_eq!(
         head["revisions"][1],
         a.store.revision(crate::danmaku_bot::policy::RECORD).unwrap().unwrap()

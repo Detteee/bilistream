@@ -1,5 +1,5 @@
-//! Small account/policy copies exchanged only on authenticated member routes.
-use super::{account, policy};
+//! Active-owned account, policy and notice copies on authenticated member routes.
+use super::{PROTOCOL_VERSION, account, notices::state as notices, policy};
 use crate::{config::Config, storage::Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,7 +7,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-pub(crate) const MAX_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_BYTES: usize = 64 * 1024 + notices::MAX_BYTES + 8192;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +33,7 @@ pub(crate) struct Copy {
     pub version: u8,
     pub account: Option<account::Record>,
     pub policy: Option<policy::Record>,
+    pub notices: Option<notices::Record>,
 }
 impl std::fmt::Debug for Copy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -40,6 +41,7 @@ impl std::fmt::Debug for Copy {
             .field("version", &self.version)
             .field("account", &self.account.as_ref().map(|r| &r.stamp))
             .field("policy", &self.policy.as_ref().map(|r| &r.stamp))
+            .field("notices", &self.notices.as_ref().map(|r| &r.stamp))
             .finish()
     }
 }
@@ -120,9 +122,9 @@ pub(crate) fn mark_pending() {
 }
 
 pub(crate) fn export(store: &Store) -> io::Result<Copy> {
-    let docs = store.read_many(&[account::RECORD, policy::RECORD])?;
+    let docs = store.read_many(&[account::RECORD, policy::RECORD, notices::RECORD])?;
     Ok(Copy {
-        version: 1,
+        version: PROTOCOL_VERSION,
         account: docs
             .get(account::RECORD)
             .filter(|doc| !doc.value.is_null())
@@ -135,6 +137,7 @@ pub(crate) fn export(store: &Store) -> io::Result<Copy> {
             .cloned()
             .map(|d| policy::parse(Some(d)).map(|r| r.0))
             .transpose()?,
+        notices: notices::parse(docs.get(notices::RECORD).cloned())?,
     })
 }
 
@@ -144,7 +147,7 @@ pub(crate) fn accept(
     from: &str,
     membership_revision: Option<u64>,
 ) -> io::Result<bool> {
-    if incoming.version != 1
+    if incoming.version != PROTOCOL_VERSION
         || serde_json::to_vec(&incoming).map_err(|_| invalid())?.len() > MAX_BYTES
     {
         return Err(invalid());
@@ -155,6 +158,9 @@ pub(crate) fn accept(
     if let Some(record) = &incoming.policy {
         record.policy.validate()?;
     }
+    if let Some(record) = &incoming.notices {
+        record.validate()?;
+    }
     let membership =
         crate::notify::openid_sync::MemberGuard::capture(store, from, membership_revision)?;
     for stamp in incoming
@@ -163,6 +169,7 @@ pub(crate) fn accept(
         .map(|r| &r.stamp)
         .into_iter()
         .chain(incoming.policy.as_ref().map(|r| &r.stamp))
+        .chain(incoming.notices.as_ref().map(|r| &r.stamp))
     {
         if stamp.sequence == 0 || stamp.writer.is_empty() || stamp.writer.len() > 128 {
             return Err(invalid());
@@ -227,6 +234,16 @@ pub(crate) fn accept(
                 changed = true;
             }
         }
+        if let Some(incoming) = incoming.notices {
+            let held = notices::parse(tx.read(notices::RECORD)?)?;
+            if held.as_ref().is_none_or(|held| incoming.stamp > held.stamp) {
+                tx.write(
+                    notices::RECORD,
+                    serde_json::to_value(incoming).map_err(|_| invalid())?,
+                )?;
+                changed = true;
+            }
+        }
         Ok(changed)
     })
 }
@@ -240,5 +257,6 @@ pub(crate) fn forget_tx(tx: &mut crate::storage::Transaction<'_>) -> io::Result<
             tx.write(name, serde_json::Value::Null)?;
         }
     }
+    notices::forget_tx(tx)?;
     Ok(())
 }

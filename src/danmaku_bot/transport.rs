@@ -11,7 +11,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -334,23 +337,82 @@ async fn attempt(
     guard: &Guard,
     pace: &Pace,
     native: bool,
+    attempted: &AtomicBool,
 ) -> Result<Value, DanmakuError> {
     paced_attempt(pace, deadline, guard, || async {
-        let cfg = crate::config::load_config().await.map_err(|_| retired())?;
-        if !snapshot.is_current(&cfg) || !guard() {
+        if !attempt_account_current(snapshot).await || !guard() {
             return Err(retired());
         }
         let room = i32::try_from(snapshot.room_id).map_err(|_| retired())?;
-        if native { bilibili::send_emoticon_once(&snapshot.credentials, room, text).await }
-        else { bilibili::send_danmaku_once(&snapshot.credentials, room, text).await }
+        attempted.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Ok(request) = TEST_REQUEST.try_with(Clone::clone) {
+            let client = bilibili::danmaku_http_client()?;
+            return if native {
+                bilibili::send_emoticon_at(&client, &request.url, &snapshot.credentials, room, text)
+                    .await
+            } else {
+                bilibili::send_danmaku_at(&client, &request.url, &snapshot.credentials, room, text)
+                    .await
+            };
+        }
+        if native {
+            bilibili::send_emoticon_once(&snapshot.credentials, room, text).await
+        } else {
+            bilibili::send_danmaku_once(&snapshot.credentials, room, text).await
+        }
     })
     .await
+}
+
+async fn attempt_account_current(snapshot: &AccountSnapshot) -> bool {
+    #[cfg(test)]
+    if let Ok(request) = TEST_REQUEST.try_with(Clone::clone) {
+        return snapshot.is_current_in(&request.store, &request.cfg);
+    }
+    crate::config::load_config()
+        .await
+        .is_ok_and(|cfg| snapshot.is_current(&cfg))
+}
+
+// Request-local fixtures exercise the real dispatch/retry path without global
+// Store or endpoint mutations leaking into parallel tests.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestRequest {
+    pub(crate) store: Arc<crate::storage::Store>,
+    pub(crate) cfg: Config,
+    pub(crate) url: String,
+}
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_REQUEST: TestRequest;
+}
+
+fn mechanical_config_current(cfg: &Config) -> bool {
+    #[cfg(test)]
+    if let Ok(request) = TEST_REQUEST.try_with(Clone::clone) {
+        let expected = serde_json::to_value(cfg).ok();
+        return expected.is_some()
+            && expected == serde_json::to_value(&request.cfg).ok()
+            && request
+                .store
+                .read("config.json")
+                .ok()
+                .flatten()
+                .map(|doc| doc.value)
+                == expected;
+    }
+    crate::config::config_is_current(cfg)
 }
 
 type AcceptedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct AiOptions {
-    pub native: Option<(crate::notify::stickers::bilibili::Native, Arc<crate::storage::Store>)>,
+    pub native: Option<(
+        crate::notify::stickers::bilibili::Native,
+        Arc<crate::storage::Store>,
+    )>,
     pub accepted: Option<AcceptedCallback>,
 }
 
@@ -360,11 +422,28 @@ struct WireFragment {
     guard: Guard,
 }
 
-fn fragments(snapshot: &AccountSnapshot, text: &str, options: &AiOptions, guard: &Guard) -> Vec<WireFragment> {
-    let mut parts = if snapshot.dedicated || snapshot.generation > 0 { text::render(text, length(snapshot).units) }
-        else { vec![text.to_owned()] };
-    if options.native.is_some() { parts.truncate(text::MAX_FRAGMENTS - 1); }
-    let mut result: Vec<_> = parts.into_iter().map(|text| WireFragment { text, native: false, guard: Arc::clone(guard) }).collect();
+fn fragments(
+    snapshot: &AccountSnapshot,
+    text: &str,
+    options: &AiOptions,
+    guard: &Guard,
+) -> Vec<WireFragment> {
+    let mut parts = if snapshot.dedicated || snapshot.generation > 0 {
+        text::render(text, length(snapshot).units)
+    } else {
+        vec![text.to_owned()]
+    };
+    if options.native.is_some() {
+        parts.truncate(text::MAX_FRAGMENTS - 1);
+    }
+    let mut result: Vec<_> = parts
+        .into_iter()
+        .map(|text| WireFragment {
+            text,
+            native: false,
+            guard: Arc::clone(guard),
+        })
+        .collect();
     if let Some((native, store)) = &options.native {
         let native = native.clone();
         let store = Arc::clone(store);
@@ -372,7 +451,11 @@ fn fragments(snapshot: &AccountSnapshot, text: &str, options: &AiOptions, guard:
         let current = Arc::clone(guard);
         let text = native.unique.clone();
         let guard: Guard = Arc::new(move || current() && native.is_current(&store, &account));
-        result.push(WireFragment { text, native: true, guard });
+        result.push(WireFragment {
+            text,
+            native: true,
+            guard,
+        });
     }
     result
 }
@@ -391,12 +474,34 @@ async fn send(
         note(&snapshot, origin, &report);
         return (report, None, Some("弹幕内容过长".into()));
     }
+    let fragments = fragments(&snapshot, text, &options, &guard);
+    send_prepared(
+        snapshot,
+        fragments,
+        deadline,
+        guard,
+        origin,
+        options.accepted,
+        &AtomicBool::new(false),
+    )
+    .await
+}
+
+async fn send_prepared(
+    snapshot: AccountSnapshot,
+    fragments: Vec<WireFragment>,
+    deadline: Instant,
+    guard: Guard,
+    origin: Origin,
+    accepted: Option<AcceptedCallback>,
+    attempted: &AtomicBool,
+) -> (SendReport, Option<Value>, Option<DanmakuError>) {
+    let mut report = SendReport::default();
     let Ok(_admission) = ADMISSION.try_acquire() else {
         report.failure = Some(DeliveryState::Busy);
         note(&snapshot, origin, &report);
         return (report, None, Some("弹幕发送忙，请稍后再试".into()));
     };
-    let fragments = fragments(&snapshot, text, &options, &guard);
     if fragments.is_empty() {
         report.failure = Some(DeliveryState::Rejected);
         note(&snapshot, origin, &report);
@@ -412,7 +517,17 @@ async fn send(
         }
         let key = events::begin(snapshot.room_id, snapshot.uid, &fragment.text);
         let result = bilibili::send_with_one_retry(
-            || attempt(&snapshot, &fragment.text, deadline, &fragment.guard, &pace, fragment.native),
+            || {
+                attempt(
+                    &snapshot,
+                    &fragment.text,
+                    deadline,
+                    &fragment.guard,
+                    &pace,
+                    fragment.native,
+                    attempted,
+                )
+            },
             bilibili::DANMAKU_RATE_LIMIT_BACKOFF,
         )
         .await;
@@ -422,7 +537,9 @@ async fn send(
                 // Register the exact source before an already received room
                 // echo can be released by finish(). No newest-flight guessing.
                 if guard() {
-                    if let (Some(id), Some(callback)) = (&id, &options.accepted) { callback(id); }
+                    if let (Some(id), Some(callback)) = (&id, &accepted) {
+                        callback(id);
+                    }
                 }
                 events::finish(
                     key,
@@ -478,7 +595,9 @@ pub(crate) async fn send_ai(
             failure: Some(DeliveryState::Retired),
         };
     }
-    send(snapshot, text, deadline, guard, Origin::Ai, options).await.0
+    send(snapshot, text, deadline, guard, Origin::Ai, options)
+        .await
+        .0
 }
 
 pub(crate) async fn send_mechanical(cfg: &Config, text: &str) -> Result<Value, DanmakuError> {
@@ -501,6 +620,63 @@ pub(crate) async fn send_mechanical(cfg: &Config, text: &str) -> Result<Value, D
         return Err(error);
     }
     value.ok_or_else(|| "弹幕没有可发送的文字".into())
+}
+
+fn watch_fragment(
+    snapshot: &AccountSnapshot,
+    info: &crate::notify::event::LiveInfo,
+    guard: &Guard,
+) -> Option<WireFragment> {
+    let text = text::watch_notice(info, length(snapshot).units)?;
+    let width = text::units(&text);
+    let selected = snapshot.clone();
+    let current = Arc::clone(guard);
+    Some(WireFragment {
+        text,
+        native: false,
+        // A confirmed allowance may expire while pacing. Refuse an obsolete
+        // larger payload rather than splitting this single-notice contract.
+        guard: Arc::new(move || current() && width <= length(&selected).units),
+    })
+}
+
+/// Exactly one watched-channel notification. `attempted` distinguishes a
+/// refused/stale admission from a request whose outcome must not be replayed.
+pub(crate) async fn send_watch_notice(
+    cfg: &Config,
+    snapshot: AccountSnapshot,
+    info: &crate::notify::event::LiveInfo,
+    current: Guard,
+) -> (SendReport, bool) {
+    let captured = cfg.clone();
+    let guard: Guard = Arc::new(move || {
+        current()
+            && mechanical_config_current(&captured)
+            && crate::cluster::local_monitoring_allowed(&captured)
+    });
+    send_watch(snapshot, info, guard).await
+}
+
+async fn send_watch(
+    snapshot: AccountSnapshot,
+    info: &crate::notify::event::LiveInfo,
+    guard: Guard,
+) -> (SendReport, bool) {
+    let fragments = watch_fragment(&snapshot, info, &guard)
+        .into_iter()
+        .collect();
+    let attempted = AtomicBool::new(false);
+    let (report, _, _) = send_prepared(
+        snapshot,
+        fragments,
+        Instant::now() + SEND_DEADLINE,
+        guard,
+        Origin::Mechanical,
+        None,
+        &attempted,
+    )
+    .await;
+    (report, attempted.load(Ordering::Acquire))
 }
 
 pub(crate) fn conversation_wanted() -> bool {
@@ -565,28 +741,37 @@ mod tests {
     #[test]
     fn native_plus_text_reserves_one_of_three_fragments_and_standalone_is_valid() {
         let tmp = crate::notify::test_support::TestStore::new("bili-native-fragments");
-        let mut cfg = crate::test_support::config("native-fragments",1);
+        let mut cfg = crate::test_support::config("native-fragments", 1);
         cfg.cluster.enabled = false;
         cfg.bililive.room = 77;
-        cfg.bililive.credentials = crate::config::Credentials { sessdata:"s".into(),bili_jct:"c".into(),dede_user_id:"22".into(),..Default::default() };
-        let mut selected = account::snapshot_from(&tmp.1,&cfg).unwrap().unwrap();
+        cfg.bililive.credentials = crate::config::Credentials {
+            sessdata: "s".into(),
+            bili_jct: "c".into(),
+            dede_user_id: "22".into(),
+            ..Default::default()
+        };
+        let mut selected = account::snapshot_from(&tmp.1, &cfg).unwrap().unwrap();
         selected.dedicated = true;
-        let guard: Guard = Arc::new(||true);
-        let plain = fragments(&selected,&"中".repeat(60),&AiOptions::default(),&guard);
-        assert_eq!(plain.len(),3);
+        let guard: Guard = Arc::new(|| true);
+        let plain = fragments(&selected, &"中".repeat(60), &AiOptions::default(), &guard);
+        assert_eq!(plain.len(), 3);
         assert!(plain.iter().all(|part| !part.native));
         // The real candidate constructor is covered with catalog HTTP tests;
         // this fixture exercises only immutable accepted native wire identity.
-        let native = crate::notify::stickers::bilibili::Native::test_value("room_youtube_https_abcdef");
-        let options = AiOptions{ native:Some((native,tmp.1.clone())), accepted:None };
-        let mixed = fragments(&selected,&"中".repeat(60),&options,&guard);
-        assert_eq!(mixed.len(),3);
-        assert_eq!(mixed[2].text,"room_youtube_https_abcdef");
+        let native =
+            crate::notify::stickers::bilibili::Native::test_value("room_youtube_https_abcdef");
+        let options = AiOptions {
+            native: Some((native, tmp.1.clone())),
+            accepted: None,
+        };
+        let mixed = fragments(&selected, &"中".repeat(60), &options, &guard);
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[2].text, "room_youtube_https_abcdef");
         assert!(mixed[2].native);
         assert!(mixed[..2].iter().all(|part| !part.native));
-        assert!(!(mixed[2].guard)(),"unvalidated membership cannot send");
-        let standalone = fragments(&selected,"",&options,&guard);
-        assert_eq!(standalone.len(),1);
+        assert!(!(mixed[2].guard)(), "unvalidated membership cannot send");
+        let standalone = fragments(&selected, "", &options, &guard);
+        assert_eq!(standalone.len(), 1);
         assert!(standalone[0].native);
     }
     async fn mock_sender(
@@ -596,28 +781,41 @@ mod tests {
         Arc<Mutex<Vec<(Instant, String, String)>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+        mock_sender_bodies(codes.into_iter().map(|code| {
+            serde_json::json!({"code":code,"message":"","msg":"","data":{"mode_info":{"extra":"{\"id_str\":\"wire-id\"}"}}}).to_string()
+        }).collect()).await
+    }
+
+    async fn mock_sender_bodies(
+        bodies: Vec<String>,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<(Instant, String, String)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{extract::State, http::HeaderMap, routing::post, Router};
         type StateType = (
-            Arc<Mutex<VecDeque<i64>>>,
+            Arc<Mutex<VecDeque<String>>>,
             Arc<Mutex<Vec<(Instant, String, String)>>>,
         );
         async fn handle(
-            State((codes, seen)): State<StateType>,
+            State((bodies, seen)): State<StateType>,
             headers: HeaderMap,
             body: String,
-        ) -> Json<Value> {
+        ) -> String {
             seen.lock().unwrap().push((
                 Instant::now(),
                 headers["cookie"].to_str().unwrap().to_owned(),
                 body,
             ));
-            let code = codes.lock().unwrap().pop_front().unwrap_or(0);
-            Json(
-                serde_json::json!({"code":code,"message":"","msg":"","data":{"mode_info":{"extra":"{\"id_str\":\"wire-id\"}"}}}),
-            )
+            bodies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| "{\"code\":0}".into())
         }
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let state = (Arc::new(Mutex::new(VecDeque::from(codes))), seen.clone());
+        let state = (Arc::new(Mutex::new(VecDeque::from(bodies))), seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/send", listener.local_addr().unwrap());
         let app = Router::new().route("/send", post(handle)).with_state(state);
@@ -625,6 +823,169 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (url, seen, task)
+    }
+
+    fn watch_fixture() -> (
+        crate::notify::test_support::TestStore,
+        Config,
+        AccountSnapshot,
+        crate::notify::event::LiveInfo,
+    ) {
+        use std::sync::atomic::AtomicU64;
+        static NEXT_UID: AtomicU64 = AtomicU64::new(90_000);
+        let tmp = crate::notify::test_support::TestStore::new("bili-watch-send");
+        let mut cfg = crate::test_support::config("watch-send", 1);
+        cfg.cluster.enabled = false;
+        cfg.bililive.room = 77;
+        cfg.bililive.credentials = crate::config::Credentials {
+            sessdata: "watch-session".into(),
+            bili_jct: "watch-csrf".into(),
+            dede_user_id: NEXT_UID.fetch_add(1, Ordering::Relaxed).to_string(),
+            ..Default::default()
+        };
+        let snapshot = account::snapshot_from(&tmp.1, &cfg).unwrap().unwrap();
+        let info = crate::notify::event::LiveInfo {
+            platforms: vec!["YouTube".into()],
+            name: "A".into(),
+            title: Some("YouTube Twitch https://example.invalid/a APEX 新赛季".into()),
+            ..Default::default()
+        };
+        (tmp, cfg, snapshot, info)
+    }
+
+    #[tokio::test]
+    async fn watch_dispatch_posts_one_normalized_truncated_text_with_captured_credentials() {
+        crate::install_crypto_provider();
+        let (url, seen, server) = mock_sender(vec![0]).await;
+        let (tmp, cfg, snapshot, info) = watch_fixture();
+        let request = TestRequest {
+            store: tmp.1.clone(),
+            cfg,
+            url,
+        };
+        let (report, attempted) = TEST_REQUEST
+            .scope(request, send_watch(snapshot, &info, Arc::new(|| true)))
+            .await;
+        assert!(attempted);
+        assert_eq!(report.failure, None);
+        assert_eq!(report.accepted.len(), 1);
+        assert_eq!(report.accepted[0].text, "YT A 开播：YT TW A…");
+        assert_eq!(report.accepted[0].message_id.as_deref(), Some("wire-id"));
+        let rows = seen.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.contains("SESSDATA=watch-session"));
+        let form: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(&rows[0].2).unwrap();
+        assert_eq!(form["roomid"], "77");
+        assert_eq!(form["csrf"], "watch-csrf");
+        assert_eq!(form["msg"], "YT A 开播：YT TW A…");
+        assert!(!form.contains_key("dm_type"));
+        assert_eq!(text::units(&form["msg"]), 20);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn watch_rate_retries_once_and_retired_retry_still_records_first_admission() {
+        crate::install_crypto_provider();
+        for (codes, retire, failure, count) in [
+            (vec![10031, 0], false, None, 2),
+            (vec![10030, 10031], false, Some(DeliveryState::Rejected), 2),
+            (vec![10031, 0], true, Some(DeliveryState::Retired), 1),
+        ] {
+            let (url, seen, server) = mock_sender(codes).await;
+            let (tmp, cfg, snapshot, info) = watch_fixture();
+            let admitted = seen.clone();
+            let guard: Guard = Arc::new(move || !retire || admitted.lock().unwrap().is_empty());
+            let request = TestRequest {
+                store: tmp.1.clone(),
+                cfg,
+                url,
+            };
+            let (report, attempted) = TEST_REQUEST
+                .scope(request, send_watch(snapshot, &info, guard))
+                .await;
+            assert!(attempted);
+            assert_eq!(report.failure, failure);
+            assert_eq!(report.accepted.len(), usize::from(failure.is_none()));
+            let rows = seen.lock().unwrap();
+            assert_eq!(rows.len(), count);
+            if count == 2 {
+                assert!(rows[1].0.duration_since(rows[0].0) >= Duration::from_millis(1900));
+                assert_eq!(
+                    rows[0].2.split("&rnd=").next(),
+                    rows[1].2.split("&rnd=").next()
+                );
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_changes_during_pacing_retire_before_any_http_admission() {
+        crate::install_crypto_provider();
+        for change in ["list_or_role", "account", "allowance"] {
+            let (url, seen, server) = mock_sender(vec![0]).await;
+            let (tmp, cfg, snapshot, mut info) = watch_fixture();
+            let current = Arc::new(AtomicBool::new(true));
+            let capture = current.clone();
+            let guard: Guard = Arc::new(move || capture.load(Ordering::Acquire));
+            if change == "allowance" {
+                info.title = Some("标题".repeat(20));
+                *CAPABILITY.lock().unwrap() = Some(Capability {
+                    key: Key::of(&snapshot),
+                    value: LengthCapability {
+                        units: 80,
+                        confirmed: true,
+                    },
+                    at: Instant::now(),
+                });
+            }
+            *pace(snapshot.uid).lock().await = Instant::now() + Duration::from_millis(80);
+            let request = TestRequest {
+                store: tmp.1.clone(),
+                cfg,
+                url,
+            };
+            let sending = TEST_REQUEST.scope(request, send_watch(snapshot, &info, guard));
+            let retire = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                match change {
+                    "account" => {
+                        tmp.1.write("cookies.json", serde_json::json!({})).unwrap();
+                    }
+                    "allowance" => {
+                        *CAPABILITY.lock().unwrap() = None;
+                    }
+                    _ => current.store(false, Ordering::Release),
+                }
+            };
+            let ((report, attempted), ()) = tokio::join!(sending, retire);
+            assert!(!attempted, "{change}");
+            assert_eq!(report.failure, Some(DeliveryState::Retired), "{change}");
+            assert!(report.accepted.is_empty());
+            assert!(seen.lock().unwrap().is_empty(), "{change}");
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn watch_unknown_http_outcome_is_attempted_and_never_replayed() {
+        crate::install_crypto_provider();
+        let (url, seen, server) = mock_sender_bodies(vec!["{incomplete".into()]).await;
+        let (tmp, cfg, snapshot, info) = watch_fixture();
+        let request = TestRequest {
+            store: tmp.1.clone(),
+            cfg,
+            url,
+        };
+        let (report, attempted) = TEST_REQUEST
+            .scope(request, send_watch(snapshot, &info, Arc::new(|| true)))
+            .await;
+        assert!(attempted);
+        assert_eq!(report.failure, Some(DeliveryState::Unconfirmed));
+        assert!(report.accepted.is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        server.abort();
     }
 
     #[tokio::test]

@@ -120,7 +120,6 @@ impl Worker {
         wake: &'static Notify,
     ) {
         self.running = true;
-        self.watch_index.start();
         loop {
             let now = now_secs();
             if now.saturating_sub(self.loaded_at) >= CONFIG_RELOAD_SECS

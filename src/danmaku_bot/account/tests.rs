@@ -83,7 +83,7 @@ fn selected_identity_and_room_do_not_replace_broadcaster_and_clearing_is_cas() {
 
 #[test]
 fn validation_does_not_turn_network_business_or_identity_mismatch_into_invalid() {
-    use login::{parse_validation, Validation};
+    use login::{Validation, parse_validation};
     assert!(matches!(
         parse_validation(&serde_json::json!({"code":-101}), 222),
         Validation::Invalid
@@ -165,6 +165,8 @@ fn credential_refresh_retires_snapshot_but_preserves_binding_generation() {
 
 #[test]
 fn departing_member_clears_bot_without_touching_main_or_retaining_policy() {
+    use crate::danmaku_bot::notices::state as notices;
+
     let temp = TestStore::new("bili-account-departure");
     temp.1
         .write(RECORD, serde_json::to_value(record()).unwrap())
@@ -183,6 +185,13 @@ fn departing_member_clears_bot_without_touching_main_or_retaining_policy() {
         WriterGuard::capture(&temp.1, &cfg).unwrap(),
     )
     .unwrap();
+    let checkpoint = serde_json::json!({
+        "schema": 1,
+        "stamp": {"sequence": 8, "writer": "former-active"},
+        "room_id": 777,
+        "marks": [{"key": "stream.live:youtube:UCwatched", "notified_at": 20}]
+    });
+    temp.1.write(notices::RECORD, checkpoint.clone()).unwrap();
     let surviving = super::super::sync::export(&temp.1).unwrap();
     temp.1.transaction(super::super::sync::forget_tx).unwrap();
     assert!(load(&temp.1).unwrap().0.login.is_none());
@@ -190,6 +199,7 @@ fn departing_member_clears_bot_without_touching_main_or_retaining_policy() {
     let forgotten = super::super::sync::export(&temp.1).unwrap();
     assert!(forgotten.account.is_none());
     assert!(forgotten.policy.is_none());
+    assert!(forgotten.notices.is_none());
     // Simulate reconciliation after rejoining. The original authoritative
     // stamp must still win; local forgetting did not issue a new tombstone.
     temp.1
@@ -198,6 +208,10 @@ fn departing_member_clears_bot_without_touching_main_or_retaining_policy() {
     assert!(super::super::sync::accept(&temp.1, surviving, "bili-account-test", None).unwrap());
     assert_eq!(load(&temp.1).unwrap().0.identity.unwrap().uid, 222);
     assert!(super::super::policy::load(&temp.1).unwrap().0.enabled);
+    assert_eq!(
+        temp.1.read(notices::RECORD).unwrap().unwrap().value,
+        checkpoint
+    );
     assert_eq!(
         temp.1.read("cookies.json").unwrap().unwrap().value,
         serde_json::json!({"sentinel":true})

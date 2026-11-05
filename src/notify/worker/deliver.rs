@@ -247,6 +247,14 @@ impl Worker {
     }
 
     pub fn new(store: Arc<Store>, node_id: String) -> Self {
+        Self::with_watch_index(store, node_id, watch_index::WatchIndex::default())
+    }
+
+    pub(crate) fn with_watch_index(
+        store: Arc<Store>,
+        node_id: String,
+        watch_index: watch_index::WatchIndex,
+    ) -> Self {
         authority::mark_process_started();
         let mut persisted = store::load_state(&store);
         let (gateway_tx, gateway_rx) = mpsc::channel(GATEWAY_EVENTS);
@@ -321,7 +329,7 @@ impl Worker {
             gateway_fatal: None,
             held: Vec::new(),
             live_watch: LiveWatch::default(),
-            watch_index: watch_index::WatchIndex::default(),
+            watch_index,
             live_now: Vec::new(),
             watch_channels: Vec::new(),
             group_channels: Vec::new(),

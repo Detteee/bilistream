@@ -92,6 +92,7 @@ impl Relay {
             .route("/brave", get(brave_page))
             .route("/page", get(page))
             .route("/other-page", get(page))
+            .route("/channels/{id}/videos", get(history_page))
             .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -224,6 +225,17 @@ async fn brave_page(State((_, _, lookups)): State<MockState>, uri: axum::http::U
     }]}}))
     .into_response()
 }
+
+async fn history_page(State((_, _, lookups)): State<MockState>, uri: axum::http::Uri) -> Response {
+    lookups.lock().unwrap().push(uri.to_string());
+    axum::Json(json!([{
+        "title":"LTK 大会记录", "status":"past", "type":"stream",
+        "start_actual":"2026-11-04T10:00:00Z"
+    }]))
+    .into_response()
+}
+
+mod streams;
 
 fn search_at(base: &str) -> super::search::Search {
     super::search::Search::from_candidates(

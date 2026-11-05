@@ -113,6 +113,16 @@ async fn delayed_owner_change() {
             }),
         )
         .unwrap();
+    let notice_checkpoint = serde_json::json!({
+        "schema": 1,
+        "stamp": {"sequence": 9, "writer": "removed-predecessor"},
+        "room_id": 777,
+        "marks": [{"key": "stream.live:youtube:UCwatched", "notified_at": 20}]
+    });
+    remote
+        .1
+        .write(notices::RECORD, notice_checkpoint.clone())
+        .unwrap();
     let cfg = crate::config::load_config().await.unwrap();
     let at = crate::storage::now();
     {
@@ -199,6 +209,10 @@ async fn delayed_owner_change() {
         .0;
     assert_eq!(copy.stamp.writer, "removed-predecessor");
     assert_eq!(copy.policy.talk.value(), 37);
+    assert_eq!(
+        local.read(notices::RECORD).unwrap().unwrap().value,
+        notice_checkpoint
+    );
     assert_eq!(driver.cursors.len(), 1);
     server.abort();
 }
