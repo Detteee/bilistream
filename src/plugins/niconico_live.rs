@@ -76,12 +76,30 @@ struct PollState {
     /// Last attempt for these ids returned no listing.
     failed: HashSet<String>,
     answered_at: Option<Instant>,
+    /// Each successful listing keeps its own clock. A partial roster answer
+    /// cannot refresh negative evidence for an unasked or failed channel.
+    successful_at: HashMap<String, Instant>,
     answers: Answers,
     /// Warn once per failure streak, then debug.
     failing: bool,
 }
 
 impl PollState {
+    fn offline_at(&self, id: &str, now: Instant) -> Option<Instant> {
+        if self.failed.contains(id)
+            || !matches!(
+                self.answers.listings.get(id),
+                Some(ChannelLiveListing::Idle | ChannelLiveListing::Scheduled(_))
+            )
+        {
+            return None;
+        }
+        self.successful_at
+            .get(id)
+            .copied()
+            .filter(|at| now.saturating_duration_since(*at) < FRESH_FOR)
+    }
+
     /// Picks the due channels and marks them attempted. A loaded roster that
     /// differs from the recorded one is recorded now, even if nothing is due:
     /// the target's fresh listing (asked for the monitor while no list was
@@ -136,9 +154,13 @@ impl PollState {
         };
         let mut listings = self.answers.listings.clone();
         listings.retain(|id, _| keep.contains(id));
+        self.successful_at.retain(|id, _| keep.contains(id));
         for id in asked {
             if let Some(listing) = fetched.get(id) {
                 listings.insert(id.clone(), listing.clone());
+                self.successful_at.insert(id.clone(), now);
+            } else {
+                self.successful_at.remove(id);
             }
         }
         let woken = target
@@ -550,17 +572,13 @@ fn withhold_ended(answers: &Answers) -> Answers {
     answers
 }
 
-/// When the status-page roster last answered, if that answer is still fresh and
-/// really scanned a roster. `None` means nobody answered — no evidence either
-/// way, so a caller must not read it as "offline".
-pub(crate) fn roster_answered() -> Option<Instant> {
-    with_state(|state| {
-        let fresh = state.answered_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
-        match state.answered_at {
-            Some(at) if fresh && !state.answers.roster.is_empty() => Some(at),
-            _ => None,
-        }
-    })
+/// An actual non-live listing for this canonical channel. Use the raw listing:
+/// display filters and another channel's fresh response cannot prove it idle.
+pub(crate) fn offline_at(channel_id: &str) -> Option<Instant> {
+    #[cfg(test)]
+    return watch_test::with_lock(|| with_state(|state| state.offline_at(channel_id, Instant::now())));
+    #[cfg(not(test))]
+    with_state(|state| state.offline_at(channel_id, Instant::now()))
 }
 
 /// The list's items corrected by the listings, or as they are when no listing
@@ -778,6 +796,8 @@ pub(crate) fn publish_live(
         let channel_id = niconico_channel_id_of(channel_id);
         with_state(|state| {
             state.answered_at = Some(answered_at);
+            state.failed.remove(&channel_id);
+            state.successful_at.insert(channel_id.clone(), answered_at);
             state.answers.roster = vec![RosterChannel {
                 channel_id: channel_id.clone(),
                 youtube_id: youtube_id.to_string(),
@@ -802,8 +822,16 @@ pub(crate) fn publish_offline(answered_at: Instant, roster: &[(&str, &str)]) {
     watch_test::with_lock(|| {
         with_state(|state| {
             state.answered_at = Some(answered_at);
+            state.failed.clear();
+            state.successful_at = roster
+                .iter()
+                .map(|(channel_id, _)| (niconico_channel_id_of(channel_id), answered_at))
+                .collect();
             state.answers = Answers {
-                listings: HashMap::new(),
+                listings: roster
+                    .iter()
+                    .map(|(channel_id, _)| (niconico_channel_id_of(channel_id), ChannelLiveListing::Idle))
+                    .collect(),
                 roster: roster
                     .iter()
                     .map(|(channel_id, youtube_id)| RosterChannel {
@@ -1276,6 +1304,40 @@ mod tests {
             state.answers.listings.get("vspo"),
             Some(ChannelLiveListing::OnAir(_))
         ));
+    }
+
+    #[test]
+    fn offline_evidence_keeps_each_channel_clock_and_refuses_partial_failures() {
+        let at = Instant::now();
+        let mut state = PollState::default();
+        let requested = ["vspo".to_string(), "other".to_string()];
+        let retained = keep(&requested);
+        let idle = |id: &str| HashMap::from([(id.to_string(), ChannelLiveListing::Idle)]);
+        state.record(idle("other"), vec![vspo()], &requested, &retained, None, at);
+        assert_eq!(state.offline_at("vspo", at), None);
+        assert_eq!(state.offline_at("other", at), Some(at));
+
+        let vspo = ["vspo".to_string()];
+        let other = ["other".to_string()];
+        let later = at + Duration::from_secs(1);
+        state.record(idle("vspo"), Vec::new(), &vspo, &retained, None, later);
+        assert_eq!(state.offline_at("vspo", later), Some(later));
+        assert_eq!(state.offline_at("other", later), Some(at));
+        let stale = later + FRESH_FOR;
+        state.record(idle("other"), Vec::new(), &other, &retained, None, stale);
+        assert_eq!(state.offline_at("vspo", stale), None);
+        assert_eq!(state.offline_at("other", stale), Some(stale));
+
+        state.record(idle("vspo"), Vec::new(), &vspo, &retained, None, stale);
+        state.record(HashMap::new(), Vec::new(), &vspo, &retained, None, stale);
+        assert!(matches!(state.answers.listings.get("vspo"), Some(ChannelLiveListing::Idle)));
+        assert_eq!(state.offline_at("vspo", stale), None);
+        state.record(idle("vspo"), Vec::new(), &vspo, &retained, None, stale);
+        state.failed.insert("vspo".into());
+        assert_eq!(state.offline_at("vspo", stale), None);
+        state.record(idle("other"), Vec::new(), &other, &keep(&other), None, stale);
+        assert!(!state.successful_at.contains_key("vspo"));
+        assert_eq!(state.successful_at.len(), 1);
     }
 
     #[test]

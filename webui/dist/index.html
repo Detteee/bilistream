@@ -2438,6 +2438,61 @@
              of styles.css so the existing scoped rules stay untouched. -->
         <div class="notify-settings stack" id="notify-settings" data-state="loading">
 
+          <details class="panel notify-bili" id="notify-bili-panel">
+            <summary class="panel__head">
+              <h2 class="panel__title">B站直播间助手</h2>
+              <span class="panel__sub">专用账号收发弹幕，使用共用人格、模型和知识库。</span>
+            </summary>
+            <div class="panel__body stack">
+              <div class="notify-bili-heading">
+                <div><p id="notify-bili-room" class="settings-help-text">展开后读取主账号直播间</p><strong id="notify-bili-identity">未读取账号</strong></div>
+                <span class="cluster-badge" id="notify-bili-health">待读取</span>
+              </div>
+              <p id="notify-bili-effective" class="settings-help-text">专用账号负责通知、指令回复和聊天回复。</p>
+              <div class="notify-bili-actions">
+                <button id="notify-bili-bind" class="btn-secondary" type="button" data-bili-action disabled>扫码绑定 / 更换账号</button>
+                <button id="notify-bili-check" class="btn-ghost" type="button" data-bili-action disabled>检查账号</button>
+                <button id="notify-bili-unbind" class="btn-ghost btn-danger" type="button" data-bili-action disabled>解绑</button>
+                <button id="notify-bili-refresh" class="btn-ghost" type="button">刷新状态</button>
+              </div>
+              <section id="notify-bili-login" class="notify-bili-login" aria-label="机器人账号扫码绑定" hidden>
+                <img id="notify-bili-qr" width="224" height="224" alt="使用专用机器人账号扫码登录">
+                <div><p id="notify-bili-login-state" role="status"></p>
+                  <div class="notify-bili-actions"><button id="notify-bili-commit" class="btn-primary" type="button" data-bili-action disabled>使用此账号</button><button id="notify-bili-cancel" class="btn-ghost" type="button" data-bili-action>取消扫码</button></div>
+                </div>
+              </section>
+              <div class="notify-bili-status" aria-label="直播间助手状态">
+                <p id="notify-bili-nodes">等待节点状态</p><p id="notify-bili-sync"></p>
+                <p id="notify-bili-assistant">聊天回复状态待读取</p><p id="notify-bili-length">长度待确认</p><p>最近发送：<span id="notify-bili-delivery">尚无发送结果</span></p>
+              </div>
+              <section class="stack" aria-labelledby="notify-bili-chat-title">
+                <h3 id="notify-bili-chat-title" class="subsection-title">本直播间聊天</h3>
+                <label class="toggle-label"><span class="toggle-switch"><input id="notify-bili-enabled" type="checkbox"><span class="toggle-slider"></span></span><span>启用聊天回复</span></label>
+                <p class="settings-help-text">聊天由当前 QQ 助手节点运行。专用账号不可用时暂停聊天，主账号继续发送通知和指令回复。</p>
+                <div class="notify-bili-talk"><label for="notify-bili-talk">插话意愿</label><input id="notify-bili-talk" type="range" min="0" max="100" step="1" value="50"><input id="notify-bili-talk-value" type="number" min="0" max="100" step="1" value="50" aria-label="插话意愿数值"></div>
+                <div class="notify-bili-actions"><label><input id="notify-bili-episodic" type="checkbox" checked> 记住直播间里的事</label><label><input id="notify-bili-members" type="checkbox" checked> 记住观众备注</label></div>
+                <details><summary>模型调用上限</summary><div class="notify-bili-limits">
+                  <label><input id="notify-bili-task-limit-enabled" type="checkbox"> 限制每小时回复任务 <input id="notify-bili-task-limit" type="number" min="1" max="1200" value="60" aria-label="每小时回复任务上限"></label>
+                  <label><input id="notify-bili-judge-limit-enabled" type="checkbox" checked> 限制每小时接话判断 <input id="notify-bili-judge-limit" type="number" min="1" max="1200" value="60" aria-label="每小时接话判断上限"></label>
+                </div></details>
+                <details><summary>允许直播间使用的知识</summary><p class="settings-help-text">从共用知识库中选择。修改文件、人格和模型请使用下方群助手的共用编辑入口。</p><div id="notify-bili-sources" class="notify-bili-sources"></div></details>
+                <div class="notify-bili-actions"><button id="notify-bili-save" class="btn-primary" type="button" data-bili-action disabled>保存直播间设置</button><button id="notify-bili-reload" class="btn-ghost" type="button" data-bili-action>放弃草稿并重读</button><span id="notify-bili-draft" class="settings-help-text"></span></div>
+              </section>
+              <details id="notify-bili-memory-panel"><summary>本直播间的长期记忆</summary><div class="stack">
+                <p id="notify-bili-memory-summary" class="settings-help-text">展开后读取</p><ul id="notify-bili-memory-list" class="notify-bili-memory"></ul>
+                <div class="notify-bili-actions"><button id="notify-bili-memory-refresh" type="button" class="btn-secondary" data-bili-action>刷新记忆</button><button id="notify-bili-memory-clear" type="button" class="btn-ghost btn-danger" data-bili-action>清空本直播间记忆</button></div>
+              </div></details>
+              <details><summary>知识与输出预览</summary><div class="stack">
+                <label for="notify-bili-preview-input">预览问题或弹幕文字</label><textarea id="notify-bili-preview-input" rows="2" maxlength="2000" placeholder="例如：OreApo 是谁和谁？"></textarea>
+                <button id="notify-bili-preview" class="btn-secondary" type="button" data-bili-action>预览已保存的知识设置</button><pre id="notify-bili-preview-output" class="notify-bili-preview"></pre>
+                <p class="settings-help-text">预览不调用模型，也不会发送测试弹幕。每条输出按当前账号长度处理，YouTube / Twitch 显示为 YT / TW，链接不进入弹幕。</p>
+              </div></details>
+              <p id="notify-bili-message" class="settings-help-text" role="status" aria-live="polite"></p>
+              <p class="settings-help-text">账号凭据单独加密保存并同步到受信节点；恢复便携备份后需重新绑定机器人账号。</p>
+            </div>
+          </details>
+
+
           <!-- 渠道: credentials + send status. Was one of six .cluster-settings-panel
                cards; it is a top-level panel now, so disclosure is 1 layer deep. -->
           <section class="panel" aria-labelledby="notify-channel-title">
@@ -3178,6 +3233,7 @@
                     <button type="button" class="btn-ghost compact-btn" data-sticker-tab="review" aria-pressed="false">待审</button>
                     <button type="button" class="btn-ghost compact-btn" data-sticker-tab="market" aria-pressed="false">资源广场</button>
                     <button type="button" class="btn-ghost compact-btn" data-sticker-tab="rules" aria-pressed="false">使用规则</button>
+                    <button type="button" class="btn-ghost compact-btn" data-sticker-tab="bilibili" aria-pressed="false">B站房间表情</button>
                   </div>
                   <div id="notify-sticker-library" class="notify-sticker-panel">
                     <div class="notify-sticker-toolbar">
@@ -3294,6 +3350,37 @@
                     <p id="notify-sticker-rule-summary" class="settings-help-text"></p>
                     <div id="notify-sticker-rule-packs" class="notify-sticker-rule-list"></div>
                     <div class="notify-sticker-actions"><button id="notify-sticker-rule-save" type="button" class="btn-ghost compact-btn">保存使用规则</button><button id="notify-sticker-rule-reset" type="button" class="btn-ghost compact-btn">放弃改动</button><small id="notify-sticker-rule-dirty" class="settings-help-text" hidden>使用规则尚未保存</small></div>
+                  </div>
+                  <div id="notify-bili-emote-panel" class="notify-sticker-panel" hidden>
+                    <p class="settings-help-text">在当前直播间使用原生表情。每张图片的理解会保存并复用；可修改用途、视角和启用状态。</p>
+                    <div class="notify-sticker-toolbar">
+                      <strong id="notify-bili-emote-room">主账号直播间尚未确认</strong>
+                      <button id="notify-bili-emote-read" type="button" class="btn-secondary compact-btn">重新读取</button>
+                      <button id="notify-bili-emote-refresh" type="button" class="btn-ghost compact-btn">刷新房间表情</button>
+                      <button id="notify-bili-emote-recognize" type="button" class="btn-ghost compact-btn" disabled>理解未完成的表情</button>
+                    </div>
+                    <p id="notify-bili-emote-status" class="settings-help-text" role="status"></p>
+                    <p class="settings-help-text">打开或重新读取只查看保存结果。刷新目录向 B站确认表情和权限；「理解」会使用已配置的 Image View，可能产生调用费用。</p>
+                    <div class="notify-sticker-toolbar">
+                      <input id="notify-bili-emote-filter" type="search" placeholder="查找表情、表情包或用途" aria-label="查找房间表情">
+                      <span id="notify-bili-emote-count" class="settings-help-text"></span>
+                    </div>
+                    <div id="notify-bili-emote-grid" class="notify-sticker-review-grid"></div>
+                    <p id="notify-bili-emote-empty" class="settings-help-text"></p>
+                    <div class="notify-sticker-pagination"><button id="notify-bili-emote-prev" type="button" class="btn-ghost compact-btn" disabled>上一页</button><span id="notify-bili-emote-page">1 / 1</span><button id="notify-bili-emote-next" type="button" class="btn-ghost compact-btn" disabled>下一页</button></div>
+                    <div id="notify-bili-emote-editor" class="notify-sticker-meaning-editor" hidden>
+                      <h4>编辑房间表情的用途</h4>
+                      <div id="notify-bili-emote-context" class="notify-sticker-facts"></div>
+                      <div class="notify-sticker-review-fields">
+                        <label>在直播间怎么用<textarea id="notify-bili-emote-usage" rows="3" maxlength="160" placeholder="留空沿用自动理解；也可手动填写用途"></textarea></label>
+                        <label>视角<select id="notify-bili-emote-perspective"></select></label>
+                      </div>
+                      <label class="notify-sticker-check"><input id="notify-bili-emote-enabled" type="checkbox">允许机器人选择这张表情</label>
+                      <p class="settings-help-text">用途留空时沿用自动理解；尚未理解时可手动填写。图片更新后需重新确认，当前账号有发送权限才会参与回复。</p>
+                      <div class="notify-sticker-actions"><button id="notify-bili-emote-save" type="button" class="btn-primary compact-btn">保存用途与开关</button><button id="notify-bili-emote-reanalyze" type="button" class="btn-secondary compact-btn">重新理解这张</button><button id="notify-bili-emote-cancel" type="button" class="btn-ghost compact-btn">关闭编辑</button></div>
+                    </div>
+                    <p id="notify-bili-emote-error" class="settings-help-text is-invalid" role="alert" hidden></p>
+                    <p id="notify-bili-emote-result" class="settings-help-text" role="status"></p>
                   </div>
                   <p id="notify-sticker-error" class="settings-help-text is-invalid" role="alert" hidden></p>
                   <p id="notify-sticker-result" class="settings-help-text" role="status"></p>

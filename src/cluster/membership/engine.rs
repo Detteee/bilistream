@@ -1461,6 +1461,8 @@ fn write_tx<T: Serialize>(tx: &mut Transaction<'_>, name: &str, value: &T) -> io
     tx.write(name, value)?;
     if departed {
         crate::notify::store::forget_openid_tx(tx)?;
+        crate::danmaku_bot::sync::forget_tx(tx)?;
+        crate::notify::bilibili::sync::forget_tx(tx)?;
     }
     Ok(())
 }

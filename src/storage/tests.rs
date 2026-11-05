@@ -524,6 +524,39 @@ fn concurrent_updates_are_serialized_and_instance_is_exclusive() {
 }
 
 #[test]
+fn bili_domain_records_are_encrypted_and_survive_reopen() {
+    let dir = Directory::new();
+    let store = dir.open().unwrap();
+    let names = [
+        crate::danmaku_bot::account::RECORD,
+        crate::danmaku_bot::policy::RECORD,
+        crate::notify::llm::memory::bilibili::RECORD,
+        crate::notify::stickers::bilibili::RECORD,
+        crate::danmaku_bot::notices::state::RECORD,
+    ];
+    let value = json!({"marker":"synthetic-bili-private-meaning"});
+    for name in names {
+        store.write(name, value.clone()).unwrap();
+    }
+    let db = Connection::open(store.data_dir().join("bilistream.db")).unwrap();
+    for name in names {
+        let (encrypted, payload): (bool, Vec<u8>) = db.query_row(
+            "SELECT encrypted,payload FROM documents WHERE name=?1", [name],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(encrypted);
+        let marker = b"synthetic-bili-private-meaning";
+        assert!(!payload.windows(marker.len()).any(|bytes| bytes == marker));
+    }
+    drop(db);
+    drop(store);
+    let reopened = dir.open().unwrap();
+    for name in names {
+        assert_eq!(reopened.read(name).unwrap().unwrap().value, value);
+    }
+}
+
+#[test]
 fn portable_backup_restores_using_different_machine_key() {
     let first = Directory::new();
     let store = first.open().unwrap();

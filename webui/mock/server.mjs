@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { resolve, extname, sep } from 'node:path';
 import { historyRoute, HISTORY_MODES } from './history-fixtures.mjs';
 import { createNotifyState } from './notify-fixtures.mjs';
+import { createBiliState } from './bili-fixtures.mjs';
+import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const ok = data => ({ success: true, data });
@@ -51,6 +53,8 @@ export function createMockServer() {
   let favoriteMode = 'ok';
   let historyMode = 'populated';
   const notify = createNotifyState();
+  const bili = createBiliState();
+  const biliEmotes = createBiliEmoteFixture();
   const favorites = Array.from({ length: 160 }, (_, i) => ({ id: 'UC' + String(i).padStart(22, '0'), name: i === 0 ? '示例收藏频道 001' : i === 1 ? '示例收藏频道 002 / Example Channel 002 / サンプルチャンネル 002' : `示例收藏频道 ${String(i + 1).padStart(3, '0')}` }));
   const catalog = [{id:235,name:'其他单机',parent_name:'单机游戏'},{id:329,name:'无畏契约',parent_name:'网游'}, ...Array.from({ length: 300 }, (_, i) => ({ id: 1000 + i, name: i === 0 ? '开放世界探索与多人合作冒险 · Open World and Multiplayer Adventures' : `演示分区 ${i + 1}`, parent_name: `演示分类 ${Math.floor(i / 30) + 1}` }))];
   const config = {
@@ -212,6 +216,16 @@ export function createMockServer() {
       if (path === '/__test/history') {
         for (const event of events) event.write('event: history\ndata: changed\n\n');
         return send({ pushed: events.size });
+      }
+      if (path.startsWith('/api/notify/llm/stickers/bilibili') || path.startsWith('/mock/bili-emotes/')) {
+        let text='';for await(const chunk of req)text+=chunk;
+        const action=biliEmotes.route(req.method,path,JSON.parse(text||'{}'));
+        return action?send(action[1],action[0]):send({success:false},404);
+      }
+      if (path.startsWith('/api/danmaku-bot') || path.startsWith('/mock/bili-')) {
+        let text = ''; for await (const chunk of req) text += chunk;
+        const action = bili.route(req.method,path,JSON.parse(text || '{}'));
+        return action ? send(action[1],action[0]) : send({success:false},404);
       }
       if(path.startsWith('/api/notify/llm/stickers')) {
         const chunks=[];for await(const chunk of req)chunks.push(chunk);

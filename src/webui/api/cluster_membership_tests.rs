@@ -279,6 +279,78 @@ async fn signed(
 }
 
 #[tokio::test]
+async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains() {
+    let a = Node::new("bili-sync-a", Some("pw-a")).await;
+    let cookie = login(&a, "pw-a").await;
+    setup(&a, &cookie, true, "a", 10).await;
+    a.store
+        .write(
+            crate::danmaku_bot::policy::RECORD,
+            json!({
+                "stamp":{"sequence":1,"writer":"a"},
+                "policy":{"enabled":false,"talk":37}
+            }),
+        )
+        .unwrap();
+    let membership = manifest(&a);
+    let member = membership.members.iter().find(|m| m.node_id == "a").unwrap();
+    let response = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_HEAD,
+        membership.revision,
+        PeerScope::Ordinary,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let head: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(head["version"], crate::danmaku_bot::PROTOCOL_VERSION);
+    assert_eq!(
+        head["revisions"][1],
+        a.store.revision(crate::danmaku_bot::policy::RECORD).unwrap().unwrap()
+    );
+    let full = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_PULL,
+        membership.revision,
+        PeerScope::Ordinary,
+        serde_json::to_vec(&json!({"known":null})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(full.status, 200);
+    let full: Value = serde_json::from_slice(&full.body).unwrap();
+    assert_eq!(full["account"]["policy"]["policy"]["talk"], 37);
+    let unchanged = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_PULL,
+        membership.revision,
+        PeerScope::Ordinary,
+        serde_json::to_vec(&json!({"known":full["head"]})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.status, 200);
+    let unchanged: Value = serde_json::from_slice(&unchanged.body).unwrap();
+    assert!(unchanged["account"].is_null());
+    assert!(unchanged["conversation"].is_null());
+    assert!(unchanged["emotes"].is_null());
+    let (status, _) = browser(
+        &a,
+        &cookie,
+        "GET",
+        "/api/cluster/v1/danmaku-bot",
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "browser sessions cannot read credential copies");
+}
+
+#[tokio::test]
 async fn three_panels_enroll_and_offline_removal_revokes_every_peer_route() {
     let a = Node::new("a", Some("pw-a")).await;
     let b = Node::new("b", Some("pw-b")).await;

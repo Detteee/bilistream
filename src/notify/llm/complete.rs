@@ -64,7 +64,7 @@ impl Route {
     /// Where to post and what to say besides the body, or `None` when this
     /// relay cannot be used at all (bad URL, unusable key). A skipped relay is
     /// silent: the next one still gets its turn.
-    pub(super) fn wire(&self) -> Option<(String, HeaderMap)> {
+    pub(crate) fn wire(&self) -> Option<(String, HeaderMap)> {
         Some((self.endpoint()?, self.headers()?))
     }
 
@@ -155,7 +155,7 @@ pub enum Fail {
 
 impl Fail {
     /// Safe operator wording, without response bodies or provider identity.
-    pub(super) fn operator_reason(self) -> Cow<'static, str> {
+    pub(crate) fn operator_reason(self) -> Cow<'static, str> {
         match self {
             Self::Timeout => "生成超时".into(),
             Self::Connect => "上游传输失败".into(),
@@ -185,6 +185,7 @@ struct ToolState {
     web_spent: u8,
     kb_spent: u8,
     meme_spent: u8,
+    stream_spent: u8,
     asked_before: Vec<String>,
     // Exact links, independent of the clipped evidence shown to a fallback.
     seen_urls: Vec<String>,
@@ -194,7 +195,13 @@ struct ToolState {
 
 impl ToolState {
     fn can_offer(&self, tools: &TurnTools) -> bool {
-        tools.can_offer(self.spent, self.web_spent, self.kb_spent, self.meme_spent)
+        tools.can_offer(
+            self.spent,
+            self.web_spent,
+            self.kb_spent,
+            self.meme_spent,
+            self.stream_spent,
+        )
     }
 
     fn observe(&mut self, call: &search::Call, text: &str) {
@@ -260,6 +267,18 @@ pub async fn chat(
     messages: &[Message],
     tools: Option<&TurnTools>,
 ) -> Result<String, Fail> {
+    chat_guarded(http, routes, messages, tools, &|| true).await
+}
+
+/// Interactive turns recheck the original delivery/account generation at each
+/// awaited boundary. A retired result never starts another model or tool call.
+pub(crate) async fn chat_guarded(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+    tools: Option<&TurnTools>,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<String, Fail> {
     let mut last = Fail::NoRoute;
     let mut state = ToolState::default();
     let has_image = messages.iter().any(|message| message.image.is_some());
@@ -279,7 +298,7 @@ pub async fn chat(
                 messages,
                 true,
                 tools,
-                &mut state,
+                (&mut state, current),
             )
             .await
             {
@@ -301,7 +320,7 @@ pub async fn chat(
             messages,
             false,
             tools,
-            &mut state,
+            (&mut state, current),
         )
         .await
         {
@@ -363,7 +382,8 @@ pub(crate) async fn describe_with(
 /// The loop is bounded by [`TurnTools::max_steps`] (≤4) plus per-tool caps:
 /// web_search/read share `web_uses` (from `LlmSearch::uses`); each search
 /// failover hop counts 1 toward `web_uses` (single-point debit in this loop);
-/// read ≤1; kb_search uses `kb_uses`; meme_lookup ≤1. When the budget is gone
+/// read ≤1; kb_search uses `kb_uses`; meme_lookup ≤1; stream facts share ≤2.
+/// When the budget is gone
 /// the next call is made without tools, so the model has to answer from what
 /// it has.
 async fn talk(
@@ -373,11 +393,14 @@ async fn talk(
     messages: &[Message],
     image: bool,
     tools: Option<&TurnTools>,
-    state: &mut ToolState,
+    (state, current): (&mut ToolState, &(dyn Fn() -> bool + Sync)),
 ) -> Result<String, Fail> {
     let mut extra: Vec<Value> = Vec::new();
     let messages = state.with_observations(messages);
     loop {
+        if !current() {
+            return Err(Fail::NoRoute);
+        }
         let offer = tools.is_some_and(|tools| state.can_offer(tools));
         let schemas: &[Value] = tools.map(|t| t.schemas.as_slice()).unwrap_or(&[]);
         let round = Round {
@@ -387,7 +410,11 @@ async fn talk(
             tools: offer,
             schemas,
         };
-        match send(http, url, headers, route, &round).await? {
+        let reply = send(http, url, headers, route, &round).await;
+        if !current() {
+            return Err(Fail::NoRoute);
+        }
+        match reply? {
             Reply::Text(text) => return Ok(text),
             Reply::Tools(turn) => {
                 let Some(tools) = tools else {
@@ -399,6 +426,9 @@ async fn talk(
                 }
                 let mut asked = false;
                 for call in turn.calls {
+                    if !current() {
+                        return Err(Fail::NoRoute);
+                    }
                     if !state.can_offer(tools) {
                         route.protocol.push_tool(
                             &mut extra,
@@ -504,7 +534,38 @@ async fn talk(
                                 Some(meme) => tools::run_meme(meme, http, &call.arg).await,
                             }
                         }
+                        search::Tool::Live | search::Tool::History => {
+                            let history = call.tool == search::Tool::History;
+                            match tools.streams.as_ref() {
+                                None => tools::refuse_unknown(call.name()),
+                                Some(_)
+                                    if !tools
+                                        .schemas
+                                        .iter()
+                                        .any(|schema| schema["name"] == call.name()) =>
+                                {
+                                    tools::refuse_unknown(call.name())
+                                }
+                                Some(streams) if history && !streams.history_available() => {
+                                    tools::refuse_unknown(call.name())
+                                }
+                                Some(_) if state.stream_spent >= super::streams::MAX_USES => {
+                                    "直播与近期记录查询次数用完了，用已经查到的内容回答。".into()
+                                }
+                                Some(streams) => {
+                                    state.stream_spent += 1;
+                                    if history {
+                                        streams.history(http, &call.arg).await
+                                    } else {
+                                        streams.live(&call.arg).await
+                                    }
+                                }
+                            }
+                        }
                     };
+                    if !current() {
+                        return Err(Fail::NoRoute);
+                    }
                     state.observe(&call, &text);
                     route.protocol.push_tool(&mut extra, &call, &text, native);
                 }

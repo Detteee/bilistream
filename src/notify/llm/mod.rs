@@ -20,6 +20,7 @@ pub mod brief;
 pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod context;
+pub(crate) mod generation;
 pub(crate) mod decide;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
@@ -32,6 +33,7 @@ pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;
 pub(crate) mod search;
+pub(crate) mod streams;
 pub(crate) mod tools;
 pub(crate) mod visual;
 
@@ -732,7 +734,7 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
 /// it really is the same person every time, so it gets its own tag.
 fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, String)> {
     let speaker = match scope {
-        memory::Scope::Group(_) => "群友",
+        memory::Scope::Group(_) | memory::Scope::Bilibili(_) => "群友",
         memory::Scope::Direct => "对方",
     };
     history
@@ -757,159 +759,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     // One clock covers optional image preparation, context and all model/tool
     // hops. Keep QQ sending outside it: the worker already reserved its cap.
     let generation_started = tokio::time::Instant::now();
-    let generated = tokio::time::timeout_at(job.deadline, async {
-        let image = match job.group_image.as_ref() {
-            Some(group) => {
-                visual::prepare_group(&job.http, &job.plan, group, &job.store, job.deadline).await
-            }
-            None => {
-                visual::prepare(&job.http, &job.plan, job.image_url.as_deref(), job.deadline).await
-            }
-        };
-
-        // A group's transcript already holds the exchange, our side included;
-        // replaying the answered-turn ring on top of it would tell the model the
-        // same conversation twice, under two different names. A private chat has
-        // no room, so its ring is the conversation.
-        let history = match scope {
-            memory::Scope::Group(_) => Vec::new(),
-            memory::Scope::Direct => replay(
-                memory::lock(&job.memory).turns_for(
-                    &job.lease,
-                    job.now,
-                    memory::RingBudgets::from_config(&job.memory_cfg),
-                ),
-                scope,
-            ),
-        };
-        let asked = context::Asked::new(
-            &job.user_text,
-            job.quote.as_ref(),
-            &job.transcript,
-            job.brief.as_ref(),
-        );
-        let recalled = recall(&job, &asked);
-        // Only the speaker's own profile, and only in the group it belongs to: the
-        // lookup is keyed by the salted hash of the openid, so "somebody else's
-        // dossier" is not a mistake this call can make.
-        let member = match job.speaker.as_deref() {
-            Some(openid) if job.members => memory::profile(&job.store, scope, openid),
-            _ => None,
-        };
-        let local_id = match job.scope {
-            memory::Scope::Group(id) => Some(id),
-            _ => None,
-        };
-        let knowledge = {
-            let static_hits = if job.sources.enabled {
-                memory::lock(&job.memory).knowledge(&job.store, &asked.focus())
-            } else {
-                Vec::new()
-            };
-            job.sources
-                .reply(&job.store, &asked.knowledge_query(), local_id, static_hits)
-        };
-        // A known term anywhere in the member context can help interpret this turn.
-        let meme_hits = meme::match_window_with_sources(
-            &job.store,
-            &asked,
-            &job.transcript,
-            local_id,
-            &job.sources,
-        );
-        let meme_lines = meme::render_inject_lines(&meme_hits.hits);
-        let snapshot = snapshot().await;
-        // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
-        let aliases_body =
-            prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
-        let speaker = match (scope, job.speaker.as_deref()) {
-            (memory::Scope::Group(_), Some(openid)) => {
-                Some(room::Speaker::Member(room::member_label(Some(openid))))
-            }
-            _ => None,
-        };
-        let context = prompt::Context {
-            scene: prompt::Scene::of(scope),
-            snapshot: snapshot.as_deref(),
-            aliases: aliases_body.as_deref(),
-            pins: &job.pins,
-            recalled: &recalled,
-            member: member.as_deref(),
-            knowledge: &knowledge,
-            memes: &meme_lines,
-            room: prompt::RoomView::of(&job.transcript, speaker),
-            brief: job.brief.as_ref(),
-            stickers: &job.stickers.hints,
-            picture: image.image().map(|picture| picture.picture),
-            image_description: image.description(),
-            image_source: image.source.as_deref(),
-            image_meaning: image.meaning.as_deref(),
-            unasked: job.purpose == decide::Purpose::Interjection,
-            continuing: job.purpose == decide::Purpose::Conversation
-                && matches!(job.trigger, Trigger::Continue),
-            force_followup: job.force_followup,
-            search: job.search.is_some(),
-        };
-
-        let (mut messages, sections) =
-            prompt::assemble_with_sections(&card(&job.store), &history, &job.user_text, &context);
-        let injected = sections
-            .iter()
-            .find(|section| section.key == "memes")
-            .map_or(0, |section| section.items);
-        if meme::note_injected(&job.store, &meme_hits, injected, job.now).is_err() {
-            tracing::debug!("梗词表命中计数未保存");
-        }
-        if let Some(local_id) = local_id {
-            let manifest = context::Manifest::new(job.now, job.trigger.label(), sections);
-            tracing::debug!(
-                group_local_id = local_id,
-                trigger = manifest.trigger,
-                total = manifest.total,
-                sections = ?manifest
-                    .sections
-                    .iter()
-                    .map(|section| (section.key, section.chars, section.items))
-                    .collect::<Vec<_>>(),
-                "llm.context"
-            );
-            context::record(local_id, manifest);
-        }
-        // Quotes and blank-turn metadata join only the final request message.
-        // Reference rules, lookup and history still use what the member typed.
-        if let Some(turn) = messages.last_mut() {
-            if let Some(quote) = job.quote.as_ref() {
-                turn.content = prompt::quoted_turn(quote, &job.user_text);
-            } else if job.user_text.trim().is_empty() {
-                turn.content = prompt::empty_turn(context.scene, job.trigger).to_string();
-            }
-        }
-        // Whether the picture actually reached the turn, not merely whether one was
-        // planned: a failed download contributes no pixels.
-        let picture_seen = image.seen();
-        if let (Some(image), Some(turn)) = (image.into_image(), messages.last_mut()) {
-            turn.image = Some(image);
-        }
-
-        let mut turn_tools =
-            tools::TurnTools::for_turn(job.search.clone(), &job.tools_cfg, &job.store, local_id);
-        if let Some(turn) = &mut turn_tools {
-            if let Some(kb) = &mut turn.kb {
-                kb.sources = job.sources.clone();
-            }
-            if let Some(meme) = &mut turn.meme {
-                meme.sources = job.sources.clone();
-            }
-        }
-        if !job.is_current() {
-            return Err(complete::Fail::NoRoute);
-        }
-        complete::chat(&job.http, &job.plan.reply, &messages, turn_tools.as_ref())
-            .await
-            .map(|text| (text, picture_seen))
-    })
-    .await
-    .unwrap_or(Err(complete::Fail::Timeout));
+    let generated = generation::run(&generation::Request::from(&job), || job.is_current()).await;
     // Includes model failures: a retired binding must not receive FAILED_LINE.
     if !job.is_current() {
         return None;
@@ -1015,6 +865,7 @@ fn log_generation_failure(
     let scene = match scope {
         memory::Scope::Group(_) => "群助手",
         memory::Scope::Direct => "私聊助手",
+        memory::Scope::Bilibili(_) => "直播间助手",
     };
     let trigger = match (scope, trigger) {
         (memory::Scope::Direct, _) => "私聊消息",
@@ -1112,6 +963,7 @@ fn reply_for(job: &Job, index: usize) -> Option<outbound::Reply> {
     let chat = match job.scope {
         memory::Scope::Direct => outbound::Chat::C2c,
         memory::Scope::Group(_) => outbound::Chat::Group,
+        memory::Scope::Bilibili(_) => return None,
     };
     let mut gate = job
         .gate
@@ -1125,6 +977,7 @@ fn reply_for(job: &Job, index: usize) -> Option<outbound::Reply> {
 async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send::Outcome {
     const LIMIT: usize = format::CHUNK_CHARS;
     match (job.scope, reply) {
+        (memory::Scope::Bilibili(_), _) => group_send::Outcome::refused(None, 0),
         (_, outbound::Reply::Active) => {
             group_send::reply_active(&job.sender, &job.openid, LIMIT, text).await
         }
@@ -1197,11 +1050,14 @@ impl Job {
 /// The query is the message plus the tail of the room transcript: 「那你还记得
 /// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
 /// A broken sealed record costs the episodes, not the reply.
-fn recall(job: &Job, asked: &context::Asked) -> Vec<String> {
+fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> {
     if !job.episodic {
         return Vec::new();
     }
-    match memory::load_episodes(&job.store) {
+    if let memory::Scope::Bilibili(room) = job.scope {
+        return memory::bilibili::recall(job.store, room, &asked.focus(), &asked.window, job.now, job.memory_cfg);
+    }
+    match memory::load_episodes(job.store) {
         // The scope goes in, not a pre-filtered slice: making the boundary a
         // parameter of `recall` is what stops a future caller from injecting
         // another group's history by forgetting to filter.
@@ -1211,7 +1067,7 @@ fn recall(job: &Job, asked: &context::Asked) -> Vec<String> {
             &asked.focus(),
             &asked.window,
             job.now,
-            &job.memory_cfg,
+            job.memory_cfg,
         ),
         Err(_) => {
             tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
@@ -1228,7 +1084,7 @@ fn recall(job: &Job, asked: &context::Asked) -> Vec<String> {
 /// failure is `None` rather than an error: a reply without the snapshot is
 /// still a reply.
 async fn snapshot() -> Option<String> {
-    let query = crate::webui::public::streams::query_streams().await.ok()?;
+    let query = crate::webui::public::streams::query_stream_facts().await.ok()?;
     // 群里的叫法（面板「频道」里的别名）。没有它，模型只会念频道全称，
     // 群里说的是 kamito，它答的是「紡木こかげ」。
     let alias_text: std::collections::HashMap<String, String> =

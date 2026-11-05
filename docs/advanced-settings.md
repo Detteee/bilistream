@@ -81,6 +81,12 @@ RSS/WebSub discover video IDs; neither proves that a stream is playable. The Dat
 
 In a cluster with a usable shared index, the **YouTube index node** handles discovery. Set its keys, RSS and callback there. The **active restream node** may be a different machine. These names describe separate responsibilities.
 
+## Assistant stream queries and opening notices
+
+The QQ and Bilibili room assistants can look up live status, upcoming streams, titles and premiere markers from **直播与预告** when they need more context. With a Holodex API key, they can also request recent records using names or aliases saved in channel management. Results depend on the configured roster, cached data and Holodex coverage; missing records do not establish that someone has not streamed recently.
+
+After configuring a danmaku account in **B站直播间助手**, the enabled QQ group watch list also supplies mechanical opening notices for the room. The active restream node sends one message per opening, uses YT/TW/NC labels and truncates the title to the account's danmaku allowance. It generates no AI caption and does not wait for QQ delivery. Notices work independently of the room-chat switch; account and node readiness appear in the assistant panel. Upgrade every potential active restream node to a version supporting this feature.
+
 ## Analytics history
 
 Open **统计** to review relay sessions, reconnects, quality and audience curves, cluster changes, and QQ delivery attempts. Select a session for its details or choose a node to narrow a cluster view. Bilibili totals are best effort; unavailable values appear as `--`.

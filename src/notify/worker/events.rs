@@ -1031,7 +1031,7 @@ impl Worker {
         if self.cfg.llm.stickers && super::super::bot_profile::resources_allowed(&self.store) {
             let local_id = match scope {
                 super::super::llm::memory::Scope::Group(id) => Some(id),
-                super::super::llm::memory::Scope::Direct => None,
+                super::super::llm::memory::Scope::Direct | super::super::llm::memory::Scope::Bilibili(_) => None,
             };
             super::super::stickers::catalog_for(&self.store, local_id, query)
         } else {
@@ -1506,12 +1506,7 @@ impl Worker {
         if let Some(roll) = self.sample_roll {
             return roll;
         }
-        let mut bytes = [0u8; 4];
-        if getrandom::fill(&mut bytes).is_err() {
-            return 1.0;
-        }
-        // The high 24 bits fit exactly in f32; even the largest roll stays < 1.
-        (u32::from_le_bytes(bytes) >> 8) as f32 / 16_777_216.0
+        participation::draw_sample()
     }
 
     /// One line for why the automatic door stayed shut. Kept out of
@@ -1845,6 +1840,7 @@ impl Worker {
         let willingness = self.cfg.llm.talk.value();
         let candidate = content.to_string();
         let situation = super::super::llm::decide::Situation {
+            bilibili: false,
             now: snapshot.now,
             log: snapshot.log,
             ours: snapshot.ours,

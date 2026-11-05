@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 /// soon" and "this hour is spent" into one `false` is what made the production
 /// log claim an exhausted hour after a five-second gap.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Allowed {
+pub(crate) enum Allowed {
     Ok,
     TooSoon,
     Hourly,
@@ -19,12 +19,12 @@ pub(super) enum Allowed {
 /// Group replies check first and commit only after lease/owner/outbound admission;
 /// a task that later fails still counts. Query/private policies stay independent.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     sent: VecDeque<u64>,
 }
 
 impl Budget {
-    pub(super) fn control(&self, now: u64) -> Vec<u64> {
+    pub(crate) fn control(&self, now: u64) -> Vec<u64> {
         self.sent
             .iter()
             .copied()
@@ -34,18 +34,18 @@ impl Budget {
 
     /// Merge checkpoint debits at their original time, without double charging
     /// the same checkpoint when the sync queue retries it.
-    pub(super) fn restore_control(&mut self, times: &[u64], now: u64) {
+    pub(crate) fn restore_control(&mut self, times: &[u64], now: u64) {
         let mut held = self.control(now);
         crate::notify::bot_control::merge_hour(&mut held, times, now);
         self.sent = held.into();
     }
 
     /// Check without booking. Pair with commit only at actual admission.
-    pub(super) fn try_allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
+    pub(crate) fn try_allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
         self.try_allow_optional(now, min_secs, Some(per_hour))
     }
 
-    pub(super) fn try_allow_optional(
+    pub(crate) fn try_allow_optional(
         &mut self,
         now: u64,
         min_secs: u64,
@@ -66,7 +66,7 @@ impl Budget {
     }
 
     /// Book one admitted task/call. A later model or send failure does not refund it.
-    pub(super) fn commit(&mut self, now: u64) {
+    pub(crate) fn commit(&mut self, now: u64) {
         self.prune(now);
         self.sent.push_back(now);
         while self.sent.len() > crate::notify::bot_control::MAX_ROLLING {
@@ -76,7 +76,7 @@ impl Budget {
 
     /// Check and book in one step. Prefer for judge/query; reply tails use
     /// try+commit so lease/outbound failure leaves no false Hourly/TooSoon.
-    pub(super) fn allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
+    pub(crate) fn allow(&mut self, now: u64, min_secs: u64, per_hour: u32) -> Allowed {
         match self.try_allow(now, min_secs, per_hour) {
             Allowed::Ok => {
                 self.commit(now);
@@ -86,7 +86,7 @@ impl Budget {
         }
     }
 
-    pub(super) fn allow_optional(
+    pub(crate) fn allow_optional(
         &mut self,
         now: u64,
         min_secs: u64,
@@ -101,7 +101,7 @@ impl Budget {
         }
     }
 
-    pub(super) fn next_at(&self, now: u64, min_secs: u64, per_hour: Option<u32>) -> Option<u64> {
+    pub(crate) fn next_at(&self, now: u64, min_secs: u64, per_hour: Option<u32>) -> Option<u64> {
         let held: Vec<_> = self
             .sent
             .iter()
@@ -118,7 +118,7 @@ impl Budget {
 
     /// Undo a same-`now` booking if a later gate failed before spawn/send.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn rollback(&mut self, now: u64) {
+    pub(crate) fn rollback(&mut self, now: u64) {
         if self.sent.back().copied() == Some(now) {
             self.sent.pop_back();
         }
@@ -136,13 +136,13 @@ impl Budget {
 
     /// When the last reply was let through, for tests and diagnostics.
     #[cfg(test)]
-    pub(super) fn last_at(&self) -> Option<u64> {
+    pub(crate) fn last_at(&self) -> Option<u64> {
         self.sent.back().copied()
     }
 
     /// How many replies are inside the current rolling hour, for diagnostics.
     #[cfg(test)]
-    pub(super) fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.sent.len()
     }
 }

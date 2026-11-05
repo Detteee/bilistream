@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::Store;
 
+pub(crate) mod bilibili;
+
 /// The record the distilled episodes live in. Deliberately absent from
 /// [`crate::storage::NAMES`], which is what keeps it out of the exportable
 /// backups and out of the plaintext whitelist.
@@ -158,6 +160,7 @@ const BOT_IDS: usize = 16;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Scope {
     Group(u32),
+    Bilibili(u64),
     /// Only the private-chat branch of `run` constructs this, and that branch
     /// arrives after the group one. The variant is part of the contract the
     /// orchestrator is written against, so it stays rather than being added
@@ -271,6 +274,17 @@ impl Drop for Lease {
     }
 }
 
+/// Background image work consumes the same global model capacity without
+/// claiming a conversation's turn identity. Room rotation does not release a
+/// still-running image request; its owned lease does that exactly once.
+pub(crate) struct BackgroundLease(Arc<Mutex<Memory>>);
+impl Drop for BackgroundLease {
+    fn drop(&mut self) {
+        let mut memory = lock(&self.0);
+        memory.running = memory.running.saturating_sub(1);
+    }
+}
+
 /// The in-RAM half. Fields are private: every read and write goes through a
 /// method so the budgets cannot be bypassed.
 #[derive(Default)]
@@ -279,6 +293,8 @@ pub(crate) struct Memory {
     inflight: HashMap<Scope, u32>,
     running: u32,
     direct_epoch: u64,
+    bili_epoch: u64,
+    consolidation: Option<Arc<tokio::sync::Semaphore>>,
     channels: ChannelIndex,
     /// Digests of answered inputs and their original time, oldest first.
     asked: HashMap<Scope, Vec<crate::notify::bot_control::Asked>>,
@@ -312,8 +328,22 @@ impl Memory {
         Some(Lease {
             memory: Arc::clone(memory),
             scope,
-            direct_epoch: held.direct_epoch,
+            direct_epoch: if matches!(scope, Scope::Bilibili(_)) { held.bili_epoch } else { held.direct_epoch },
         })
+    }
+
+    pub(crate) fn begin_background(memory: &Arc<Mutex<Self>>) -> Option<BackgroundLease> {
+        let mut held = lock(memory);
+        if held.running >= GLOBAL_LIMIT { return None; }
+        held.running += 1;
+        Some(BackgroundLease(Arc::clone(memory)))
+    }
+
+    /// QQ and Bili obtain the same two consolidation slots from their shared
+    /// runtime Memory. Isolated installations/tests own separate coordinators.
+    pub(crate) fn begin_consolidation(memory: &Arc<Mutex<Self>>) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let semaphore = lock(memory).consolidation.get_or_insert_with(||Arc::new(tokio::sync::Semaphore::new(2))).clone();
+        semaphore.try_acquire_owned().ok()
     }
 
     /// Retire only this binding's private conversation. A delayed old Lease
@@ -333,7 +363,7 @@ impl Memory {
     /// reply/dedup facts to the new group occupying that number.
     pub(crate) fn retain_group_scopes(&mut self, unchanged: &std::collections::HashSet<u32>) {
         let keep = |scope: &Scope| match scope {
-            Scope::Direct => true,
+            Scope::Direct | Scope::Bilibili(_) => true,
             Scope::Group(id) => unchanged.contains(id),
         };
         self.short.retain(|scope, _| keep(scope));
@@ -341,8 +371,22 @@ impl Memory {
         self.said.retain(|scope, _| keep(scope));
     }
 
+    pub(crate) fn rotate_bilibili(&mut self) {
+        self.bili_epoch = self.bili_epoch.wrapping_add(1);
+        self.short.retain(|scope, _| !matches!(scope, Scope::Bilibili(_)));
+        self.asked.retain(|scope, _| !matches!(scope, Scope::Bilibili(_)));
+        self.said.retain(|scope, _| !matches!(scope, Scope::Bilibili(_)));
+        let retired: u32 = self.inflight.iter().filter(|(scope,_)|matches!(scope,Scope::Bilibili(_))).map(|(_,count)|*count).sum();
+        self.inflight.retain(|scope, _| !matches!(scope, Scope::Bilibili(_)));
+        self.running = self.running.saturating_sub(retired);
+    }
+
     fn lease_current(&self, lease: &Lease) -> bool {
-        lease.scope != Scope::Direct || lease.direct_epoch == self.direct_epoch
+        match lease.scope {
+            Scope::Direct => lease.direct_epoch == self.direct_epoch,
+            Scope::Bilibili(_) => lease.direct_epoch == self.bili_epoch,
+            Scope::Group(_) => true,
+        }
     }
 
     pub(crate) fn turns_for(
@@ -564,54 +608,11 @@ impl Memory {
         now: u64,
         policy: &crate::notify::config::LlmMemory,
     ) -> Vec<String> {
-        let question_terms = query_terms(question);
-        let context_terms = query_terms(context);
-        if question_terms.is_empty() && context_terms.is_empty() {
-            return Vec::new();
-        }
-        let mine = match scope {
-            Scope::Group(local_id) => Some(local_id),
-            Scope::Direct => None,
-        };
-        let mut best: HashMap<String, f32> = HashMap::new();
-        for episode in episodes {
-            // Someone else's group: never even scored, so a shared
-            // keyword cannot pull it in.
-            if mine != Some(episode.local_id) || expired(episode, now) {
-                continue;
-            }
-            let (label, summary, body) = episode_parts(&episode.text);
-            let label = label.to_lowercase();
-            let summary = summary.to_lowercase();
-            let body = body.to_lowercase();
-            let keywords = hits(&question_terms, &label, &summary, &body).max(hits(
-                &context_terms,
-                &label,
-                &summary,
-                &body,
-            ));
-            if keywords == 0 {
-                continue;
-            }
-            let line = episode_line(&episode.text);
-            if line.is_empty() {
-                continue;
-            }
-            let score = score(keywords, episode, now, policy.fresh_half_days);
-            let slot = best.entry(line).or_insert(0.0);
-            if score > *slot {
-                *slot = score;
-            }
-        }
-        let mut ranked: Vec<(f32, String)> = best
-            .into_iter()
-            .map(|(line, score)| (score, line))
-            .collect();
-        // Ties break on the text so two runs over the same record inject the
-        // same block in the same order (the tail must stay byte-stable).
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        ranked.truncate(RECALL_LIMIT);
-        ranked.into_iter().map(|(_, line)| line).collect()
+        let Scope::Group(local_id) = scope else { return Vec::new(); };
+        recall_rows(
+            episodes.iter().filter(|row| row.local_id == local_id).map(EpisodeView::from),
+            question, context, now, policy,
+        )
     }
 
     /// K: the operator's channel roster, matched by the longest alias in the
@@ -730,6 +731,71 @@ impl Memory {
     }
 }
 
+
+/// Storage-neutral values consumed by the shared scorer after audience selection.
+struct EpisodeView<'a> {
+    text: &'a str,
+    at: u64,
+    importance: u8,
+    expires_at: u64,
+}
+
+impl<'a> From<&'a Episode> for EpisodeView<'a> {
+    fn from(row: &'a Episode) -> Self {
+        Self { text: &row.text, at: row.at, importance: row.importance, expires_at: row.expires_at }
+    }
+}
+
+fn recall_rows<'a>(
+    episodes: impl Iterator<Item = EpisodeView<'a>>,
+    question: &str, context: &str, now: u64,
+    policy: &crate::notify::config::LlmMemory,
+) -> Vec<String> {
+    let question_terms = query_terms(question);
+    let context_terms = query_terms(context);
+    if question_terms.is_empty() && context_terms.is_empty() { return Vec::new(); }
+        let mut best: HashMap<String, f32> = HashMap::new();
+        for episode in episodes {
+            // Someone else's group: never even scored, so a shared
+            // keyword cannot pull it in.
+            if episode.expires_at != 0 && now >= episode.expires_at {
+                continue;
+            }
+            let (label, summary, body) = episode_parts(episode.text);
+            let label = label.to_lowercase();
+            let summary = summary.to_lowercase();
+            let body = body.to_lowercase();
+            let keywords = hits(&question_terms, &label, &summary, &body).max(hits(
+                &context_terms,
+                &label,
+                &summary,
+                &body,
+            ));
+            if keywords == 0 {
+                continue;
+            }
+            let line = episode_line(episode.text);
+            if line.is_empty() {
+                continue;
+            }
+            let score = score_fields(keywords, episode.importance, episode.at, now, policy.fresh_half_days);
+            let slot = best.entry(line).or_insert(0.0);
+            if score > *slot {
+                *slot = score;
+            }
+        }
+        let mut ranked: Vec<(f32, String)> = best
+            .into_iter()
+            .map(|(line, score)| (score, line))
+            .collect();
+        // Ties break on the text so two runs over the same record inject the
+        // same block in the same order (the tail must stay byte-stable).
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(RECALL_LIMIT);
+        ranked.into_iter().map(|(_, line)| line).collect()
+
+}
+
 /// Fold freshly distilled episodes into this group's rows.
 /// One model request and one transaction for both kinds of long memory.
 pub(crate) async fn consolidate(
@@ -744,35 +810,38 @@ pub(crate) async fn consolidate(
     if !permit.is_current() {
         return Err("cancelled");
     }
-    let record = read_record(&store);
+    let (fresh, members) = distill(http, routes, window, options, |identity| {
+        profile(&store, Scope::Group(local_id), identity)
+    }).await?;
+    let now = window.now;
+    let policy = options.policy.sanitized();
+    tokio::task::spawn_blocking(move || {
+        write_consolidation(&store, local_id, fresh, members, now, &policy, Some(permit))
+    })
+    .await
+    .map_err(|_| "store")?
+    .map_err(|_| "store")
+}
+
+
+async fn distill(
+    http: &reqwest::Client,
+    routes: &[super::Route],
+    window: &ConsolidationWindow,
+    options: &ConsolidationOptions,
+    previous: impl Fn(&str) -> Option<String>,
+) -> Result<(Vec<DistilledEpisode>, Vec<(String, super::prompt::MemberFacts)>), &'static str> {
     let log = super::prompt::consolidation_log(&window.log);
     let mut selected = BTreeMap::new();
     for line in log.iter().rev() {
         let tag = line.speaker.label();
-        if let Some(openid) = window.speakers.get(&tag) {
-            selected.entry(tag).or_insert_with(|| openid.clone());
-            if selected.len() == 4 {
-                break;
-            }
+        if let Some(identity) = window.speakers.get(&tag) {
+            selected.entry(tag).or_insert_with(|| identity.clone());
+            if selected.len() == 4 { break; }
         }
     }
-    let prior: Vec<(String, String)> = selected
-        .iter()
-        .map(|(tag, openid)| {
-            let previous = record
-                .as_ref()
-                .and_then(|record| {
-                    let key = member_key(&record.salt, Scope::Group(local_id), openid)?;
-                    record
-                        .members
-                        .iter()
-                        .find(|member| member.local_id == local_id && member.key == key)
-                        .map(|member| format!("{}；{}", member.label, member.facts))
-                })
-                .unwrap_or_default();
-            (tag.clone(), previous)
-        })
-        .collect();
+    let prior: Vec<(String, String)> = selected.iter()
+        .map(|(tag, identity)| (tag.clone(), previous(identity).unwrap_or_default())).collect();
     let messages = super::prompt::consolidate(log, if options.members { &prior } else { &[] });
     let mut routes = routes.to_vec();
     for route in &mut routes {
@@ -801,14 +870,7 @@ pub(crate) async fn consolidate(
     } else {
         Vec::new()
     };
-    let now = window.now;
-    let policy = options.policy.sanitized();
-    tokio::task::spawn_blocking(move || {
-        write_consolidation(&store, local_id, fresh, members, now, &policy, Some(permit))
-    })
-    .await
-    .map_err(|_| "store")?
-    .map_err(|_| "store")
+    Ok((fresh, members))
 }
 
 fn write_consolidation(
@@ -982,10 +1044,9 @@ fn hits(terms: &[String], label: &str, summary: &str, body: &str) -> u32 {
 /// Recall score: keywords pick the candidates, importance and freshness settle
 /// the order. Importance 3 is neutral, so a row from before this field existed
 /// ranks exactly as it did.
-fn score(keywords: u32, episode: &Episode, now: u64, half_days: u64) -> f32 {
-    let importance =
-        f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) / f32::from(IMPORTANCE_DEFAULT);
-    keywords as f32 * importance * freshness(now, episode.at, half_days)
+fn score_fields(keywords: u32, importance: u8, at: u64, now: u64, half_days: u64) -> f32 {
+    let importance = f32::from(importance.clamp(1, IMPORTANCE_MAX)) / f32::from(IMPORTANCE_DEFAULT);
+    keywords as f32 * importance * freshness(now, at, half_days)
 }
 
 /// What capping is allowed to forget first: the lowest-value row, where value
@@ -1165,6 +1226,7 @@ fn scope_slug(scope: Scope) -> String {
     match scope {
         Scope::Group(local_id) => format!("g{local_id}"),
         Scope::Direct => "direct".to_owned(),
+        Scope::Bilibili(room) => format!("bili-room:{room}"),
     }
 }
 
@@ -1173,6 +1235,7 @@ fn scope_slug(scope: Scope) -> String {
 /// Read on every reply rather than cached: the record is small, the read is one
 /// row, and a stale profile would speak with last month's facts.
 pub(crate) fn profile(store: &Store, scope: Scope, openid: &str) -> Option<String> {
+    if let Scope::Bilibili(room) = scope { return bilibili::profile(store, room, openid); }
     let Scope::Group(local_id) = scope else {
         return None;
     };

@@ -73,10 +73,20 @@ pub(crate) struct Recognition {
 
 impl Recognition {
     pub(crate) fn begin(state: &Shared, hash: &str, extra_limit: Option<u32>) -> Option<Self> {
+        Self::reserve(state, hash, extra_limit, false)
+    }
+
+    /// Explicit operator reanalysis keeps single-flight and the same paid-call
+    /// budget, but may replace cached facts for unchanged image bytes.
+    pub(crate) fn begin_refresh(state: &Shared, hash: &str, extra_limit: u32) -> Option<Self> {
+        Self::reserve(state, hash, Some(extra_limit), true)
+    }
+
+    fn reserve(state: &Shared, hash: &str, extra_limit: Option<u32>, refresh: bool) -> Option<Self> {
         let mut cache = lock(state);
         let now = Instant::now();
         cache.prune(now);
-        if cache.facts.contains_key(hash)
+        if (!refresh && cache.facts.contains_key(hash))
             || cache.inflight.len() >= FACT_LIMIT
             || cache.inflight.contains(hash)
         {

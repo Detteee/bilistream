@@ -5,7 +5,7 @@ use std::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::{broadcast, Notify};
 
 use crate::cluster::ClusterState;
-use crate::notify::worker::participation::ParticipationBook;
+use crate::notify::conversation::participation::ParticipationBook;
 use crate::webui::state::StatusData;
 
 const LOG_CAPACITY: usize = 500;

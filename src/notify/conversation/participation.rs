@@ -19,11 +19,11 @@ use crate::notify::llm::room::{LogLine, Quoted, RoomLog, Speaker, Transcript, Tr
 use crate::notify::llm::Trigger;
 
 /// Attention the room has for the assistant when nothing happened.
-pub(super) const ATTENTION_BASELINE: f32 = 0.15;
+pub(crate) const ATTENTION_BASELINE: f32 = 0.15;
 /// Attention above the baseline halves every four minutes.
-pub(super) const ATTENTION_HALF_LIFE_SECS: f32 = 240.0;
+pub(crate) const ATTENTION_HALF_LIFE_SECS: f32 = 240.0;
 /// Fatigue halves every five minutes.
-pub(super) const FATIGUE_HALF_LIFE_SECS: f32 = 300.0;
+pub(crate) const FATIGUE_HALF_LIFE_SECS: f32 = 300.0;
 const HEARD_WINDOW_SECS: u64 = 600;
 const HEARD_CAP: usize = 600;
 const CONSOLIDATION_LINES: u64 = 20;
@@ -84,12 +84,12 @@ impl Signal {
     /// True `@` / quote-of-bot: exempt from 自动接话 and stop-phrase addressed.
     /// NameHit is a wake door that still needs auto (Open #1 = B); it is not
     /// "addressed" here so auto_off and the panel stay honest.
-    pub(super) fn addressed(self) -> bool {
+    pub(crate) fn addressed(self) -> bool {
         matches!(self, Self::Addressed | Self::ReplyToBot)
     }
 
     /// The trigger this signal answers as, when it answers at all.
-    pub(super) fn trigger(self) -> Option<Trigger> {
+    pub(crate) fn trigger(self) -> Option<Trigger> {
         match self {
             Self::Addressed => Some(Trigger::Mention),
             Self::ReplyToBot => Some(Trigger::ReplyToBot),
@@ -126,14 +126,14 @@ pub(crate) enum Entry {
 
 /// A reply the book allows, and the trigger it answers as.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Answer {
-    pub(super) trigger: Trigger,
-    pub(super) purpose: Purpose,
+pub(crate) struct Answer {
+    pub(crate) trigger: Trigger,
+    pub(crate) purpose: Purpose,
 }
 
 /// Why a line is not answered.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Ignore {
+pub(crate) enum Ignore {
     /// The automatic door is off (or no line was recorded at all).
     Disabled,
     /// The group is muted until the given second.
@@ -147,18 +147,18 @@ pub(super) enum Ignore {
 }
 
 /// Inputs to one participation decision. Wake switches only select no-Jev doors.
-pub(super) struct Gate {
-    pub(super) auto: bool,
-    pub(super) judge_ready: bool,
-    pub(super) post_bot_ttl: u64,
-    pub(super) talk: Talk,
-    pub(super) hints: Hints,
-    pub(super) roll: f32,
+pub(crate) struct Gate {
+    pub(crate) auto: bool,
+    pub(crate) judge_ready: bool,
+    pub(crate) post_bot_ttl: u64,
+    pub(crate) talk: Talk,
+    pub(crate) hints: Hints,
+    pub(crate) roll: f32,
 }
 
 #[cfg(test)]
 impl Gate {
-    pub(super) fn test(auto: bool, judge_ready: bool, post_bot_ttl: u64) -> Self {
+    pub(crate) fn test(auto: bool, judge_ready: bool, post_bot_ttl: u64) -> Self {
         Self {
             auto,
             judge_ready,
@@ -168,6 +168,12 @@ impl Gate {
             roll: 0.0,
         }
     }
+}
+
+pub(crate) fn draw_sample() -> f32 {
+    let mut bytes = [0u8;4];
+    if getrandom::fill(&mut bytes).is_err() { return 1.0; }
+    (u32::from_le_bytes(bytes) >> 8) as f32 / 16_777_216.0
 }
 
 /// Continuous social consideration. The paid judge limit does not change it.
@@ -184,7 +190,7 @@ fn sample(informative: bool, rate: usize, fatigue: f32, talk: Talk) -> f32 {
 
 /// What the worker should do with an unaddressed line.
 #[derive(Clone, Debug)]
-pub(super) enum Plan {
+pub(crate) enum Plan {
     Ignore(Ignore),
     AskJudge(JudgeSnapshot),
     Answer(Answer),
@@ -193,29 +199,29 @@ pub(super) enum Plan {
 /// Everything the judge is allowed to see about a group, plus the shape of
 /// the conversation it is judging. Raw openids are never part of it.
 #[derive(Clone, Debug)]
-pub(super) struct JudgeSnapshot {
-    pub(super) now: u64,
-    pub(super) log: Vec<LogLine>,
-    pub(super) ours: Option<String>,
-    pub(super) ours_age_secs: Option<u64>,
-    pub(super) attention: f32,
-    pub(super) fatigue: f32,
-    pub(super) unasked_streak: u32,
-    pub(super) recent_share: f32,
-    pub(super) sampled_p: f32,
-    pub(super) sampling: Sampling,
-    pub(super) trigger: Trigger,
-    pub(super) followup: bool,
-    pub(super) hints: Hints,
+pub(crate) struct JudgeSnapshot {
+    pub(crate) now: u64,
+    pub(crate) log: Vec<LogLine>,
+    pub(crate) ours: Option<String>,
+    pub(crate) ours_age_secs: Option<u64>,
+    pub(crate) attention: f32,
+    pub(crate) fatigue: f32,
+    pub(crate) unasked_streak: u32,
+    pub(crate) recent_share: f32,
+    pub(crate) sampled_p: f32,
+    pub(crate) sampling: Sampling,
+    pub(crate) trigger: Trigger,
+    pub(crate) followup: bool,
+    pub(crate) hints: Hints,
 }
 
 /// Attention and fatigue in one value, because they always move together: a
 /// line that lifts one is the same line that will later drain the other.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Attention {
-    pub(super) level: f32,
-    pub(super) fatigue: f32,
-    pub(super) updated_at: u64,
+pub(crate) struct Attention {
+    pub(crate) level: f32,
+    pub(crate) fatigue: f32,
+    pub(crate) updated_at: u64,
 }
 
 impl Attention {
@@ -632,15 +638,15 @@ pub(crate) struct BookView {
 
 /// Latest-one follow-up captured while J-flight or R-flight was busy.
 #[derive(Clone)]
-pub(super) struct InflightFollowup {
-    pub(super) msg_id: String,
-    pub(super) text: String,
-    pub(super) signal: Signal,
-    pub(super) author: Option<String>,
-    pub(super) attachment_content_type: Option<String>,
-    pub(super) attachment_url: Option<String>,
-    pub(super) image: Option<crate::notify::llm::visual::Source>,
-    pub(super) captured_at: u64,
+pub(crate) struct InflightFollowup {
+    pub(crate) msg_id: String,
+    pub(crate) text: String,
+    pub(crate) signal: Signal,
+    pub(crate) author: Option<String>,
+    pub(crate) attachment_content_type: Option<String>,
+    pub(crate) attachment_url: Option<String>,
+    pub(crate) image: Option<crate::notify::llm::visual::Source>,
+    pub(crate) captured_at: u64,
 }
 
 impl std::fmt::Debug for InflightFollowup {
@@ -676,7 +682,7 @@ struct Continuation {
 }
 
 #[derive(Debug)]
-pub(super) struct GroupState {
+pub(crate) struct GroupState {
     log: RoomLog,
     attention: Attention,
     mute_until: u64,
@@ -728,7 +734,7 @@ impl GroupState {
 /// and never inside the struct, so the lock is taken once per event.
 ///
 /// The type is crate-visible because `Worker` exposes the handle at
-/// `pub(super)` (crate::notify); the methods stay worker-private.
+/// `pub(crate)` (crate::notify); the methods stay worker-private.
 #[derive(Debug, Default)]
 pub(crate) struct ParticipationBook {
     groups: HashMap<String, GroupState>,
@@ -782,7 +788,7 @@ impl ParticipationBook {
 
     /// Conversation-triggered futures and one-shot arms never survive a QQ
     /// owner change. Durable controls are retained and copied separately.
-    pub(super) fn retire_owner(&mut self) {
+    pub(crate) fn retire_owner(&mut self) {
         for state in self.groups.values_mut() {
             state.post_bot_next = false;
             state.post_bot_armed_at = 0;
@@ -793,7 +799,7 @@ impl ParticipationBook {
             state.continuation = None;
         }
     }
-    pub(super) fn clear_continuations(&mut self) {
+    pub(crate) fn clear_continuations(&mut self) {
         for state in self.groups.values_mut() {
             state.continuation = None;
             clear_post_bot(state);
@@ -806,7 +812,7 @@ impl ParticipationBook {
     /// No bytes are fetched here. RoomLog's existing message identities make
     /// duplicate gateway deliveries incapable of consuming/resetting the slot.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn observe_image(
+    pub(crate) fn observe_image(
         &mut self,
         group: &str,
         msg_id: &str,
@@ -878,7 +884,7 @@ impl ParticipationBook {
         });
     }
 
-    pub(super) fn image_for(
+    pub(crate) fn image_for(
         &self,
         group: &str,
         msg_id: &str,
@@ -887,7 +893,7 @@ impl ParticipationBook {
         (image.turn == msg_id).then(|| image.source.clone())
     }
 
-    pub(super) fn retain_images(&mut self, mut allowed: impl FnMut(&str) -> bool) {
+    pub(crate) fn retain_images(&mut self, mut allowed: impl FnMut(&str) -> bool) {
         for (group, state) in &mut self.groups {
             if !allowed(group) {
                 state.continuation = None;
@@ -1009,7 +1015,7 @@ impl ParticipationBook {
     /// The bot posted an automated go-live notice. It enters the transcript
     /// (so memory recall and the judge can see what the group was told) but it
     /// is not a reply and applies no reply-density feedback.
-    pub(super) fn note_notice(
+    pub(crate) fn note_notice(
         &mut self,
         group: &str,
         now: u64,
@@ -1026,7 +1032,7 @@ impl ParticipationBook {
 
     /// Another bot spoke in the group: it belongs in the transcript the judge
     /// reads, but it is not evidence about this group's attention to us.
-    pub(super) fn observe_other_bot(&mut self, group: &str, now: u64, line: LogLine) {
+    pub(crate) fn observe_other_bot(&mut self, group: &str, now: u64, line: LogLine) {
         let state = self
             .groups
             .entry(group.to_string())
@@ -1039,7 +1045,7 @@ impl ParticipationBook {
     ///
     /// Explicit addresses answer directly. Implicit conversation cues bypass
     /// sampling only until Jev determines their actual recipient.
-    pub(super) fn plan(&mut self, group: &str, now: u64, signal: Signal, gate: Gate) -> Plan {
+    pub(crate) fn plan(&mut self, group: &str, now: u64, signal: Signal, gate: Gate) -> Plan {
         let ttl = clamp_post_bot_judge_secs(gate.post_bot_ttl);
         let state = self
             .groups
@@ -1125,7 +1131,7 @@ impl ParticipationBook {
 
     /// A late interjection must still pass the original roll under the stricter
     /// of its captured/current social state. A confirmed conversation bypasses it.
-    pub(super) fn can_answer_judged(
+    pub(crate) fn can_answer_judged(
         &mut self,
         group: &str,
         now: u64,
@@ -1157,7 +1163,7 @@ impl ParticipationBook {
 
     /// A semantic no/third-party answer ends only the anchored person's exchange.
     /// Failed judges never call this method, so their original TTL remains intact.
-    pub(super) fn judged_recipient(&mut self, group: &str, msg_id: &str, judged_at: u64, speak: bool, purpose: Purpose) {
+    pub(crate) fn judged_recipient(&mut self, group: &str, msg_id: &str, judged_at: u64, speak: bool, purpose: Purpose) {
         let Some(state) = self.groups.get_mut(group) else { return };
         if (!speak || purpose != Purpose::Conversation)
             && state
@@ -1173,12 +1179,12 @@ impl ParticipationBook {
     /// A reply really reached the group. `text` is what the group saw, so the
     /// judge's transcript contains the same line its own prompt produced.
     #[cfg(test)]
-    pub(super) fn note_sent(&mut self, group: &str, now: u64, trigger: Trigger, text: &str) {
+    pub(crate) fn note_sent(&mut self, group: &str, now: u64, trigger: Trigger, text: &str) {
         let source = self.groups.get(group).and_then(|state| state.log.lines().filter(|line| matches!(line.speaker, Speaker::Member(_))).last()).map(|line| line.msg_id.clone()).unwrap_or_default();
         self.record_reply(group, now, trigger, Purpose::for_trigger(trigger), &source, text);
     }
 
-    pub(super) fn record_reply(
+    pub(crate) fn record_reply(
         &mut self,
         group: &str,
         now: u64,
@@ -1187,17 +1193,28 @@ impl ParticipationBook {
         source_msg: &str,
         text: &str,
     ) {
+        let msg_id = format!("bot:{now}:{}", self.groups.get(group).map_or(0, |state| state.log.len()));
+        self.observe_reply(group, now, trigger, purpose, source_msg, text, &msg_id, true);
+    }
+
+    /// Bili records the exact observed fragment ID. Only the first fragment
+    /// applies the social cost of its logical reply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn observe_reply(
+        &mut self, group: &str, now: u64, trigger: Trigger, purpose: Purpose,
+        source_msg: &str, text: &str, msg_id: &str, charge: bool,
+    ) {
         let state = self
             .groups
             .entry(group.to_string())
             .or_insert_with(|| GroupState::new(now));
         state.attention.decay(now);
-        state.attention.pay();
+        if charge { state.attention.pay(); }
         // A synthetic id keeps this line from ever being merged into a member
         // line that happened to share a message id.
-        let msg_id = format!("bot:{now}:{}", state.log.len());
         state.log.push(LogLine::bot(now, text, msg_id));
         state.last_reply_at = Some(now);
+        if !charge { return; }
         if purpose == Purpose::Interjection {
             state.unasked_streak = state.unasked_streak.saturating_add(1);
         } else {
@@ -1237,7 +1254,7 @@ impl ParticipationBook {
 
     /// Whether this conversation is armed for force-Jev (after TTL apply).
     #[cfg(test)]
-    pub(super) fn is_post_bot_armed(&mut self, group: &str, now: u64, ttl: u64) -> bool {
+    pub(crate) fn is_post_bot_armed(&mut self, group: &str, now: u64, ttl: u64) -> bool {
         let Some(state) = self.groups.get_mut(group) else {
             return false;
         };
@@ -1246,7 +1263,7 @@ impl ParticipationBook {
     }
 
     /// Snapshot of `post_bot_armed_at` when armed (for match-on-consume).
-    pub(super) fn post_bot_armed_at(&self, group: &str) -> Option<u64> {
+    pub(crate) fn post_bot_armed_at(&self, group: &str) -> Option<u64> {
         self.groups.get(group).and_then(|state| {
             if state.post_bot_next {
                 Some(state.post_bot_armed_at)
@@ -1257,7 +1274,7 @@ impl ParticipationBook {
     }
 
     /// Clear an expired arm. Returns true when an arm was cleared this call.
-    pub(super) fn expire_post_bot(&mut self, group: &str, now: u64, ttl: u64) -> bool {
+    pub(crate) fn expire_post_bot(&mut self, group: &str, now: u64, ttl: u64) -> bool {
         let Some(state) = self.groups.get_mut(group) else {
             return false;
         };
@@ -1275,7 +1292,7 @@ impl ParticipationBook {
     /// Consume the arm after Jev completes, but only if it still matches the
     /// `armed_at` snapshotted when the judge was spawned (re-outbound refresh
     /// must not be wiped by a stale verdict).
-    pub(super) fn consume_post_bot_at(&mut self, group: &str, armed_at: u64) {
+    pub(crate) fn consume_post_bot_at(&mut self, group: &str, armed_at: u64) {
         if let Some(state) = self.groups.get_mut(group) {
             if state.post_bot_next && state.post_bot_armed_at == armed_at {
                 clear_post_bot(state);
@@ -1285,14 +1302,14 @@ impl ParticipationBook {
 
     /// Unconditionally clear the arm (D3 Answer, or tests).
     #[cfg(test)]
-    pub(super) fn clear_post_bot(&mut self, group: &str) {
+    pub(crate) fn clear_post_bot(&mut self, group: &str) {
         if let Some(state) = self.groups.get_mut(group) {
             clear_post_bot(state);
         }
     }
 
     /// Mark that a PendingJudge / spawn_judge is in flight for this group.
-    pub(super) fn set_judge_inflight(&mut self, group: &str, now: u64, inflight: bool) {
+    pub(crate) fn set_judge_inflight(&mut self, group: &str, now: u64, inflight: bool) {
         let state = self
             .groups
             .entry(group.to_string())
@@ -1301,7 +1318,7 @@ impl ParticipationBook {
     }
 
     /// Whether a judge task is still open for this conversation.
-    pub(super) fn judge_inflight(&self, group: &str) -> bool {
+    pub(crate) fn judge_inflight(&self, group: &str) -> bool {
         self.groups
             .get(group)
             .is_some_and(|state| state.judge_inflight)
@@ -1312,7 +1329,7 @@ impl ParticipationBook {
     /// Returns `true` when an older slot was replaced (`inflight_supersede`).
     /// Never touches `post_bot_next` (D2).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn capture_followup(
+    pub(crate) fn capture_followup(
         &mut self,
         group: &str,
         now: u64,
@@ -1352,7 +1369,7 @@ impl ParticipationBook {
     /// return value (`inflight_expired` is the caller's reason to log).
     ///
     /// `ttl` reuses `post_bot_judge_secs` (Q2).
-    pub(super) fn take_followup(
+    pub(crate) fn take_followup(
         &mut self,
         group: &str,
         now: u64,
@@ -1373,7 +1390,7 @@ impl ParticipationBook {
     }
 
     /// Arm one-shot Force-Jev for a drained non-@ follow-up (D3).
-    pub(super) fn arm_force_jev_once(&mut self, group: &str, now: u64) {
+    pub(crate) fn arm_force_jev_once(&mut self, group: &str, now: u64) {
         let state = self
             .groups
             .entry(group.to_string())
@@ -1383,7 +1400,7 @@ impl ParticipationBook {
 
     /// Whether a follow-up slot is currently held (tests / panel).
     #[cfg(test)]
-    pub(super) fn has_followup(&self, group: &str) -> bool {
+    pub(crate) fn has_followup(&self, group: &str) -> bool {
         self.groups
             .get(group)
             .is_some_and(|state| state.inflight_followup.is_some())
@@ -1549,7 +1566,7 @@ impl ParticipationBook {
         }
     }
 
-    pub(super) fn note_sampled(&mut self, group: &str, msg_id: &str, p: f32) {
+    pub(crate) fn note_sampled(&mut self, group: &str, msg_id: &str, p: f32) {
         if let Some(row) = self
             .decisions
             .iter_mut()
@@ -1559,7 +1576,7 @@ impl ParticipationBook {
         }
     }
 
-    pub(super) fn note_policy(
+    pub(crate) fn note_policy(
         &mut self,
         group: &str,
         msg_id: &str,
@@ -1649,14 +1666,14 @@ impl ParticipationBook {
         BookView { groups, decisions }
     }
 
-    pub(super) fn consolidating(&self) -> usize {
+    pub(crate) fn consolidating(&self) -> usize {
         self.groups
             .values()
             .filter(|state| state.consolidation.inflight)
             .count()
     }
 
-    pub(super) fn take_consolidation(
+    pub(crate) fn take_consolidation(
         &mut self,
         group: &str,
         now: u64,
@@ -1707,7 +1724,7 @@ impl ParticipationBook {
         })
     }
 
-    pub(super) fn finish_consolidation(
+    pub(crate) fn finish_consolidation(
         &mut self,
         group: &str,
         window: &ConsolidationWindow,
@@ -1740,7 +1757,7 @@ impl ParticipationBook {
 
     /// The judge input for one group, whether or not the group is known.
     #[cfg(test)]
-    pub(super) fn judge_snapshot(&self, group: &str, now: u64) -> JudgeSnapshot {
+    pub(crate) fn judge_snapshot(&self, group: &str, now: u64) -> JudgeSnapshot {
         match self.groups.get(group) {
             Some(state) => snapshot(state, now),
             None => snapshot(&GroupState::new(now), now),
@@ -1748,7 +1765,7 @@ impl ParticipationBook {
     }
 
     /// The room transcript the reply prompt reads.
-    pub(super) fn transcript(
+    pub(crate) fn transcript(
         &self,
         group: &str,
         skip_msg_id: &str,
@@ -1762,12 +1779,12 @@ impl ParticipationBook {
     }
 
     /// What the line `msg_id` quoted, if it is still in the transcript.
-    pub(super) fn quote_of(&self, group: &str, msg_id: &str) -> Option<Quoted> {
+    pub(crate) fn quote_of(&self, group: &str, msg_id: &str) -> Option<Quoted> {
         self.groups.get(group)?.log.quote_of(msg_id)
     }
 
     /// Whether `text` is word for word one of our recent lines in this group.
-    pub(super) fn said_by_bot(&self, group: &str, text: &str) -> bool {
+    pub(crate) fn said_by_bot(&self, group: &str, text: &str) -> bool {
         self.groups
             .get(group)
             .is_some_and(|state| state.log.said_by_bot(text))
@@ -1776,7 +1793,7 @@ impl ParticipationBook {
 
 /// A message that asked the bot to stop, but only when it was addressed to it.
 /// A group member telling someone else to shut up must not mute the bot.
-pub(super) fn stop_request(text: &str, addressed: bool) -> bool {
+pub(crate) fn stop_request(text: &str, addressed: bool) -> bool {
     if !addressed {
         return false;
     }

@@ -539,6 +539,7 @@ pub(crate) async fn collect_local_snapshot(
         notify_watch_sync: Some(true),
         notify_group_watch_sync: Some(true),
         notify_bot_profile_sync_version: Some(crate::notify::bot_profile::SCHEMA),
+        danmaku_bot_version: Some(crate::danmaku_bot::PROTOCOL_VERSION),
         notify_bot_profile: crate::notify::local_bot_profile(),
         notify_bot_owner: crate::notify::local_bot_owner(),
         bili_live: crate::history::live_book::heartbeat_book(),

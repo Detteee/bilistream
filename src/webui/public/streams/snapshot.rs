@@ -142,6 +142,15 @@ pub(crate) struct QueryStreams {
 }
 
 pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
+    query_streams_with_images(true).await
+}
+
+/// Text consumers share the card's facts without scheduling image downloads.
+pub(crate) async fn query_stream_facts() -> Result<QueryStreams, ()> {
+    query_streams_with_images(false).await
+}
+
+async fn query_streams_with_images(images: bool) -> Result<QueryStreams, ()> {
     let cfg = crate::config::load_config().await.map_err(|_| ())?;
     let channels = crate::config::load_channels().map_err(|_| ())?.channels;
     let list =
@@ -153,7 +162,9 @@ pub(crate) async fn query_streams() -> Result<QueryStreams, ()> {
     let banned = crate::plugins::banned_keywords::danmaku_banned_keywords();
     let mut streams =
         build_public_streams(list.items.to_vec(), &channels, danmaku_enabled, &banned);
-    super::images::hydrate_query_images(&mut streams, &cfg);
+    if images {
+        super::images::hydrate_query_images(&mut streams, &cfg);
+    }
     Ok(QueryStreams {
         streams,
         owner_is_restreaming: cluster.owner_is_restreaming(),

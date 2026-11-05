@@ -53,6 +53,7 @@ impl Worker {
             let Some((local_id, _)) = self.roster.assistant_target(&entry.openid) else {
                 continue;
             };
+            let Some(admission) = memory::Memory::begin_consolidation(&self.llm_memory) else { break; };
             let window = {
                 let mut book = self
                     .participation
@@ -81,6 +82,7 @@ impl Worker {
             };
             let permit = permit.clone();
             tokio::spawn(async move {
+                let _admission = admission;
                 let Some(window) = flight.window.as_ref() else {
                     return;
                 };

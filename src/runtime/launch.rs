@@ -298,7 +298,12 @@ pub struct BackendRuntime {
     monitor: Option<std::thread::JoinHandle<()>>,
     server: tokio::task::JoinHandle<()>,
     dependencies: tokio::task::JoinHandle<()>,
+    watch_index: crate::notify::watch_index::Service,
     _notify_worker: Option<crate::notify::NotifyWorker>,
+    _bili_worker: crate::notify::bilibili::BiliWorker,
+    bili_receiver: tokio::task::JoinHandle<()>,
+    bili_sync: tokio::task::JoinHandle<()>,
+    bili_notices: tokio::task::JoinHandle<()>,
 }
 
 static SHUTDOWN_REQUEST: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -343,7 +348,12 @@ impl BackendRuntime {
         // Register both consumers before allowing any producer to run. Their
         // lifetime belongs to the backend, independently of listener rebinds.
         crate::history::start().await;
-        let notify_worker = crate::notify::start();
+        let (watch_index, qq_watch, bili_watch) = crate::notify::watch_index::Service::start();
+        let notify_worker = crate::notify::start(qq_watch);
+        let bili_worker = crate::notify::bilibili::start();
+        let bili_receiver = tokio::spawn(crate::danmaku_bot::transport::run_conversation_receiver());
+        let bili_sync = tokio::spawn(crate::cluster::danmaku_bot::run());
+        let bili_notices = crate::danmaku_bot::notices::start(bili_watch);
         crate::events::seal();
         let (stop_monitor, monitor) =
             spawn_monitor_loop(log_level.to_owned()).map_err(|e| e.to_string())?;
@@ -370,13 +380,23 @@ impl BackendRuntime {
             monitor: Some(monitor),
             server,
             dependencies,
+            watch_index,
             _notify_worker: notify_worker,
+            _bili_worker: bili_worker,
+            bili_receiver,
+            bili_sync,
+            bili_notices,
         })
     }
 
     pub async fn shutdown(mut self) {
         let _ = self.stop_monitor.send(true);
         self.dependencies.abort();
+        self.watch_index.stop();
+        self._bili_worker.stop();
+        self.bili_receiver.abort();
+        self.bili_sync.abort();
+        self.bili_notices.abort();
         if let Some(monitor) = self.monitor.take() {
             if let Err(error) = tokio::task::spawn_blocking(move || monitor.join()).await {
                 tracing::error!(
@@ -398,7 +418,12 @@ impl Drop for BackendRuntime {
         // Fallback for entry-point cancellation; explicit shutdown also joins.
         let _ = self.stop_monitor.send(true);
         self.dependencies.abort();
+        self.watch_index.stop();
         self.server.abort();
+        self._bili_worker.stop();
+        self.bili_receiver.abort();
+        self.bili_sync.abort();
+        self.bili_notices.abort();
     }
 }
 

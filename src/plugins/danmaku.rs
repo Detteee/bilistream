@@ -1238,38 +1238,9 @@ pub fn run_danmaku() {
     if let Err(error) = spawn_danmaku_thread(|| async {
         tracing::info!("启动弹幕客户端");
         until_danmaku_stopped(async {
-            let cfg = match load_config().await {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    tracing::error!("加载弹幕客户端配置失败：{}", e);
-                    return;
-                }
-            };
-            let room_id = cfg.bililive.room;
-
-            // Create danmaku client config
-            let danmaku_config = crate::plugins::danmaku_client::DanmakuConfig {
-                room_id: room_id as u64,
-                sessdata: cfg.bililive.credentials.sessdata.clone(),
-                bili_jct: cfg.bililive.credentials.bili_jct.clone(),
-                dede_user_id: cfg.bililive.credentials.dede_user_id.clone(),
-                dede_user_id_ckmd5: cfg.bililive.credentials.dede_user_id_ckmd5.clone(),
-                buvid3: cfg.bililive.credentials.buvid3.clone(),
-            };
-
-            // Wrap config in Arc for sharing across tasks
-            let cfg_arc = Arc::new(cfg);
-            // Use the global DANMAKU_COMMANDS_ENABLED Arc
-            let enable_commands = DANMAKU_COMMANDS_ENABLED.clone();
-
-            // Run danmaku client - it will keep running
-            if let Err(e) = crate::plugins::danmaku_client::run_native_danmaku_client(
-                danmaku_config,
-                cfg_arc,
-                enable_commands,
-            )
-            .await
-            {
+            if let Err(e) = crate::plugins::danmaku_client::run_active_danmaku_client(
+                DANMAKU_COMMANDS_ENABLED.clone(),
+            ).await {
                 tracing::error!("弹幕客户端错误：{}", e);
             }
         })

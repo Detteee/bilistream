@@ -10,7 +10,9 @@ use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::time::{interval, timeout, Duration, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::Bytes, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Bytes, tungstenite::Message};
+#[cfg(test)]
+use tokio_tungstenite::connect_async;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
@@ -155,9 +157,7 @@ fn violation_notice_for(cfg: &Config, warnings: &WarningTracker, warning: &Warni
 /// A `msg/send` reply is accepted only with an empty `message`: Bilibili
 /// answers `code 0` with a non-empty message for a filtered/repeat danmaku.
 fn danmaku_reply_accepted(reply: &Value) -> bool {
-    reply["message"]
-        .as_str()
-        .is_none_or(|message| message.trim().is_empty())
+    crate::plugins::bilibili::danmaku_response_accepted(reply)
 }
 
 /// Send the chosen owner line. On a rejection (non-zero code, `code 0` with a
@@ -179,7 +179,12 @@ async fn send_violation_notice(cfg: &Config, text: &str) -> Result<(), String> {
             Ok(reply) => {
                 last = format!("code 0 but message={:?}", reply["message"]);
             }
-            Err(error) => last = error.to_string(),
+            Err(error) => {
+                if crate::plugins::bilibili::danmaku_rejection_code(error.as_ref()).is_none() {
+                    return Err(error.to_string());
+                }
+                last = error.to_string();
+            }
         }
     }
     Err(last)
@@ -317,9 +322,11 @@ fn decode_danmaku_messages(data: &[u8]) -> Result<Vec<DanmakuMessage>> {
                 .filter(|end| *end <= data.len())
                 .ok_or_else(|| anyhow!("truncated danmaku packet body"))?;
             cursor.set_position(end as u64);
-            if operation != OP_MESSAGE {
-                continue;
+            if operation == 8 {
+                let response: Value=serde_json::from_slice(&data[start..end])?;
+                if response["code"].as_i64()!=Some(0) { return Err(anyhow!("弹幕连接认证被拒绝")); }
             }
+            if operation != OP_MESSAGE { continue; }
             let (body, nested) =
                 decode_danmaku_body(protocol_version, &data[start..end], bytes_left)?;
             if nested {
@@ -963,6 +970,10 @@ pub struct BilibiliDanmakuClient {
     app_config: Arc<Config>,
     enable_commands: Arc<AtomicBool>,
     audience: Mutex<AudienceCounts>,
+    chat: bool,
+    safety: bool,
+    selected: Option<crate::danmaku_bot::account::AccountSnapshot>,
+    conversation: Option<crate::danmaku_bot::transport::Guard>,
 }
 
 impl BilibiliDanmakuClient {
@@ -979,122 +990,63 @@ impl BilibiliDanmakuClient {
             app_config,
             enable_commands,
             audience: Mutex::new(AudienceCounts::default()),
+            chat: true,
+            safety: true,
+            selected: None,
+            conversation: crate::notify::bilibili::holder_guard(),
         }
+    }
+
+    async fn open_connection(&mut self) -> Result<DanmakuConnection> {
+        // An empty-token guest fallback loses stable user identity.
+        self.get_danmaku_info().await?;
+        let ws_url = format!("wss://{}/sub", self.host_list[0]);
+        let config=tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .read_buffer_size(16 * 1024).write_buffer_size(4 * 1024)
+            .max_write_buffer_size(64 * 1024)
+            .max_message_size(Some(MAX_DECODED_BYTES)).max_frame_size(Some(MAX_DECODED_BYTES));
+        let (ws_stream, _) = timeout(Duration::from_secs(20), connect_async_with_config(&ws_url,Some(config),false)).await??;
+        let (mut sender, receiver) = ws_stream.split();
+        sender.send(Message::Binary(self.create_auth_packet()?.into())).await?;
+        Ok(DanmakuConnection {
+            sender, receiver, heartbeat: interval(Duration::from_secs(30)),
+            heartbeat_packet: Self::create_heartbeat_packet()?.into(), last_activity: Instant::now(),
+        })
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        // Get danmaku server info and token (like the reference implementation)
-        // This is required for proper authentication
-        match self.get_danmaku_info().await {
-            Ok(_) => {
-                // Successfully got server info - suppress log
-            }
-            Err(e) => {
-                warn!(
-                    "弹幕服务器信息获取失败，改用备用地址；{}",
-                    safe_diagnostic(&e.to_string())
-                );
-                // Fallback to hardcoded servers with empty token
-                self.host_list = vec![
-                    "broadcastlv.chat.bilibili.com".to_string(),
-                    "tx-sh-live-comet-04.chat.bilibili.com".to_string(),
-                    "tx-bj-live-comet-04.chat.bilibili.com".to_string(),
-                ];
-                self.token = Some(String::new());
-            }
-        }
-
-        // Connect to WebSocket
-        let ws_url = format!("wss://{}/sub", self.host_list[0]);
-
-        let (ws_stream, _) = connect_async(&ws_url).await?;
-        let (mut ws_sender, mut ws_receiver) = ws_stream.split();
-
-        // Send authentication
-        let auth_packet = self.create_auth_packet()?;
-        ws_sender.send(Message::Binary(auth_packet.into())).await?;
-
-        // Start heartbeat task
-        let mut heartbeat_interval = interval(Duration::from_secs(30));
-        // Held as Bytes so the per-tick clone below is a refcount bump, not a copy.
-        let heartbeat_packet: Bytes = Self::create_heartbeat_packet()?.into();
-
-        // Track last activity for connection health monitoring
-        let mut last_activity = Instant::now();
-        let connection_timeout = Duration::from_secs(120); // 2 minutes without any activity
-
+        let mut connection = self.open_connection().await?;
         loop {
-            // Check for stop signal
-            if crate::plugins::danmaku::should_stop_danmaku() {
-                info!("弹幕连接收到停止信号，断开连接");
-                break;
-            }
-
             tokio::select! {
-                _ = crate::plugins::danmaku::wait_danmaku_stop_signal() => {
-                    info!("弹幕连接收到停止信号，断开连接");
-                    break;
-                }
-                // Handle incoming messages with timeout
-                msg = timeout(Duration::from_secs(60), ws_receiver.next()) => {
-                    match msg {
-                        Ok(Some(Ok(Message::Binary(data)))) => {
-                            last_activity = Instant::now(); // Update activity timestamp
-                            if let Err(e) = self.handle_message(&data).await {
-                                error!("弹幕消息处理失败：{}", safe_diagnostic(&e.to_string()));
-                            }
-                        }
-                        Ok(Some(Ok(Message::Close(_)))) => {
-                            warn!("弹幕连接被服务端关闭");
-                            break;
-                        }
-                        Ok(Some(Err(e))) => {
-                            error!("弹幕连接失败：{}", safe_diagnostic(&e.to_string()));
-                            break;
-                        }
-                        Ok(None) => {
-                            warn!("弹幕连接已结束");
-                            break;
-                        }
-                        Ok(Some(Ok(Message::Ping(data)))) => {
-                            last_activity = Instant::now();
-                            if let Err(e) = ws_sender.send(Message::Pong(data)).await {
-                                error!("弹幕连接回复心跳失败：{}", safe_diagnostic(&e.to_string()));
-                                break;
-                            }
-                        }
-                        Ok(Some(Ok(Message::Pong(_)))) => {
-                            last_activity = Instant::now();
-                        }
-                        // Timeout occurred - check if connection is still alive
-                        Err(_) if last_activity.elapsed() > connection_timeout => {
-                            warn!("弹幕连接超时，已 {} 无活动", crate::logging::human_elapsed(connection_timeout));
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                // Send heartbeat
-                _ = heartbeat_interval.tick() => {
-                    if let Err(e) = ws_sender.send(Message::Binary(heartbeat_packet.clone())).await {
-                        error!("弹幕心跳发送失败：{}", safe_diagnostic(&e.to_string()));
-                        break;
-                    }
-
-                    // Also check for connection timeout during heartbeat
-                    if last_activity.elapsed() > connection_timeout {
-                        warn!("弹幕连接疑似失效，准备重连");
-                        break;
-                    }
-                }
+                biased;
+                _ = crate::plugins::danmaku::wait_danmaku_stop_signal() => return Ok(()),
+                packet = connection.next() => match packet? {
+                    Some(data) => self.handle_message(&data).await?,
+                    None => return Ok(()),
+                },
             }
         }
+    }
 
-        Ok(())
+    async fn reconnect(&mut self) -> Result<()> {
+        let mut failures=0u64;
+        loop {
+            if crate::plugins::danmaku::should_stop_danmaku() {return Ok(());}
+            let started=Instant::now();
+            let result=crate::plugins::danmaku::until_danmaku_stopped(self.connect()).await;
+            let Some(result)=result else {return Ok(());};
+            if started.elapsed()>=Duration::from_secs(60) {failures=0;}
+            failures=failures.saturating_add(1);
+            if let Err(error)=result {
+                if failures==1 {warn!("弹幕连接重连：{}",safe_diagnostic(&error.to_string()));}
+            }
+            let delay=Duration::from_secs((failures*2).min(60));
+            if crate::plugins::danmaku::until_danmaku_stopped(tokio::time::sleep(delay)).await.is_none() {return Ok(());}
+        }
     }
 
     async fn get_danmaku_info(&mut self) -> Result<()> {
-        let client = crate::plugins::bilibili::bili_plain_http_client();
+        let client = crate::plugins::bilibili::danmaku_http_client()?;
         let mut params = BTreeMap::new();
         params.insert("id", self.room_id.to_string());
         params.insert("type", "0".to_string());
@@ -1121,16 +1073,16 @@ impl BilibiliDanmakuClient {
             )
         };
 
-        let response: Value = client
+        let response = client
             .get(format!(
                 "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?{}",
                 query_string
             ))
             .header("Cookie", &cookie)
-            .send()
-            .await?
-            .json()
-            .await?;
+            .timeout(Duration::from_secs(20))
+            .send().await?.error_for_status()?;
+        let bytes = crate::plugins::http::response_bytes_limited(response, 256 * 1024).await?;
+        let response: Value = serde_json::from_slice(&bytes)?;
 
         let code = response["code"].as_i64().unwrap_or(-1);
         if code != 0 {
@@ -1149,13 +1101,16 @@ impl BilibiliDanmakuClient {
         }
 
         let data = &response["data"];
-        self.token = data["token"].as_str().map(|s| s.to_string());
+        self.token = data["token"].as_str().filter(|token| !token.is_empty() && token.len() <= 4096).map(str::to_owned);
+        if self.token.is_none() { return Err(anyhow!("弹幕认证信息不完整")); }
 
         if let Some(host_list) = data["host_list"].as_array() {
             self.host_list = host_list
                 .iter()
-                .filter_map(|host| host["host"].as_str().map(|s| s.to_string()))
-                .collect();
+                .filter_map(|host| host["host"].as_str())
+                .filter(|host| host.len() <= 253 && host.ends_with(".bilibili.com")
+                    && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'.'|b'-')))
+                .take(8).map(str::to_owned).collect();
         }
 
         if self.host_list.is_empty() {
@@ -1224,6 +1179,9 @@ impl BilibiliDanmakuClient {
     }
 
     async fn handle_message(&self, data: &[u8]) -> Result<()> {
+        if self.selected.as_ref().is_some_and(|selected|!selected.is_current(&self.app_config)) {
+            return Err(anyhow!("弹幕账号已变化"));
+        }
         // A preceding command in this frame can await remote work. Capture
         // every sample first so it cannot inherit a later relay's identity.
         let at = crate::storage::now();
@@ -1233,23 +1191,35 @@ impl BilibiliDanmakuClient {
             .flatten()
             .filter(|_| crate::cluster::local_monitoring_allowed(&self.app_config));
         let messages = decode_danmaku_messages(data)?;
-        self.record_history_messages(
-            &messages,
-            seq,
-            at,
-            observed_at,
-            crate::history::bili_sample_secs(),
-        );
+        if self.chat { self.observe_chat(&messages, at); }
+        if !crate::cluster::local_monitoring_allowed(&self.app_config) { return Ok(()); }
+        if self.safety {
+            self.record_history_messages(&messages, seq, at, observed_at, crate::history::bili_sample_secs());
+        }
         let warnings = warning_tracker();
-        let warning_events: Vec<_> = messages
-            .iter()
-            .map(|message| capture_warning_message(self.room_id, &warnings, message))
-            .collect();
+        let warning_events: Vec<_> = messages.iter().map(|message| {
+            self.safety.then(|| capture_warning_message(self.room_id, &warnings, message)).flatten()
+        }).collect();
         for (message, warning) in messages.into_iter().zip(warning_events) {
-            self.process_captured_danmaku_command(&message, warning)
-                .await;
+            let chat = message.cmd.split(':').next() == Some("DANMU_MSG");
+            if (chat && self.chat) || (!chat && self.safety) {
+                self.process_captured_danmaku_command(&message, warning).await;
+            }
         }
         Ok(())
+    }
+
+    fn observe_chat(&self, messages: &[DanmakuMessage], at: u64) {
+        if !self.conversation.as_ref().is_some_and(|current| current())
+            || self.selected.as_ref().is_some_and(|selected|!selected.is_current(&self.app_config)) { return; }
+        let sender_uid = self.config.dede_user_id.parse::<u64>().ok().filter(|uid| *uid > 0);
+        for message in messages {
+            if message.cmd.split(':').next() != Some("DANMU_MSG") { continue; }
+            if let Some(event) = message.info.as_ref()
+                .and_then(|info| crate::danmaku_bot::events::parse(self.room_id, info, at)) {
+                crate::danmaku_bot::events::observe(event, sender_uid);
+            }
+        }
     }
 
     fn record_history_messages(
@@ -1306,81 +1276,27 @@ impl BilibiliDanmakuClient {
         match message.cmd.as_str() {
             // Captured as one observation above, before any command awaits.
             "WATCHED_CHANGE" | "ONLINE_RANK_COUNT" => {}
-            "DANMU_MSG" => {
-                if let Some(info) = &message.info {
-                    if let Some(info_array) = info.as_array() {
-                        if info_array.len() > 2 {
-                            // Extract danmaku text and user info
-                            let danmaku_text = info_array[1].as_str().unwrap_or("");
-                            // Only allocate new string if replacement is needed
-                            let danmaku_text = if danmaku_text.contains("％") {
-                                danmaku_text.replace("％", "%")
-                            } else {
-                                danmaku_text.to_string()
-                            };
-                            let user_info = info_array[2].as_array();
-                            let uid = user_info
-                                .and_then(|u| u.first())
-                                .and_then(|n| n.as_u64())
-                                .unwrap_or(0);
-                            let uname = user_info
-                                .and_then(|u| u.get(1))
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim();
-                            let sender = if uname.is_empty() {
-                                "未知发送者".to_string()
-                            } else {
-                                safe_text(uname, 64)
-                            };
-
-                            // Get owner UID from config
-                            let owner_uid = self.config.dede_user_id.parse::<u64>().unwrap_or(0);
-
-                            // Log every danmaku message
-                            // info!("[{}]: {}", username, danmaku_text);
-
-                            // Process owner-only commands
-                            if danmaku_text.contains("%查询") || danmaku_text.contains("%转播")
-                            {
-                                if uid == owner_uid {
-                                    // Owner can always use all commands
-                                    let formatted_message = format!(" :{}", danmaku_text);
-                                    crate::plugins::danmaku::process_danmaku_with_owner(
-                                        &formatted_message,
-                                        true, // is_owner = true
-                                        &sender,
-                                    )
-                                    .await;
-                                } else if self.enable_commands.load(Ordering::Relaxed)
-                                    && danmaku_text.contains("%转播")
-                                {
-                                    // Non-owners can use commands "%转播" only when enabled
-                                    let formatted_message = format!(" :{}", danmaku_text);
-                                    crate::plugins::danmaku::process_danmaku_with_owner(
-                                        &formatted_message,
-                                        false, // is_owner = false
-                                        &sender,
-                                    )
-                                    .await;
-                                } else if danmaku_text.contains("%查询") {
-                                    let formatted_message = format!(" :{}", danmaku_text);
-                                    crate::plugins::danmaku::process_danmaku_with_owner(
-                                        &formatted_message,
-                                        false, // is_owner = false
-                                        &sender,
-                                    )
-                                    .await;
-                                } else {
-                                    crate::plugins::danmaku::reject_disabled_danmaku_target(
-                                        &self.app_config.cluster.node_id,
-                                        &danmaku_text,
-                                        &sender,
-                                    );
-                                }
-                            }
-                        }
-                    }
+            cmd if cmd.split(':').next() == Some("DANMU_MSG") => {
+                let Some(event) = message.info.as_ref().and_then(|info|
+                    crate::danmaku_bot::events::parse(self.room_id, info, crate::storage::now())) else { return; };
+                if !event.command || crate::danmaku_bot::events::is_automation(&event) { return; }
+                let is_owner = event_is_broadcaster(&event, &self.app_config);
+                // The dedicated transport account is an output actor, never a
+                // command requester. Its echo can precede the POST response ID.
+                // The broadcaster's manual commands retain their own authority.
+                if !is_owner && event.uid.is_some_and(|uid| {
+                    self.config.dede_user_id.parse::<u64>().ok() == Some(uid)
+                }) { return; }
+                let text = event.text.replace('％', "%");
+                let sender = safe_text(&event.name, 64);
+                if is_owner || self.enable_commands.load(Ordering::Relaxed) || text.contains("%查询") {
+                    crate::plugins::danmaku::process_danmaku_with_owner(
+                        &format!(" :{text}"), is_owner, &sender,
+                    ).await;
+                } else {
+                    crate::plugins::danmaku::reject_disabled_danmaku_target(
+                        &self.app_config.cluster.node_id, &text, &sender,
+                    );
                 }
             }
             "LIVE" | "PREPARING" => {}
@@ -1623,76 +1539,169 @@ impl BilibiliDanmakuClient {
     }
 }
 
+fn event_is_broadcaster(event:&crate::danmaku_bot::events::ChatEvent,cfg:&Config)->bool {
+    let owner=cfg.bililive.credentials.dede_user_id.parse::<u64>().ok().filter(|uid|*uid>0);
+    owner.is_some() && event.uid==owner
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Shared socket/heartbeat pump for both active and conversation consumers.
+struct DanmakuConnection {
+    sender: futures_util::stream::SplitSink<Socket, Message>,
+    receiver: futures_util::stream::SplitStream<Socket>,
+    heartbeat: tokio::time::Interval,
+    heartbeat_packet: Bytes,
+    last_activity: Instant,
+}
+impl DanmakuConnection {
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        loop {
+            tokio::select! {
+                message = timeout(Duration::from_secs(60), self.receiver.next()) => {
+                    match message {
+                        Ok(Some(Ok(Message::Binary(data)))) => {
+                            self.last_activity=Instant::now();
+                            return Ok(Some(data));
+                        }
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) => return Ok(None),
+                        Ok(Some(Err(error))) => return Err(error.into()),
+                        Ok(Some(Ok(Message::Ping(data)))) => {
+                            self.last_activity=Instant::now();
+                            self.sender.send(Message::Pong(data)).await?;
+                        }
+                        Ok(Some(Ok(Message::Pong(_)))) => self.last_activity=Instant::now(),
+                        Err(_) if self.last_activity.elapsed() >= Duration::from_secs(120) => {
+                            return Err(anyhow!("弹幕连接无活动"));
+                        }
+                        _ => {}
+                    }
+                }
+                _ = self.heartbeat.tick() => {
+                    self.sender.send(Message::Binary(self.heartbeat_packet.clone())).await?;
+                    if self.last_activity.elapsed() >= Duration::from_secs(120) {
+                        return Err(anyhow!("弹幕连接无活动"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn connection_config(room_id:u64, credentials:&crate::config::Credentials)->DanmakuConfig {
+    DanmakuConfig { room_id,sessdata:credentials.sessdata.clone(),bili_jct:credentials.bili_jct.clone(),
+        dede_user_id:credentials.dede_user_id.clone(),dede_user_id_ckmd5:credentials.dede_user_id_ckmd5.clone(),
+        buvid3:credentials.buvid3.clone() }
+}
+
+/// AI-only socket never observes the stream-active stop flag or executes control.
+pub(crate) async fn run_conversation_client(
+    snapshot:crate::danmaku_bot::account::AccountSnapshot, cfg:Arc<Config>,
+)->Result<()> {
+    let Some(holder) = crate::notify::bilibili::holder_guard() else { return Ok(()); };
+    let mut client=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&snapshot.credentials),
+        cfg.clone(),Arc::new(AtomicBool::new(false)));
+    client.selected=Some(snapshot.clone());
+    client.conversation=Some(Arc::clone(&holder));
+    let current=|| holder()
+        && !crate::plugins::danmaku::is_danmaku_running() && snapshot.is_current(&cfg);
+    if !current() { return Ok(()); }
+    let mut connection=tokio::select! {
+        result=client.open_connection()=>result?,
+        _=until_receiver_changes(&snapshot,&cfg,true,Some(&holder))=>return Ok(()),
+    };
+    loop {
+        tokio::select! {
+            biased;
+            _=until_receiver_changes(&snapshot,&cfg,true,Some(&holder))=>return Ok(()),
+            data=connection.next()=>match data? {
+                Some(data)=>{
+                    if !current() { return Ok(()); }
+                    let messages=decode_danmaku_messages(&data)?;
+                    client.observe_chat(&messages,crate::storage::now());
+                }
+                None=>return Ok(()),
+            }
+        }
+    }
+}
+
+async fn until_receiver_changes(
+    snapshot:&crate::danmaku_bot::account::AccountSnapshot,
+    cfg:&Config,
+    conversation:bool,
+    holder:Option<&crate::danmaku_bot::transport::Guard>,
+) {
+    loop {
+        let role=if conversation {
+            crate::danmaku_bot::transport::conversation_wanted() && !crate::plugins::danmaku::is_danmaku_running()
+        } else { crate::cluster::local_monitoring_allowed(cfg) && !crate::plugins::danmaku::should_stop_danmaku() };
+        // A receiver belongs to the permit captured when it opened. A new
+        // local holder starts fresh even if loss/reacquisition fit between ticks.
+        let holder_changed = holder.map_or_else(
+            crate::notify::bilibili::holder_ready,
+            |current| !current(),
+        );
+        if !role || holder_changed || !snapshot.is_current(cfg) || !crate::config::config_is_current(cfg) { return; }
+        crate::danmaku_bot::events::tick();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Active receiver reconnects from a fresh committed account. Until viewer-account
+/// safety coverage is proven, the main account has a narrow safety-only socket.
+pub(crate) async fn run_active_danmaku_client(enable_commands:Arc<AtomicBool>) -> Result<()> {
+    loop {
+        if crate::plugins::danmaku::should_stop_danmaku() { return Ok(()); }
+        let cfg=crate::config::load_config().await.map_err(|_|anyhow!("弹幕配置不可用"))?;
+        if !crate::cluster::local_monitoring_allowed(&cfg) { return Ok(()); }
+        let snapshot=crate::danmaku_bot::account::snapshot(&cfg).ok().flatten();
+        let cfg=Arc::new(cfg);
+        if let Some(snapshot)=snapshot {
+            let capability=async {
+                crate::danmaku_bot::transport::refresh_length(&snapshot).await;
+                std::future::pending::<()>().await;
+            };
+            tokio::pin!(capability);
+            let mut chat=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&snapshot.credentials),cfg.clone(),enable_commands.clone());
+            chat.selected=Some(snapshot.clone());
+            let holder=chat.conversation.clone();
+            let result=if snapshot.dedicated {
+                chat.safety=false;
+                let mut safety=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&cfg.bililive.credentials),cfg.clone(),enable_commands.clone());
+                safety.chat=false;
+                tokio::select! {
+                    result=async {tokio::try_join!(chat.reconnect(),safety.reconnect()).map(|_|())}=>result,
+                    _=&mut capability=>Ok(()),
+                    _=until_receiver_changes(&snapshot,&cfg,false,holder.as_ref())=>Ok(()),
+                }
+            } else {
+                tokio::select! {
+                    result=chat.reconnect()=>result,
+                    _=&mut capability=>Ok(()),
+                    _=until_receiver_changes(&snapshot,&cfg,false,holder.as_ref())=>Ok(()),
+                }
+            };
+            if let Err(error)=result { warn!("弹幕连接重连：{}",safe_diagnostic(&error.to_string())); }
+        } else {
+            // Account synchronization cannot suspend broadcaster safety events.
+            let mut safety=BilibiliDanmakuClient::new(connection_config(cfg.bililive.room.max(0) as u64,&cfg.bililive.credentials),cfg.clone(),enable_commands.clone());
+            safety.chat=false;
+            tokio::select! { _=safety.connect()=>{}, _=tokio::time::sleep(Duration::from_secs(10))=>{} }
+        }
+        tokio::select! {
+            _=crate::plugins::danmaku::wait_danmaku_stop_signal()=>return Ok(()),
+            _=tokio::time::sleep(Duration::from_secs(2))=>{},
+        }
+    }
+}
+
 pub async fn run_native_danmaku_client(
     config: DanmakuConfig,
     app_config: Arc<Config>,
     enable_commands: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut client = BilibiliDanmakuClient::new(config, app_config, enable_commands);
-    let mut reconnect_attempts = 0;
-    let max_reconnect_attempts = 10;
-
-    loop {
-        // Check for stop signal
-        if crate::plugins::danmaku::should_stop_danmaku() {
-            info!("收到停止信号，退出弹幕客户端");
-            break;
-        }
-
-        let Some(result) = crate::plugins::danmaku::until_danmaku_stopped(client.connect()).await
-        else {
-            info!("收到停止信号，退出弹幕客户端");
-            break;
-        };
-        match result {
-            Ok(_) => {
-                info!("弹幕连接正常结束，准备重连");
-                reconnect_attempts = 0; // Reset counter on successful connection
-
-                // Check if this was an intentional stop
-                if crate::plugins::danmaku::should_stop_danmaku() {
-                    info!("停止信号已确认，退出弹幕客户端");
-                    break;
-                }
-
-                // Otherwise it was unexpected - try to reconnect
-                warn!("弹幕连接意外断开，2 秒后重连");
-                tokio::select! {
-                    _ = crate::plugins::danmaku::wait_danmaku_stop_signal() => {
-                        info!("收到停止信号，退出弹幕客户端");
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                }
-            }
-            Err(e) => {
-                reconnect_attempts += 1;
-                error!(
-                    "弹幕连接异常（第 {} 次）：{}",
-                    reconnect_attempts,
-                    safe_diagnostic(&e.to_string())
-                );
-
-                if reconnect_attempts >= max_reconnect_attempts {
-                    error!("弹幕重连次数已达上限，放弃本场连接");
-                    break;
-                }
-
-                // Exponential backoff with jitter
-                let delay = std::cmp::min(5 * reconnect_attempts, 60);
-                info!("{} 秒后重连弹幕", delay);
-                tokio::select! {
-                    _ = crate::plugins::danmaku::wait_danmaku_stop_signal() => {
-                        info!("收到停止信号，退出弹幕客户端");
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(delay as u64)) => {}
-                }
-            }
-        }
-    }
-
-    Ok(())
+    BilibiliDanmakuClient::new(config, app_config, enable_commands).reconnect().await
 }
 
 #[cfg(test)]
@@ -1991,6 +2000,38 @@ mod tests {
         assert!(output.contains("[弹幕 转播]"));
         assert!(output.contains("（示例用户001）"), "{output}");
         assert!(!client.enable_commands.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn dedicated_transport_command_echo_is_inert_before_send_acknowledgement() {
+        let mut client = client_for_messages();
+        client.config.dede_user_id = "9".into();
+        Arc::make_mut(&mut client.app_config)
+            .bililive
+            .credentials
+            .dede_user_id = "7".into();
+        let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::DEBUG);
+        let message = DanmakuMessage {
+            cmd: "DANMU_MSG".into(),
+            info: Some(serde_json::json!([
+                [],
+                "%转播%YT%示例频道001%其他单机",
+                [9, "专用机器人"]
+            ])),
+            data: None,
+            msg: None,
+        };
+        client
+            .process_danmaku_command(&message)
+            .with_subscriber(dispatch)
+            .await;
+        assert!(logs.text().is_empty(), "robot output must not enter command dispatch");
+        let main = crate::danmaku_bot::events::parse(
+            1,
+            &serde_json::json!([[], "%转播%YT%频道%分区", [7, "房主"]]),
+            1,
+        ).unwrap();
+        assert!(event_is_broadcaster(&main, &client.app_config));
     }
 
     #[test]
@@ -3010,5 +3051,59 @@ mod tests {
             tracker.event_is_current(&mask),
             "a refinement must not invalidate the mask leader's queued event"
         );
+    }    #[test]
+    fn bot_transport_does_not_inherit_broadcaster_command_authority() {
+        let mut cfg=crate::test_support::config("local",0);
+        cfg.bililive.credentials.dede_user_id="7".into();
+        let event=crate::danmaku_bot::events::parse(1,&serde_json::json!([[],"%查询",[7,"房主"]]),1).unwrap();
+        assert!(event_is_broadcaster(&event,&cfg));
+        let bot=crate::danmaku_bot::events::parse(1,&serde_json::json!([[],"%查询",[9,"机器人"]]),1).unwrap();
+        assert!(!event_is_broadcaster(&bot,&cfg));
+        cfg.bililive.credentials.dede_user_id.clear();
+        let unknown=crate::danmaku_bot::events::parse(1,&serde_json::json!([[],"%查询",[0,""]]),1).unwrap();
+        assert!(!event_is_broadcaster(&unknown,&cfg));
     }
+
+    #[test]
+    fn failed_authentication_never_becomes_an_authenticated_room() {
+        let rejected=BilibiliDanmakuClient::create_packet(8,br#"{"code":-101}"#).unwrap();
+        assert!(decode_danmaku_messages(&rejected).is_err());
+        let accepted=BilibiliDanmakuClient::create_packet(8,br#"{"code":0}"#).unwrap();
+        assert!(decode_danmaku_messages(&accepted).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_socket_pump_decodes_chat_and_safety_then_observes_close() {
+        crate::install_crypto_provider();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let expected=serde_json::json!({"cmd":"DANMU_MSG:4:0:2:2:2:0","info":[[],"你好",[7,"观众"]]});
+        let mut packet=BilibiliDanmakuClient::create_packet(OP_MESSAGE,&serde_json::to_vec(&expected).unwrap()).unwrap();
+        packet.extend(BilibiliDanmakuClient::create_packet(OP_MESSAGE,br#"{"cmd":"CUT_OFF","msg":"reason"}"#).unwrap());
+        let server=tokio::spawn(async move {
+            let (socket,_)=listener.accept().await.unwrap();
+            let mut socket=tokio_tungstenite::accept_async(socket).await.unwrap();
+            socket.send(Message::Ping(vec![1,2].into())).await.unwrap();
+            socket.send(Message::Binary(packet.into())).await.unwrap();
+            // Read the pong/heartbeat so the normal close handshake remains clean.
+            while let Some(Ok(message))=socket.next().await {
+                if matches!(message,Message::Pong(_)) {break;}
+            }
+            socket.close(None).await.unwrap();
+        });
+        let (socket,_)=connect_async(format!("ws://{address}")).await.unwrap();
+        let (sender,receiver)=socket.split();
+        let mut pump=DanmakuConnection{sender,receiver,heartbeat:interval(Duration::from_secs(30)),
+            heartbeat_packet:BilibiliDanmakuClient::create_heartbeat_packet().unwrap().into(),last_activity:Instant::now()};
+        let wire=timeout(Duration::from_secs(2),pump.next()).await.unwrap().unwrap().unwrap();
+        let rows=decode_danmaku_messages(&wire).unwrap();
+        assert_eq!(rows.len(),2);
+        let event=crate::danmaku_bot::events::parse(1,rows[0].info.as_ref().unwrap(),1).unwrap();
+        assert_eq!(event.text,"你好");
+        assert_eq!(event.uid,Some(7));
+        assert_eq!(rows[1].cmd,"CUT_OFF");
+        assert!(timeout(Duration::from_secs(2),pump.next()).await.unwrap().unwrap().is_none());
+        server.await.unwrap();
+    }
+
 }

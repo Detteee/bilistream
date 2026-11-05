@@ -70,8 +70,8 @@ struct RosterLogin {
     name: String,
 }
 
-/// Per asked login, its live stream or `None` (offline or unknown), and the
-/// roster entries the lists read them for.
+/// Per answered login, its live stream or `None` (explicitly offline), and
+/// the roster entries the lists read them for. Missing entries are unknown.
 #[derive(Debug, Default, Clone)]
 struct Answers {
     live: HashMap<String, Option<TwitchLive>>,
@@ -88,6 +88,14 @@ struct PollState {
 }
 
 impl PollState {
+    fn offline_at(&self, login: &str, now: Instant) -> Option<Instant> {
+        if self.failing || !matches!(self.answers.live.get(login), Some(None)) {
+            return None;
+        }
+        self.answered_at
+            .filter(|at| now.saturating_duration_since(*at) < FRESH_FOR)
+    }
+
     /// Keeps a successful answer. Returns the target login when it turned live
     /// (its last answer was missing or offline), and whether the lists read
     /// these answers and they changed.
@@ -239,17 +247,27 @@ fn roster_from_value(json: &serde_json::Value) -> Vec<RosterLogin> {
 fn parse_live(
     response: &serde_json::Value,
     asked: &[String],
-) -> HashMap<String, Option<TwitchLive>> {
-    // Unknown logins come back as null, so every asked login starts offline.
-    let mut live: HashMap<String, Option<TwitchLive>> =
-        asked.iter().map(|login| (login.clone(), None)).collect();
-    let users = response["data"]["users"].as_array().into_iter().flatten();
+) -> Result<HashMap<String, Option<TwitchLive>>, &'static str> {
+    let users = response["data"]["users"]
+        .as_array()
+        .ok_or("Twitch GraphQL 未返回频道状态列表")?;
+    let mut live = HashMap::with_capacity(asked.len());
     for user in users {
         let Some(login) = user["login"].as_str().map(normalize) else {
             continue;
         };
-        let stream = &user["stream"];
-        // The monitor's own check: a rerun is not live.
+        if !asked.contains(&login) {
+            continue;
+        }
+        let Some(stream) = user.get("stream") else {
+            continue;
+        };
+        // Null users, omitted fields and unknown stream types carry no
+        // offline evidence. A named user's null stream or rerun does.
+        if stream.is_null() || stream["type"] == "rerun" {
+            live.insert(login, None);
+            continue;
+        }
         if stream["type"] != "live" {
             continue;
         }
@@ -269,7 +287,7 @@ fn parse_live(
             }),
         );
     }
-    live
+    Ok(live)
 }
 
 async fn fetch_live(
@@ -294,7 +312,7 @@ async fn fetch_live(
         {
             return Err("Twitch GraphQL 返回错误".into());
         }
-        live.extend(parse_live(&body, chunk));
+        live.extend(parse_live(&body, chunk)?);
     }
     Ok(live)
 }
@@ -365,17 +383,13 @@ async fn poll_pass(cfg: &Config) {
     }
 }
 
-/// When the status-page roster last answered, if that answer is still fresh and
-/// really scanned a roster. `None` means nobody answered — no evidence either
-/// way, so a caller must not read it as "offline".
-pub(crate) fn roster_answered() -> Option<Instant> {
-    with_state(|state| {
-        let fresh = state.answered_at.is_some_and(|at| at.elapsed() < FRESH_FOR);
-        match state.answered_at {
-            Some(at) if fresh && !state.answers.roster.is_empty() => Some(at),
-            _ => None,
-        }
-    })
+/// An actual offline answer for this canonical login. An omitted or filtered
+/// live card is not evidence, nor is a successful answer for another login.
+pub(crate) fn offline_at(login: &str) -> Option<Instant> {
+    #[cfg(test)]
+    return watch_test::with_lock(|| with_state(|state| state.offline_at(login, Instant::now())));
+    #[cfg(not(test))]
+    with_state(|state| state.offline_at(login, Instant::now()))
 }
 
 /// GQL `user.stream.id` for this login while the overlay answer is still fresh.
@@ -804,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn gql_answers_cover_every_asked_login() {
+    fn gql_answers_preserve_explicit_offline_and_keep_unknown_logins_unanswered() {
         let body = json!({"data": {"users": [
             {"login": "urs_toko", "profileImageURL": "https://a/p.png", "stream": {
                 "id": "316566340211", "title": "宿題", "type": "live", "viewersCount": 1413,
@@ -815,15 +829,62 @@ mod tests {
             {"login": "rerun_ch", "stream": {"id": "1", "title": "old", "type": "rerun"}}
         ]}});
         let asked = ["urs_toko", "no_such_user", "kamito_jp", "rerun_ch"].map(str::to_string);
-        let live = parse_live(&body, &asked);
-        assert_eq!(live.len(), 4);
+        let live = parse_live(&body, &asked).unwrap();
+        assert_eq!(live.len(), 3);
         let toko = live["urs_toko"].as_ref().unwrap();
         assert_eq!(toko.viewers, Some(1413));
         assert_eq!(toko.game.as_deref(), Some("Teamfight Tactics"));
         assert_eq!(toko.avatar.as_deref(), Some("https://a/p.png"));
-        assert!(live["no_such_user"].is_none());
+        assert!(!live.contains_key("no_such_user"));
         assert!(live["kamito_jp"].is_none());
         assert!(live["rerun_ch"].is_none(), "a rerun is not live");
+    }
+
+    #[test]
+    fn malformed_and_partial_gql_answers_never_invent_offline_evidence() {
+        let asked = ["urs_toko", "missing", "other_type", "offline"].map(str::to_string);
+        for body in [
+            json!({}),
+            json!({"data":null}),
+            json!({"data":{"users":null}}),
+        ] {
+            assert!(parse_live(&body, &asked).is_err());
+        }
+        let partial = json!({"data":{"users":[
+            {"login":"urs_toko"},
+            {"login":"other_type","stream":{"type":"unknown"}},
+            {"login":"offline","stream":null},
+            {"login":"not_requested","stream":null},
+            null
+        ]}});
+        let at = Instant::now();
+        let mut state = PollState::default();
+        state.record(
+            Answers {
+                live: parse_live(&partial, &asked).unwrap(),
+                roster: vec![toko()],
+            },
+            None,
+            at,
+        );
+        assert_eq!(state.answers.live.len(), 1);
+        assert_eq!(state.offline_at("offline", at), Some(at));
+        for login in ["urs_toko", "missing", "other_type", "not_requested"] {
+            assert_eq!(state.offline_at(login, at), None, "{login}");
+        }
+        let unchanged = apply(
+            vec![item(
+                "still-live",
+                "live",
+                Some("https://twitch.tv/urs_toko"),
+            )],
+            &state.answers,
+        );
+        assert_eq!(
+            unchanged.len(),
+            1,
+            "missing stream metadata must not remove a live card"
+        );
     }
 
     #[test]
@@ -887,6 +948,29 @@ mod tests {
         wake_monitor("URS_toko");
         assert!(take_monitor_wake("urs_toko"));
         assert!(!take_monitor_wake("urs_toko"), "taking clears it");
+    }
+
+    #[test]
+    fn offline_evidence_requires_the_requested_login_and_a_fresh_successful_answer() {
+        let at = Instant::now();
+        let mut state = PollState::default();
+        state.record(answers(None), None, at);
+        assert_eq!(state.offline_at("urs_toko", at), Some(at));
+        assert_eq!(state.offline_at("unanswered", at), None);
+        assert_eq!(state.offline_at("urs_toko", at + FRESH_FOR), None);
+        state.failing = true;
+        assert_eq!(state.offline_at("urs_toko", at), None);
+        state.failing = false;
+        state.record(
+            Answers {
+                live: answers(Some(live("still online"))).live,
+                roster: Vec::new(),
+            },
+            None,
+            at,
+        );
+        assert_eq!(state.offline_at("urs_toko", at), None);
+        assert!(apply(Vec::new(), &state.answers).is_empty());
     }
 
     #[test]

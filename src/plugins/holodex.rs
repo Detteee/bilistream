@@ -335,12 +335,38 @@ pub async fn recent_streams(channel_id: &str, limit: usize) -> Result<Vec<Recent
     }
     let api_key = holodex_api_key().await?;
     let client = pooled_client(None).map_err(|error| error.to_string())?;
-    let url = format!(
-        "https://holodex.net/api/v2/channels/{channel_id}/videos?include=mentions&limit={}",
-        limit.min(50)
-    );
-    let body = holodex_body(&client, &url, &api_key).await?;
-    Ok(recent_from(&body, limit))
+    recent_streams_with(
+        &client,
+        "https://holodex.net/api/v2",
+        &api_key,
+        channel_id,
+        limit,
+    )
+    .await
+}
+
+/// Same bounded history reader with an explicitly captured key. Reply tools
+/// use their own Store snapshot; captions keep the configured wrapper above.
+pub(crate) async fn recent_streams_with(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    channel_id: &str,
+    limit: usize,
+) -> Result<Vec<RecentStream>, String> {
+    if channel_id.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut url = reqwest::Url::parse(base).map_err(|_| "Holodex URL 无效")?;
+    url.path_segments_mut()
+        .map_err(|_| "Holodex URL 无效")?
+        .pop_if_empty()
+        .extend(["channels", channel_id, "videos"]);
+    url.query_pairs_mut()
+        .append_pair("include", "mentions")
+        .append_pair("limit", &limit.min(50).to_string());
+    let body = holodex_body(client, url.as_str(), api_key).await?;
+    Ok(recent_from(&body, limit.min(50)))
 }
 
 /// Who the streamer is live with right now, according to Holodex.

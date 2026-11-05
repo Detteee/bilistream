@@ -386,6 +386,7 @@ pub(crate) fn empty_node(
         notify_watch_sync: None,
         notify_group_watch_sync: None,
         notify_bot_profile_sync_version: None,
+        danmaku_bot_version: None,
         notify_bot_profile: None,
         notify_bot_owner: None,
         bili_live: None,

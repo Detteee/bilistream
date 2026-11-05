@@ -1,0 +1,239 @@
+//! One inbox loop and coalesced control/consolidation maintenance.
+use super::*;
+
+/// Completion owns the captured room lifetime. Policy revocation/cancellation
+/// must release its inflight mark without mutating a replacement room.
+struct ConsolidationFlight {
+    room: Arc<Mutex<Room>>,
+    id: u64,
+    binding: (u64, u64, u64, u64),
+    owner: Option<authority::Permit>,
+    window: Option<llm::memory::ConsolidationWindow>,
+}
+
+impl ConsolidationFlight {
+    fn capture(room: &Arc<Mutex<Room>>, current: &Guard, at: u64) -> Option<Self> {
+        let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
+        if !current() {
+            return None;
+        }
+        let id = held.id;
+        let window = held.book.take_consolidation(&group(id), at)?;
+        Some(Self {
+            room: Arc::clone(room),
+            id,
+            binding: held.binding,
+            owner: held.owner.clone(),
+            window: Some(window),
+        })
+    }
+
+    fn finish(&mut self, result: Result<llm::memory::ConsolidationCounts, &'static str>) {
+        let Some(window) = self.window.take() else {
+            return;
+        };
+        let mut held = self.room.lock().unwrap_or_else(|p| p.into_inner());
+        if held.id == self.id && held.binding == self.binding && held.owner == self.owner {
+            held.book
+                .finish_consolidation(&group(self.id), &window, result, now().max(window.now));
+        }
+    }
+}
+impl Drop for ConsolidationFlight {
+    fn drop(&mut self) {
+        self.finish(Err("cancelled"));
+    }
+}
+
+pub(super) async fn run(
+    mut rx: mpsc::Receiver<ChatEvent>,
+    alive: Arc<AtomicBool>,
+    room: Arc<Mutex<Room>>,
+) {
+    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            event=rx.recv()=>match event { Some(event)=> session::handle(&room,event,&alive).await, None=>break },
+            _=ticker.tick()=> {
+                let pending={ room.lock().unwrap_or_else(|p|p.into_inner()).pending.take() };
+                if let Some(event)=pending { turn::admit(&room,event,&alive).await; }
+                maintenance(&room,&alive).await;
+            }
+        }
+    }
+}
+
+pub(super) async fn checkpoint(
+    room: &Arc<Mutex<Room>>,
+    ctx: &Context,
+    guard: &Guard,
+    initial: bool,
+) -> bool {
+    let at = now();
+    let control = {
+        let held = room.lock().unwrap_or_else(|p| p.into_inner());
+        if held.baseline && (initial || at.saturating_sub(held.saved_at) < CHECKPOINT_SECS) {
+            return true;
+        }
+        llm::memory::bilibili::Control {
+            room_id: held.id,
+            at,
+            tasks: held.tasks.control(at),
+            judge: held.judge.control(at),
+            social: held.book.control(&group(held.id), at),
+            asked: llm::memory::lock(&ctx.memory)
+                .control_asked(llm::memory::Scope::Bilibili(held.id), at),
+            unknown_until: held.unknown_until,
+        }
+    };
+    let store = Arc::clone(&ctx.store);
+    let writer = ctx.cfg.cluster.node_id.clone();
+    let current = Arc::clone(guard);
+    let saved = tokio::task::spawn_blocking(move || {
+        llm::memory::bilibili::mutate(&store, &writer, current, move |record| {
+            record.control = control;
+            Ok(())
+        })
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
+    if !(guard)() {
+        return false;
+    }
+    held.baseline = saved;
+    if saved {
+        held.saved_at = at;
+        held.restored_revision = ctx
+            .store
+            .revision(llm::memory::bilibili::RECORD)
+            .ok()
+            .flatten();
+    }
+    saved
+}
+
+async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
+    let Some((ctx, account, policy, guard)) = resolve(alive) else {
+        room.lock().unwrap_or_else(|p| p.into_inner()).abort();
+        *VIEW.lock().unwrap_or_else(|p| p.into_inner()) =
+            serde_json::json!({"ready":false,"reason":"qq_holder_or_account_unavailable"});
+        return;
+    };
+    if !session::prepare(room, &ctx, &account, &guard).await {
+        return;
+    }
+    emotes::maintain(room, &ctx, &account, &guard, policy.enabled);
+    let (unknown, baseline) = {
+        let held = room.lock().unwrap_or_else(|p| p.into_inner());
+        (held.unknown_until, held.baseline)
+    };
+    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.enabled&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.enabled,"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id});
+    if !policy.enabled || (ctx.cfg.cluster.enabled && !sync::reconciled()) {
+        return;
+    }
+    if !checkpoint(room, &ctx, &guard, false).await
+        || now() < unknown
+        || !(policy.episodic || policy.members)
+    {
+        return;
+    }
+    // Load fallible settings before marking the book inflight.
+    let Ok(settings) = ctx.settings.load() else {
+        return;
+    };
+    let Some(admission) = llm::memory::Memory::begin_consolidation(&ctx.memory) else {
+        return;
+    };
+    let Some(mut flight) = ConsolidationFlight::capture(room, &guard, now()) else {
+        return;
+    };
+    let routes = llm::plan_routes(&settings.config.0.llm, &settings.llm_providers).reply;
+    let options = llm::memory::ConsolidationOptions {
+        episodes: policy.episodic,
+        members: policy.members,
+        policy: settings.config.0.llm.memory.clone(),
+    };
+    let task = tokio::spawn(async move {
+        let _admission = admission;
+        let Some(window) = flight.window.as_ref() else {
+            return;
+        };
+        let result = llm::memory::bilibili::consolidate(
+            llm::memory::bilibili::Consolidation {
+                store: ctx.store,
+                http: &ctx.http,
+                routes: &routes,
+                room: account.room_id,
+                writer: ctx.cfg.cluster.node_id.clone(),
+                current: Arc::clone(&guard),
+            },
+            window,
+            &options,
+        )
+        .await;
+        flight.finish(if guard() { result } else { Err("cancelled") });
+    });
+    room.lock().unwrap_or_else(|p| p.into_inner()).consolidation = Some(task.abort_handle());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn populated(id: u64, binding: (u64, u64, u64, u64), at: u64) -> Room {
+        let mut room = Room {
+            id,
+            binding,
+            ..Default::default()
+        };
+        for index in 0..20 {
+            room.book.entry_from(
+                &group(id),
+                at,
+                llm::room::LogLine::member(
+                    at,
+                    Some("viewer"),
+                    "值得留下的直播间事实",
+                    false,
+                    false,
+                    format!("question-{index}"),
+                ),
+                Signal::NameHit,
+                Some("viewer"),
+            );
+        }
+        room
+    }
+
+    #[tokio::test]
+    async fn cancelled_consolidation_releases_original_book_but_not_replacement() {
+        let at = now();
+        let room = Arc::new(Mutex::new(populated(42, (222, 1, 1, 0), at)));
+        let live: Guard = Arc::new(|| true);
+        let flight = ConsolidationFlight::capture(&room, &live, at).unwrap();
+        assert_eq!(room.lock().unwrap().book.consolidating(), 1);
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _flight = flight;
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        waiting.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(room.lock().unwrap().book.consolidating(), 0);
+        // Failed/cancelled work remains pending and can retry after its normal
+        // cooldown; it is neither silently marked processed nor stuck forever.
+        let retry_at = now().max(at) + 601;
+        let retry = ConsolidationFlight::capture(&room, &live, retry_at).unwrap();
+        let changed_at = retry_at + 1;
+        *room.lock().unwrap() = populated(42, (222, 2, 1, 0), changed_at);
+        let replacement = ConsolidationFlight::capture(&room, &live, changed_at).unwrap();
+        drop(retry);
+        assert_eq!(room.lock().unwrap().book.consolidating(), 1);
+        drop(replacement);
+        assert_eq!(room.lock().unwrap().book.consolidating(), 0);
+    }
+}

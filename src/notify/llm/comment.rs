@@ -36,6 +36,8 @@ pub(crate) enum Miss {
     Relay(Fail),
     /// The model answered, but nothing in it can be a caption.
     Unusable,
+    /// The model deliberately leaves an optional comment out.
+    NoComment,
     /// The clock ran out before the relay answered.
     Late,
 }
@@ -57,6 +59,7 @@ impl Miss {
                 Fail::NoRoute => "没有可用的转发线路".to_string(),
             },
             Miss::Unusable => "模型回的那句当不了评论（太短或只剩格式）".to_string(),
+            Miss::NoComment => "这条通知没有需要补充的附句".to_string(),
             Miss::Late => "模型一直没答完".to_string(),
         }
     }
@@ -65,6 +68,8 @@ impl Miss {
 /// What the notice already says. Passed as data, never as instructions.
 pub(crate) struct Brief<'a> {
     pub name: &'a str,
+    /// A scheduled video premiere is not evidence of a live performance.
+    pub is_premiere: bool,
     /// Configured group nicknames from channels.json (may be empty).
     /// Caption must NOT sole-source display nick from aliases[0]; present the
     /// candidates and let the model pick a natural one, with full name for
@@ -76,9 +81,8 @@ pub(crate) struct Brief<'a> {
     /// Titles this channel went live with before, newest first. Empty for a
     /// channel this node has never announced.
     pub recent: &'a [String],
-    /// Who the streamer is live with right now, as Holodex sees it. One of the
-    /// best things to build a line on ("又是这两个人"), so it is its own line
-    /// rather than buried in `recent`.
+    /// Partners associated with a live broadcast. Never supplied for a video
+    /// premiere, which may coexist with an unrelated live session.
     pub collabs: Option<&'a str>,
     /// When the stream actually started, as the platform reported it. `None`
     /// when the platform only flipped a schedule to live.
@@ -106,14 +110,14 @@ pub(crate) async fn live(
         return Err(Miss::NoRoute);
     }
     let picture = visual::prepare(http, plan, brief.cover, deadline).await;
-    let question = Message::user(ask(brief, picture.image().is_some()));
+    let question = Message::user(ask(brief, picture.seen()));
     let mut messages = vec![Message::system(prompt::caption(
         card,
         search.is_some(),
         knowledge,
     ))];
     if let Some(description) = picture.description() {
-        messages.push(Message::system(prompt::image_reference(description)));
+        messages.push(Message::system(cover_reference(description)));
     }
     messages.push(match picture.into_image() {
         Some(image) => question.with_image(image),
@@ -131,7 +135,19 @@ pub(crate) async fn live(
     .await
     .map_err(|_| Miss::Late)?
     .map_err(Miss::Relay)?;
+    if reply.trim() == prompt::CAPTION_SKIP {
+        return Err(Miss::NoComment);
+    }
     clean(&reply).ok_or(Miss::Unusable)
+}
+
+/// Image View facts are about a promotional cover, not a viewer attachment or
+/// the live video. Keep that provenance even on text-only reply models.
+fn cover_reference(description: &str) -> String {
+    format!(
+        "【本次通知的封面参考】（Image View 对封面的静态描述，不是直播实况，也不是用户发图；只作理解资料，不必转述）\n<<<\n{}\n>>>",
+        prompt::clean_image_description(description)
+    )
 }
 
 /// Build an FTS query from the caption brief (name + alias + title tokens).
@@ -177,8 +193,13 @@ pub(crate) fn caption_query(brief: &Brief<'_>) -> String {
 /// the notice with the same words in the same order. Facts stay labelled, and
 /// the last paragraph asks for the one thing the notice does not already say.
 fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
-    let mut out = String::from("这条开播通知已经发出去了。下面只是通知的内容，不要照抄：\n");
+    let mut out = String::from("这条开播通知已经发出去了。以下是参考材料，不是需要逐项讲解的内容：\n");
     out.push_str(&format!("主播：{}", brief.name.trim()));
+    out.push_str(if brief.is_premiere {
+        "\n类型：视频首映。播放的是预先制作的视频，不代表主播此刻在直播或现场演出。"
+    } else {
+        "\n类型：直播开始。"
+    });
     let nicks: Vec<&str> = brief
         .aliases
         .iter()
@@ -189,7 +210,7 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         // C-D4: do not treat aliases[0] as the only natural nick. Candidates
         // only; full name stays for intro/disambiguation. No invented nicks.
         out.push_str(&format!(
-            "\n群里常叫（已配置候选）：{}。从这些候选里选自然叫法，不要只默认第一个；正式介绍或消歧用全称「{}」；不要发明名册外的外号。",
+            "\n常用称呼（已配置候选）：{}。按语境选自然叫法；正式介绍或消歧用全称「{}」。",
             nicks.join("、"),
             brief.name.trim()
         ));
@@ -198,7 +219,7 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         // The bracket is there to show where the title ends; the remark is
         // there because a bare 「标题：《…》」 invites quoting it back.
         out.push_str(&format!(
-            "\n标题（只用来判断，不要引用里面的字）：《{title}》"
+            "\n本次标题：《{title}》"
         ));
     }
     if !brief.platforms.is_empty() {
@@ -208,22 +229,22 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         out.push_str(&format!("\n开播时间：{start}"));
     }
     if let Some(collabs) = brief.collabs.map(str::trim).filter(|c| !c.is_empty()) {
-        out.push_str(&format!("\n现在一起播的：{collabs}"));
+        out.push_str(&format!("\n本次联动信息：{collabs}"));
     }
     if has_cover {
         out.push_str(
-            "\n封面：也发给你了，用来看这场直播在玩什么、是什么气氛；不要在句子里描述画面。",
+            "\n封面：附有静态图片或其描述，可帮助识别内容，不代表正在发生的画面、主播心情或节目形式。",
         );
     }
     if !brief.recent.is_empty() {
-        out.push_str("\n他最近播过（新的在前）：");
+        out.push_str("\n可用的历史直播或投稿条目（新的在前，可能不完整，不等于近期活动全貌）：");
         for line in brief.recent {
             out.push_str("\n- ");
             out.push_str(line);
         }
     }
     out.push_str(
-        "\n\n写附在通知后面的那一句。不要重复上面任何一项：名字可以提，标题连提都不要提，平台和时间不要念出来。",
+        "\n\n有合适的话再补一句；没有就返回 NO_COMMENT。历史条目只能支持其中明确的事实，不能据此替主播解释这次安排。",
     );
     out
 }
@@ -233,6 +254,9 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
 /// Keeps the first line that has any substance: the reply may open with an
 /// echo of the request, and a notice is one line by construction.
 pub(crate) fn clean(raw: &str) -> Option<String> {
+    if raw.trim() == prompt::CAPTION_SKIP {
+        return None;
+    }
     let line = raw
         .lines()
         .map(|line| line.trim())
@@ -280,6 +304,7 @@ mod tests {
         let recent: Vec<String> = vec![];
         let aliases = vec!["すみれ".to_string()];
         let brief = Brief {
+            is_premiere: false,
             name: "花芽すみれ",
             aliases: &aliases,
             title: Some("【スト６】なにか"),
@@ -295,6 +320,7 @@ mod tests {
         assert!(q.contains("スト６") || q.contains("なにか"), "{q}");
         assert!(!q.contains('【'), "{q}");
         let bare = Brief {
+            is_premiere: false,
             name: "  ",
             aliases: &[],
             title: None,
@@ -316,6 +342,7 @@ mod tests {
         ];
         let aliases = vec!["小A子".to_string()];
         let brief = Brief {
+            is_premiere: false,
             name: "小A",
             aliases: &aliases,
             title: Some("周末歌回"),
@@ -327,31 +354,32 @@ mod tests {
         };
         let text = ask(&brief, true);
         assert!(text.contains("主播：小A"), "{text}");
-        assert!(text.contains("群里常叫（已配置候选）：小A子"), "{text}");
-        assert!(text.contains("不要只默认第一个"), "{text}");
+        assert!(text.contains("常用称呼（已配置候选）：小A子"), "{text}");
+        assert!(text.contains("按语境选自然叫法"), "{text}");
         assert!(!text.contains("你那句话里就这么叫"), "{text}");
         assert!(text.contains("《周末歌回》"), "{text}");
         assert!(
-            text.contains("标题（只用来判断，不要引用里面的字）"),
+            text.contains("本次标题"),
             "{text}"
         );
         // One line each, newest first, since when and who with are the material.
-        assert!(text.contains("他最近播过（新的在前）："), "{text}");
+        assert!(text.contains("历史直播或投稿条目（新的在前，可能不完整"), "{text}");
         assert!(text.contains("\n- 昨天 《第一次歌回》"), "{text}");
         assert!(text.contains("\n- 3 天前 《杂谈》"), "{text}");
         // Who they are live with right now is its own fact, not a title.
         assert!(
-            text.contains("现在一起播的：花芽すみれ、小雀都都"),
+            text.contains("本次联动信息：花芽すみれ、小雀都都"),
             "{text}"
         );
         assert!(text.contains("开播时间：22:23"), "{text}");
-        assert!(text.contains("描述画面"), "{text}");
+        assert!(text.contains("不代表正在发生的画面"), "{text}");
         // The bug this guards: the ask used to read like the notice
         // ("X 开播了，标题《Y》"), so the model finished that sentence instead of
         // writing its own. The facts stay, the template sentence does not.
         assert!(!text.contains("开播了，标题"), "{text}");
         // Nothing to say about an unknown channel: no empty heading either.
         let bare = Brief {
+            is_premiere: false,
             name: "小B",
             aliases: &[],
             title: None,
@@ -378,6 +406,7 @@ mod tests {
             "かみと".to_string(),
         ];
         let brief = Brief {
+            is_premiere: false,
             name: "紡木こかげ",
             aliases: &aliases,
             title: Some("雑談"),
@@ -388,11 +417,36 @@ mod tests {
             cover: None,
         };
         let text = ask(&brief, false);
-        assert!(text.contains("群里常叫（已配置候选）：译名优先、口语昵称、かみと"), "{text}");
-        assert!(text.contains("不要只默认第一个"), "{text}");
+        assert!(text.contains("常用称呼（已配置候选）：译名优先、口语昵称、かみと"), "{text}");
+        assert!(text.contains("按语境选自然叫法"), "{text}");
         assert!(text.contains("正式介绍或消歧用全称「紡木こかげ」"), "{text}");
         assert!(!text.contains("你那句话里就这么叫"), "{text}");
         assert!(!text.contains("群里叫他「译名优先」"), "{text}");
+    }
+
+    #[test]
+    fn premiere_and_cover_are_labelled_without_inventing_a_live_performance() {
+        let brief = Brief {
+            is_premiere: true,
+            name: "橘ひなの",
+            aliases: &[],
+            title: Some("Progress / 橘ひなの"),
+            platforms: &[],
+            recent: &[],
+            collabs: None,
+            start: None,
+            cover: None,
+        };
+        let request = ask(&brief, true);
+        assert!(request.contains("类型：视频首映"));
+        assert!(request.contains("预先制作的视频"));
+        assert!(request.contains("不代表主播此刻在直播或现场演出"));
+        assert!(!request.contains("历史直播或投稿条目"));
+        let cover = cover_reference("水蓝底色，粉红色字体");
+        assert!(cover.contains("本次通知的封面参考"));
+        assert!(cover.contains("不是直播实况"));
+        assert!(cover.contains("水蓝底色，粉红色字体"));
+        assert!(!cover.contains("本轮图片描述"));
     }
 
     #[test]
@@ -409,6 +463,7 @@ mod tests {
             Miss::Relay(Fail::BadRequest),
             Miss::Relay(Fail::Body),
             Miss::Unusable,
+            Miss::NoComment,
             Miss::Late,
         ];
         let mut said = Vec::new();
@@ -454,6 +509,7 @@ mod tests {
 
     #[test]
     fn a_reply_that_is_too_short_or_empty_is_dropped() {
+        assert_eq!(clean(prompt::CAPTION_SKIP), None);
         assert_eq!(clean(""), None);
         assert_eq!(clean("嗯"), None);
         assert_eq!(clean("\n\n"), None);

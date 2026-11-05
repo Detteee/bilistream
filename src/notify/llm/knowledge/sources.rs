@@ -16,6 +16,8 @@ pub(crate) struct SourcePlan {
     caption_packs: Vec<String>,
     caption_docs: Vec<String>,
     glossary_enabled: bool,
+    /// Explicit public-document grants; absent retains the legacy QQ audience.
+    bili_grants: Option<HashSet<String>>,
 }
 
 impl Default for SourcePlan {
@@ -34,10 +36,37 @@ impl SourcePlan {
             caption_packs: cfg.caption_prefer_packs(),
             caption_docs: cfg.caption_prefer_docs(),
             glossary_enabled: cfg.tools.meme_glossary_enabled,
+            bili_grants: None,
+        }
+    }
+
+    /// Bili shares the corpus, never the implicit QQ all-groups audience.
+    pub(crate) fn for_bilibili(
+        cfg: &LlmConfig,
+        grants: BTreeMap<String, KnowledgeSource>,
+    ) -> Self {
+        let mut plan = Self::of(cfg);
+        plan.bili_grants = Some(grants.keys().cloned().collect());
+        plan.sources = Some(grants);
+        plan
+    }
+
+    pub(crate) fn visible_to(
+        &self,
+        id: &str,
+        scope: &super::Scope,
+        local_id: Option<u32>,
+    ) -> bool {
+        match &self.bili_grants {
+            Some(grants) => grants.contains(id) && scope.visible_to(None),
+            None => scope.visible_to(local_id),
         }
     }
 
     pub fn usage(&self, id: &str, pack: &str, kind: DocKind) -> KnowledgeSource {
+        if self.bili_grants.as_ref().is_some_and(|grants| !grants.contains(id)) {
+            return KnowledgeSource { reply: KnowledgeReply::Off, caption: false };
+        }
         if let Some(sources) = &self.sources {
             return sources
                 .get(id)
@@ -75,7 +104,9 @@ impl SourcePlan {
                 .iter()
                 .map(|doc| {
                     let mut meta = super::meta_json(doc);
-                    meta["usage"] = json!(self.usage(&doc.id, &doc.source_pack, doc.kind));
+                    let visible = self.bili_grants.is_none() || self.visible_to(&doc.id, &doc.scope, None);
+                    meta["usage"] = json!(if visible {self.usage(&doc.id, &doc.source_pack, doc.kind)} else {KnowledgeSource {reply:KnowledgeReply::Off,caption:false}});
+                    if self.bili_grants.is_some() {meta["eligible"] = json!(visible);}
                     meta
                 })
                 .collect::<Vec<_>>()),
@@ -93,7 +124,7 @@ impl SourcePlan {
         Ok(super::list(store)?
             .into_iter()
             .filter(|doc| {
-                if !doc.scope.visible_to(local_id) || (!glossary && doc.kind == DocKind::Glossary) {
+                if !self.visible_to(&doc.id, &doc.scope, local_id) || (!glossary && doc.kind == DocKind::Glossary) {
                     return false;
                 }
                 let usage = self.usage(&doc.id, &doc.source_pack, doc.kind);

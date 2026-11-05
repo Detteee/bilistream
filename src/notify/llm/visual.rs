@@ -187,16 +187,14 @@ async fn prepare_for(
         if let Some(route) = plan.vision.as_ref().filter(|route| route.wire().is_some()) {
             let extra = primary.model.vision.then_some(group.extra_limit);
             if let Some(lease) = image_state::Recognition::begin(&group.state, &hash, extra) {
-                if let Ok(Ok(raw)) = timeout_at(
+                if let Ok(Ok(parsed)) = timeout_at(
                     until,
-                    complete::describe_with(http, route, loaded.image.clone(), FACT_INSTRUCTION),
+                    describe_facts(http, route, loaded.image.clone()),
                 )
                 .await
                 {
-                    if let Ok(parsed) = ImageFacts::parse(&raw) {
-                        lease.finish(parsed.clone());
-                        facts = Some(parsed);
-                    }
+                    lease.finish(parsed.clone());
+                    facts = Some(parsed);
                 }
             } else {
                 // Another group may have finished between our cache read and
@@ -260,6 +258,15 @@ impl Drop for CaptureGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+pub(crate) async fn describe_facts(
+    http: &reqwest::Client,
+    route: &complete::Route,
+    image: Image,
+) -> Result<ImageFacts, complete::Fail> {
+    let raw = complete::describe_with(http, route, image, FACT_INSTRUCTION).await?;
+    ImageFacts::parse(&raw).map_err(|_| complete::Fail::Body)
 }
 
 const FACT_INSTRUCTION: &str = "只根据附带图片返回一个JSON对象，不要Markdown或额外文字。\

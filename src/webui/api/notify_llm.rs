@@ -75,7 +75,7 @@ pub(crate) fn parse_sticker_tags(raw: &str) -> Vec<String> {
 /// not. Unknown openids are groups that have not been in the roster since the
 /// worker started, so they are simply omitted.
 pub(crate) fn participation_view(
-    book: Option<Arc<Mutex<crate::notify::worker::participation::ParticipationBook>>>,
+    book: Option<Arc<Mutex<crate::notify::conversation::participation::ParticipationBook>>>,
     groups: &[(String, u32, String)],
     now: u64,
 ) -> Value {
@@ -144,7 +144,7 @@ pub(crate) fn participation_view(
                 "outcome_label": row.label(),
                 "reason": row.reason_id(),
                 "reason_zh": match row.outcome {
-                    crate::notify::worker::participation::DecisionOutcome::Pending => None,
+                    crate::notify::conversation::participation::DecisionOutcome::Pending => None,
                     _ => Some(row.label()),
                 },
                 "layer": row.layer_id(),
@@ -169,7 +169,7 @@ pub(crate) fn participation_view(
             }))
         })
         .collect::<Vec<_>>();
-    let reasons = crate::notify::worker::pipeline::reason_catalog()
+    let reasons = crate::notify::conversation::pipeline::reason_catalog()
         .iter()
         .map(|r| {
             json!({
@@ -1076,6 +1076,7 @@ pub(crate) async fn test_llm_decide(
     let now = 30;
     let ours = "小A 在播，League of Legends 排位";
     let situation = crate::notify::llm::decide::Situation {
+        bilibili: false,
         now,
         log: vec![
             crate::notify::llm::room::LogLine::member(
@@ -2923,12 +2924,7 @@ mod tests {
 
         let view = save_builtin(&store.1, None, "", Vec::new(), None, true).expect("恢复默认");
         assert_eq!(view["builtin"]["overridden"], false);
-        // The shipped card is prose and gets rewritten; assert on what it is
-        // about, not on a phrase that a rewrite may drop.
-        assert!(view["builtin"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("B 站直播转发服务"));
+        assert_eq!(view["builtin"]["content"], crate::notify::llm::prompt::DEFAULT_PERSONA);
         assert_eq!(store::default_card(&store.1).unwrap(), "");
     }
 
@@ -3860,7 +3856,7 @@ mod probe_tests {
     #[test]
     fn the_participation_view_maps_openids_to_roster_labels_without_leaking_them() {
         use crate::notify::llm::room::LogLine;
-        use crate::notify::worker::participation::{DecisionOutcome, ParticipationBook, Signal};
+        use crate::notify::conversation::participation::{DecisionOutcome, ParticipationBook, Signal};
         use std::sync::{Arc, Mutex};
 
         let mut book = ParticipationBook::default();

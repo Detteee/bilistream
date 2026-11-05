@@ -67,14 +67,15 @@ fn remember(key: &str, hits: &[Hit], now: Instant) {
 /// Which tool the model called.
 ///
 /// `Kb` is OperatorDocs; `Meme` is MemeGlossary; `Unknown` covers anything
-/// outside the allowlist (including reserved-but-unmounted `live_status`) so
-/// we can refuse without inventing an executor.
+/// outside the allowlist so we can refuse without inventing an executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tool {
     Search,
     Read,
     Kb,
     Meme,
+    Live,
+    History,
     Unknown,
 }
 
@@ -85,6 +86,8 @@ impl Tool {
             "read_page" => Self::Read,
             "kb_search" => Self::Kb,
             "meme_lookup" => Self::Meme,
+            "live_status" => Self::Live,
+            "stream_history" => Self::History,
             _ => Self::Unknown,
         }
     }
@@ -95,6 +98,8 @@ impl Tool {
             Self::Read => "read_page",
             Self::Kb => "kb_search",
             Self::Meme => "meme_lookup",
+            Self::Live => "live_status",
+            Self::History => "stream_history",
             // Call::name overrides this with the raw id for Unknown.
             Self::Unknown => "unknown",
         }
@@ -102,7 +107,7 @@ impl Tool {
 
     fn field(self) -> Option<&'static str> {
         match self {
-            Self::Search | Self::Kb | Self::Meme => Some("query"),
+            Self::Search | Self::Kb | Self::Meme | Self::Live | Self::History => Some("query"),
             Self::Read => Some("url"),
             Self::Unknown => None,
         }
@@ -115,7 +120,7 @@ impl Tool {
 pub(crate) struct Call {
     pub id: String,
     pub tool: Tool,
-    /// The query for Search/Kb/Meme, the link for Read, or the raw name for Unknown.
+    /// The query, the link for Read, or the raw name for Unknown.
     pub arg: String,
 }
 
@@ -137,7 +142,13 @@ impl Call {
             other => other.clone(),
         };
         let field = tool.field()?;
-        let arg = value[field].as_str().unwrap_or("").trim().to_string();
+        let arg = if matches!(tool, Tool::Live | Tool::History) {
+            value[field].as_str()?
+        } else {
+            value[field].as_str().unwrap_or("")
+        }
+        .trim()
+        .to_string();
         if arg.is_empty() && matches!(tool, Tool::Search | Tool::Read) {
             return None;
         }
@@ -176,6 +187,9 @@ impl Call {
             Tool::Read => format!("read:{}", self.arg),
             Tool::Kb => format!("kb:{}", self.arg.to_lowercase()),
             Tool::Meme => format!("meme:{}", self.arg.to_lowercase()),
+            Tool::Live => format!("live:{}", self.arg.to_lowercase()),
+            // A known YouTube channel ID is case-sensitive.
+            Tool::History => format!("history:{}", self.arg),
             Tool::Unknown => format!("unknown:{}", self.arg),
         }
     }

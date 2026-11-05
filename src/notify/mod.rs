@@ -9,12 +9,14 @@
 pub(crate) mod architecture_tests;
 pub mod authority;
 pub mod bind;
+pub(crate) mod bilibili;
 pub mod bot_profile;
 pub mod bot_control;
 pub mod bus;
 pub mod card_font;
 pub mod commands;
 pub mod config;
+pub(crate) mod conversation;
 pub mod credentials;
 pub mod event;
 pub mod format;
@@ -377,7 +379,7 @@ impl Drop for NotifyWorker {
 }
 
 /// Start the supervisor unless one is already running.
-pub fn start() -> Option<NotifyWorker> {
+pub fn start(watch: watch_index::WatchIndex) -> Option<NotifyWorker> {
     let mut slot = COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_some_and(|sender| !sender.is_closed()) {
         return None;
@@ -386,6 +388,6 @@ pub fn start() -> Option<NotifyWorker> {
     let events = crate::events::register("notify", COMMAND_CAPACITY, bus::wants);
     *slot = Some(sender);
     Some(NotifyWorker(tokio::spawn(worker::supervise(
-        receiver, events, &WAKE,
+        receiver, events, &WAKE, watch,
     ))))
 }

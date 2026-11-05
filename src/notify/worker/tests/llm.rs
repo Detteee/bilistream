@@ -39,6 +39,8 @@ mod talk_duplicates;
 mod live_caption_history;
 #[path = "reply_failure.rs"]
 mod reply_failure;
+#[path = "persona_caption.rs"]
+mod persona_caption;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
