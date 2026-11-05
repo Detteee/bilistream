@@ -14,7 +14,7 @@ struct Node {
     store: Arc<Store>,
     auth: Arc<AuthState>,
     addr: SocketAddr,
-    server: tokio::task::JoinHandle<()>,
+    server: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Node {
@@ -33,7 +33,7 @@ impl Node {
             store,
             auth,
             addr,
-            server,
+            server: Some(server),
         }
     }
     fn url(&self) -> String {
@@ -53,17 +53,38 @@ impl Node {
     /// A new listener and runtime over the same committed Store: the
     /// in-memory boot nonce, replay cache and driver registry all start over.
     async fn restart(&mut self, password: &str) {
-        self.server.abort();
-        let _ = (&mut self.server).await;
+        self.stop_server().await;
         self.auth = AuthState::open(self.store.clone(), Some(password.into())).unwrap();
         let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
-        self.server = serve(listener, self.auth.clone(), None);
+        self.server = Some(serve(listener, self.auth.clone(), None));
+    }
+
+    async fn stop_server(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.abort();
+            let _ = server.await;
+        }
+        // Aborting axum's accept task closes its listener first; existing
+        // connections and already-admitted peer mutations finish separately.
+        // Each owns the old AuthState until its signed response is complete.
+        // A fixture declared offline must settle all of them before another
+        // operation starts or a replacement listener reads the same Store.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.auth) != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "old peer router still owns admitted work"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
-        self.server.abort();
+        if let Some(server) = &self.server {
+            server.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -334,7 +355,7 @@ async fn three_panels_enroll_and_offline_removal_revokes_every_peer_route() {
 
     // Remove the offline standby with two of three members online.
     seed_fencing_policy(&a, &c);
-    c.server.abort();
+    c.stop_server().await;
     let c_id = c.member_id();
     let remove = random_id().unwrap();
     let (status, body) = browser(&a, &ca, "POST", "/api/cluster/membership/operations", Some(json!({
@@ -928,8 +949,7 @@ async fn lost_reservation_response_replaced_by_proxy_502_recovers_real_pairing()
     let (ca, cb) = (login(&a, "pw-a").await, login(&b, "pw-b").await);
     setup(&a, &ca, true, "a", 10).await;
     setup(&b, &cb, false, "b", 7).await;
-    b.server.abort();
-    let _ = (&mut b.server).await;
+    b.stop_server().await;
     let listener = tokio::net::TcpListener::bind(b.addr).await.unwrap();
     let app = crate::webui::server::build_app(crate::AppState::new(), b.auth.clone()).layer(
         axum::middleware::from_fn(
@@ -944,14 +964,14 @@ async fn lost_reservation_response_replaced_by_proxy_502_recovers_real_pairing()
             },
         ),
     );
-    b.server = tokio::spawn(async move {
+    b.server = Some(tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
         .unwrap();
-    });
+    }));
     let id = random_id().unwrap();
     let op = a
         .membership()
@@ -1149,8 +1169,7 @@ async fn offline_removal_requires_policy_and_restarts_full_monotonic_wait() {
         .unwrap();
     // Capability is learned while the source is still in the current manifest.
     let policy = crate::cluster::membership::FencingPolicy::issue(&c.store).unwrap();
-    c.server.abort();
-    let _ = (&mut c.server).await;
+    c.stop_server().await;
     for node in [&a, &b] {
         let receipt = node
             .auth
@@ -1378,7 +1397,7 @@ async fn enrolled(tag: &str) -> (Node, Node, Node, String, String, String) {
 async fn remove_offline_standby(a: &Node, b: &Node, c: &mut Node, cookie: &str) -> String {
     let removed = c.member_id();
     seed_fencing_policy(a, c);
-    c.server.abort();
+    c.stop_server().await;
     let revision = manifest(a).revision;
     let remove = random_id().unwrap();
     let (status, body) = browser(
@@ -1658,7 +1677,7 @@ async fn removed_standby_leaves_only_after_every_retained_node_rejects_its_key()
 
 #[tokio::test]
 async fn removed_standby_does_not_leave_when_a_retained_node_is_down() {
-    let a = Node::new("down-a", Some("pw-a")).await;
+    let mut a = Node::new("down-a", Some("pw-a")).await;
     let b = Node::new("down-b", Some("pw-b")).await;
     let mut c = Node::new("down-c", Some("pw-c")).await;
     let ca = login(&a, "pw-a").await;
@@ -1679,7 +1698,7 @@ async fn removed_standby_does_not_leave_when_a_retained_node_is_down() {
     let cc = login(&c, "pw-c").await;
     enable_monitors(&c.store);
     let before = durable(&c);
-    a.server.abort();
+    a.stop_server().await;
     let (status, body) = leave(&c, &cc).await;
     assert_eq!(status, 409, "{body}");
     let message = body["message"].as_str().unwrap_or_default();
@@ -1882,8 +1901,7 @@ async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
     }
 
     // (2) Same admission middleware, `serve_forward` on a's own store.
-    a.server.abort();
-    let _ = (&mut a.server).await;
+    a.stop_server().await;
     let holder_store = a.store.clone();
     let handler = move |axum::Extension(peer): axum::Extension<
         crate::cluster::peer_call::AuthenticatedNode,
@@ -1918,13 +1936,13 @@ async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
         ))
         .layer(axum::Extension(a.auth.clone()));
     let listener = tokio::net::TcpListener::bind(a.addr).await.unwrap();
-    a.server = tokio::spawn(async move {
+    a.server = Some(tokio::spawn(async move {
         let _ = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await;
-    });
+    }));
     let outcome = link.forward(revision, "a", &save).await.unwrap();
     assert!(outcome.watch_changed && !outcome.changed);
     assert_eq!(outcome.watch_revision, Some(1));
@@ -1935,8 +1953,7 @@ async fn a_forwarded_watch_save_is_signed_admitted_and_committed_end_to_end() {
         .iter()
         .all(|c| matches!(c, crate::notify::config::WatchChannel::Manual { .. })));
 
-    a.server.abort();
-    let _ = (&mut a.server).await;
+    a.stop_server().await;
     // Nothing listens: the connection never opens, so nothing was sent.
     let stopped = link.forward(revision, "a", &save).await.unwrap_err();
     assert_eq!(stopped, SaveError::HolderNotConnected);
