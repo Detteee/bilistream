@@ -9,7 +9,7 @@ pub(crate) struct Request<'a> {
     pub store: &'a Arc<Store>,
     pub memory: &'a Arc<Mutex<memory::Memory>>,
     pub lease: &'a memory::Lease,
-    pub scope: memory::Scope,
+    pub live: Option<live::Handle>,
     pub user_text: &'a str,
     pub trigger: Trigger,
     pub purpose: decide::Purpose,
@@ -42,7 +42,7 @@ impl<'a> From<&'a Job> for Request<'a> {
             store: &job.store,
             memory: &job.memory,
             lease: &job.lease,
-            scope: job.scope,
+            live: None,
             user_text: &job.user_text,
             trigger: job.trigger,
             purpose: job.purpose,
@@ -68,10 +68,16 @@ impl<'a> From<&'a Job> for Request<'a> {
     }
 }
 
+pub(crate) struct Output {
+    pub text: String,
+    pub picture_seen: bool,
+    pub live_guard: Option<live::Guard>,
+}
+
 pub(crate) async fn run(
     job: &Request<'_>,
     current: impl Fn() -> bool + Send + Sync + Clone + 'static,
-) -> Result<(String, bool), complete::Fail> {
+) -> Result<Output, complete::Fail> {
     let scope = job.lease.scope();
     if !current() {
         return Err(complete::Fail::NoRoute);
@@ -111,7 +117,7 @@ pub(crate) async fn run(
             Some(openid) if job.members => memory::profile(job.store, scope, openid),
             _ => None,
         };
-        let local_id = match job.scope {
+        let local_id = match scope {
             memory::Scope::Group(id) => Some(id),
             _ => None,
         };
@@ -133,7 +139,6 @@ pub(crate) async fn run(
             job.sources,
         );
         let meme_lines = meme::render_inject_lines(&meme_hits.hits);
-        let snapshot = snapshot().await;
         // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
         let aliases_body =
             prompt::build_roster_block_from_map(&crate::plugins::danmaku::channel_aliases());
@@ -145,7 +150,7 @@ pub(crate) async fn run(
         };
         let context = prompt::Context {
             scene: prompt::Scene::of(scope),
-            snapshot: snapshot.as_deref(),
+            snapshot: None,
             aliases: aliases_body.as_deref(),
             pins: job.pins,
             recalled: &recalled,
@@ -238,22 +243,44 @@ pub(crate) async fn run(
             turn.image = Some(image);
         }
 
-        let mut turn_tools =
-            tools::TurnTools::for_turn(job.search.clone(), job.tools_cfg, job.store, local_id);
-        if let Some(turn) = &mut turn_tools {
-            if let Some(kb) = &mut turn.kb {
-                kb.sources = job.sources.clone();
-            }
-            if let Some(meme) = &mut turn.meme {
-                meme.sources = job.sources.clone();
-            }
-        }
+        let live = job
+            .live
+            .clone()
+            .filter(|_| matches!(scope, memory::Scope::Bilibili(_)))
+            .and_then(|handle| {
+                live::Turn::new(
+                    handle,
+                    job.user_text,
+                    job.quote,
+                    job.transcript,
+                    job.plan,
+                    job.deadline,
+                )
+            });
+        let turn_tools = tools::TurnTools::for_turn(
+            job.search.clone(),
+            job.tools_cfg,
+            job.store,
+            local_id,
+            job.sources,
+            live,
+        );
         if !current() {
             return Err(complete::Fail::NoRoute);
         }
-        complete::chat_guarded(job.http, &job.plan.reply, &messages, turn_tools.as_ref(), &current)
-            .await
-            .map(|text| (text, picture_seen))
+        complete::chat_evidence(
+            job.http,
+            &job.plan.reply,
+            &messages,
+            turn_tools.as_ref(),
+            &current,
+        )
+        .await
+        .map(|generated| Output {
+            text: generated.text,
+            picture_seen: picture_seen || generated.live_seen,
+            live_guard: generated.live_guard,
+        })
     })
     .await
     .unwrap_or(Err(complete::Fail::Timeout))

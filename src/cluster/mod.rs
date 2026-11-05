@@ -4,6 +4,7 @@
 
 mod election;
 pub(crate) mod danmaku_bot;
+pub(crate) mod live_frame;
 mod external_api;
 mod fencing;
 mod heartbeat;

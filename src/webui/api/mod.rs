@@ -42,6 +42,7 @@ mod config;
 mod crop;
 pub(crate) mod danmaku_bot;
 pub(crate) mod danmaku_bot_peer;
+pub(crate) mod live_frame;
 pub(crate) mod history;
 pub(crate) mod holodex_auth;
 mod manage;

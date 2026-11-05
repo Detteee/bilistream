@@ -53,6 +53,46 @@ fn roster_mounts_live_and_only_usable_key_mounts_history() {
 }
 
 #[tokio::test]
+async fn configured_station_without_roster_remains_queryable_and_never_borrows_another_channel() {
+    let tmp = TestStore::new("stream-tools-station");
+    tmp.1
+        .write("config.json", json!({"bililive":{"room":12}}))
+        .unwrap();
+    let streams = Streams::from_store(&tmp.1).unwrap();
+    assert!(!streams.history_available());
+    let source = OnAirStream {
+        platform: "YT".into(),
+        channel_name: "主播B".into(),
+        title: Some("源标题".into()),
+    };
+    let text = STATION_FIXTURE
+        .scope((true, Some(source.clone())), streams.live("当前转播"))
+        .await;
+    assert!(
+        text.contains("正在转播：YT · 主播B")
+            && text.contains("源标题")
+            && text.contains("不证明画面人物")
+    );
+    let unknown = STATION_FIXTURE
+        .scope((true, None), streams.live("本站"))
+        .await;
+    assert!(unknown.contains("来源频道尚不明确"));
+    let off = STATION_FIXTURE
+        .scope((false, Some(source)), streams.live("当前转播"))
+        .await;
+    assert!(off.contains("没在转播") && !off.contains("主播B"));
+    let other = LIVE_FIXTURE
+        .scope(
+            vec![item("主播A", "另一个节目", "live", false)],
+            streams.live("主播A"),
+        )
+        .await;
+    assert!(
+        other.contains("另一个节目") && !other.contains("主播B") && !other.contains("正在转播")
+    );
+}
+
+#[tokio::test]
 async fn live_tool_uses_shared_projection_filters_alias_and_labels_premiere_and_coverage() {
     let tmp = TestStore::new("stream-tools-live");
     seed(&tmp.1, false);

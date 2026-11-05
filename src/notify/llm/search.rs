@@ -76,6 +76,7 @@ pub(crate) enum Tool {
     Meme,
     Live,
     History,
+    View,
     Unknown,
 }
 
@@ -88,6 +89,7 @@ impl Tool {
             "meme_lookup" => Self::Meme,
             "live_status" => Self::Live,
             "stream_history" => Self::History,
+            "live_view" => Self::View,
             _ => Self::Unknown,
         }
     }
@@ -100,6 +102,7 @@ impl Tool {
             Self::Meme => "meme_lookup",
             Self::Live => "live_status",
             Self::History => "stream_history",
+            Self::View => "live_view",
             // Call::name overrides this with the raw id for Unknown.
             Self::Unknown => "unknown",
         }
@@ -107,7 +110,9 @@ impl Tool {
 
     fn field(self) -> Option<&'static str> {
         match self {
-            Self::Search | Self::Kb | Self::Meme | Self::Live | Self::History => Some("query"),
+            Self::Search | Self::Kb | Self::Meme | Self::Live | Self::History | Self::View => {
+                Some("query")
+            }
             Self::Read => Some("url"),
             Self::Unknown => None,
         }
@@ -142,7 +147,7 @@ impl Call {
             other => other.clone(),
         };
         let field = tool.field()?;
-        let arg = if matches!(tool, Tool::Live | Tool::History) {
+        let arg = if matches!(tool, Tool::Live | Tool::History | Tool::View) {
             value[field].as_str()?
         } else {
             value[field].as_str().unwrap_or("")
@@ -190,6 +195,7 @@ impl Call {
             Tool::Live => format!("live:{}", self.arg.to_lowercase()),
             // A known YouTube channel ID is case-sensitive.
             Tool::History => format!("history:{}", self.arg),
+            Tool::View => format!("view:{}", self.arg),
             Tool::Unknown => format!("unknown:{}", self.arg),
         }
     }
@@ -1664,7 +1670,11 @@ mod failover_tests {
         let (outcome, hops) = search.run_with_budget(&http(), "query", 2).await;
         assert!(matches!(outcome, Err(Error::Refused)));
         assert_eq!(hops, 1);
-        assert_eq!(*hits_log.lock().await, 0, "must not fall through to standby");
+        assert_eq!(
+            *hits_log.lock().await,
+            0,
+            "must not fall through to standby"
+        );
         h1.abort();
         h2.abort();
     }

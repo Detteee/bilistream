@@ -12,7 +12,15 @@ fn stream_tools(base: &str, key: bool) -> TurnTools {
             json!({"holodex_api_key":if key {"fixture-stream-key"} else {""}}),
         )
         .unwrap();
-    let mut tools = TurnTools::for_turn(None, &Default::default(), &tmp.1, None).unwrap();
+    let mut tools = TurnTools::for_turn(
+        None,
+        &Default::default(),
+        &tmp.1,
+        None,
+        &super::super::super::knowledge::SourcePlan::default(),
+        None,
+    )
+    .unwrap();
     tools.streams.as_mut().unwrap().history_base = base.into();
     tools
 }

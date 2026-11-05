@@ -87,14 +87,14 @@ export function biliManagementView(status, config = {}) {
     } else {
       kind = 'local'; text = '本节点可管理账号与直播间设置。';
     }
-    if (account.takeover_ready === false) text += '候选节点能力尚未就绪，暂不能绑定账号或启用聊天。';
+    if (account.takeover_ready === false) text += '候选节点能力尚未就绪，暂不能绑定账号、启用聊天或观看画面。';
   }
   return { kind, text, owner, writable, bind, memoryWritable: status?.assistant?.holder_ready === true };
 }
 
 export function policySummary(policy = {}) {
   const limit = value => value == null ? '不限' : `${value} 次/小时`;
-  return `聊天${policy.enabled ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
+  return `聊天${policy.enabled ? '开启' : '关闭'}，画面观看${policy.live_view ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
 }
 
 export function accountLine(account = {}) {
@@ -134,4 +134,20 @@ export function assistantLine(assistant, policy) {
   if (assistant?.ready) return '聊天回复已就绪';
   if (assistant?.wait_until) return '正在恢复上一节点的调用与静默状态';
   return '聊天回复等待账号、模型或节点同步';
+}
+
+export function liveViewLine(view, policy) {
+  if (!policy?.live_view) return '直播画面观看已关闭';
+  if (view?.ready && Number.isFinite(view.last_sample_age_secs)) {
+    return `近期画面可用 · 最近采集 ${Math.max(0, Math.floor(view.last_sample_age_secs))} 秒前`;
+  }
+  const reasons = {
+    disabled: '直播画面观看已关闭', assistant_disabled: '启用聊天回复后开始保留近期画面',
+    holder_unavailable: '等待聊天助手节点就绪', remote_holder: '请到当前聊天节点查看采集状态',
+    vision_unconfigured: '需要支持看图的回复模型或 Image View',
+    source_unavailable: '等待转播源就绪', cache_unavailable: '当前没有可用转播缓存画面',
+    capture_timeout: '采集暂未完成，稍后再试', busy: '图像处理繁忙，稍后采集',
+    warming: '正在等待新的完整画面', unchanged: '等待转播缓存更新',
+  };
+  return reasons[view?.reason] || '直播画面暂不可用';
 }

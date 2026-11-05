@@ -24,6 +24,7 @@ pub(crate) mod generation;
 pub(crate) mod decide;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
+pub(crate) mod live;
 pub(crate) mod meme;
 pub(crate) mod memory;
 pub(crate) mod models;
@@ -773,7 +774,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
         return None;
     }
     let (text, picture_seen) = match generated {
-        Ok(generated) => generated,
+        Ok(generated) => (generated.text, generated.picture_seen),
         Err(fail) => {
             log_generation_failure(scope, job.trigger, fail, generation_started.elapsed());
             let (outcome, delivered) = send(&job, FAILED_LINE.to_string()).await;
@@ -1062,7 +1063,7 @@ fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> 
     if !job.episodic {
         return Vec::new();
     }
-    if let memory::Scope::Bilibili(room) = job.scope {
+    if let memory::Scope::Bilibili(room) = job.lease.scope() {
         return memory::bilibili::recall(job.store, room, &asked.focus(), &asked.window, job.now, job.memory_cfg);
     }
     match memory::load_episodes(job.store) {
@@ -1071,7 +1072,7 @@ fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> 
         // another group's history by forgetting to filter.
         Ok(episodes) => memory::Memory::recall_with(
             &episodes,
-            job.scope,
+            job.lease.scope(),
             &asked.focus(),
             &asked.window,
             job.now,
@@ -1082,83 +1083,6 @@ fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> 
             Vec::new()
         }
     }
-}
-
-/// W: what is on air, from the same snapshot the `/查询` picture uses, so the
-/// model and the picture cannot disagree about who is live. The same query
-/// says whether this restream service is pushing something and which channel:
-/// that station line is the only thing in the summary allowed to speak for
-/// 「这台」, so the model stops calling a source channel the service itself. A
-/// failure is `None` rather than an error: a reply without the snapshot is
-/// still a reply.
-async fn snapshot() -> Option<String> {
-    let query = crate::webui::public::streams::query_stream_facts().await.ok()?;
-    // 群里的叫法（面板「频道」里的别名）。没有它，模型只会念频道全称，
-    // 群里说的是 kamito，它答的是「紡木こかげ」。
-    let alias_text: std::collections::HashMap<String, String> =
-        crate::plugins::danmaku::channel_aliases()
-            .into_iter()
-            .map(|(name, aliases)| (name, aliases.join("、")))
-            .collect();
-    let live: Vec<prompt::Live<'_>> = query
-        .streams
-        .iter()
-        .filter(|stream| !stream.is_placeholder && stream.status == "live")
-        .map(|stream| prompt::Live {
-            name: stream.channel_name.as_str(),
-            aka: alias_text.get(&stream.channel_name).map(String::as_str),
-            title: Some(stream.title.as_str()),
-            topic: stream.topic.as_deref(),
-            area: stream.suggested_area_name.as_deref(),
-            viewers: stream.live_viewers,
-        })
-        .collect();
-    // 预告 是「今晚谁来」的答案，模型不知道就只会说没人在播。时间用同一套
-    // UTC+8 短格式，和通知里看到的一致。
-    let now = crate::storage::now();
-    // Owned first so the formatted time outlives the borrow the structs need.
-    struct UpcomingRow {
-        name: String,
-        title: String,
-        area: Option<String>,
-        when: Option<String>,
-        aka: Option<String>,
-    }
-    let upcoming_owned: Vec<UpcomingRow> = query
-        .streams
-        .iter()
-        .filter(|stream| !stream.is_placeholder && stream.status == "upcoming")
-        .map(|stream| UpcomingRow {
-            name: stream.channel_name.clone(),
-            title: stream.title.trim().to_string(),
-            area: stream.suggested_area_name.clone(),
-            when: stream
-                .start_scheduled
-                .as_deref()
-                .and_then(crate::notify::format::unix_secs_from_rfc3339)
-                .map(|at| crate::notify::format::short_time(at, now)),
-            aka: alias_text.get(&stream.channel_name).cloned(),
-        })
-        .collect();
-    let upcoming: Vec<prompt::Upcoming<'_>> = upcoming_owned
-        .iter()
-        .map(|row| prompt::Upcoming {
-            name: row.name.as_str(),
-            aka: row.aka.as_deref(),
-            title: Some(row.title.as_str()).filter(|title| !title.is_empty()),
-            area: row.area.as_deref(),
-            when: row.when.as_deref(),
-        })
-        .collect();
-    let station = prompt::Station {
-        restreaming: query.owner_is_restreaming,
-        restream: query.restream.as_ref().map(|stream| prompt::Restream {
-            name: stream.channel_name.as_str(),
-            aka: alias_text.get(&stream.channel_name).map(String::as_str),
-            title: stream.title.as_deref(),
-        }),
-    };
-    Some(prompt::brief(&live, &upcoming, station))
 }
 
 /// P: the operator's card, or the shipped one when they have not written one.
@@ -1260,6 +1184,8 @@ pub enum Picture {
     Still,
     Animation(AnimationInfo),
     Video(VideoCoverage),
+    /// Program-acquired relay-cache evidence, never a user attachment.
+    Live,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

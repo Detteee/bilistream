@@ -43,8 +43,10 @@ fn failed_exec_keeps_original_descriptor_flags_and_does_not_leak_owners() {
     let fd = descriptor.as_raw_fd();
     let capsule = os::seal(&true).unwrap();
     let capsule_fd = capsule.as_raw_fd();
+    let capsule_identity = descriptor_identity(capsule_fd).unwrap();
     let candidate = pinned(&invalid_exe);
     let candidate_fd = candidate.file.as_raw_fd();
+    let candidate_identity = descriptor_identity(candidate_fd).unwrap();
     let image = ExecImage {
         candidate,
         capsule,
@@ -57,8 +59,18 @@ fn failed_exec_keeps_original_descriptor_flags_and_does_not_leak_owners() {
     // SAFETY: fcntl merely observes these descriptor numbers in this thread.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
-    assert_eq!(unsafe { libc::fcntl(capsule_fd, libc::F_GETFD) }, -1);
-    assert_eq!(unsafe { libc::fcntl(candidate_fd, libc::F_GETFD) }, -1);
+    // Other tests can open a new file at either released descriptor number.
+    // What must disappear is this owner's inode, not the reusable integer.
+    assert_ne!(
+        descriptor_identity(capsule_fd),
+        Some(capsule_identity),
+        "failed exec retained its capsule owner"
+    );
+    assert_ne!(
+        descriptor_identity(candidate_fd),
+        Some(candidate_identity),
+        "failed exec retained its candidate owner"
+    );
     drop(descriptor);
     fs::remove_dir_all(root).unwrap();
 }
@@ -378,6 +390,7 @@ fn restart_process() {
                 .unwrap();
             let mut cfg = crate::config::load_config().await.unwrap();
             if adopting {
+                ffmpeg::frame::tests::assert_helper_cleaned(&root);
                 // Keep the new image idle long enough to measure data received while
                 // only the independent guardian drains the original stderr pipes.
                 tokio::time::sleep(Duration::from_millis(900)).await;
@@ -523,6 +536,9 @@ fn restart_process() {
             let reservation = reserve_update_restart().unwrap();
             assert!(matches!(reserve_update_restart(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
             drop(reservation);
+            let _capture = if mode.contains("cache") {
+                Some(ffmpeg::frame::tests::pending_capture(1, &root).await)
+            } else { None };
             request_candidate_with(candidate, reserve_update_restart().unwrap()).await.unwrap();
             // The accepted request retains admission after the monitor takes it.
             assert!(matches!(admission(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));

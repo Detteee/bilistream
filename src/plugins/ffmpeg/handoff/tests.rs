@@ -23,6 +23,7 @@ struct FixtureReport {
     session: FfmpegSession,
     cache: Option<PathBuf>,
     at_ns: u64,
+    capture: frame::Launch,
 }
 
 /// Test-only access to the actual launchers avoids internet source discovery;
@@ -69,6 +70,7 @@ pub(crate) async fn start_local_media(
         FfmpegSource::HlsUrl(playlist)
     };
     let request = SpawnRequest {
+        room_id: 1,
         rtmp_url_key: output,
         source,
         proxy: None,
@@ -100,6 +102,7 @@ async fn report(directory: &std::path::Path, name: &str) -> FixtureReport {
             .collect(),
         cache: process.cache_dir.clone(),
         at_ns: linux::monotonic_ns().unwrap(),
+        capture: process.capture,
     };
     std::fs::write(directory.join(name), serde_json::to_vec(&result).unwrap()).unwrap();
     result
@@ -137,6 +140,7 @@ async fn switch_adopted_session(directory: &std::path::Path, old: FfmpegSession)
     )
     .unwrap();
     let request = || FfmpegRequest {
+        room_id: 1,
         rtmp_url: output.clone(),
         rtmp_key: String::new(),
         source: FfmpegSource::HlsUrl(playlist.clone()),
@@ -243,6 +247,7 @@ async fn media_exec_fixture() {
     let directory = PathBuf::from(directory);
     crate::AppState::new().install();
     if let Ok(fd) = std::env::var(CAPSULE) {
+        frame::tests::assert_helper_cleaned(&directory);
         let fd: RawFd = fd.parse().unwrap();
         let snapshot: MediaSnapshot = linux::read_sealed(fd).unwrap();
         linux::inheritable(fd, false).unwrap();
@@ -306,6 +311,11 @@ async fn media_exec_fixture() {
         rollback::exercise(&directory, session).await;
         return;
     }
+    let capture = if mode.contains("cache") {
+        Some(frame::tests::pending_capture(1, &directory).await)
+    } else {
+        None
+    };
     let limit = Instant::now() + Duration::from_secs(10);
     let mut prepared = loop {
         let deadline = linux::monotonic_ns().unwrap() + 10_000_000_000;
@@ -317,6 +327,9 @@ async fn media_exec_fixture() {
             }
         }
     };
+    if let Some(capture) = capture {
+        capture.settled().await;
+    }
     prepared.arm_guardian().await.unwrap();
     let capsule = linux::seal(&prepared.snapshot()).unwrap();
     report(&directory, "before.json").await;
@@ -566,6 +579,8 @@ fn real_media_survives_exec_in_all_input_and_cache_modes() {
         assert_eq!(before.children, after.children, "{mode}: media PID changed");
         assert_eq!(before.session, after.session);
         assert_eq!(before.cache, after.cache);
+        assert_eq!(before.capture, after.capture);
+        assert_eq!(after.capture.room_id, 1);
         assert!(root.join("stopped").exists());
         for pid in &after.children {
             assert!(

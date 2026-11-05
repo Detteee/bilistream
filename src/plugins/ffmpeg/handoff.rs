@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-pub(crate) const PROTOCOL_VERSION: u32 = 1;
+pub(crate) const PROTOCOL_VERSION: u32 = 2;
 pub(crate) const GUARDIAN_MODE: &str = guardian::MODE;
 
 pub(crate) fn guardian_entry(fd: RawFd) -> io::Result<()> {
@@ -51,6 +51,7 @@ pub(crate) struct MediaSnapshot {
     identity: Identity,
     children: Vec<ChildSnapshot>,
     cache_dir: Option<PathBuf>,
+    capture: frame::Launch,
     stats: Stats,
     warnings: crate::plugins::danmaku::warning::WarningHandoff,
     guardian: Option<guardian::Ticket>,
@@ -78,6 +79,7 @@ impl MediaSnapshot {
 pub(crate) struct PreparedMedia {
     snapshot: MediaSnapshot,
     released: bool,
+    _capture_pause: frame::RestartPause,
 }
 
 impl PreparedMedia {
@@ -206,6 +208,12 @@ pub(crate) async fn prepare(session: FfmpegSession, deadline_ns: u64) -> io::Res
     if deadline_ns.saturating_sub(now) < 200_000_000 {
         return Err(expired());
     }
+    // Close optional sampling before taking media locks. Its owner must reap
+    // helpers and close private files; successful exec runs no old destructors.
+    let capture_pause = frame::pause_for_restart(
+        tokio::time::Instant::now() + Duration::from_nanos(deadline_ns - now),
+    )
+    .await?;
     FFMPEG_SUPERVISOR
         .interruptible(async {
             let mut registry = FFMPEG_SUPERVISOR.lock().await;
@@ -294,6 +302,7 @@ pub(crate) async fn prepare(session: FfmpegSession, deadline_ns: u64) -> io::Res
                 identity,
                 children,
                 cache_dir: process.cache_dir.clone(),
+                capture: process.capture,
                 stats: Stats::capture(),
                 warnings,
                 guardian: None,
@@ -301,6 +310,7 @@ pub(crate) async fn prepare(session: FfmpegSession, deadline_ns: u64) -> io::Res
             let mut prepared = PreparedMedia {
                 snapshot,
                 released: false,
+                _capture_pause: capture_pause,
             };
             for task in &process.tasks.0 {
                 task.abort();
@@ -416,6 +426,7 @@ pub(crate) async fn adopt(snapshot: &MediaSnapshot) -> io::Result<AdoptedMedia> 
         ingest: None,
         pid: None,
         cache_dir: snapshot.cache_dir.clone(),
+        capture: snapshot.capture,
         _warning_owner: Some(context.own_source()),
         restart_guardian: Some(guardian::Guardian::adopt(ticket)?),
     };

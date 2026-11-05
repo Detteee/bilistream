@@ -13,6 +13,11 @@ use std::sync::{Arc, Mutex};
 
 #[path = "video_tests.rs"]
 mod video;
+#[path = "live_tests.rs"]
+mod live;
+
+#[cfg(target_os = "linux")]
+pub(crate) use live::assert_live_frame_generation;
 
 /// What a mock relay answered: the body it saw plus what it was told to
 /// say. Recorded so a test can assert on the request shape afterwards.
@@ -298,6 +303,8 @@ impl ToolStore {
                 ..Default::default()
             },
             &self.1,
+            None,
+            &super::super::knowledge::SourcePlan::default(),
             None,
         )
         .unwrap();
@@ -687,6 +694,44 @@ async fn a_picture_refused_by_one_relay_is_still_tried_on_the_next() {
     assert_eq!(first.seen().len(), 1);
     let carried = serde_json::to_string(&second.seen()[0].body).unwrap();
     assert!(carried.contains("image_url"), "下一路也要带图：{carried}");
+}
+
+#[tokio::test]
+async fn a_text_400_after_static_image_rejection_stays_terminal_in_every_protocol() {
+    for protocol in [
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        Protocol::AnthropicMessages,
+    ] {
+        let first = Relay::start([Reply::status(400), Reply::status(400)]).await;
+        let second = Relay::start([protocol_answer(protocol, "不应继续文字回退")]).await;
+        let mut text_backup = second.route(protocol);
+        text_backup.model.vision = false;
+        let messages = [Message::user("这张图里是什么？").with_image(Image {
+            media_type: "image/png",
+            base64: "AAAA".into(),
+            picture: Picture::Still,
+        })];
+        assert_eq!(
+            chat(
+                &client(),
+                &[first.route(protocol), text_backup],
+                &messages,
+                None,
+            )
+            .await,
+            Err(Fail::BadRequest),
+            "{protocol:?}"
+        );
+        let seen = first.seen();
+        assert_eq!(seen.len(), 2, "{protocol:?}");
+        assert!(seen[0].body.to_string().contains("AAAA"), "{protocol:?}");
+        assert!(!seen[1].body.to_string().contains("AAAA"), "{protocol:?}");
+        assert!(
+            second.seen().is_empty(),
+            "去图后的实际文字400不能因原始附件继续重试：{protocol:?}"
+        );
+    }
 }
 
 #[tokio::test]

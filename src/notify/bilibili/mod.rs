@@ -24,6 +24,7 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 mod turn;
+pub(crate) mod view;
 
 const QUEUE: usize = 64;
 const INPUT_BYTES: usize = 2048;
@@ -148,6 +149,7 @@ struct Room {
     consolidation: Option<tokio::task::AbortHandle>,
     emote_job: Option<tokio::task::AbortHandle>,
     emote_next: u64,
+    view: view::State,
     last_input: u64,
     restored_revision: Option<u64>,
     /// Original replied-to member remains available until observed AI echo.
@@ -160,6 +162,7 @@ struct Candidate {
 
 impl Room {
     fn abort(&mut self) {
+        self.view.stop("holder_unavailable");
         if let Some(task) = self.flight.take() {
             task.abort();
         }
@@ -239,7 +242,12 @@ fn resolve(
 
 pub(crate) fn status() -> serde_json::Value {
     let mut view = VIEW.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    view["holder_ready"] = holder_ready().into();
+    let ready = holder_ready();
+    view["holder_ready"] = ready.into();
+    if !ready {
+        view["view"] = serde_json::json!({"enabled":false,"ready":false,"state":"unavailable",
+            "reason":"holder_unavailable","frames":0,"last_sample_age_secs":null});
+    }
     if let Some(room) = view["room_id"].as_u64() {
         view["context"] = llm::context::bili_recent(room);
     }

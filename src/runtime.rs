@@ -2416,6 +2416,7 @@ async fn run_push_loop(
                 session_generation = capture_session_generation();
                 let run_history = ffmpeg::FfmpegRunHistory::default();
                 let session = ffmpeg(ffmpeg::FfmpegRequest {
+                    room_id: cfg.bililive.room.max(0) as u64,
                     rtmp_url: cfg.bililive.bili_rtmp_url.clone(),
                     rtmp_key: cfg.bililive.bili_rtmp_key.clone(),
                     source: ffmpeg_source.clone(),

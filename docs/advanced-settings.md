@@ -87,6 +87,12 @@ The QQ and Bilibili room assistants can look up live status, upcoming streams, t
 
 After configuring a danmaku account in **B站直播间助手**, the enabled QQ group watch list also supplies mechanical opening notices for the room. The active restream node sends one message per opening, uses YT/TW/NC labels and truncates the title to the account's danmaku allowance. It generates no AI caption and does not wait for QQ delivery. Notices work independently of the room-chat switch; account and node readiness appear in the assistant panel. Upgrade every potential active restream node to a version supporting this feature.
 
+**观看直播画面** is off by default. When enabled, the assistant can use a few recent frames from the current relayed source in relevant danmaku replies. This requires an HLS-cached relay and either a vision-capable reply model or an available Image View model. The panel shows frame readiness and the age of the latest sample. Text chat remains available when the cache or visual model is unavailable.
+
+Sampling runs about once every 15 seconds and keeps up to four frames for 60 seconds. Sampling itself makes no model requests and sends no messages. When a reply needs visual context, a vision-capable reply model reads the frames directly; a text reply model can use one Image View observation. Frames come from the relay cache and may precede viewer playback. Brief actions can fall between samples, and audio is not analyzed. Ordinary QQ chat does not use these live frames; QQ **查询** still returns stream status and listing cards.
+
+The restream and chat roles may run on different cluster nodes; frames travel over the existing peer connection. Upgrade the relevant nodes before enabling the feature. This version changes the stream-preserving restart handoff format, so upgrading across the older format requires an ordinary restart.
+
 ## Analytics history
 
 Open **统计** to review relay sessions, reconnects, quality and audience curves, cluster changes, and QQ delivery attempts. Select a session for its details or choose a node to narrow a cluster view. Bilibili totals are best effort; unavailable values appear as `--`.

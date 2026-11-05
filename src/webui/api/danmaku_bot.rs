@@ -56,6 +56,13 @@ pub(crate) async fn get() -> Response {
             Some(cfg.cluster.node_id.clone())
         };
         let ai = crate::notify::local_bot_owner();
+        let mut assistant = crate::notify::bilibili::status();
+        if ai.as_ref().and_then(|owner| owner.selected.as_deref()) != Some(cfg.cluster.node_id.as_str()) {
+            assistant["view"] = json!({"enabled":policy.live_view,"ready":false,
+                "state":"unavailable","reason":"remote_holder","frames":0,"last_sample_age_secs":null});
+        } else {
+            assistant["view"]["enabled"] = policy.live_view.into();
+        }
         let mut transport = transport::status();
         if let Some(snapshot) = account::snapshot_from(&store, &cfg).ok().flatten() {
             transport["length"] =
@@ -65,7 +72,7 @@ pub(crate) async fn get() -> Response {
         Ok::<_, io::Error>(
             json!({"account":account,"policy":policy,"policy_revision":policy_revision,
             "mechanical_node":active,"ai_owner":ai,"transport":transport,
-            "assistant":crate::notify::bilibili::status()}),
+            "assistant":assistant}),
         )
     })();
     match result {

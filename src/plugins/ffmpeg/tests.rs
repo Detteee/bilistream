@@ -298,6 +298,7 @@ fn empty_process(session: FfmpegSession) -> FfmpegProcess {
         ingest: None,
         pid: None,
         cache_dir: None,
+        capture: frame::Launch::default(),
         _warning_owner: None,
         #[cfg(target_os = "linux")]
         restart_guardian: None,
@@ -1249,6 +1250,7 @@ fn fence_kills_every_publisher_while_preparation_holds_the_supervisor() {
             )),
             pid: Some(pids[0]),
             cache_dir: None,
+            capture: frame::Launch::default(),
             _warning_owner: None,
             #[cfg(target_os = "linux")]
             restart_guardian: None,
@@ -1295,6 +1297,7 @@ fn fence_ffmpeg_kills_a_publisher_while_preparation_holds_the_process_supervisor
             ingest: None,
             pid: Some(pid),
             cache_dir: None,
+            capture: frame::Launch::default(),
             _warning_owner: None,
             #[cfg(target_os = "linux")]
             restart_guardian: None,

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView } from '../src/js/notify-bili-state.js';
+import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine } from '../src/js/notify-bili-state.js';
 import { createBiliState } from '../mock/bili-fixtures.mjs';
 
-const policy = () => ({ enabled:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
+const policy = () => ({ enabled:false, live_view:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
 
 test('new runtime status cannot overwrite a dirty Bili draft or its CAS baseline', () => {
   const state=createBiliDraft();
@@ -138,7 +138,7 @@ function fixture() {
     hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {},
     createElement: tag => new Element(tag, doc), getElementById: id => nodes.get(id),
   };
-  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
+  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
   const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'preview']);
   for (const id of ids) {
     const node = doc.createElement(buttons.has(id) ? 'button' : 'div');
@@ -300,4 +300,48 @@ test('QR role loss disables commit and retires the attempt while cancellation st
   assert.equal(view.stats().cancel, 1);
   assert.equal(view.stats().commit, 0);
   view.controller.destroy();
+});
+
+test('live view uses current controller draft, conflict rebase and ownership gates', async () => {
+  const view=fixture();
+  assert.equal(view.get('live-view').disabled,true);
+  await view.controller.refresh();
+  await view.toggle('live-view',true);
+  view.control({assistant:{view:{ready:false,reason:'vision_unconfigured'}},account:{writer_local:false}});
+  await view.controller.refresh();
+  assert.equal(view.get('live-view').checked,true);
+  assert.equal(view.get('live-view').disabled,true);
+  assert.equal(view.get('save').disabled,true);
+  view.control({account:{writer_local:true}});
+  await view.controller.refresh();
+  view.mock.route('GET','/mock/bili-conflict');
+  await view.get('save').click();
+  assert.equal(view.get('live-view').checked,true);
+  assert.equal(view.get('save').disabled,true);
+  view.confirm(true);
+  await view.get('policy-retry').click();
+  await view.get('save').click();
+  const saves=view.requests.filter(row=>row.method==='PUT');
+  assert.deepEqual(saves.map(row=>row.body.expected_revision),[1,2]);
+  assert.equal(saves[1].body.policy.live_view,true);
+  assert.match(view.get('view-status').textContent,/看图.*Image View/);
+  view.control({assistant:{view:{ready:true,last_sample_age_secs:7,frames:2}}});
+  await view.controller.refresh();
+  assert.match(view.get('view-status').textContent,/7 秒前/);
+  view.control({account:{takeover_ready:false}});
+  await view.controller.refresh();
+  await view.toggle('live-view',false);
+  assert.equal(view.get('save').disabled,false,'disabling remains available for repair');
+  await view.get('save').click();
+  assert.equal(view.mock.route('GET','/api/danmaku-bot')[1].data.policy.live_view,false);
+  view.controller.destroy();
+});
+
+test('view readiness never infers current frames from ordinary assistant readiness', () => {
+  const enabled={...policy(),live_view:true};
+  assert.match(liveViewLine({ready:true,last_sample_age_secs:3},policy()),/已关闭/);
+  assert.match(liveViewLine({ready:true,last_sample_age_secs:3},enabled),/3 秒前/);
+  assert.match(liveViewLine({ready:false,reason:'remote_holder'},enabled),/当前聊天节点/);
+  assert.match(liveViewLine({ready:false,reason:'warming'},enabled),/等待新的完整画面/);
+  assert.doesNotMatch(liveViewLine({ready:false,reason:'ready'},enabled),/可用 ·/);
 });

@@ -96,12 +96,33 @@ try {
   await waitFor("!document.getElementById('notify-bili-commit').disabled");
   await evaluate("document.getElementById('notify-bili-commit').click()");
   await waitFor("document.getElementById('notify-bili-identity').textContent.includes('222')");
-  await evaluate("document.getElementById('notify-bili-enabled').click();document.getElementById('notify-bili-save').click()");
+  await evaluate("document.getElementById('notify-bili-enabled').click();document.getElementById('notify-bili-live-view').click();document.getElementById('notify-bili-refresh').click()");
+  await new Promise(resolve=>setTimeout(resolve,250));
+  assert.equal(await evaluate("document.getElementById('notify-bili-live-view').checked"),true,'dirty view option survives status poll');
+  await evaluate("document.getElementById('notify-bili-save').click()");
   await waitFor("document.getElementById('notify-bili-message').textContent==='直播间设置已保存'");
   const stored=await (await fetch(`${base}/api/danmaku-bot`)).json();
   assert.equal(stored.data.policy.enabled,true);
+  assert.equal(stored.data.policy.live_view,true);
   assert.equal(stored.data.account.broadcaster_uid,111);
   assert.equal(stored.data.account.room_id,777);
+  for(const [view,expected] of [
+    [{ready:false,reason:'warming'},'等待新的完整画面'],
+    [{ready:true,last_sample_age_secs:7,frames:2},'7 秒前'],
+    [{ready:false,reason:'vision_unconfigured'},'Image View'],
+    [{ready:false,reason:'remote_holder'},'当前聊天节点'],
+  ]) {
+    await control({assistant:{view}});
+    await refresh();
+    await waitFor(`document.getElementById('notify-bili-view-status').textContent.includes(${JSON.stringify(expected)})`);
+  }
+  await control({account:{writer_local:false}});
+  await refresh();
+  await waitFor("document.getElementById('notify-bili-live-view').disabled");
+  assert.equal(await evaluate("document.getElementById('notify-bili-live-view').checked"),true);
+  await control({account:{writer_local:true},assistant:{view:{ready:true,last_sample_age_secs:5,frames:4}}});
+  await refresh();
+  await waitFor("!document.getElementById('notify-bili-live-view').disabled");
   await evaluate("document.getElementById('notify-bili-preview-input').value='OreApo';document.getElementById('notify-bili-preview').click()");
   await waitFor("document.getElementById('notify-bili-preview-output').textContent.includes('OreApo')");
   await evaluate("document.getElementById('notify-bili-memory-panel').open=true");
@@ -147,8 +168,8 @@ try {
   assert.equal(await evaluate(`${el('save')}.disabled`),false,'missing room does not block policy repair');
   await control({account:{room_id:777,takeover_ready:false}});await refresh();
   assert.equal(await evaluate(`${el('bind')}.disabled`),true);
-  await evaluate(`${el('enabled')}.click()`);
-  assert.equal(await evaluate(`${el('save')}.disabled`),false,'disabled chat policy can still be repaired');
+  await evaluate(`${el('enabled')}.click();${el('live-view')}.click()`);
+  assert.equal(await evaluate(`${el('save')}.disabled`),false,'disabled chat and viewing policy can still be repaired');
   await control({account:{takeover_ready:true},assistant:{holder_ready:true}});await refresh();
   await evaluate(`${el('reload')}.click()`);
   await waitFor(`${el('talk-value')}.value==='73'&&!${el('refresh')}.disabled`);
@@ -192,7 +213,7 @@ try {
   assert.equal(after,before,'hidden panel must not poll');
   const stats=(await (await fetch(`${base}/mock/bili-stats`)).json()).data;
   assert.equal(stats.begin,3);assert.equal(stats.cancel,2);assert.equal(stats.commit,1);
-  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling'],themes:['dark','light'],widths:[1440,375]},null,2));
+  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling'],themes:['dark','light'],widths:[1440,375]},null,2));
   console.log(`Bili compiled controls passed; evidence ${out}`);
 } finally {
   ws?.close();browser.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(profile,{recursive:true,force:true});

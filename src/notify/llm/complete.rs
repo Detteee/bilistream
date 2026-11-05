@@ -186,6 +186,8 @@ struct ToolState {
     kb_spent: u8,
     meme_spent: u8,
     stream_spent: u8,
+    live_spent: bool,
+    live: Option<super::live::Evidence>,
     asked_before: Vec<String>,
     // Exact links, independent of the clipped evidence shown to a fallback.
     seen_urls: Vec<String>,
@@ -201,7 +203,30 @@ impl ToolState {
             self.kb_spent,
             self.meme_spent,
             self.stream_spent,
+            self.live_spent,
         )
+    }
+
+    fn is_current(&self, current: &(dyn Fn() -> bool + Sync)) -> bool {
+        current()
+            && self
+                .live
+                .as_ref()
+                .is_none_or(super::live::Evidence::is_current)
+    }
+
+    fn completed(&self, text: String) -> Completion {
+        Completion {
+            text,
+            live_seen: self.live.as_ref().is_some_and(|live| live.seen),
+            // Only evidence actually selected by live_view adds a source
+            // condition. Mounting the tool never retires ordinary text turns.
+            live_guard: self
+                .live
+                .as_ref()
+                .filter(|live| live.seen)
+                .map(|live| std::sync::Arc::clone(&live.current)),
+        }
     }
 
     fn observe(&mut self, call: &search::Call, text: &str) {
@@ -279,15 +304,32 @@ pub(crate) async fn chat_guarded(
     tools: Option<&TurnTools>,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, Fail> {
+    chat_evidence(http, routes, messages, tools, current)
+        .await
+        .map(|reply| reply.text)
+}
+
+pub(crate) struct Completion {
+    pub text: String,
+    pub live_seen: bool,
+    pub live_guard: Option<super::live::Guard>,
+}
+
+pub(crate) async fn chat_evidence(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+    tools: Option<&TurnTools>,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Result<Completion, Fail> {
     let mut last = Fail::NoRoute;
     let mut state = ToolState::default();
     let has_image = messages.iter().any(|message| message.image.is_some());
-    if has_image {
-        for route in routes
-            .iter()
-            .take(MAX_ROUTES)
-            .filter(|route| route.model.vision)
-        {
+    let mut image_failed = Vec::new();
+    // A static attachment retains its established vision-first behavior. Merely
+    // mounting live_view does not change the configured text-primary order.
+    for (index, route) in routes.iter().take(MAX_ROUTES).enumerate() {
+        if !has_image || route.model.vision {
             let Some((url, headers)) = route.wire() else {
                 continue;
             };
@@ -296,20 +338,29 @@ pub(crate) async fn chat_guarded(
                 (&url, &headers),
                 route,
                 messages,
-                true,
+                route.model.vision,
                 tools,
                 (&mut state, current),
             )
             .await
             {
-                Ok(text) => return Ok(text),
-                // Another relay may still accept the picture, so a 400 here
-                // is not the end of the image.
-                Err(fail) => last = fail,
+                Ok(text) => return Ok(state.completed(text)),
+                Err(error) if error.pixels => {
+                    image_failed.push(index);
+                    last = error.fail;
+                }
+                Err(error) if failover(error.fail) => last = error.fail,
+                Err(error) => return Err(error.fail),
             }
         }
     }
-    for route in routes.iter().take(MAX_ROUTES) {
+    // A dynamically obtained image can fail just like an original attachment.
+    // Retry only routes that actually sent pixels; normal text failures never
+    // gain another request merely because a live tool was available.
+    for (index, route) in routes.iter().take(MAX_ROUTES).enumerate() {
+        if !has_image && !image_failed.contains(&index) {
+            continue;
+        }
         let Some((url, headers)) = route.wire() else {
             continue;
         };
@@ -324,11 +375,11 @@ pub(crate) async fn chat_guarded(
         )
         .await
         {
-            Ok(text) => return Ok(text),
-            Err(fail) if failover(fail) => last = fail,
+            Ok(text) => return Ok(state.completed(text)),
+            Err(error) if failover(error.fail) => last = error.fail,
             // A 400 on a body that carried no picture describes the request
             // itself; another relay would answer the same way.
-            Err(fail) => return Err(fail),
+            Err(error) => return Err(error.fail),
         }
     }
     Err(last)
@@ -370,6 +421,7 @@ pub(crate) async fn describe_with(
         extra: &[],
         tools: false,
         schemas: &[],
+        reference: None,
     };
     match send(http, &url, &headers, &route, &round).await? {
         Reply::Text(text) => Ok(text),
@@ -394,13 +446,27 @@ async fn talk(
     image: bool,
     tools: Option<&TurnTools>,
     (state, current): (&mut ToolState, &(dyn Fn() -> bool + Sync)),
-) -> Result<String, Fail> {
+) -> Result<String, AttemptFail> {
     let mut extra: Vec<Value> = Vec::new();
     let messages = state.with_observations(messages);
     loop {
-        if !current() {
-            return Err(Fail::NoRoute);
+        if !state.is_current(current) {
+            return Err(Fail::NoRoute.into());
         }
+        if !image {
+            if let Some(live) = &mut state.live {
+                live.bridge(http, current).await;
+            }
+        }
+        if !state.is_current(current) {
+            return Err(Fail::NoRoute.into());
+        }
+        let reference = state.live.as_mut().map(|live| live.message(image));
+        let pixels = image
+            && (messages.iter().any(|message| message.image.is_some())
+                || reference
+                    .as_ref()
+                    .is_some_and(|message| message.image.is_some()));
         let offer = tools.is_some_and(|tools| state.can_offer(tools));
         let schemas: &[Value] = tools.map(|t| t.schemas.as_slice()).unwrap_or(&[]);
         let round = Round {
@@ -409,16 +475,17 @@ async fn talk(
             extra: &extra,
             tools: offer,
             schemas,
+            reference: reference.as_ref(),
         };
         let reply = send(http, url, headers, route, &round).await;
-        if !current() {
-            return Err(Fail::NoRoute);
+        if !state.is_current(current) {
+            return Err(Fail::NoRoute.into());
         }
-        match reply? {
+        match reply.map_err(|fail| AttemptFail { fail, pixels })? {
             Reply::Text(text) => return Ok(text),
             Reply::Tools(turn) => {
                 let Some(tools) = tools else {
-                    return Err(Fail::Body);
+                    return Err(Fail::Body.into());
                 };
                 let native = turn.assistant.is_some();
                 if let Some(assistant) = turn.assistant {
@@ -426,8 +493,8 @@ async fn talk(
                 }
                 let mut asked = false;
                 for call in turn.calls {
-                    if !current() {
-                        return Err(Fail::NoRoute);
+                    if !state.is_current(current) {
+                        return Err(Fail::NoRoute.into());
                     }
                     if !state.can_offer(tools) {
                         route.protocol.push_tool(
@@ -562,9 +629,25 @@ async fn talk(
                                 }
                             }
                         }
+                        search::Tool::View => match tools.live.as_ref() {
+                            None => tools::refuse_unknown(call.name()),
+                            Some(_) if state.live_spent => {
+                                "本轮观看已使用，不重新采样；只使用已有证据。".into()
+                            }
+                            Some(live) => {
+                                state.live_spent = true;
+                                match live.freeze(&call.arg, current).await {
+                                    Ok(evidence) => {
+                                        state.live = Some(evidence);
+                                        "已选择本轮固定采样；实际像素或Image View观察将在接下来的参考中提供。只按实际收到的材料回答。".into()
+                                    }
+                                    Err(reason) => reason.into(),
+                                }
+                            }
+                        },
                     };
-                    if !current() {
-                        return Err(Fail::NoRoute);
+                    if !state.is_current(current) {
+                        return Err(Fail::NoRoute.into());
                     }
                     state.observe(&call, &text);
                     route.protocol.push_tool(&mut extra, &call, &text, native);
@@ -572,9 +655,25 @@ async fn talk(
                 // Tool calls we could not afford, or none at all: the turn
                 // cannot make progress by asking again.
                 if !asked {
-                    return Err(Fail::Body);
+                    return Err(Fail::Body.into());
                 }
             }
+        }
+    }
+}
+
+struct AttemptFail {
+    fail: Fail,
+    /// The failed physical request carried pixels, not just a vision-capable
+    /// route or a handle from which a later tool could obtain an image.
+    pixels: bool,
+}
+
+impl From<Fail> for AttemptFail {
+    fn from(fail: Fail) -> Self {
+        Self {
+            fail,
+            pixels: false,
         }
     }
 }
@@ -602,6 +701,7 @@ struct Round<'a> {
     extra: &'a [Value],
     tools: bool,
     schemas: &'a [Value],
+    reference: Option<&'a Message>,
 }
 
 async fn send(
@@ -616,7 +716,7 @@ async fn send(
     } else {
         None
     };
-    let body = route.protocol.request(
+    let mut body = route.protocol.request(
         &route.model,
         round.messages,
         round.image,
@@ -624,6 +724,20 @@ async fn send(
         round.extra,
         tool_schemas,
     );
+    if let Some(reference) = round.reference {
+        // Every native tool call/result pair is already appended. The program's
+        // image is a separate reference message after those pairs, in the same
+        // three established message formats as ordinary attachments.
+        let messages = std::slice::from_ref(reference);
+        let (key, reference) = match route.protocol {
+            Protocol::ChatCompletions => ("messages", chat_messages(messages, round.image)),
+            Protocol::Responses => ("input", responses_input(messages, round.image)),
+            Protocol::AnthropicMessages => ("messages", anthropic_messages(messages, round.image)),
+        };
+        if let Some(array) = body[key].as_array_mut() {
+            array.extend(reference);
+        }
+    }
     let reply = http
         .post(url)
         .timeout(REQUEST_TIMEOUT)
@@ -1284,3 +1398,6 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::assert_live_frame_generation;

@@ -187,6 +187,12 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/cluster/v1/danmaku-bot/live-frame",
+            post(api::live_frame::capture).layer(axum::extract::DefaultBodyLimit::max(
+                crate::cluster::live_frame::REQUEST_BYTES,
+            )),
+        )
+        .route(
             "/cluster/v1/notify/credentials",
             post(api::peer_credentials_save),
         )

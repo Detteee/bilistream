@@ -125,11 +125,13 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
         return;
     }
     emotes::maintain(room, &ctx, &account, &guard, policy.enabled);
+    view::maintain(room, &ctx, &account, &policy, &guard);
     let (unknown, baseline) = {
         let held = room.lock().unwrap_or_else(|p| p.into_inner());
         (held.unknown_until, held.baseline)
     };
-    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.enabled&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.enabled,"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id});
+    let viewing = room.lock().unwrap_or_else(|p| p.into_inner()).view.status();
+    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.enabled&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.enabled,"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing});
     if !policy.enabled || (ctx.cfg.cluster.enabled && !sync::reconciled()) {
         return;
     }

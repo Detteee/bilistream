@@ -11,6 +11,8 @@ const MAX_DOCS: usize = 128;
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
     pub enabled: bool,
+    /// Retain sparse recent relay-cache frames; sampling never invokes a model.
+    pub live_view: bool,
     pub talk: Talk,
     pub task_limit: Option<u32>,
     pub judge_limit: Option<u32>,
@@ -23,6 +25,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             enabled: false,
+            live_view: false,
             talk: Talk::default(),
             task_limit: None,
             judge_limit: Some(60),
@@ -96,7 +99,9 @@ pub(crate) fn save(
     policy.validate()?;
     store.transaction(move |tx| {
         guard.check(tx)?;
-        if policy.enabled && !crate::cluster::danmaku_bot::takeover_ready(guard.config()) {
+        if (policy.enabled || policy.live_view)
+            && !crate::cluster::danmaku_bot::takeover_ready(guard.config())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "请先升级全部候选节点，再启用直播间聊天",
@@ -121,6 +126,7 @@ mod tests {
     fn defaults_do_not_expose_qq_sources_or_enable_ai() {
         let p = Policy::default();
         assert!(!p.enabled);
+        assert!(!p.live_view);
         assert!(p.knowledge_docs.is_empty());
         assert_eq!(p.task_limit, None);
         assert_eq!(p.judge_limit, Some(60));
@@ -131,5 +137,15 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn existing_policy_keeps_viewing_off_and_roundtrip_preserves_explicit_opt_in() {
+        let legacy: Policy = serde_json::from_value(serde_json::json!({"enabled":true,"talk":37})).unwrap();
+        assert!(!legacy.live_view);
+        let viewing = Policy { live_view:true, ..legacy };
+        let serialized = serde_json::to_value(&viewing).unwrap();
+        assert_eq!(serialized["live_view"],true);
+        assert_eq!(serde_json::from_value::<Policy>(serialized).unwrap(),viewing);
     }
 }

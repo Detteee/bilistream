@@ -267,7 +267,7 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         store: &tmp.1,
         memory: &memory,
         lease: &lease,
-        scope: lease.scope(),
+        live: None,
         user_text: "OreApo是什么",
         trigger: llm::Trigger::NameHit,
         purpose: llm::decide::Purpose::Conversation,
@@ -291,7 +291,7 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         output_units: Some(20),
     };
     assert_eq!(
-        llm::generation::run(&request, || true).await.unwrap().0,
+        llm::generation::run(&request, || true).await.unwrap().text,
         "YT联动在继续"
     );
     {
@@ -313,6 +313,8 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         assert!(messages.contains("实际开播附句"), "{messages}");
         assert!(messages.contains("最多20个半角单位"), "{messages}");
         assert!(!messages.contains("有人随消息发图"), "{messages}");
+        assert!(!messages.contains("【直播摘要】"), "{messages}");
+        assert!(!messages.contains("relay-cache"), "{messages}");
         assert!(messages.contains("bili0"), "{messages}");
         assert!(
             messages.contains("以 [[sticker:键]] 选择一个"),
@@ -342,6 +344,19 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         2,
         "retired generation cannot start a request"
     );
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    let live = llm::live::Handle::new(move || {
+        observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        None
+    });
+    let mut visual = plan.clone();
+    visual.reply[0].model.vision = true;
+    let request = llm::generation::Request {plan:&visual,live:Some(live),user_text:"晚上好",..request};
+    let ordinary = llm::generation::run(&request,||true).await.unwrap();
+    assert!(ordinary.live_guard.is_none());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed),0,"ordinary answer never reads live frames");
+    assert!(!seen.lock().unwrap().last().unwrap()["messages"].to_string().contains("relay-cache"));
     server.abort();
 }
 

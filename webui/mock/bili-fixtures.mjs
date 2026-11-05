@@ -1,6 +1,6 @@
 // Synthetic account/room contract for compiled UI checks; no platform calls.
 export function createBiliState() {
-  const policy={enabled:false,talk:50,task_limit:null,judge_limit:60,episodic:true,members:true,knowledge_docs:{}};
+  const policy={enabled:false,live_view:false,talk:50,task_limit:null,judge_limit:60,episodic:true,members:true,knowledge_docs:{}};
   const data={account:{revision:1,generation:0,configured:false,identity:null,health:'unknown',room_id:777,broadcaster_uid:111,effective_sender:'main',ai_account_ready:false,sync_ready:true,writer_local:true,takeover_ready:true},policy,policy_revision:1,mechanical_node:'jp',ai_owner:{selected:'ny'},transport:{length:{units:40,confirmed:true},last_send:{state:'api_accepted'}},assistant:{ready:false,holder_ready:true}};
   let current=null; let sequence=0; let conflict=false;
   let sourceFailure=false;
@@ -28,7 +28,7 @@ export function createBiliState() {
     if(method==='GET'&&path.endsWith('/sources')){counts.sources++;return sourceFailure?[503,{success:false,message:'知识来源读取失败'}]:ok({documents});}
     if(method==='PUT'&&path==='/api/danmaku-bot'){
       counts.save++;
-      if(!data.account.writer_local||!data.account.sync_ready||body.policy.enabled&&!data.account.takeover_ready)return refused();
+      if(!data.account.writer_local||!data.account.sync_ready||(body.policy.enabled||body.policy.live_view)&&!data.account.takeover_ready)return refused();
       if(conflict){conflict=false;data.policy_revision++;return refused();}
       if(body.expected_revision!==data.policy_revision)return refused();
       data.policy=structuredClone(body.policy);data.policy_revision++;return ok(data);

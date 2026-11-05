@@ -1,4 +1,5 @@
 mod child;
+pub(crate) mod frame;
 #[cfg(target_os = "linux")]
 pub(crate) mod handoff;
 
@@ -68,6 +69,8 @@ pub struct FfmpegRequest {
     pub crop: Option<(u32, u32, u32, u32)>,
     pub cache: FfmpegCacheOptions,
     pub identity: FfmpegStreamIdentity,
+    /// Non-secret Bilibili destination captured with this publisher launch.
+    pub room_id: u64,
 }
 
 /// What a spawn needs once the supervisor lock is held: the destination key the
@@ -79,6 +82,7 @@ struct SpawnRequest {
     log_level: String,
     crop: Option<(u32, u32, u32, u32)>,
     identity: FfmpegStreamIdentity,
+    room_id: u64,
 }
 
 /// Pre-muxed MPEG-TS producer (streamlink nicolive) piped into ffmpeg.
@@ -657,6 +661,7 @@ pub struct FfmpegProcess {
     ingest: Option<IngestProcess>,
     pid: Option<u32>,
     cache_dir: Option<PathBuf>,
+    capture: frame::Launch,
     _warning_owner: Option<SourceOwner>,
     #[cfg(target_os = "linux")]
     restart_guardian: Option<handoff::guardian::Guardian>,
@@ -2635,6 +2640,7 @@ async fn spawn_direct_ffmpeg(supervisor: &mut Option<FfmpegProcess>, request: Sp
         log_level,
         crop,
         identity,
+        room_id,
     } = request;
     let ffmpeg_cmd = get_ffmpeg_command();
 
@@ -2721,6 +2727,7 @@ async fn spawn_direct_ffmpeg(supervisor: &mut Option<FfmpegProcess>, request: Sp
                 ingest: ingest_child,
                 pid,
                 cache_dir: None,
+                capture: frame::Launch { room_id, crop },
                 _warning_owner: Some(context.own_source()),
                 #[cfg(target_os = "linux")]
                 restart_guardian: None,
@@ -2758,6 +2765,7 @@ async fn spawn_cached_ffmpeg(
         log_level,
         crop,
         identity,
+        room_id,
     } = request;
     let cache_dir = match create_hls_cache_dir() {
         Ok(path) => path,
@@ -2882,6 +2890,7 @@ async fn spawn_cached_ffmpeg(
                 ingest: ingest_child,
                 pid: cache_pid,
                 cache_dir: Some(cache_dir.clone()),
+                capture: frame::Launch { room_id, crop },
                 _warning_owner: Some(context.own_source()),
                 #[cfg(target_os = "linux")]
                 restart_guardian: None,
@@ -3029,6 +3038,7 @@ pub async fn ffmpeg(request: FfmpegRequest) -> Option<FfmpegSession> {
                 crop,
                 cache,
                 identity,
+                room_id,
             } = request;
             if supervisor.is_some() {
                 return None;
@@ -3060,6 +3070,7 @@ pub async fn ffmpeg(request: FfmpegRequest) -> Option<FfmpegSession> {
                 log_level,
                 crop,
                 identity,
+                room_id,
             };
 
             if cache.enabled {
@@ -3253,6 +3264,7 @@ pub(crate) mod warning_test_support {
                 ingest: None,
                 pid: Some(12345),
                 cache_dir: None,
+                capture: frame::Launch::default(),
                 _warning_owner: Some(context.own_source()),
                 #[cfg(target_os = "linux")]
                 restart_guardian: None,

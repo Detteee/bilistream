@@ -1,6 +1,13 @@
 //! Participation, shared generation and actual sending on the QQ holder.
 use super::*;
 
+pub(super) fn with_live_guard(original: Guard, live: Option<Guard>) -> Guard {
+    live.map_or_else(|| Arc::clone(&original), |live| {
+        let original = Arc::clone(&original);
+        Arc::new(move || original() && live()) as Guard
+    })
+}
+
 pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: &Arc<AtomicBool>) {
     let Candidate { event, id } = candidate;
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
@@ -199,8 +206,7 @@ async fn answer(
         return;
     };
     let cfg = &settings.config.0.llm;
-    let mut plan = llm::plan_routes(cfg, &settings.llm_providers);
-    plan.vision = None;
+    let plan = llm::plan_routes(cfg, &settings.llm_providers);
     if plan.reply.is_empty() || !(guard)() {
         return;
     }
@@ -241,7 +247,7 @@ async fn answer(
         store: &ctx.store,
         memory: &ctx.memory,
         lease: &lease,
-        scope: lease.scope(),
+        live: policy.live_view.then(|| view::handle(&room, &ctx, &guard)).flatten(),
         user_text: &event.text,
         trigger,
         purpose,
@@ -269,13 +275,16 @@ async fn answer(
     if !(guard)() {
         return;
     }
-    let (text, selected) = match generated {
-        Ok((text, _)) => llm::split_sticker(&text),
+    let generated = match generated {
+        Ok(generated) => generated,
         Err(fail) => {
             tracing::warn!("直播间助手生成失败：{}", fail.operator_reason());
             return;
         }
     };
+    let (text, selected) = llm::split_sticker(&generated.text);
+    let guard = with_live_guard(guard, generated.live_guard);
+    if !guard() { return; }
     let native = stickers.get(selected.as_deref()).filter(|native| native.is_current(&ctx.store, &account));
     if text.trim().is_empty() && native.is_none() {
         return;

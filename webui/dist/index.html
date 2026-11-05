@@ -2495,6 +2495,9 @@
                   <h3 id="notify-bili-chat-title" class="subsection-title"><span>本直播间聊天</span><span class="notify-save-mode" data-mode="single">单独保存</span></h3>
                   <label class="toggle-label"><span class="toggle-switch"><input id="notify-bili-enabled" type="checkbox" disabled><span class="toggle-slider"></span></span><span>启用聊天回复</span></label>
                   <p class="settings-help-text">由当前 QQ 助手节点运行。专用账号不可用时暂停聊天，主账号继续发送通知和指令回复。</p>
+                  <label class="toggle-label"><span class="toggle-switch"><input id="notify-bili-live-view" type="checkbox" aria-describedby="notify-bili-view-help notify-bili-view-status" disabled><span class="toggle-slider"></span></span><span>观看直播画面</span></label>
+                  <p id="notify-bili-view-help" class="settings-help-text">低频保留少量近期转播画面，在相关弹幕需要时帮助理解。需要转播缓存及可用的看图模型；保留画面本身不调用模型。</p>
+                  <p id="notify-bili-view-status" class="settings-help-text" role="status">直播画面状态待读取</p>
                   <div class="notify-bili-talk"><label for="notify-bili-talk">插话意愿</label><input id="notify-bili-talk" type="range" min="0" max="100" step="1" value="50" aria-describedby="notify-bili-talk-help notify-bili-policy-error" disabled><input id="notify-bili-talk-value" type="number" min="0" max="100" step="1" value="50" inputmode="numeric" aria-label="插话意愿数值" aria-describedby="notify-bili-talk-help notify-bili-policy-error" disabled></div>
                   <p id="notify-bili-talk-help" class="settings-help-text">0 不主动插话，100 更积极；点名与引用仍单独判断。</p>
                   <div class="notify-bili-memory-switches"><label><input id="notify-bili-episodic" type="checkbox" checked disabled> 记住直播间里的事</label><label><input id="notify-bili-members" type="checkbox" checked disabled> 记住观众备注</label></div>

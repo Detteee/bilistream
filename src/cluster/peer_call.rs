@@ -174,6 +174,12 @@ pub(crate) mod routes {
         4096,
         super::super::danmaku_bot::MAX_WIRE_BYTES,
     );
+    pub(crate) const LIVE_FRAME: RoutePolicy = route(
+        "POST",
+        "/api/cluster/v1/danmaku-bot/live-frame",
+        super::super::live_frame::REQUEST_BYTES,
+        super::super::live_frame::RESPONSE_BYTES,
+    );
     /// Addendum F: a member forwards an AppID/AppSecret save to the gateway
     /// holder. The body may also carry a follow list of up to 50 entries.
     /// `POST` on its own path: a `PUT` route can never be signed
@@ -234,6 +240,7 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::NOTIFY_BOT_TEXT, RouteClass::PeerOnly),
     (routes::DANMAKU_BOT_HEAD, RouteClass::PeerOnly),
     (routes::DANMAKU_BOT_PULL, RouteClass::PeerOnly),
+    (routes::LIVE_FRAME, RouteClass::PeerOnly),
     (routes::NOTIFY_CREDENTIALS_SAVE, RouteClass::PeerOnly),
     (routes::DRAIN, RouteClass::Control),
     (routes::AUTO_FAILOVER, RouteClass::Control),

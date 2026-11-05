@@ -3,7 +3,7 @@ import { isViewActive } from './state.js';
 import { nodeManagementUrl } from './notify-management.js';
 import {
   createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine,
-  assistantLine, biliManagementView, policySummary,
+  assistantLine, biliManagementView, policySummary, liveViewLine,
 } from './notify-bili-state.js';
 
 const PATH = '/api/danmaku-bot';
@@ -142,6 +142,8 @@ export function createBiliController({
       if (policy) $(id).checked = Boolean(policy[id]);
       $(id).disabled = busy || !view.writable || !policy;
     }
+    $('live-view').checked = Boolean(policy?.live_view);
+    $('live-view').disabled = busy || !view.writable || !policy;
     for (const id of ['talk', 'talk-value']) {
       const raw = inputs.talk;
       if ((id !== 'talk' || !errors.talk) && $(id).value !== raw) $(id).value = raw;
@@ -157,7 +159,7 @@ export function createBiliController({
       $(`${kind}-limit`).disabled = busy || !view.writable || !enabled;
       $(`${kind}-limit`).setAttribute('aria-invalid', errors[field] ? 'true' : 'false');
     }
-    const policyBlocked = policy?.enabled && status?.account?.takeover_ready !== true;
+    const policyBlocked = (policy?.enabled || policy?.live_view) && status?.account?.takeover_ready !== true;
     $('save').disabled = busy || !view.writable || !draft.dirty || draft.conflict || Boolean(policyBlocked);
     $('reload').disabled = busy || Boolean(refreshing);
     if ($('policy-retry')) {
@@ -166,7 +168,7 @@ export function createBiliController({
     }
     text('draft', draft.dirty ? '有未保存的直播间设置' : policy ? '与已保存设置一致' : '正在读取直播间设置');
     const feedback = policyError || Object.values(errors)[0] || (draft.conflict ? '保存版本已变化。请先读取最新版本，确认后再保存草稿。' : '')
-      || (policyBlocked ? '候选节点能力尚未就绪；可先关闭聊天并保存其他设置。' : '')
+      || (policyBlocked ? '候选节点能力尚未就绪；可先关闭聊天和画面观看并保存其他设置。' : '')
       || (view.writable ? '' : view.text + (draft.dirty ? '当前草稿已保留在本页。' : ''));
     text('policy-error', feedback);
     if ($('policy-error')) $('policy-error').hidden = !feedback;
@@ -211,6 +213,7 @@ export function createBiliController({
       text('delivery', deliveryLine(status.transport?.last_send));
       text('sync', account.sync_ready ? '账号与设置同步就绪' : '等待账号与设置同步完成');
       text('assistant', assistantLine(status.assistant, status.policy));
+      text('view-status', liveViewLine(status.assistant?.view, status.policy));
     }
     for (const id of ['bind', 'check', 'unbind']) $(id).disabled = busy || !view.writable || (id === 'bind' ? !view.bind : !account.configured);
     $('memory-clear').disabled = busy || !view.memoryWritable;
@@ -312,6 +315,10 @@ export function createBiliController({
       if ($(id).disabled || !management().writable) return;
       draft.edit({ [id]: $(id).checked }); edited();
     });
+    $('live-view').addEventListener('change', () => {
+      if ($('live-view').disabled || !management().writable) return;
+      draft.edit({ live_view: $('live-view').checked }); edited();
+    });
     for (const id of ['talk', 'talk-value']) $(id).addEventListener('input', () => {
       if ($(id).disabled || !management().writable) return;
       draft.editNumber('talk', $(id).value); edited();
@@ -333,7 +340,7 @@ export function createBiliController({
         const field = Object.keys(errors)[0];
         throw Object.assign(new Error(errors[field]), { field: field === 'talk' ? 'talk-value' : field.replace('_', '-') });
       }
-      if (draft.value.enabled && status.account.takeover_ready !== true) throw new Error('候选节点能力尚未就绪，暂不能启用聊天。');
+      if ((draft.value.enabled || draft.value.live_view) && status.account.takeover_ready !== true) throw new Error('候选节点能力尚未就绪，暂不能启用聊天或画面观看。');
       const data = await request('PUT', '', draft.payload());
       status = data; draft.replace(data); message('直播间设置已保存');
     }, 'policy'));

@@ -398,7 +398,7 @@ async fn require_storage_sync_capability(
         .map_err(|_| "弹幕账号状态暂不可用".to_string())?;
     let (policy, _) = crate::danmaku_bot::policy::load(&store)
         .map_err(|_| "弹幕助手设置暂不可用".to_string())?;
-    if (bot.login.is_some() || policy.enabled)
+    if (bot.login.is_some() || policy.enabled || policy.live_view)
         && body.get("danmaku_bot_version").and_then(|v| v.as_u64())
             != Some(u64::from(crate::danmaku_bot::PROTOCOL_VERSION))
     {
