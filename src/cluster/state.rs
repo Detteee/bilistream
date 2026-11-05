@@ -49,6 +49,12 @@ pub(crate) fn node_mode_apply_lock() -> &'static tokio::sync::Mutex<()> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClusterState {
+    #[cfg(target_os = "linux")]
+    pub(crate) restart_continuation: Option<super::restart::Continuation>,
+    /// One imported handoff per process image; clearing a completed or revoked
+    /// continuation must not make its sealed capsule reusable.
+    #[cfg(target_os = "linux")]
+    pub(crate) restart_imported: bool,
     pub(crate) local_self_check: Option<super::self_check::SelfCheckRecord>,
     pub(crate) nodes: HashMap<String, ClusterNodeSnapshot>,
     pub(crate) local_draining: bool,

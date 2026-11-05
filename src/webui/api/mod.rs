@@ -8,8 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -447,6 +446,7 @@ mod tests {
         channel_targets: ChannelTargetState,
     ) -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            restart: None,
             self_check: None,
             node_id: node_id.to_string(),
             name: node_id.to_string(),

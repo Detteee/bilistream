@@ -2,8 +2,8 @@
 
 use super::election::{is_stale, last_seen_is_stale};
 use super::fencing::{
-    clear_local_stream, collect_local_snapshot, local_has_fresh_quorum,
-    local_monitoring_block_reason, HEARTBEAT_FAILURE_THRESHOLD,
+    clear_local_stream, collect_local_snapshot, existing_stream_block_reason,
+    local_has_fresh_quorum, local_monitoring_block_reason, HEARTBEAT_FAILURE_THRESHOLD,
 };
 use super::state::{cluster_heartbeat_timeout, cluster_state_read, cluster_state_write, now_secs};
 use super::status::{
@@ -611,7 +611,7 @@ pub fn start_cluster_worker() -> ClusterWorker {
             schedule_unconfirmed_demotion(&cfg);
             let block_reason = local_monitoring_block_reason(&cfg);
             if let Some(reason) = block_reason {
-                if is_ffmpeg_running().await {
+                if existing_stream_block_reason(&cfg).is_some() && is_ffmpeg_running().await {
                     tracing::warn!("{}，停止本节点 ffmpeg 推流", reason);
                     set_manual_restart();
                     clear_local_stream();

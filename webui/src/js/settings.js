@@ -8,6 +8,7 @@ import { getJson, postJsonApi } from './api.js';
 import { loadClusterSettings, getClusterConfigFromForm, getClusterConfigBaseline, acceptClusterConfigBaseline, rebaseClusterDraft } from './cluster.js';
 import { refreshMembership } from './cluster-membership.js';
 import { createConfigPatch } from './config-draft.js';
+import { updateCompleted, updateRestartFailed } from './restart-state.js';
 import { saveBooleanToggle } from './toggle-save.js';
 import { discoveryTiles, formatGoliveSummary, formatKeyPoolSummary, goliveHourRows, keyMeterRows } from './format.js';
 import {
@@ -893,6 +894,7 @@ let IS_TAURI = false;
 // Will be fetched from API
 const GITHUB_REPO = 'Detteee/bilistream';
 let latestUpdateInfo = null;
+let updateInProgress = false;
 function getUpdateInfo() {
   return getJson('/api/update/check');
 }
@@ -938,6 +940,7 @@ async function checkForUpdates() {
   }
 }
 function renderUpdateNotification(updateInfo, options = {}) {
+  if (updateInProgress) return;
   const updateNotification = document.getElementById('update-notification');
   const updateMessage = document.getElementById('update-message');
   const updateLink = document.getElementById('update-link');
@@ -978,11 +981,14 @@ function formatUpdateMessage(updateInfo, options = {}) {
   return message;
 }
 async function autoInstallUpdate() {
+  if (updateInProgress) return;
   if (!latestUpdateInfo || !latestUpdateInfo.download_url) {
     showNotification('无法获取下载地址', 'error');
     return;
   }
 
+  const updateInfo = latestUpdateInfo;
+  updateInProgress = true;
   try {
     const autoUpdateBtn = document.getElementById('auto-update-btn');
     const updateProgress = document.getElementById('update-progress');
@@ -993,8 +999,10 @@ async function autoInstallUpdate() {
     updateProgress.textContent = '正在下载更新，请稍候…';
 
     showNotification('开始下载更新…', 'success');
+    const before = await getJson('/api/version');
+    const previousBoot = before?.data?.restart?.boot_id || null;
 
-    const data = await postJsonApi('/api/update/download', { download_url: latestUpdateInfo.download_url });
+    const data = await postJsonApi('/api/update/download', { download_url: updateInfo.download_url });
 
     if (data.success) {
       updateProgress.textContent = '更新任务已开始，正在等待完成…';
@@ -1012,11 +1020,13 @@ async function autoInstallUpdate() {
           continue;
         }
         if (status?.phase === 'failed') throw new Error(status.message);
+        if (updateRestartFailed(previousBoot, version?.data, status)) {
+          throw new Error('新程序未完成接管，请查看节点日志');
+        }
         if (status?.message) updateProgress.textContent = status.message;
         // A release can be refreshed without a version bump. The old process
         // still reports that version while downloading/installing/restarting.
-        if (status?.phase === 'idle'
-          && version?.data?.version === latestUpdateInfo.latest_version) {
+        if (updateCompleted(previousBoot, version?.data, status, updateInfo.latest_version)) {
           location.reload();
           return;
         }
@@ -1034,6 +1044,8 @@ async function autoInstallUpdate() {
     autoUpdateBtn.disabled = false;
     autoUpdateBtn.textContent = '🚀 自动更新';
     updateProgress.textContent = '❌ 更新失败，请尝试手动下载';
+  } finally {
+    updateInProgress = false;
   }
 }
 function compareVersions(v1, v2) {

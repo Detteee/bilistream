@@ -2,8 +2,12 @@
 mod crypto;
 mod documents;
 pub mod paths;
+#[cfg(any(target_os = "linux", test))]
+mod restart;
 pub(crate) use documents::reject_legacy_channels;
 pub(crate) use documents::validate as validate_document;
+#[cfg(target_os = "linux")]
+pub(crate) use restart::install_restart_lock;
 
 use crypto::Key;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,6 +17,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,6 +79,7 @@ pub struct Store {
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     _instance: InstanceLock,
+    restart_paused: AtomicBool,
 }
 
 struct InstanceLock(File);
@@ -279,13 +285,20 @@ impl Store {
         }
         paths::private_dir(&data_dir)?;
         let lock_path = data_dir.join("instance.lock");
-        let instance = match paths::create_private(&lock_path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)?,
-            Err(e) => return Err(e),
+        #[cfg(target_os = "linux")]
+        let inherited = restart::take_restart_lock(&data_dir)?;
+        #[cfg(not(target_os = "linux"))]
+        let inherited: Option<File> = None;
+        let instance = match inherited {
+            Some(file) => file,
+            None => match paths::create_private(&lock_path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)?,
+                Err(e) => return Err(e),
+            },
         };
         instance
             .try_lock()
@@ -383,6 +396,7 @@ impl Store {
             sender: Mutex::new(Some(sender)),
             worker: Mutex::new(Some(worker)),
             _instance: instance,
+            restart_paused: AtomicBool::new(false),
         }))
     }
 
@@ -499,13 +513,22 @@ impl Store {
             })();
             let _ = reply.send(result);
         });
-        self.sender
+        let sender = self
+            .sender
             .lock()
-            .map_err(|_| io::Error::other("数据库工作线程不可用"))?
+            .map_err(|_| io::Error::other("数据库工作线程不可用"))?;
+        if self.restart_paused.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "程序正在重启，请稍后重试",
+            ));
+        }
+        sender
             .as_ref()
             .ok_or_else(|| io::Error::other("数据库已关闭"))?
             .send(job)
             .map_err(|_| io::Error::other("数据库工作线程已停止"))?;
+        drop(sender);
         answer
             .recv()
             .map_err(|_| io::Error::other("数据库事务未完成"))?

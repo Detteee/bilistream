@@ -4,10 +4,15 @@
     windows_subsystem = "windows"
 )]
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tune_allocator();
-    bilistream::runtime::cli_main().await
+    if let Some(code) = bilistream::runtime::restart::early_entry()? {
+        std::process::exit(code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(bilistream::runtime::cli_main())
 }
 
 /// Keep big buffers (a font face, a decoded cover, a parsed JSON) on `mmap`, so

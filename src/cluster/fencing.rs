@@ -45,7 +45,7 @@ pub(crate) fn start_execution_fence_watchdog() {
                 ticks.tick().await;
                 cluster_state_write().execution_fencing_active = true;
                 let blocked = match crate::config::load_config().await {
-                    Ok(cfg) => local_monitoring_block_reason(&cfg).is_some(),
+                    Ok(cfg) => existing_stream_block_reason(&cfg).is_some(),
                     // A failed config read cannot extend a previously issued
                     // policy's execution lease.
                     Err(_) => true,
@@ -92,6 +92,16 @@ pub(crate) async fn wait_for_local_monitoring(cfg: &Config) {
 /// `None` means this node may keep monitoring/pushing; `Some(reason)` is a
 /// human-readable Chinese reason suitable for logging.
 pub(crate) fn local_monitoring_block_reason(cfg: &Config) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if cluster_state_read().restart_continuation.is_some() {
+        return Some("正在接管原推流，暂停建立新会话".into());
+    }
+    ordinary_monitoring_block_reason(cfg)
+}
+
+/// Fresh execution permission, without the restart-only admission hold.
+/// Only the completion path uses this while a continuation is installed.
+pub(crate) fn ordinary_monitoring_block_reason(cfg: &Config) -> Option<String> {
     if let Some(reason) = super::membership::membership_block_reason() {
         return Some(reason);
     }
@@ -99,6 +109,16 @@ pub(crate) fn local_monitoring_block_reason(cfg: &Config) -> Option<String> {
         return None;
     }
     state_monitoring_block_reason(&cluster_state_read(), cfg, now_secs())
+}
+
+/// Both execution-stop paths use this narrow exception. It never admits a new
+/// monitor or publisher, and explicit stop/demotion still revokes it directly.
+pub(crate) fn existing_stream_block_reason(cfg: &Config) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = super::restart::continuation_block_reason(cfg) {
+        return reason;
+    }
+    ordinary_monitoring_block_reason(cfg)
 }
 
 pub(crate) fn state_monitoring_block_reason(
@@ -227,12 +247,15 @@ pub(crate) fn state_has_owner_agreement(state: &ClusterState, cfg: &Config, now:
 }
 
 pub fn local_may_push(cfg: &Config, stream: Option<ClusterStreamIdentity>) -> bool {
-    if !cfg.cluster.enabled {
-        return true;
-    }
-
     {
         let mut state = cluster_state_write();
+        #[cfg(target_os = "linux")]
+        if state.restart_continuation.is_some() {
+            return false;
+        }
+        if !cfg.cluster.enabled {
+            return true;
+        }
         state.local_stream = stream.clone();
     }
 
@@ -250,6 +273,10 @@ pub fn local_may_push(cfg: &Config, stream: Option<ClusterStreamIdentity>) -> bo
 pub fn clear_local_stream() {
     let mut state = cluster_state_write();
     state.local_stream = None;
+    #[cfg(target_os = "linux")]
+    {
+        state.restart_continuation = None;
+    }
 }
 
 pub fn record_stream_exit(success: bool) {
@@ -470,6 +497,7 @@ pub(crate) async fn collect_local_snapshot(
     };
 
     ClusterNodeSnapshot {
+        restart: crate::runtime::restart::supported().then(crate::runtime::restart::status),
         self_check,
         node_id: cfg.cluster.node_id.clone(),
         name: cfg.cluster.node_name.clone(),

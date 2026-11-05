@@ -1,4 +1,5 @@
 mod launch;
+pub mod restart;
 
 use launch::init_logger;
 pub use launch::{cli_main, request_shutdown, BackendRuntime};
@@ -188,7 +189,7 @@ enum CollisionResult {
     Proceed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum StreamPlatform {
     Youtube,
     Twitch,
@@ -1991,6 +1992,7 @@ async fn rejected_by_keyword(
 /// The sampling is the point: only time during which data moves may clear the
 /// stream-end error window (N1), so a stalled session that exits cleanly still
 /// counts as a failure.
+#[cfg(not(target_os = "linux"))]
 async fn wait_for_push_exit(
     session: Option<ffmpeg::FfmpegSession>,
 ) -> (Option<std::process::ExitStatus>, PushMovingTime) {
@@ -2371,6 +2373,7 @@ async fn run_push_loop(
     ctx: PushLoop<'_>,
     state: &mut PassState,
     history_session: &mut Option<crate::history::SessionGuard>,
+    mut resumed: Option<(ffmpeg::FfmpegSession, PushMovingTime)>,
 ) -> PushLoopOutcome {
     let PushLoop {
         cfg,
@@ -2398,49 +2401,87 @@ async fn run_push_loop(
             break FfmpegLoopExitReason::ClusterHandoff;
         }
 
-        let PlatformPushOptions { proxy, crop, cache } =
-            platform_push_options(cfg, platform, channel_id, current_video_id);
-
-        // Stop/restart requests from before this session must not
-        // cancel its end-of-stream recheck.
-        session_generation = capture_session_generation();
-        let run_history = ffmpeg::FfmpegRunHistory::default();
-        let session = ffmpeg(ffmpeg::FfmpegRequest {
-            rtmp_url: cfg.bililive.bili_rtmp_url.clone(),
-            rtmp_key: cfg.bililive.bili_rtmp_key.clone(),
-            source: ffmpeg_source.clone(),
-            proxy,
-            log_level: ffmpeg_log_level.to_string(),
-            crop,
-            cache: FfmpegCacheOptions {
-                enabled: cache.enabled,
-                latency_secs: cache.latency_secs,
-            },
-            identity: stream_log.clone().with_history(run_history.clone()),
-        })
-        .await;
+        let (session, run_history, moving, resumed_run) =
+            if let Some((run, moving)) = resumed.take() {
+                #[cfg(target_os = "linux")]
+                let history = ffmpeg::handoff::current_run_history(run)
+                    .await
+                    .unwrap_or_default();
+                #[cfg(not(target_os = "linux"))]
+                let history = ffmpeg::FfmpegRunHistory::default();
+                (Some(run), history, moving, true)
+            } else {
+                let PlatformPushOptions { proxy, crop, cache } =
+                    platform_push_options(cfg, platform, channel_id, current_video_id);
+                session_generation = capture_session_generation();
+                let run_history = ffmpeg::FfmpegRunHistory::default();
+                let session = ffmpeg(ffmpeg::FfmpegRequest {
+                    rtmp_url: cfg.bililive.bili_rtmp_url.clone(),
+                    rtmp_key: cfg.bililive.bili_rtmp_key.clone(),
+                    source: ffmpeg_source.clone(),
+                    proxy,
+                    log_level: ffmpeg_log_level.to_string(),
+                    crop,
+                    cache: FfmpegCacheOptions {
+                        enabled: cache.enabled,
+                        latency_secs: cache.latency_secs,
+                    },
+                    identity: stream_log.clone().with_history(run_history.clone()),
+                })
+                .await;
+                if let Some(run) = session {
+                    let guard = history_session.get_or_insert_with(|| {
+                        crate::history::SessionGuard::start_with_area(
+                            cfg,
+                            platform,
+                            channel_id,
+                            channel_name,
+                            Some(cfg_title),
+                            history_area_v2,
+                            current_video_id,
+                        )
+                    });
+                    guard.run_started(run.id());
+                    run_history.attach(guard.seq(), run.id());
+                }
+                (session, run_history, PushMovingTime::default(), false)
+            };
         last_session = session;
-        if let Some(run) = session {
-            let guard = history_session.get_or_insert_with(|| {
-                crate::history::SessionGuard::start_with_area(
-                    cfg,
-                    platform,
-                    channel_id,
-                    channel_name,
-                    Some(cfg_title),
-                    history_area_v2,
-                    current_video_id,
-                )
-            });
-            guard.run_started(run.id());
-            run_history.attach(guard.seq(), run.id());
+        if !resumed_run {
+            if let Some(session) = session {
+                attach_push_monitors(session, stream_log, lol_monitor.clone(), selected_stream)
+                    .await;
+            }
         }
-
-        if let Some(session) = session {
-            attach_push_monitors(session, stream_log, lol_monitor.clone(), selected_stream).await;
-        }
-
-        let (exit_status, push_moving) = wait_for_push_exit(session).await;
+        #[cfg(target_os = "linux")]
+        let (exit_status, push_moving) = restart::wait_for_push_exit(
+            session,
+            &PushLoop {
+                cfg,
+                platform,
+                channel_id,
+                channel_name,
+                cfg_title,
+                history_area_v2,
+                current_video_id,
+                stream_log,
+                cluster_stream,
+                selected_stream,
+                source_client,
+                ffmpeg_source: ffmpeg_source.clone(),
+                ffmpeg_log_level,
+                lol_monitor: lol_monitor.clone(),
+            },
+            state,
+            history_session.as_ref(),
+            moving,
+        )
+        .await;
+        #[cfg(not(target_os = "linux"))]
+        let (exit_status, push_moving) = {
+            let _ = moving;
+            wait_for_push_exit(session).await
+        };
 
         // The supervisor owns child exit diagnostics. None can also
         // mean declined startup or an intentional/obsolete session.
@@ -2565,6 +2606,239 @@ async fn run_push_loop(
         last_session,
         session_generation,
         end_announce,
+    }
+}
+
+/// Shared continuation and completion of a selected source. A retained first
+/// run enters the ordinary wait/end path without replaying source preparation.
+struct SelectedRelay<'a> {
+    cfg: &'a mut Config,
+    selected_stream: &'a StreamCandidate,
+    source_client: &'a Option<SourceClient<'a>>,
+    stream_log: &'a FfmpegStreamIdentity,
+    cluster_stream: &'a ClusterStreamIdentity,
+    title: &'a str,
+    area: Option<u64>,
+    source: FfmpegSource,
+    log_level: &'a str,
+    lol_monitor: Option<LolMonitor>,
+}
+
+async fn run_selected_relay(
+    relay: SelectedRelay<'_>,
+    state: &mut PassState,
+    resumed: Option<(
+        ffmpeg::FfmpegSession,
+        Option<crate::history::SessionGuard>,
+        PushMovingTime,
+    )>,
+) {
+    let SelectedRelay {
+        cfg,
+        selected_stream,
+        source_client,
+        stream_log,
+        cluster_stream,
+        title: cfg_title,
+        area: history_area_v2,
+        source: ffmpeg_source,
+        log_level: ffmpeg_log_level,
+        lol_monitor,
+    } = relay;
+    let platform = selected_stream.platform.code();
+    let channel_id = selected_stream.channel_id.as_str();
+    let channel_name = selected_stream.channel_name.as_str();
+    let current_video_id = selected_stream.stream_id.clone();
+    let (first, mut history_session) = match resumed {
+        Some((session, guard, moving)) => (Some((session, moving)), guard),
+        None => (None, None),
+    };
+    let PushLoopOutcome {
+        exit_reason: ffmpeg_loop_exit_reason,
+        last_session,
+        session_generation,
+        end_announce,
+    } = run_push_loop(
+        PushLoop {
+            cfg,
+            platform,
+            channel_id,
+            channel_name,
+            cfg_title,
+            history_area_v2,
+            current_video_id: current_video_id.as_deref(),
+            stream_log,
+            cluster_stream,
+            selected_stream,
+            source_client,
+            ffmpeg_source,
+            ffmpeg_log_level,
+            lol_monitor,
+        },
+        state,
+        &mut history_session,
+        first,
+    )
+    .await;
+    let session_log = stream_log.session_label(last_session);
+    // Demotion and the execution watchdog also signal MANUAL_RESTART.
+    // Report the current gate without changing restart/cleanup decisions.
+    let execution_block = cluster::local_monitoring_block_reason(cfg);
+    log_ffmpeg_loop_exit(
+        &session_log,
+        ffmpeg_loop_exit_reason,
+        execution_block.as_deref(),
+    );
+
+    // Check the actual reason for ffmpeg loop exit
+    let manual_stop = was_manual_stop();
+    if let Some(guard) = history_session.take() {
+        guard.finish(history_end_reason(ffmpeg_loop_exit_reason, manual_stop));
+    }
+    if matches!(ffmpeg_loop_exit_reason, FfmpegLoopExitReason::BiliStopped) {
+        crate::history::on_bili_stopped(cfg);
+    }
+    let manual_restart = was_manual_restart();
+    let warning_skip = should_skip_due_to_warning(channel_name);
+    let restart_exit_should_skip_danmaku =
+        restart_exit_should_skip_end_danmaku(ffmpeg_loop_exit_reason);
+
+    if manual_restart {
+        clear_manual_restart();
+    }
+    if manual_stop
+        && !restart_exit_should_skip_danmaku
+        && !matches!(ffmpeg_loop_exit_reason, FfmpegLoopExitReason::BiliStopped)
+    {
+        clear_manual_stop();
+    }
+
+    if matches!(
+        ffmpeg_loop_exit_reason,
+        FfmpegLoopExitReason::SourceEnded | FfmpegLoopExitReason::NewBroadcast
+    ) {
+        if let Some(slot) = bilistream::crop::slot(cfg, platform) {
+            if bilistream::crop::on_source_over(slot, channel_id, current_video_id.as_deref()) {
+                tracing::info!("源直播结束，清除裁剪设置");
+                persist_crop_config(cfg).await;
+            }
+        }
+    }
+
+    // Stop priority monitoring when ffmpeg loop ends
+    cluster::clear_local_stream();
+
+    // SourceEnded is the refetch miss itself; reading the source once
+    // more could flap back and turn 结束 into 中断.
+    // Other exits read the source strictly: only a positive offline
+    // statement counts; a failed request reads as still live.
+    let EndLiveStates {
+        current_is_live,
+        source_answered_offline,
+        bili_is_live,
+        bili_live_start_ts,
+    } = read_end_live_states(cfg, ffmpeg_loop_exit_reason, source_client).await;
+    // The loop may have ended without the refetch inside it reaching a
+    // positive offline answer (it errored, or ffmpeg died first) and the
+    // read above is where the end is finally seen. Record it here too:
+    // this is the same first-hand evidence, and the next pass would
+    // otherwise re-select the program off a listing that still lags.
+    if source_answered_offline {
+        remember_ended_program(selected_stream.platform, current_video_id.as_deref());
+    }
+
+    let action = end_action(
+        ffmpeg_loop_exit_reason,
+        manual_stop,
+        warning_skip,
+        current_is_live,
+        bili_is_live,
+    );
+    // The source is confirmed ended with the room still live: this
+    // session now has nothing to relay, so a room that closes before a
+    // new source arrives closed because the source ended. Recorded for
+    // the next pass's edge detector, cleared by the next relayed source.
+    if matches!(action, EndAction::AnnounceEnd { bili_live: true }) {
+        state.source_ended = true;
+    }
+    if matches!(
+        action,
+        EndAction::SkipHandoff
+            | EndAction::SkipRestart
+            | EndAction::SkipEndCheckCancelled
+            | EndAction::SkipNewBroadcast
+            | EndAction::SkipManualStop
+    ) && manual_stop
+    {
+        clear_manual_stop();
+    }
+    // One 下播 for the session, from the action that left the room
+    // offline. `LiveLedger::end` only closes an open session and the
+    // first cause wins, so an earlier precise cause (a warning or a
+    // manual stop) is never overwritten.
+    if let Some(cause) = end_cause(action, bili_is_live) {
+        bilistream::notify::live_ended(cause);
+    }
+    match action {
+        EndAction::SkipHandoff => {
+            tracing::debug!("{session_log} 集群交接，跳过结束弹幕");
+        }
+        EndAction::SkipRestart => {
+            tracing::debug!("{session_log} 主动重启或切换，跳过结束弹幕");
+        }
+        EndAction::SkipNewBroadcast => {
+            tracing::debug!("{session_log} 源频道新直播，跳过结束弹幕");
+        }
+        EndAction::SkipEndCheckCancelled => {
+            tracing::debug!("{session_log} 确认结束期间收到停止或重启，跳过结束弹幕");
+        }
+        EndAction::SkipManualStop => {
+            tracing::debug!("{session_log} 主动停止，跳过结束弹幕");
+        }
+        EndAction::SkipWarning => {
+            tracing::info!("{session_log} 因B站警告或切断结束转播");
+        }
+        EndAction::AnnounceEnd { bili_live } => {
+            announce_stream_end(
+                cfg,
+                state,
+                EndAnnouncement {
+                    exit_reason: ffmpeg_loop_exit_reason,
+                    session_generation,
+                    channel_name,
+                    session_log: &session_log,
+                    bili_live,
+                    bili_live_start_ts,
+                    end_announce,
+                },
+            )
+            .await;
+        }
+        EndAction::BiliStoppedQuietly => {
+            tracing::debug!("{session_log} 已确认B站房间停止直播");
+            if cfg.bililive.enable_danmaku_command {
+                enable_danmaku_commands(true);
+            }
+        }
+        EndAction::AnnounceInterrupted => {
+            // Both streams are still live - this was likely a technical issue
+            tracing::info!("{session_log} 推流会话已结束，源直播与B站房间仍在线，返回监听");
+            if cfg.bililive.enable_danmaku_command {
+                enable_danmaku_commands(true);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Err(e) = send_danmaku(
+                    cfg,
+                    &format!("{} 流传输中断，可使用弹幕指令进行换台", channel_name),
+                )
+                .await
+                {
+                    tracing::error!(
+                        "流中断提示弹幕发送失败：{}",
+                        safe_diagnostic(&e.to_string())
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -2829,14 +3103,24 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
         init_logger();
     }
 
-    if is_ffmpeg_running().await {
-        // Stop any existing ffmpeg process
+    let mut state = PassState::default();
+    #[cfg(target_os = "linux")]
+    if let Some(resumed) = restart::take_pending() {
+        if let Err(error) = resumed.run(&mut state, ffmpeg_log_level).await {
+            tracing::warn!(
+                "保流接管失败，原推流已隔离：{}",
+                safe_diagnostic(&error.to_string())
+            );
+        }
+    } else if is_ffmpeg_running().await {
         stop_ffmpeg().await;
     }
-
+    #[cfg(not(target_os = "linux"))]
+    if is_ffmpeg_running().await {
+        stop_ffmpeg().await;
+    }
     // Credential renewal is explicit and runs after the interface is available.
     bilistream::config::refresh_credentials().await?;
-    let mut state = PassState::default();
 
     'outer: loop {
         // Log outer loop restart for debugging channel switch issues
@@ -3160,199 +3444,23 @@ async fn run_bilistream(ffmpeg_log_level: &str) -> Result<(), Box<dyn std::error
                     persist_crop_config(&mut cfg).await;
                 }
             }
-            // 统计: one relay session per stream selection, opened by the
-            // first real push; dropping it unfinished records `aborted`.
-            let mut history_session: Option<crate::history::SessionGuard> = None;
-            let PushLoopOutcome {
-                exit_reason: ffmpeg_loop_exit_reason,
-                last_session,
-                session_generation,
-                end_announce,
-            } = run_push_loop(
-                PushLoop {
-                    cfg: &cfg,
-                    platform,
-                    channel_id: &channel_id,
-                    channel_name: &channel_name,
-                    cfg_title: &cfg_title,
-                    history_area_v2,
-                    current_video_id: current_video_id.as_deref(),
-                    stream_log: &stream_log,
-                    cluster_stream: &cluster_stream,
+            run_selected_relay(
+                SelectedRelay {
+                    cfg: &mut cfg,
                     selected_stream: &selected_stream,
                     source_client: &source_client,
-                    ffmpeg_source,
-                    ffmpeg_log_level,
+                    stream_log: &stream_log,
+                    cluster_stream: &cluster_stream,
+                    title: &cfg_title,
+                    area: history_area_v2,
+                    source: ffmpeg_source,
+                    log_level: ffmpeg_log_level,
                     lol_monitor,
                 },
                 &mut state,
-                &mut history_session,
+                None,
             )
             .await;
-            let session_log = stream_log.session_label(last_session);
-            // Demotion and the execution watchdog also signal MANUAL_RESTART.
-            // Report the current gate without changing restart/cleanup decisions.
-            let execution_block = cluster::local_monitoring_block_reason(&cfg);
-            log_ffmpeg_loop_exit(
-                &session_log,
-                ffmpeg_loop_exit_reason,
-                execution_block.as_deref(),
-            );
-
-            // Check the actual reason for ffmpeg loop exit
-            let manual_stop = was_manual_stop();
-            if let Some(guard) = history_session.take() {
-                guard.finish(history_end_reason(ffmpeg_loop_exit_reason, manual_stop));
-            }
-            if matches!(ffmpeg_loop_exit_reason, FfmpegLoopExitReason::BiliStopped) {
-                crate::history::on_bili_stopped(&cfg);
-            }
-            let manual_restart = was_manual_restart();
-            let warning_skip = should_skip_due_to_warning(&channel_name);
-            let restart_exit_should_skip_danmaku =
-                restart_exit_should_skip_end_danmaku(ffmpeg_loop_exit_reason);
-
-            if manual_restart {
-                clear_manual_restart();
-            }
-            if manual_stop
-                && !restart_exit_should_skip_danmaku
-                && !matches!(ffmpeg_loop_exit_reason, FfmpegLoopExitReason::BiliStopped)
-            {
-                clear_manual_stop();
-            }
-
-            if matches!(
-                ffmpeg_loop_exit_reason,
-                FfmpegLoopExitReason::SourceEnded | FfmpegLoopExitReason::NewBroadcast
-            ) {
-                if let Some(slot) = bilistream::crop::slot(&mut cfg, platform) {
-                    if bilistream::crop::on_source_over(
-                        slot,
-                        &channel_id,
-                        current_video_id.as_deref(),
-                    ) {
-                        tracing::info!("源直播结束，清除裁剪设置");
-                        persist_crop_config(&mut cfg).await;
-                    }
-                }
-            }
-
-            // Stop priority monitoring when ffmpeg loop ends
-            cluster::clear_local_stream();
-
-            // SourceEnded is the refetch miss itself; reading the source once
-            // more could flap back and turn 结束 into 中断.
-            // Other exits read the source strictly: only a positive offline
-            // statement counts; a failed request reads as still live.
-            let EndLiveStates {
-                current_is_live,
-                source_answered_offline,
-                bili_is_live,
-                bili_live_start_ts,
-            } = read_end_live_states(&cfg, ffmpeg_loop_exit_reason, &source_client).await;
-            // The loop may have ended without the refetch inside it reaching a
-            // positive offline answer (it errored, or ffmpeg died first) and the
-            // read above is where the end is finally seen. Record it here too:
-            // this is the same first-hand evidence, and the next pass would
-            // otherwise re-select the program off a listing that still lags.
-            if source_answered_offline {
-                remember_ended_program(selected_stream.platform, current_video_id.as_deref());
-            }
-
-            let action = end_action(
-                ffmpeg_loop_exit_reason,
-                manual_stop,
-                warning_skip,
-                current_is_live,
-                bili_is_live,
-            );
-            // The source is confirmed ended with the room still live: this
-            // session now has nothing to relay, so a room that closes before a
-            // new source arrives closed because the source ended. Recorded for
-            // the next pass's edge detector, cleared by the next relayed source.
-            if matches!(action, EndAction::AnnounceEnd { bili_live: true }) {
-                state.source_ended = true;
-            }
-            if matches!(
-                action,
-                EndAction::SkipHandoff
-                    | EndAction::SkipRestart
-                    | EndAction::SkipEndCheckCancelled
-                    | EndAction::SkipNewBroadcast
-                    | EndAction::SkipManualStop
-            ) && manual_stop
-            {
-                clear_manual_stop();
-            }
-            // One 下播 for the session, from the action that left the room
-            // offline. `LiveLedger::end` only closes an open session and the
-            // first cause wins, so an earlier precise cause (a warning or a
-            // manual stop) is never overwritten.
-            if let Some(cause) = end_cause(action, bili_is_live) {
-                bilistream::notify::live_ended(cause);
-            }
-            match action {
-                EndAction::SkipHandoff => {
-                    tracing::debug!("{session_log} 集群交接，跳过结束弹幕");
-                }
-                EndAction::SkipRestart => {
-                    tracing::debug!("{session_log} 主动重启或切换，跳过结束弹幕");
-                }
-                EndAction::SkipNewBroadcast => {
-                    tracing::debug!("{session_log} 源频道新直播，跳过结束弹幕");
-                }
-                EndAction::SkipEndCheckCancelled => {
-                    tracing::debug!("{session_log} 确认结束期间收到停止或重启，跳过结束弹幕");
-                }
-                EndAction::SkipManualStop => {
-                    tracing::debug!("{session_log} 主动停止，跳过结束弹幕");
-                }
-                EndAction::SkipWarning => {
-                    tracing::info!("{session_log} 因B站警告或切断结束转播");
-                }
-                EndAction::AnnounceEnd { bili_live } => {
-                    announce_stream_end(
-                        &cfg,
-                        &mut state,
-                        EndAnnouncement {
-                            exit_reason: ffmpeg_loop_exit_reason,
-                            session_generation,
-                            channel_name: &channel_name,
-                            session_log: &session_log,
-                            bili_live,
-                            bili_live_start_ts,
-                            end_announce,
-                        },
-                    )
-                    .await;
-                }
-                EndAction::BiliStoppedQuietly => {
-                    tracing::debug!("{session_log} 已确认B站房间停止直播");
-                    if cfg.bililive.enable_danmaku_command {
-                        enable_danmaku_commands(true);
-                    }
-                }
-                EndAction::AnnounceInterrupted => {
-                    // Both streams are still live - this was likely a technical issue
-                    tracing::info!("{session_log} 推流会话已结束，源直播与B站房间仍在线，返回监听");
-                    if cfg.bililive.enable_danmaku_command {
-                        enable_danmaku_commands(true);
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        if let Err(e) = send_danmaku(
-                            &cfg,
-                            &format!("{} 流传输中断，可使用弹幕指令进行换台", channel_name),
-                        )
-                        .await
-                        {
-                            tracing::error!(
-                                "流中断提示弹幕发送失败：{}",
-                                safe_diagnostic(&e.to_string())
-                            );
-                        }
-                    }
-                }
-            }
         } else {
             // 计划直播(预告窗)
             if let Some(scheduled_start) = scheduled_start {

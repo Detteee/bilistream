@@ -4,11 +4,16 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+#[cfg(target_os = "linux")]
+mod handoff;
+#[cfg(target_os = "linux")]
+pub(crate) use handoff::WarningHandoff;
+
 use crate::logging::safe_text;
 use crate::plugins::mask_pairing::PairRole;
 use crate::plugins::warning_exempt::ReasonId;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BroadcastSource {
     pub platform: String,
     pub channel_name: String,
@@ -43,13 +48,13 @@ pub(crate) fn canonical_channel_id(platform: &str, channel_id: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct OwnedSource {
     session: u64,
     source: BroadcastSource,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct WarningHold {
     channel_name: String,
     source: Option<OwnedSource>,

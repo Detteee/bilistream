@@ -277,6 +277,7 @@ fn test_context(session: FfmpegSession) -> SessionLogContext {
     )
 }
 
+#[cfg(unix)]
 fn test_child(child: Child, session: FfmpegSession) -> FfmpegChild {
     FfmpegChild {
         log: ChildLogContext::new(
@@ -284,7 +285,7 @@ fn test_child(child: Child, session: FfmpegSession) -> FfmpegChild {
             ChildRole::Ffmpeg(FfmpegStatsRole::Push),
             child.id(),
         ),
-        child,
+        child: child.into(),
     }
 }
 
@@ -298,6 +299,8 @@ fn empty_process(session: FfmpegSession) -> FfmpegProcess {
         pid: None,
         cache_dir: None,
         _warning_owner: None,
+        #[cfg(target_os = "linux")]
+        restart_guardian: None,
     }
 }
 
@@ -399,6 +402,65 @@ fn oversized_stderr_discards_secret_tail_through_the_delimiter() {
     assert!(output.lines().all(|line| line.len() < 600));
     assert!(!output.contains("SYNTHETIC_UNLABELLED_TAIL"));
     assert!(!output.contains("example.invalid"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumed_reader_drops_partial_credentials_until_a_complete_stats_boundary() {
+    use tracing::instrument::WithSubscriber;
+
+    run_supervisor_test(async {
+        let output = TestLogWriter::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        async {
+            reset_stopped_tracking_state();
+            let session = FfmpegSession {
+                run: 45,
+                ordinal: 45,
+            };
+            let supervisor = ProcessSupervisor::default();
+            *supervisor.lock().await = Some(empty_process(session));
+            let before = PUSH_STATS_SEQUENCE.load(Ordering::Acquire);
+            monitor_ffmpeg_stderr_inner(
+                &supervisor,
+                TestStderr::new(
+                    concat!(
+                        "SYNTHETIC_PARTIAL_TOKEN time=00:00:99.00 speed=99x\r",
+                        "ERROR SYNTHETIC_UNLABELLED_CONTINUATION\n",
+                        "frame=40 time=00:00:02.00 bitrate=2000kbits/s speed=1x\r",
+                        "ERROR safe diagnostic after intact stats\n",
+                    )
+                    .as_bytes(),
+                    3,
+                ),
+                "debug",
+                reader_context(session, ChildRole::Ffmpeg(FfmpegStatsRole::Push)),
+                true,
+            )
+            .await;
+            assert_eq!(PUSH_STATS_SEQUENCE.load(Ordering::Acquire), before + 1);
+            assert_eq!(LAST_STREAM_TIME.load(Ordering::Relaxed), 2);
+            assert_eq!(FFMPEG_PUSH_FRAME.load(Ordering::Relaxed), 40);
+            assert_eq!(get_ffmpeg_speed(), Some(1.0));
+            reset_stopped_tracking_state();
+        }
+        .with_subscriber(subscriber)
+        .await;
+        let captured = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("safe diagnostic after intact stats"),
+            "{captured}"
+        );
+        assert!(captured.contains("[诊断续行已省略]"), "{captured}");
+        assert!(!captured.contains("SYNTHETIC_"), "{captured}");
+    });
 }
 
 #[test]
@@ -835,6 +897,32 @@ fn restart_request_bumps_generation_and_clearing_does_not_rewind_it() {
     assert!(stop_restart_generation() >= after);
 }
 
+#[test]
+fn restart_intent_waits_for_final_exec_guard_without_emitting_a_fence() {
+    run_supervisor_test(async {
+        clear_manual_restart();
+        let fence_events = FFMPEG_SUPERVISOR.fencing.subscribe();
+        let final_guard = FFMPEG_SUPERVISOR.fencing.borrow();
+        let before = stop_restart_generation();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (completed, result) = std::sync::mpsc::channel();
+        let request = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            set_manual_restart();
+            completed.send(()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+        assert_eq!(stop_restart_generation(), before);
+        drop(final_guard);
+        result.recv_timeout(Duration::from_secs(1)).unwrap();
+        request.join().unwrap();
+        assert!(stop_restart_generation() > before);
+        assert!(!fence_events.has_changed().unwrap());
+        clear_manual_restart();
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn actual_child_exit_and_manual_stop_have_numeric_truthful_outcomes() {
@@ -855,7 +943,7 @@ fn actual_child_exit_and_manual_stop_have_numeric_truthful_outcomes() {
             );
             log.started();
             *FFMPEG_SUPERVISOR.lock().await = Some(FfmpegProcess {
-                children: vec![FfmpegChild { child, log }],
+                children: vec![FfmpegChild { child: child.into(), log }],
                 ..empty_process(session)
             });
             assert_eq!(wait_ffmpeg_session(session).await.unwrap().code(), Some(7));
@@ -1156,12 +1244,14 @@ fn fence_kills_every_publisher_while_preparation_holds_the_supervisor() {
             tasks: SessionTasks::default(),
             children: vec![test_child(publisher, session)],
             ingest: Some(IngestProcess(
-                ingest,
+                ingest.into(),
                 ChildLogContext::new(&test_context(session), ChildRole::Ingest, Some(pids[1])),
             )),
             pid: Some(pids[0]),
             cache_dir: None,
             _warning_owner: None,
+            #[cfg(target_os = "linux")]
+            restart_guardian: None,
         });
         let (held_tx, held_rx) = tokio::sync::oneshot::channel();
         let preparing = tokio::spawn({
@@ -1206,6 +1296,8 @@ fn fence_ffmpeg_kills_a_publisher_while_preparation_holds_the_process_supervisor
             pid: Some(pid),
             cache_dir: None,
             _warning_owner: None,
+            #[cfg(target_os = "linux")]
+            restart_guardian: None,
         });
         let (held_tx, held_rx) = tokio::sync::oneshot::channel();
         let preparing = tokio::spawn(async move {
@@ -1496,4 +1588,24 @@ fn cache_byte_tracker_prunes_files_missing_from_current_scan() {
 
     assert!(tracker.file_sizes.contains_key(&keep));
     assert!(!tracker.file_sizes.contains_key(&remove));
+}
+
+#[test]
+fn resumed_cache_tracker_counts_only_growth_after_its_new_baseline() {
+    let directory = std::env::temp_dir().join(format!(
+        "bilistream-cache-resume-{}-{}",
+        std::process::id(),
+        now_millis()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let segment = directory.join("segment.ts");
+    std::fs::write(&segment, [0; 1024]).unwrap();
+    let mut tracker = CacheByteTracker::new(directory.clone());
+    tracker.resume_existing();
+    assert!(tracker.samples.is_empty());
+    assert_eq!(tracker.last_sample_ms, None);
+    assert_eq!(tracker.sample().unwrap().1, 0);
+    std::fs::write(&segment, [0; 1536]).unwrap();
+    assert_eq!(tracker.sample().unwrap().1, 512);
+    std::fs::remove_dir_all(directory).unwrap();
 }

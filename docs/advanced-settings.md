@@ -163,3 +163,11 @@ Area keyword rules may adjust the requested area. LoL player-name checking requi
 ![Advanced settings with simulated data](images/settings.png)
 
 Rendered from the real UI using simulated data.
+
+## Restart the program while retaining the stream
+
+On the Linux standard build, **Restart node program** and automatic updates use the same restart flow. While a stream is established, its existing FFmpeg processes, cache and input connections continue running and the replacement program takes control. **Restart stream**, Stop, Ctrl-C and SIGTERM still stop the existing media processes.
+
+The program checks whether the candidate supports adoption before restarting. Source changes, prebuffering or missing cluster execution authority can refuse the request while the current program keeps running. An accepted request is not completion: the panel waits for the replacement program to report completed adoption. If startup fails or adoption exceeds the remaining safety deadline, a temporary guardian stops the retained media and the cluster follows its existing failover rules.
+
+The first upgrade from a build without this capability still needs one ordinary restart. Use the panel's program-restart action afterward; sending SIGTERM manually does not preserve streaming. Windows, macOS and desktop builds retain their existing restart behavior and may interrupt the stream.

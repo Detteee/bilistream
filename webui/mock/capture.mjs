@@ -13,6 +13,7 @@ import { checkStreamActions } from './stream-action-checks.mjs';
 import { checkNotifyWatch } from './notify-watch-checks.mjs';
 import { checkNotifyBot } from './notify-bot-checks.mjs';
 import { checkNotifyTalk } from './notify-talk-checks.mjs';
+import { checkRestartFlows } from './restart-checks.mjs';
 // Owner-decided record fixtures (log wording ratchet): session numbers fuse
 // as `频道_N` one tone before the first `：`/`；` separator, platform codes
 // stay bracket tokens for the chip pass, and no ASCII `( )`, `，` chains or
@@ -77,6 +78,11 @@ async function main() {
     await command('browsingContext.setViewport', { context, viewport: { width: 1440, height: 1320 }, devicePixelRatio: 1 });
     await command('browsingContext.navigate', { context, url: base, wait: 'complete' });
     await waitFor("document.documentElement.classList.contains('app-ready') && document.getElementById('yt-title').textContent.includes('示例')");
+    if (process.env.MOCK_CHECKS === 'restart') {
+      await checkRestartFlows({ context, command, evaluate, waitFor });
+      await command('session.end', {});
+      return;
+    }
     await evaluate("document.getElementById('theme-toggle').click(); document.fonts.ready");
     await new Promise(resolve => setTimeout(resolve, 900));
     await waitFor("document.querySelectorAll('.stream-card').length > 0");
@@ -637,6 +643,7 @@ async function main() {
       } finally { window.fetch = fetchOriginal; }
     })()`));
     assert.deepEqual(updateChecks, {polls:3,failedVisible:true,retryEnabled:true});
+    await checkRestartFlows({ context, command, evaluate, waitFor });
     console.log('Mock browser checks passed: show/hide/save/reload, monitoring preserved, RSS state, platform visibility, write-only keys/session, managed Cookie import/clear, player filters, backup layout, official areas, channel URLs, favorites preview/search/import-only, no-target monitors, standalone public page, 302 areas/160 favorites at 1440/768/390/320px. Log-node retention and hidden-view polling passed. Screenshots saved.');
     await checkPanelPasswords({ base, context, command, evaluate, waitFor, capture, captureDir });
     // Validation screenshots only; never written into the packaged docs/images.

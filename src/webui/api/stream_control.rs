@@ -10,6 +10,8 @@
 //! restarts and writes, `stream_switch` changes the restream target.
 
 use super::*;
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+use std::process::{Command, Stdio};
 
 #[derive(Deserialize)]
 pub struct StartStreamRequest {
@@ -243,6 +245,30 @@ fn release_card_warning_for_config(
 }
 
 pub async fn restart_server_process() -> Result<ApiResponse<()>, StatusCode> {
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    {
+        match crate::runtime::restart::request().await {
+            Ok(()) => Ok(ApiResponse {
+                success: true,
+                data: None,
+                message: Some("已接受程序重启请求，正在等待新程序接管".into()),
+            }),
+            Err(error) => Ok(ApiResponse {
+                success: false,
+                data: None,
+                message: Some(format!(
+                    "无法保流重启：{}",
+                    crate::logging::safe_diagnostic(&error.to_string())
+                )),
+            }),
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+    restart_server_process_legacy().await
+}
+
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+async fn restart_server_process_legacy() -> Result<ApiResponse<()>, StatusCode> {
     let Some(screen_session) = current_screen_session() else {
         return Ok(ApiResponse {
             success: false,
@@ -291,14 +317,17 @@ pub async fn restart_server_process() -> Result<ApiResponse<()>, StatusCode> {
     })
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn current_screen_session() -> Option<String> {
     inherited_screen_session().or_else(find_named_screen_session)
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn inherited_screen_session() -> Option<String> {
     non_empty_env("BILISTREAM_SCREEN_SESSION").or_else(|| non_empty_env("STY"))
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -306,6 +335,7 @@ pub(crate) fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn find_named_screen_session() -> Option<String> {
     let output = Command::new("screen").arg("-ls").output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -317,6 +347,7 @@ pub(crate) fn find_named_screen_session() -> Option<String> {
     None
 }
 
+#[cfg(any(test, not(all(target_os = "linux", not(feature = "tauri-build")))))]
 pub(crate) fn find_screen_session_by_name(screen_list: &str, name: &str) -> Option<String> {
     screen_list.lines().find_map(|line| {
         let session = line.split_whitespace().next()?;
@@ -325,6 +356,7 @@ pub(crate) fn find_screen_session_by_name(screen_list: &str, name: &str) -> Opti
     })
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn schedule_screen_restart(
     screen_session: &str,
     restart_command: &str,

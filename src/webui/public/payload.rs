@@ -307,6 +307,7 @@ mod tests {
 
     fn sample_node() -> ClusterNodeSnapshot {
         ClusterNodeSnapshot {
+            restart: None,
             self_check: None,
             node_id: "ny".to_string(),
             name: "New York".to_string(),
@@ -402,8 +403,14 @@ mod tests {
     /// status must not leak it here. Update this list consciously.
     #[test]
     fn serialized_keys_are_the_allowlist() {
-        let payload = PublicStatus::build(Some(&sample_status()), &sample_cluster());
+        let mut cluster = sample_cluster();
+        cluster.nodes[0].restart = Some(crate::runtime::restart::status());
+        let payload = PublicStatus::build(Some(&sample_status()), &cluster);
         let value = serde_json::to_value(&payload).unwrap();
+        assert!(
+            value["nodes"][0].get("restart").is_none(),
+            "program restart internals stay admin-only"
+        );
 
         assert_eq!(
             keys(&value),

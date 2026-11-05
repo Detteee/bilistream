@@ -143,6 +143,19 @@ pub fn set_update_status(phase: &'static str, message: impl Into<String>) {
     };
 }
 
+/// An accepted restart can still fail in the runtime's safe-point/exec phase.
+/// Release only an installer waiting on that restart, so retry stays possible.
+#[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+pub(crate) fn program_restart_failed() {
+    let mut status = UPDATE_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    if status.phase == "restarting" {
+        *status = UpdateStatus {
+            phase: "failed",
+            message: "安装完成，但程序重启未完成；当前程序仍在运行，请查看日志后重试".into(),
+        };
+    }
+}
+
 // Only program assets and reader-facing guides; never runtime data or keys.
 fn should_update_file(relative_path: &str, _install_dir: &Path) -> bool {
     let name = relative_path.replace('\\', "/");
@@ -162,11 +175,18 @@ fn should_update_file(relative_path: &str, _install_dir: &Path) -> bool {
         || name.starts_with("docs/")
 }
 
+/// The verified candidate remains open across the package's atomic rename.
+/// Program restart must execute this exact inode, not resolve a later file.
+pub(crate) struct InstalledUpdate {
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    pub(crate) candidate: crate::runtime::restart::PinnedCandidate,
+}
+
 /// Download and install an update
-pub async fn download_and_install_update(
+pub(crate) async fn download_and_install_update(
     download_url: &str,
     _progress_callback: Option<Box<dyn Fn(u64, u64) + Send>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<InstalledUpdate, Box<dyn Error + Send + Sync>> {
     tracing::info!("开始下载更新：{}", download_url);
 
     let client = reqwest::Client::builder()
@@ -204,8 +224,10 @@ pub async fn download_and_install_update(
     tracing::info!("下载完成，开始更新…");
 
     set_update_status("installing", "正在安装更新");
-    tokio::task::spawn_blocking(move || install_update(&download.path().to_path_buf(), &exe_dir))
-        .await??;
+    let installed = tokio::task::spawn_blocking(move || {
+        install_update(&download.path().to_path_buf(), &exe_dir)
+    })
+    .await??;
 
     // Clean up
     let _ = tokio::fs::remove_dir(&temp_dir).await;
@@ -213,14 +235,14 @@ pub async fn download_and_install_update(
     tracing::info!("更新完成！");
     tracing::info!("请重启程序以使用新版本");
 
-    Ok(())
+    Ok(installed)
 }
 
 /// Stage a complete package before replacing any installed file.
 fn install_update(
     archive_path: &PathBuf,
     install_dir: &Path,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<InstalledUpdate, Box<dyn Error + Send + Sync>> {
     let extract = install_dir.join(".update_extract");
     if extract.exists() {
         fs::remove_dir_all(&extract)?;
@@ -260,9 +282,17 @@ fn install_update(
     } else {
         "bilistream"
     };
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    let candidate = install_staged_update_with(&root, install_dir, binary, |path| {
+        crate::runtime::restart::preflight_candidate(path).map_err(Into::into)
+    })?;
+    #[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
     install_staged_update(&root, install_dir, binary)?;
     fs::remove_dir_all(&extract)?;
-    Ok(())
+    Ok(InstalledUpdate {
+        #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+        candidate,
+    })
 }
 
 fn validate_update_tree(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -279,11 +309,21 @@ fn validate_update_tree(path: &Path) -> Result<(), Box<dyn Error + Send + Sync>>
     Ok(())
 }
 
+#[cfg(any(test, not(all(target_os = "linux", not(feature = "tauri-build")))))]
 fn install_staged_update(
     root: &Path,
     install_dir: &Path,
     binary: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    install_staged_update_with(root, install_dir, binary, |_| Ok(()))
+}
+
+fn install_staged_update_with<T>(
+    root: &Path,
+    install_dir: &Path,
+    binary: &str,
+    preflight: impl FnOnce(&Path) -> Result<T, Box<dyn Error + Send + Sync>>,
+) -> Result<T, Box<dyn Error + Send + Sync>> {
     validate_update_tree(root)?;
     for required in [
         binary,
@@ -306,6 +346,8 @@ fn install_staged_update(
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
     }
+    // Refuse incompatible images before moving any installed asset or binary.
+    let candidate = preflight(&root.join(binary))?;
     let mut installed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     let result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         // Replace whole UI trees; removed modules cannot linger after upgrades.
@@ -360,7 +402,7 @@ fn install_staged_update(
             }
         }
     }
-    result
+    result.map(|()| candidate)
 }
 
 fn compare_versions(v1: &str, v2: &str) -> i32 {
@@ -385,6 +427,32 @@ fn compare_versions(v1: &str, v2: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    #[test]
+    fn runtime_restart_failure_releases_only_the_waiting_update() {
+        const CHILD: &str = "BILISTREAM_TEST_UPDATE_RESTART_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "updater::tests::runtime_restart_failure_releases_only_the_waiting_update",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(begin_update());
+        program_restart_failed();
+        assert_eq!(update_status().phase, "downloading");
+        assert!(!begin_update());
+        set_update_status("restarting", "fixture");
+        program_restart_failed();
+        assert_eq!(update_status().phase, "failed");
+        assert!(begin_update(), "asynchronous failure must permit retry");
+    }
     use std::path::Path;
 
     struct Fixture(PathBuf);
@@ -459,6 +527,50 @@ mod tests {
         ] {
             assert_eq!(fs::read(target.join(name)).unwrap(), b"preserved");
         }
+    }
+
+    #[test]
+    fn refused_restart_candidate_leaves_every_installed_asset_untouched() {
+        let fixture = Fixture::new();
+        let package = fixture.package();
+        let target = fixture.0.join("installed");
+        fs::create_dir_all(target.join("webui/dist")).unwrap();
+        fs::write(target.join("bilistream"), b"old binary").unwrap();
+        fs::write(target.join("webui/dist/index.html"), b"old page").unwrap();
+        let result = install_staged_update_with::<()>(&package, &target, "bilistream", |_| {
+            Err("candidate cannot adopt a stream".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(target.join("bilistream")).unwrap(), b"old binary");
+        assert_eq!(
+            fs::read(target.join("webui/dist/index.html")).unwrap(),
+            b"old page"
+        );
+        assert!(!target.join("bilistream.old").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_opened_before_publication_is_the_exact_installed_inode() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let fixture = Fixture::new();
+        let package = fixture.package();
+        let target = fixture.0.join("installed");
+        let mut pinned = install_staged_update_with(&package, &target, "bilistream", |path| {
+            Ok(fs::File::open(path)?)
+        })
+        .unwrap();
+        let before = pinned.metadata().unwrap();
+        let installed = fs::metadata(target.join("bilistream")).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (installed.dev(), installed.ino())
+        );
+        let mut bytes = Vec::new();
+        pinned.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"new");
+        assert!(!package.join("bilistream").exists());
     }
 
     #[test]

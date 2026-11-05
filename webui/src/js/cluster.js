@@ -7,6 +7,7 @@ import { eventStreamHealthy } from './events.js';
 import { createClusterNetwork, updateClusterNetwork } from './cluster-network.js';
 import { selfCheckDisplay, clusterNodeUsable, formatClusterNodeStatus, formatClusterHealthReason, ytIndexChip, ytIndexFollowChip, ytIndexPeerLine } from './cluster-health.js';
 import { activeRestream, clusterIsRestreaming } from './on-air.js';
+import { restartOutcome } from './restart-state.js';
 
 const clusterRefreshInterval = 3000;
 
@@ -33,6 +34,7 @@ let clusterSeenTickerId = null;
 let lastClusterLocalStateSignature = null;
 
 let lastClusterStatus = null;
+const pendingProgramRestarts = new Map();
 let loadedClusterConfig = {};
 
 function acceptClusterConfigBaseline(cluster) {
@@ -342,6 +344,7 @@ async function refreshClusterStatus() {
 
 function renderClusterStatusAndSyncDashboard(cluster, errorMessage, options = {}) {
   renderClusterStatus(cluster, errorMessage);
+  observeProgramRestarts(cluster);
 
   if (!cluster || !cluster.enabled) {
     lastClusterLocalStateSignature = null;
@@ -395,7 +398,7 @@ function clusterNodeStructure(node, configVersion, nodes) {
     node.node_id, node.name, node.api_url, node.is_local, node.role, node.health,
     node.draining, node.network_unstable, node.ffmpeg_running, node.active_stream,
     node.config_version, configVersion, !!node.self_check, publicStatusNodeId,
-    node.yt_index, node.websub, follow,
+    node.yt_index, node.websub, follow, !!node.restart,
   ]);
 }
 
@@ -629,7 +632,7 @@ function createClusterNodeActions(node) {
   activateButton.dataset.clusterAction = 'activate';
   activateButton.appendChild(createClusterIcon('switch'));
 
-  const restartButton = createClusterIconButton('重启节点程序', 'cluster-restart-btn', () => {
+  const restartButton = createClusterIconButton(node.restart ? '重启节点程序（保留推流）' : '重启节点程序', 'cluster-restart-btn', () => {
     restartClusterNode(node.node_id || '');
   });
   restartButton.appendChild(createClusterIcon('restart'));
@@ -964,7 +967,9 @@ function formatClusterSeen(lastSeen) {
 
 function syncClusterActionAvailability() {
   for (const button of document.querySelectorAll('#cluster-node-list button, #clusterAutoFailoverToggle, #clusterSyncBtn, #public-status-save-btn')) {
-    button.disabled = clusterMutationInFlight || !clusterConnected || button.dataset.unavailable === 'true';
+    const restarting = button.dataset.clusterAction === 'restart'
+      && pendingProgramRestarts.has(button.closest('[data-node-id]')?.dataset.nodeId);
+    button.disabled = clusterMutationInFlight || !clusterConnected || button.dataset.unavailable === 'true' || restarting;
   }
 }
 
@@ -1028,10 +1033,36 @@ async function setClusterNodeActive(nodeId) {
   }, '切换活跃节点');
 }
 
+function observeProgramRestarts(cluster) {
+  for (const [nodeId, pending] of pendingProgramRestarts) {
+    const node = cluster?.nodes?.find(item => item.node_id === nodeId);
+    const outcome = restartOutcome(pending.boot, node?.restart, node?.health?.stale !== false);
+    if (outcome === 'pending' && Date.now() < pending.deadline) continue;
+    pendingProgramRestarts.delete(nodeId);
+    if (outcome === 'preserved' || outcome === 'restarted') {
+      showNotification(`节点 ${nodeId} 程序已重启${outcome === 'preserved' ? '，推流已接续' : ''}`, 'success');
+    } else {
+      showNotification(outcome === 'failed'
+        ? `节点 ${nodeId} 重启未完成，请查看节点日志`
+        : `尚未确认节点 ${nodeId} 重启完成，请检查节点状态`, 'error');
+    }
+  }
+  syncClusterActionAvailability();
+}
+
 async function restartClusterNode(nodeId) {
-  if (!nodeId || clusterMutationInFlight || !confirm(`确定要重启节点 ${nodeId} 的 bilistream 程序吗？`)) return;
+  const node = lastClusterStatus?.nodes?.find(item => item.node_id === nodeId);
+  const boot = node?.restart?.boot_id;
+  const detail = boot
+    ? '当前推流将交给新程序接续；不满足保流条件时会拒绝重启。'
+    : '此节点未报告保流重启能力，正在进行的推流可能中断。';
+  if (!nodeId || clusterMutationInFlight || pendingProgramRestarts.has(nodeId)
+    || !confirm(`确定要重启节点 ${nodeId} 的 bilistream 程序吗？\n${detail}`)) return;
   const succeeded = await runClusterMutation(
-    () => postJsonApi('/api/cluster/restart-node', { node_id: nodeId }), '重启节点',
+    () => postJsonApi('/api/cluster/restart-node', { node_id: nodeId }), '请求节点重启',
+    () => {
+      if (boot) pendingProgramRestarts.set(nodeId, { boot, deadline: Date.now() + 60000 });
+    },
   );
   if (succeeded) setTimeout(refreshClusterStatus, 3000);
 }

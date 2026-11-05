@@ -5,6 +5,9 @@ use super::event::{BiliLiveRecord, BiliSummaryPhase, EndReason, Event, EventKind
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 
+#[path = "writer_continuation.rs"]
+mod continuation;
+
 pub(crate) struct Writer {
     pub(crate) conn: Connection,
     pub(crate) node: String,

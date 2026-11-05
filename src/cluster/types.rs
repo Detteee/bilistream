@@ -26,6 +26,10 @@ pub struct ClusterStatus {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClusterNodeSnapshot {
+    /// Program restart progress for the authenticated panel only. It never
+    /// participates in owner election or execution permission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<crate::runtime::restart::RestartStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub self_check: Option<super::self_check::SelfCheckStatus>,
     pub node_id: String,

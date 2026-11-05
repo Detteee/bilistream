@@ -138,6 +138,17 @@ pub(crate) fn cluster_ui_signature(status: &ClusterStatus) -> u64 {
         node.config_version.hash(&mut hasher);
         node.monitor_toggles.hash(&mut hasher);
         node.channel_targets.hash(&mut hasher);
+        node.restart
+            .as_ref()
+            .map(|restart| {
+                (
+                    &restart.boot_id,
+                    &restart.state,
+                    restart.stream_preserved,
+                    &restart.reason,
+                )
+            })
+            .hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -335,6 +346,7 @@ pub(crate) fn empty_node(
     now: u64,
 ) -> ClusterNodeSnapshot {
     ClusterNodeSnapshot {
+        restart: None,
         self_check: None,
         node_id: node_id.to_string(),
         name: if name.is_empty() {

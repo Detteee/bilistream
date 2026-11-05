@@ -4,6 +4,7 @@
 
 pub(crate) mod bili;
 pub(crate) mod capture;
+mod continuation;
 pub(crate) mod enrich;
 pub mod event;
 pub mod live_book;
@@ -19,6 +20,9 @@ use bili::summary_sync;
 #[cfg(test)]
 pub(crate) use bili::{note_live_key_unavailable, room_key_or_note};
 pub use bili::{on_bili_started, on_bili_stopped};
+pub(crate) use continuation::Continuation;
+#[cfg(target_os = "linux")]
+pub(crate) use continuation::prepare_continuation;
 use event::Event;
 pub use event::{BiliTotals, EndReason, EventKind, Severity};
 pub(crate) use writer::VIOLATION_WINDOW_SECS;
@@ -87,6 +91,12 @@ pub(crate) enum Control {
     Flush(oneshot::Sender<bool>),
     /// Delete every recorded row and reset the writer's row-id caches.
     Clear(oneshot::Sender<Result<u64, String>>),
+    #[cfg(any(target_os = "linux", test))]
+    PrepareContinuation {
+        seq: u64,
+        run: u64,
+        ack: oneshot::Sender<Result<Continuation, String>>,
+    },
 }
 
 static HANDLE: OnceLock<Handle> = OnceLock::new();
@@ -198,16 +208,34 @@ fn secrets_of(cfg: &crate::config::Config) -> Vec<String> {
 /// Register before the process bus is sealed. Database I/O stays on the
 /// dedicated writer thread, independently of the WebUI serving future.
 pub async fn start() {
-    if HANDLE.get().is_some() {
-        return;
+    if let Err(error) = start_with_continuation(None).await {
+        tracing::warn!("统计初始化失败：{error}");
     }
-    let Ok(cfg) = crate::config::load_config().await else {
-        return;
-    };
-    let dir = match crate::storage::global() {
-        Ok(store) => store.data_dir().to_path_buf(),
-        Err(_) => return,
-    };
+}
+
+/// Register before sealing the event bus. A replacement must await this result
+/// before any ProcessStarted event or relay monitor can race the adoption.
+pub(crate) async fn start_with_continuation(
+    continuation: Option<Continuation>,
+) -> Result<Option<SessionGuard>, String> {
+    if HANDLE.get().is_some() {
+        return if continuation.is_some() {
+            Err("统计已启动，无法重复接续".into())
+        } else {
+            Ok(None)
+        };
+    }
+    let cfg = crate::config::load_config()
+        .await
+        .map_err(|_| "统计配置不可用")?;
+    if continuation.is_some() && !cfg.history.enabled {
+        return Err("统计配置已变更，无法接续".into());
+    }
+    let dir = crate::storage::global()
+        .map_err(|_| "统计存储不可用")?
+        .data_dir()
+        .canonicalize()
+        .map_err(|_| "统计数据目录不可用")?;
     let path = dir.join("history.sqlite");
     let node = if cfg.cluster.enabled {
         cfg.cluster.node_id.clone()
@@ -229,42 +257,54 @@ pub async fn start() {
         enabled: cfg.history.enabled,
     });
     let (control, control_rx) = mpsc::channel(1);
-    if HANDLE
+    HANDLE
         .set(Handle {
             shared: Arc::clone(&shared),
             control,
         })
-        .is_err()
-    {
-        return;
-    }
+        .map_err(|_| "统计初始化发生竞争")?;
     let rx = crate::events::register("history", QUEUE, |_| {
         HANDLE.get().is_some_and(|h| h.shared.enabled)
     });
     if !cfg.history.enabled {
         set_state(&shared, "disabled", None);
-        return;
+        return Ok(None);
     }
     set_state(&shared, "starting", None);
     let thread_shared = Arc::clone(&shared);
+    let (ready, started) = oneshot::channel();
+    let adopted = continuation.clone();
     let spawned = std::thread::Builder::new()
         .name("history-writer".into())
         .spawn(move || {
+            let mut ready = Some(ready);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let conn = schema::open_rw(&thread_shared.path)?;
                 let mut writer = writer::Writer::new(conn, &node, boot_id());
                 writer.set_secrets(secrets_of(&cfg));
                 live_book::restore(writer::load_live_book(&writer.conn)?);
+                if let Some(continuation) = continuation {
+                    writer.adopt_continuation(&thread_shared.path, &continuation)?;
+                }
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Ok(()));
+                }
                 run_writer(writer, rx, control_rx, Arc::clone(&thread_shared), true);
                 Ok::<(), rusqlite::Error>(())
             }));
             match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Err("统计接续初始化失败".to_string()));
+                    }
                     tracing::warn!("统计数据库无法打开，统计已停用：{error}");
                     set_state(&thread_shared, "error", Some(error.to_string()));
                 }
                 Err(_) => {
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(Err("统计写入线程已停止".to_string()));
+                    }
                     set_state(
                         &thread_shared,
                         "error",
@@ -276,10 +316,15 @@ pub async fn start() {
         });
     if spawned.is_err() {
         set_state(&shared, "error", Some("writer thread".into()));
-        return;
+        return Err("统计写入线程无法启动".into());
     }
+    if adopted.is_some() {
+        started.await.map_err(|_| "统计初始化未完成")??;
+    }
+    let guard = adopted.as_ref().map(Continuation::guard);
     tokio::spawn(sampler());
     tokio::spawn(summary_sync());
+    Ok(guard)
 }
 
 fn set_state(shared: &Shared, state: &'static str, error: Option<String>) {
@@ -305,6 +350,10 @@ pub fn refresh_config(cfg: &crate::config::Config) {
 }
 
 fn flush_queued(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &Shared) -> bool {
+    flush_prefix(w, rx, shared) && shared.dropped.load(Ordering::Relaxed) == 0
+}
+
+fn flush_prefix(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &Shared) -> bool {
     if let Some(secrets) = shared
         .secrets
         .lock()
@@ -361,7 +410,7 @@ fn flush_queued(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &
         status.last_batch_at = Some(now());
         status.last_error = None;
     }
-    remaining == 0 && shared.dropped.load(Ordering::Relaxed) == 0
+    remaining == 0
 }
 
 /// Commits what is already queued, then deletes it, so a sample captured just
@@ -423,6 +472,16 @@ pub(crate) fn run_writer(
                         Control::Clear(ack) => {
                             let open = OPEN_SEQ.load(Ordering::Acquire) != 0;
                             let _ = ack.send(clear_rows(&mut w, &mut rx, &shared, open));
+                        }
+                        #[cfg(any(target_os = "linux", test))]
+                        Control::PrepareContinuation { seq, run, ack } => {
+                            let result = if flush_prefix(&mut w, &mut rx, &shared) {
+                                w.prepare_continuation(&shared.path, seq, run)
+                                    .map_err(|_| "当前推流记录无法安全接续".to_string())
+                            } else {
+                                Err("统计写入尚未完成".to_string())
+                            };
+                            let _ = ack.send(result);
                         }
                     }
                     continue;

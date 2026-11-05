@@ -1,5 +1,7 @@
 use super::setup_data::{save_setup_bundle, setup_channel, SetupArea, SetupChannel};
 use super::*;
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+use std::path::PathBuf;
 use crate::plugins::holodex::HolodexFavoriteChannel;
 use crate::webui::listen::{session_set_cookie_header, AuthState};
 use axum::{
@@ -685,6 +687,20 @@ pub async fn download_update(
     Json(payload): Json<DownloadUpdateRequest>,
 ) -> Result<Json<ApiResponse<String>>, StatusCode> {
     let download_url = payload.download_url;
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    let restart_admission = match crate::runtime::restart::reserve_update_restart() {
+        Ok(admission) => admission,
+        Err(error) => {
+            return Ok(Json(ApiResponse {
+                success: false,
+                data: None,
+                message: Some(format!(
+                    "无法开始更新：{}",
+                    crate::logging::safe_diagnostic(&error.to_string())
+                )),
+            }));
+        }
+    };
     if !updater::begin_update() {
         return Ok(Json(ApiResponse {
             success: false,
@@ -698,25 +714,44 @@ pub async fn download_update(
     // Spawn update task in background
     tokio::spawn(async move {
         match updater::download_and_install_update(&download_url, None).await {
-            Ok(_) => {
-                updater::set_update_status("restarting", "安装完成，正在重启");
-                tracing::info!("更新安装成功！程序将在 3 秒后重启…");
-
-                // Perform graceful shutdown before restarting
-                tracing::info!("执行优雅关闭…");
-                crate::cluster::clear_local_stream();
-                crate::plugins::stop_ffmpeg().await;
-
-                tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-
-                match schedule_update_restart() {
-                    Ok(()) => std::process::exit(0),
-                    Err(e) => {
+            Ok(installed) => {
+                updater::set_update_status("restarting", "安装完成，正在重启程序");
+                #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+                {
+                    if let Err(error) = crate::runtime::restart::request_candidate_with(
+                        installed.candidate,
+                        restart_admission,
+                    )
+                    .await
+                    {
                         updater::set_update_status(
                             "failed",
-                            "安装完成，但自动重启失败，请手动重启",
+                            "安装完成，但保流重启未能开始；当前程序仍在运行",
                         );
-                        tracing::error!("更新后重启调度失败：{}", e);
+                        tracing::error!(
+                            "更新后保流重启未能开始：{}",
+                            crate::logging::safe_diagnostic(&error.to_string())
+                        );
+                    }
+                }
+                #[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
+                {
+                    let _ = installed;
+                    crate::cluster::clear_local_stream();
+                    crate::plugins::stop_ffmpeg().await;
+                    tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+                    match schedule_update_restart() {
+                        Ok(()) => std::process::exit(0),
+                        Err(error) => {
+                            updater::set_update_status(
+                                "failed",
+                                "安装完成，但自动重启失败，请手动重启",
+                            );
+                            tracing::error!(
+                                "更新后重启调度失败：{}",
+                                crate::logging::safe_diagnostic(&error)
+                            );
+                        }
                     }
                 }
             }
@@ -738,11 +773,13 @@ pub async fn update_status() -> Json<updater::UpdateStatus> {
     Json(updater::update_status())
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn current_exe_dir() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{}", e))?;
     executable_parent_dir(&exe)
 }
 
+#[cfg(not(all(target_os = "linux", not(feature = "tauri-build"))))]
 pub(crate) fn executable_parent_dir(exe: &Path) -> Result<PathBuf, String> {
     exe.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -768,7 +805,10 @@ pub(crate) fn schedule_update_restart() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(
+    not(target_os = "windows"),
+    any(not(target_os = "linux"), feature = "tauri-build")
+))]
 pub(crate) fn schedule_update_restart() -> Result<(), String> {
     // An unrelated screen session must never receive an automatic restart.
     // Only reuse the session explicitly inherited by this installation.
@@ -808,6 +848,9 @@ pub(crate) fn schedule_update_restart() -> Result<(), String> {
 pub struct VersionInfo {
     version: String,
     is_tauri: bool,
+    #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<crate::runtime::restart::RestartStatus>,
 }
 
 pub async fn get_version() -> Result<Json<ApiResponse<VersionInfo>>, StatusCode> {
@@ -816,6 +859,8 @@ pub async fn get_version() -> Result<Json<ApiResponse<VersionInfo>>, StatusCode>
         data: Some(VersionInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             is_tauri: cfg!(feature = "tauri-build"),
+            #[cfg(all(target_os = "linux", not(feature = "tauri-build")))]
+            restart: crate::runtime::restart::supported().then(crate::runtime::restart::status),
         }),
         message: None,
     }))

@@ -1,3 +1,8 @@
+mod child;
+#[cfg(target_os = "linux")]
+pub(crate) mod handoff;
+
+use child::ManagedChild;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
@@ -169,6 +174,8 @@ static MANUAL_RESTART: AtomicBool = AtomicBool::new(false);
 static STOP_RESTART_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "linux")]
+static PUSH_STATS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Per-channel session counters: key `(platform, bounded channel)`, value is
 /// how many sessions this process has spawned for that channel.
 static SOURCE_ORDINALS: std::sync::LazyLock<std::sync::Mutex<HashMap<(String, String), u64>>> =
@@ -211,7 +218,7 @@ fn source_key(identity: &FfmpegStreamIdentity) -> (String, String) {
 /// One managed relay session: `run` is the per-process spawn sequence
 /// (history `runs.run`), `ordinal` counts sessions of the same channel
 /// within this process and labels records as `频道_2`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FfmpegSession {
     pub(crate) run: u64,
     pub(crate) ordinal: u64,
@@ -396,7 +403,7 @@ impl fmt::Display for SessionLogContext {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum ChildRole {
     Ingest,
     Ffmpeg(FfmpegStatsRole),
@@ -477,12 +484,15 @@ impl fmt::Display for ChildLogContext {
 }
 
 struct FfmpegChild {
-    child: Child,
+    child: ManagedChild,
     log: ChildLogContext,
 }
 
 #[derive(Default)]
-struct SessionTasks(Vec<JoinHandle<()>>);
+struct SessionTasks(
+    Vec<JoinHandle<()>>,
+    #[cfg(target_os = "linux")] Vec<handoff::reader::Reader>,
+);
 
 impl Drop for SessionTasks {
     fn drop(&mut self) {
@@ -589,6 +599,8 @@ impl ProcessSupervisor {
         let mut kill_failures = Vec::new();
         let mut fenced = None;
         if let Some(mut process) = supervisor.take() {
+            #[cfg(target_os = "linux")]
+            crate::cluster::restart::cancel(process.session.id());
             // Send every publishing child its kill signal before any ingest,
             // process-reaping or filesystem work can delay another publisher.
             for child in &mut process.children {
@@ -597,6 +609,14 @@ impl ProcessSupervisor {
                 }
             }
             drop(std::mem::take(&mut process.tasks));
+            #[cfg(target_os = "linux")]
+            if let Some(guardian) = process.restart_guardian.as_mut() {
+                if let Some(ingest) = process.ingest.as_ref() {
+                    ingest.signal_group();
+                }
+                guardian.finish_stopped().await;
+                process.restart_guardian = None;
+            }
             let cache_dir = process.cache_dir.take();
             fenced = Some((process.log.clone(), process.roles_label()));
             // Owned children kill on drop; IngestProcess also kills its group.
@@ -638,6 +658,8 @@ pub struct FfmpegProcess {
     pid: Option<u32>,
     cache_dir: Option<PathBuf>,
     _warning_owner: Option<SourceOwner>,
+    #[cfg(target_os = "linux")]
+    restart_guardian: Option<handoff::guardian::Guardian>,
 }
 
 impl FfmpegProcess {
@@ -668,6 +690,19 @@ impl FfmpegProcess {
 
     pub async fn kill(&mut self) -> std::io::Result<()> {
         let mut result = Ok(());
+        #[cfg(target_os = "linux")]
+        if let Some(guardian) = self.restart_guardian.as_mut() {
+            if let Some(ingest) = self.ingest.as_ref() {
+                ingest.signal_group();
+            }
+            for child in &mut self.children {
+                let _ = child.child.start_kill();
+            }
+            // Children/groups have been signalled but no leader was reaped.
+            // Finish the other cleanup owner before numeric group reuse is possible.
+            guardian.finish_stopped().await;
+            self.restart_guardian = None;
+        }
         if let Some(ingest) = self.ingest.as_mut() {
             kill_child_tree(ingest).await;
         }
@@ -727,7 +762,19 @@ pub async fn spawn_session_task(
 
 // Own the process group as well as the direct child: cancellation during startup
 // must also terminate streamlink's muxer.
-struct IngestProcess(Child, ChildLogContext);
+struct IngestProcess(ManagedChild, ChildLogContext);
+
+impl IngestProcess {
+    #[cfg(target_os = "linux")]
+    fn signal_group(&self) {
+        if let Some(pid) = self.0.id() {
+            // SAFETY: this owned, unreaped child is its own ingest group leader.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
 
 impl Drop for IngestProcess {
     fn drop(&mut self) {
@@ -828,14 +875,10 @@ async fn spawn_piped_ingest(
                 set_high_priority(pid);
             }
             if let Some(stderr) = child.stderr.take() {
-                tasks.0.push(spawn_ffmpeg_stderr_monitor(
-                    stderr,
-                    log_level.to_string(),
-                    log.clone(),
-                ));
+                attach_stderr_monitor(tasks, stderr, log_level.to_string(), log.clone());
             }
             let stdout = child.stdout.take()?;
-            Some((IngestProcess(child, log), stdout))
+            Some((IngestProcess(child.into(), log), stdout))
         }
         Err(e) => {
             tracing::error!(
@@ -918,8 +961,14 @@ pub fn clear_manual_stop() {
 
 // Set manual restart flag (force immediate restart)
 pub fn set_manual_restart() {
-    MANUAL_RESTART.store(true, Ordering::SeqCst);
-    bump_stop_restart_generation();
+    // Final same-PID exec holds a short fencing read borrow. Commit this intent
+    // under the matching writer so it cannot land between validation and exec.
+    // The fence value stays unchanged: this is not an execution-fence event.
+    FFMPEG_SUPERVISOR.fencing.send_if_modified(|_| {
+        MANUAL_RESTART.store(true, Ordering::SeqCst);
+        bump_stop_restart_generation();
+        false
+    });
 }
 
 fn bump_stop_restart_generation() {
@@ -1269,6 +1318,8 @@ pub async fn transition_ffmpeg_session(
 
 async fn stop_locked(supervisor: &mut Option<FfmpegProcess>, reason: Option<&str>) {
     if let Some(mut process) = supervisor.take() {
+        #[cfg(target_os = "linux")]
+        crate::cluster::restart::cancel(process.session.id());
         // Abort readers/monitors before clearing shared state. Every child
         // also has kill_on_drop enabled in case this runtime shuts down.
         drop(std::mem::take(&mut process.tasks));
@@ -1345,7 +1396,7 @@ const CACHE_RATE_WINDOW_MS: u64 = 5_000;
 const OPTIONAL_F32_NONE_BITS: u32 = u32::MAX;
 const OPTIONAL_U64_NONE: u64 = u64::MAX;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum FfmpegStatsRole {
     Cache,
     Push,
@@ -1999,6 +2050,15 @@ impl CacheByteTracker {
             .retain(|_, cached| cached.seen_generation == generation);
     }
 
+    fn resume_existing(&mut self) -> bool {
+        // Existing cache bytes already contributed to the preserved counters.
+        // Seed only the per-file baseline; the restart gap has no rate sample.
+        let seeded = self.sample().is_some();
+        self.samples.clear();
+        self.last_sample_ms = None;
+        seeded
+    }
+
     fn sample(&mut self) -> Option<(Option<f32>, u64)> {
         let now = now_millis();
         let mut delta_bytes = 0_u64;
@@ -2058,8 +2118,17 @@ impl CacheByteTracker {
 }
 
 fn start_hls_cache_byte_monitor(session: FfmpegSession, cache_dir: PathBuf) -> JoinHandle<()> {
+    start_hls_cache_byte_monitor_inner(session, cache_dir, false)
+}
+
+fn start_hls_cache_byte_monitor_inner(
+    session: FfmpegSession,
+    cache_dir: PathBuf,
+    resumed: bool,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tracker = CacheByteTracker::new(cache_dir.clone());
+        let mut seed_existing = resumed;
         let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(
             CACHE_BYTE_SAMPLE_INTERVAL_MS,
         ));
@@ -2067,14 +2136,19 @@ fn start_hls_cache_byte_monitor(session: FfmpegSession, cache_dir: PathBuf) -> J
 
         loop {
             interval.tick().await;
-            let Ok((next_tracker, sample)) = tokio::task::spawn_blocking(move || {
+            let Ok((next_tracker, sample, retry_seed)) = tokio::task::spawn_blocking(move || {
+                if seed_existing {
+                    let seeded = tracker.resume_existing();
+                    return (tracker, None, !seeded);
+                }
                 let sample = tracker.sample();
-                (tracker, sample)
+                (tracker, sample, false)
             })
             .await
             else {
                 break;
             };
+            seed_existing = retry_seed;
             tracker = next_tracker;
             let mut supervisor = FFMPEG_SUPERVISOR.lock().await;
             if matching_process(&mut supervisor, session).is_none() {
@@ -2292,6 +2366,21 @@ impl StderrReporter {
     }
 }
 
+fn attach_stderr_monitor(
+    tasks: &mut SessionTasks,
+    stderr: tokio::process::ChildStderr,
+    level: String,
+    context: ChildLogContext,
+) {
+    #[cfg(target_os = "linux")]
+    if let Ok(reader) = handoff::reader::Reader::new(&stderr, context.clone(), level.clone()) {
+        tasks.1.push(reader);
+    }
+    // Failure to reserve an optional restart descriptor must not interrupt
+    // ordinary publishing. Restart admission checks every child's descriptor.
+    tasks.0.push(spawn_ffmpeg_stderr_monitor(stderr, level, context));
+}
+
 fn spawn_ffmpeg_stderr_monitor(
     stderr: tokio::process::ChildStderr,
     log_level: String,
@@ -2304,14 +2393,25 @@ fn spawn_ffmpeg_stderr_monitor(
 
 async fn monitor_ffmpeg_stderr(
     supervisor: &ProcessSupervisor,
+    stderr: impl tokio::io::AsyncRead + Unpin,
+    log_level: &str,
+    context: ChildLogContext,
+) {
+    monitor_ffmpeg_stderr_inner(supervisor, stderr, log_level, context, false).await;
+}
+
+async fn monitor_ffmpeg_stderr_inner(
+    supervisor: &ProcessSupervisor,
     mut stderr: impl tokio::io::AsyncRead + Unpin,
     log_level: &str,
     context: ChildLogContext,
+    mut discard_partial: bool,
 ) {
     use tokio::io::AsyncReadExt;
 
     let session = context.session.session;
     let mut reporter = StderrReporter::new(context);
+    reporter.sensitive_continuation = discard_partial;
     let mut buffer = vec![0u8; 8192];
     let mut lines = StderrLines::default();
     loop {
@@ -2347,7 +2447,18 @@ async fn monitor_ffmpeg_stderr(
                 }
                 break;
             }
-            Ok(n) => lines.push(&buffer[..n], &mut handle),
+            Ok(n) => {
+                let mut bytes = &buffer[..n];
+                if discard_partial {
+                    if let Some(end) = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n')) {
+                        bytes = &bytes[end + 1..];
+                        discard_partial = false;
+                    } else {
+                        bytes = &[];
+                    }
+                }
+                lines.push(bytes, &mut handle);
+            }
         }
         drop(process);
         if let Some(release) = reporter.warning_release.take() {
@@ -2372,6 +2483,13 @@ fn handle_ffmpeg_stderr_line(
         // Preserve all progress updates even when its diagnostic tail is unsafe.
         reporter.sensitive_continuation = truncated || has_sensitive_data(line);
         let stats_role = reporter.log.role.stats_role();
+        #[cfg(target_os = "linux")]
+        if matches!(stats_role, Some(FfmpegStatsRole::Push))
+            && !truncated
+            && !has_sensitive_data(line)
+        {
+            PUSH_STATS_SEQUENCE.fetch_add(1, Ordering::Release);
+        }
         update_progress_time(stats_role);
         if let Some(role) = stats_role {
             if matches!(role, FfmpegStatsRole::Cache) {
@@ -2589,20 +2707,23 @@ async fn spawn_direct_ffmpeg(supervisor: &mut Option<FfmpegProcess>, request: Sp
             mark_push_process_started();
 
             if let Some(stderr) = child.stderr.take() {
-                tasks
-                    .0
-                    .push(spawn_ffmpeg_stderr_monitor(stderr, log_level, log.clone()));
+                attach_stderr_monitor(&mut tasks, stderr, log_level, log.clone());
             }
 
             let process = FfmpegProcess {
                 session,
                 log: context.clone(),
                 tasks,
-                children: vec![FfmpegChild { child, log }],
+                children: vec![FfmpegChild {
+                    child: child.into(),
+                    log,
+                }],
                 ingest: ingest_child,
                 pid,
                 cache_dir: None,
                 _warning_owner: Some(context.own_source()),
+                #[cfg(target_os = "linux")]
+                restart_guardian: None,
             };
             *supervisor = Some(process);
 
@@ -2747,11 +2868,7 @@ async fn spawn_cached_ffmpeg(
                 .push(start_hls_cache_byte_monitor(session, cache_dir.clone()));
 
             if let Some(stderr) = cache_child.stderr.take() {
-                tasks.0.push(spawn_ffmpeg_stderr_monitor(
-                    stderr,
-                    log_level.clone(),
-                    log.clone(),
-                ));
+                attach_stderr_monitor(&mut tasks, stderr, log_level.clone(), log.clone());
             }
 
             let process = FfmpegProcess {
@@ -2759,13 +2876,15 @@ async fn spawn_cached_ffmpeg(
                 log: context.clone(),
                 tasks,
                 children: vec![FfmpegChild {
-                    child: cache_child,
+                    child: cache_child.into(),
                     log,
                 }],
                 ingest: ingest_child,
                 pid: cache_pid,
                 cache_dir: Some(cache_dir.clone()),
                 _warning_owner: Some(context.own_source()),
+                #[cfg(target_os = "linux")]
+                restart_guardian: None,
             };
             *supervisor = Some(process);
 
@@ -2849,15 +2968,16 @@ async fn spawn_cached_ffmpeg(
                         }
                         mark_push_process_started();
                         if let Some(stderr) = reader_child.stderr.take() {
-                            process.tasks.0.push(spawn_ffmpeg_stderr_monitor(
+                            attach_stderr_monitor(
+                                &mut process.tasks,
                                 stderr,
                                 reader_log_level,
                                 log.clone(),
-                            ));
+                            );
                         }
 
                         process.children.push(FfmpegChild {
-                            child: reader_child,
+                            child: reader_child.into(),
                             log,
                         });
                     }
@@ -3134,6 +3254,8 @@ pub(crate) mod warning_test_support {
                 pid: Some(12345),
                 cache_dir: None,
                 _warning_owner: Some(context.own_source()),
+                #[cfg(target_os = "linux")]
+                restart_guardian: None,
             });
             Self {
                 supervisor,
