@@ -6,9 +6,11 @@ import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, STICKER_ARCHIVE_BYTES, st
   normalizeStickerGallery, normalizeStickerReview, stickerReviewPath, stickerReviewDraft, stickerMeaningProblem, stickerReviewError, STICKER_APPROVAL_HELP } from './notify-llm-sticker-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { renderStickerCollectionStatus } from './notify-llm-sticker-cards.js';
+import { bindBiliStickers } from './notify-llm-bili-stickers.js';
 
 export function bindStickerManager({doc,state,getView,render,setBusy,reload,notify,onDirty}) {
   const ui=stickerUiState(state);
+  const bili=bindBiliStickers({doc,state,getView,render,setBusy,notify});
   const elements=()=>Object.fromEntries(Object.entries(STICKER_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
   const gallery=()=>getView()?.stickerGallery || {packs:[],items:[],rules:normalizeStickerRules(),groups:[]};
   const ready=()=>Boolean(getView()?.ready && !state.busy);
@@ -226,7 +228,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     } catch(error){draft.error=stickerReviewError(error);if(error?.status!==400)draft.stale=true;}
     finally {setBusy(false);render();}
   }
-  const handlers={stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
+  const handlers={...bili.handlers,stickerRuleToggle:ruleToggle,stickerRuleMove:ruleMove,stickerReviewSelect:selectReview,stickerMeaningEdit:editMeaning,
     stickerEditTags:item=>{
       if(!ready() || typeof window==='undefined')return;
       const raw=window.prompt(`修改「${item.name}」的标签：最多 4 个，每个最多 8 字，用逗号分隔。`,item.tags.join(', '));
@@ -244,6 +246,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   };
   function wire() {
     const els=elements();if(!els.library)return;
+    bili.wire();
     const on=(key,event,action)=>els[key]?.addEventListener(event,action);
     on('collect-enabled','change',changeCollection);on('collect-budget','input',changeCollection);
     on('review-refresh','click',refreshReview);
@@ -258,7 +261,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     on('meaning-save','click',saveMeaning);on('meaning-refresh','click',refreshMeaning);
     on('meaning-cancel','click',()=>{if(ready()){ui.meaningDraft=null;render();}});
     for(const tab of doc.querySelectorAll('[data-sticker-tab]'))tab.addEventListener('click',()=>{
-      if(!ready())return;ui.tab=tab.dataset.stickerTab;if(elements().result)elements().result.textContent='';clearError();render();if(ui.tab==='market' && !ui.communityLoaded)loadCommunity();
+      if(!ready())return;ui.tab=tab.dataset.stickerTab;if(elements().result)elements().result.textContent='';clearError();render();if(ui.tab==='market' && !ui.communityLoaded)loadCommunity();if(ui.tab==='bilibili')return bili.open();
     });
     on('browse-pack','change',()=>browsePack(els['browse-pack'].value));
     on('browse-category','change',()=>{if(!ready() || !closeDrafts()){render();return;}ui.category=els['browse-category'].value;ui.page=0;render();});

@@ -36,15 +36,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
-mod budget;
+pub(crate) use super::conversation::{budget, participation, pipeline};
 mod caption;
 mod commands_io;
 mod consolidation;
 mod control;
 mod deliver;
 mod events;
-pub(crate) mod participation;
-pub(crate) mod pipeline;
 
 mod supervisor;
 
@@ -651,6 +649,14 @@ impl Worker {
     }
 
     fn publish_status(&self, status: serde_json::Value) {
+        if self.running {
+            super::bilibili::publish_context(
+                self.owner_permit.clone(), Arc::clone(&self.store),
+                Arc::clone(&self.settings), Arc::clone(&self.llm_memory),
+                Arc::clone(&self.llm_images),
+                self.llm_http.clone(), self.cluster_cfg.clone(),
+            );
+        }
         let signature = format!(
             "{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{}",
             self.gateway_state.0,

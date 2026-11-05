@@ -2,6 +2,7 @@
 //! Pack resources use the AstrBot interchange format; QQ delivery stays native.
 mod community;
 mod protocol;
+pub(crate) mod bilibili;
 pub mod understand;
 pub use community::{community_index, community_index_view, download_source, CommunityIndexMeta, CommunityIndexView, CommunityPack, CommunitySourceMeta, Source};
 pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};

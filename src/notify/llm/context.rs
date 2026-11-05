@@ -144,14 +144,18 @@ pub(crate) fn section_label(key: &str) -> &'static str {
     }
 }
 
-fn manifests() -> &'static Mutex<HashMap<u32, VecDeque<Manifest>>> {
-    static RING: OnceLock<Mutex<HashMap<u32, VecDeque<Manifest>>>> = OnceLock::new();
+fn manifests() -> &'static Mutex<HashMap<super::memory::Scope, VecDeque<Manifest>>> {
+    static RING: OnceLock<Mutex<HashMap<super::memory::Scope, VecDeque<Manifest>>>> = OnceLock::new();
     RING.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Keep `manifest` as the newest for this group. When too many groups are
 /// tracked, the one whose newest manifest is oldest goes first.
 pub(crate) fn record(local_id: u32, manifest: Manifest) {
+    record_scope(super::memory::Scope::Group(local_id), manifest);
+}
+
+pub(crate) fn record_scope(local_id: super::memory::Scope, manifest: Manifest) {
     let mut ring = manifests()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -178,10 +182,21 @@ pub(crate) fn recent() -> Vec<(u32, Vec<Manifest>)> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut out: Vec<(u32, Vec<Manifest>)> = ring
         .iter()
-        .map(|(id, kept)| (*id, kept.iter().rev().cloned().collect()))
+        .filter_map(|(id, kept)| match id {
+            super::memory::Scope::Group(id) => Some((*id, kept.iter().rev().cloned().collect())),
+            _ => None,
+        })
         .collect();
     out.sort_by_key(|(id, _)| *id);
     out
+}
+
+pub(crate) fn bili_recent(room: u64) -> serde_json::Value {
+    let ring = manifests().lock().unwrap_or_else(|p|p.into_inner());
+    let rows=ring.get(&super::memory::Scope::Bilibili(room)).into_iter().flatten().rev()
+        .map(|manifest|serde_json::json!({"at":manifest.at,"trigger":manifest.trigger,"total":manifest.total,
+            "sections":manifest.sections.iter().map(|s|serde_json::json!({"key":s.key,"chars":s.chars,"items":s.items})).collect::<Vec<_>>()})).collect::<Vec<_>>();
+    serde_json::json!(rows)
 }
 
 #[cfg(test)]

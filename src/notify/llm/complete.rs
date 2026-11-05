@@ -64,7 +64,7 @@ impl Route {
     /// Where to post and what to say besides the body, or `None` when this
     /// relay cannot be used at all (bad URL, unusable key). A skipped relay is
     /// silent: the next one still gets its turn.
-    pub(super) fn wire(&self) -> Option<(String, HeaderMap)> {
+    pub(crate) fn wire(&self) -> Option<(String, HeaderMap)> {
         Some((self.endpoint()?, self.headers()?))
     }
 
@@ -155,7 +155,7 @@ pub enum Fail {
 
 impl Fail {
     /// Safe operator wording, without response bodies or provider identity.
-    pub(super) fn operator_reason(self) -> Cow<'static, str> {
+    pub(crate) fn operator_reason(self) -> Cow<'static, str> {
         match self {
             Self::Timeout => "生成超时".into(),
             Self::Connect => "上游传输失败".into(),

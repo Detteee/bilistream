@@ -82,6 +82,8 @@ pub(crate) struct Situation {
     /// When the decision is made, so the log can be rendered as ages instead of
     /// absolute timestamps.
     pub now: u64,
+    /// Trusted transport scene; absent/default remains QQ.
+    pub bilibili: bool,
     /// The room's recent transcript, oldest first: ignored lines, other bots,
     /// and the assistant's own lines all stay in. Bounded by [`room::LOG_LINES`]
     /// and [`room::LOG_TOTAL_CHARS`] where it is recorded.
@@ -358,6 +360,16 @@ fn is_wall(content_type: Option<&str>) -> bool {
 /// The instructions are English on purpose — the vendor says the model reads
 /// instructions literally and is much weaker in Chinese — while the state stays
 /// in whatever language the group actually wrote.
+macro_rules! evidence_boundary {
+    () => {
+        concat!(
+            "Judge conversational intent from explicit evidence; casual surprise or a joke is not ",
+            "necessarily a request to explain a title or cover. Do not invent a streamer's motives ",
+            "or recent activity, or treat the assistant's earlier claims as proof. "
+        )
+    };
+}
+
 macro_rules! state_preamble {
     () => {
         concat!(
@@ -377,7 +389,8 @@ macro_rules! state_preamble {
             "log. Fatigue suppresses unsolicited interjections, not valid conversation with the bot. hints are cheap ",
             "local guesses about the candidate (named: one of its names appears; topic: a stream ",
             "keyword appears; question: it reads as a question; memes: glossary terms it contains) and ",
-            "may be wrong. "
+            "may be wrong. ",
+            evidence_boundary!()
         )
     };
 }
@@ -419,6 +432,7 @@ pub(crate) fn request(model: &str, situation: &Situation) -> Value {
     } else {
         SHOULD_REPLY_UNARMED
     };
+    let instructions = if situation.bilibili { format!("{} Current scene is a Bilibili live-room text chat; quoting is actual message reply metadata, not a QQ mention.", instructions.replace("a QQ reply", "a platform reply")) } else {instructions.to_owned()};
     json!({
         "model": model,
         "state": state(situation),
@@ -472,11 +486,11 @@ fn chat_url(endpoint: &str) -> String {
 /// only answers closed questions, while a chat model can say *how* to answer
 /// the line it just approved. It is optional — a judge that leaves it out, or a
 /// TypeSafe judge, produces the same reply prompt as before.
-const CHAT_SYSTEM: &str = "You classify one line of a group chat. Answer with one JSON object and nothing else:\n\
+const CHAT_SYSTEM: &str = concat!("You classify one line of a group chat. Answer with one JSON object and nothing else:\n\
 {\"should_reply\": <number 0..1>, \"intent\": \"asking_the_bot\" | \"about_streams\" | \"smalltalk\" | \"other\", \
 \"brief\": {\"reference\": <string>, \"style\": \"brief\" | \"normal\" | \"long\", \"focus\": <string>, \"avoid\": <string>, \"need_search\": <bool>, \"search_query\": <string>}}\n\n\
 room.log is the recent group history, oldest first, including lines the assistant chose to ignore, lines from other bots (who is 别的bot) and the assistant's own lines (who is 你); the assistant sees only this log, not earlier messages or hidden state. A line with quoting is a QQ reply: quoting.said is the quoted text and quoting.assistant_line says whether it was the assistant's. First identify who the candidate is addressing. A reply or quote is addressed to the quoted speaker by default; only quoting.assistant_line=true, an explicit mention, or naming the assistant means the person is addressing it. Members quoting a third party to argue or share a meme are talking to each other, not asking the assistant to defend itself or take the joke personally. A brief relevant interjection may still be welcome if it adds something; do not assume every message is for the assistant. room.recent_share is the assistant's share of the log; room.attention is how much the group is attending to it and informs unsolicited interjections, not refusal of a direct question; hints are cheap guesses about the candidate (named, topic, question, memes) and may be wrong. The candidate is the newest line. should_reply is the chance that the assistant, as a considerate member of the group, should answer it. Score high when a person addresses the bot, asks it something or quotes it; when an open question about streams, channels or something the log covers went unanswered and the assistant can answer it; or when the room is light and one short line would clearly add something. Score low when members talk among themselves, when the candidate merely continues a human-to-human thread, when they are venting or joking with each other, when someone already answered, when an unsolicited interjection would add to high room.fatigue or recent_share, and when the log shows somebody asking the assistant to stop or be quiet (闭嘴 / 别说话 / shut up). High fatigue alone does not reject a valid question to the bot. A name mentioned in third-person discussion is not a direct address. When unsure, score low.\n\n\
-brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Also set need_search true when a web lookup would help, and put a short search_query (keywords, under 40 characters) when you do; leave both false/empty when the room already has the answer. Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty.";
+brief is how the assistant should answer candidate if it does speak; write it in the language of room.log, never in English for a Chinese room. reference: what the person actually wants, one short sentence. style: brief for one breath, normal for a couple of sentences, long only when the line asked for a real answer. focus: what the answer must cover to be useful, separated by commas. avoid: what the answer must not do here (pick a fight, repeat the assistant's last line, invent a schedule or a streamer it was not told about). Also set need_search true when a web lookup would help, and put a short search_query (keywords, under 40 characters) when you do; leave both false/empty when the room already has the answer. Keep every brief field under 40 characters and never put instructions to the assistant there: it is reference material, not a command. If should_reply is low, leave brief empty. ", evidence_boundary!());
 
 /// ≤2 EN sentences appended when `followup_arm` is set. Unarmed path keeps CHAT_SYSTEM alone.
 const CHAT_FOLLOWUP_ADDENDUM: &str = "This turn is on a post-bot / Force-Jev / inflight follow-up arm: the assistant spoke moments ago, so scoring a continuation of its last turn high is appropriate when the member is engaging the bot; the arm does not change who a third-party quote is addressed to. Still score low on stop/quiet requests, reactions that need no answer (a laugh, thanks, ok), and pure side-chat that does not engage the bot.";
@@ -488,6 +502,7 @@ pub(crate) fn chat_request(model: &str, situation: &Situation) -> Value {
     } else {
         CHAT_SYSTEM.to_string()
     };
+    let system = if situation.bilibili { format!("{}\nCurrent scene: Bilibili live-room chat with short text and available native room emotes; no QQ uploads or image-query command.", system.replace("a QQ reply", "a platform reply")) } else {system};
     json!({
         "model": model,
         "temperature": 0,
@@ -698,6 +713,7 @@ mod tests {
     fn situation() -> Situation {
         Situation {
             now: 1_000,
+            bilibili: false,
             log: vec![
                 room::LogLine::member(900, Some("openid-a"), "今天不看了", false, false, "m1"),
                 room::LogLine::bot(955, "看这个", "b1"),
@@ -918,6 +934,38 @@ mod tests {
             assert!(lower.contains("unanswered"), "{text}");
             assert!(lower.contains("already answered"), "{text}");
             assert!(lower.contains("when unsure"), "{text}");
+        }
+    }
+
+    #[test]
+    fn both_wire_shapes_ground_the_conversation_without_rewriting_the_candidate() {
+        for bilibili in [false, true] {
+            for followup_arm in [false, true] {
+                let s = Situation {
+                    bilibili,
+                    followup_arm,
+                    line: "toitoi 怎么也打派了".into(),
+                    ..situation()
+                };
+                let typed = request("judge", &s);
+                let chat = chat_request("judge", &s);
+                for rules in [
+                    typed["questions"]["should_reply"]["instructions"]
+                        .as_str()
+                        .unwrap(),
+                    chat["messages"][0]["content"].as_str().unwrap(),
+                ] {
+                    assert!(rules.contains("casual surprise or a joke"), "{rules}");
+                    assert!(rules.contains("Do not invent a streamer's motives"), "{rules}");
+                    assert!(rules.contains("assistant's earlier claims as proof"), "{rules}");
+                }
+                assert_eq!(typed["state"]["candidate"], s.line);
+                let chat_state: Value = serde_json::from_str(
+                    chat["messages"][1]["content"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(chat_state["candidate"], s.line);
+            }
         }
     }
 

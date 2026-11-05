@@ -41,10 +41,13 @@ mod cluster;
 mod cluster_membership;
 mod config;
 mod crop;
+pub(crate) mod danmaku_bot;
+pub(crate) mod danmaku_bot_peer;
 pub(crate) mod history;
 pub(crate) mod holodex_auth;
 mod manage;
 pub(crate) mod notify;
+pub(crate) mod notify_bili_stickers;
 pub(crate) mod notify_knowledge;
 pub(crate) mod notify_resources;
 pub(crate) mod notify_stickers;
@@ -487,6 +490,7 @@ mod tests {
             notify_watch_sync: None,
             notify_group_watch_sync: None,
             notify_bot_profile_sync_version: None,
+            danmaku_bot_version: None,
             notify_bot_profile: None,
             notify_bot_owner: None,
             bili_live: None,

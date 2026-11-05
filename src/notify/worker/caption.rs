@@ -81,6 +81,7 @@ impl Caption {
         let collabs = (!collabs.is_empty()).then(|| collabs.join("、"));
         let brief = Brief {
             name: &self.live.name,
+            is_premiere: self.live.is_premiere,
             aliases: &self.aliases,
             title: self.live.title.as_deref(),
             platforms: &self.live.platforms,
@@ -130,7 +131,13 @@ impl Caption {
                 ),
                 tokio::time::timeout(
                     MATERIAL_DEADLINE,
-                    crate::plugins::holodex::live_collabs(channel),
+                    async {
+                        if self.live.is_premiere {
+                            Ok(Vec::new())
+                        } else {
+                            crate::plugins::holodex::live_collabs(channel).await
+                        }
+                    },
                 ),
             );
             let streams = streams.ok().and_then(Result::ok).unwrap_or_default();

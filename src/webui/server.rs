@@ -181,6 +181,12 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
             post(api::peer_bot_text).layer(axum::extract::DefaultBodyLimit::max(8192)),
         )
         .route(
+            "/cluster/v1/danmaku-bot",
+            get(api::danmaku_bot_peer::head)
+                .post(api::danmaku_bot_peer::pull)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/cluster/v1/notify/credentials",
             post(api::peer_credentials_save),
         )
@@ -281,6 +287,18 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
                 )),
         )
         .route(
+            "/notify/llm/stickers/bilibili",
+            get(api::notify_bili_stickers::list).put(api::notify_bili_stickers::edit),
+        )
+        .route(
+            "/notify/llm/stickers/bilibili/refresh",
+            post(api::notify_bili_stickers::refresh),
+        )
+        .route(
+            "/notify/llm/stickers/bilibili/recognize",
+            post(api::notify_bili_stickers::recognize),
+        )
+        .route(
             "/notify/llm/stickers/packs",
             post(api::notify_stickers::create_pack),
         )
@@ -357,6 +375,26 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         )
         .route("/notify/fonts/{id}/preview", get(api::preview_font))
         .route("/notify/status", get(api::notify_status))
+        .route(
+            "/danmaku-bot",
+            get(api::danmaku_bot::get)
+                .put(api::danmaku_bot::save)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
+        .nest(
+            "/danmaku-bot",
+            Router::new()
+                .route("/account", delete(api::danmaku_bot::clear))
+                .route("/account/check", post(api::danmaku_bot::check))
+                .route("/account/login", post(api::danmaku_bot::login_begin))
+                .route("/account/login/poll", post(api::danmaku_bot::login_poll))
+                .route("/account/login/commit", post(api::danmaku_bot::login_commit))
+                .route("/account/login/cancel", post(api::danmaku_bot::login_cancel))
+                .route("/sources", get(api::danmaku_bot::sources))
+                .route("/memory", get(api::danmaku_bot::memory).delete(api::danmaku_bot::clear_memory))
+                .route("/preview", post(api::danmaku_bot::preview))
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/notify/test", post(api::notify_test))
         .route("/notify/openid", delete(api::notify_unbind))
         .route(

@@ -77,7 +77,7 @@ impl ImageFacts {
         )
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.cleaned().is_ok_and(|cleaned| cleaned == *self)
     }
 }

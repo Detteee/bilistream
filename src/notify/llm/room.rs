@@ -242,6 +242,9 @@ impl RoomLog {
                     old.addressed |= line.addressed;
                     old.stop |= line.stop;
                     old.notice |= line.notice;
+                    // A positively associated Bili echo may arrive after the
+                    // initial unconfirmed sighting with the same platform ID.
+                    if line.speaker == Speaker::Bot { old.speaker = Speaker::Bot; }
                     if old.quote.is_none() {
                         old.quote = line.quote;
                     }

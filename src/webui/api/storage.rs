@@ -167,7 +167,11 @@ pub async fn restore_storage_backup(Json(payload): Json<RestoreRequest>) -> Resp
 pub(crate) async fn storage_sync_capabilities(
     Extension(auth): Extension<Arc<AuthState>>,
 ) -> Response {
-    let mut capabilities = json!({"config_sync":2,"node_local_credentials":true});
+    let mut capabilities = json!({
+        "config_sync": 2,
+        "node_local_credentials": true,
+        "danmaku_bot_version": crate::danmaku_bot::PROTOCOL_VERSION,
+    });
     let store = auth.runtime().membership.store().clone();
     // The process watchdog protects only its own installation. Isolated
     // runtimes must never advertise a promise backed by another store's task.

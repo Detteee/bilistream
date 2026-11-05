@@ -346,7 +346,7 @@ fn load_enabled(
         .into_iter()
         .filter(|entry| {
             entry.enabled
-                && entry.scope.visible_to(local_id)
+                && sources.visible_to(&entry.doc_id, &entry.scope, local_id)
                 && sources.glossary_allowed(&entry.doc_id, &entry.source_pack)
         })
         .collect())

@@ -111,6 +111,10 @@ pub struct ClusterNodeSnapshot {
     /// claim to be synchronized assistant standbys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_bot_profile_sync_version: Option<u8>,
+    /// Dedicated danmaku account and room-assistant protocol. Absence denotes
+    /// an older node whose legacy sender cannot honor a dedicated binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danmaku_bot_version: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_bot_profile: Option<crate::notify::bot_profile::Status>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

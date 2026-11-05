@@ -2,6 +2,7 @@ pub mod app_state;
 pub mod cluster;
 pub mod config;
 pub mod crop;
+pub(crate) mod danmaku_bot;
 pub mod deps;
 pub mod events;
 pub mod history;

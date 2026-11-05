@@ -97,7 +97,7 @@ fn bili_room_clients(
 }
 
 /// `Cookie` header value carrying the configured Bilibili account credentials.
-fn bili_credential_cookie(credentials: &Credentials) -> String {
+pub(crate) fn bili_credential_cookie(credentials: &Credentials) -> String {
     format!(
         "SESSDATA={};bili_jct={};DedeUserID={};DedeUserID__ckMd5={}",
         credentials.sessdata,
@@ -922,7 +922,7 @@ pub const DANMAKU_RATE_LIMIT_CODES: [i64; 2] = [10030, 10031];
 
 /// Wait before the single retry after a rate-limit rejection; the live chat
 /// cooldown is a little over one second.
-const DANMAKU_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
+pub(crate) const DANMAKU_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
 
 /// A danmaku that Bilibili answered with a non-zero code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -973,36 +973,70 @@ pub fn danmaku_form_body(message: &str, room: i32, csrf: &str, rnd: i64) -> Stri
     .expect("string pairs always form-encode")
 }
 
-async fn send_danmaku_once(cfg: &Config, message: &str) -> Result<Value, Box<dyn Error>> {
-    let client = bili_plain_http_client();
-    let cookie = bili_credential_cookie(&cfg.bililive.credentials);
-    let body = danmaku_form_body(
-        message,
-        cfg.bililive.room,
-        &cfg.bililive.credentials.bili_jct,
-        chrono::Local::now().timestamp(),
-    );
-    let resp: Value = client
-        .post("https://api.live.bilibili.com/msg/send")
-        .header("Cookie", &cookie)
+pub(crate) type DanmakuError = Box<dyn Error + Send + Sync>;
+
+/// API acknowledgement is weaker than a room observation. Both platform fields
+/// carry filter/repeat refusals even when `code` is zero.
+pub(crate) fn danmaku_response_accepted(response: &Value) -> bool {
+    response["code"].as_i64() == Some(0) && ["message", "msg"].iter().all(|key| {
+        response[*key].as_str().is_none_or(|message| message.trim().is_empty())
+    })
+}
+
+static DANMAKU_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+pub(crate) fn danmaku_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    if let Some(client) = DANMAKU_CLIENT.get() { return Ok(client.clone()); }
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?;
+    Ok(DANMAKU_CLIENT.get_or_init(|| client).clone())
+}
+
+pub(crate) async fn send_danmaku_once(
+    credentials: &Credentials, room: i32, message: &str,
+) -> Result<Value, DanmakuError> {
+    send_danmaku_at(&danmaku_http_client()?, "https://api.live.bilibili.com/msg/send", credentials, room, message).await
+}
+
+pub(crate) async fn send_danmaku_at(
+    client: &reqwest::Client, url: &str, credentials: &Credentials, room: i32, message: &str,
+) -> Result<Value, DanmakuError> {
+    let body = danmaku_form_body(message, room, &credentials.bili_jct, chrono::Local::now().timestamp());
+    send_danmaku_body(client, url, credentials, body).await
+}
+
+pub(crate) async fn send_emoticon_once(
+    credentials: &Credentials, room: i32, unique: &str,
+) -> Result<Value, DanmakuError> {
+    send_emoticon_at(&danmaku_http_client()?, "https://api.live.bilibili.com/msg/send", credentials, room, unique).await
+}
+
+pub(crate) async fn send_emoticon_at(
+    client: &reqwest::Client, url: &str, credentials: &Credentials, room: i32, unique: &str,
+) -> Result<Value, DanmakuError> {
+    if unique.is_empty() || unique.len() > 256 || unique.chars().any(char::is_control) {
+        return Err("房间表情标识无效".into());
+    }
+    let mut body = danmaku_form_body(unique, room, &credentials.bili_jct, chrono::Local::now().timestamp());
+    body.push_str("&dm_type=1&emoticon_options=%7B%7D");
+    send_danmaku_body(client, url, credentials, body).await
+}
+
+async fn send_danmaku_body(
+    client: &reqwest::Client, url: &str, credentials: &Credentials, body: String,
+) -> Result<Value, DanmakuError> {
+    let response = client.post(url)
+        .header("Cookie", bili_credential_cookie(credentials))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    match resp["code"].as_i64() {
-        Some(0) => Ok(resp),
-        code => Err(Box::new(DanmakuRejected {
-            code: code.unwrap_or(-1),
-            message: resp["message"]
-                .as_str()
-                .or_else(|| resp["msg"].as_str())
-                .unwrap_or("")
-                .to_string(),
-        })),
-    }
+        .send().await.map_err(|error| error.without_url())?
+        .error_for_status().map_err(|error| error.without_url())?;
+    let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024).await?;
+    let response: Value = serde_json::from_slice(&bytes)?;
+    if danmaku_response_accepted(&response) { return Ok(response); }
+    Err(Box::new(DanmakuRejected {
+        code: response["code"].as_i64().unwrap_or(-1),
+        message: "弹幕接口未接受消息".to_string(),
+    }))
 }
 
 /// Runs `send`, and once more after `backoff` only when the first attempt was
@@ -1010,10 +1044,10 @@ async fn send_danmaku_once(cfg: &Config, message: &str) -> Result<Value, Box<dyn
 pub(crate) async fn send_with_one_retry<F, Fut>(
     mut send: F,
     backoff: Duration,
-) -> Result<Value, Box<dyn Error>>
+) -> Result<Value, DanmakuError>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Value, Box<dyn Error>>>,
+    Fut: std::future::Future<Output = Result<Value, DanmakuError>>,
 {
     let code = match send().await {
         Ok(value) => return Ok(value),
@@ -1034,11 +1068,8 @@ pub async fn send_danmaku(
     cfg: &Config,
     message: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    send_with_one_retry(
-        || send_danmaku_once(cfg, message),
-        DANMAKU_RATE_LIMIT_BACKOFF,
-    )
-    .await
+    crate::danmaku_bot::transport::send_mechanical(cfg, message)
+        .await.map_err(|error| -> Box<dyn Error> { error })
 }
 
 /// Updates the live stream cover on Bilibili.
@@ -1282,6 +1313,9 @@ impl StatefulClient {
         let client = reqwest::Client::builder()
             .cookie_provider(cookie_store.clone())
             .default_headers(headers)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
 
         Ok(Self {
@@ -1303,26 +1337,17 @@ impl Credential {
         StatefulClient::new(headers).map(Self)
     }
 
-    pub async fn get_qrcode(&self) -> Result<Value, Box<dyn Error>> {
+    pub async fn get_qrcode(&self) -> Result<Value, Box<dyn Error + Send + Sync>> {
         let mut form = json!({
-            "appkey": "4409e2ce8ffd12b8",
-            "local_id": "0",
-            "ts": current_unix_time_secs()
+            "appkey": "4409e2ce8ffd12b8", "local_id": "0", "ts": current_unix_time_secs()
         });
-
-        let urlencoded = serde_urlencoded::to_string(&form)?;
-        let sign = self.sign(&urlencoded, "59b43e04ad6965f34319062b478f83dd"); // BiliTV appsec
-        form["sign"] = Value::from(sign);
-
-        Ok(self
-            .0
-            .client
-            .post("http://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code")
-            .form(&form)
-            .send()
-            .await?
-            .json()
-            .await?)
+        let encoded = serde_urlencoded::to_string(&form)?;
+        form["sign"] = Value::from(self.sign(&encoded, "59b43e04ad6965f34319062b478f83dd"));
+        let response = self.0.client
+            .post("https://passport.bilibili.com/x/passport-tv-login/qrcode/auth_code")
+            .form(&form).send().await?.error_for_status()?;
+        let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024).await?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub fn sign(&self, param: &str, app_sec: &str) -> String {
@@ -1346,7 +1371,7 @@ impl Credential {
             let res: ResponseData<ResponseValue> = self
                 .0
                 .client
-                .post("http://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
+                .post("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
                 .form(&form)
                 .send()
                 .await?
@@ -1386,7 +1411,7 @@ impl Credential {
         }
     }
 
-    pub async fn renew_tokens(&self, login_info: LoginInfo) -> Result<LoginInfo, Box<dyn Error>> {
+    pub async fn renew_tokens(&self, login_info: LoginInfo) -> Result<LoginInfo, Box<dyn Error + Send + Sync>> {
         let keypair = match login_info.platform.as_deref() {
             Some("BiliTV") => AppKeyStore::BiliTV,
             Some("Android") => AppKeyStore::Android,
@@ -1406,16 +1431,12 @@ impl Credential {
         let sign = self.sign(&urlencoded, keypair.appsec());
         payload["sign"] = Value::from(sign);
 
-        let response: ResponseData<ResponseValue> = self
-            .0
-            .client
+        let response = self.0.client
             .post("https://passport.bilibili.com/x/passport-login/oauth2/refresh_token")
-            .form(&payload)
-            .send()
-            .await?
-            .json()
-            .await?;
-
+            .form(&payload).send().await?.error_for_status()?;
+        let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024).await?;
+        let response: ResponseData<ResponseValue> = serde_json::from_slice(&bytes)?;
+        if response.code != 0 { return Err("刷新B站令牌失败".into()); }
         match response.data {
             Some(ResponseValue::Login(info)) if !info.cookie_info.is_null() => {
                 if let Some(cookies) = info.cookie_info.get("cookies") {
@@ -1440,7 +1461,7 @@ impl Credential {
 }
 
 /// Get QR code for web-based login
-pub async fn get_login_qrcode() -> Result<(String, String), Box<dyn Error>> {
+pub async fn get_login_qrcode() -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let credential = Credential::new()?;
     let qrcode_res = credential.get_qrcode().await?;
 
@@ -1457,44 +1478,70 @@ pub async fn get_login_qrcode() -> Result<(String, String), Box<dyn Error>> {
     Ok((qr_url, auth_code))
 }
 
-/// Poll login status for web-based login
-pub async fn poll_login_status(auth_code: &str) -> Result<String, Box<dyn Error>> {
-    let credential = Credential::new()?;
+/// Acquisition is separate from committing an account slot. Only the legacy
+/// main-login wrapper below writes cookies.json.
+#[derive(Debug)]
+pub(crate) enum LoginPoll {
+    Waiting,
+    Expired,
+    Ready(LoginInfo),
+}
 
+pub(crate) async fn poll_login_info(
+    auth_code: &str,
+) -> Result<LoginPoll, Box<dyn Error + Send + Sync>> {
+    let credential = Credential::new()?;
     let mut form = json!({
         "appkey": "4409e2ce8ffd12b8",
         "auth_code": auth_code,
         "local_id": "0",
         "ts": current_unix_time_secs()
     });
-
-    let urlencoded = serde_urlencoded::to_string(&form)?;
-    let sign = credential.sign(&urlencoded, "59b43e04ad6965f34319062b478f83dd");
-    form["sign"] = Value::from(sign);
-
-    let res: ResponseData<ResponseValue> = credential
-        .0
-        .client
-        .post("http://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
-        .form(&form)
-        .send()
-        .await?
-        .json()
-        .await?;
-
+    let encoded = serde_urlencoded::to_string(&form)?;
+    form["sign"] = Value::from(credential.sign(&encoded, "59b43e04ad6965f34319062b478f83dd"));
+    let response = credential.0.client
+        .post("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
+        .form(&form).send().await?.error_for_status()?;
+    let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024).await?;
+    let res: ResponseData<ResponseValue> = serde_json::from_slice(&bytes)?;
     match res {
-        ResponseData {
-            code: 0,
-            data: Some(ResponseValue::Login(info)),
-            ..
-        } => {
-            // Save login info
-            save_login_info(&credential, info).await?;
-            Ok("success".to_string())
+        ResponseData { code: 0, data: Some(ResponseValue::Login(info)), .. } => {
+            let info = LoginInfo { platform: Some("BiliTV".into()), ..info };
+            login_credentials(&info)?;
+            Ok(LoginPoll::Ready(info))
         }
-        ResponseData { code: 86039, .. } => Ok("waiting".to_string()),
-        ResponseData { code: 86038, .. } => Ok("expired".to_string()),
+        ResponseData { code: 86039, .. } => Ok(LoginPoll::Waiting),
+        ResponseData { code: 86038, .. } => Ok(LoginPoll::Expired),
         _ => Err(login_failed(&res).into()),
+    }
+}
+
+/// Extract an explicit credential bundle, never touching the main account.
+pub(crate) fn login_credentials(info: &LoginInfo) -> Result<Credentials, Box<dyn Error + Send + Sync>> {
+    let rows = info.cookie_info["cookies"].as_array().ok_or("登录凭据不完整")?;
+    let get = |name: &str| rows.iter().find(|row| row["name"].as_str() == Some(name))
+        .and_then(|row| row["value"].as_str()).unwrap_or_default().to_string();
+    let credentials = Credentials {
+        sessdata: get("SESSDATA"), bili_jct: get("bili_jct"),
+        dede_user_id: get("DedeUserID"), dede_user_id_ckmd5: get("DedeUserID__ckMd5"),
+        buvid3: get("buvid3"),
+    };
+    if credentials.sessdata.is_empty() || credentials.bili_jct.is_empty()
+        || credentials.dede_user_id.parse::<u64>().ok().filter(|uid| *uid > 0) != Some(info.token_info.mid)
+    { return Err("登录凭据身份不一致".into()); }
+    Ok(credentials)
+}
+
+/// Poll login status for the main-account setup flow.
+pub async fn poll_login_status(auth_code: &str) -> Result<String, Box<dyn Error>> {
+    let status = poll_login_info(auth_code).await.map_err(|error| -> Box<dyn Error> { error })?;
+    match status {
+        LoginPoll::Ready(info) => {
+            save_login_info(&Credential::new()?, info).await?;
+            Ok("success".into())
+        }
+        LoginPoll::Waiting => Ok("waiting".into()),
+        LoginPoll::Expired => Ok("expired".into()),
     }
 }
 
@@ -1571,7 +1618,7 @@ pub async fn login() -> Result<(), Box<dyn Error>> {
     let credential = Credential::new()?;
 
     // Get QR code
-    let qrcode_res = credential.get_qrcode().await?;
+    let qrcode_res = credential.get_qrcode().await.map_err(|error| -> Box<dyn Error> { error })?;
 
     // Generate and display QR code
     let qr_url = qrcode_res["data"]["url"]
@@ -1647,7 +1694,7 @@ pub async fn renew() -> Result<(), Box<dyn Error>> {
     let snapshot = store.read("cookies.json")?.ok_or("尚未登录哔哩哔哩")?;
     let credential = Credential::new()?;
     let login_info: LoginInfo = serde_json::from_value(snapshot.value)?;
-    let new_info = credential.renew_tokens(login_info).await?;
+    let new_info = credential.renew_tokens(login_info).await.map_err(|error| -> Box<dyn Error> { error })?;
     let value = serde_json::to_value(new_info)?;
     tokio::task::spawn_blocking(move || {
         store.compare_exchange("cookies.json", snapshot.revision, value)
@@ -2198,7 +2245,7 @@ mod tests {
         assert_eq!(fields[1], ("msg".to_string(), msg.to_string()));
     }
 
-    type ScriptedSend = std::future::Ready<Result<Value, Box<dyn Error>>>;
+    type ScriptedSend = std::future::Ready<Result<Value, DanmakuError>>;
 
     /// A sender that plays `script` in order: `Ok`, a rejection code, or
     /// -999 for a transport error.
@@ -2211,12 +2258,12 @@ mod tests {
             let n = counter.fetch_add(1, Ordering::SeqCst);
             std::future::ready(script[n].clone().map_err(|code| {
                 if code == -999 {
-                    Box::<dyn Error>::from("connection reset")
+                    DanmakuError::from("connection reset")
                 } else {
                     Box::new(DanmakuRejected {
                         code,
                         message: "x".to_string(),
-                    }) as Box<dyn Error>
+                    }) as DanmakuError
                 }
             }))
         };
@@ -2263,4 +2310,23 @@ mod tests {
         assert!(send_with_one_retry(send, Duration::ZERO).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    #[test]
+    fn acknowledgement_requires_both_empty_filter_fields() {
+        for value in [json!({"code":0,"message":"","msg":"filtered"}),json!({"code":0,"message":"repeat","msg":""}),json!({"code":10031}),json!({})] {
+            assert!(!danmaku_response_accepted(&value));
+        }
+        assert!(danmaku_response_accepted(&json!({"code":0,"message":"","msg":""})));
+    }
+
+    #[test]
+    fn separate_login_extracts_account_and_rejects_mismatched_token_identity() {
+        let mut info=LoginInfo {cookie_info:json!({"cookies":[{"name":"SESSDATA","value":"synthetic-session"},{"name":"bili_jct","value":"synthetic-csrf"},{"name":"DedeUserID","value":"22"}]}),
+            sso:Vec::new(),token_info:TokenInfo{access_token:String::new(),refresh_token:String::new(),expires_in:1,mid:22},platform:Some("BiliTV".into())};
+        let credentials=login_credentials(&info).unwrap();
+        assert_eq!(credentials.dede_user_id,"22");
+        assert_eq!(credentials.sessdata,"synthetic-session");
+        info.token_info.mid=23;
+        assert!(login_credentials(&info).is_err());
+    }
+
 }

@@ -55,6 +55,10 @@ impl Node {
     async fn restart(&mut self, password: &str) {
         self.server.abort();
         let _ = (&mut self.server).await;
+        self.start_after_stop(password).await;
+    }
+    /// The caller already joined the stopped listener; do not poll it twice.
+    async fn start_after_stop(&mut self, password: &str) {
         self.auth = AuthState::open(self.store.clone(), Some(password.into())).unwrap();
         let listener = tokio::net::TcpListener::bind(self.addr).await.unwrap();
         self.server = serve(listener, self.auth.clone(), None);
@@ -255,6 +259,78 @@ async fn signed(
         Duration::from_secs(5),
     )
     .await
+}
+
+#[tokio::test]
+async fn bili_sync_uses_authenticated_store_and_only_transfers_changed_domains() {
+    let a = Node::new("bili-sync-a", Some("pw-a")).await;
+    let cookie = login(&a, "pw-a").await;
+    setup(&a, &cookie, true, "a", 10).await;
+    a.store
+        .write(
+            crate::danmaku_bot::policy::RECORD,
+            json!({
+                "stamp":{"sequence":1,"writer":"a"},
+                "policy":{"enabled":false,"talk":37}
+            }),
+        )
+        .unwrap();
+    let membership = manifest(&a);
+    let member = membership.members.iter().find(|m| m.node_id == "a").unwrap();
+    let response = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_HEAD,
+        membership.revision,
+        PeerScope::Ordinary,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let head: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(head["version"], 1);
+    assert_eq!(
+        head["revisions"][1],
+        a.store.revision(crate::danmaku_bot::policy::RECORD).unwrap().unwrap()
+    );
+    let full = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_PULL,
+        membership.revision,
+        PeerScope::Ordinary,
+        serde_json::to_vec(&json!({"known":null})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(full.status, 200);
+    let full: Value = serde_json::from_slice(&full.body).unwrap();
+    assert_eq!(full["account"]["policy"]["policy"]["talk"], 37);
+    let unchanged = signed(
+        &a,
+        member,
+        crate::cluster::peer_call::routes::DANMAKU_BOT_PULL,
+        membership.revision,
+        PeerScope::Ordinary,
+        serde_json::to_vec(&json!({"known":full["head"]})).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged.status, 200);
+    let unchanged: Value = serde_json::from_slice(&unchanged.body).unwrap();
+    assert!(unchanged["account"].is_null());
+    assert!(unchanged["conversation"].is_null());
+    assert!(unchanged["emotes"].is_null());
+    let (status, _) = browser(
+        &a,
+        &cookie,
+        "GET",
+        "/api/cluster/v1/danmaku-bot",
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "browser sessions cannot read credential copies");
 }
 
 #[tokio::test]
@@ -1379,6 +1455,10 @@ async fn remove_offline_standby(a: &Node, b: &Node, c: &mut Node, cookie: &str) 
     let removed = c.member_id();
     seed_fencing_policy(a, c);
     c.server.abort();
+    // Do not admit removal until the listener task has actually released its
+    // socket. abort() only schedules cancellation; under a busy test runtime
+    // the subsequent PREPARE could still connect and mutate the offline node.
+    let _ = (&mut c.server).await;
     let revision = manifest(a).revision;
     let remove = random_id().unwrap();
     let (status, body) = browser(
@@ -1410,7 +1490,7 @@ async fn remove_offline_standby(a: &Node, b: &Node, c: &mut Node, cookie: &str) 
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    c.restart("pw-c").await;
+    c.start_after_stop("pw-c").await;
     removed
 }
 

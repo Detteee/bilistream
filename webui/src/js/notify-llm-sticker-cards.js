@@ -3,6 +3,7 @@ import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBr
 import { indexHealthLine } from './notify-llm-resource.js';
 import { modelRoleValues, modelRolePlan } from './notify-llm-view.js';
 import { formatUtc8 } from './notify-state.js';
+import { renderBiliStickers } from './notify-llm-bili-stickers.js';
 
 export function renderStickerCollectionStatus(doc,state,current) {
   const ui=stickerUiState(state),el=doc.getElementById(STICKER_IDS['collect-state']);if(!el)return;
@@ -192,4 +193,5 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       error('meaning-error',draft.error);set('meaning-result',draft.result||'');
     }
   }
+  renderBiliStickers(doc,state,handlers,disabled);
 }

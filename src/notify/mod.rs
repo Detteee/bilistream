@@ -9,12 +9,14 @@
 pub(crate) mod architecture_tests;
 pub mod authority;
 pub mod bind;
+pub(crate) mod bilibili;
 pub mod bot_profile;
 pub mod bot_control;
 pub mod bus;
 pub mod card_font;
 pub mod commands;
 pub mod config;
+pub(crate) mod conversation;
 pub mod credentials;
 pub mod event;
 pub mod format;
