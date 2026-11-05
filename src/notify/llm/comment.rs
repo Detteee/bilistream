@@ -38,6 +38,8 @@ pub(crate) enum Miss {
     Unusable,
     /// The model deliberately leaves an optional comment out.
     NoComment,
+    /// The model narrates or translates the title already shown in the notice.
+    TitleEcho,
     /// The clock ran out before the relay answered.
     Late,
 }
@@ -60,6 +62,7 @@ impl Miss {
             },
             Miss::Unusable => "模型回的那句当不了评论（太短或只剩格式）".to_string(),
             Miss::NoComment => "这条通知没有需要补充的附句".to_string(),
+            Miss::TitleEcho => "附句在翻译或点评标题，已省略".to_string(),
             Miss::Late => "模型一直没答完".to_string(),
         }
     }
@@ -135,10 +138,7 @@ pub(crate) async fn live(
     .await
     .map_err(|_| Miss::Late)?
     .map_err(Miss::Relay)?;
-    if reply.trim() == prompt::CAPTION_SKIP {
-        return Err(Miss::NoComment);
-    }
-    clean(&reply).ok_or(Miss::Unusable)
+    clean(&reply)
 }
 
 /// Image View facts are about a promotional cover, not a viewer attachment or
@@ -219,7 +219,7 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
         // The bracket is there to show where the title ends; the remark is
         // there because a bare 「标题：《…》」 invites quoting it back.
         out.push_str(&format!(
-            "\n本次标题：《{title}》"
+            "\n本次标题（只作理解背景，不翻译、复述或评价措辞）：《{title}》"
         ));
     }
     if !brief.platforms.is_empty() {
@@ -253,9 +253,9 @@ fn ask(brief: &Brief<'_>, has_cover: bool) -> String {
 ///
 /// Keeps the first line that has any substance: the reply may open with an
 /// echo of the request, and a notice is one line by construction.
-pub(crate) fn clean(raw: &str) -> Option<String> {
+fn clean(raw: &str) -> Result<String, Miss> {
     if raw.trim() == prompt::CAPTION_SKIP {
-        return None;
+        return Err(Miss::NoComment);
     }
     let line = raw
         .lines()
@@ -268,7 +268,8 @@ pub(crate) fn clean(raw: &str) -> Option<String> {
                 .trim_start_matches(['-', '*', '>', '「', '"', '“'])
                 .trim();
             body.chars().filter(|ch| !ch.is_whitespace()).count() >= 4
-        })?;
+        })
+        .ok_or(Miss::Unusable)?;
     let line = super::super::format::delink(line);
     let mut text = String::with_capacity(line.len());
     for ch in line.chars() {
@@ -289,10 +290,58 @@ pub(crate) fn clean(raw: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ");
     if text.chars().count() < 4 {
-        return None;
+        return Err(Miss::Unusable);
     }
-    Some(super::super::format::clip(&text, MAX_CHARS))
+    if narrates_title(&text) {
+        return Err(Miss::TitleEcho);
+    }
+    Ok(super::super::format::clip(&text, MAX_CHARS))
 }
+
+fn narrates_title(text: &str) -> bool {
+    text.split(['，', ',', '。', '.', '！', '!', '？', '?', '；', ';'])
+        .any(|clause| {
+            let clause = clause.trim_start_matches([' ', '-', '*', '>', '「', '"', '“']);
+            if ["从标题看", "看这标题", "看标题", "光看标题"]
+                .iter()
+                .any(|intro| clause.starts_with(intro))
+            {
+                return true;
+            }
+            let Some(rest) = ["标题", "这标题", "这个标题", "这次标题", "本次标题"]
+                .iter()
+                .find_map(|subject| clause.strip_prefix(subject))
+            else {
+                return false;
+            };
+            [
+                "那句",
+                "这句",
+                "里",
+                "中",
+                "写",
+                "说",
+                "翻译",
+                "译",
+                "的意思",
+                "一看",
+                "看着",
+                "听着",
+                "真",
+                "还",
+                "挺",
+                "很",
+                "也太",
+                "有点",
+                "是",
+                "：",
+                ":",
+            ]
+            .iter()
+            .any(|cue| rest.trim_start().starts_with(cue))
+        })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -464,6 +513,7 @@ mod tests {
             Miss::Relay(Fail::Body),
             Miss::Unusable,
             Miss::NoComment,
+            Miss::TitleEcho,
             Miss::Late,
         ];
         let mut said = Vec::new();
@@ -484,7 +534,7 @@ mod tests {
     fn a_plain_sentence_survives_and_stays_one_line() {
         assert_eq!(
             clean("  晚上八点，他一般打单机  \n"),
-            Some("晚上八点，他一般打单机".to_string())
+            Ok("晚上八点，他一般打单机".to_string())
         );
     }
 
@@ -503,16 +553,45 @@ mod tests {
         // wins, so the real answer is found even when an echo opens the reply.
         assert_eq!(
             clean("这是要发到群里的开播通知：\n\n他今晚看番，别错过").as_deref(),
-            Some("他今晚看番，别错过")
+            Ok("他今晚看番，别错过")
         );
     }
 
     #[test]
     fn a_reply_that_is_too_short_or_empty_is_dropped() {
-        assert_eq!(clean(prompt::CAPTION_SKIP), None);
-        assert_eq!(clean(""), None);
-        assert_eq!(clean("嗯"), None);
-        assert_eq!(clean("\n\n"), None);
+        assert_eq!(clean(prompt::CAPTION_SKIP), Err(Miss::NoComment));
+        assert_eq!(clean(""), Err(Miss::Unusable));
+        assert_eq!(clean("嗯"), Err(Miss::Unusable));
+        assert_eq!(clean("\n\n"), Err(Miss::Unusable));
+    }
+
+    #[test]
+    fn title_narration_is_dropped_after_cleanup_and_before_clipping() {
+        for line in [
+            "LTK 这几位又凑一起了，标题那句“把皇帝宿在心里”还挺中二的",
+            "标题翻译过来就是把皇帝宿在心里",
+            "这标题一看就是要做黑暗料理",
+            "从标题看，这次又是联动",
+            "**标题**的意思是心里住着皇帝",
+            "- 标题翻译过来就是把皇帝宿在心里",
+            "LTK 阵容凑齐了; 标题还挺中二的",
+        ] {
+            assert_eq!(clean(line), Err(Miss::TitleEcho), "{line}");
+        }
+        let long = format!("{}，标题那句又在说皇帝", "啊".repeat(MAX_CHARS));
+        assert_eq!(clean(&long), Err(Miss::TitleEcho));
+    }
+
+    #[test]
+    fn game_reactions_and_names_containing_title_are_still_captions() {
+        for line in [
+            "LTK 这局上路得顶住啊",
+            "拉面店开张了，先替顾客捏把汗",
+            "《无标题鹅模拟器》这下村里要热闹了",
+            "《标题未定》这作越玩越怪",
+        ] {
+            assert_eq!(clean(line).as_deref(), Ok(line), "{line}");
+        }
     }
 
     #[test]

@@ -412,6 +412,7 @@ const CAPTION_OVERLAY: &str = "\
 # 覆盖层：开播通知后面的那一句
 
 这是可选的开播附句，不是在回答用户。通知已经展示主播、标题、平台和时间；不要复述通知，也不用向大家讲解标题或封面的内容。
+标题只作理解背景：不要翻译、引用或改写标题，也不要点评标题的措辞或文风。游戏、活动和人名可以正常提及；反应应针对有依据的内容本身。
 有具体而自然的反应，或有材料支持、通知没说出的相关信息时，再补一句。没有合适的话可以不补，返回 NO_COMMENT。不要为了凑出一句评论，安排主播的心情、动机、日程或最近在玩的游戏。
 称呼可以自然，措辞不必套固定形状。回复只写这一句纯文本，不加链接、标题、引号包装或任务说明。
 ";
@@ -1359,6 +1360,8 @@ mod tests {
         let text = caption("你叫大肥鱼", false, &[]);
         assert!(text.starts_with("你叫大肥鱼"), "{text}");
         assert!(text.contains("不要复述通知"), "{text}");
+        assert!(text.contains("不要翻译、引用或改写标题"), "{text}");
+        assert!(text.contains("不要点评标题的措辞"), "{text}");
         assert!(text.contains(CAPTION_SKIP), "optional caption: {text}");
         assert!(text.contains("零散旧标题不等于完整近况"), "evidence boundary: {text}");
         assert!(!text.contains("能推的就推"), "no instruction to improvise: {text}");

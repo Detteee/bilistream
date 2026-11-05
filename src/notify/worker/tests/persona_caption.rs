@@ -68,6 +68,52 @@ async fn premiere_caption_carries_event_type_and_can_skip_without_second_model_c
 }
 
 #[tokio::test]
+async fn title_narration_is_rejected_once_for_captions_but_allowed_in_ordinary_replies() {
+    let caption = "LTK 这几位又凑一起了，标题那句“把皇帝宿在心里”还挺中二的";
+    let mock = MockQq::start().await;
+    let relay = Relay::start([(200, answer(caption)), (200, answer(caption))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    let events = [go_live(
+        "stream.live:youtube:sena",
+        "空澄セナ",
+        "【LoL】心に皇帝を宿す #LTK 【空澄セナ/ぶいすぽっ！】",
+    )];
+    assert_eq!(
+        worker.live_comment(&events, now).await,
+        Err(Miss::TitleEcho)
+    );
+    assert_eq!(
+        worker.live_comment(&events, now).await,
+        Err(Miss::TitleEcho)
+    );
+    assert_eq!(
+        relay.calls(),
+        1,
+        "rejected captions are shared without a rewrite"
+    );
+    assert!(mock.messages().is_empty());
+    let request = &relay.requests()[0].1;
+    let head = request["messages"][0]["content"].as_str().unwrap();
+    assert!(head.contains("不要翻译、引用或改写标题"));
+    assert!(head.contains("不要点评标题的措辞"));
+
+    worker
+        .handle_gateway_event(at("帮我翻译这个标题", "title-question", now))
+        .await;
+    let sent = wait_messages(&mock, 1).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["content"], caption);
+    assert_eq!(relay.calls(), 2);
+    let requests = relay.requests();
+    let ordinary_head = requests[1].1["messages"][0]["content"].as_str().unwrap();
+    assert!(!ordinary_head.contains("不要翻译、引用或改写标题"));
+}
+
+#[tokio::test]
 async fn cover_pixels_and_description_keep_their_promotional_provenance() {
     for pixels in [false, true] {
         let mock = MockQq::start().await;
