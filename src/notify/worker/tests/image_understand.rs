@@ -253,6 +253,57 @@ async fn byte_cache_reuses_one_fact_call_across_urls_and_review_intake_is_option
 }
 
 #[tokio::test]
+async fn cached_animation_facts_keep_current_coverage_without_claiming_main_model_pixels() {
+    let mock = MockQq::start().await;
+    let writer = Relay::start([(200, answer("第一句")), (200, answer("结尾放下手"))]).await;
+    let eyes = Relay::start([(200, image_facts("先举手后放下"))]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_image_roles(&store, &writer, &eyes, false);
+    tick_the_assistant(&store);
+    let (mut worker, now) = worker_with(&store).await;
+    for (index, text) in ["看这个", "最后发生了什么，图上写了什么"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut event = with_image(
+            at(text, &format!("animation-{index}"), now + index as u64 * 5),
+            &eyes,
+        );
+        if let GatewayEvent::GroupAt {
+            attachment: Some(image),
+            ..
+        } = &mut event
+        {
+            image.content_type = "image/webp".into();
+            image.url.push_str(&format!("&animation=1&version={index}"));
+        }
+        worker.handle_gateway_event(event).await;
+        assert_eq!(wait_messages(&mock, index + 1).await.len(), index + 1);
+        wait_idle(&worker).await;
+    }
+    assert_eq!(eyes.calls(), 1);
+    assert_eq!(eyes.downloads.load(Ordering::Relaxed), 2);
+    let eye_requests = eyes.requests();
+    let input = &eye_requests[0].1;
+    assert_eq!(input["messages"].as_array().unwrap().len(), 1);
+    assert!(input["tools"].is_null());
+    let note = input["messages"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(note.contains("【动画采样】4格"));
+    assert!(note.contains("格4=帧5[0.500,0.600)秒"));
+    assert!(!note.contains("最后发生了什么"));
+    for (_, request) in writer.requests() {
+        let body = request.to_string();
+        assert!(body.contains("先举手后放下"));
+        assert!(body.contains("【Image View描述所依据的帧】"));
+        assert!(body.contains("格4=帧5[0.500,0.600)秒"));
+        assert!(body.contains("零延迟帧按100毫秒"));
+        assert!(body.contains("像素没有直接交给你"));
+        assert!(!body.contains("image_url") && !body.contains("base64"));
+    }
+}
+
+#[tokio::test]
 async fn direct_pixels_keep_zero_extra_calls_off_and_one_bounded_call_on_across_reload() {
     for collect in [false, true] {
         let mock = MockQq::start().await;

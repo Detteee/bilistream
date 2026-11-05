@@ -96,9 +96,10 @@ pub async fn ensure_all_dependencies() -> Result<(), Box<dyn Error>> {
         if !exe_dir.join("yt-dlp.exe").exists() {
             total_items += 1;
         }
-        if !exe_dir.join("ffmpeg.exe").exists() {
-            total_items += 1;
-        }
+        total_items += FFMPEG_EXECUTABLES
+            .iter()
+            .filter(|name| !exe_dir.join(name).exists())
+            .count();
     }
 
     DOWNLOAD_TOTAL.store(total_items, Ordering::Relaxed);
@@ -163,14 +164,16 @@ async fn ensure_windows_dependencies() -> Result<(), Box<dyn Error>> {
         println!("yt-dlp.exe 已存在");
     }
 
-    // Check and download ffmpeg
-    let ffmpeg_path = exe_dir.join("ffmpeg.exe");
-    if !ffmpeg_path.exists() {
-        println!("下载 ffmpeg.exe（这可能需要几分钟）…");
-        download_and_extract_ffmpeg(&exe_dir).await?;
-        println!("ffmpeg.exe 下载完成");
+    if FFMPEG_EXECUTABLES
+        .iter()
+        .any(|name| !exe_dir.join(name).exists())
+    {
+        println!("补齐 FFmpeg / ffprobe（这可能需要几分钟）…");
+        let installed = download_and_extract_ffmpeg(&exe_dir).await?;
+        DOWNLOAD_PROGRESS.fetch_add(installed, Ordering::Relaxed);
+        println!("FFmpeg / ffprobe 已就绪");
     } else {
-        println!("ffmpeg.exe 已存在");
+        println!("FFmpeg / ffprobe 已存在");
     }
 
     // Check for streamlink (needs to be installed separately)
@@ -327,11 +330,13 @@ const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_YT_DLP_BYTES: u64 = 128 * 1024 * 1024;
 #[cfg(any(windows, test))]
 const MAX_FFMPEG_BYTES: u64 = 512 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const FFMPEG_EXECUTABLES: [&str; 2] = ["ffmpeg.exe", "ffprobe.exe"];
 
 async fn check_command_installed(command: &str) -> bool {
     let mut process = std::process::Command::new(command);
     crate::plugins::subprocess::configure_no_window(&mut process);
-    process.arg(if command == "ffmpeg" {
+    process.arg(if matches!(command, "ffmpeg" | "ffprobe") {
         "-version"
     } else {
         "--version"
@@ -371,7 +376,7 @@ async fn download_file_to_path(url: &str, dest: &Path) -> Result<(), Box<dyn Err
 }
 
 #[cfg(target_os = "windows")]
-async fn download_and_extract_ffmpeg(dest_dir: &Path) -> Result<(), Box<dyn Error>> {
+async fn download_and_extract_ffmpeg(dest_dir: &Path) -> Result<usize, Box<dyn Error>> {
     let download = crate::plugins::http::download_file_limited(
         dependency_client()?.get(FFMPEG_URL),
         dest_dir,
@@ -381,31 +386,68 @@ async fn download_and_extract_ffmpeg(dest_dir: &Path) -> Result<(), Box<dyn Erro
     )
     .await?;
     let dest_dir = dest_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || extract_ffmpeg(download.path(), &dest_dir)).await??;
-    Ok(())
+    Ok(tokio::task::spawn_blocking(move || extract_ffmpeg(download.path(), &dest_dir)).await??)
 }
 
 #[cfg(any(windows, test))]
-fn extract_ffmpeg(archive_path: &Path, dest_dir: &Path) -> std::io::Result<()> {
+fn extract_ffmpeg(archive_path: &Path, dest_dir: &Path) -> std::io::Result<usize> {
     extract_ffmpeg_limited(archive_path, dest_dir, MAX_FFMPEG_BYTES)
 }
 
 #[cfg(any(windows, test))]
-fn extract_ffmpeg_limited(archive_path: &Path, dest_dir: &Path, limit: u64) -> std::io::Result<()> {
+fn extract_ffmpeg_limited(
+    archive_path: &Path,
+    dest_dir: &Path,
+    limit: u64,
+) -> std::io::Result<usize> {
     use std::io::{self, Read};
-    let mut archive = zip::ZipArchive::new(std::fs::File::open(archive_path)?)?;
+    let missing = FFMPEG_EXECUTABLES.map(|name| !dest_dir.join(name).exists());
+    if !missing.iter().any(|missing| *missing) {
+        return Ok(0);
+    }
+    let mut input = std::fs::File::open(archive_path)?;
+    let (count, directory) = dependency_archive_directory(&mut input)?;
+    let mut archive = zip::ZipArchive::with_config(
+        zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(0),
+        },
+        input,
+    )?;
+    if archive.len() != count || archive.central_directory_start() != directory {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "依赖包目录或成员数量无效",
+        ));
+    }
+    let mut seen = [false; 2];
+    let mut staged = Vec::with_capacity(2);
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        if entry
-            .enclosed_name()
-            .is_none_or(|path| path.file_name().is_none_or(|name| name != "ffmpeg.exe"))
-        {
+        let Some(tool) = FFMPEG_EXECUTABLES
+            .iter()
+            .position(|name| entry.name().rsplit(['/', '\\']).next() == Some(*name))
+        else {
             continue;
-        }
-        if entry.size() > limit {
+        };
+        let valid_path = entry.enclosed_name().is_some_and(|path| {
+            path.parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "bin")
+        });
+        if seen[tool] || !valid_path || entry.name().contains('\\') || entry.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "ffmpeg.exe 超过容量上限",
+                "依赖包成员路径无效或重复",
+            ));
+        }
+        seen[tool] = true;
+        if !missing[tool] {
+            continue;
+        }
+        if entry.size() > limit || entry.size() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "依赖可执行文件大小无效",
             ));
         }
         let mut nonce = [0u8; 16];
@@ -427,18 +469,115 @@ fn extract_ffmpeg_limited(archive_path: &Path, dest_dir: &Path, limit: u64) -> s
         if written > limit || written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "ffmpeg.exe 大小无效",
+                "依赖可执行文件大小无效",
             ));
         }
         output.sync_all()?;
         drop(output);
-        std::fs::rename(&temporary.0, dest_dir.join("ffmpeg.exe"))?;
-        return Ok(());
+        staged.push((tool, temporary));
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "下载包内缺少 ffmpeg.exe",
-    ))
+    if missing
+        .iter()
+        .zip(seen)
+        .any(|(missing, seen)| *missing && !seen)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "下载包内缺少 FFmpeg / ffprobe",
+        ));
+    }
+    let mut installed = 0;
+    for (tool, temporary) in staged {
+        match publish_missing_executable(&temporary.0, &dest_dir.join(FFMPEG_EXECUTABLES[tool])) {
+            Ok(()) => installed += 1,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(installed)
+}
+
+#[cfg(any(windows, test))]
+fn dependency_archive_directory(file: &mut std::fs::File) -> std::io::Result<(usize, u64)> {
+    use std::io::{self, Read, Seek, SeekFrom};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "依赖包ZIP目录无效");
+    let length = file.metadata()?.len();
+    if !(22..=MAX_FFMPEG_BYTES).contains(&length) {
+        return Err(invalid());
+    }
+    let tail_len = length.min(22 + u64::from(u16::MAX));
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0; tail_len as usize];
+    file.read_exact(&mut tail)?;
+    let terminal = (0..=tail.len() - 22)
+        .rev()
+        .find(|at| {
+            tail[*at..].starts_with(b"PK\x05\x06")
+                && *at + 22 + usize::from(u16::from_le_bytes([tail[*at + 20], tail[*at + 21]]))
+                    == tail.len()
+        })
+        .ok_or_else(invalid)?;
+    let footer = &tail[terminal..];
+    let number16 = |at| u16::from_le_bytes([footer[at], footer[at + 1]]);
+    let number32 = |at| u32::from_le_bytes(footer[at..at + 4].try_into().unwrap());
+    let count = usize::from(number16(10));
+    let directory = u64::from(number32(16));
+    let directory_bytes = u64::from(number32(12));
+    if count == 0
+        || count > 8192
+        || number16(4) != 0
+        || number16(6) != 0
+        || number16(8) != number16(10)
+        || directory_bytes > 8 * 1024 * 1024
+        || directory + directory_bytes != length - tail_len + terminal as u64
+    {
+        return Err(invalid());
+    }
+    let end = directory + directory_bytes;
+    let mut position = directory;
+    for _ in 0..count {
+        if end.saturating_sub(position) < 46 {
+            return Err(invalid());
+        }
+        file.seek(SeekFrom::Start(position))?;
+        let mut header = [0; 46];
+        file.read_exact(&mut header)?;
+        if !header.starts_with(b"PK\x01\x02") {
+            return Err(invalid());
+        }
+        position += 46;
+        for offset in [28, 30, 32] {
+            position += u64::from(u16::from_le_bytes([header[offset], header[offset + 1]]));
+        }
+        if position > end {
+            return Err(invalid());
+        }
+    }
+    if position != end {
+        return Err(invalid());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((count, directory))
+}
+
+#[cfg(windows)]
+fn publish_missing_executable(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<_> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if unsafe { winapi::um::winbase::MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), test))]
+fn publish_missing_executable(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(source, destination)
 }
 
 #[cfg(any(windows, test))]
@@ -488,6 +627,10 @@ mod tests {
     struct ExtractionFixture(PathBuf);
     impl ExtractionFixture {
         fn new(name: &str, bytes: &[u8]) -> Self {
+            Self::entries(&[(name, bytes)])
+        }
+
+        fn entries(entries: &[(&str, &[u8])]) -> Self {
             use std::io::Write;
             let mut nonce = [0u8; 8];
             getrandom::fill(&mut nonce).unwrap();
@@ -498,14 +641,16 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             let file = std::fs::File::create(path.join("ffmpeg.zip")).unwrap();
             let mut archive = zip::ZipWriter::new(file);
-            archive
-                .start_file(
-                    name,
-                    zip::write::SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated),
-                )
-                .unwrap();
-            archive.write_all(bytes).unwrap();
+            for (name, bytes) in entries {
+                archive
+                    .start_file(
+                        *name,
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Deflated),
+                    )
+                    .unwrap();
+                archive.write_all(bytes).unwrap();
+            }
             archive.finish().unwrap();
             Self(path)
         }
@@ -518,23 +663,62 @@ mod tests {
 
     #[test]
     fn dependency_extraction_publishes_only_a_complete_nonempty_executable() {
-        let fixture =
-            ExtractionFixture::new("ffmpeg-master/bin/ffmpeg.exe", b"completed executable");
-        extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).unwrap();
+        let fixture = ExtractionFixture::entries(&[
+            ("ffmpeg-master/bin/ffmpeg.exe", b"completed executable"),
+            ("ffmpeg-master/bin/ffprobe.exe", b"completed probe"),
+        ]);
+        assert_eq!(
+            extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).unwrap(),
+            2
+        );
         assert_eq!(
             std::fs::read(fixture.0.join("ffmpeg.exe")).unwrap(),
             b"completed executable"
         );
-        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 2);
+        assert_eq!(
+            std::fs::read(fixture.0.join("ffprobe.exe")).unwrap(),
+            b"completed probe"
+        );
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn missing_probe_is_installed_without_replacing_ffmpeg() {
+        let fixture = ExtractionFixture::entries(&[
+            (
+                "release/bin/ffmpeg.exe",
+                b"replacement must not be published",
+            ),
+            ("release/bin/ffprobe.exe", b"new probe"),
+        ]);
+        std::fs::write(fixture.0.join("ffmpeg.exe"), b"in use").unwrap();
+        assert_eq!(
+            extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("ffmpeg.exe")).unwrap(),
+            b"in use"
+        );
+        assert_eq!(
+            std::fs::read(fixture.0.join("ffprobe.exe")).unwrap(),
+            b"new probe"
+        );
+        assert_eq!(
+            extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 3);
     }
 
     #[test]
     fn invalid_missing_or_oversized_executable_preserves_installed_binary() {
         for (name, bytes, limit) in [
-            ("../ffmpeg.exe", b"new".as_slice(), 100),
-            ("bin/ffprobe.exe", b"new", 100),
-            ("bin/ffmpeg.exe", b"large", 4),
-            ("bin/ffmpeg.exe", b"", 100),
+            ("../bin/ffprobe.exe", b"new".as_slice(), 100),
+            ("wrong/ffprobe.exe", b"new", 100),
+            ("bin/ffmpeg.exe", b"new", 100),
+            ("bin/ffprobe.exe", b"large", 4),
+            ("bin/ffprobe.exe", b"", 100),
         ] {
             let fixture = ExtractionFixture::new(name, bytes);
             std::fs::write(fixture.0.join("ffmpeg.exe"), b"existing").unwrap();
@@ -551,6 +735,93 @@ mod tests {
                 "no incomplete executable remains"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_or_missing_member_cannot_publish_half_an_installation() {
+        for entries in [
+            vec![("bin/ffmpeg.exe", b"valid".as_slice())],
+            vec![
+                ("a/bin/ffmpeg.exe", b"first".as_slice()),
+                ("b/bin/ffmpeg.exe", b"second".as_slice()),
+                ("a/bin/ffprobe.exe", b"probe".as_slice()),
+            ],
+            vec![
+                ("bin/ffmpeg.exe", b"valid".as_slice()),
+                ("bin/ffprobe.exe", b"".as_slice()),
+            ],
+        ] {
+            let fixture = ExtractionFixture::entries(&entries);
+            assert!(extract_ffmpeg(&fixture.0.join("ffmpeg.zip"), &fixture.0).is_err());
+            assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn identical_zip_names_are_rejected_before_publication() {
+        let fixture = ExtractionFixture::entries(&[
+            ("bin/ffmpeg.exe", b"ffmpeg"),
+            ("bin/ffprobe.exe", b"first probe"),
+            ("bin/ffprobe.exf", b"second probe"),
+        ]);
+        let archive = fixture.0.join("ffmpeg.zip");
+        let bytes = std::fs::read(&archive).unwrap();
+        let old = b"bin/ffprobe.exf";
+        let mut replaced = bytes.clone();
+        for position in bytes
+            .windows(old.len())
+            .enumerate()
+            .filter_map(|(position, bytes)| (bytes == old).then_some(position))
+        {
+            replaced[position + old.len() - 1] = b'e';
+        }
+        std::fs::write(&archive, replaced).unwrap();
+        assert_eq!(
+            zip::ZipArchive::new(std::fs::File::open(&archive).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(extract_ffmpeg(&archive, &fixture.0).is_err());
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn excessive_zip_directory_count_is_rejected_without_index_allocation() {
+        let fixture = ExtractionFixture::entries(&[
+            ("bin/ffmpeg.exe", b"ffmpeg"),
+            ("bin/ffprobe.exe", b"probe"),
+        ]);
+        let archive = fixture.0.join("ffmpeg.zip");
+        let mut bytes = std::fs::read(&archive).unwrap();
+        let end = bytes.len() - 22;
+        for invalid_count in [8193u16, 1] {
+            for offset in [8, 10] {
+                bytes[end + offset..end + offset + 2].copy_from_slice(&invalid_count.to_le_bytes());
+            }
+            std::fs::write(&archive, &bytes).unwrap();
+            assert!(
+                dependency_archive_directory(&mut std::fs::File::open(&archive).unwrap()).is_err()
+            );
+        }
+        assert_eq!(std::fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publication_never_replaces_an_existing_destination() {
+        let fixture = ExtractionFixture::new("bin/ffprobe.exe", b"archive");
+        let source = fixture.0.join("staged.exe");
+        let destination = fixture.0.join("ffprobe.exe");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&destination, b"existing").unwrap();
+        assert_eq!(
+            publish_missing_executable(&source, &destination)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
     }
 
     #[test]

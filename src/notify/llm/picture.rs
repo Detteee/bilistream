@@ -11,7 +11,6 @@
 //! `spawn_blocking`. Nothing touches the network, the store, or the clock.
 
 use std::io::Cursor;
-use std::time::Duration;
 
 use base64::Engine as _;
 use image::codecs::gif::GifDecoder;
@@ -23,7 +22,7 @@ use image::{
     Rgba, RgbaImage,
 };
 
-use super::{Image, Picture};
+use super::{AnimationEnd, AnimationInfo, AnimationSample, Image, Picture, ANIMATION_SAMPLES};
 #[cfg(test)]
 use crate::notify::media::MAX_PIXEL_SIDE;
 use crate::notify::media::{limits, MAX_PIXELS};
@@ -42,11 +41,9 @@ const FALLBACK_QUALITY: u8 = 75;
 /// Contact-sheet geometry: four frames in a 2×2 grid, white gutters.
 const THUMB: u32 = 256;
 const GAP: u32 = 4;
-const PICKS: usize = 4;
-/// Frames kept while sampling. Reaching this halves the set and doubles the
-/// stride, so a two-thousand-frame animation still costs the same 24 thumbnails.
-const KEEP: usize = 24;
 const MAX_FRAMES: usize = 2_000;
+const WORK_PIXELS: u64 = 128_000_000;
+const ZERO_DELAY_NS: u64 = 100_000_000;
 
 /// The four formats QQ can hand us and a vision model accepts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,10 +71,6 @@ impl Format {
             Format::Gif => ImageFormat::Gif,
             Format::Webp => ImageFormat::WebP,
         }
-    }
-
-    fn animated(self) -> bool {
-        matches!(self, Format::Gif | Format::Webp)
     }
 }
 
@@ -110,12 +103,13 @@ pub fn prepare(bytes: &[u8]) -> Option<Image> {
     if too_large(width, height) {
         return None;
     }
-    if format.animated() {
-        if let Some(picture) = motion(bytes, format) {
-            return Some(picture);
+    match format {
+        Format::Gif => motion(bytes, format, width, height),
+        Format::Webp if WebPDecoder::new(Cursor::new(bytes)).ok()?.has_animation() => {
+            motion(bytes, format, width, height)
         }
+        _ => still(bytes, format, width, height),
     }
-    still(bytes, format, width, height)
 }
 
 fn too_large(width: u32, height: u32) -> bool {
@@ -133,7 +127,7 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
         return Some(Image {
             media_type: format.media_type(),
             base64: encode(bytes),
-            picture: kind(format),
+            picture: Picture::Still,
         });
     }
     let decoded = decode(bytes, format)?;
@@ -145,7 +139,7 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
             return Some(Image {
                 media_type: "image/png",
                 base64: encode(&png),
-                picture: kind(format),
+                picture: Picture::Still,
             });
         }
     }
@@ -153,7 +147,7 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
         return Some(Image {
             media_type: "image/jpeg",
             base64: encode(&jpeg),
-            picture: kind(format),
+            picture: Picture::Still,
         });
     }
     let smaller = fit(fitted, FALLBACK_SIDE);
@@ -161,22 +155,18 @@ fn still(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image>
     Some(Image {
         media_type: "image/jpeg",
         base64: encode(&jpeg),
-        picture: kind(format),
+        picture: Picture::Still,
     })
 }
 
-/// Gif and webp are sticker formats; png and jpeg are what cameras and
-/// screenshots produce.
-fn kind(format: Format) -> Picture {
-    match format {
-        Format::Gif | Format::Webp => Picture::Sticker,
-        _ => Picture::Still,
+/// An animation: up to [`ANIMATION_SAMPLES`] frames on their own timeline, tiled.
+fn motion(bytes: &[u8], format: Format, width: u32, height: u32) -> Option<Image> {
+    let timeline = scan(frames(bytes, format)?, frame_limit(width, height));
+    if timeline.frames.len() == 1 && timeline.end == AnimationEnd::Complete {
+        return still(bytes, format, width, height);
     }
-}
-
-/// An animation: up to [`PICKS`] frames on their own timeline, tiled.
-fn motion(bytes: &[u8], format: Format) -> Option<Image> {
-    let picks = sample(bytes, format)?;
+    let info = timeline.select()?;
+    let picks = collect_selected(frames(bytes, format)?, &info)?;
     let picture = DynamicImage::ImageRgb8(sheet(&picks)?);
     // The sheet is already small; the second attempt only matters for a very
     // detailed animation, where four 256 px frames still carry a lot of edges.
@@ -185,102 +175,129 @@ fn motion(bytes: &[u8], format: Format) -> Option<Image> {
     Some(Image {
         media_type: "image/jpeg",
         base64: encode(&jpeg),
-        picture: Picture::Sticker,
+        picture: Picture::Animation(info),
     })
 }
 
-/// Sample up to [`PICKS`] frames by *time*, not by frame index: a GIF may hold
-/// one frame for two seconds and then thirty frames in a third of a second.
-fn sample(bytes: &[u8], format: Format) -> Option<Vec<RgbaImage>> {
-    let mut kept: Vec<(Duration, RgbaImage)> = Vec::new();
-    let mut stride = 1usize;
-    let mut clock = Duration::ZERO;
-    let mut index = 0usize;
-    each_frame(bytes, format, |pixels, delay| {
-        clock = clock.saturating_add(delay);
-        if index.is_multiple_of(stride) {
-            kept.push((clock, thumbnail(pixels)));
-            if kept.len() > KEEP {
-                let thinned: Vec<(Duration, RgbaImage)> =
-                    std::mem::take(&mut kept).into_iter().step_by(2).collect();
-                kept = thinned;
-                stride *= 2;
-            }
-        }
-        index += 1;
-    })?;
-    if kept.len() < 2 {
-        return None;
-    }
-    Some(pick(kept))
+fn frame_limit(width: u32, height: u32) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
+    (WORK_PIXELS / pixels.max(1)).min(MAX_FRAMES as u64) as usize
 }
 
-/// Walk the animation once, handing each composited frame to `step`.
-fn each_frame(
-    bytes: &[u8],
-    format: Format,
-    mut step: impl FnMut(RgbaImage, Duration),
-) -> Option<()> {
+fn frames(bytes: &[u8], format: Format) -> Option<image::Frames<'_>> {
     match format {
         Format::Gif => {
             let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
             decoder.set_limits(limits()).ok()?;
-            for frame in decoder.into_frames().take(MAX_FRAMES) {
-                let Ok(frame) = frame else { break };
-                let pause = delay(frame.delay());
-                step(frame.into_buffer(), pause);
-            }
+            Some(decoder.into_frames())
         }
         Format::Webp => {
             let mut decoder = WebPDecoder::new(Cursor::new(bytes)).ok()?;
-            if !decoder.has_animation() {
-                return None;
-            }
             decoder.set_limits(limits()).ok()?;
-            for frame in decoder.into_frames().take(MAX_FRAMES) {
-                let Ok(frame) = frame else { break };
-                let pause = delay(frame.delay());
-                step(frame.into_buffer(), pause);
-            }
+            decoder
+                .set_background_color(Rgba([255, 255, 255, 255]))
+                .ok()?;
+            Some(decoder.into_frames())
         }
-        Format::Png | Format::Jpeg => return None,
+        Format::Png | Format::Jpeg => None,
     }
-    Some(())
 }
 
-/// Frame delays are rational milliseconds; a zero denominator is a broken
-/// file, not a stopwatch.
-fn delay(delay: image::Delay) -> Duration {
+fn delay_ns(delay: image::Delay) -> (u64, bool) {
     let (numerator, denominator) = delay.numer_denom_ms();
-    Duration::from_millis(u64::from(numerator) / u64::from(denominator.max(1)))
+    if numerator == 0 {
+        (ZERO_DELAY_NS, true)
+    } else {
+        (
+            (u64::from(numerator) * 1_000_000 / u64::from(denominator.max(1))).max(1),
+            false,
+        )
+    }
 }
 
-/// `PICKS` evenly spaced frames across the animation's own duration.
-fn pick(kept: Vec<(Duration, RgbaImage)>) -> Vec<RgbaImage> {
-    let total = kept.last().map(|(at, _)| *at).unwrap_or_default();
-    let mut chosen: Vec<usize> = Vec::with_capacity(PICKS);
-    for slot in 0..PICKS {
-        let target = total.mul_f64(slot as f64 / (PICKS - 1) as f64);
-        let nearest = kept
-            .iter()
-            .enumerate()
-            .map(|(index, (at, _))| (index, gap(*at, target)))
-            .min_by_key(|(_, gap)| *gap)
-            .map(|(index, _)| index);
-        if let Some(index) = nearest {
-            if chosen.last() != Some(&index) {
-                chosen.push(index);
+struct Timeline {
+    frames: Vec<AnimationSample>,
+    end: AnimationEnd,
+    zero_delay_normalized: bool,
+}
+
+impl Timeline {
+    fn select(&self) -> Option<AnimationInfo> {
+        let total = self.frames.last()?.end_ns;
+        let at = |target| self.frames.partition_point(|frame| frame.end_ns <= target);
+        let chosen = [
+            0,
+            at(total / 3),
+            at((u128::from(total) * 2 / 3) as u64),
+            self.frames.len() - 1,
+        ];
+        let mut info = AnimationInfo {
+            samples: [AnimationSample::default(); ANIMATION_SAMPLES],
+            sample_count: 0,
+            scanned_frames: self.frames.len() as u32,
+            observed_ns: total,
+            end: self.end,
+            zero_delay_normalized: self.zero_delay_normalized,
+        };
+        for index in chosen {
+            let count = usize::from(info.sample_count);
+            if count == 0 || info.samples[count - 1].index != index as u32 {
+                info.samples[count] = self.frames[index];
+                info.sample_count += 1;
             }
         }
+        Some(info)
     }
-    chosen
-        .into_iter()
-        .map(|index| kept[index].1.clone())
-        .collect()
 }
 
-fn gap(left: Duration, right: Duration) -> Duration {
-    left.abs_diff(right)
+fn scan(
+    mut frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    limit: usize,
+) -> Timeline {
+    let mut timeline = Timeline {
+        frames: Vec::with_capacity(limit),
+        end: AnimationEnd::WorkLimit,
+        zero_delay_normalized: false,
+    };
+    let mut clock = 0u64;
+    for index in 0..limit {
+        let frame = match frames.next() {
+            Some(Ok(frame)) => frame,
+            Some(Err(_)) => {
+                timeline.end = AnimationEnd::DecodeError;
+                break;
+            }
+            None => {
+                timeline.end = AnimationEnd::Complete;
+                break;
+            }
+        };
+        let (delay, normalized) = delay_ns(frame.delay());
+        let end_ns = clock.saturating_add(delay);
+        timeline.frames.push(AnimationSample {
+            index: index as u32,
+            start_ns: clock,
+            end_ns,
+        });
+        clock = end_ns;
+        timeline.zero_delay_normalized |= normalized;
+    }
+    timeline
+}
+
+fn collect_selected(
+    frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    info: &AnimationInfo,
+) -> Option<Vec<RgbaImage>> {
+    let count = usize::from(info.sample_count);
+    let mut picks = Vec::with_capacity(count);
+    for (index, frame) in frames.take(info.scanned_frames as usize).enumerate() {
+        let frame = frame.ok()?;
+        if picks.len() < count && index as u32 == info.samples[picks.len()].index {
+            picks.push(thumbnail(frame.into_buffer()));
+        }
+    }
+    (picks.len() == count).then_some(picks)
 }
 
 fn thumbnail(pixels: RgbaImage) -> RgbaImage {
@@ -374,162 +391,4 @@ fn encode(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use image::codecs::gif::GifEncoder;
-    use image::{Delay as FrameDelay, Frame, Rgb, RgbImage};
-
-    fn rgb(width: u32, height: u32, colour: [u8; 3]) -> DynamicImage {
-        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb(colour)))
-    }
-
-    fn png(image: &DynamicImage) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        image.write_to(&mut out, ImageFormat::Png).expect("encode");
-        out.into_inner()
-    }
-
-    fn gif(frames: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        {
-            let mut encoder = GifEncoder::new(&mut out);
-            for index in 0..frames {
-                let shade = u8::try_from(index * 40 % 255).expect("shade");
-                let image =
-                    image::RgbaImage::from_pixel(64, 48, image::Rgba([shade, 80, 160, 255]));
-                encoder
-                    .encode_frame(Frame::from_parts(
-                        image,
-                        0,
-                        0,
-                        FrameDelay::from_saturating_duration(Duration::from_millis(100)),
-                    ))
-                    .expect("frame");
-            }
-        }
-        out
-    }
-
-    fn decoded(image: &Image) -> DynamicImage {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&image.base64)
-            .expect("base64");
-        image::load_from_memory(&bytes).expect("decode")
-    }
-
-    #[test]
-    fn a_small_picture_is_passed_through_untouched() {
-        let bytes = png(&rgb(8, 8, [10, 20, 30]));
-        let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.media_type, "image/png");
-        assert_eq!(image.picture, Picture::Still);
-        assert_eq!(image.base64, encode(&bytes));
-    }
-
-    #[test]
-    fn a_big_screenshot_stays_lossless_and_is_fitted() {
-        let bytes = png(&rgb(3000, 2000, [200, 100, 50]));
-        let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.media_type, "image/png");
-        assert_eq!(image.picture, Picture::Still);
-        let picture = decoded(&image);
-        assert_eq!(picture.width(), MAX_SIDE);
-        assert_eq!(picture.height(), 1365);
-    }
-
-    #[test]
-    fn a_big_jpeg_photo_is_fitted_and_re_encoded() {
-        let bytes = jpeg(&rgb(3000, 2000, [200, 100, 50]), 80).expect("jpeg");
-        let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.media_type, "image/jpeg");
-        assert_eq!(image.picture, Picture::Still);
-        let picture = decoded(&image);
-        assert_eq!(picture.width(), MAX_SIDE);
-        assert_eq!(picture.height(), 1365);
-    }
-
-    #[test]
-    fn an_animation_becomes_one_contact_sheet() {
-        let bytes = gif(6);
-        let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.media_type, "image/jpeg");
-        assert_eq!(image.picture, Picture::Sticker);
-        let picture = decoded(&image);
-        assert_eq!(picture.width(), 2 * THUMB + 3 * GAP);
-        assert_eq!(picture.height(), 2 * THUMB + 3 * GAP);
-    }
-
-    #[test]
-    fn a_one_frame_gif_is_still_a_sticker() {
-        // The platform never says "sticker", but gif does: a single-frame gif
-        // is still something saved from a sticker gallery, and the model should
-        // answer the mood rather than describe the frame.
-        let bytes = gif(1);
-        let image = prepare(&bytes).expect("prepared");
-        assert_eq!(image.picture, Picture::Sticker);
-    }
-
-    #[test]
-    fn a_non_image_and_a_truncated_png_are_refused() {
-        assert!(prepare(b"<html>not an image</html>").is_none());
-        assert!(prepare(b"").is_none());
-        let bytes = png(&rgb(8, 8, [1, 2, 3]));
-        assert!(prepare(&bytes[..bytes.len() / 2]).is_none());
-    }
-
-    #[test]
-    fn an_absurd_pixel_count_is_refused_before_decoding() {
-        // Signature + IHDR claiming 40000×40000: the header alone must be enough
-        // to refuse, because decoding it would want six gigabytes.
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = Vec::new();
-        chunk.extend_from_slice(&13u32.to_be_bytes());
-        chunk.extend_from_slice(b"IHDR");
-        chunk.extend_from_slice(&40_000u32.to_be_bytes());
-        chunk.extend_from_slice(&40_000u32.to_be_bytes());
-        chunk.extend_from_slice(&[8, 6, 0, 0, 0]);
-        let crc = crc32(&chunk[4..]);
-        chunk.extend_from_slice(&crc.to_be_bytes());
-        bytes.extend_from_slice(&chunk);
-        assert!(prepare(&bytes).is_none());
-    }
-
-    #[test]
-    fn a_picture_inside_the_side_limit_is_still_refused_by_area() {
-        // 16000×16000 passes the 16 384 px side limit and would decode to a
-        // gigabyte; the area guard is what stops it.
-        assert!(too_large(MAX_PIXEL_SIDE, MAX_PIXEL_SIDE));
-        assert!(too_large(16_000, 16_000));
-        assert!(too_large(8_000, 5_000));
-        assert!(!too_large(8_000, 4_000));
-        assert!(!too_large(4_000, 3_000));
-        assert!(prepare(&png_with_size(16_000, 16_000)).is_none());
-    }
-
-    /// PNG signature plus an IHDR claiming `width`×`height`, nothing else.
-    fn png_with_size(width: u32, height: u32) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut chunk = Vec::new();
-        chunk.extend_from_slice(&13u32.to_be_bytes());
-        chunk.extend_from_slice(b"IHDR");
-        chunk.extend_from_slice(&width.to_be_bytes());
-        chunk.extend_from_slice(&height.to_be_bytes());
-        chunk.extend_from_slice(&[8, 6, 0, 0, 0]);
-        let crc = crc32(&chunk[4..]);
-        chunk.extend_from_slice(&crc.to_be_bytes());
-        bytes.extend_from_slice(&chunk);
-        bytes
-    }
-
-    fn crc32(bytes: &[u8]) -> u32 {
-        let mut crc = 0xFFFF_FFFFu32;
-        for byte in bytes {
-            crc ^= u32::from(*byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        !crc
-    }
-}
+mod tests;

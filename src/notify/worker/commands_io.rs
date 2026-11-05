@@ -245,6 +245,7 @@ impl Worker {
                 openid,
                 msg_id,
                 content,
+                rich,
                 attachment,
                 at,
             } => match self.binder.on_message(&openid, &content, at) {
@@ -287,6 +288,7 @@ impl Worker {
                                     &msg_id,
                                     &heard,
                                     attachment.as_ref(),
+                                    rich.as_ref(),
                                     now,
                                 );
                             }
@@ -312,6 +314,7 @@ impl Worker {
                 msg_id,
                 author,
                 content,
+                rich,
                 attachment,
                 quote,
                 at,
@@ -326,6 +329,7 @@ impl Worker {
                     attachment.as_ref(),
                     quote.as_ref(),
                     author.as_deref(),
+                    rich.as_ref(),
                     at,
                 );
             }
@@ -334,6 +338,7 @@ impl Worker {
                 msg_id,
                 author,
                 content,
+                rich,
                 author_bot,
                 quote,
                 attachment,
@@ -350,6 +355,7 @@ impl Worker {
                     attachment.as_ref(),
                     mentions_bot,
                     author.as_deref(),
+                    rich.as_ref(),
                     at,
                 );
             }
@@ -358,6 +364,7 @@ impl Worker {
                 msg_id,
                 author,
                 content,
+                rich,
                 attachment,
                 image,
                 brief,
@@ -374,6 +381,7 @@ impl Worker {
                         openid: &openid,
                         msg_id: &msg_id,
                         content: &content,
+                        rich: rich.as_ref(),
                         attachment: attachment.as_ref(),
                         image,
                         author: author.as_deref(),

@@ -280,6 +280,7 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         sources: &sources,
         transcript: &transcript,
         quote: None,
+        rich: None,
         brief: None,
         sticker_hints: &sticker_hints,
         search: None,
@@ -320,10 +321,25 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         assert!(!messages.contains("不发图片或表情包标记"), "{messages}");
         assert!(captured[0]["tools"].is_null());
     }
+    let video_question = "总结这个视频 https://www.bilibili.com/video/BV1bK411W797";
+    let request = llm::generation::Request {
+        user_text: video_question,
+        ..request
+    };
+    assert!(llm::generation::run(&request, || true).await.is_ok());
+    {
+        let captured = seen.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[1]["messages"].as_array().unwrap().last().unwrap()["content"],
+            video_question,
+            "the Bili text adapter must not select or prepare QQ video evidence"
+        );
+    }
     assert!(llm::generation::run(&request, || false).await.is_err());
     assert_eq!(
         seen.lock().unwrap().len(),
-        1,
+        2,
         "retired generation cannot start a request"
     );
     server.abort();

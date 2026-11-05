@@ -35,6 +35,7 @@ pub(crate) mod room;
 pub(crate) mod search;
 pub(crate) mod streams;
 pub(crate) mod tools;
+pub(crate) mod video;
 pub(crate) mod visual;
 
 use std::sync::{Arc, Mutex};
@@ -583,6 +584,8 @@ pub(crate) struct Job {
     /// Shared with the worker so a refusal teaches the gate to slow down.
     pub(crate) gate: Arc<Mutex<outbound::Gate>>,
     pub(crate) user_text: String,
+    /// Current-turn QQ material. Never put the tree in conversation history.
+    pub(crate) rich: Option<Arc<crate::notify::qq::rich_message::RichContent>>,
     /// Why the bot is answering. Only shapes the prompt: whether to answer at
     /// all was already decided.
     pub(crate) trigger: Trigger,
@@ -750,6 +753,7 @@ fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, 
 /// their own contribution and nothing else. Only the relay call itself is
 /// allowed to end the attempt without a send.
 pub(crate) async fn run(job: Job) -> Option<String> {
+    let job = Arc::new(job);
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
     let scope = job.lease.scope();
@@ -759,7 +763,11 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     // One clock covers optional image preparation, context and all model/tool
     // hops. Keep QQ sending outside it: the worker already reserved its cap.
     let generation_started = tokio::time::Instant::now();
-    let generated = generation::run(&generation::Request::from(&job), || job.is_current()).await;
+    let current_job = Arc::clone(&job);
+    let generated = generation::run(&generation::Request::from(job.as_ref()), move || {
+        current_job.is_current()
+    })
+    .await;
     // Includes model failures: a retired binding must not receive FAILED_LINE.
     if !job.is_current() {
         return None;
@@ -1242,9 +1250,6 @@ impl std::fmt::Debug for Role {
     }
 }
 
-/// One attachment, already reduced to what goes on the wire. `media_type` is
-/// sniffed from the bytes rather than trusted from a response header, and the
-/// base64 is computed once so a retry does not encode it again.
 /// What the model is told about the picture riding on this turn.
 ///
 /// The pixels never reach the prompt layer: this only decides which line it
@@ -1253,13 +1258,48 @@ impl std::fmt::Debug for Role {
 pub enum Picture {
     /// One still image, exactly as it was sent (or merely downscaled).
     Still,
-    /// A sticker: a gif or webp. Those two formats are what people save from
-    /// sticker galleries; a phone camera never produces them. The platform
-    /// carries no "this is a sticker" flag, so the format is the only signal
-    /// there is — and it is a good one.
-    Sticker,
+    Animation(AnimationInfo),
+    Video(VideoCoverage),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VideoCoverage {
+    pub duration_ms: u64,
+    pub interval_ms: (u64, u64),
+    pub samples_ms: [u64; 6],
+    pub sample_count: u8,
+    pub partial: bool,
+}
+
+pub const ANIMATION_SAMPLES: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct AnimationSample {
+    pub index: u32,
+    pub start_ns: u64,
+    pub end_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnimationEnd {
+    Complete,
+    WorkLimit,
+    DecodeError,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AnimationInfo {
+    pub samples: [AnimationSample; ANIMATION_SAMPLES],
+    pub sample_count: u8,
+    pub scanned_frames: u32,
+    pub observed_ns: u64,
+    pub end: AnimationEnd,
+    pub zero_delay_normalized: bool,
+}
+
+/// One attachment, already reduced to what goes on the wire. `media_type` is
+/// sniffed from the bytes rather than trusted from a response header, and the
+/// base64 is computed once so a retry does not encode it again.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
     pub media_type: &'static str,

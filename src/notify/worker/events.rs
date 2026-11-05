@@ -3,6 +3,7 @@
 
 use super::*;
 use super::pipeline::{Purpose, Sampling};
+use crate::notify::qq::rich_message::RichContent;
 
 /// Whether a line is a sticker for the transcript: an emoji-only message, or
 /// a sticker attachment carrying no words. This only feeds the book's streak;
@@ -64,6 +65,7 @@ pub(super) struct Asked<'a> {
     pub(super) openid: &'a str,
     pub(super) msg_id: &'a str,
     pub(super) content: &'a str,
+    pub(super) rich: Option<&'a Arc<RichContent>>,
     pub(super) attachment: Option<&'a gateway::Attachment>,
     pub(super) image: Option<super::super::llm::visual::Source>,
     pub(super) author: Option<&'a str>,
@@ -149,6 +151,7 @@ pub(super) struct InflightDrain {
     pub(super) msg_id: String,
     pub(super) author: Option<String>,
     pub(super) content: String,
+    pub(super) rich: Option<Arc<RichContent>>,
     pub(super) attachment: Option<gateway::Attachment>,
     pub(super) image: Option<super::super::llm::visual::Source>,
     pub(super) signal: participation::Signal,
@@ -185,6 +188,7 @@ fn take_inflight_drain(
                 msg_id: slot.msg_id,
                 author: slot.author,
                 content: slot.text,
+                rich: slot.rich,
                 attachment,
                 image: slot.image,
                 signal: slot.signal,
@@ -275,13 +279,14 @@ impl Worker {
         attachment: Option<&gateway::Attachment>,
         quote: Option<&gateway::Quote>,
         author: Option<&str>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
         let content = super::super::format::plain_text(content);
-        self.observe_group_image(openid, msg_id, &content, attachment, quote, now);
+        self.observe_group_image(openid, msg_id, &content, attachment, quote, rich, now);
         // Observe before any gate: the transcript is the judge's whole input,
         // and an `@` is the strongest reason the group is paying attention.
         let line = super::super::llm::room::LogLine::member(
@@ -292,7 +297,8 @@ impl Worker {
             is_sticker(&content, attachment),
             msg_id,
         )
-        .quoting(self.quoted(openid, quote));
+        .quoting(self.quoted(openid, quote))
+        .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
             .participation
             .lock()
@@ -310,7 +316,7 @@ impl Worker {
             &self.cfg.llm.aliases,
         ) {
             super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
-            _ => self.answer_group_chat(openid, msg_id, &content, attachment, author, now),
+            _ => self.answer_group_chat(openid, msg_id, &content, attachment, author, rich, now),
         }
     }
 
@@ -362,6 +368,7 @@ impl Worker {
         author: Option<&str>,
         attachment: Option<&gateway::Attachment>,
         image: Option<super::super::llm::visual::Source>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         let (ctype, url) = match attachment {
@@ -373,7 +380,7 @@ impl Worker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .capture_followup(
-                openid, now, msg_id, content, signal, author, ctype, url, image,
+                openid, now, msg_id, content, signal, author, ctype, url, image, rich,
             );
         let reason = if supersede {
             super::pipeline::Reason::InflightSupersede
@@ -408,6 +415,7 @@ impl Worker {
             drain.image,
             drain.author.as_deref(),
             drain.signal,
+            drain.rich.as_ref(),
             drain.at,
         );
     }
@@ -432,6 +440,7 @@ impl Worker {
         image: Option<super::super::llm::visual::Source>,
         author: Option<&str>,
         signal: participation::Signal,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         if !self.cfg.enabled || !self.gateway_owner {
@@ -468,6 +477,7 @@ impl Worker {
                     openid,
                     msg_id,
                     content,
+                    rich,
                     attachment,
                     image,
                     author,
@@ -601,6 +611,7 @@ impl Worker {
                     post_bot_armed_at,
                     true,
                     Some("inflight_drain"),
+                    rich,
                 );
             }
             participation::Plan::Answer(answer) => {
@@ -617,6 +628,7 @@ impl Worker {
                         openid,
                         msg_id,
                         content,
+                        rich,
                         attachment,
                         image,
                         author,
@@ -802,10 +814,16 @@ impl Worker {
         content: &str,
         attachment: Option<&gateway::Attachment>,
         quote: Option<&gateway::Quote>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
         if self.cfg.llm.enabled && self.roster.assistant_target(group).is_some() {
+            // A newly shared record/card/media source is not a follow-up to
+            // an unrelated previous image. An unavailable quote already has
+            // exactly the desired behavior: no guessed image association.
+            let unavailable = gateway::Quote::default();
+            let quote = quote.or_else(|| rich.map(|_| &unavailable));
             book.observe_image(group, msg_id, content, attachment, quote, now);
         } else {
             book.retain_images(|candidate| candidate != group);
@@ -892,6 +910,7 @@ impl Worker {
         content: &str,
         attachment: Option<&gateway::Attachment>,
         author: Option<&str>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         // D8: @ during J/R-flight does not cancel the flight — coalesce, drain Answer.
@@ -904,6 +923,7 @@ impl Worker {
                 author,
                 attachment,
                 None,
+                rich,
                 now,
             );
             return;
@@ -913,6 +933,7 @@ impl Worker {
                 openid,
                 msg_id,
                 content,
+                rich,
                 attachment,
                 image: None,
                 author,
@@ -1015,7 +1036,10 @@ impl Worker {
         let Some(attachment) = attachment else {
             return;
         };
-        if !attachment.is_image() && !attachment.is_voice() {
+        if !attachment.is_image()
+            && !attachment.is_voice()
+            && !attachment.content_type.starts_with("video/")
+        {
             tracing::info!(
                 "QQ 消息带的附件类型没认出来：{}（这条不会送给模型）",
                 attachment.content_type
@@ -1045,6 +1069,7 @@ impl Worker {
         msg_id: &str,
         content: &str,
         attachment: Option<&gateway::Attachment>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         Self::note_attachment(attachment);
@@ -1122,6 +1147,7 @@ impl Worker {
             reply,
             gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
+            rich: rich.cloned(),
             // Private chat is someone talking to the bot directly: as
             // addressed as an `@`, so it keeps the full-length budget.
             trigger: super::super::llm::Trigger::Mention,
@@ -1168,6 +1194,7 @@ impl Worker {
         attachment: Option<&gateway::Attachment>,
         mentions_bot: bool,
         author: Option<&str>,
+        rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
         if author_bot {
@@ -1177,7 +1204,8 @@ impl Worker {
                 now,
                 super::super::format::plain_text(content),
                 msg_id,
-            );
+            )
+            .with_rich(rich.map(|rich| rich.summary(200)));
             self.participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1193,7 +1221,7 @@ impl Worker {
         let addressed =
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
-        self.observe_group_image(openid, msg_id, &content, attachment, quote, now);
+        self.observe_group_image(openid, msg_id, &content, attachment, quote, rich, now);
         let sticker = is_sticker(&content, attachment);
         let quoted = self.quoted(openid, quote);
         if addressed {
@@ -1207,7 +1235,8 @@ impl Worker {
                 sticker,
                 msg_id,
             )
-            .quoting(quoted);
+            .quoting(quoted)
+            .with_rich(rich.map(|rich| rich.summary(200)));
             let entry = self
                 .participation
                 .lock()
@@ -1223,7 +1252,7 @@ impl Worker {
             };
             match super::super::routing::group(&heard, heard_at, &self.cfg.llm.aliases) {
                 super::super::routing::Group::Query => self.answer_group_query(openid, msg_id, now),
-                _ => self.answer_group_chat(openid, msg_id, &heard, attachment, author, now),
+                _ => self.answer_group_chat(openid, msg_id, &heard, attachment, author, rich, now),
             }
             return;
         }
@@ -1240,7 +1269,8 @@ impl Worker {
                 sticker,
                 msg_id,
             )
-            .quoting(quoted);
+            .quoting(quoted)
+            .with_rich(rich.map(|rich| rich.summary(200)));
             self.participation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1310,7 +1340,8 @@ impl Worker {
             sticker,
             msg_id,
         )
-        .quoting(quoted);
+        .quoting(quoted)
+        .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
             .participation
             .lock()
@@ -1353,7 +1384,7 @@ impl Worker {
         ) && self.conversation_inflight(openid)
         {
             self.coalesce_inbound(
-                openid, msg_id, &content, signal, author, attachment, None, now,
+                openid, msg_id, &content, signal, author, attachment, None, rich, now,
             );
             return;
         }
@@ -1441,6 +1472,7 @@ impl Worker {
                     post_bot_armed_at,
                     followup_arm,
                     followup_arm.then_some("force_jev"),
+                    rich,
                 );
             }
             participation::Plan::Answer(answer) => {
@@ -1456,6 +1488,7 @@ impl Worker {
                         openid,
                         msg_id,
                         content: &content,
+                        rich,
                         attachment,
                         image: None,
                         author,
@@ -1667,6 +1700,7 @@ impl Worker {
         post_bot_armed_at: Option<u64>,
         followup_arm: bool,
         trigger_reason: Option<&'static str>,
+        rich: Option<&Arc<RichContent>>,
     ) {
         let post_bot = post_bot_armed_at.is_some();
         let ttl = self.cfg.llm.post_bot_judge_secs();
@@ -1852,6 +1886,7 @@ impl Worker {
             sampled_p: snapshot.sampled_p,
             hints: snapshot.hints,
             line: candidate.clone(),
+            rich: rich.cloned(),
             followup_arm,
             trigger_reason,
         };
@@ -1861,6 +1896,7 @@ impl Worker {
         let msg_id = msg_id.to_string();
         let author = author.map(str::to_string);
         let attachment = attachment.cloned();
+        let rich = rich.cloned();
         let ttl = self.cfg.llm.post_bot_judge_secs();
         tokio::spawn(async move {
             let finish = |book: &mut participation::ParticipationBook,
@@ -1927,6 +1963,7 @@ impl Worker {
                             msg_id: msg_id.clone(),
                             author,
                             content: candidate,
+                            rich,
                             attachment,
                             image,
                             brief,
@@ -2094,6 +2131,7 @@ impl Worker {
             openid,
             msg_id,
             content,
+            rich,
             attachment,
             image,
             author,
@@ -2201,7 +2239,7 @@ impl Worker {
                 _ => participation::Signal::Skip,
             };
             self.coalesce_inbound(
-                openid, msg_id, content, signal, author, attachment, image, now,
+                openid, msg_id, content, signal, author, attachment, image, rich, now,
             );
             return;
         };
@@ -2263,6 +2301,7 @@ impl Worker {
             reply,
             gate: Arc::clone(&self.gate),
             user_text: content.to_string(),
+            rich: rich.cloned(),
             trigger,
             purpose,
             speaker: author.map(str::to_string),

@@ -12,7 +12,9 @@
 //! before the message being answered, where it is still the freshest context
 //! but cannot invalidate the prefix.
 
-use super::{retain_ends, room, Message, Picture};
+use std::fmt::Write as _;
+
+use super::{retain_ends, room, AnimationEnd, Message, Picture};
 use crate::notify::format::{clip, delink, emoji_only};
 
 /// The shipped card, compiled in so a fresh install needs no file on disk.
@@ -145,6 +147,68 @@ pub(crate) fn card_or_default(card: &str) -> &str {
 }
 
 impl Picture {
+    pub(crate) fn note(self) -> Option<String> {
+        if let Picture::Video(info) = self {
+            let mut text = format!(
+                "【视频采样】源时长{:.3}秒，本轮区间{:.3}–{:.3}秒，{}格，从左到右、从上到下阅读，空白格不是帧。目标取帧时刻（非精确PTS）：",
+                info.duration_ms as f64 / 1000.0,
+                info.interval_ms.0 as f64 / 1000.0,
+                info.interval_ms.1 as f64 / 1000.0,
+                info.sample_count,
+            );
+            for (slot, millis) in info
+                .samples_ms
+                .iter()
+                .take(usize::from(info.sample_count))
+                .enumerate()
+            {
+                let _ = write!(text, "格{}={:.3}秒；", slot + 1, *millis as f64 / 1000.0);
+            }
+            if info.partial {
+                text.push_str("部分取帧失败，仅有以上画面。");
+            }
+            text.push_str("这些是稀疏静帧，不能证明帧间动作或对白；字幕证据单独列出。");
+            return Some(text);
+        }
+        let Picture::Animation(info) = self else {
+            return None;
+        };
+        let mut text = format!(
+            "【动画采样】{}格，按从左到右、从上到下的顺序阅读，空白格不是帧。源帧从0计数，显示区间为[开始,结束)：",
+            info.sample_count,
+        );
+        for (slot, sample) in info
+            .samples
+            .iter()
+            .take(usize::from(info.sample_count))
+            .enumerate()
+        {
+            let _ = write!(
+                text,
+                "格{}=帧{}[{:.3},{:.3})秒；",
+                slot + 1,
+                sample.index,
+                sample.start_ns as f64 / 1_000_000_000.0,
+                sample.end_ns as f64 / 1_000_000_000.0
+            );
+        }
+        let coverage = match info.end {
+            AnimationEnd::Complete => "完整扫描，包含首尾帧",
+            AnimationEnd::WorkLimit => "达到处理上限，仅覆盖开头前缀，原动画结尾未知",
+            AnimationEnd::DecodeError => "后续解码失败，仅覆盖有效前缀，原动画结尾未知",
+        };
+        let _ = write!(
+            text,
+            "已扫描{}帧，观测时长{:.3}秒；{coverage}。只根据这些采样帧推断，不补编帧间过程。",
+            info.scanned_frames,
+            info.observed_ns as f64 / 1_000_000_000.0
+        );
+        if info.zero_delay_normalized {
+            text.push_str("零延迟帧按100毫秒计时；这是采样约定，不代表原播放速度。");
+        }
+        Some(text)
+    }
+
     /// The line the model reads. Motion is stated plainly: what it got is a
     /// sample, and a model that improvises the missing frames is worse than one
     /// that admits it cannot tell.
@@ -164,14 +228,16 @@ impl Picture {
                 "对方随这条消息发来一张图片：它是这句话的一部分，用来看懂对方在说或问什么，\
                  然后接着聊。不要报画面清单（发型、衣服、表情各一句那种），不要用「这张是…」\
                  「图里是个…」开头，也不要替对方总结图。只有对方直接问图里是什么，才具体说要点（图上的字、谁在做什么、什么梗），别只回一句空话。\
-                 表情包、梗图、贴纸按它传达的情绪接，不要描述画面，也不要说「你发了个表情包」。\
+                 普通分享的表情包、梗图、贴纸按它传达的情绪接；明确问动作、先后或文字时先回答问题，也不要说「你发了个表情包」。\
                  这一轮的图是刚发来的那一张：历史里你描述过的图都已经过去了，别拿它们当这一轮的内容。"
             }
-            Picture::Sticker => {
-                "对方发来的是表情包/贴纸（gif 或 webp 格式，大概率是从表情包里存下来的；\
-                 动图只给了几帧拼图）。按它传达的情绪接一句，或者也回一个表情：\
-                 不要描述画面、不要解说它想表达什么道理、不要逐字念图上的字，\
-                 也不要说「你发了个表情包」。这一轮的是新的一张，历史里描述过的都过去了。"
+            Picture::Animation(_) => {
+                "本轮附件是动画。用户明确问动作、先后、结尾或图中文字时，依据可用采样帧或Image View描述回答；\
+                 区分画面中可见的变化与推测，不补编未采样的过程。普通分享可以按它传达的情绪接一两句；\
+                 不能仅凭gif或webp格式认定是表情包。历史中的图不是本轮证据。"
+            }
+            Picture::Video(_) => {
+                "本轮用户明确询问视频。依据当前请求实际收到的采样画面、Image View描述和字幕回答；各材料的来源、时段与缺失情况见视频材料。无字幕时不编造对白，稀疏帧不能证明连续动作。"
             }
         }
     }
@@ -529,16 +595,22 @@ fn reference_block(ctx: &Context<'_>, user: &str) -> (String, Vec<Section>) {
              其他情况是顺嘴插话，别当成在问你。自然接一句，不复述、不追问。",
         );
     }
-    if let Some(picture) = ctx.picture {
-        let bare = user.trim().is_empty();
-        out.line("turn", "【本轮】", picture.line(bare, ctx.scene));
-    } else if ctx.image_description.is_some() {
+    if ctx.image_description.is_some() {
         out.line(
             "turn",
             "【本轮】",
-            "这次图片已由 Image View 转成上面的描述，像素没有直接交给你。\
-             只根据描述理解这条消息，别补编没有提到的画面；自然接话，不必复述画面。",
+            "这次图片已由 Image View 转成上面的描述。本次若未附带图片，像素没有直接交给你，\
+             只能依据描述理解这条消息；明确问动作、先后或文字时回答对应问题，别补编描述没有提到的画面。",
         );
+        if let Some(note) = ctx.picture.and_then(Picture::note) {
+            out.line("image_coverage", "【Image View描述所依据的帧】", &note);
+        }
+    } else if let Some(picture) = ctx.picture {
+        let bare = user.trim().is_empty();
+        out.line("turn", "【本轮】", &format!(
+            "若本次请求附带图片像素，按以下规则理解；若没有像素也没有Image View描述，就不能判断画面。{}",
+            picture.line(bare, ctx.scene),
+        ));
     } else if user.trim().is_empty() {
         // Missing text alone says nothing about attachments or a specific topic.
         out.line(
@@ -622,7 +694,7 @@ impl Block {
 fn transcript_block(out: &mut Block, room: &RoomView<'_>) -> bool {
     let mut rendered = Vec::with_capacity(room.said.len() + 1);
     for said in room.said {
-        let text = one_line(&said.line.text);
+        let text = one_line(&format!("{} {}", said.line.text, said.line.rich_summary));
         if text.is_empty() {
             continue;
         }
@@ -1416,7 +1488,7 @@ mod tests {
         let still = Picture::Still.line(false, Scene::Group);
         assert!(still.contains("不要报画面清单"), "{still}");
         assert!(still.contains("你发了个表情包"), "{still}");
-        let sticker = Picture::Sticker.line(false, Scene::Group);
+        let sticker = animation().line(false, Scene::Group);
         assert!(sticker.contains("表情包"), "{sticker}");
         assert!(sticker.contains("按它传达的情绪接"), "{sticker}");
     }
@@ -1979,19 +2051,30 @@ mod tests {
         assert!(messages[1].content.contains("没有额外的参考材料"));
     }
 
+    fn animation() -> Picture {
+        super::super::picture::prepare(include_bytes!("picture/fixtures/uniform6.gif"))
+            .unwrap()
+            .picture
+    }
+
     #[test]
-    fn a_sticker_is_announced_as_a_sticker_not_a_sequence() {
+    fn animation_supports_explicit_questions_without_claiming_pixels_were_sent() {
         let ctx = Context {
             scene: Scene::Group,
             room: RoomView::EMPTY,
             brief: None,
-            picture: Some(Picture::Sticker),
+            picture: Some(animation()),
             ..empty()
         };
         let messages = assemble("", &[], "看这个", &ctx);
         let joined = systems(&messages).join("\n");
         assert!(joined.contains("表情包"), "{joined}");
-        assert!(joined.contains("几帧拼图"), "{joined}");
+        assert!(
+            joined.contains("用户明确问动作、先后、结尾或图中文字时"),
+            "{joined}"
+        );
+        assert!(joined.contains("若本次请求附带图片像素"), "{joined}");
+        assert!(!joined.contains("【动画采样】"), "{joined}");
 
         let still = Context {
             scene: Scene::Group,
@@ -2003,6 +2086,24 @@ mod tests {
         let joined = systems(&assemble("", &[], "看这个", &still)).join("\n");
         assert!(joined.contains("一张图片"), "{joined}");
         assert!(!joined.contains("不要补出"), "{joined}");
+    }
+
+    #[test]
+    fn image_view_animation_coverage_stays_separate_from_the_short_description() {
+        let ctx = Context {
+            picture: Some(animation()),
+            image_description: Some("先举手后放下"),
+            ..empty()
+        };
+        let messages = assemble("", &[], "最后发生了什么", &ctx);
+        let reference = systems(&messages).join("\n");
+        assert!(reference.contains("先举手后放下"));
+        assert!(reference.contains("像素没有直接交给你"));
+        assert!(reference.contains("【Image View描述所依据的帧】"));
+        assert!(reference.contains("格4=帧5[0.500,0.600)秒"));
+        assert!(reference.contains("完整扫描，包含首尾帧"));
+        assert_eq!(messages.last().unwrap().content, "最后发生了什么");
+        assert!(messages.iter().all(|message| message.image.is_none()));
     }
 
     #[test]

@@ -11,6 +11,9 @@ use axum::{
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
+#[path = "video_tests.rs"]
+mod video;
+
 /// What a mock relay answered: the body it saw plus what it was told to
 /// say. Recorded so a test can assert on the request shape afterwards.
 #[derive(Clone, Default)]
@@ -1354,6 +1357,116 @@ async fn image_view_is_one_neutral_request_even_when_the_model_refuses() {
         let text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("明确可见"));
         assert!(!text.contains("群友"));
+    }
+}
+
+fn animation_image() -> Image {
+    super::super::picture::prepare(include_bytes!("../picture/fixtures/zero6.webp")).unwrap()
+}
+
+fn protocol_answer(protocol: Protocol, text: &str) -> Reply {
+    Reply::ok(match protocol {
+        Protocol::ChatCompletions => json!({"choices":[{"message":{"content":text}}]}),
+        Protocol::Responses => json!({"output":[{"content":[{"type":"output_text","text":text}]}]}),
+        Protocol::AnthropicMessages => json!({"content":[{"type":"text","text":text}]}),
+    })
+}
+
+#[test]
+fn all_image_serializers_attach_the_same_coverage_only_with_pixels() {
+    let image = animation_image();
+    let note = image.picture.note().unwrap();
+    let messages = [Message::user("最后发生了什么，图上写了什么").with_image(image)];
+    for serialize in [chat_messages, responses_input, anthropic_messages] {
+        let with_pixels = serialize(&messages, true);
+        let body = with_pixels[0]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(body, format!("{}\n\n{note}", messages[0].content));
+        assert!(body.contains("格4=帧5[0.500,0.600)秒"));
+        assert!(body.contains("零延迟帧按100毫秒"));
+        assert!(!serialize(&messages, false)[0]
+            .to_string()
+            .contains("【动画采样】"));
+    }
+    assert_eq!(messages[0].content, "最后发生了什么，图上写了什么");
+}
+
+#[tokio::test]
+async fn rejected_animation_pixels_do_not_leave_coverage_in_any_text_retry() {
+    for protocol in [
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        Protocol::AnthropicMessages,
+    ] {
+        let relay = Relay::start([Reply::status(400), protocol_answer(protocol, "只有文字")]).await;
+        let messages = [Message::user("最后发生了什么").with_image(animation_image())];
+        assert_eq!(
+            chat(&client(), &[relay.route(protocol)], &messages, None)
+                .await
+                .unwrap(),
+            "只有文字"
+        );
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].body.to_string().contains("【动画采样】"));
+        let fallback = seen[1].body.to_string();
+        assert!(fallback.contains("最后发生了什么"));
+        assert!(!fallback.contains("【动画采样】") && !fallback.contains("base64"));
+    }
+}
+
+#[tokio::test]
+async fn animation_coverage_disappears_when_failing_over_to_a_text_model() {
+    let first = Relay::start([Reply::status(503), Reply::status(503)]).await;
+    let next = Relay::start([Reply::text("依据文字")]).await;
+    let mut text_route = next.route(Protocol::ChatCompletions);
+    text_route.model.vision = false;
+    let messages = [Message::user("这段动作先后如何").with_image(animation_image())];
+    assert_eq!(
+        chat(
+            &client(),
+            &[first.route(Protocol::ChatCompletions), text_route],
+            &messages,
+            None
+        )
+        .await
+        .unwrap(),
+        "依据文字"
+    );
+    assert!(first.seen()[0].body.to_string().contains("【动画采样】"));
+    let body = next.seen()[0].body.to_string();
+    assert!(body.contains("这段动作先后如何"));
+    assert!(!body.contains("【动画采样】") && !body.contains("base64"));
+}
+
+#[tokio::test]
+async fn animation_image_view_receives_the_same_note_in_one_neutral_request() {
+    let image = animation_image();
+    let note = image.picture.note().unwrap();
+    for protocol in [
+        Protocol::ChatCompletions,
+        Protocol::Responses,
+        Protocol::AnthropicMessages,
+    ] {
+        let relay = Relay::start([protocol_answer(protocol, "先举手后放下")]).await;
+        assert_eq!(
+            describe_image(&client(), &relay.route(protocol), image.clone())
+                .await
+                .unwrap(),
+            "先举手后放下"
+        );
+        let seen = relay.seen();
+        assert_eq!(seen.len(), 1);
+        let input = if protocol == Protocol::Responses {
+            &seen[0].body["input"]
+        } else {
+            &seen[0].body["messages"]
+        };
+        assert_eq!(input.as_array().unwrap().len(), 1);
+        let text = input[0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with(&note));
+        assert!(text.contains("按采样顺序描述可见的动作变化和结尾"));
+        assert!(seen[0].body["tools"].is_null());
+        assert!(relay.lookups().is_empty());
     }
 }
 

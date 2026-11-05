@@ -1021,6 +1021,7 @@ async fn refused_delivery_is_counted_and_the_next_success_reports_it_once() {
     crate::events::with_test_bus(Arc::clone(&a.bus), async {
         a.worker
             .handle_gateway_event(GatewayEvent::C2c {
+                rich: None,
                 openid: OPENID.into(),
                 msg_id: "fresh-admin".into(),
                 content: "status".into(),
@@ -1030,6 +1031,7 @@ async fn refused_delivery_is_counted_and_the_next_success_reports_it_once() {
             .await;
         a.worker
             .handle_gateway_event(GatewayEvent::C2c {
+                rich: None,
                 openid: "STRANGER".into(),
                 msg_id: "stranger".into(),
                 content: "status".into(),

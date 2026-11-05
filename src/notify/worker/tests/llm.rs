@@ -27,6 +27,8 @@ use std::time::Duration;
 
 #[path = "image_understand.rs"]
 mod image_understand;
+#[path = "video.rs"]
+mod video;
 #[path = "session_boundaries.rs"]
 mod session_boundaries;
 #[path = "bot_failover.rs"]
@@ -41,6 +43,8 @@ mod live_caption_history;
 mod reply_failure;
 #[path = "persona_caption.rs"]
 mod persona_caption;
+#[path = "rich_messages.rs"]
+mod rich_messages;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -219,6 +223,16 @@ async fn record_moved(State((_, _, _, moved, _)): State<RelayState>, uri: Uri) -
 
 async fn image(State((_, _, _, _, downloads)): State<RelayState>, uri: Uri) -> Response {
     downloads.fetch_add(1, Ordering::Relaxed);
+    if uri
+        .query()
+        .is_some_and(|query| query.contains("animation=1"))
+    {
+        return (
+            [("content-type", "image/webp")],
+            include_bytes!("../../llm/picture/fixtures/zero6.webp").as_slice(),
+        )
+            .into_response();
+    }
     let color = if uri.query().is_some_and(|query| query.contains("color=2")) {
         2
     } else {
@@ -422,6 +436,7 @@ fn judged<'a>(
     brief: Option<&'a crate::notify::llm::brief::Brief>,
 ) -> events::Asked<'a> {
     events::Asked {
+        rich: None,
         openid: GROUP,
         msg_id,
         content,
@@ -471,6 +486,7 @@ async fn wait_judge(judge: &JudgeMock, want: usize) -> Vec<Value> {
 /// A C2C message from the bound admin — the private-chat door into the worker.
 fn private(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
     GatewayEvent::C2c {
+        rich: None,
         openid: OPENID.into(),
         msg_id: msg_id.into(),
         content: content.into(),
@@ -481,6 +497,7 @@ fn private(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
 
 fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
     GatewayEvent::GroupAt {
+        rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
         author: None,
@@ -1423,6 +1440,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-img-1".into(),
             author: None,
@@ -1538,6 +1556,7 @@ async fn failed_or_missing_image_view_keeps_a_picture_only_reply() {
         }
         worker
             .handle_gateway_event(GatewayEvent::GroupAt {
+                rich: None,
                 openid: GROUP.into(),
                 msg_id: "picture-only".into(),
                 author: None,
@@ -1737,6 +1756,7 @@ async fn image_and_provider_fallback_do_not_renew_the_slow_tool_deadline() {
     let started = tokio::time::Instant::now();
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "deadline-image".into(),
             author: None,
@@ -1808,6 +1828,7 @@ async fn a_voice_message_reaches_the_relay_as_qqs_transcript() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-voice-1".into(),
             author: None,
@@ -1843,6 +1864,7 @@ async fn a_voice_message_without_a_transcript_says_it_cannot_hear() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-voice-2".into(),
             author: None,
@@ -1920,6 +1942,7 @@ async fn two_groups_never_see_each_others_memory() {
     worker.cfg.llm.episodic = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: OTHER.into(),
             msg_id: "g-two-1".into(),
             author: None,
@@ -2038,6 +2061,7 @@ async fn a_stranger_in_private_chat_is_ignored() {
 
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: "STRANGER0OPENID0NOT0ADMIN0000".into(),
             msg_id: "c-x-1".into(),
             content: "在吗".into(),
@@ -2196,7 +2220,7 @@ async fn a_private_reply_continues_the_passive_sequence() {
         received_at: now,
         replies_used: 1,
     });
-    worker.answer_private_chat(OPENID, "c-seq-1", "在吗", None, now);
+    worker.answer_private_chat(OPENID, "c-seq-1", "在吗", None, None, now);
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0].1["msg_seq"], 2, "接着已用掉的那个号往后排");
@@ -2213,6 +2237,7 @@ fn switch_auto(store: &Store) {
 /// A full message, with the server's own mention verdict.
 fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
         author: None,
@@ -2228,6 +2253,7 @@ fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEven
 /// A routine message from the widened range: no `@` anywhere near it.
 fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
         author: None,
@@ -2299,6 +2325,7 @@ async fn our_own_messages_never_trigger_a_reply() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupMessage {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-auto-3".into(),
             author: None,
@@ -2343,6 +2370,7 @@ async fn a_message_already_answered_as_an_at_is_not_answered_twice() {
 /// A routine message that quotes another one, the way QQ pushes it.
 fn quoting(content: &str, msg_id: &str, at: u64, ids: &[&str], quoted: &str) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
         author: None,
@@ -2488,6 +2516,7 @@ async fn an_at_that_quotes_a_member_hands_the_quote_to_the_model() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-quote-6".into(),
             author: None,
@@ -2589,6 +2618,7 @@ async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
     worker.cfg.llm.members = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: OTHER.into(),
             msg_id: "g-profile-1".into(),
             author: Some(SPEAKER.into()),
@@ -2644,6 +2674,7 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
     worker.cfg.llm.members = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: OTHER.into(),
             msg_id: "g-profile-2".into(),
             author: Some("0A1B2C3D4E5F60718293A4B5C6D7E8F9".into()),
@@ -3337,6 +3368,7 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
     // must know it spoke.
     worker
         .handle_gateway_event(GatewayEvent::GroupMessage {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "judge-other".into(),
             author: None,

@@ -5,6 +5,7 @@ pub mod card;
 pub mod errors;
 pub mod faces;
 pub mod gateway;
+pub mod rich_message;
 pub mod token;
 
 use super::sink::{DeliveryContext, Rendered, SendOutcome, Sink};

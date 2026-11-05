@@ -6,6 +6,7 @@
 //! backoff lives in this task, not in the worker loop.
 
 use super::token::{AccessToken, TokenCache};
+use super::rich_message::{self, RichContent};
 use crate::notify::format::MAX_CHARS;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::VecDeque;
@@ -42,7 +43,8 @@ impl std::fmt::Debug for Attachment {
 }
 
 impl Attachment {
-    /// Only the first entry matters: one image per turn is the contract.
+    /// Compatibility projection for a simple quote. RichContent retains all
+    /// bounded sources; only one image is actually processed per turn.
     fn first(data: &serde_json::Value) -> Option<Self> {
         let all = data.get("attachments")?.as_array()?;
         // One attachment is all a turn can carry, so say so when the platform
@@ -115,7 +117,7 @@ impl std::fmt::Debug for Quote {
 impl Quote {
     /// `None` when the frame quotes nothing, or quotes something QQ gave us no
     /// handle on at all.
-    fn of(data: &serde_json::Value) -> Option<Self> {
+    fn of(data: &serde_json::Value, rich: Option<&RichContent>) -> Option<Self> {
         let element = data
             .get("msg_elements")
             .and_then(|elements| elements.as_array())
@@ -136,8 +138,15 @@ impl Quote {
             data.get("message_reference")
                 .and_then(|reference| text(reference, "message_id")),
         );
-        let (content, attachment) = match element.filter(|_| quoted) {
-            Some(element) => (content_of(element), Attachment::first(element)),
+        let simple = rich.is_none_or(RichContent::is_simple_quote);
+        let (content, attachment) = match element.filter(|_| quoted && simple) {
+            Some(element) => (
+                rich.and_then(|rich| rich.entries().get(1)).map_or_else(
+                    || content_of(element),
+                    |entry| crate::notify::format::clip(&entry.text, MAX_CHARS),
+                ),
+                Attachment::first(element),
+            ),
             None => (String::new(), None),
         };
         if ids.is_empty() && content.trim().is_empty() && attachment.is_none() {
@@ -196,6 +205,7 @@ pub enum GatewayEvent {
         openid: String,
         msg_id: String,
         content: String,
+        rich: Option<Arc<RichContent>>,
         /// `attachments[0]`, if any. The admin may answer by voice.
         attachment: Option<Attachment>,
         at: u64,
@@ -227,6 +237,7 @@ pub enum GatewayEvent {
         msg_id: String,
         author: Option<String>,
         content: String,
+        rich: Option<Arc<RichContent>>,
         attachment: Option<Attachment>,
         image: Option<crate::notify::llm::visual::Source>,
         /// The judge's suggestion for how to answer, when its wire shape could
@@ -257,10 +268,11 @@ pub enum GatewayEvent {
         /// it is stored or logged; `None` when the frame omits it, and then no
         /// profile is read or written for this turn.
         author: Option<String>,
-        /// Raw text; matched against 查询 only, never logged above debug.
+        /// Proven current-author text; shared/card text is kept in `rich`.
         content: String,
-        /// `attachments[0]`, if any. Nothing else is kept: the URL is fetched
-        /// by us and dropped, never forwarded to a relay.
+        rich: Option<Arc<RichContent>>,
+        /// First current-author attachment; all retained sources are in `rich`.
+        /// URLs are fetched locally and never forwarded to a relay.
         attachment: Option<Attachment>,
         /// The message this one quotes. QQ adds the `@` of the quoted author by
         /// default, so a quote of the bot usually arrives here.
@@ -277,6 +289,7 @@ pub enum GatewayEvent {
         author: Option<String>,
         /// Raw text, same rule as [`GatewayEvent::GroupAt`].
         content: String,
+        rich: Option<Arc<RichContent>>,
         /// `author.bot`: our own messages and other bots'. Dropped at the
         /// worker's door, before any matching.
         author_bot: bool,
@@ -313,6 +326,7 @@ impl std::fmt::Debug for GatewayEvent {
                 openid: _,
                 msg_id,
                 content: _,
+                rich: _,
                 attachment: _,
                 at,
             } => f
@@ -362,6 +376,7 @@ impl std::fmt::Debug for GatewayEvent {
                 msg_id,
                 author,
                 content: _,
+                rich: _,
                 attachment,
                 quote,
                 at,
@@ -380,6 +395,7 @@ impl std::fmt::Debug for GatewayEvent {
                 msg_id,
                 author,
                 content: _,
+                rich: _,
                 author_bot,
                 quote,
                 attachment,
@@ -404,6 +420,7 @@ impl std::fmt::Debug for GatewayEvent {
                 msg_id,
                 author,
                 content: _,
+                rich: _,
                 attachment,
                 brief,
                 image: _,
@@ -482,6 +499,19 @@ fn mentions_bot(data: &serde_json::Value) -> bool {
         })
 }
 
+/// Only a proven current-author attachment participates in command ASR and
+/// automatic image selection. Forwarded/card media remain explicit sources.
+fn current_attachment(normalized: &rich_message::Normalized) -> Option<Attachment> {
+    normalized
+        .rich
+        .as_ref()?
+        .entries()
+        .iter()
+        .filter(|entry| entry.authored)
+        .flat_map(|entry| &entry.sources)
+        .find_map(|source| source.attachment().cloned())
+}
+
 /// Parse one dispatch (`op` 0) payload. Pure, for tests.
 pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<GatewayEvent> {
     match kind {
@@ -490,11 +520,13 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             let openid = data
                 .get("author")
                 .and_then(|author| text(author, "user_openid"))?;
+            let normalized = rich_message::normalize(data);
             Some(GatewayEvent::C2c {
                 openid,
                 msg_id: text(data, "id")?,
-                content: content_of(data),
-                attachment: Attachment::first(data),
+                attachment: current_attachment(&normalized),
+                content: normalized.authored_text,
+                rich: normalized.rich,
                 at: now,
             })
         }
@@ -527,32 +559,40 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
             openid: text(data, "group_openid")?,
             at: now,
         }),
-        "GROUP_AT_MESSAGE_CREATE" => Some(GatewayEvent::GroupAt {
-            openid: text(data, "group_openid")?,
-            msg_id: text(data, "id")?,
-            author: member_of(data),
-            content: content_of(data),
-            attachment: Attachment::first(data),
-            quote: Quote::of(data),
-            at: now,
-        }),
-        // Only delivered once the group's owner widens the message range. The
-        // parse is deliberately dumb: two flags, the text, and the quote.
-        "GROUP_MESSAGE_CREATE" => Some(GatewayEvent::GroupMessage {
-            openid: text(data, "group_openid")?,
-            msg_id: text(data, "id")?,
-            author: member_of(data),
-            attachment: Attachment::first(data),
-            mentions_bot: mentions_bot(data),
-            content: content_of(data),
-            author_bot: data
-                .get("author")
-                .and_then(|author| author.get("bot"))
-                .and_then(|bot| bot.as_bool())
-                .unwrap_or(false),
-            quote: Quote::of(data),
-            at: now,
-        }),
+        "GROUP_AT_MESSAGE_CREATE" => {
+            let normalized = rich_message::normalize(data);
+            Some(GatewayEvent::GroupAt {
+                openid: text(data, "group_openid")?,
+                msg_id: text(data, "id")?,
+                author: member_of(data),
+                attachment: current_attachment(&normalized),
+                quote: Quote::of(data, normalized.rich.as_deref()),
+                content: normalized.authored_text,
+                rich: normalized.rich,
+                at: now,
+            })
+        }
+        // Delivered once the group's owner widens the message range. Routing
+        // still depends on outer sender/mention facts and authored text only.
+        "GROUP_MESSAGE_CREATE" => {
+            let normalized = rich_message::normalize(data);
+            Some(GatewayEvent::GroupMessage {
+                openid: text(data, "group_openid")?,
+                msg_id: text(data, "id")?,
+                author: member_of(data),
+                attachment: current_attachment(&normalized),
+                mentions_bot: mentions_bot(data),
+                quote: Quote::of(data, normalized.rich.as_deref()),
+                content: normalized.authored_text,
+                rich: normalized.rich,
+                author_bot: data
+                    .get("author")
+                    .and_then(|author| author.get("bot"))
+                    .and_then(|bot| bot.as_bool())
+                    .unwrap_or(false),
+                at: now,
+            })
+        }
         _ => None,
     }
 }
@@ -957,6 +997,7 @@ mod tests {
         const OPENID: &str = "SYNTHETICOPENID0000000000000000AA";
         for event in [
             GatewayEvent::C2c {
+                rich: None,
                 openid: OPENID.into(),
                 msg_id: "synthetic-msg".into(),
                 content: "synthetic-pairing-731942".into(),
@@ -991,6 +1032,7 @@ mod tests {
         assert_eq!(
             frame.event,
             Some(GatewayEvent::C2c {
+                rich: None,
                 openid: "E4F0A1B2C3D4E5F60718293A4B5C6D7E".into(),
                 msg_id: "ROBOT1.0_msg".into(),
                 content: " 482913 ".into(),

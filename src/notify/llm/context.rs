@@ -136,6 +136,7 @@ pub(crate) fn section_label(key: &str) -> &'static str {
         "brief" => "这次怎么接",
         "image_description" => "本轮图片描述",
         "image_source" => "图片来源",
+        "image_coverage" => "画面采样范围",
         "image_meaning" => "本群图片用法",
         "stickers" => "可用表情",
         "how" => "怎么聊",

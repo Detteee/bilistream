@@ -147,6 +147,7 @@ async fn answer(
                 log: view.log,
                 ours: view.ours,
                 line: event.text.clone(),
+                rich: None,
                 ours_age_secs: view.ours_age_secs,
                 attention: view.attention,
                 fatigue: view.fatigue,
@@ -253,6 +254,7 @@ async fn answer(
         sources: &sources,
         transcript: &transcript,
         quote: quote.as_ref(),
+        rich: None,
         brief: brief.as_ref(),
         sticker_hints: &stickers.hints,
         search: llm::search_of(cfg, &settings.llm_search_keys),
@@ -262,7 +264,8 @@ async fn answer(
         force_followup: followup,
         output_units: Some(transport::length(&account).units),
     };
-    let generated = llm::generation::run(&request, || (guard)()).await;
+    let generation_guard = Arc::clone(&guard);
+    let generated = llm::generation::run(&request, move || generation_guard()).await;
     if !(guard)() {
         return;
     }

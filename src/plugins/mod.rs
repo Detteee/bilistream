@@ -1,6 +1,7 @@
 pub mod areas;
 pub mod banned_keywords;
 pub mod bilibili;
+pub(crate) mod bilibili_video;
 pub mod danmaku;
 pub mod danmaku_client;
 pub mod ffmpeg;

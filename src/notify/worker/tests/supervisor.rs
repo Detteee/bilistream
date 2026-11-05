@@ -21,6 +21,7 @@ async fn gateway_events_reuse_settings_until_a_committed_change() {
     for n in 0..20 {
         worker
             .handle_gateway_event(GatewayEvent::C2c {
+                rich: None,
                 openid: "A4F0A1B2C3D4E5F60718293A4B5C6D7F".into(),
                 msg_id: format!("cached-settings-{n}"),
                 content: "hello".into(),
@@ -206,6 +207,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
     // A message without the code is ignored and gets no reply.
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "m-0".into(),
             content: "hi".into(),
@@ -219,6 +221,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
     // The mocked gateway delivers the code.
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "m-1".into(),
             content: format!("绑定 {code}"),
@@ -252,6 +255,7 @@ async fn bind_by_code_saves_openid_and_replies_passively() {
     // Window closed: later messages bind nothing and get no reply.
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: "OTHER000000000000000000000000000".into(),
             msg_id: "m-2".into(),
             content: code,
@@ -337,6 +341,7 @@ async fn losing_the_writer_cancels_binding_and_closes_the_retired_gateway() {
             }
         } else {
             GatewayEvent::C2c {
+                rich: None,
                 openid: OPENID.into(),
                 msg_id: "late-message".into(),
                 content: "hi".into(),
@@ -379,6 +384,7 @@ async fn a_binding_rechecks_the_real_handoff_before_the_next_worker_tick() {
     assert!(worker.writer.as_ref().unwrap().is_local);
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "handoff-message".into(),
             content: "hi".into(),
@@ -408,6 +414,7 @@ async fn a_failed_binding_transaction_never_reports_bound_or_sends_an_acknowledg
     sql.execute_batch("CREATE TRIGGER refuse_binding BEFORE INSERT ON documents WHEN NEW.name='notify-openid' BEGIN SELECT RAISE(ABORT, 'synthetic binding write failure'); END;").unwrap();
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "failed-bind".into(),
             content: "hi".into(),
@@ -427,6 +434,7 @@ async fn a_failed_binding_transaction_never_reports_bound_or_sends_an_acknowledg
     worker.start_bind(BindMode::Any, false, now).unwrap();
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "successful-bind".into(),
             content: "hi".into(),
@@ -526,6 +534,7 @@ async fn changing_credentials_retires_queued_and_inflight_events_from_the_old_ga
     let old_connection = worker.gateway_tx.clone();
     old_connection
         .try_send(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "already-received".into(),
             content: "hi".into(),
@@ -587,6 +596,7 @@ async fn changing_credentials_retires_queued_and_inflight_events_from_the_old_ga
     worker
         .gateway_tx
         .try_send(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "new-bot-message".into(),
             content: "hi".into(),
@@ -613,6 +623,7 @@ async fn messages_outside_a_window_never_get_a_reply() {
     for (openid, msg) in [(OPENID, "a-1"), ("STRANGER00000000000000000000000", "s-1")] {
         worker
             .handle_gateway_event(GatewayEvent::C2c {
+                rich: None,
                 openid: openid.into(),
                 msg_id: msg.into(),
                 content: "hi".into(),
@@ -967,6 +978,7 @@ async fn undeliverable_resolved_items_wait_and_ride_along() {
     // The admin writes; the next alert goes out passively with the held line.
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "m-9".into(),
             content: "hi".into(),
@@ -1011,6 +1023,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
     let before = worker.ledger.clone();
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: "STRANGER0000000000000000000000000".into(),
             msg_id: "s-1".into(),
             content: "status".into(),
@@ -1021,6 +1034,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
     assert!(mock.messages().is_empty());
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "a-1".into(),
             content: "quota".into(),
@@ -1040,6 +1054,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
     for (id, text) in [("a-2", "hi"), ("a-3", "help")] {
         worker
             .handle_gateway_event(GatewayEvent::C2c {
+                rich: None,
                 openid: OPENID.into(),
                 msg_id: id.into(),
                 content: text.into(),
@@ -1062,6 +1077,7 @@ async fn admin_commands_get_a_passive_answer_and_strangers_nothing() {
     worker.reload_settings();
     worker
         .handle_gateway_event(GatewayEvent::C2c {
+            rich: None,
             openid: OPENID.into(),
             msg_id: "a-4".into(),
             content: "status".into(),
@@ -2788,6 +2804,7 @@ async fn bind_on_a_then_failover_to_b_sends_without_a_rebind() {
     let view = a.start_bind(BindMode::Code, false, now).unwrap();
     let code = view["code"].as_str().unwrap().to_string();
     a.handle_gateway_event(GatewayEvent::C2c {
+        rich: None,
         openid: OPENID.into(),
         msg_id: "m-1".into(),
         content: format!("绑定 {code}"),
@@ -2951,6 +2968,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
     const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-query-1".into(),
             author: None,
@@ -2971,6 +2989,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            rich: None,
             openid: GROUP.into(),
             msg_id: "g-hi-1".into(),
             author: None,

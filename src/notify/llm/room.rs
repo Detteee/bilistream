@@ -128,6 +128,8 @@ pub(crate) struct LogLine {
     pub(crate) at: u64,
     pub(crate) speaker: Speaker,
     pub(crate) text: String,
+    /// Bounded display material, separate from the member's own words.
+    pub(crate) rich_summary: String,
     /// The line named or quoted this bot.
     pub(crate) addressed: bool,
     /// The line asked this bot to stop. Filled in by the participation book,
@@ -160,6 +162,7 @@ impl LogLine {
             at,
             speaker: Speaker::Member(member_label(author)),
             text: store_text(text.into()),
+            rich_summary: String::new(),
             addressed,
             stop: false,
             sticker,
@@ -178,11 +181,24 @@ impl LogLine {
         self
     }
 
+    pub(crate) fn with_rich(mut self, summary: Option<String>) -> Self {
+        self.rich_summary = summary
+            .map(|summary| {
+                crate::notify::format::clip(
+                    &store_text(summary),
+                    STORE_TEXT_CHARS.saturating_sub(self.text.chars().count()),
+                )
+            })
+            .unwrap_or_default();
+        self
+    }
+
     pub(crate) fn bot(at: u64, text: impl Into<String>, msg_id: impl Into<String>) -> Self {
         Self {
             at,
             speaker: Speaker::Bot,
             text: store_text(text.into()),
+            rich_summary: String::new(),
             addressed: false,
             stop: false,
             sticker: false,
@@ -200,6 +216,7 @@ impl LogLine {
             at,
             speaker: Speaker::Bot,
             text: store_text(text.into()),
+            rich_summary: String::new(),
             addressed: false,
             stop: false,
             sticker: false,
@@ -214,6 +231,7 @@ impl LogLine {
             at,
             speaker: Speaker::OtherBot,
             text: store_text(text.into()),
+            rich_summary: String::new(),
             addressed: false,
             stop: false,
             sticker: false,
@@ -251,18 +269,30 @@ impl RoomLog {
                     if old.text.is_empty() {
                         old.text = line.text;
                     }
+                    if old.rich_summary.is_empty() {
+                        old.rich_summary = line.rich_summary;
+                    }
+                    old.rich_summary = crate::notify::format::clip(
+                        &old.rich_summary,
+                        STORE_TEXT_CHARS.saturating_sub(old.text.chars().count()),
+                    );
+                    self.trim();
                     return false;
                 }
             }
         }
         self.lines.push_back(line);
+        self.trim();
+        true
+    }
+
+    fn trim(&mut self) {
         while self.lines.len() > STORE_LINES {
             self.lines.pop_front();
         }
         while self.chars() > STORE_CHARS && self.lines.len() > 1 {
             self.lines.pop_front();
         }
-        true
     }
 
     /// Our newest reply (not a notice), clamped for the judge, and when it was
@@ -287,6 +317,10 @@ impl RoomLog {
             }
             let mut line = line.clone();
             line.text = clip(&line.text, LOG_TEXT_CHARS);
+            line.rich_summary = crate::notify::format::clip(
+                &line.rich_summary,
+                LOG_TEXT_CHARS.saturating_sub(line.text.chars().count()),
+            );
             if let Some(quote) = line.quote.as_mut() {
                 quote.text = clip(&quote.text, LOG_TEXT_CHARS);
             }
@@ -324,7 +358,7 @@ impl RoomLog {
             .filter(|line| {
                 line.msg_id != skip_msg_id
                     && !line.sticker
-                    && !line.text.trim().is_empty()
+                    && (!line.text.trim().is_empty() || !line.rich_summary.is_empty())
                     && now.saturating_sub(line.at) <= budget.idle_secs
             })
             .collect();
@@ -487,6 +521,10 @@ fn for_transcript(line: &LogLine) -> LogLine {
     };
     let mut line = line.clone();
     line.text = clip(&line.text, cap);
+    line.rich_summary = crate::notify::format::clip(
+        &line.rich_summary,
+        cap.saturating_sub(line.text.chars().count()),
+    );
     if let Some(quote) = line.quote.as_mut() {
         quote.text = clip(&quote.text, TRANSCRIPT_QUOTE_CHARS);
     }
@@ -500,7 +538,11 @@ fn line_cost(line: &LogLine) -> usize {
         .quote
         .as_ref()
         .map_or(0, |quote| quote.text.chars().count());
-    line.speaker.label().chars().count() + line.text.chars().count() + quoted + 8
+    line.speaker.label().chars().count()
+        + line.text.chars().count()
+        + line.rich_summary.chars().count()
+        + quoted
+        + 8
 }
 
 /// Flatten to one line and keep at most [`STORE_TEXT_CHARS`] characters.
@@ -522,6 +564,31 @@ fn clip(text: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rich_only_lines_keep_one_summary_and_share_the_existing_budgets() {
+        let mut log = RoomLog::default();
+        let line = LogLine::member(10, None, "", false, false, "rich")
+            .with_rich(Some("分享材料：今晚练习".into()));
+        assert!(log.push(LogLine::member(10, None, "", false, false, "rich")));
+        assert!(!log.push(line.clone()));
+        assert!(!log.push(line));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.last().unwrap().rich_summary, "分享材料：今晚练习");
+        let transcript = log.transcript("next", 11, TranscriptBudget::default());
+        assert_eq!(transcript.said.len(), 1);
+        assert_eq!(transcript.said[0].line.rich_summary, "分享材料：今晚练习");
+        log.push(
+            LogLine::member(12, None, "字".repeat(110), false, false, "long")
+                .with_rich(Some("材".repeat(300))),
+        );
+        for line in log.judge_view() {
+            assert!(
+                line.text.chars().count() + line.rich_summary.chars().count() <= LOG_TEXT_CHARS + 1
+            );
+        }
+        assert!(log.chars() <= STORE_CHARS);
+    }
 
     #[test]
     fn members_are_labelled_without_the_openid() {
