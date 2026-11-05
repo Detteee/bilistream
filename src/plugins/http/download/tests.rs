@@ -222,6 +222,37 @@ async fn timeout_and_caller_cancellation_clean_pending_writes_before_releasing_a
 }
 
 #[tokio::test]
+async fn explicit_cancellation_returns_only_after_partial_file_and_admission_are_released() {
+    let _serial = TEST_LOCK.lock().await;
+    let fixture = Fixture::new().await;
+    let request = fixture.request("/held");
+    let directory = fixture.directory.clone();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let work = tokio::spawn(async move {
+        download_file_limited_cancellable(
+            request,
+            &directory,
+            "mp4",
+            2048,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            async {
+                let _ = receiver.await;
+            },
+        )
+        .await
+    });
+    fixture.wait_for_bytes().await;
+    assert_eq!(DOWNLOAD_SLOTS.available_permits(), 1);
+    sender.send(()).unwrap();
+    let error = work.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    // No polling: the explicit owner's return is the cleanup boundary.
+    assert_eq!(fixture.file_count(), 0);
+    assert_eq!(DOWNLOAD_SLOTS.available_permits(), 2);
+    std::fs::remove_dir(&fixture.directory).unwrap();
+}
+
+#[tokio::test]
 async fn truncated_response_is_not_a_complete_download() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _serial = TEST_LOCK.lock().await;

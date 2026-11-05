@@ -1076,6 +1076,7 @@ pub(crate) async fn test_llm_decide(
     let now = 30;
     let ours = "小A 在播，League of Legends 排位";
     let situation = crate::notify::llm::decide::Situation {
+        rich: None,
         now,
         log: vec![
             crate::notify::llm::room::LogLine::member(

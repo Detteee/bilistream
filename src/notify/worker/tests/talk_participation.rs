@@ -16,6 +16,7 @@ fn tune(store: &Store, willingness: u8, task_limit: Option<u32>) {
 
 fn from_member(author: &str, content: &str, id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        rich: None,
         openid: GROUP.into(),
         msg_id: id.into(),
         author: Some(author.into()),

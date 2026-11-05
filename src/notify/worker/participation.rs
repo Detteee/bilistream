@@ -635,6 +635,7 @@ pub(crate) struct BookView {
 pub(super) struct InflightFollowup {
     pub(super) msg_id: String,
     pub(super) text: String,
+    pub(super) rich: Option<std::sync::Arc<crate::notify::qq::rich_message::RichContent>>,
     pub(super) signal: Signal,
     pub(super) author: Option<String>,
     pub(super) attachment_content_type: Option<String>,
@@ -1323,6 +1324,7 @@ impl ParticipationBook {
         attachment_content_type: Option<&str>,
         attachment_url: Option<&str>,
         image: Option<crate::notify::llm::visual::Source>,
+        rich: Option<&std::sync::Arc<crate::notify::qq::rich_message::RichContent>>,
     ) -> bool {
         let state = self
             .groups
@@ -1332,6 +1334,7 @@ impl ParticipationBook {
         state.inflight_followup = Some(InflightFollowup {
             msg_id: msg_id.to_string(),
             text: text.to_string(),
+            rich: rich.cloned(),
             signal,
             author: author.map(str::to_string),
             attachment_content_type: attachment_content_type.map(str::to_string),

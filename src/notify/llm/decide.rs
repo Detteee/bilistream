@@ -90,6 +90,8 @@ pub(crate) struct Situation {
     pub ours: Option<String>,
     /// The line being judged.
     pub line: String,
+    /// Captured material for this candidate, never recovered from a later line.
+    pub rich: Option<std::sync::Arc<crate::notify::qq::rich_message::RichContent>>,
     /// How long ago the assistant last spoke in this group, if it ever did.
     /// A judge that does not know the bot just answered reads the same room as
     /// "the bot is part of this conversation" and keeps saying yes.
@@ -593,6 +595,9 @@ pub(crate) fn state(situation: &Situation) -> Value {
             if line.sticker {
                 row["sticker"] = json!(true);
             }
+            if !line.rich_summary.is_empty() {
+                row["shared_material"] = json!(line.rich_summary);
+            }
             if let Some(quote) = &line.quote {
                 row["quoting"] = json!({
                     "said": quote.text.as_str(),
@@ -614,6 +619,9 @@ pub(crate) fn state(situation: &Situation) -> Value {
         room["assistant_last_seconds_ago"] = json!(age);
     }
     let mut out = json!({ "room": room, "candidate": situation.line });
+    if let Some(rich) = &situation.rich {
+        out["candidate_shared_material"] = json!(rich.render());
+    }
     if let Some(hints) = hints(situation) {
         out["hints"] = hints;
     }
@@ -697,6 +705,7 @@ mod tests {
 
     fn situation() -> Situation {
         Situation {
+            rich: None,
             now: 1_000,
             log: vec![
                 room::LogLine::member(900, Some("openid-a"), "今天不看了", false, false, "m1"),

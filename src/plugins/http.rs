@@ -3,7 +3,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 mod download;
-pub(crate) use download::download_file_limited;
+pub(crate) use download::{download_file_limited, download_file_limited_cancellable};
+mod public_media;
+pub(crate) use public_media::public_media_client;
 
 /// A small pool of clients keyed by proxy. Client clones share connections;
 /// proxy changes cannot grow this cache without bound.

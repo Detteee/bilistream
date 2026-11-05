@@ -24,6 +24,7 @@ fn bind(store: &Store, recipient: Option<&str>, now: u64) {
 
 fn private_for(recipient: &str, content: &str, id: &str, now: u64) -> GatewayEvent {
     GatewayEvent::C2c {
+        rich: None,
         openid: recipient.into(),
         msg_id: id.into(),
         content: content.into(),

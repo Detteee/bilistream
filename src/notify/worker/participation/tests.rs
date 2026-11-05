@@ -1486,6 +1486,7 @@ fn capture_followup_latest_one_supersedes_without_touching_post_bot() {
         None,
         None,
         None,
+        None,
     ));
     assert!(book.has_followup(GROUP));
     assert!(book.capture_followup(
@@ -1495,6 +1496,7 @@ fn capture_followup_latest_one_supersedes_without_touching_post_bot() {
         "最新一句",
         Signal::NameHit,
         Some("alice"),
+        None,
         None,
         None,
         None,
@@ -1521,6 +1523,7 @@ fn followup_ttl_expires_without_returning_slot() {
         "b1",
         "过期句",
         Signal::Skip,
+        None,
         None,
         None,
         None,

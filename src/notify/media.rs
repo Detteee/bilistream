@@ -4,11 +4,13 @@
 //! Busy callers use their existing text/placeholder fallback instead of retaining
 //! an unbounded queue of compressed images.
 
-use std::io::Cursor;
+use std::future::Future;
+use std::io::{self, Cursor};
 use std::sync::{Arc, LazyLock};
 
 use image::{ImageReader, Limits, RgbaImage};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 pub(crate) const MAX_PIXEL_SIDE: u32 = 16_384;
 pub(crate) const MAX_PIXELS: u64 = 32_000_000;
@@ -31,6 +33,48 @@ pub(crate) async fn run_admitted<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
     run_with(Arc::clone(&WORK).acquire_owned().await.ok()?, work).await
+}
+
+pub(crate) async fn run_admitted_until<T: Send + 'static>(
+    deadline: Instant,
+    cancelled: impl Future<Output = ()>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    run_until_with(Arc::clone(&WORK), deadline, cancelled, work).await
+}
+
+async fn run_until_with<T: Send + 'static>(
+    slots: Arc<Semaphore>,
+    deadline: Instant,
+    cancelled: impl Future<Output = ()>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    tokio::pin!(cancelled);
+    let interrupted = || io::Error::new(io::ErrorKind::Interrupted, "图片处理已取消");
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "图片处理超时");
+    let permit = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(interrupted()),
+        _ = tokio::time::sleep_until(deadline) => return Err(timed_out()),
+        permit = slots.acquire_owned() => permit.map_err(|_| io::Error::other("图片处理已关闭"))?,
+    };
+    let result = run_with(permit, move || {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        Ok(work())
+    })
+    .await
+    .ok_or_else(|| io::Error::other("图片处理失败"))?;
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(interrupted()),
+        _ = std::future::ready(()) => {}
+    }
+    if Instant::now() >= deadline {
+        return Err(timed_out());
+    }
+    result
 }
 
 async fn run_with<T: Send + 'static>(
@@ -80,6 +124,64 @@ pub(crate) fn decode_rgba(bytes: &[u8]) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_admission_expires_or_cancels_without_starting_cpu_work() {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&slots).try_acquire_owned().unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let copy = Arc::clone(&started);
+        let error = run_until_with(
+            Arc::clone(&slots),
+            Instant::now() + std::time::Duration::from_millis(10),
+            std::future::pending(),
+            move || copy.store(true, std::sync::atomic::Ordering::Relaxed),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let copy = Arc::clone(&started);
+        let error = run_until_with(
+            Arc::clone(&slots),
+            Instant::now() + std::time::Duration::from_secs(1),
+            std::future::ready(()),
+            move || copy.store(true, std::sync::atomic::Ordering::Relaxed),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+        drop(held);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_work_settles_cpu_after_cancellation_before_releasing_owner() {
+        let slots = Arc::new(Semaphore::new(1));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let waiter = tokio::spawn(run_until_with(
+            Arc::clone(&slots),
+            Instant::now() + std::time::Duration::from_secs(2),
+            async {
+                let _ = cancelled.await;
+            },
+            move || {
+                let _ = started.send(());
+                held.recv().unwrap();
+            },
+        ));
+        ready.await.unwrap();
+        cancel.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        assert_eq!(slots.available_permits(), 0);
+        release.send(()).unwrap();
+        let error = waiter.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn cancelled_waiter_keeps_admission_until_the_worker_finishes() {
