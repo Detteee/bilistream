@@ -49,6 +49,7 @@ const {
   PARTICIPATION_REASON_ALIASES,
   normalizeStickers,
   notifyLlmUpdate,
+  notifyLlmStatus,
   normalizeProvider,
   off,
   parseModelCatalog,
@@ -856,7 +857,7 @@ test('empty group and member labels have readable fallbacks', () => {
   assert.equal(empty.memoryCount.textContent, '0 条');
 });
 
-test('成员档案开关随 PUT /api/notify 提交', async () => {
+test('初始化前的 writer 状态会限制写入；切回本机后成员档案开关按原 revision 提交', async () => {
   const doc = makeDocument();
   doc.body = new FakeElement('body');
   const created = [];
@@ -885,10 +886,15 @@ test('成员档案开关随 PUT /api/notify 提交', async () => {
     return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: {} }) };
   };
   try {
-    initNotifyLlm(async () => {});
+    notifyLlmStatus({ openid_writer: { node_id: 'remote', is_local: false } });
     notifyLlmUpdate(notifyData({ profiles: [] }));
+    initNotifyLlm(async () => {});
     const membersSwitch = doc.getElementById('notify-llm-switch-members');
     assert.ok(membersSwitch, '缺少 members 开关');
+    assert.equal(membersSwitch.disabled, true);
+    await doc.getElementById('notify-llm-save-config').listeners.get('click')();
+    assert.equal(calls.length, 0);
+    notifyLlmStatus({ openid_writer: { node_id: 'local', is_local: true } });
     assert.equal(membersSwitch.disabled, false, 'members 已接线，不该置灰');
     membersSwitch.checked = false;
     await doc.getElementById('notify-llm-save-config').listeners.get('click')();
@@ -916,6 +922,7 @@ test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async ()
   };
   try {
     initNotifyLlm(async () => {});
+    notifyLlmStatus({ openid_writer: { node_id: 'local', is_local: true } });
     notifyLlmUpdate(notifyData({ profiles: [member({ local_id: 3, key: 'fedcba9876543210' })] }));
     const rows = findByClass(llmElements(doc).memoryGroups, 'notify-llm-memory-row');
     assert.equal(rows.length, 1);

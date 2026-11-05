@@ -25,7 +25,17 @@ export function activateLlmTab(name, { focus = false } = {}) {
     const panel = document.getElementById(button.getAttribute('aria-controls'));
     if (panel) panel.hidden = !active;
   }
-  if (focus) target.focus();
+  if (focus) target.focus({ preventScroll: true });
+}
+
+function revealSection(target) {
+  if (!target) return;
+  if (target.tagName === 'DETAILS') target.open = true;
+  const heading = target.querySelector?.('[role="tab"][aria-selected="true"], summary, h2, h3') || target;
+  if (!heading.hasAttribute?.('tabindex')) heading.setAttribute('tabindex', '-1');
+  heading.focus?.({ preventScroll: true });
+  const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView?.({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
 }
 
 export function initLlmTabs() {
@@ -42,11 +52,23 @@ export function initLlmTabs() {
     activateLlmTab(button.dataset.llmTab);
   });
 
-  // 面板里任何带 data-llm-goto 的按钮（概览的就绪清单）都能跳页。
-  document.getElementById('notify-llm')?.addEventListener('click', event => {
+  document.getElementById('view-notify')?.addEventListener('click', event => {
+    const section = event.target?.closest?.('[data-notify-section]');
+    if (section) {
+      revealSection(document.getElementById(section.dataset.notifySection));
+      return;
+    }
     const goto = event.target?.closest?.('[data-llm-goto]');
     if (!goto) return;
     activateLlmTab(goto.dataset.llmGoto, { focus: true });
+    if (goto.dataset.stickerGoto) {
+      const stickerTab = [...document.querySelectorAll('[data-sticker-tab]')]
+        .find(button => button.dataset.stickerTab === goto.dataset.stickerGoto);
+      stickerTab?.click();
+    }
+    if (!goto.closest?.('#notify-llm')) {
+      revealSection(document.getElementById(goto.dataset.llmTarget || 'notify-llm-tabs'));
+    }
   });
 
   list.addEventListener('keydown', event => {

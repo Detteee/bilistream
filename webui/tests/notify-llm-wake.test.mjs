@@ -159,6 +159,7 @@ async function withPanel(wake, run, respond = savedData) {
   };
   const panel = createLlmPanel({ onReload: async () => {} });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(wake));
   try {
     await run({ doc, panel, els: llmElements(doc), calls });

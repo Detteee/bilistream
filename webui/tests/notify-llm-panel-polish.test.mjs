@@ -248,6 +248,7 @@ async function withPanel(run, options = {}) {
   };
   const panel = createLlmPanel({ onReload: async () => {} });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(options));
   try {
     await run({ doc, panel, els: llmElements(doc), calls });
@@ -259,11 +260,11 @@ async function withPanel(run, options = {}) {
   }
 }
 
-test('N1–N3 CSS: five-col default, ≤900 wrap 3, ≤640 stack, denser chips (not accordion)', async () => {
+test('gate legend CSS wires five desktop, three tablet and two mobile columns with wrapping chips', async () => {
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   assert.match(css, /\.notify-llm-gate-legend\s*\{[^}]*grid-template-columns:\s*repeat\(5,/s);
   assert.match(css, /@media \(max-width:\s*900px\)\s*\{[^}]*\.notify-llm-gate-legend\s*\{[^}]*repeat\(3,\s*minmax\(0,\s*1fr\)\)/s);
-  assert.match(css, /@media \(max-width:\s*640px\)\s*\{[^}]*\.notify-llm-gate-legend\s*\{[^}]*grid-template-columns:\s*1fr/s);
+  assert.match(css, /@media \(max-width:\s*640px\)\s*\{[^}]*\.notify-llm-gate-legend\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s);
   assert.doesNotMatch(css, /\.notify-llm-gate-legend[^{]*\{[^}]*@media \(max-width:\s*720px\)/s);
   // Old single-column-at-720 rule for gate legend removed.
   assert.equal(/@media \(max-width:\s*720px\)\s*\{[^}]*notify-llm-gate-legend/s.test(css), false);
@@ -390,6 +391,7 @@ test('S5 llmPatchMatches fail path still reloads; busy cleared', async () => {
   });
   const panel = createLlmPanel({ onReload: async () => { reloads += 1; } });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData());
   const els = llmElements(doc);
   els.enabled.checked = false;

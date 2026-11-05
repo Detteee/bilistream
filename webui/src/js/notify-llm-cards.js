@@ -40,7 +40,7 @@ export function createCardsState() {
 }
 
 /// 把渲染函数绑到一份状态与一组回调上。
-export function bindCards(state = createCardsState(), handlers = {}) {
+export function bindCards(state = createCardsState(), handlers = {}, availability = {}) {
   const elements = () => llmElements();
 
 
@@ -2388,7 +2388,7 @@ function renderLlmInto(doc, els, current, options = {}) {
   if (els.configDirty) els.configDirty.hidden = options.dirty !== true;
 }
 
-  return {
+  const renderers = {
     renderLlmInto,
     renderProviders,
     renderModelSelect,
@@ -2420,6 +2420,11 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderSearchDirty,
     setText,
   };
+  return Object.fromEntries(Object.entries(renderers).map(([name, render]) => [name, (...args) => {
+    availability.before?.();
+    try { return render(...args); }
+    finally { availability.after?.(); }
+  }]));
 }
 
 /// 小工具：写一段文字（`null` 元素时什么都不做）。

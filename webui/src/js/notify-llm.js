@@ -16,6 +16,7 @@ export * from './notify-llm-forms.js';
 // 面板只有一份实例；`pending` 只接住「面板还没初始化就到了数据」这一种情况。
 let panel = null;
 let pending = null;
+let pendingStatus = null;
 
 export function initNotifyLlm(onReload) {
   if (panel) return;
@@ -23,6 +24,7 @@ export function initNotifyLlm(onReload) {
   initLlmTabs();
   panel = createLlmPanel({ onReload });
   panel.wire();
+  if (pendingStatus !== null) panel.status(pendingStatus);
   if (pending !== null) {
     const data = pending;
     pending = null;
@@ -33,7 +35,8 @@ export function initNotifyLlm(onReload) {
 }
 
 export function notifyLlmStatus(data) {
-  panel?.imageCollectionStatus(data?.image_collection ?? null);
+  pendingStatus = data;
+  panel?.status(data);
 }
 
 // 由 notify.js 在每次 GET /api/notify 成功后调用（它已经拿到整份 view）。

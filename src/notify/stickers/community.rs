@@ -1,6 +1,8 @@
 //! Fixed GitHub community index and bounded public repository downloads.
 use super::{invalid, protocol, Error};
+use crate::plugins::http::{download_file_limited, DownloadedFile};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::time::Duration;
 
 /// Tip-locked AstrBot community plaza (Foreman catalog 2026-11-03).
@@ -146,8 +148,60 @@ async fn fetch(url: reqwest::Url, limit: usize) -> Result<Vec<u8>, Error> {
             }
         })
 }
-pub async fn download_source(source: &Source) -> Result<Vec<u8>, Error> {
-    fetch(source.archive_url()?, protocol::MAX_ARCHIVE_BYTES).await
+pub(crate) async fn download_source(
+    source: &Source,
+    directory: &Path,
+) -> Result<DownloadedFile, Error> {
+    download_archive(
+        source.archive_url()?,
+        directory,
+        super::MAX_COMMUNITY_ARCHIVE_BYTES,
+        Duration::from_secs(180),
+    )
+    .await
+}
+
+async fn download_archive(
+    url: reqwest::Url,
+    directory: &Path,
+    limit: usize,
+    timeout: Duration,
+) -> Result<DownloadedFile, Error> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(timeout)
+        .user_agent("bilistream-sticker-packs")
+        .build()
+        .map_err(|_| Error::Network("下载连接未建立".into()))?;
+    download_file_limited(client.get(url), directory, "zip", limit as u64, timeout)
+        .await
+        .map_err(|error| {
+            let request_error = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<reqwest::Error>());
+            match error.kind() {
+                std::io::ErrorKind::InvalidData if error.to_string() == "下载文件为空" => {
+                    invalid("下载文件为空，未安装")
+                }
+                std::io::ErrorKind::InvalidData => invalid(&format!(
+                    "下载内容超过 {} MiB 上限，未安装",
+                    limit / (1024 * 1024)
+                )),
+                std::io::ErrorKind::TimedOut => Error::Network("下载超时，请重试".into()),
+                std::io::ErrorKind::WouldBlock => {
+                    Error::Network("已有下载正在进行，请稍后重试".into())
+                }
+                _ if request_error.is_some_and(reqwest::Error::is_timeout) => {
+                    Error::Network("下载超时，请重试".into())
+                }
+                _ if request_error.is_some_and(reqwest::Error::is_connect) => {
+                    Error::Network("无法连接 GitHub，请重试".into())
+                }
+                _ if error.raw_os_error().is_some() => Error::Io(error),
+                _ => Error::Network("下载中断，请检查来源和分支后重试".into()),
+            }
+        })
 }
 
 fn now_rfc3339() -> String {
@@ -275,6 +329,182 @@ pub fn index_view_failed(error_zh: impl Into<String>, refreshed_at: impl Into<St
 mod tests {
     use super::*;
 
+    fn download_paths(directory: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".download-"))
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn community_archives_stream_to_private_owned_files_with_bounded_safe_failures() {
+        let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
+        crate::install_crypto_provider();
+        let store = crate::notify::test_support::TestStore::new("community-file-download");
+        let directory = store.1.data_dir();
+        let app = axum::Router::new()
+            .route(
+                "/complete",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(futures_util::stream::iter(
+                        (0..3).map(|color| Ok::<_, std::io::Error>(vec![color; 256])),
+                    ))
+                }),
+            )
+            .route(
+                "/declared",
+                axum::routing::get(|| async { vec![0u8; 1024 * 1024 + 1] }),
+            )
+            .route(
+                "/chunked",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(futures_util::stream::iter(
+                        (0..5).map(|_| Ok::<_, std::io::Error>(vec![0; 256 * 1024])),
+                    ))
+                }),
+            )
+            .route("/empty", axum::routing::get(|| async { "" }))
+            .route(
+                "/failed",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "https://synthetic.invalid/upstream-secret",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let archive = download_archive(
+            reqwest::Url::parse(&format!("{base}/complete")).unwrap(),
+            directory,
+            1024 * 1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(archive.bytes(), 768);
+        assert_eq!(
+            std::fs::read(archive.path()).unwrap(),
+            (0..3).flat_map(|color| vec![color; 256]).collect::<Vec<_>>()
+        );
+        assert_eq!(download_paths(directory), [archive.path().to_path_buf()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(archive.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(archive);
+        assert!(download_paths(directory).is_empty());
+        for (route, code, message) in [
+            ("declared", "invalid_pack", "下载内容超过 1 MiB 上限，未安装"),
+            ("chunked", "invalid_pack", "下载内容超过 1 MiB 上限，未安装"),
+            ("empty", "invalid_pack", "下载文件为空，未安装"),
+            (
+                "failed",
+                "sticker_download",
+                "下载中断，请检查来源和分支后重试",
+            ),
+        ] {
+            let error = download_archive(
+                reqwest::Url::parse(&format!("{base}/{route}?secret=synthetic")).unwrap(),
+                directory,
+                1024 * 1024,
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(error.to_string(), message);
+            assert!(download_paths(directory).is_empty(), "{route}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn community_download_timeout_and_cancellation_remove_partial_archives() {
+        use futures_util::StreamExt;
+        use std::sync::Arc;
+
+        let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
+        crate::install_crypto_provider();
+        let store = crate::notify::test_support::TestStore::new("community-download-cancel");
+        let directory = store.1.data_dir();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held = Arc::clone(&release);
+        let app = axum::Router::new().route(
+            "/held",
+            axum::routing::get(move || {
+                let held = Arc::clone(&held);
+                async move {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(vec![1; 1024])
+                    });
+                    let last = futures_util::stream::once(async move {
+                        held.notified().await;
+                        Ok::<_, std::io::Error>(vec![2; 1024])
+                    });
+                    axum::body::Body::from_stream(first.chain(last))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url =
+            reqwest::Url::parse(&format!("http://{}/held", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let error = download_archive(url.clone(), directory, 2048, Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "sticker_download");
+        assert_eq!(error.to_string(), "下载超时，请重试");
+        assert!(download_paths(directory).is_empty());
+        release.notify_waiters();
+
+        let owned_directory = directory.to_path_buf();
+        let caller = tokio::spawn(async move {
+            download_archive(url, &owned_directory, 2048, Duration::from_secs(3)).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if download_paths(directory)
+                    .iter()
+                    .any(|path| path.metadata().is_ok_and(|metadata| metadata.len() == 1024))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!caller.is_finished());
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !download_paths(directory).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        release.notify_waiters();
+        server.abort();
+    }
+
     #[tokio::test]
     async fn index_download_and_parse_failures_remain_errors_instead_of_an_empty_catalog() {
         crate::install_crypto_provider();
@@ -336,13 +566,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_over_the_limit_is_distinct_from_an_interrupted_transfer() {
+        let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
         crate::install_crypto_provider();
+        let store = crate::notify::test_support::TestStore::new("community-download-interrupted");
+        let directory = store.1.data_dir();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             for response in [
-                "HTTP/1.1 200 OK\r\nContent-Length: 134217729\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n",
                 "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -353,14 +586,19 @@ mod tests {
             }
         });
         let url = reqwest::Url::parse(&format!("http://{address}/archive")).unwrap();
-        let oversized = fetch(url.clone(), protocol::MAX_ARCHIVE_BYTES)
+        let oversized =
+            download_archive(url.clone(), directory, 1024 * 1024, Duration::from_secs(3))
             .await
             .unwrap_err();
         assert_eq!(oversized.code(), "invalid_pack");
-        assert_eq!(oversized.to_string(), "下载内容超过 128 MiB 上限，未安装");
-        let interrupted = fetch(url, protocol::MAX_ARCHIVE_BYTES).await.unwrap_err();
+        assert_eq!(oversized.to_string(), "下载内容超过 1 MiB 上限，未安装");
+        assert!(download_paths(directory).is_empty());
+        let interrupted = download_archive(url, directory, 1024 * 1024, Duration::from_secs(3))
+            .await
+            .unwrap_err();
         assert_eq!(interrupted.code(), "sticker_download");
-        assert_eq!(interrupted.to_string(), "下载中断，请重试");
+        assert_eq!(interrupted.to_string(), "下载中断，请检查来源和分支后重试");
+        assert!(download_paths(directory).is_empty());
         server.await.unwrap();
     }
 

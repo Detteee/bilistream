@@ -22,6 +22,7 @@ export function renderKnowledgeGroups(doc,container,groups,scope,disabled,onChan
 }
 
 export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=false) {
+  const writeDisabled = disabled || state.writer?.writable === false || Boolean(state.knowledgePublicationPending);
   const rules=state.knowledgeSourceDraft || knowledgeSourceRules(view);
   const allRows=knowledgeSourceRows(view,rules);
   const filter=state.knowledgeFilter || 'all';
@@ -29,7 +30,7 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
   if(els.knowledgeCount) els.knowledgeCount.textContent=`${view?.knowledge?.length || 0} 份文档`;
   if(els.knowledgeEmpty) {els.knowledgeEmpty.hidden=rows.length>0;els.knowledgeEmpty.textContent=filter==='all'?'还没有文档。新建一份梗词或说明文档，也可以上传已有文件。':'没有符合筛选的来源。';}
   if(els.knowledgeFilter) {els.knowledgeFilter.value=filter;els.knowledgeFilter.disabled=disabled;}
-  for(const key of ['knowledgeNew','knowledgeNewGlossary','knowledgeUpload','knowledgeTitle','knowledgeFile']) if(els[key]) els[key].disabled=disabled;
+  for(const key of ['knowledgeNew','knowledgeNewGlossary','knowledgeUpload','knowledgeTitle','knowledgeFile']) if(els[key]) els[key].disabled=writeDisabled;
   if(els.knowledgeList) els.knowledgeList.replaceChildren(...rows.map(row=>{
     const node=el(doc,'div','notify-llm-source-row');node.dataset.sourceKey=row.key;
     const info=el(doc,'div','notify-llm-source-info');
@@ -37,25 +38,44 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     const note=row.doc ? `${row.kind} · ${row.doc.filename} · ${row.scope}${row.doc.source_pack ? ` · 来自 ${row.doc.source_pack}` : ''}` : `${row.kind} · 已导入 ${row.count} 份文档 · ${row.scope}`;
     info.append(el(doc,'small','settings-help-text',note));
     const modeLabel=el(doc,'label','notify-llm-source-mode');modeLabel.append(el(doc,'span','','回话'));
-    const select=el(doc,'select','notify-llm-source-reply');select.dataset.sourceKey=row.key;select.disabled=disabled;
+    const select=el(doc,'select','notify-llm-source-reply');select.dataset.sourceKey=row.key;select.disabled=writeDisabled;select.dataset.knowledgeWrite='';
     if(row.doc?.source_pack) {const opt=el(doc,'option','','跟随知识包');opt.value='inherit';select.append(opt);}
     for(const [value,label] of [['off','关'],['search','按需'],['always','常驻']]) {const opt=el(doc,'option','',label);opt.value=value;select.append(opt);}
     select.value=row.inherited ? 'inherit' : row.usage.reply;
     select.addEventListener('change',()=>handlers.changeKnowledgeSource?.(row.key,select.value,row.usage));modeLabel.append(select);
     const caption=el(doc,'label','notify-llm-check-row notify-llm-source-caption');
-    const input=el(doc,'input','notify-llm-source-caption-input');input.type='checkbox';input.dataset.sourceKey=row.key;input.checked=row.usage.caption;input.disabled=disabled;
+    const input=el(doc,'input','notify-llm-source-caption-input');input.type='checkbox';input.dataset.sourceKey=row.key;input.checked=row.usage.caption;input.disabled=writeDisabled;input.dataset.knowledgeWrite='';
     input.addEventListener('change',()=>handlers.changeKnowledgeCaption?.(row.key,input.checked,row.usage));caption.append(input,el(doc,'span','','开播附句'));
     const actions=el(doc,'div','notify-llm-source-actions');
     if(row.doc) {
       actions.append(button(doc,'打开',disabled,()=>handlers.openKnowledgeFile?.(row.doc.id)));
       const download=el(doc,'a','btn-ghost compact-btn','下载');download.href=knowledgeDownloadPath(row.doc.id);download.setAttribute('download',row.doc.filename);actions.append(download);
-      const remove=button(doc,'删除',disabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';actions.append(remove);
-    } else if(row.pack) {actions.append(button(doc,'导入文档',disabled,()=>handlers.selectKnowledgeImport?.(row.pack.id)));}
+      const remove=button(doc,'删除',writeDisabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';remove.dataset.knowledgeWrite='';actions.append(remove);
+    } else if(row.pack) {const importButton=button(doc,'导入文档',writeDisabled,()=>handlers.selectKnowledgeImport?.(row.pack.id));importButton.dataset.knowledgeWrite='';actions.append(importButton);}
     node.append(info,modeLabel,caption,actions);return node;
   }));
   renderEditor(doc,els,view,state,handlers,disabled);
   renderImport(doc,els,view,state,handlers,disabled);
   renderPreview(doc,els,view,state,disabled);
+  updateKnowledgeAvailability(els,state,disabled);
+}
+
+export function updateKnowledgeAvailability(els,state,disabled=false) {
+  const readonly=state.writer?.writable === false || Boolean(state.knowledgePublicationPending);
+  const writeDisabled=disabled || readonly;
+  for(const key of ['knowledgeNew','knowledgeNewGlossary','knowledgeUpload','knowledgeTitle','knowledgeFile','knowledgeEditorKind','knowledgeEditorScopeAll','knowledgeEditorScopeGroups']) {
+    if(els[key])els[key].disabled=writeDisabled;
+  }
+  for(const key of ['knowledgeEditorTitle','knowledgeEditorFilename','knowledgeEditorBody']) {
+    if(els[key]){els[key].disabled=disabled;els[key].readOnly=readonly;}
+  }
+  for(const container of [els.knowledgeList,els.knowledgeEditorScopeList]) {
+    for(const control of container?.querySelectorAll?.('[data-knowledge-write], input') || [])control.disabled=writeDisabled;
+  }
+  if(els.knowledgeEditorSave)els.knowledgeEditorSave.disabled=writeDisabled || !knowledgeDraftDirty(state.knowledgeDraft);
+  if(els.knowledgeImportSubmit)els.knowledgeImportSubmit.disabled=writeDisabled || !els.knowledgeImportPack?.value;
+  if(els.knowledgeEditorCancel)els.knowledgeEditorCancel.disabled=disabled;
+  if(els.knowledgeEditorReload){els.knowledgeEditorReload.hidden=!state.knowledgeDraft;els.knowledgeEditorReload.disabled=disabled;}
 }
 
 function renderEditor(doc,els,view,state,handlers,disabled) {

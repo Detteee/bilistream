@@ -1,246 +1,404 @@
 import { getJson, jsonRequest } from './api.js';
 import { isViewActive } from './state.js';
-import { createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine, assistantLine } from './notify-bili-state.js';
+import { nodeManagementUrl } from './notify-management.js';
+import {
+  createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine,
+  assistantLine, biliManagementView, policySummary,
+} from './notify-bili-state.js';
 
 const PATH = '/api/danmaku-bot';
-const $ = id => document.getElementById(`notify-bili-${id}`);
-const draft = createBiliDraft();
-let status = null;
-let documents = null;
-let memory = null;
-let busy = false;
-let refreshing = false;
-let attempt = null;
-let sequence = 0;
-let pollTimer = null;
-let polling = false;
-let initialized = false;
 
-function visible() { return isViewActive('notify') && !document.hidden && Boolean($('panel')?.open); }
-function message(text, failed = false) {
-  $('message').textContent = text;
-  $('message').classList.toggle('is-invalid', failed);
-}
-function setBusy(value) {
-  busy = value;
-  for (const button of $('panel').querySelectorAll('button[data-bili-action]')) button.disabled = value;
-  if (!value) paint();
-}
-async function request(method, path, body) {
-  const result = await jsonRequest(method, `${PATH}${path}`, body, { replayAfterLogin: false });
-  if (!result?.success) throw new Error(result?.message || '操作未完成');
-  return result.data;
-}
-async function action(fn) {
-  if (busy) return;
-  setBusy(true);
-  try { await fn(); }
-  catch (error) { message(error.status === 409 ? `${error.message}；当前草稿已保留。` : error.message, true); }
-  finally { setBusy(false); }
-}
+export function createBiliController({
+  doc = document, read = getJson, write = jsonRequest, config = () => window.configData,
+  confirm = text => window.confirm(text), active = () => isViewActive('notify'),
+  timers = globalThis,
+} = {}) {
+  const $ = id => doc.getElementById(`notify-bili-${id}`);
+  const draft = createBiliDraft();
+  const sourceControls = new Map();
+  const sourceNotice = doc.createElement('p');
+  let status = null;
+  let documents = null;
+  let sourceError = '';
+  let sourcesLoading = false;
+  let memory = null;
+  let busy = false;
+  let refreshing = null;
+  let refreshSourcesRequested = false;
+  let attempt = null;
+  let sequence = 0;
+  let pollTimer = null;
+  let polling = false;
+  let interval = null;
+  let initialized = false;
+  let policyError = '';
 
-function paintSources() {
-  const selected = draft.value?.knowledge_docs || {};
-  const list = $('sources');
-  const rows = sourceRows(documents, selected);
-  if (!rows.length) {
-    list.replaceChildren();
-    const empty = document.createElement('p');
-    empty.className = 'settings-help-text';
-    empty.textContent = documents ? '知识库暂无文件。请在共用“知识与梗”中导入文件，再选择允许本直播间使用的来源。' : '展开后读取共用知识库。';
-    list.append(empty);
-    return;
+  const visible = () => active() && !doc.hidden && Boolean($('panel')?.open);
+  const management = () => biliManagementView(status, config());
+  const text = (id, value) => { if ($(id)) $(id).textContent = value; };
+  function message(value, failed = false) {
+    text('message', value);
+    $('message')?.classList.toggle('is-invalid', failed);
   }
-  // Rebuild only when rows actually change; status polls retain focused selects.
-  const signature = JSON.stringify(rows);
-  if (list.dataset.signature === signature) return;
-  list.dataset.signature = signature;
-  const nodes = rows.map(row => {
-    const label = document.createElement('label'); label.className = 'notify-bili-source';
-    const title = document.createElement('span'); title.textContent = row.title;
-    const select = document.createElement('select');
-    select.setAttribute('aria-label', `${row.title} · 直播间使用方式`);
-    for (const [value,text] of [['off','不使用'],['search','相关时检索'],['always','优先参考']]) {
-      const option = document.createElement('option'); option.value = value; option.textContent = text; select.append(option);
+  function policyMessage(value) {
+    policyError = value;
+    text('policy-error', value);
+    if ($('policy-error')) $('policy-error').hidden = !value;
+  }
+  function admission(kind = 'policy') {
+    const view = management();
+    if (kind === 'memory') {
+      if (!view.memoryWritable) throw new Error(`请在当前聊天节点 ${nodeLine(status?.ai_owner)} 清理直播间记忆。`);
+    } else if (!(kind === 'bind' ? view.bind : view.writable)) {
+      throw new Error(view.text);
     }
-    select.value = row.eligible ? row.reply : 'off';
-    select.disabled = !row.eligible;
-    if (!row.eligible) title.textContent += '（仅限原 QQ 群）';
-    select.addEventListener('change', () => {
-      const grants = draft.value.knowledge_docs;
-      if (select.value === 'off') delete grants[row.id];
-      else grants[row.id] = { reply: select.value, caption: row.caption };
-      draft.edit({ knowledge_docs: grants });
-      list.dataset.signature = JSON.stringify(sourceRows(documents,grants));
-      paintDirty();
+  }
+  async function request(method, path, body) {
+    const result = await write(method, `${PATH}${path}`, body, { replayAfterLogin: false });
+    if (!result?.success) throw new Error(result?.message || '操作未完成');
+    return result.data;
+  }
+  async function readStatus() {
+    const response = await read(PATH);
+    if (!response?.success || !response.data?.policy) throw new Error(response?.message || '读取直播间助手失败');
+    return response.data;
+  }
+  async function action(fn, scope = 'general') {
+    if (busy) return;
+    const pendingRefresh = refreshing;
+    busy = true;
+    if (scope === 'policy') policyMessage('');
+    message('');
+    paint();
+    let focusAfter = null;
+    try { if (pendingRefresh) await pendingRefresh; await fn(); }
+    catch (error) {
+      focusAfter = error.field;
+      const conflict = scope === 'policy' && error.status === 409;
+      if (conflict) draft.markConflict();
+      const value = conflict ? `${error.message}；当前草稿已保留，请读取最新版本后确认重试。` : error.message;
+      if (scope === 'policy') policyMessage(value);
+      message(value, true);
+    } finally { busy = false; paint(); if (focusAfter) $(focusAfter)?.focus(); }
+  }
+  function edited() {
+    policyMessage('');
+    message('');
+    paintPolicy();
+  }
+  function paintSources() {
+    const list = $('sources');
+    if (!list) return;
+    const rows = sourceRows(documents, draft.value?.knowledge_docs || {});
+    const controls = [];
+    if (sourceError || sourcesLoading || !rows.length) {
+      sourceNotice.className = sourceError ? 'settings-help-text is-invalid' : 'settings-help-text';
+      sourceNotice.textContent = sourceError ? `${sourceError}；点击“刷新状态”重试。`
+        : sourcesLoading ? '正在读取共用知识来源…'
+          : documents ? '知识库暂无文件。请在共用“知识与梗”中导入文件，再刷新来源。' : '展开后读取共用知识库。';
+      controls.push(sourceNotice);
+    }
+    for (const row of rows) {
+      let control = sourceControls.get(row.id);
+      if (!control) {
+        const label = doc.createElement('label'); label.className = 'notify-bili-source';
+        const title = doc.createElement('span');
+        const select = doc.createElement('select');
+        select.dataset.documentId = row.id;
+        for (const [value, title] of [['off', '不使用'], ['search', '相关时检索'], ['always', '优先参考']]) {
+          const option = doc.createElement('option'); option.value = value; option.textContent = title; select.append(option);
+        }
+        select.addEventListener('change', () => {
+          if (select.disabled || !management().writable || !draft.value) return;
+          const grants = draft.value.knowledge_docs || {};
+          const caption = Boolean(grants[row.id]?.caption);
+          if (select.value === 'off') delete grants[row.id];
+          else grants[row.id] = { reply: select.value, caption };
+          draft.edit({ knowledge_docs: grants });
+          edited();
+        });
+        label.append(title, select);
+        control = { label, title, select };
+        sourceControls.set(row.id, control);
+      }
+      control.title.textContent = row.title + (row.eligible ? '' : '（仅限原 QQ 群）');
+      control.select.setAttribute('aria-label', `${row.title} · 直播间使用方式`);
+      const selected = row.eligible ? row.reply : 'off';
+      if (control.select.value !== selected) control.select.value = selected;
+      control.select.disabled = busy || !management().writable || !row.eligible;
+      controls.push(control.label);
+    }
+    const current = Array.from(list.children);
+    if (current.length !== controls.length || current.some((node, index) => node !== controls[index])) list.replaceChildren(...controls);
+    const ids = new Set(rows.map(row => row.id));
+    for (const id of sourceControls.keys()) if (!ids.has(id)) sourceControls.delete(id);
+  }
+  function paintPolicy() {
+    const view = management();
+    const policy = draft.value;
+    const errors = draft.errors;
+    const inputs = draft.inputs;
+    for (const id of ['enabled', 'episodic', 'members']) {
+      if (policy) $(id).checked = Boolean(policy[id]);
+      $(id).disabled = busy || !view.writable || !policy;
+    }
+    for (const id of ['talk', 'talk-value']) {
+      const raw = inputs.talk;
+      if ((id !== 'talk' || !errors.talk) && $(id).value !== raw) $(id).value = raw;
+      $(id).disabled = busy || !view.writable || !policy;
+      $(id).setAttribute('aria-invalid', errors.talk ? 'true' : 'false');
+    }
+    for (const kind of ['task', 'judge']) {
+      const field = `${kind}_limit`;
+      const enabled = policy?.[field] != null;
+      $(`${kind}-limit-enabled`).checked = enabled;
+      $(`${kind}-limit-enabled`).disabled = busy || !view.writable || !policy;
+      if ($(`${kind}-limit`).value !== inputs[field]) $(`${kind}-limit`).value = inputs[field];
+      $(`${kind}-limit`).disabled = busy || !view.writable || !enabled;
+      $(`${kind}-limit`).setAttribute('aria-invalid', errors[field] ? 'true' : 'false');
+    }
+    const policyBlocked = policy?.enabled && status?.account?.takeover_ready !== true;
+    $('save').disabled = busy || !view.writable || !draft.dirty || draft.conflict || Boolean(policyBlocked);
+    $('reload').disabled = busy || Boolean(refreshing);
+    if ($('policy-retry')) {
+      $('policy-retry').hidden = !draft.conflict;
+      $('policy-retry').disabled = busy || Boolean(refreshing);
+    }
+    text('draft', draft.dirty ? '有未保存的直播间设置' : policy ? '与已保存设置一致' : '正在读取直播间设置');
+    const feedback = policyError || Object.values(errors)[0] || (draft.conflict ? '保存版本已变化。请先读取最新版本，确认后再保存草稿。' : '')
+      || (policyBlocked ? '候选节点能力尚未就绪；可先关闭聊天并保存其他设置。' : '')
+      || (view.writable ? '' : view.text + (draft.dirty ? '当前草稿已保留在本页。' : ''));
+    text('policy-error', feedback);
+    if ($('policy-error')) $('policy-error').hidden = !feedback;
+    paintSources();
+  }
+  function paintLogin() {
+    $('commit').disabled = busy || !management().bind || attempt?.retired || attempt?.state !== 'ready';
+    $('cancel').disabled = busy || !attempt;
+    if (!attempt) return;
+    if (attempt.retired || !management().bind) {
+      text('login-state', `${management().text}本次扫码的节点或账号状态已变化，请取消后重新扫码。`);
+    } else if (attempt.state === 'ready') {
+      text('login-state', `将使用 ${attempt.identity?.name || '此账号'}（UID ${attempt.identity?.uid || '待确认'}）在主账号直播间收发弹幕。`);
+    } else if (attempt.state === 'expired') {
+      text('login-state', '二维码已过期，请取消后重新扫码。');
+    } else if (attempt.error) {
+      text('login-state', attempt.error);
+    } else {
+      text('login-state', '使用专用机器人账号扫描二维码，确认后再绑定。');
+    }
+  }
+  function paint() {
+    const account = status?.account || {};
+    const view = management();
+    for (const button of $('panel').querySelectorAll('button[data-bili-action]')) button.disabled = busy;
+    $('refresh').disabled = busy || Boolean(refreshing);
+    text('management-text', view.text);
+    if ($('management')) $('management').dataset.state = view.kind;
+    const link = $('management-link');
+    if (link) {
+      const url = view.kind === 'remote' ? nodeManagementUrl(config(), view.owner) : null;
+      link.hidden = !url;
+      if (url) { link.href = url; link.textContent = `打开 ${view.owner} 管理`; }
+      else link.removeAttribute('href');
+    }
+    if (status) {
+      const line = accountLine(account);
+      text('identity', line.name); text('health', line.state); text('effective', line.effective);
+      text('room', account.room_id > 0 ? `直播间 ${account.room_id} · 主账号 UID ${account.broadcaster_uid || '待确认'}` : '主账号直播间尚未配置');
+      text('nodes', `通知与指令：${nodeLine(status.mechanical_node)} · 聊天：${nodeLine(status.ai_owner)}`);
+      text('length', lengthLine(status.transport?.length));
+      text('delivery', deliveryLine(status.transport?.last_send));
+      text('sync', account.sync_ready ? '账号与设置同步就绪' : '等待账号与设置同步完成');
+      text('assistant', assistantLine(status.assistant, status.policy));
+    }
+    for (const id of ['bind', 'check', 'unbind']) $(id).disabled = busy || !view.writable || (id === 'bind' ? !view.bind : !account.configured);
+    $('memory-clear').disabled = busy || !view.memoryWritable;
+    text('memory-access', view.memoryWritable ? '本节点可清理直播间记忆。' : `可在此查阅；清理记忆由当前聊天节点 ${nodeLine(status?.ai_owner)} 管理。`);
+    paintPolicy();
+    paintLogin();
+  }
+  async function loadSources() {
+    sourcesLoading = true; sourceError = ''; paintSources();
+    try {
+      const response = await read(`${PATH}/sources`);
+      if (!response?.success || !Array.isArray(response.data?.documents)) throw new Error(response?.message || '读取知识来源失败');
+      documents = response.data.documents;
+    } catch (error) { sourceError = error.message || '读取知识来源失败'; }
+    finally { sourcesLoading = false; paintSources(); }
+  }
+  async function refresh({ sources = false } = {}) {
+    if (!visible() || busy) return;
+    refreshSourcesRequested ||= sources;
+    if (refreshing) return refreshing;
+    refreshing = (async () => {
+      try {
+        const data = await readStatus();
+        if (!visible()) return;
+        status = data; draft.receive(data);
+        if (attempt && (!management().bind || status.account.revision !== attempt.base)) attempt.retired = true;
+        paint(); schedulePoll();
+        if (documents === null || refreshSourcesRequested) {
+          refreshSourcesRequested = false;
+          await loadSources();
+        }
+      } catch (error) {
+        refreshSourcesRequested = false;
+        if (visible()) { status = null; message(error.message, true); paint(); }
+      }
+    })();
+    try { await refreshing; }
+    finally {
+      refreshing = null; paint();
+      if (refreshSourcesRequested && visible()) return refresh();
+    }
+  }
+  function stopPoll() { if (pollTimer) timers.clearTimeout(pollTimer); pollTimer = null; }
+  function schedulePoll() {
+    stopPoll();
+    if (!visible() || polling || !management().bind || attempt?.retired || attempt?.state !== 'waiting') return;
+    pollTimer = timers.setTimeout(pollLogin, 2000);
+  }
+  async function pollLogin() {
+    if (!visible() || polling || !management().bind || attempt?.retired || attempt?.state !== 'waiting') return;
+    const current = sequence;
+    const id = attempt.id;
+    polling = true;
+    try {
+      const result = await request('POST', '/account/login/poll', { attempt_id: id });
+      if (sequence !== current || attempt?.id !== id) return;
+      Object.assign(attempt, { state: result.state, identity: result.identity, error: '' });
+      paintLogin();
+      if (result.state === 'ready' && !$('commit').disabled && visible()) $('commit').focus();
+    } catch (error) {
+      if (sequence === current && attempt) { attempt.error = error.message; paintLogin(); }
+    } finally { polling = false; if (sequence === current) schedulePoll(); }
+  }
+  async function cancelAttempt() {
+    const previous = attempt;
+    sequence += 1; stopPoll(); attempt = null;
+    $('login').hidden = true; $('qr').removeAttribute('src');
+    if (previous) await request('POST', '/account/login/cancel', { attempt_id: previous.id });
+  }
+  async function loadMemory() {
+    const response = await read(`${PATH}/memory`);
+    if (!response?.success) throw new Error(response?.message || '记忆读取未完成');
+    memory = response.data;
+    const episodes = memory.episodes || [];
+    const members = memory.members || [];
+    const rows = [...episodes.map(row => row.text), ...members.map(row => `${row.label || '观众'}：${row.facts}`)];
+    text('memory-summary', rows.length ? `直播间里的事 ${episodes.length} 条 · 观众备注 ${members.length} 条` : '本直播间还没有长期记忆。');
+    $('memory-list').replaceChildren(...rows.map(value => { const item = doc.createElement('li'); item.textContent = value; return item; }));
+  }
+  const onVisibility = () => { if (visible()) { refresh(); schedulePoll(); } else stopPoll(); };
+  function init() {
+    if (initialized || !$('panel')) return;
+    initialized = true;
+    $('panel').addEventListener('toggle', onVisibility);
+    doc.addEventListener('visibilitychange', onVisibility);
+    interval = timers.setInterval(() => { if (visible()) refresh(); }, 15000);
+    $('memory-panel').addEventListener('toggle', () => { if ($('memory-panel').open && visible()) return action(loadMemory); });
+    $('memory-refresh').addEventListener('click', () => action(loadMemory));
+    $('memory-clear').addEventListener('click', () => action(async () => {
+      admission('memory');
+      if (!memory) await loadMemory();
+      if (!confirm('清空本直播间的长期记忆？直播间里的事与观众备注都会删除。')) return;
+      admission('memory');
+      await request('DELETE', '/memory', { expected_revision: memory.revision });
+      await loadMemory(); message('本直播间的长期记忆已清空');
+    }));
+    $('refresh').addEventListener('click', () => refresh({ sources: true }));
+    for (const id of ['enabled', 'episodic', 'members']) $(id).addEventListener('change', () => {
+      if ($(id).disabled || !management().writable) return;
+      draft.edit({ [id]: $(id).checked }); edited();
     });
-    label.append(title,select); return label;
-  });
-  list.replaceChildren(...nodes);
-}
-function paintDirty() {
-  $('save').disabled = busy || !status?.account?.writer_local || !status?.account?.sync_ready || !draft.dirty;
-  $('draft').textContent = draft.dirty ? '有未保存的直播间设置' : '直播间设置已保存';
-}
-function paint() {
-  if (!status) return;
-  const account = status.account || {};
-  const line = accountLine(account);
-  $('identity').textContent = line.name;
-  $('health').textContent = line.state;
-  $('effective').textContent = line.effective;
-  $('room').textContent = account.room_id > 0 ? `直播间 ${account.room_id} · 主账号 UID ${account.broadcaster_uid || '待确认'}` : '主账号直播间尚未配置';
-  $('nodes').textContent = `通知与指令：${nodeLine(status.mechanical_node)} · 聊天：${nodeLine(status.ai_owner)}`;
-  $('length').textContent = lengthLine(status.transport?.length);
-  $('delivery').textContent = deliveryLine(status.transport?.last_send);
-  $('sync').textContent = account.sync_ready ? '账号与设置同步就绪' : '等待节点升级或同步完成';
-  $('assistant').textContent = assistantLine(status.assistant,status.policy);
-  const policy = draft.value;
-  if (policy) {
-    $('enabled').checked = policy.enabled;
-    $('talk').value = policy.talk;
-    $('talk-value').value = policy.talk;
-    $('episodic').checked = policy.episodic;
-    $('members').checked = policy.members;
-    $('task-limit-enabled').checked = policy.task_limit != null;
-    $('task-limit').value = policy.task_limit ?? 60;
-    $('judge-limit-enabled').checked = policy.judge_limit != null;
-    $('judge-limit').value = policy.judge_limit ?? 60;
+    for (const id of ['talk', 'talk-value']) $(id).addEventListener('input', () => {
+      if ($(id).disabled || !management().writable) return;
+      draft.editNumber('talk', $(id).value); edited();
+    });
+    for (const kind of ['task', 'judge']) {
+      $(`${kind}-limit`).addEventListener('input', () => {
+        if ($(`${kind}-limit`).disabled || !management().writable) return;
+        draft.editNumber(`${kind}_limit`, $(`${kind}-limit`).value); edited();
+      });
+      $(`${kind}-limit-enabled`).addEventListener('change', () => {
+        if ($(`${kind}-limit-enabled`).disabled || !management().writable) return;
+        draft.setLimit(`${kind}_limit`, $(`${kind}-limit-enabled`).checked); edited();
+      });
+    }
+    $('save').addEventListener('click', () => action(async () => {
+      admission();
+      const errors = draft.errors;
+      if (Object.keys(errors).length) {
+        const field = Object.keys(errors)[0];
+        throw Object.assign(new Error(errors[field]), { field: field === 'talk' ? 'talk-value' : field.replace('_', '-') });
+      }
+      if (draft.value.enabled && status.account.takeover_ready !== true) throw new Error('候选节点能力尚未就绪，暂不能启用聊天。');
+      const data = await request('PUT', '', draft.payload());
+      status = data; draft.replace(data); message('直播间设置已保存');
+    }, 'policy'));
+    $('reload').addEventListener('click', () => action(async () => {
+      if ((draft.dirty || draft.conflict) && !confirm('放弃本页未保存的直播间设置，并读取最新设置？')) return;
+      status = await readStatus(); draft.replace(status);
+      await loadSources(); message('已读取最新设置');
+    }, 'policy'));
+    $('policy-retry')?.addEventListener('click', () => action(async () => {
+      const latest = await readStatus();
+      status = latest;
+      if (!confirm(`服务器当前设置：${policySummary(latest.policy)}\n保留本页草稿，以此版本为基线？再次保存会替换服务器的直播间设置。`)) return;
+      draft.rebase(latest); policyMessage('已读取最新版本并保留草稿，请检查后再次保存。');
+      await loadSources();
+    }, 'policy'));
+    $('bind').addEventListener('click', () => action(async () => {
+      admission('bind'); await cancelAttempt(); admission('bind');
+      const current = ++sequence;
+      const base = status.account.revision;
+      const data = await request('POST', '/account/login', { expected_revision: base });
+      if (sequence !== current) return;
+      attempt = { id: data.attempt_id, state: 'waiting', base };
+      $('login').hidden = false; $('qr').src = data.qr_image;
+      schedulePoll(); message('二维码已生成');
+    }));
+    $('cancel').addEventListener('click', () => action(cancelAttempt));
+    $('commit').addEventListener('click', () => action(async () => {
+      admission('bind');
+      if (attempt?.retired || attempt?.state !== 'ready') return;
+      const data = await request('POST', '/account/login/commit', { attempt_id: attempt.id, expected_revision: attempt.base });
+      sequence += 1; stopPoll(); attempt = null; $('login').hidden = true; $('qr').removeAttribute('src');
+      status = data; draft.receive(data); message('专用账号已绑定，主账号直播设置保持原样');
+    }));
+    $('check').addEventListener('click', () => action(async () => {
+      admission();
+      const data = await request('POST', '/account/check', { expected_revision: status.account.revision });
+      message(data.state === 'unavailable' ? '暂时无法确认登录状态，稍后再检查' : '账号检查完成');
+      status = await readStatus(); draft.receive(status);
+    }));
+    $('unbind').addEventListener('click', () => action(async () => {
+      admission();
+      const data = await request('DELETE', '/account', { expected_revision: status.account.revision });
+      await cancelAttempt(); status = data; draft.receive(data); message('已解绑，主账号继续发送通知与指令，聊天回复暂停');
+    }));
+    $('preview').addEventListener('click', () => action(async () => {
+      const data = await request('POST', '/preview', { text: $('preview-input').value });
+      const lines = ['知识参考', ...(data.hits || []), '相关记忆', ...(data.memory || [])];
+      if (data.rendered?.length) lines.push('弹幕输出预览', ...data.rendered);
+      text('preview-output', lines.join('\n'));
+      message('已按保存的直播间设置预览；没有调用模型或发送弹幕');
+    }));
+    paint();
   }
-  for (const id of ['bind','check','unbind']) $(id).disabled = busy || !account.writer_local || !account.sync_ready || (id !== 'bind' && !account.configured);
-  if (account.takeover_ready === false) $('bind').disabled = true;
-  $('commit').disabled = busy || attempt?.state !== 'ready';
-  $('memory-clear').disabled = busy || !status.assistant?.holder_ready;
-  paintDirty();
+  function destroy() {
+    stopPoll();
+    if (interval) timers.clearInterval(interval);
+    doc.removeEventListener('visibilitychange', onVisibility);
+    $('panel')?.removeEventListener('toggle', onVisibility);
+  }
+  return { init, refresh, destroy };
 }
 
-export async function refreshBili() {
-  if (!visible() || refreshing || busy) return;
-  schedulePoll();
-  refreshing = true;
-  try {
-    const response = await getJson(PATH);
-    if (!response.success) throw new Error(response.message || '读取直播间助手失败');
-    if (!visible()) return;
-    status = response.data; draft.receive(status); paint();
-    if (documents === null) {
-      const response = await getJson(`${PATH}/sources`);
-      if (visible() && response.success) { documents = response.data.documents; paintSources(); }
-    }
-  } catch (error) { if (visible()) message(error.message,true); }
-  finally { refreshing = false; }
-}
-
-function stopPoll() { if (pollTimer) clearTimeout(pollTimer); pollTimer = null; }
-function schedulePoll() {
-  stopPoll();
-  if (!visible() || polling || !attempt || attempt.state !== 'waiting') return;
-  pollTimer = setTimeout(pollLogin,2000);
-}
-async function pollLogin() {
-  if (!visible() || polling || !attempt || attempt.state !== 'waiting') return;
-  const current = sequence;
-  const id = attempt.id;
-  polling = true;
-  try {
-    const result = await request('POST','/account/login/poll',{attempt_id:id});
-    if (sequence !== current || attempt?.id !== id) return;
-    attempt.state = result.state;
-    if (result.state === 'ready') {
-      $('login-state').textContent = `将使用 ${result.identity.name || '此账号'}（UID ${result.identity.uid}）在主账号直播间收发弹幕。`;
-      $('commit').disabled = false;
-      $('commit').focus();
-    } else if (result.state === 'expired') {
-      $('login-state').textContent = '二维码已过期，请重新扫码。';
-    }
-  } catch (error) { if (sequence === current) $('login-state').textContent = error.message; }
-  finally { polling = false; if (sequence === current) schedulePoll(); }
-}
-async function cancelAttempt() {
-  const previous = attempt;
-  sequence += 1; stopPoll(); attempt = null;
-  $('login').hidden = true; $('qr').removeAttribute('src');
-  if (previous) await request('POST','/account/login/cancel',{attempt_id:previous.id});
-}
-
-
-async function loadMemory() {
-  const response=await getJson(`${PATH}/memory`);
-  if (!response.success) throw new Error(response.message || '记忆读取未完成');
-  memory=response.data;
-  const episodes=memory.episodes || [];
-  const members=memory.members || [];
-  $('memory-summary').textContent=`直播间里的事 ${episodes.length} 条 · 观众备注 ${members.length} 条`;
-  const rows=[...episodes.map(row=>row.text),...members.map(row=>`${row.label || '观众'}：${row.facts}`)];
-  $('memory-list').replaceChildren(...rows.map(text=>{const li=document.createElement('li');li.textContent=text;return li;}));
-  if(!rows.length)$('memory-summary').textContent='本直播间还没有长期记忆。';
-}
-
+let controller;
 export function initBili() {
-  if (initialized || !$('panel')) return;
-  initialized = true;
-  $('panel').addEventListener('toggle',()=>{ if (visible()) { refreshBili(); schedulePoll(); } else stopPoll(); });
-  document.addEventListener('visibilitychange',()=>{ if (visible()) { refreshBili(); schedulePoll(); } else stopPoll(); });
-  setInterval(()=>{ if (visible()) refreshBili(); },15000);
-  $('memory-panel').addEventListener('toggle',()=>{if ($('memory-panel').open && visible()) action(loadMemory);});
-  $('memory-refresh').addEventListener('click',()=>action(loadMemory));
-  $('memory-clear').addEventListener('click',()=>action(async()=>{
-    if (!memory) await loadMemory();
-    if (!window.confirm('清空本直播间的长期记忆？直播间里的事与观众备注都会删除。')) return;
-    await request('DELETE','/memory',{expected_revision:memory.revision});
-    await loadMemory();message('本直播间的长期记忆已清空');
-  }));
-  $('refresh').addEventListener('click',()=>refreshBili());
-  for (const id of ['enabled','episodic','members']) $(id).addEventListener('change',()=>{draft.edit({[id]:$(id).checked});paintDirty();});
-  for (const id of ['talk','talk-value']) $(id).addEventListener('input',()=>{
-    const number = Math.max(0,Math.min(100,Number($(id).value)||0));
-    $('talk').value=number; $('talk-value').value=number; draft.edit({talk:number});paintDirty();
-  });
-  for (const kind of ['task','judge']) {
-    for (const suffix of ['limit','limit-enabled']) $(`${kind}-${suffix}`).addEventListener('change',()=>{
-      const value = $(`${kind}-limit-enabled`).checked ? Math.max(1,Math.min(1200,Number($(`${kind}-limit`).value)||60)) : null;
-      draft.edit({[`${kind}_limit`]:value}); paintDirty();
-    });
-  }
-  $('save').addEventListener('click',()=>action(async()=>{
-    const data=await request('PUT','',draft.payload()); status=data;draft.replace(data);paintSources();message('直播间设置已保存');
-  }));
-  $('reload').addEventListener('click',()=>action(async()=>{
-    const response=await getJson(PATH); if (!response.success) throw new Error(response.message);
-    status=response.data;draft.replace(status);paintSources();message('已读取最新设置');
-  }));
-  $('bind').addEventListener('click',()=>action(async()=>{
-    await cancelAttempt();
-    const current=++sequence;
-    const base=status.account.revision;
-    const data=await request('POST','/account/login',{expected_revision:base});
-    if (sequence!==current) return;
-    attempt={id:data.attempt_id,state:'waiting',base};
-    $('login').hidden=false; $('qr').src=data.qr_image;
-    $('login-state').textContent='使用专用机器人账号扫描二维码，确认后再绑定。';
-    schedulePoll(); message('二维码已生成');
-  }));
-  $('cancel').addEventListener('click',()=>action(cancelAttempt));
-  $('commit').addEventListener('click',()=>action(async()=>{
-    if (attempt?.state!=='ready') return;
-    const data=await request('POST','/account/login/commit',{attempt_id:attempt.id,expected_revision:attempt.base});
-    sequence+=1;stopPoll();attempt=null;$('login').hidden=true;$('qr').removeAttribute('src');
-    status=data;draft.receive(data);message('专用账号已绑定，主账号直播设置保持原样');
-  }));
-  $('check').addEventListener('click',()=>action(async()=>{
-    const data=await request('POST','/account/check',{expected_revision:status.account.revision});
-    message(data.state==='unavailable'?'暂时无法确认登录状态，稍后再检查':'账号检查完成');
-    const response=await getJson(PATH);if(response.success){status=response.data;draft.receive(status);}
-  }));
-  $('unbind').addEventListener('click',()=>action(async()=>{
-    const data=await request('DELETE','/account',{expected_revision:status.account.revision});
-    await cancelAttempt(); status=data;draft.receive(data);message('已解绑，主账号继续发送通知与指令，聊天回复暂停');
-  }));
-  $('preview').addEventListener('click',()=>action(async()=>{
-    const data=await request('POST','/preview',{text:$('preview-input').value});
-    const lines=['知识参考',...(data.hits||[]),'相关记忆',...(data.memory||[])];
-    if (data.rendered?.length) lines.push('弹幕输出预览',...data.rendered);
-    $('preview-output').textContent=lines.join('\n') || '没有命中已授权的知识或记忆。';
-    message('已按保存的直播间设置预览；没有调用模型或发送弹幕');
-  }));
+  controller ||= createBiliController();
+  controller.init();
 }
+export async function refreshBili() { await controller?.refresh(); }

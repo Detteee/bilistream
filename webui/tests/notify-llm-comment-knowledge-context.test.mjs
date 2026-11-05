@@ -120,12 +120,12 @@ test('prefer help copy covers 接话 / pin-on-miss / ≠ caption ≠ 知识库�
   assert.equal(LLM_KNOWLEDGE_PREFER_MISSING, '未导入');
 });
 
-test('频道知识 switch help distinguishes inject ≠ caption ≠ kb_search', () => {
+test('频道知识 switch copy explains reply references and separately selected opening captions', () => {
   const knowledge = LLM_SWITCHES.find(item => item.key === 'knowledge');
   assert.ok(knowledge);
-  assert.match(knowledge.help, /【频道知识】|标准/);
-  assert.match(knowledge.help, /caption|开播通知/);
-  assert.match(knowledge.help, /kb_search/);
+  assert.match(knowledge.help, /回话.*频道资料/);
+  assert.match(knowledge.help, /来源.*使用方式/);
+  assert.match(knowledge.help, /开播附句单独选择/);
 });
 
 test('normalizeKnowledgePreferPacks trims dedupes preserves order and caps', () => {

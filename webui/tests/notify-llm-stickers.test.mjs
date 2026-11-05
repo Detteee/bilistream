@@ -15,6 +15,7 @@ const {
   llmPatch,
   llmView,
   notifyLlmUpdate,
+  notifyLlmStatus,
   renderLlmInto,
   renderStickersInto,
   stickerDeletePath,
@@ -244,7 +245,7 @@ test('缩略图走同源 GET，alt / lazy / cover 都在', async () => {
   assert.match(css, /\.notify-llm-sticker-thumb\s*\{[^}]*width: 72px;[^}]*height: 72px;[^}]*object-fit: cover;/);
 });
 
-test('上传与删除接线：POST 原始字节、URL 转义、DELETE 带 file', async () => {
+test('远程共用设置 writer 不限制本地图库上传与删除；POST 原始字节且 DELETE 带 file', async () => {
   const doc = makeDocument();
   const previousDocument = globalThis.document;
   const previousFetch = globalThis.fetch;
@@ -264,6 +265,7 @@ test('上传与删除接线：POST 原始字节、URL 转义、DELETE 带 file',
   };
   try {
     initNotifyLlm(async () => { reloads += 1; });
+    notifyLlmStatus({ openid_writer: { node_id: 'remote', is_local: false } });
     notifyLlmUpdate(notifyData([]));
     const els = llmElements(doc);
     els.stickerFile.files = [file];
@@ -304,12 +306,12 @@ test('上传与删除接线：POST 原始字节、URL 转义、DELETE 带 file',
 });
 
 test('错误码映射成可读中文，未知错误回落服务端文案', () => {
-  assert.equal(stickerErrorMessage({ body: { data: { code: 'too_large', field: 'sticker' } } }), '单张不能超过 1 MiB。');
+  assert.equal(stickerErrorMessage({ body: { data: { code: 'too_large', field: 'sticker' } } }), '单张不能超过 8 MiB。');
   assert.equal(stickerErrorMessage({ body: { data: { code: 'unsupported_type' } } }), '只收 jpeg/png/gif/webp 图片。');
   assert.equal(stickerErrorMessage({ body: { data: { code: 'invalid_name' } } }), '名字要 1–12 个字，且不能带控制字符。');
-  assert.equal(stickerErrorMessage({ code: 'too_large' }), '单张不能超过 1 MiB。');
-  assert.match(stickerErrorMessage({ body: { data: { code: 'gallery_full' } } }), /50 张/);
-  assert.match(stickerErrorMessage({ body: { data: { code: 'gallery_total' } } }), /20 MiB/);
+  assert.equal(stickerErrorMessage({ code: 'too_large' }), '单张不能超过 8 MiB。');
+  assert.match(stickerErrorMessage({ body: { data: { code: 'gallery_full' } } }), /2000 张/);
+  assert.match(stickerErrorMessage({ body: { data: { code: 'gallery_total' } } }), /512 MiB/);
   assert.equal(stickerErrorMessage({ body: { data: {}, message: '没有这张表情包' } }), '没有这张表情包');
   assert.equal(stickerErrorMessage({}), '上传失败，请稍后重试。');
 });

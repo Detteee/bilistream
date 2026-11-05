@@ -65,6 +65,9 @@ function makeDocument() {
     const el = new Element([IDS.model, IDS.visionModel].includes(id) ? 'select' : 'div');
     el.id = id; el.parentNode = doc.body; nodes.set(id, el);
   }
+  for (const [id, type] of [['notify-sticker-collect-enabled', 'checkbox'], ['notify-sticker-collect-budget', 'number']]) {
+    const element = new Element('input'); element.id = id; element.type = type; nodes.set(id, element);
+  }
   return doc;
 }
 
@@ -98,13 +101,85 @@ async function withPanel(run, options = {}) {
     return response(200, { success: true, data: saved });
   };
   const panel = createLlmPanel({ onReload: async () => panel.update(options.reloadData?.() || saved) });
-  panel.wire(); panel.update(saved);
+  panel.wire(); panel.status({ openid_writer: { node_id: 'local', is_local: true } }); panel.update(saved);
   try { await run({ doc, els: llmElements(doc), panel, calls, saved: () => saved }); }
   finally {
     globalThis.document = original.document; globalThis.fetch = original.fetch;
     if (original.window === undefined) delete globalThis.window; else globalThis.window = original.window;
   }
 }
+
+test('writer refresh preserves draft controls and revisions while blocking each shared save', async () => {
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    choose(els.model, pair('p2', 'same'));
+    els.pins.tagName = 'TEXTAREA';
+    els.pins.value = '保留未保存资料';
+    els.pins.dispatch('input');
+    doc.activeElement = els.pins;
+    const view = panel.state.view;
+    const pins = els.pins;
+    const revision = view.revision;
+    const draft = panel.state.modelRoleDraft;
+    for (const status of [{ openid_writer: { node_id: 'remote', is_local: false } }, { openid_writer: null }]) {
+      panel.status(status);
+      assert.equal(panel.state.view, view);
+      assert.equal(panel.state.modelRoleDraft, draft);
+      assert.equal(panel.state.view.revision, revision);
+      assert.equal(doc.activeElement, pins);
+      assert.equal(els.pins.value, '保留未保存资料');
+      assert.equal(els.pins.readOnly, true);
+      assert.equal(els.model.disabled, true);
+      assert.equal(els.visionModel.disabled, true);
+      assert.equal(els.saveConfig.disabled, true);
+      assert.equal(doc.getElementById('notify-sticker-collect-enabled').disabled, true);
+      assert.equal(doc.getElementById('notify-sticker-collect-budget').readOnly, true);
+      await els.saveConfig.click();
+      await els.searchSave.click();
+      await els.decideSave.click();
+      await els.personaSave.click();
+      assert.equal(calls.length, 0);
+    }
+    panel.status({ openid_writer: { node_id: 'local', is_local: true } });
+    assert.notEqual(els.pins.readOnly, true);
+    assert.equal(els.model.disabled, false);
+    assert.equal(els.saveConfig.disabled, false);
+    await els.saveConfig.click();
+    assert.equal(calls[0].body.expected_revision, revision);
+    assert.equal(calls[0].body.config.llm.model_provider, 'p2');
+  });
+});
+
+test('remote writer locks survive full paints and Image View availability updates', async () => {
+  await withPanel(async ({ els, panel, calls }) => {
+    panel.status({ openid_writer: { node_id: 'remote', is_local: false } });
+    panel.update(data());
+    assert.equal(els.model.disabled, true);
+    assert.equal(els.visionModel.disabled, true);
+    els.visionFile.files = [image()];
+    els.visionFile.dispatch('change');
+    assert.equal(els.model.disabled, true);
+    assert.equal(els.visionModel.disabled, true);
+    panel.status({ openid_writer: { node_id: 'local', is_local: true } });
+    assert.equal(els.model.disabled, false);
+    assert.equal(els.visionModel.disabled, false);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('provider draft remains present across writer changes and cannot submit remotely', async () => {
+  await withPanel(async ({ doc, panel, calls }) => {
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    const name = doc.getElementById('notify-llm-provider-name-p1');
+    name.value = '未保存的提供商';
+    const draft = panel.state.providerDraft;
+    panel.status({ openid_writer: { node_id: 'remote', is_local: false } });
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls.length, 0);
+    assert.equal(panel.state.providerDraft, draft);
+    assert.equal(doc.getElementById(name.id), name);
+    assert.equal(name.value, '未保存的提供商');
+  });
+});
 
 test('pair 编解码保留身份与旧 bare id，配置字段按显式输入保存', () => {
   assert.deepEqual(modelPair(pair('p,2', 'm["id"]')), { providerId: 'p,2', modelId: 'm["id"]' });
@@ -147,7 +222,7 @@ test('自动或失效 bare id 不把唯一 Image View 当回话，能力移除�
   onlyVision[0].models[0].vision = true;
   for (const reply of [pair('p2', 'same'), pair('', 'same')]) {
     assert.equal(modelRolePlan(onlyVision, reply, pair('p2', 'same')).reply.provider.id, 'p2');
-    assert.match(modelRolesHelp(onlyVision, reply, pair('p2', 'same')), /图片会直接交给它/);
+    assert.match(modelRolesHelp(onlyVision, reply, pair('p2', 'same')), /图片、动图采样和视频抽帧会直接交给它/);
   }
 });
 
@@ -156,6 +231,28 @@ test('同卡其它型号可作文字备用，失效 Image View 不会换成另�
   catalog[1].models.push({ id: 'text', vision: false });
   assert.equal(modelRolePlan(catalog, pair('p1', 'same'), pair('p2', 'same')).reply.model.id, 'text');
   assert.equal(modelRolePlan(catalog, pair('p1', 'same'), pair('missing', 'same')).vision, null);
+});
+
+test('媒体路由说明随模型草稿变化，无看图能力时保留文字和可用字幕说明', async () => {
+  await withPanel(async ({ els, calls }) => {
+    assert.match(els.modelRolesHelp.textContent, /图片、动图采样和视频抽帧先由 Image View 模型理解/);
+    choose(els.model, pair('p2', 'same'));
+    assert.match(els.modelRolesHelp.textContent, /视频抽帧会直接交给它/);
+    choose(els.model, pair('p1', 'same'));
+    choose(els.visionModel, '');
+    assert.match(els.modelRolesHelp.textContent, /未设置 Image View.*仅按可用文字.*不读取图片或视频画面/);
+    assert.match(els.modelRolesHelp.textContent, /B站视频.*能取得.*现有字幕/);
+    choose(els.visionModel, pair('missing', 'same'));
+    assert.match(els.modelRolesHelp.textContent, /Image View 选择暂不可用.*不读取图片或视频画面/);
+    assert.doesNotMatch(els.modelRolesHelp.textContent, /会直接交给它|先由 .* 看懂/);
+    assert.equal(calls.length, 0, 'changing role help does not probe or save');
+  });
+  const catalog = providers();
+  catalog[0].api_key_set = false;
+  catalog.push({ id: 'p3', name: '示例备用提供商 003', base_url: 'https://fallback.example/v1', api_key_set: true,
+    models: [{ id: 'text', vision: false }] });
+  assert.match(modelRolesHelp(catalog, pair('p1', 'same'), pair('p2', 'same')), /暂不可用.*视频抽帧先由 示例图片提供商 002 看懂.*示例备用提供商 003 回话/);
+  assert.match(modelRolesHelp([], '', ''), /尚无可用的回话模型/);
 });
 
 test('Google 官方兼容预设只有模型声明的档位；off 文案与实际方言一致', () => {
@@ -172,7 +269,7 @@ test('Google 官方兼容预设只有模型声明的档位；off 文案与实际
 test('实际选择保存发送四字段，回读仍指向各自提供商，未夹带凭据', async () => {
   await withPanel(async ({ els, panel, calls, saved }) => {
     assert.match(els.modelSelected.textContent, /001/); assert.match(els.visionSelected.textContent, /002/);
-    assert.equal(els.modelRolesHelp.textContent, '图片先由 Image View 模型理解，再交给回话模型。');
+    assert.match(els.modelRolesHelp.textContent, /先由 Image View 模型理解，再交给回话模型/);
     choose(els.model, pair('p2', 'same')); choose(els.visionModel, pair('p2', 'same'));
     await els.saveConfig.click();
     assert.equal(calls.length, 1);

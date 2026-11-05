@@ -3,6 +3,7 @@ use super::notify::{forbidden_origin, mutation_allowed, reply};
 use super::notify_resources::ResourcePermit;
 use crate::{
     notify::stickers::{self, understand, Error, Library, Rules, Source},
+    plugins::http::DownloadedFile,
     storage::Store,
     webui::listen::{AuthGeneration, AuthState},
 };
@@ -491,8 +492,10 @@ pub(crate) async fn install(
             ))
         }
     };
-    let bytes = match stickers::download_source(&source).await {
-        Ok(bytes) => bytes,
+    let archive = match stickers::download_source(&source, auth.runtime().membership.store().data_dir())
+        .await
+    {
+        Ok(archive) => archive,
         Err(error) => return error_reply(error),
     };
     import_ready(
@@ -500,7 +503,7 @@ pub(crate) async fn install(
         auth,
         generation,
         headers,
-        bytes.into(),
+        ArchiveInput::File(archive),
         Some(source),
         expected,
     )
@@ -516,7 +519,21 @@ pub(crate) async fn import(
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
     }
-    import_ready(permit, auth, generation, headers, body, None, None).await
+    import_ready(
+        permit,
+        auth,
+        generation,
+        headers,
+        ArchiveInput::Bytes(body),
+        None,
+        None,
+    )
+    .await
+}
+
+enum ArchiveInput {
+    Bytes(axum::body::Bytes),
+    File(DownloadedFile),
 }
 
 async fn import_ready(
@@ -524,7 +541,7 @@ async fn import_ready(
     auth: Arc<AuthState>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
-    bytes: axum::body::Bytes,
+    archive: ArchiveInput,
     source: Option<Source>,
     expected: Option<String>,
 ) -> Response {
@@ -536,7 +553,18 @@ async fn import_ready(
             return forbidden_origin();
         }
         let store = auth.runtime().membership.store();
-        match stickers::import_archive(store, &bytes, source.as_ref(), expected.as_deref()) {
+        let result = match &archive {
+            ArchiveInput::Bytes(bytes) => {
+                stickers::import_archive(store, bytes, source.as_ref(), expected.as_deref())
+            }
+            ArchiveInput::File(file) => stickers::import_archive_file(
+                store,
+                file.path(),
+                source.as_ref(),
+                expected.as_deref(),
+            ),
+        };
+        match result {
             Ok(pack) => reply(
                 StatusCode::OK,
                 Some(json!({"installed":pack.manifest.id,"gallery":view(store)})),
@@ -549,14 +577,14 @@ async fn import_ready(
     .unwrap_or_else(|| reply(StatusCode::INTERNAL_SERVER_ERROR, None, "图库操作未完成"))
 }
 
-pub(crate) async fn export(Path(id): Path<String>) -> Response {
+pub(crate) async fn export(Path(id): Path<String>, permit: ResourcePermit) -> Response {
     let store = match crate::storage::global() {
         Ok(store) => store,
         Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "图库暂不可用"),
     };
     let filename =
         percent_encoding::utf8_percent_encode(&id, percent_encoding::NON_ALPHANUMERIC).to_string();
-    match tokio::task::spawn_blocking(move || stickers::export_pack(&store, &id)).await {
+    match permit.run(move || stickers::export_pack(&store, &id)).await {
         Ok(Ok(bytes)) => (
             StatusCode::OK,
             [
@@ -580,8 +608,263 @@ mod tests {
     use super::*;
     use crate::notify::{groups, test_support::TestStore};
     use axum::{body::Body, http::Request, Router};
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
+    use std::time::Duration;
     use tower::ServiceExt;
+
+    fn community_archive() -> (Vec<u8>, Vec<u8>) {
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([17, 0, 0, 255]));
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, image::ImageFormat::Png).unwrap();
+        let image = encoded.into_inner();
+        let manifest = json!({
+            "schema_version":1,
+            "id":"community-api",
+            "name":"社区安装测试",
+            "version":"1.0.0",
+            "categories":{"happy":{"description":"开心"}},
+        });
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        archive
+            .start_file("repo-main/manifest.json", options)
+            .unwrap();
+        archive
+            .write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        archive
+            .start_file("repo-main/memes/happy/original.png", options)
+            .unwrap();
+        archive.write_all(&image).unwrap();
+        (archive.finish().unwrap().into_inner(), image)
+    }
+
+    async fn download_fixture(bytes: Vec<u8>, directory: &std::path::Path) -> DownloadedFile {
+        let app = Router::new().route(
+            "/archive",
+            axum::routing::get(move || {
+                let bytes = bytes.clone();
+                async move { bytes }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/archive", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let archive = crate::plugins::http::download_file_limited(
+            reqwest::Client::new().get(url),
+            directory,
+            "zip",
+            1024 * 1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        archive
+    }
+
+    fn import_headers(origin: &str) -> HeaderMap {
+        HeaderMap::from_iter([
+            (header::HOST, "127.0.0.1:3150".parse().unwrap()),
+            (header::ORIGIN, origin.parse().unwrap()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn file_import_checks_authority_and_expected_id_before_publishing_and_cleans_owned_files() {
+        let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
+        crate::install_crypto_provider();
+        let store = TestStore::new("sticker-file-import-api");
+        let auth = AuthState::open(Arc::clone(&store.1), None).unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let source = Source {
+            kind: "github".into(),
+            repo: "synthetic/repo".into(),
+            reference: "main".into(),
+            subpath: ".".into(),
+        };
+        let (bytes, original) = community_archive();
+        for (origin, generation, expected, status) in [
+            (
+                "https://another.invalid",
+                None,
+                "community-api",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "http://127.0.0.1:3150",
+                Some(999),
+                "community-api",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "http://127.0.0.1:3150",
+                None,
+                "another-pack",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "http://127.0.0.1:3150",
+                None,
+                "community-api",
+                StatusCode::OK,
+            ),
+            (
+                "http://127.0.0.1:3150",
+                None,
+                "community-api",
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let before = stickers::library(&store.1).unwrap();
+            let archive = download_fixture(bytes.clone(), store.1.data_dir()).await;
+            let path = archive.path().to_path_buf();
+            let permit = ResourcePermit::admit(Arc::clone(&slots))
+                .unwrap_or_else(|_| panic!("free resource slot"));
+            let response = import_ready(
+                permit,
+                Arc::clone(&auth),
+                Some(Extension(AuthGeneration(generation))),
+                import_headers(origin),
+                ArchiveInput::File(archive),
+                Some(source.clone()),
+                Some(expected.into()),
+            )
+            .await;
+            assert_eq!(response.status(), status);
+            assert!(!path.exists());
+            assert_eq!(slots.available_permits(), 1);
+            let after = stickers::library(&store.1).unwrap();
+            assert_eq!(after.rules, before.rules);
+            if status == StatusCode::OK {
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["data"]["installed"], "community-api");
+                assert_eq!(after.revision, before.revision + 1);
+                assert_eq!(after.items.len(), 1);
+                assert_eq!(
+                    stickers::read(&store.1, &after.items[0].file).unwrap().0,
+                    original
+                );
+                assert_eq!(
+                    after.packs.last().unwrap().manifest.source.as_ref(),
+                    Some(&source)
+                );
+            } else {
+                assert_eq!(
+                    serde_json::to_value(after).unwrap(),
+                    serde_json::to_value(before).unwrap()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_file_import_waiting_for_media_releases_its_archive_and_resource_slot() {
+        let _serial = crate::plugins::http::DOWNLOAD_TEST_LOCK.lock().await;
+        crate::install_crypto_provider();
+        let store = TestStore::new("sticker-file-import-wait");
+        let auth = AuthState::open(Arc::clone(&store.1), None).unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let archive = download_fixture(community_archive().0, store.1.data_dir()).await;
+        let path = archive.path().to_path_buf();
+        let before = serde_json::to_value(stickers::library(&store.1).unwrap()).unwrap();
+        let permit = ResourcePermit::admit(Arc::clone(&slots))
+            .unwrap_or_else(|_| panic!("free resource slot"));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let media = tokio::spawn(crate::notify::media::run_admitted(move || {
+            let _ = started.send(());
+            let _ = held.recv();
+        }));
+        ready.await.unwrap();
+        let caller = tokio::spawn(import_ready(
+            permit,
+            auth,
+            Some(Extension(AuthGeneration(None))),
+            import_headers("http://127.0.0.1:3150"),
+            ArchiveInput::File(archive),
+            None,
+            None,
+        ));
+        tokio::task::yield_now().await;
+        assert!(!caller.is_finished());
+        assert!(path.exists());
+        assert_eq!(slots.available_permits(), 0);
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(!path.exists());
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(
+            serde_json::to_value(stickers::library(&store.1).unwrap()).unwrap(),
+            before
+        );
+        release.send(()).unwrap();
+        media.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn busy_archive_routes_refuse_before_consuming_bodies_and_leave_review_reads_available() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::install_crypto_provider();
+        let store = TestStore::new("sticker-archive-admission");
+        let auth = AuthState::open(Arc::clone(&store.1), None).unwrap();
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&slots).acquire_owned().await.unwrap();
+        let app = Router::new()
+            .route("/install", axum::routing::post(install))
+            .route("/import", axum::routing::post(import))
+            .route("/export/{id}", axum::routing::get(export))
+            .route("/review", axum::routing::get(review))
+            .layer(Extension(auth))
+            .layer(Extension(AuthGeneration(None)))
+            .layer(Extension(slots));
+        for (method, path) in [
+            ("POST", "/install"),
+            ("POST", "/import"),
+            ("GET", "/export/local"),
+        ] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&polls);
+            let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                std::task::Poll::Ready(Some(Ok::<_, std::io::Error>(
+                    axum::body::Bytes::from_static(b"{}"),
+                )))
+            }));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::HOST, "127.0.0.1:3150")
+                        .header(header::ORIGIN, "http://127.0.0.1:3150")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["data"]["code"], "resource_busy");
+        }
+        let response = app
+            .oneshot(Request::get("/review").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(stickers::library(&store.1).unwrap().items.is_empty());
+        drop(held);
+    }
 
     #[test]
     fn gallery_scopes_show_known_group_names_and_keep_identifiers_private() {

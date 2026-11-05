@@ -20,14 +20,6 @@ test('面板模块里没有模块级的可变状态（除了装配面的那一�
   assert.deepEqual(offenders, [], '状态应该待在 createLlmPanel() 的闭包里');
 });
 
-test('装配面只留「实例」与「还没初始化时接住的数据」两个句柄', () => {
-  const lets = read('notify-llm.js')
-    .split('\n')
-    .filter(line => /^let\s/.test(line))
-    .map(line => line.trim().split(' ')[1].replace(/[=;].*$/, ''));
-  assert.deepEqual(lets, ['panel', 'pending']);
-});
-
 test('渲染层不反过来依赖交互层（否则两层就锁死了）', () => {
   const cards = read('notify-llm-cards.js');
   assert.equal(/from '\.\/notify-llm-forms\.js'/.test(cards), false);

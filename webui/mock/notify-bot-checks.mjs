@@ -48,18 +48,23 @@ export async function checkNotifyBot({ base, context, command, evaluate, waitFor
     }
     await open('bot-not-owner');
     await evaluate(`${el('notify-llm-tab-gate')}.click()`);
+    await waitFor(`${el('notify-llm-management-text')}.textContent.includes('example-primary')`);
+    assert.equal(await evaluate(`${el('notify-llm-decide-save')}.disabled`), true);
+    await open('bot-takeover');
+    await evaluate(`${el('notify-llm-tab-gate')}.click()`);
     await waitFor(`!${el('notify-llm-decide-key')}.disabled`);
     await evaluate(`${el('notify-llm-decide-key')}.value='fixture-judge-draft';
       ${el('notify-llm-decide-key')}.dispatchEvent(new Event('input',{bubbles:true}));
       ${el('notify-llm-decide-threshold')}.value='61';
-      ${el('notify-llm-decide-threshold')}.dispatchEvent(new Event('input',{bubbles:true}));
-      ${el('notify-llm-decide-save')}.click()`);
-    await waitFor(`!${el('notify-llm-decide-error')}.hidden && !${el('notify-llm-decide-save')}.disabled`);
+      ${el('notify-llm-decide-threshold')}.dispatchEvent(new Event('input',{bubbles:true}))`);
+    assert.ok((await fetch(`${base}/mock/notify-mode?mode=bot-not-owner`)).ok);
+    await evaluate(`${el('notify-llm-decide-save')}.click()`);
+    await waitFor(`!${el('notify-llm-decide-error')}.hidden`);
     assert.equal(await evaluate(`${el('notify-llm-decide-key')}.value`), 'fixture-judge-draft');
     assert.equal(await evaluate(`${el('notify-llm-decide-threshold')}.value`), '61');
     assert.match(await evaluate(`${el('notify-llm-decide-error')}.textContent`), /example-primary.*草稿已保留/);
     assert.equal(await evaluate(`${el('view-notify')}.textContent.includes('fixture-judge-draft')`), false);
-    console.log('Bot failover panel: preferred/current nodes, pending readiness, 409 draft retention, 375/1440 dark/light passed.');
+    console.log('Bot failover panel: proactive writer guidance, race refusal with draft retention, and 375/1440 dark/light passed.');
   } finally {
     await fetch(`${base}/mock/notify-mode?mode=ok`);
   }

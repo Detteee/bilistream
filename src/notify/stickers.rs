@@ -2,10 +2,16 @@
 //! Pack resources use the AstrBot interchange format; QQ delivery stays native.
 mod community;
 mod protocol;
+mod archive;
 pub(crate) mod bilibili;
 pub mod understand;
-pub use community::{community_index, community_index_view, download_source, CommunityIndexMeta, CommunityIndexView, CommunityPack, CommunitySourceMeta, Source};
+pub use community::{
+    community_index, community_index_view, CommunityIndexMeta, CommunityIndexView, CommunityPack,
+    CommunitySourceMeta, Source,
+};
+pub(crate) use community::download_source;
 pub use protocol::{export_pack, import_archive, Category, PackManifest, MAX_ARCHIVE_BYTES};
+pub(crate) use protocol::{import_archive_file, MAX_COMMUNITY_ARCHIVE_BYTES};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -16,9 +22,9 @@ use std::sync::Mutex;
 use crate::storage::Store;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_FILES: usize = 2000;
-pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PACKS: usize = 64;
 pub const MAX_CATEGORIES: usize = 128;
 pub const MAX_NAME_CHARS: usize = 12;
@@ -175,9 +181,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unsupported => f.write_str("图片无法读取，只收有效的 PNG / JPEG / GIF / WebP"),
-            Self::TooLarge => f.write_str("单张图片最多 4 MiB，宽高最多 4096 像素"),
+            Self::TooLarge => f.write_str("单张图片最多 8 MiB，边长最多 16384 像素，总像素最多 3200 万"),
             Self::Full => f.write_str("图库最多 2000 张图片、64 个包，每包最多 128 个分类"),
-            Self::Total => f.write_str("图库总量不能超过 256 MiB"),
+            Self::Total => f.write_str("图库总量不能超过 512 MiB"),
             Self::Name(why) | Self::Tag(why) => f.write_str(why),
             Self::Invalid(why) | Self::Network(why) => f.write_str(why),
             Self::Conflict => {
@@ -376,14 +382,28 @@ fn backup_legacy(store: &Store, old: &Library) -> Result<(), Error> {
     Ok(())
 }
 
-fn publish(
+fn publish<B: AsRef<[u8]>>(
     store: &Store,
     old: &Library,
     next: &mut Library,
-    blobs: &[(Asset, Vec<u8>)],
+    blobs: &[(Asset, B)],
+) -> Result<(), Error> {
+    publish_iter(
+        store,
+        old,
+        next,
+        blobs.iter().map(|(asset, body)| Ok((asset, body.as_ref()))),
+    )
+}
+
+fn publish_iter<'a, B: AsRef<[u8]>>(
+    store: &Store,
+    old: &Library,
+    next: &mut Library,
+    blobs: impl IntoIterator<Item = Result<(&'a Asset, B), Error>>,
 ) -> Result<(), Error> {
     let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
-    publish_locked(store, old, next, blobs)
+    publish_iter_locked(store, old, next, blobs)
 }
 
 fn publish_locked(
@@ -391,6 +411,22 @@ fn publish_locked(
     old: &Library,
     next: &mut Library,
     blobs: &[(Asset, Vec<u8>)],
+) -> Result<(), Error> {
+    publish_iter_locked(
+        store,
+        old,
+        next,
+        blobs
+            .iter()
+            .map(|(asset, body)| Ok((asset, body.as_slice()))),
+    )
+}
+
+fn publish_iter_locked<'a, B: AsRef<[u8]>>(
+    store: &Store,
+    old: &Library,
+    next: &mut Library,
+    blobs: impl IntoIterator<Item = Result<(&'a Asset, B), Error>>,
 ) -> Result<(), Error> {
     next.pending.retain(|pending| pending.expires_at > now());
     quota(next)?;
@@ -406,14 +442,15 @@ fn publish_locked(
     let mut created = Vec::new();
     let mut committed = false;
     let write = (|| {
-        for (asset, body) in blobs {
+        for blob in blobs {
+            let (asset, body) = blob?;
             let path = dir(store).join(&asset.file);
             if path.exists() {
                 if read_asset(store, asset).is_none() {
                     return Err(Error::Corrupt);
                 }
             } else {
-                crate::config::write_file_atomic(&path, body)?;
+                crate::config::write_file_atomic(&path, body.as_ref())?;
                 created.push(path);
             }
         }
@@ -624,11 +661,15 @@ fn image_asset_hashed(bytes: &[u8], sha256: Option<&str>) -> Result<Asset, Error
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| Error::Unsupported)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
+    reader.limits(super::media::limits());
+    let (width, height) = reader.into_dimensions().map_err(|_| Error::Unsupported)?;
+    if !super::media::dimensions_allowed(width, height) {
+        return Err(Error::TooLarge);
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| Error::Unsupported)?;
+    reader.limits(super::media::limits());
     reader.decode().map_err(|_| Error::Unsupported)?;
     let sha256 = match sha256 {
         Some(hash)
@@ -689,7 +730,7 @@ pub fn add_to(
             next.items[index].tags = tags;
         }
         let item = next.items[index].clone();
-        publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
+        publish(store, &old, &mut next, &[(asset, bytes)])?;
         return Ok(item);
     }
     let mut id = membership_id(pack_id, category, &name, &asset.file);
@@ -711,7 +752,7 @@ pub fn add_to(
         understanding: None,
     };
     next.items.push(item.clone());
-    publish(store, &old, &mut next, &[(asset, bytes.to_vec())])?;
+    publish(store, &old, &mut next, &[(asset, bytes)])?;
     Ok(item)
 }
 pub fn add(store: &Store, name: &str, bytes: &[u8]) -> Result<Item, Error> {

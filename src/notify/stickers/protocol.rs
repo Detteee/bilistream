@@ -1,12 +1,16 @@
 //! AstrBot base-pack ZIP interchange. Parsing completes before any publication.
 use super::{Asset, Error, Item, Pack, Source, Store, MAX_CATEGORIES};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Cursor, Read, Write};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::path::Path;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 pub const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_EXPANDED_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_COMMUNITY_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_EXPANDED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ENTRIES: usize = 5000;
 const MAX_METADATA_BYTES: u64 = 1024 * 1024;
 
@@ -103,9 +107,10 @@ pub(super) fn relative_path(path: &str) -> Result<(), Error> {
         || path.len() > 512
         || path.starts_with('/')
         || path.contains(['\\', ':'])
-        || path.contains("..")
         || path.chars().any(char::is_control)
-        || path.split('/').any(|part| part.is_empty() || part == ".")
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(super::invalid(
             "资源路径必须在包内，不能含绝对路径、反斜杠或 ..",
@@ -184,42 +189,49 @@ pub(super) fn validate_manifest(manifest: &PackManifest) -> Result<(), Error> {
 fn zip_error(_: zip::result::ZipError) -> Error {
     super::invalid("ZIP 无法读取或已损坏")
 }
-fn read_entry(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+fn read_entry<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     index: usize,
     max: u64,
 ) -> Result<Vec<u8>, Error> {
-    let file = archive.by_index(index).map_err(zip_error)?;
+    let mut file = archive.by_index(index).map_err(zip_error)?;
     if file.size() > max {
         return Err(super::invalid("ZIP 中的文件超过容量上限"));
     }
-    let mut bytes = Vec::new();
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
+    let expected = file.size();
+    let mut bytes = vec![0; expected as usize];
+    file.read_exact(&mut bytes)
         .map_err(|_| super::invalid("ZIP 中的文件损坏或无法读取"))?;
-    if bytes.len() as u64 > max {
-        return Err(super::invalid("ZIP 中的文件超过容量上限"));
+    let mut extra = [0; 1];
+    if file
+        .read(&mut extra)
+        .map_err(|_| super::invalid("ZIP 中的文件损坏或无法读取"))?
+        != 0
+    {
+        return Err(super::invalid("ZIP 条目长度与声明不符"));
     }
     Ok(bytes)
+}
+
+struct PreparedBlob {
+    asset: Asset,
+    index: usize,
 }
 
 struct Prepared {
     pack: Pack,
     items: Vec<Item>,
-    blobs: Vec<(Asset, Vec<u8>)>,
+    blobs: Vec<PreparedBlob>,
 }
-fn prepare(
-    bytes: &[u8],
+fn prepare<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     source: Option<&Source>,
     expected_id: Option<&str>,
+    max_expanded: u64,
 ) -> Result<Prepared, Error> {
-    if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(super::invalid("ZIP 最多 128 MiB"));
-    }
     if let Some(source) = source {
         source.validate()?;
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(zip_error)?;
     if archive.len() > MAX_ENTRIES {
         return Err(super::invalid("ZIP 中的文件过多"));
     }
@@ -228,7 +240,7 @@ fn prepare(
     let mut manifests = Vec::new();
     for index in 0..archive.len() {
         let file = archive.by_index(index).map_err(zip_error)?;
-        let name = file.name().trim_end_matches('/');
+        let name = file.name().strip_suffix('/').unwrap_or(file.name());
         relative_path(name)?;
         if file.enclosed_name().is_none()
             || file
@@ -240,14 +252,31 @@ fn prepare(
         expanded = expanded
             .checked_add(file.size())
             .ok_or_else(|| super::invalid("ZIP 解压后过大"))?;
-        if expanded > MAX_EXPANDED_BYTES {
-            return Err(super::invalid("ZIP 解压后最多 128 MiB"));
+        if expanded > max_expanded {
+            return Err(super::invalid(&format!(
+                "ZIP 解压后最多 {} MiB",
+                max_expanded / (1024 * 1024)
+            )));
+        }
+        if file.is_dir() && file.size() != 0 {
+            return Err(super::invalid("ZIP 目录条目不能含有文件内容"));
         }
         if names.insert(name.to_string(), index).is_some() {
             return Err(super::invalid("ZIP 中的资源路径重复"));
         }
         if !file.is_dir() && (name == "manifest.json" || name.ends_with("/manifest.json")) {
             manifests.push(name.strip_suffix("manifest.json").unwrap_or("").to_string());
+        }
+    }
+    for path in names.keys() {
+        let mut parent = path.as_str();
+        while let Some((prefix, _)) = parent.rsplit_once('/') {
+            if let Some(index) = names.get(prefix) {
+                if !archive.by_index(*index).map_err(zip_error)?.is_dir() {
+                    return Err(super::invalid("ZIP 文件和目录路径冲突"));
+                }
+            }
+            parent = prefix;
         }
     }
     if let Some(source) = source {
@@ -272,7 +301,8 @@ fn prepare(
     let manifest_index = *names
         .get(&format!("{root}manifest.json"))
         .ok_or(Error::NotFound)?;
-    let manifest_bytes = read_entry(&mut archive, manifest_index, MAX_METADATA_BYTES)?;
+    let manifest_bytes = read_entry(archive, manifest_index, MAX_METADATA_BYTES)?;
+    let mut checked = HashSet::from([manifest_index]);
     // Some official archives include a UTF-8 BOM. Only normalize that exact
     // import prefix; invalid UTF-8 and stored catalog parsing remain strict.
     let mut raw: serde_json::Value = serde_json::from_slice(
@@ -353,7 +383,7 @@ fn prepare(
         if !["png", "jpg", "jpeg", "gif", "webp"].contains(&extension.as_str()) {
             return Err(Error::Unsupported);
         }
-        let body = read_entry(&mut archive, *index, super::MAX_FILE_BYTES)?;
+        let body = read_entry(archive, *index, super::MAX_FILE_BYTES)?;
         // Imported filenames can be mislabeled. Full image validation determines
         // the content-addressed asset extension used for storage and export.
         let asset = super::image_asset(&body)?;
@@ -377,7 +407,11 @@ fn prepare(
             category: parts[0].into(),
             understanding: None,
         });
-        blobs.push((asset, body));
+        checked.insert(*index);
+        blobs.push(PreparedBlob {
+            asset,
+            index: *index,
+        });
         if items.len() > super::MAX_FILES {
             return Err(Error::Full);
         }
@@ -397,12 +431,40 @@ fn prepare(
         let index = names
             .get(&format!("{root}{path}"))
             .ok_or_else(|| super::invalid("清单引用的预览图不存在"))?;
-        let body = read_entry(&mut archive, *index, super::MAX_FILE_BYTES)?;
+        let body = read_entry(archive, *index, super::MAX_FILE_BYTES)?;
         let asset = super::image_asset(&body)?;
         let normalized = format!("previews/{}", asset.file);
         replacements.insert(path, normalized.clone());
         resources.insert(normalized, asset.clone());
-        blobs.push((asset, body));
+        checked.insert(*index);
+        blobs.push(PreparedBlob {
+            asset,
+            index: *index,
+        });
+    }
+    for index in 0..archive.len() {
+        if checked.contains(&index) {
+            continue;
+        }
+        let mut file = archive.by_index(index).map_err(zip_error)?;
+        let expected = file.size();
+        let mut actual = 0u64;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|_| super::invalid("ZIP 中的文件损坏或无法读取"))?;
+            if count == 0 {
+                break;
+            }
+            actual = actual
+                .checked_add(count as u64)
+                .filter(|size| *size <= expected)
+                .ok_or_else(|| super::invalid("ZIP 条目长度与声明不符"))?;
+        }
+        if actual != expected {
+            return Err(super::invalid("ZIP 条目长度与声明不符"));
+        }
     }
     manifest.icon = manifest
         .icon
@@ -433,7 +495,66 @@ pub fn import_archive(
     source: Option<&Source>,
     expected_id: Option<&str>,
 ) -> Result<Pack, Error> {
-    let prepared = prepare(bytes, source, expected_id)?;
+    import_reader(
+        store,
+        Cursor::new(bytes),
+        source,
+        expected_id,
+        MAX_ARCHIVE_BYTES,
+    )
+}
+
+pub(crate) fn import_archive_file(
+    store: &Store,
+    path: &Path,
+    source: Option<&Source>,
+    expected_id: Option<&str>,
+) -> Result<Pack, Error> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(super::invalid("ZIP 需要使用普通文件"));
+    }
+    import_reader(
+        store,
+        BufReader::new(file),
+        source,
+        expected_id,
+        MAX_COMMUNITY_ARCHIVE_BYTES,
+    )
+}
+
+fn import_reader<R: Read + Seek>(
+    store: &Store,
+    reader: R,
+    source: Option<&Source>,
+    expected_id: Option<&str>,
+    max_bytes: usize,
+) -> Result<Pack, Error> {
+    let metadata = Cell::new(true);
+    let mut archive = super::archive::open(reader, &metadata, max_bytes, MAX_ENTRIES)?;
+    let prepared = prepare(&mut archive, source, expected_id, MAX_EXPANDED_BYTES)?;
+    publish_prepared(store, &mut archive, prepared)
+}
+
+fn read_blob<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    blob: &PreparedBlob,
+) -> Result<Vec<u8>, Error> {
+    let body = read_entry(archive, blob.index, super::MAX_FILE_BYTES)?;
+    if body.len() as u64 != blob.asset.bytes
+        || super::hex(ring::digest::digest(&ring::digest::SHA256, &body).as_ref())
+            != blob.asset.sha256
+    {
+        return Err(super::invalid("ZIP 图片在验证后发生变化，未安装"));
+    }
+    Ok(body)
+}
+
+fn publish_prepared<R: Read + Seek>(
+    store: &Store,
+    archive: &mut ZipArchive<R>,
+    prepared: Prepared,
+) -> Result<Pack, Error> {
     let _guard = super::MUTATION
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -448,11 +569,17 @@ pub fn import_archive(
     let mut next = old.clone();
     next.packs.push(prepared.pack.clone());
     next.items.extend(prepared.items);
-    super::publish(store, &old, &mut next, &prepared.blobs)?;
+    super::publish_iter(store, &old, &mut next, prepared.blobs.iter().map(|blob| {
+        read_blob(archive, blob).map(|body| (&blob.asset, body))
+    }))?;
     Ok(prepared.pack)
 }
 
 pub fn export_pack(store: &Store, id: &str) -> Result<Vec<u8>, Error> {
+    export_pack_limited(store, id, MAX_ARCHIVE_BYTES)
+}
+
+fn export_pack_limited(store: &Store, id: &str, max_bytes: usize) -> Result<Vec<u8>, Error> {
     let _guard = super::MUTATION
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -462,17 +589,19 @@ pub fn export_pack(store: &Store, id: &str) -> Result<Vec<u8>, Error> {
         .iter()
         .find(|pack| pack.manifest.id == id)
         .ok_or(Error::NotFound)?;
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let mut zip = ZipWriter::new(super::archive::BoundedWriter::new(max_bytes));
+    let export_error = |_| super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出");
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let root = format!("{id}/");
     zip.start_file(format!("{root}manifest.json"), options)
-        .map_err(zip_error)?;
-    zip.write_all(&serde_json::to_vec_pretty(&pack.manifest).map_err(|_| Error::Corrupt)?)?;
+        .map_err(export_error)?;
+    zip.write_all(&serde_json::to_vec_pretty(&pack.manifest).map_err(|_| Error::Corrupt)?)
+        .map_err(|_| super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出"))?;
     zip.add_directory(format!("{root}memes/"), options)
-        .map_err(zip_error)?;
+        .map_err(export_error)?;
     for category in pack.manifest.categories.keys() {
         zip.add_directory(format!("{root}memes/{category}/"), options)
-            .map_err(zip_error)?;
+            .map_err(export_error)?;
     }
     for item in lib
         .items
@@ -488,18 +617,19 @@ pub fn export_pack(store: &Store, id: &str) -> Result<Vec<u8>, Error> {
             ),
             options,
         )
-        .map_err(zip_error)?;
-        zip.write_all(&super::read_asset(store, &Asset::from(item)).ok_or(Error::Corrupt)?)?;
+        .map_err(export_error)?;
+        zip.write_all(&super::read_asset(store, &Asset::from(item)).ok_or(Error::Corrupt)?)
+            .map_err(|_| super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出"))?;
     }
     for (path, asset) in &pack.resources {
         relative_path(path)?;
         zip.start_file(format!("{root}{path}"), options)
-            .map_err(zip_error)?;
-        zip.write_all(&super::read_asset(store, asset).ok_or(Error::Corrupt)?)?;
+            .map_err(export_error)?;
+        zip.write_all(&super::read_asset(store, asset).ok_or(Error::Corrupt)?)
+            .map_err(|_| super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出"))?;
     }
-    let bytes = zip.finish().map_err(zip_error)?.into_inner();
-    if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(super::invalid("导出 ZIP 超过 128 MiB，请拆分表情包后导出"));
-    }
-    Ok(bytes)
+    Ok(zip.finish().map_err(export_error)?.into_inner())
 }
+
+#[cfg(test)]
+mod tests;

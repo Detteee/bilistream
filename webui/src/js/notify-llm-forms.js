@@ -7,6 +7,7 @@ import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJso
 import { bindDialog } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
+import { settingsWriterView } from './notify-management.js';
 import { parseModelTokens } from './notify-llm-view.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
@@ -72,6 +73,8 @@ export function createLlmPanel({ onReload } = {}) {
     ...createCardsState(),
     talkNoticeVisible: showTalkNotice(),
     view: null,
+    writer: settingsWriterView(null),
+    writerStatus: null,
     reload: null,
     busy: false,
     dirty: false,
@@ -96,6 +99,79 @@ export function createLlmPanel({ onReload } = {}) {
     },
   };
   state.reload = typeof onReload === 'function' ? onReload : null;
+  const lockedControls = new Map();
+
+function releaseWriterControls() {
+  for (const [control, previous] of lockedControls) control[previous.property] = previous.value;
+  lockedControls.clear();
+}
+
+function applyWriterControls() {
+  const els = elements();
+  const writer = state.writer;
+  setText(els.managementText, writer.text);
+  if (els.management) els.management.dataset.state = writer.state;
+  if (els.managementLink) {
+    els.managementLink.hidden = !writer.url;
+    if (writer.url) els.managementLink.href = writer.url;
+    else els.managementLink.removeAttribute?.('href');
+    els.managementLink.textContent = writer.nodeId ? `打开 ${writer.nodeId} 管理` : '';
+    els.managementLink.target = '_blank';
+    els.managementLink.rel = 'noopener noreferrer';
+  }
+  setText(els.knowledgeAccess, writer.writable ? '文档单独保存；来源用法随群助手设置保存。' : writer.text);
+  if (writer.writable) return;
+  const lock = control => {
+    if (!control) return;
+    const text = control.tagName === 'TEXTAREA' || control.tagName === 'INPUT' && ['text', 'number', 'password', 'url'].includes(control.type);
+    const property = text ? 'readOnly' : 'disabled';
+    if (!lockedControls.has(control)) lockedControls.set(control, { property, value: control[property] });
+    control[property] = true;
+  };
+  for (const key of [
+    'enabled','commentLive','commentGrace','pins','aliases','talkRange','talkValue','postBotSeconds','replyLimitEnabled','replyLimit',
+    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','providerAdd','saveConfig',
+    'memoryRoomLines','memoryRoomChars','memoryIdleSecs','memoryShortTurns','memoryShortChars','memoryImportance',
+    'memoryFreshHalfDays','memoryEpisodesPerGroup','memoryEpisodesTotal','memoryClear',
+    'searchEnabled','searchMode','searchUses','searchProviderAdd','searchSave',
+    'decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey','decideSave',
+    'personaDefault','personaName','personaContent','personaSave','personaNew','personaCopy','personaSaveDefault',
+    'kbSearchEnabled','memeGlossaryEnabled','memeLookupEnabled','knowledgeUpload','knowledgeTitle','knowledgeFile',
+    'knowledgeScopeAll','knowledgeScopeGroups','memeSave','memeBulkImport','packsImport',
+  ]) lock(els[key]);
+  for (const item of LLM_SWITCHES) lock(document.getElementById(`notify-llm-switch-${item.key}`));
+  for (const id of ['notify-llm-persona-presets-install', 'notify-sticker-collect-enabled', 'notify-sticker-collect-budget']) lock(document.getElementById(id));
+  for (const selector of [
+    '.notify-llm-provider-delete','.notify-llm-provider-save','.notify-llm-persona-restore',
+    '.notify-llm-persona-default-action','.notify-llm-persona-delete','.notify-llm-persona-save-as',
+    '.notify-llm-memory-delete','.notify-llm-participation-unmute','.notify-llm-meme-delete',
+    '.notify-llm-knowledge-scope-id',
+  ]) for (const control of document.querySelectorAll?.(selector) || []) lock(control);
+  for (const container of [els.providerList, els.searchProviderList]) {
+    for (const control of container?.querySelectorAll?.('input, select, textarea') || []) lock(control);
+    for (const control of container?.querySelectorAll?.('button') || []) {
+      if (!/(?:cancel|fetch-models|effort-toggle|provider-edit)/.test(control.className || '')) lock(control);
+    }
+  }
+}
+
+function writerAllows(errorElement) {
+  if (state.writer.writable) return true;
+  if (errorElement) showError(errorElement, state.writer.text);
+  applyWriterControls();
+  return false;
+}
+
+function updateWriterStatus(data) {
+  releaseWriterControls();
+  state.writerStatus = data;
+  state.writer = settingsWriterView(data, typeof window === 'undefined' ? null : window.configData);
+  knowledgeManager.availabilityChanged();
+  presetManager.availabilityChanged?.();
+  applyWriterControls();
+  syncSaveConfigEnabled();
+  stickerManager.status(data?.image_collection ?? null);
+}
 
 function isConflict(error) {
   return !botProfileWriteError(error)
@@ -145,6 +221,7 @@ function syncSaveConfigEnabled() {
   const canSave = state.dirty === true
     && state.busy !== true
     && state.view?.ready === true
+    && state.writer.writable
     && !editing;
   if (els.saveConfig) els.saveConfig.disabled = !canSave;
   const marker = document.getElementById(IDS.configDirty);
@@ -200,11 +277,12 @@ function errorMessage(error) {
     editMeme, deleteMeme,
     switchChanged: () => { refreshTalkControls(); markDirty(); },
   };
-  const screen = bindCards(state, handlers);
+  const screen = bindCards(state, handlers, { before: releaseWriterControls, after: applyWriterControls });
   const knowledgeManager = bindKnowledgeManager({
     doc: document, state, getView: () => state.view,
     render: () => screen.renderKnowledgeInto(document, elements(), state.view, { disabled: state.busy || !state.view?.ready }),
     setBusy, onDirty: markDirty, reload: reloadPanel, notify: showNotification,
+    canWrite: () => state.writer.writable, writeHint: () => state.writer.text,
   });
   Object.assign(handlers, knowledgeManager.handlers);
   const stickerManager = bindStickerManager({
@@ -216,6 +294,7 @@ function errorMessage(error) {
   const presetManager = bindPersonaPresets({
     doc: document, state, getView: () => state.view, setBusy, reload: reloadPanel,
     notify: showNotification, openCard: id => editPersona(id),
+    canWrite: () => state.writer.writable,
   });
 
 // ---------- DOM 读取 ----------
@@ -561,6 +640,7 @@ function addPickedModels() {
 }
 
 function setBusy(next) {
+  releaseWriterControls();
   state.busy = next;
   const els = elements();
   syncSaveConfigEnabled();
@@ -570,6 +650,7 @@ function setBusy(next) {
   stickerManager.collectionControls(next || !state.view?.ready);
   refreshVisionControls();
   refreshTalkControls();
+  applyWriterControls();
 }
 
 function currentModelRoles() {
@@ -586,6 +667,7 @@ function refreshModelRoles() {
 }
 
 function refreshVisionControls() {
+  releaseWriterControls();
   const els = elements();
   const roles = currentModelRoles();
   const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision).vision;
@@ -594,8 +676,9 @@ function refreshVisionControls() {
   if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
   if (els.visionTest) {
     els.visionTest.disabled = unavailable || state.visionProbe.busy || !configured || Boolean(visionFileProblem(els.visionFile?.files?.[0]));
-    els.visionTest.textContent = state.visionProbe.busy ? '正在看图…' : '测试 Image View';
+    els.visionTest.textContent = state.visionProbe.busy ? '正在看图…' : '测试图片 / 动图';
   }
+  applyWriterControls();
 }
 
 function clearVisionResult() {
@@ -879,6 +962,7 @@ async function testSearch() {
 
 async function saveSearch() {
   if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
+  if (!writerAllows(elements().searchError)) return;
   const els = elements();
   hideError(els.searchError);
   state.searchBusy = true;
@@ -946,6 +1030,8 @@ function readKnowledgeScope() {
 
 async function uploadKnowledge() {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().knowledgeOperationError)) return;
+  if (state.knowledgePublicationPending) return;
   const els = elements();
   hideError(els.knowledgeError);
   const file = els.knowledgeFile?.files?.[0] || null;
@@ -956,9 +1042,11 @@ async function uploadKnowledge() {
   }
   const title = String(els.knowledgeTitle?.value ?? '').trim();
   const scope = readKnowledgeScope();
+  let text = '';
   state.busy = true;
   setBusy(true);
   try {
+    text = await file.text();
     const result = await fetchWithWebUiAuth(
       knowledgeUploadPath(file.name, title, scope),
       {
@@ -982,12 +1070,20 @@ async function uploadKnowledge() {
     screen.renderKnowledgeInto(document, elements(), state.view, { disabled: false });
   } catch (error) {
     setBusy(false);
+    if (error?.body?.data?.code === 'text_publication_pending' && error.body.data.outcome === 'committed') {
+      const draft = { id: '', title, filename: file.name, kind: 'document', body: text.trim(), scope, revision: 0, baseline: null };
+      knowledgeManager.holdPublication(error, draft);
+      if (els.knowledgeTitle) els.knowledgeTitle.value = '';
+      if (els.knowledgeFile) els.knowledgeFile.value = '';
+    }
     showError(els.knowledgeError, knowledgeErrorMessage(error));
   }
 }
 
 async function deleteKnowledge(id, label) {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().knowledgeOperationError)) return;
+  if (state.knowledgePublicationPending) return;
   const els = elements();
   hideError(els.knowledgeError);
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -1073,6 +1169,7 @@ function cancelMemeEdit() {
 
 async function saveMeme() {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().memeError)) return;
   const els = elements();
   hideError(els.memeError);
   const form = {
@@ -1120,6 +1217,7 @@ async function saveMeme() {
 
 async function importMemeBulk() {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().memeBulkError)) return;
   const els = elements();
   hideError(els.memeBulkError);
   const body = memeBulkBody({ text: els.memeBulkText?.value, scope: readMemeScope() });
@@ -1144,6 +1242,7 @@ async function importMemeBulk() {
 
 async function deleteMeme(id, label) {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().memeError)) return;
   const els = elements();
   hideError(els.memeError);
   if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
@@ -1270,6 +1369,7 @@ function readCaptionPreferDocs() {
 
 async function importPacks() {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().knowledgeOperationError)) return;
   const els = elements();
   hideError(els.packsError);
   setText(els.packsResult, '');
@@ -1401,6 +1501,7 @@ async function testDecide() {
 
 async function saveDecide() {
   if (state.decideBusy || !state.view?.ready) return;
+  if (!writerAllows(elements().decideError)) return;
   const els = elements();
   const draft = controlDraft(['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideHourlyEnabled', 'decideKey'].map(key => IDS[key]));
   const keyTouched = state.decideKeyTouched;
@@ -1447,6 +1548,7 @@ async function saveDecide() {
 
 async function saveConfig() {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().configError)) return;
   const els = elements();
   const draft = controlDraft([
     ...['enabled', 'commentLive', 'commentGrace', 'pins', 'aliases', 'talkRange', 'talkValue',
@@ -1579,6 +1681,7 @@ async function saveProviderEditor(key) {
 // 保存 = 一次 PUT；成功后直接用响应回读并收起卡片，不再额外 GET。
 async function submitProviderTable(providers, keys, successText, options = {}) {
   if (state.busy || !state.view?.ready) return false;
+  if (!writerAllows(elements().providerError)) return false;
   const els = elements();
   hideError(els.providerError);
   if (options.validate !== false) {
@@ -1649,6 +1752,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
 
 async function unmuteGroup(localId) {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().participationError)) return;
   const els = elements();
   hideError(els.participationError);
   state.busy = true;
@@ -1666,6 +1770,7 @@ async function unmuteGroup(localId) {
 
 async function deleteMemory(localId, id) {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
   if (!id && typeof window !== 'undefined' && typeof window.confirm === 'function'
@@ -1695,6 +1800,7 @@ function memberDeleteErrorMessage(error) {
 
 async function deleteMember(localId, key, label) {
   if (state.busy || !state.view?.ready) return;
+  if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
   state.busy = true;
@@ -1933,6 +2039,7 @@ function personaRoomForNewCard(els, cards) {
 
 async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin = false }, successText) {
   if (state.busy || !state.view?.ready) return false;
+  if (!writerAllows(elements().personaError)) return false;
   const els = elements();
   hideError(els.personaError);
   const problems = [
@@ -2273,6 +2380,7 @@ function wire() {
 }
 
   function update(data) {
+    releaseWriterControls();
     if (!document.getElementById(IDS.panel)) return;
     if (state.picker.open) {
       state.picker.open = false;
@@ -2302,11 +2410,13 @@ function wire() {
       || state.view.secretRevision !== previousSecretRevision) clearVisionResult();
     if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
+    applyWriterControls();
   }
 
   return {
     wire,
     update,
+    status: updateWriterStatus,
     imageCollectionStatus: data => stickerManager.status(data),
     state,
     /// 面板元素在不在（notify.js 只在 QQ 通知页渲染时调用）。

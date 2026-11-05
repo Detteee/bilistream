@@ -3,26 +3,98 @@ export function createBiliDraft() {
   let revision = 0;
   let baseline = null;
   let draft = null;
+  let conflict = false;
+  const raw = { talk: '50', task_limit: '60', judge_limit: '60' };
   const clone = value => value == null ? null : structuredClone(value);
+  const number = (field, minimum, maximum) => {
+    const text = raw[field].trim();
+    const value = /^\d+$/.test(text) ? Number(text) : NaN;
+    return Number.isSafeInteger(value) && value >= minimum && value <= maximum ? value : null;
+  };
+  const errors = () => {
+    if (!draft) return {};
+    const result = {};
+    if (number('talk', 0, 100) === null) result.talk = '插话意愿请填写 0–100 的整数。';
+    for (const [field, label] of [['task_limit', '回复任务上限'], ['judge_limit', '接话判断上限']]) {
+      if (draft[field] != null && number(field, 1, 1200) === null) result[field] = `${label}请填写 1–1200 的整数。`;
+    }
+    return result;
+  };
+  const value = () => draft && ({
+    ...clone(draft), talk: number('talk', 0, 100),
+    task_limit: draft.task_limit == null ? null : number('task_limit', 1, 1200),
+    judge_limit: draft.judge_limit == null ? null : number('judge_limit', 1, 1200),
+  });
+  const dirty = () => baseline !== null && (Object.keys(errors()).length > 0 || JSON.stringify(value()) !== JSON.stringify(baseline));
+  const replace = data => {
+    baseline = clone(data.policy);
+    draft = clone(data.policy);
+    revision = data.policy_revision;
+    conflict = false;
+    for (const field of Object.keys(raw)) if (draft[field] != null) raw[field] = String(draft[field]);
+  };
   return {
     receive(data) {
-      if (!data?.policy) return;
-      if (baseline === null || JSON.stringify(draft) === JSON.stringify(baseline)) {
-        baseline = clone(data.policy);
-        draft = clone(data.policy);
-        revision = data.policy_revision;
-      }
+      if (!data?.policy || conflict || dirty()) return false;
+      replace(data);
+      return true;
     },
-    replace(data) {
+    replace,
+    rebase(data) {
       baseline = clone(data.policy);
-      draft = clone(data.policy);
       revision = data.policy_revision;
+      conflict = false;
     },
-    edit(patch) { if (draft) Object.assign(draft, patch); },
+    edit(patch) {
+      if (!draft) return;
+      Object.assign(draft, patch);
+      for (const field of Object.keys(raw)) if (patch[field] != null) raw[field] = String(patch[field]);
+    },
+    editNumber(field, text) { if (draft && Object.hasOwn(raw, field)) raw[field] = String(text); },
+    setLimit(field, enabled) { if (draft && ['task_limit', 'judge_limit'].includes(field)) draft[field] = enabled ? 1 : null; },
+    markConflict() { conflict = true; },
+    get conflict() { return conflict; },
     get value() { return clone(draft); },
-    get dirty() { return baseline !== null && JSON.stringify(draft) !== JSON.stringify(baseline); },
-    payload() { return { expected_revision: revision, policy: clone(draft) }; },
+    get inputs() { return { ...raw }; },
+    get errors() { return errors(); },
+    get dirty() { return dirty(); },
+    payload() {
+      const error = Object.values(errors())[0];
+      if (error) throw new Error(error);
+      if (conflict) throw new Error('请先读取最新版本并确认保留草稿，再保存。');
+      return { expected_revision: revision, policy: value() };
+    },
   };
+}
+
+export function biliManagementView(status, config = {}) {
+  const account = status?.account || {};
+  const owner = typeof status?.mechanical_node === 'string' ? status.mechanical_node : '';
+  const local = config.cluster?.node_id || '';
+  const writable = account.writer_local === true && account.sync_ready === true;
+  const bind = writable && account.takeover_ready === true;
+  let kind = 'pending';
+  let text = '正在读取账号与直播间设置的管理状态。';
+  if (status && typeof account.writer_local === 'boolean' && typeof account.sync_ready === 'boolean') {
+    if (!owner && !account.writer_local) {
+      kind = 'no_active'; text = '当前没有可管理账号与直播间设置的转播节点，请等待节点就绪后刷新。';
+    } else if (!account.writer_local && owner && local && owner !== local) {
+      kind = 'remote'; text = `账号与直播间设置由 ${owner} 管理；本节点可查阅和预览。`;
+    } else if (account.writer_local !== true) {
+      kind = 'held'; text = '本节点暂不能修改账号与直播间设置，请等待节点恢复后刷新。';
+    } else if (account.sync_ready !== true) {
+      kind = 'sync'; text = '账号与直播间设置正在同步，完成后可在本节点修改。';
+    } else {
+      kind = 'local'; text = '本节点可管理账号与直播间设置。';
+    }
+    if (account.takeover_ready === false) text += '候选节点能力尚未就绪，暂不能绑定账号或启用聊天。';
+  }
+  return { kind, text, owner, writable, bind, memoryWritable: status?.assistant?.holder_ready === true };
+}
+
+export function policySummary(policy = {}) {
+  const limit = value => value == null ? '不限' : `${value} 次/小时`;
+  return `聊天${policy.enabled ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
 }
 
 export function accountLine(account = {}) {

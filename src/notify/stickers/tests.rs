@@ -46,6 +46,70 @@ fn archive(id: &str, extra: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 #[test]
+fn image_validation_accepts_shared_media_dimensions_and_eight_mib_originals() {
+    let image = image::RgbaImage::from_pixel(5000, 1, image::Rgba([17, 0, 0, 255]));
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    let mut bytes = output.into_inner();
+    bytes.resize(MAX_FILE_BYTES as usize, 0);
+    let asset = image_asset(&bytes).unwrap();
+    assert_eq!(asset.bytes, MAX_FILE_BYTES);
+    assert_eq!(
+        asset.sha256,
+        hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
+    );
+    bytes.push(0);
+    assert!(matches!(image_asset(&bytes), Err(Error::TooLarge)));
+    let image = image::RgbaImage::from_pixel(16_385, 1, image::Rgba([17, 0, 0, 255]));
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, image::ImageFormat::Png)
+        .unwrap();
+    assert!(matches!(
+        image_asset(&output.into_inner()),
+        Err(Error::TooLarge | Error::Unsupported)
+    ));
+}
+
+#[test]
+fn gallery_quota_rejects_before_reading_any_lazy_body() {
+    let temp = Temp::new();
+    let old = library(&temp.1).unwrap();
+    let mut next = old.clone();
+    for index in 0..=MAX_TOTAL_BYTES / MAX_FILE_BYTES {
+        let hash = hex(ring::digest::digest(&ring::digest::SHA256, &index.to_le_bytes()).as_ref());
+        next.items.push(Item {
+            id: format!("i{index}"),
+            name: "边界".into(),
+            file: file_for(&hash, "png"),
+            bytes: MAX_FILE_BYTES,
+            sha256: hash,
+            at: 0,
+            tags: Vec::new(),
+            pack_id: LOCAL_PACK.into(),
+            category: LEGACY_CATEGORY.into(),
+            understanding: None,
+        });
+    }
+    let reads = std::cell::Cell::new(0);
+    let asset = image_asset(&png(1)).unwrap();
+    let bodies = std::iter::once_with(|| {
+        reads.set(reads.get() + 1);
+        Ok((&asset, png(1)))
+    });
+    assert!(matches!(
+        publish_iter(&temp.1, &old, &mut next, bodies),
+        Err(Error::Total)
+    ));
+    assert_eq!(reads.get(), 0);
+    assert!(!manifest_path(&temp.1).exists());
+    next.items.pop();
+    quota(&next).unwrap();
+}
+
+#[test]
 fn legacy_upgrade_keeps_names_tags_multiple_images_and_a_backup() {
     let temp = Temp::new();
     let a = add_with_tags(&temp.1, "开心", &["猫猫".into()], &png(1)).unwrap();
@@ -506,6 +570,46 @@ mod understanding {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn file_import_retains_reviewed_pending_and_preview_assets_and_group_rules() {
+        let temp = Temp::new();
+        let ordinary = add(&temp.1, "普通", &png(1)).unwrap();
+        let approved_id = queued(capture(&temp.1, 1, 2));
+        let learned = approve(&temp.1, &approved_id, "原群用途", Perspective::SelfTarget);
+        queued(capture(&temp.1, 2, 3));
+        let preview = Asset::from(&learned);
+        mutate(&temp.1, |lib| {
+            lib.packs[0]
+                .resources
+                .insert("previews/shared.png".into(), preview);
+            lib.rules.groups.insert(1, Vec::new());
+            lib.rules.groups.insert(2, vec![LOCAL_PACK.into()]);
+            Ok(())
+        })
+        .unwrap();
+        let before = library(&temp.1).unwrap();
+        let path = temp.0.join("import.zip");
+        fs::write(&path, archive("retained-pack", &[])).unwrap();
+        import_archive_file(&temp.1, &path, None, None).unwrap();
+        let after = library(&temp.1).unwrap();
+        assert_eq!(after.rules, before.rules);
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.items.len(), before.items.len() + 1);
+        assert_eq!(
+            after.items.iter().find(|item| item.id == learned.id),
+            Some(&learned)
+        );
+        assert_eq!(
+            serde_json::to_value(&after.pending).unwrap(),
+            serde_json::to_value(&before.pending).unwrap()
+        );
+        assert_eq!(after.packs[0].resources, before.packs[0].resources);
+        for asset in assets(&before).values() {
+            assert!(read_asset(&temp.1, asset).is_some());
+        }
+        assert_eq!(read(&temp.1, &ordinary.file).unwrap().0, png(1));
     }
 
     #[test]
@@ -1058,7 +1162,7 @@ mod understanding {
         assert_eq!(fs::read(manifest_path(&temp.1)).unwrap(), before);
         assert_eq!(read(&temp.1, &ordinary.file).unwrap().0, png(255));
         let mut rows = library(&temp.1).unwrap().pending;
-        rows.truncate(8);
+        rows.truncate((understand::MAX_PENDING_BYTES / MAX_FILE_BYTES) as usize);
         for row in &mut rows {
             row.asset.bytes = MAX_FILE_BYTES;
         }

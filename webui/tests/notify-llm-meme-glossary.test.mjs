@@ -132,6 +132,7 @@ test('single-entry and bulk buttons send their own JSON bodies to the correct en
   try {
     const panel = createLlmPanel();
     panel.wire();
+    panel.status({ openid_writer: { node_id: 'local', is_local: true } });
     panel.update({ config: { llm: { enabled: true } }, llm: { memes: [] } });
     els.memeTerm.value = 'OTBN';
     els.memeMeaning.value = '群里常用的缩写';

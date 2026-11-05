@@ -5,7 +5,7 @@ import { botProfileWriteError } from './notify-state.js';
 
 const PRESET_PATH = '/api/notify/llm/personas/presets';
 
-export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notify, openCard }) {
+export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notify, openCard, canWrite = () => true }) {
   const ready = () => !state.busy && getView()?.ready;
   const byId = id => doc.getElementById(id);
   const message = error => botProfileWriteError(error) || error?.body?.message || error?.message || String(error);
@@ -69,7 +69,7 @@ export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notif
         return line;
       }));
     }
-    if (install) install.disabled = state.busy || !shown || !String(ui.preview?.content || '').trim();
+    if (install) install.disabled = state.busy || !canWrite() || !shown || !String(ui.preview?.content || '').trim();
   }
 
   function showError(error) {
@@ -138,7 +138,7 @@ export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notif
 
   async function installPreview() {
     const ui = slot();
-    if (!ready() || !ui.previewName) return;
+    if (!ready() || !canWrite() || !ui.previewName) return;
     clearError();
     setBusy(true);
     paint();
@@ -174,5 +174,8 @@ export function bindPersonaPresets({ doc, state, getView, setBusy, reload, notif
     paint();
   }
 
-  return { wire, paint };
+  return { wire, paint, availabilityChanged() {
+    const install=byId('notify-llm-persona-presets-install');
+    if(install)install.disabled=state.busy || !canWrite() || !slot().previewName || !String(slot().preview?.content || '').trim();
+  } };
 }

@@ -51,7 +51,7 @@ export const WATCH_CHANNELS = [
   { name: '晚风 & Friends', platforms: ['youtube'] },
   ...Array.from({ length: 21 }, (_, i) => ({ name: `频道 ${String(i + 4).padStart(2, '0')}`, platforms: i % 2 ? ['youtube'] : ['youtube', 'twitch'] })),
 ];
-export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', 'bot-takeover', 'bot-pending', 'bot-not-owner', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
+export const NOTIFY_MODES = ['ok', 'low', 'pending-after-alert', 'unknown', 'bot-takeover', 'bot-pending', 'bot-not-owner', 'bot-no-writer', 'bot-publication-pending', ...NY_MODES, ...PUSH_MODES, ...CRED_MODES, ...WATCH_MODES];
 
 export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   const stickerFixture = createStickerFixture(now);
@@ -327,7 +327,7 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     return {
       cluster_enabled: true, cluster_quorum: true, notify_node: 'example-primary', node_id: 'example-backup',
       authority: writer === 'example-backup' ? 'primary' : 'none', authority_node_id: writer,
-      openid_writer: { node_id: writer, is_local: writer === 'example-backup' },
+      openid_writer: mode === 'bot-no-writer' ? null : { node_id: writer, is_local: writer === 'example-backup' },
       gateway_owner: { node_id: writer, is_local: writer === 'example-backup' },
       bot_profile: localProfile,
       nodes: [node('example-primary', { fresh: pending, bot_profile: profile }),
@@ -351,8 +351,12 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
-      if (mode === 'bot-not-owner' && method === 'PUT' && path.startsWith('/api/notify')) {
-        return [409, { success: false, message: '请在当前可写节点保存', data: { code: 'not_owner', owner: 'example-primary' } }];
+      const readingPost = path.endsWith('/test') || path.endsWith('/preview') || path === '/api/notify/llm/packs/install';
+      const localResources = path.startsWith('/api/notify/llm/stickers');
+      if (['bot-not-owner','bot-no-writer'].includes(mode) && ['PUT','DELETE','POST'].includes(method)
+        && path.startsWith('/api/notify') && !readingPost && !localResources) {
+        return [409, { success: false, message: '请在当前可写节点保存', data: mode === 'bot-no-writer'
+          ? { code: 'no_writer' } : { code: 'not_owner', owner: 'example-primary' } }];
       }
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
       if (path === '/api/notify/llm/providers' && method === 'PUT') {
@@ -461,10 +465,21 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
       if (path === '/api/notify/llm/knowledge/documents' && method === 'POST') {
         if (!body.body?.trim()) return [400, { success: false, message: '文档不能是空的' }];
         const scope = !body.scope || body.scope === 'all' ? { all_assistant_groups: true } : { local_ids: String(body.scope).split(',').map(Number) };
-        const document = { ...body, scope, id: `k-new-${nextKnowledgeId++}`, revision: 1, created_at: now(), updated_at: now() };
+        const filename = String(body.filename || '').trim();
+        const title = String(body.title || '').trim();
+        const document = { ...body, filename, title: title ? Array.from(title).slice(0, 80).join('') : filename,
+          scope, id: `k-new-${nextKnowledgeId++}`, revision: 1, created_at: now(), updated_at: now() };
         delete document.expected_revision;
         knowledgeDocuments.push(document);
+        if (mode === 'bot-publication-pending') {
+          mode = 'bot-takeover';
+          return [503, { success: false, message: '知识文档已保存，机器人状态仍待同步，请稍后刷新',
+            data: { code: 'text_publication_pending', outcome: 'committed' } }];
+        }
         return [200, { success: true, data: { document: knowledgeMetadata(document) } }];
+      }
+      if (path === '/api/notify/llm/knowledge' && method === 'GET') {
+        return [200, { success: true, data: { docs: knowledgeDocuments.map(knowledgeMetadata) } }];
       }
       if (path.startsWith('/api/notify/llm/knowledge/')) {
         const download = path.endsWith('/file');

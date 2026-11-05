@@ -1,7 +1,7 @@
 // Pack browsing and ordered conversation rules; no DOM or network calls.
 export const STICKER_PATH = '/api/notify/llm/stickers';
 export const STICKER_PAGE_SIZE = 64;
-export const STICKER_FILE_BYTES = 4 * 1024 * 1024;
+export const STICKER_FILE_BYTES = 8 * 1024 * 1024;
 export const STICKER_ARCHIVE_BYTES = 128 * 1024 * 1024;
 export const STICKER_REVIEW_PAGE_SIZE = 24;
 export const STICKER_PERSPECTIVES = { self:'自己 / 自嘲',other:'对方 / 指责',neutral:'中性',unknown:'不确定' };
@@ -108,12 +108,12 @@ export function stickerGithubSource(repo,reference = 'main',subpath = '.') {
   repo=String(repo).trim().replace(/^https:\/\/github\.com\//,'').replace(/\/$/,'').replace(/\.git$/,'');
   reference=String(reference).trim() || 'main';subpath=String(subpath).trim() || '.';
   if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split('/').some(part => ['.','..'].includes(part)))throw new Error('填写公开 GitHub 仓库，例如 owner/repo。');
-  if(reference.length > 200 || /[\u0000-\u001f]/.test(reference) || (subpath !== '.' && (subpath.includes('..') || /[\\:\u0000-\u001f]/.test(subpath) || subpath.split('/').some(part => !part || part === '.'))))throw new Error('检查分支或标签，以及包所在的相对目录。');
+  if(reference.length > 200 || /[\u0000-\u001f]/.test(reference) || (subpath !== '.' && (/[\\:\u0000-\u001f]/.test(subpath) || subpath.split('/').some(part => !part || part === '.' || part === '..'))))throw new Error('检查分支或标签，以及包所在的相对目录。');
   return {type:'github',repo,ref:reference,subpath};
 }
 export function stickerImageProblem(file) {
   if(!file)return '先选择图片。';
-  if(file.size > STICKER_FILE_BYTES)return '单张图片最多 4 MiB。';
+  if(file.size > STICKER_FILE_BYTES)return '单张图片最多 8 MiB。';
   if(!['image/png','image/jpeg','image/gif','image/webp'].includes(file.type) && !/\.(png|jpe?g|gif|webp)$/i.test(file.name))return '选择 PNG / JPEG / GIF / WebP 图片。';
   return '';
 }

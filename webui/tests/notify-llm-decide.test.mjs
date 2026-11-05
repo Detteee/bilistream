@@ -174,6 +174,7 @@ async function withPanel(decide, run, options = {}) {
   };
   const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; if (options.reloadData) panel.update(options.reloadData); } });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(decide));
   try {
     await run({ doc, panel, els: llmElements(doc), calls, state });
@@ -354,6 +355,7 @@ test('渲染：config 快照没有 key_set 时显示未配置，阈值 0/1000 �
   try {
     const panel = createLlmPanel({ onReload: async () => {} });
     panel.wire();
+    panel.status({ openid_writer: { node_id: 'local', is_local: true } });
     panel.update({
       revision: 3,
       config: { llm: { enabled: true, decide: { ...DECIDE, confidence_permille: 1000, key_set: false } } },

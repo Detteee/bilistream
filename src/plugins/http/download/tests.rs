@@ -1,10 +1,9 @@
 use super::*;
+use crate::plugins::http::DOWNLOAD_TEST_LOCK as TEST_LOCK;
 use axum::{body::Body, http::StatusCode, routing::get, Router};
 use futures_util::{stream, StreamExt};
 use std::sync::Arc;
 use tokio::sync::Notify;
-
-static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Fixture {
     directory: PathBuf,

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine } from '../src/js/notify-bili-state.js';
+import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView } from '../src/js/notify-bili-state.js';
+import { createBiliState } from '../mock/bili-fixtures.mjs';
 
 const policy = () => ({ enabled:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
 
@@ -40,4 +41,263 @@ test('restricted QQ sources stay disabled and readiness does not infer visibilit
   assert.match(deliveryLine({state:'room_observed'}),/已观察/);
   assert.match(assistantLine({ready:true},{enabled:false}),/已关闭/);
   assert.match(assistantLine({wait_until:123},{enabled:true}),/恢复/);
+});
+
+test('raw numeric drafts stay invalid through polling and disabled caps retain their local value', () => {
+  const state = createBiliDraft();
+  state.receive({ policy: policy(), policy_revision: 1 });
+  state.editNumber('talk', '');
+  state.receive({ policy: { ...policy(), talk: 70 }, policy_revision: 2 });
+  assert.equal(state.inputs.talk, '');
+  assert.equal(state.dirty, true);
+  assert.throws(() => state.payload(), /0–100/);
+  for (const raw of ['-1', '101', '2.5', '1e2']) {
+    state.editNumber('talk', raw);
+    assert.throws(() => state.payload(), /0–100/);
+    assert.equal(state.inputs.talk, raw);
+  }
+  state.editNumber('talk', '73');
+  state.setLimit('task_limit', true);
+  state.editNumber('task_limit', '241');
+  state.setLimit('task_limit', false);
+  assert.equal(state.payload().policy.task_limit, null);
+  state.replace({ policy: state.payload().policy, policy_revision: 3 });
+  state.receive({ policy: state.payload().policy, policy_revision: 4 });
+  assert.equal(state.inputs.task_limit, '241');
+  state.setLimit('task_limit', true);
+  assert.equal(state.payload().policy.task_limit, 241);
+  state.editNumber('judge_limit', '0');
+  assert.throws(() => state.payload(), /1–1200/);
+});
+
+test('conflict waits for explicit reviewed rebase without losing draft or silently advancing CAS', () => {
+  const state = createBiliDraft();
+  state.receive({ policy: policy(), policy_revision: 1 });
+  state.editNumber('talk', '91');
+  state.markConflict();
+  state.receive({ policy: { ...policy(), talk: 12 }, policy_revision: 2 });
+  assert.equal(state.inputs.talk, '91');
+  assert.throws(() => state.payload(), /最新版本/);
+  state.rebase({ policy: { ...policy(), talk: 12 }, policy_revision: 2 });
+  assert.equal(state.payload().expected_revision, 2);
+  assert.equal(state.payload().policy.talk, 91);
+  assert.equal(state.dirty, true);
+});
+
+test('account policy and memory management gates remain independent and missing room does not prevent repair', () => {
+  const status = { mechanical_node: 'ca', account: { writer_local: true, sync_ready: true, takeover_ready: true, room_id: 0 }, assistant: { holder_ready: false } };
+  assert.equal(biliManagementView(status).writable, true);
+  assert.equal(biliManagementView(status).bind, true);
+  assert.equal(biliManagementView(status).memoryWritable, false);
+  assert.equal(biliManagementView(null).writable, false);
+  assert.equal(biliManagementView({ account: {} }).kind, 'pending');
+  status.account.writer_local = false;
+  status.assistant.holder_ready = true;
+  assert.equal(biliManagementView(status, { cluster: { node_id: 'ny' } }).kind, 'remote');
+  assert.equal(biliManagementView(status).memoryWritable, true);
+  status.mechanical_node = null;
+  assert.equal(biliManagementView(status).kind, 'no_active');
+  Object.assign(status.account, { writer_local: true, sync_ready: false });
+  assert.equal(biliManagementView(status).kind, 'sync');
+});
+
+globalThis.window ||= {};
+globalThis.document ||= { addEventListener() {} };
+const { createBiliController } = await import('../src/js/notify-bili.js');
+
+class Element {
+  constructor(tag, doc) {
+    this.tagName = tag.toUpperCase(); this.doc = doc; this.children = []; this.listeners = new Map();
+    this.dataset = {}; this.attributes = {}; this.value = ''; this.disabled = false; this.hidden = false;
+    this.checked = false; this.open = false; this._text = ''; this.className = '';
+    this.classList = { toggle() {} };
+  }
+  set textContent(value) { this._text = String(value ?? ''); this.children = []; }
+  get textContent() { return this._text + this.children.map(node => node.textContent).join(''); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; this._text = ''; }
+  addEventListener(type, listener) { this.listeners.set(type, listener); }
+  removeEventListener(type) { this.listeners.delete(type); }
+  setAttribute(key, value) { this.attributes[key] = String(value); }
+  removeAttribute(key) { delete this.attributes[key]; }
+  focus() { if (!this.disabled) this.doc.activeElement = this; }
+  querySelectorAll(selector) {
+    return this.children.flatMap(node => [
+      ...(selector === 'select' ? node.tagName === 'SELECT' ? [node] : [] : node.tagName === 'BUTTON' ? [node] : []),
+      ...node.querySelectorAll(selector),
+    ]);
+  }
+  dispatch(type) { return this.listeners.get(type)?.({ target: this }); }
+  click() { if (!this.disabled) return this.dispatch('click'); }
+}
+
+function fixture() {
+  const mock = createBiliState();
+  const nodes = new Map();
+  const doc = {
+    hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {},
+    createElement: tag => new Element(tag, doc), getElementById: id => nodes.get(id),
+  };
+  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
+  const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'preview']);
+  for (const id of ids) {
+    const node = doc.createElement(buttons.has(id) ? 'button' : 'div');
+    node.id = `notify-bili-${id}`; nodes.set(node.id, node);
+  }
+  const get = id => nodes.get(`notify-bili-${id}`);
+  get('panel').append(...[...nodes.values()].filter(node => node !== get('panel')));
+  get('panel').open = true;
+  const requests = [];
+  const call = async (method, path, body) => {
+    requests.push({ method, path, body: structuredClone(body) });
+    const [status, response] = mock.route(method, path, body);
+    if (status >= 400) throw Object.assign(new Error(response.message), { status, data: response.data });
+    return response;
+  };
+  let confirmed = false;
+  const confirmations = [];
+  const callbacks = new Map(); let nextTimer = 1;
+  const timers = {
+    setTimeout(fn) { const id = nextTimer++; callbacks.set(id, fn); return id; }, clearTimeout(id) { callbacks.delete(id); },
+    setInterval(fn) { const id = nextTimer++; callbacks.set(id, fn); return id; }, clearInterval(id) { callbacks.delete(id); },
+  };
+  const controller = createBiliController({ doc, timers, active: () => true,
+    config: () => ({ cluster: { node_id: 'ny', peers: [{ node_id: 'ca', api_url: 'https://ca.example.test/' }] } }),
+    confirm(value) { confirmations.push(value); return confirmed; },
+    read: path => call('GET', path), write: call,
+  });
+  controller.init();
+  return { controller, get, doc, mock, requests, confirmations, callbacks,
+    confirm(value) { confirmed = value; },
+    control(body) { return mock.route('POST', '/mock/bili-control', body); },
+    stats() { return mock.route('GET', '/mock/bili-stats')[1].data; },
+    async input(id, value, type = 'input') { get(id).value = value; await get(id).dispatch(type); },
+    async toggle(id, value) { get(id).checked = value; await get(id).dispatch('change'); },
+  };
+}
+
+test('controller starts readonly, preserves invalid numeric input and submits original limit after off/on', async () => {
+  const view = fixture();
+  assert.equal(view.get('talk-value').disabled, true);
+  await view.controller.refresh();
+  await view.input('talk-value', '');
+  await view.controller.refresh();
+  assert.equal(view.get('talk-value').value, '');
+  await view.get('save').click();
+  assert.equal(view.stats().save, 0);
+  assert.match(view.get('policy-error').textContent, /0–100/);
+  assert.equal(view.doc.activeElement, view.get('talk-value'));
+  await view.input('talk-value', '73');
+  await view.toggle('task-limit-enabled', true);
+  await view.input('task-limit', '241');
+  await view.toggle('task-limit-enabled', false);
+  assert.equal(view.get('task-limit').disabled, true);
+  await view.controller.refresh();
+  await view.toggle('task-limit-enabled', true);
+  assert.equal(view.get('task-limit').value, '241');
+  await view.get('save').click();
+  const request = view.requests.find(row => row.method === 'PUT');
+  assert.equal(request.body.policy.talk, 73);
+  assert.equal(request.body.policy.task_limit, 241);
+  assert.equal(request.body.expected_revision, 1);
+  view.controller.destroy();
+});
+
+test('controller preserves drafts on writer movement while read preview and memory remain available', async () => {
+  const view = fixture();
+  await view.controller.refresh();
+  await view.input('talk-value', '91');
+  view.control({ account: { writer_local: false }, mechanical_node: 'ca', assistant: { holder_ready: false } });
+  await view.controller.refresh();
+  assert.equal(view.get('talk-value').value, '91');
+  assert.equal(view.get('talk-value').disabled, true);
+  assert.equal(view.get('save').disabled, true);
+  assert.equal(view.get('management-link').href, 'https://ca.example.test/');
+  assert.match(view.get('policy-error').textContent, /草稿已保留/);
+  assert.equal(view.get('sources').querySelectorAll('select')[0].disabled, true);
+  await view.get('preview').click();
+  await view.get('memory-refresh').click();
+  assert.equal(view.stats().preview, 1);
+  assert.equal(view.stats().memory_read, 1);
+  assert.equal(view.get('memory-clear').disabled, true);
+  view.control({ account: { writer_local: true, sync_ready: true, room_id: 0 }, mechanical_node: 'ny' });
+  await view.controller.refresh();
+  assert.equal(view.get('save').disabled, false, 'missing room does not block policy repair');
+  assert.equal(view.get('talk-value').value, '91');
+  view.controller.destroy();
+});
+
+test('controller conflict requires explicit baseline review and discard cancellation retains the draft', async () => {
+  const view = fixture();
+  await view.controller.refresh();
+  await view.input('talk-value', '91');
+  view.mock.route('GET', '/mock/bili-conflict');
+  await view.get('save').click();
+  assert.equal(view.get('save').disabled, true);
+  assert.equal(view.get('policy-retry').hidden, false);
+  const reads = view.stats().get;
+  await view.get('reload').click();
+  assert.equal(view.stats().get, reads, 'cancelled discard does not fetch/replace baseline');
+  assert.equal(view.get('talk-value').value, '91');
+  await view.get('policy-retry').click();
+  assert.equal(view.get('save').disabled, true, 'cancelled baseline review cannot permit retry');
+  view.confirm(true);
+  await view.get('policy-retry').click();
+  assert.equal(view.get('talk-value').value, '91');
+  assert.equal(view.get('save').disabled, false);
+  assert.equal(view.stats().save, 1, 'baseline read never automatically submits');
+  await view.get('save').click();
+  assert.deepEqual(view.requests.filter(row => row.method === 'PUT').map(row => row.body.expected_revision), [1, 2]);
+  assert.equal(view.mock.route('GET', '/api/danmaku-bot')[1].data.policy.talk, 91);
+  view.controller.destroy();
+});
+
+test('controller refreshes sources explicitly, updates pristine grants and keeps focused select identity on status polls', async () => {
+  const view = fixture();
+  view.control({ source_failure: true });
+  await view.controller.refresh();
+  assert.match(view.get('sources').textContent, /读取失败.*刷新状态/);
+  view.control({ source_failure: false });
+  await view.get('refresh').click();
+  const first = view.get('sources').querySelectorAll('select')[0];
+  first.focus();
+  await view.controller.refresh();
+  assert.equal(view.get('sources').querySelectorAll('select')[0], first);
+  assert.equal(view.doc.activeElement, first);
+  view.control({ policy: { knowledge_docs: { vspo: { reply: 'always', caption: false } } } });
+  await view.controller.refresh();
+  assert.equal(first.value, 'always');
+  const count = view.stats().sources;
+  view.control({ documents: [{ id: 'new', title: '示例来源 002', scope: { all_assistant_groups: true } }] });
+  await view.get('refresh').click();
+  assert.equal(view.stats().sources, count + 1);
+  assert.match(view.get('sources').textContent, /示例来源 002/);
+  const selected = view.get('sources').querySelectorAll('select')[0];
+  selected.value = 'search';
+  await selected.dispatch('change');
+  await view.get('save').click();
+  const payload = view.requests.findLast(row => row.method === 'PUT').body.policy;
+  assert.deepEqual(payload.knowledge_docs.new, { reply: 'search', caption: false });
+  view.controller.destroy();
+});
+
+test('QR role loss disables commit and retires the attempt while cancellation stays available', async () => {
+  const view = fixture();
+  await view.controller.refresh();
+  await view.get('bind').click();
+  const poll = [...view.callbacks.values()].at(-1);
+  await poll();
+  assert.equal(view.get('commit').disabled, false);
+  view.control({ account: { writer_local: false }, mechanical_node: 'ca' });
+  await view.controller.refresh();
+  assert.equal(view.get('commit').disabled, true);
+  assert.equal(view.get('cancel').disabled, false);
+  view.control({ account: { writer_local: true } });
+  await view.controller.refresh();
+  assert.equal(view.get('commit').disabled, true, 'an observed retired attempt cannot regain admission');
+  await view.get('cancel').click();
+  assert.equal(view.get('login').hidden, true);
+  assert.equal(view.stats().cancel, 1);
+  assert.equal(view.stats().commit, 0);
+  view.controller.destroy();
 });

@@ -127,6 +127,7 @@ async function withPanel(run, options = {}) {
   };
   const panel = createLlmPanel({ onReload: async () => panel.update(persisted) });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(persisted);
   try { await run({ panel, doc, els: llmElements(doc), calls }); }
   finally { Object.assign(globalThis, previous); }

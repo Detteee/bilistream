@@ -217,6 +217,7 @@ async function withPanel(search, run, options = {}) {
     await options.onReload?.(panel, state);
   } });
   panel.wire();
+  panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(search, options.llm, options.extra || {}));
   try {
     await run({ doc, panel, els: llmElements(doc), calls, state });

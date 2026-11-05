@@ -18,10 +18,11 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   const resultData=response=>response?.data ?? response;
   const confirm=text=>typeof window==='undefined' || window.confirm(text);
   function clearError() {const el=elements().error;if(el){el.hidden=true;el.textContent='';}}
-  function showError(error) {const el=elements().error;if(el){el.hidden=false;el.textContent=message(error);el.scrollIntoView?.({block:'nearest'});}}
-  async function run(action,success='已保存。') {
+  function showError(error) {const els=elements();if(els.result)els.result.textContent='';if(els.error){els.error.hidden=false;els.error.textContent=message(error);els.error.scrollIntoView?.({block:'nearest'});}}
+  async function run(action,success='已保存。',pending='') {
     if(!ready())return;
     clearError();setBusy(true);render();
+    if(elements().result)elements().result.textContent=pending;
     try {
       await action();setBusy(false);await reload();render();
       if(elements().result)elements().result.textContent=success;
@@ -54,6 +55,10 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
   }
   function installed(response) {
     ui.pack=resultData(response)?.installed || ui.pack;ui.category='*';ui.page=0;ui.selected.clear();ui.tab='library';
+  }
+  function install(payload) {
+    return run(async()=>installed(await postJson(`${STICKER_PATH}/install`,payload,{replayAfterLogin:false,timeoutMs:300000})),
+      '安装完成，在「使用规则」选择聊天使用的包。','正在下载并校验表情包，大包可能需要几分钟。');
   }
   async function loadCommunity() {
     if(!ready())return;
@@ -237,7 +242,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
       if(problem){showError(new Error(problem));return;}
       return run(()=>putJson(`${STICKER_PATH}/tags`,{id:item.id,tags}),'图片标签已保存。');
     },
-    stickerInstallCommunity:id=>run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{community_id:id},{replayAfterLogin:false})),'安装完成，在「使用规则」选择聊天使用的包。'),
+    stickerInstallCommunity:id=>install({community_id:id}),
     stickerEditInstalled:id=>{
       if(!ready() || !closeDrafts())return;
       ui.pack=id;ui.tab='library';ui.category='*';ui.page=0;ui.selected.clear();
@@ -307,7 +312,7 @@ export function bindStickerManager({doc,state,getView,render,setBusy,reload,noti
     on('github-install','click',()=>{
       if(!ready())return;let source;
       try{source=stickerGithubSource(els['github-repo'].value,els['github-ref'].value,els['github-subpath'].value);}catch(error){showError(error);return;}
-      run(async()=>installed(await postJson(`${STICKER_PATH}/install`,{source},{replayAfterLogin:false})),'安装完成，在「使用规则」选择聊天使用的包。');
+      return install({source});
     });
     on('import','click',()=>{
       const file=els['import-file']?.files?.[0];

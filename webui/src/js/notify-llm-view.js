@@ -182,7 +182,7 @@ export const LLM_SWITCHES = [
     key: 'knowledge',
     home: 'knowledge',
     label: '频道知识',
-    help: '标准【频道知识】注入：把命中的运营文档片段注入群聊接话上下文。不是开播通知附句（caption），不是 kb_search 工具。',
+    help: '回话时带上相关频道资料。下方可设置每个来源的使用方式；开播附句单独选择。',
   },
   {
     key: 'stickers',
@@ -310,6 +310,9 @@ export const IDS = {
   panel: 'notify-llm',
   badge: 'notify-llm-state-badge',
   summary: 'notify-llm-summary',
+  management: 'notify-llm-management',
+  managementText: 'notify-llm-management-text',
+  managementLink: 'notify-llm-management-link',
   enabled: 'notify-llm-enabled',
   switches: 'notify-llm-switches',
   switchesGate: 'notify-llm-switches-gate',
@@ -853,11 +856,12 @@ export function modelRolesHelp(providers, replyValue, visionValue) {
   const fallback = selected.providerId && (!plan.chosen || !usableModel(plan.chosen))
     ? '回话选择暂不可用，会尝试备用提供商。'
     : selected.modelId && plan.chosen?.model.id !== selected.modelId ? '原回话型号已失效，会自动尝试可用型号。' : '';
-  if (plan.reply.model.vision) return `${fallback}回话模型已能看图，图片会直接交给它。`;
+  const visualInput = '图片、动图采样和视频抽帧';
+  if (plan.reply.model.vision) return `${fallback}回话模型支持看图，${visualInput}会直接交给它。`;
   if (plan.vision) return sameModelPair(plan.reply, selected)
-    ? '图片先由 Image View 模型理解，再交给回话模型。'
-    : `${fallback}图片先由 ${providerLabel(plan.vision.provider)} 看懂，再由 ${providerLabel(plan.reply.provider)} 回话。`;
-  return `${fallback}${visionValue ? 'Image View 选择暂不可用，请重新选择；' : '未设置 Image View 模型，'}带图消息仍按文字回答。`;
+    ? `${visualInput}先由 Image View 模型理解，再交给回话模型。`
+    : `${fallback}${visualInput}先由 ${providerLabel(plan.vision.provider)} 看懂，再由 ${providerLabel(plan.reply.provider)} 回话。`;
+  return `${fallback}${visionValue ? 'Image View 选择暂不可用，请重新选择；' : '未设置 Image View 模型，'}仅按可用文字作答，不读取图片或视频画面；B站视频可参考能取得的标题和现有字幕。`;
 }
 
 export const LLM_VISION_TEST_PATH = '/api/notify/llm/vision/test';
@@ -3075,9 +3079,9 @@ export function stickerDeletePath(file) {
 
 const STICKER_ERROR_MESSAGES = {
   unsupported_type: '只收 jpeg/png/gif/webp 图片。',
-  too_large: '单张不能超过 1 MiB。',
-  gallery_full: '图库最多 50 张，先删掉几张再传。',
-  gallery_total: '图库总量不能超过 20 MiB，先删掉几张再传。',
+  too_large: '单张不能超过 8 MiB。',
+  gallery_full: '图库最多 2000 张，先删掉几张再传。',
+  gallery_total: '图库总量不能超过 512 MiB，先删掉几张再传。',
   invalid_name: '名字要 1–12 个字，且不能带控制字符。',
   invalid_tag: `标签最多 ${STICKER_MAX_TAGS} 个，每个最多 ${STICKER_MAX_TAG_CHARS} 个字，且不能带控制字符。`,
 };

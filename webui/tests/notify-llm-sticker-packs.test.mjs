@@ -32,12 +32,14 @@ test('upload requests carry the chosen pack/category and encode names and tags',
 });
 test('GitHub sources normalize public repo URLs and reject outside paths',()=>{
   assert.deepEqual(stickerGithubSource('https://github.com/owner/repo.git/','release/chat','packs/reactions'),{type:'github',repo:'owner/repo',ref:'release/chat',subpath:'packs/reactions'});
+  assert.deepEqual(stickerGithubSource('owner/repo','main','packs/v1..2'),{type:'github',repo:'owner/repo',ref:'main',subpath:'packs/v1..2'});
   for(const repo of ['https://example.com/owner/repo','../repo','owner/repo/tree/main'])assert.throws(()=>stickerGithubSource(repo));
-  for(const subpath of ['../other','/absolute','packs\\other'])assert.throws(()=>stickerGithubSource('owner/repo','main',subpath));
+  for(const subpath of ['../other','packs/../other','packs/./other','packs//other','/absolute','packs\\other'])assert.throws(()=>stickerGithubSource('owner/repo','main',subpath));
 });
 test('image limits are checked before issuing an upload request',()=>{
-  assert.equal(stickerImageProblem({name:'one.png',type:'image/png',size:4*1024*1024}),'');
-  assert.match(stickerImageProblem({name:'one.png',type:'image/png',size:4*1024*1024+1}),/4 MiB/);
+  assert.equal(stickerImageProblem({name:'one.gif',type:'image/gif',size:8_246_539}),'');
+  assert.equal(stickerImageProblem({name:'one.png',type:'image/png',size:8*1024*1024}),'');
+  assert.match(stickerImageProblem({name:'one.png',type:'image/png',size:8*1024*1024+1}),/8 MiB/);
   assert.match(stickerImageProblem({name:'program.exe',type:'application/octet-stream',size:10}),/PNG/);
 });
 test('resource search finds names, authors and tags and handles an empty query',()=>{
@@ -53,8 +55,10 @@ test('each panel has its own browsing/draft state and malformed rules remain emp
   assert.deepEqual(normalizeStickerRules({default_packs:[],groups:{0:['a'],bad:['a'],2:[]}}),{default_packs:[],groups:{2:[]}});
 });
 
-test('ZIP import accepts the measured community size and refuses uploads beyond its bound',async()=>{
+test('ZIP import keeps its manual size and request deadline bounds',async context=>{
   const prior={document:globalThis.document,fetch:globalThis.fetch};
+  const timeouts=[],schedule=globalThis.setTimeout;
+  context.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{timeouts.push(delay);return schedule(callback,delay,...args);});
   const nodes=new Map(Object.values(STICKER_IDS).map(id=>[id,{listeners:new Map(),textContent:'',hidden:false,addEventListener(event,fn){this.listeners.set(event,fn);},scrollIntoView(){}}]));
   const doc={getElementById:id=>nodes.get(id),querySelectorAll:()=>[],addEventListener(){}};
   globalThis.document=doc;
@@ -76,6 +80,7 @@ test('ZIP import accepts the measured community size and refuses uploads beyond 
     }
     assert.equal(calls.length,2);
     assert.ok(calls.every(call=>call.path.endsWith('/stickers/import') && call.options.method==='POST'));
+    assert.deepEqual(timeouts,[60000,60000]);
     input.files=[{name:'oversized.zip',size:STICKER_ARCHIVE_BYTES+1}];
     button.listeners.get('click')();
     assert.equal(calls.length,2);

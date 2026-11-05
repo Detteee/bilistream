@@ -1,5 +1,7 @@
 // Knowledge-file state and source-policy normalization; no DOM or requests.
 export const KNOWLEDGE_IDS = {
+  knowledgeList: 'notify-llm-knowledge-list', knowledgeTitle: 'notify-llm-knowledge-title-input',
+  knowledgeFile: 'notify-llm-knowledge-file', knowledgeUpload: 'notify-llm-knowledge-upload',
   knowledgeNew: 'notify-llm-knowledge-new', knowledgeNewGlossary: 'notify-llm-knowledge-new-glossary',
   knowledgeEditor: 'notify-llm-knowledge-editor', knowledgeEditorHeading: 'notify-llm-knowledge-editor-heading',
   knowledgeEditorTitle: 'notify-llm-knowledge-editor-title', knowledgeEditorFilename: 'notify-llm-knowledge-editor-filename',
@@ -7,6 +9,8 @@ export const KNOWLEDGE_IDS = {
   knowledgeEditorScopeAll: 'notify-llm-knowledge-editor-scope-all', knowledgeEditorScopeGroups: 'notify-llm-knowledge-editor-scope-groups',
   knowledgeEditorScopeList: 'notify-llm-knowledge-editor-scope-list', knowledgeEditorSave: 'notify-llm-knowledge-editor-save',
   knowledgeEditorCancel: 'notify-llm-knowledge-editor-cancel', knowledgeEditorDirty: 'notify-llm-knowledge-editor-dirty',
+  knowledgeEditorReload: 'notify-llm-knowledge-editor-reload', knowledgeAccess: 'notify-llm-knowledge-access',
+  knowledgeOperationError: 'notify-llm-knowledge-operation-error',
   knowledgeEditorHelp: 'notify-llm-knowledge-editor-help', knowledgeEditorError: 'notify-llm-knowledge-editor-error',
   knowledgeEditorResult: 'notify-llm-knowledge-editor-result', knowledgeFilter: 'notify-llm-knowledge-filter',
   knowledgeImportPack: 'notify-llm-knowledge-import-pack', knowledgeImportFiles: 'notify-llm-knowledge-import-files',

@@ -42,7 +42,7 @@ async function harness(run,options={}){
   globalThis.document=doc;globalThis.window={confirm:text=>{confirmations.push(text);return options.confirm??true;}};
   const request=request=>{const url=new URL(request.path,'http://localhost');return fixture.route(request.method,url.pathname,request.body,url.searchParams);};
   globalThis.fetch=async(path,init={})=>{
-    const req={path:String(path),method:init.method||'GET',body:JSON.parse(init.body||'{}')};calls.push(req);
+    const req={path:String(path),method:init.method||'GET',body:JSON.parse(init.body||'{}'),signal:init.signal};calls.push(req);
     const override=await options.respond?.(req,{fixture,current,request});
     const [status,body]=override||request(req);return reply(status,body);
   };
@@ -53,6 +53,80 @@ async function harness(run,options={}){
   finally{globalThis.document=prior.document;globalThis.fetch=prior.fetch;if(prior.window===undefined)delete globalThis.window;else globalThis.window=prior.window;}
 }
 const selectFirst=({els})=>els['review-grid'].children[0].click();
+
+test('community and GitHub installs use the longer deadline, show progress and block duplicates without changing rules',async context=>{
+  const timeouts=[],schedule=globalThis.setTimeout;
+  context.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{timeouts.push(delay);return schedule(callback,delay,...args);});
+  let release;
+  await harness(async env=>{
+    const {els,state,manager,current,calls,notifications}=env;
+    const savedRules=structuredClone(current.stickerGallery.rules);
+    state.stickersUI.rulesDraft={default_packs:['reactions'],groups:{1:[]}};
+    const draftRules=structuredClone(state.stickersUI.rulesDraft);
+    els['github-repo'].value='owner/large-pack';els['github-ref'].value='release/chat';els['github-subpath'].value='packs/v1..2';
+    for(const source of ['community','github']) {
+      state.stickersUI.tab='market';env.render();els.result.textContent='先前安装完成。';
+      const before=calls.length;
+      const pending=source==='community'?manager.handlers.stickerInstallCommunity('community-reactions'):els['github-install'].click();
+      assert.equal(timeouts.at(-1),300000);
+      assert.equal(state.busy,true);assert.equal(els['github-install'].disabled,true);assert.equal(els['github-repo'].disabled,true);
+      assert.match(els.result.textContent,/正在下载并校验表情包.*几分钟/);
+      assert.equal(els.result.textContent.includes('先前安装完成'),false);
+      await manager.handlers.stickerInstallCommunity('community-reactions');await els['github-install'].click();
+      assert.equal(calls.length,before+1);
+      assert.equal(calls.at(-1).path,`${STICKER_PATH}/install`);
+      assert.deepEqual(calls.at(-1).body,source==='community'?{community_id:'community-reactions'}:{source:{type:'github',repo:'owner/large-pack',ref:'release/chat',subpath:'packs/v1..2'}});
+      release();await pending;
+      assert.equal(state.busy,false);assert.equal(els['github-install'].disabled,false);
+      assert.match(els.result.textContent,/安装完成/);assert.equal(els.result.textContent.includes('正在下载'),false);
+      assert.deepEqual(current.stickerGallery.rules,savedRules);assert.deepEqual(state.stickersUI.rulesDraft,draftRules);
+    }
+    assert.equal(notifications.length,2);
+    await els['community-refresh'].click();assert.equal(timeouts.at(-1),10000);
+    state.stickersUI.packDraft={edit:false,id:'custom-pack',name:'自建包',enabled:true};env.render();
+    await els['pack-save'].click();assert.equal(timeouts.at(-1),60000);
+    assert.equal(current.stickerGallery.packs.some(pack=>pack.id==='custom-pack'),true);
+  },{respond:(req,{request})=>req.path===`${STICKER_PATH}/install`?new Promise(resolve=>{release=()=>resolve(request(req));}):null});
+});
+test('failed remote installs clear stale success and pending text while preserving source, selection and rules',async()=>{
+  for(const status of [400,409,401]) {
+    await harness(async env=>{
+      const {els,state,current,calls,notifications}=env;
+      const savedRules=structuredClone(current.stickerGallery.rules),pack=state.stickersUI.pack;
+      state.stickersUI.tab='market';state.stickersUI.rulesDraft={default_packs:[],groups:{1:[]}};
+      const draftRules=structuredClone(state.stickersUI.rulesDraft);
+      els['github-repo'].value='owner/large-pack';els['github-ref'].value='release';els['github-subpath'].value='memes';
+      els['import-file'].value='local-pack.zip';els.result.textContent='先前安装完成。';
+      await els['github-install'].click();
+      assert.equal(calls.length,1);assert.equal(calls[0].method,'POST');assert.equal(notifications.length,0);
+      assert.equal(els.result.textContent,'');assert.equal(els.error.hidden,false);
+      assert.match(els.error.textContent,status===401?/登录已失效.*确认状态/:/安装被拒绝/);
+      assert.equal(state.busy,false);assert.equal(els['github-install'].disabled,false);assert.equal(els['github-repo'].disabled,false);
+      assert.equal(els['github-repo'].value,'owner/large-pack');assert.equal(els['github-ref'].value,'release');assert.equal(els['github-subpath'].value,'memes');assert.equal(els['import-file'].value,'local-pack.zip');
+      assert.equal(state.stickersUI.pack,pack);assert.equal(state.stickersUI.tab,'market');
+      assert.deepEqual(current.stickerGallery.rules,savedRules);assert.deepEqual(state.stickersUI.rulesDraft,draftRules);
+      els.result.textContent='先前安装完成。';els['github-repo'].value='bad/source/path';
+      await els['github-install'].click();assert.equal(calls.length,1);assert.equal(els.result.textContent,'');
+      assert.match(els.error.textContent,/GitHub/);
+    },{respond:req=>req.path===`${STICKER_PATH}/install`?[status,{success:false,message:'安装被拒绝'}]:null});
+  }
+});
+test('remote install timeout waits five minutes and requires readback without replaying the write',async context=>{
+  context.mock.timers.enable({apis:['setTimeout']});
+  await harness(async env=>{
+    const {els,state,manager,calls,notifications}=env;
+    state.stickersUI.tab='market';els.result.textContent='先前安装完成。';
+    const pending=manager.handlers.stickerInstallCommunity('large-pack');
+    assert.equal(calls.length,1);
+    context.mock.timers.tick(60000);assert.equal(calls[0].signal.aborted,false);assert.equal(state.busy,true);
+    context.mock.timers.tick(239999);assert.equal(calls[0].signal.aborted,false);
+    context.mock.timers.tick(1);await pending;
+    assert.equal(calls[0].signal.aborted,true);assert.equal(calls.length,1);assert.equal(notifications.length,0);
+    assert.equal(state.busy,false);assert.equal(els['github-install'].disabled,false);
+    assert.equal(els.result.textContent,'');assert.match(els.error.textContent,/请求超时.*刷新确认操作结果后再重试/);
+    assert.equal(state.stickersUI.tab,'market');
+  },{respond:req=>req.path===`${STICKER_PATH}/install`?new Promise((resolve,reject)=>req.signal.addEventListener('abort',()=>reject(req.signal.reason),{once:true})):null});
+});
 
 test('collection defaults and explicit patch fields preserve old callers; budget range is enforced',()=>{
   const view=llmView({config:{llm:{}}});assert.equal(view.collectImages,false);assert.equal(view.imageExtraHourly,6);
