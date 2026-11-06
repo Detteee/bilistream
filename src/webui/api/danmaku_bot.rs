@@ -13,6 +13,13 @@ use serde_json::{json, Value};
 use std::{io, sync::Arc};
 
 fn error(error: io::Error) -> Response {
+    if crate::notify::llm::memory::cleanup::is_pending(&error) {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({"code":"memory_cleanup_pending","outcome":"committed"})),
+            "记忆已清除，关联知识清理待完成，请重新读取核对",
+        );
+    }
     let (status, code) = match error.kind() {
         io::ErrorKind::WouldBlock => (StatusCode::CONFLICT, "bili_state_changed"),
         io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "bili_not_writer"),
@@ -50,6 +57,10 @@ pub(crate) async fn get() -> Response {
     let result = (|| {
         let account = account::status(&store, &cfg)?;
         let (policy, policy_revision) = policy::load(&store)?;
+        let memory_link = crate::notify::llm::memory_binding::status(
+            &store,
+            u64::try_from(cfg.bililive.room).unwrap_or(0),
+        )?;
         let active = if cfg.cluster.enabled {
             crate::cluster::cluster_state_read().active_owner.clone()
         } else {
@@ -71,6 +82,7 @@ pub(crate) async fn get() -> Response {
         }
         Ok::<_, io::Error>(
             json!({"account":account,"policy":policy,"policy_revision":policy_revision,
+            "effective_mode":policy.effective_mode(),"memory_link":memory_link,
             "mechanical_node":active,"ai_owner":ai,"transport":transport,
             "assistant":assistant}),
         )
@@ -373,11 +385,40 @@ pub(crate) async fn memory(permit: ResourceReadPermit) -> Response {
     }
 }
 
+pub(crate) async fn set_member_name(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<crate::notify::bilibili::MemberNameEdit>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let (store, cfg) = match context().await {
+        Ok(context) => context,
+        Err(problem) => return error(problem),
+    };
+    let Ok(room) = u64::try_from(cfg.bililive.room) else {
+        return error(io::Error::other("直播间尚未就绪"));
+    };
+    match crate::notify::bilibili::set_member_name(
+        store,
+        room,
+        body,
+        admission(&auth, &headers, &generation),
+    )
+    .await
+    {
+        Ok(data) => reply(StatusCode::OK, Some(data), "称呼已保存"),
+        Err(problem) => error(problem),
+    }
+}
+
 pub(crate) async fn clear_memory(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
-    Json(body): Json<RevisionBody>,
+    Json(body): Json<crate::notify::bilibili::MemoryClear>,
 ) -> Response {
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
@@ -392,12 +433,12 @@ pub(crate) async fn clear_memory(
     match crate::notify::bilibili::clear_memory(
         store,
         room,
-        body.expected_revision,
+        body,
         admission(&auth, &headers, &generation),
     )
     .await
     {
-        Ok(data) => reply(StatusCode::OK, Some(data), "本直播间的长期记忆已清空"),
+        Ok(data) => reply(StatusCode::OK, Some(data), "当前社区记忆已清空"),
         Err(e) => error(e),
     }
 }

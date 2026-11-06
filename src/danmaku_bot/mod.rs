@@ -3,7 +3,7 @@
 //! Conversation generation lives in `notify::bilibili`; stream ownership and
 //! QQ assistant ownership keep their existing authority and failover rules.
 
-pub(crate) const PROTOCOL_VERSION: u8 = 3;
+pub(crate) const PROTOCOL_VERSION: u8 = 4;
 
 pub(crate) mod account;
 pub(crate) mod events;

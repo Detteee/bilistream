@@ -17,6 +17,7 @@ export * from './notify-llm-forms.js';
 let panel = null;
 let pending = null;
 let pendingStatus = null;
+let pendingModelEditor = null;
 
 export function initNotifyLlm(onReload) {
   if (panel) return;
@@ -32,6 +33,7 @@ export function initNotifyLlm(onReload) {
   } else {
     panel.update({});
   }
+  applyPendingModelEditor();
 }
 
 export function notifyLlmStatus(data) {
@@ -47,4 +49,20 @@ export function notifyLlmUpdate(data) {
     return;
   }
   panel.update(data);
+  applyPendingModelEditor();
+}
+
+function applyPendingModelEditor() {
+  if (!pendingModelEditor || !panel?.state.view?.ready) return;
+  const target = pendingModelEditor;
+  pendingModelEditor = null;
+  panel.openModelEditor(target);
+}
+
+export function openNotifyLlmModelEditor(target) {
+  if (!panel || !panel.state.view?.ready) {
+    pendingModelEditor = target;
+    return false;
+  }
+  return panel.openModelEditor(target);
 }

@@ -96,7 +96,7 @@ try {
   await waitFor("!document.getElementById('notify-bili-commit').disabled");
   await evaluate("document.getElementById('notify-bili-commit').click()");
   await waitFor("document.getElementById('notify-bili-identity').textContent.includes('222')");
-  await evaluate("document.getElementById('notify-bili-enabled').click();document.getElementById('notify-bili-live-view').click();document.getElementById('notify-bili-refresh').click()");
+  await evaluate("document.getElementById('notify-bili-mode').value='participate';document.getElementById('notify-bili-mode').dispatchEvent(new Event('change',{bubbles:true}));document.getElementById('notify-bili-live-view').click();document.getElementById('notify-bili-refresh').click()");
   await new Promise(resolve=>setTimeout(resolve,250));
   assert.equal(await evaluate("document.getElementById('notify-bili-live-view').checked"),true,'dirty view option survives status poll');
   await evaluate("document.getElementById('notify-bili-save').click()");
@@ -168,7 +168,7 @@ try {
   assert.equal(await evaluate(`${el('save')}.disabled`),false,'missing room does not block policy repair');
   await control({account:{room_id:777,takeover_ready:false}});await refresh();
   assert.equal(await evaluate(`${el('bind')}.disabled`),true);
-  await evaluate(`${el('enabled')}.click();${el('live-view')}.click()`);
+  await evaluate(`${el('mode')}.value='off';${el('mode')}.dispatchEvent(new Event('change',{bubbles:true}));${el('live-view')}.click()`);
   assert.equal(await evaluate(`${el('save')}.disabled`),false,'disabled chat and viewing policy can still be repaired');
   await control({account:{takeover_ready:true},assistant:{holder_ready:true}});await refresh();
   await evaluate(`${el('reload')}.click()`);
@@ -193,6 +193,49 @@ try {
   await evaluate(`${el('cancel')}.click()`);
   await waitFor(`${el('login')}.hidden`);
   await control({account:{writer_local:true},mechanical_node:'local'});await refresh();
+  await evaluate(`${el('mode')}.value='learn';${el('mode')}.dispatchEvent(new Event('change'));${el('memory-link')}.selectedIndex=1;${el('memory-link')}.dispatchEvent(new Event('change'))`);
+  const linkDraft=await evaluate(`${el('memory-link')}.value`);
+  await refresh();
+  assert.equal(await evaluate(`${el('memory-link')}.value`),linkDraft,'link draft survives status refresh');
+  assert.ok(await evaluate(`${el('memory-link-status')}.textContent.includes('→')`));
+  await evaluate(`${el('save')}.click()`);
+  await waitFor(`${el('draft')}.textContent==='与已保存设置一致'&&!${el('refresh')}.disabled`);
+  const linked=(await (await fetch(`${base}/api/danmaku-bot`)).json()).data.policy;
+  assert.equal(linked.mode,'learn');assert.equal(linked.enabled,false);assert.equal(linked.memory_link.group_local_id,1);
+  await control({memories:{episodes:[],members:[{key:'qq-a',display_name:'同名观众',facts:'QQ群成员',origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},names:{revision:2,aliases:[{value:'旧称呼'}]}},{key:'bili-b',display_name:'同名观众',facts:'Bili 观众',origin:{kind:'bili_room',room_id:777,binding:'bili-source'},names:{revision:3}}],
+    learned:[{value:{kind:'episode',text:'通过整理新学到的社区事件',status:'observed',audience:{kind:'community'}}}],revision:6,domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},origin:{kind:'bili_room',room_id:777,binding:'bili-source'},link_generation:1,shared_with_qq:true}});
+  await evaluate(`${el('memory-refresh')}.click()`);
+  await waitFor(`${el('memory-list')}.textContent.includes('新学到的社区事件')`);
+  await input('memory-query','旧称呼');
+  assert.equal(await evaluate(`${el('memory-list')}.children.length`),1);
+  await input('memory-query','');
+  await evaluate(`const name=${el('memory-list')}.querySelector('input');name.value='人工新称呼';name.dispatchEvent(new Event('input'));${el('memory-refresh')}.click()`);
+  await waitFor(`${el('memory-list')}.querySelector('input').value==='人工新称呼'&&!${el('memory-refresh')}.disabled`);
+  await evaluate(`${el('memory-list')}.querySelector('[data-bili-name-save]').click()`);
+  await waitFor(`${el('message')}.textContent==='称呼已保存'`);
+  const nameSave=(await statsNow()).name_saves.at(-1);
+  assert.equal(nameSave.key,'qq-a');assert.equal(nameSave.expected_revision,2);assert.equal(nameSave.expected_link_generation,1);assert.equal(nameSave.expected_domain.kind,'qq_group');
+  assert.ok(await evaluate(`${el('memory-list')}.textContent.includes('人工新称呼')&&${el('memory-list')}.textContent.includes('同名观众')`));
+  await control({memory_link:{candidates:[{group_local_id:1,group_binding:'a'.repeat(64),name:'改名后的示例群',available:true,memory_ready:true}]}});await refresh();
+  assert.equal(await evaluate(`${el('memory-link')}.value`),linkDraft,'group rename retains stable association');
+  await evaluate(`window.biliClearPrompt='';window.confirm=text=>{window.biliClearPrompt=text;return false};${el('memory-clear')}.click()`);
+  await waitFor("window.biliClearPrompt.includes('共享记忆')");
+  assert.ok(await evaluate("window.biliClearPrompt.includes('QQ 群')&&window.biliClearPrompt.includes('关联直播间')"));
+  await evaluate('window.confirm=()=>true');
+  await control({next_clear_pending:true});
+  const clearsBefore=(await statsNow()).memory_clear;
+  await evaluate(`${el('memory-clear-origin')}.click()`);
+  await waitFor(`${el('message')}.textContent.includes('清理待完成')`);
+  assert.equal(await evaluate(`${el('memory-clear-origin')}.disabled&&${el('memory-clear')}.disabled`),true);
+  await evaluate(`${el('memory-refresh')}.click()`);
+  await waitFor(`${el('memory-summary')}.textContent.includes('清理待完成')`);
+  assert.equal((await statsNow()).memory_clear,clearsBefore+1,'pending cleanup GET does not repeat DELETE');
+  assert.ok(await evaluate(`${el('memory-list')}.textContent.includes('QQ群成员')&&!${el('memory-list')}.textContent.includes('Bili 观众')`));
+  assert.equal((await statsNow()).clear_requests.at(-1).origin.kind,'bili_room');
+  assert.equal((await statsNow()).clear_requests.at(-1).expected_knowledge_receipt,'c'.repeat(64));
+  await control({cleanup_pending:false});
+  await evaluate(`${el('memory-refresh')}.click()`);
+  await waitFor(`!${el('memory-clear-origin')}.disabled`);
   for(const width of [1440,375])for(const theme of ['dark','light']) {
     await command('browsingContext.setViewport',{context,viewport:{width,height:1100},devicePixelRatio:1});
     await evaluate(`document.documentElement.classList.toggle('light-theme',${theme==='light'});document.getElementById('notify-bili-panel').scrollIntoView({block:'start'})`);
@@ -213,7 +256,7 @@ try {
   assert.equal(after,before,'hidden panel must not poll');
   const stats=(await (await fetch(`${base}/mock/bili-stats`)).json()).data;
   assert.equal(stats.begin,3);assert.equal(stats.cancel,2);assert.equal(stats.commit,1);
-  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling'],themes:['dark','light'],widths:[1440,375]},null,2));
+  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling','learn-mode-save','memory-link-save','linked-rename','member-name-cas','old-name-search','learned-memory-visible','shared-clear-impact'],themes:['dark','light'],widths:[1440,375]},null,2));
   console.log(`Bili compiled controls passed; evidence ${out}`);
 } finally {
   ws?.close();browser.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(profile,{recursive:true,force:true});

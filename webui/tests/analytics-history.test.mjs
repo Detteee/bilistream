@@ -257,7 +257,7 @@ function refreshHarness(getJson, statusScope = '') {
   };
   const ctx = vm.createContext({
     ...format, AbortController, createHistoryClient, historyStateNotice, localHistoryScope,
-    mounted: true, generation: 0, refreshController: null, eventsController: null,
+    mounted: true, generation: 0, refreshController: null, eventsController: null, analyticsSection: 'relay',
     historyClient: createHistoryClient(getJson), prefs: { scope: statusScope, quality: 'range' },
     view: { sessions: [], stats: null }, retentionSeen: [], eventsRetention: null,
     // R3: a push only marks the view stale and the deferred cue needs a timer;

@@ -31,10 +31,23 @@ impl Worker {
                 .cluster_cfg
                 .as_ref()
                 .is_none_or(|cfg| !cfg.cluster.enabled);
+        let cleanup_permit = self.owner_permit.clone();
+        let cleanup_settings = Arc::clone(&self.settings);
+        let cleanup_identity = authority::PermitIdentity::read(&cleanup_settings);
+        let cleanup_writer = self.node_id.clone();
         let result = tokio::task::spawn_blocking(move || {
             if seed {
                 let _ = super::super::bot_profile::seed(&store);
                 let _ = super::super::bot_profile::repair_publication(&store);
+                let current: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                    cleanup_identity.is_some()
+                        && authority::PermitIdentity::read(&cleanup_settings) == cleanup_identity
+                        && cleanup_permit
+                            .as_ref()
+                            .is_some_and(|permit| permit.publication_current())
+                });
+                let _ =
+                    super::super::llm::memory::cleanup::compact(&store, &cleanup_writer, current);
             }
             super::super::bot_profile::status(&store)
         })

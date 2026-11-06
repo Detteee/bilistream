@@ -207,6 +207,8 @@ impl std::fmt::Debug for BiliLiveRecord {
 
 #[derive(Clone)]
 pub enum EventKind {
+    AiUsageStarted(Box<crate::ai_usage::AttemptStarted>),
+    AiUsageFinished(Box<crate::ai_usage::AttemptFinished>),
     /// Notifier intake for the existing once-per-broadcast policy. History
     /// records BiliLiveStarted/Stopped instead, avoiding duplicate facts.
     BroadcastStarted {
@@ -377,6 +379,8 @@ impl std::fmt::Debug for EventKind {
         // Some variants intentionally carry a private live key; even a
         // failed assertion or future diagnostic must not print that payload.
         let name = match self {
+            Self::AiUsageStarted(_) => "AiUsageStarted",
+            Self::AiUsageFinished(_) => "AiUsageFinished",
             Self::BroadcastStarted { .. } => "BroadcastStarted",
             Self::BroadcastEnded { .. } => "BroadcastEnded",
             Self::ProcessStarted { .. } => "ProcessStarted",

@@ -42,17 +42,16 @@ impl Worker {
             return;
         }
         let cfg = &self.cfg.llm;
-        if !self.cfg.enabled
-            || !cfg.enabled
-            || !self.gateway_owner
-            || !(cfg.episodic || cfg.members)
-        {
+        if !self.cfg.enabled || !cfg.enabled || !self.gateway_owner {
             return;
         }
         for entry in &self.roster.groups {
             let Some((local_id, _)) = self.roster.assistant_target(&entry.openid) else {
                 continue;
             };
+            if !cfg.learning_enabled(local_id) {
+                continue;
+            }
             let Some(admission) = memory::Memory::begin_consolidation(&self.llm_memory) else { break; };
             let window = {
                 let mut book = self
@@ -73,14 +72,20 @@ impl Worker {
                 window: Some(window),
             };
             let store = Arc::clone(&self.store);
+            let learning_memory = Arc::clone(&self.llm_memory);
             let http = self.http.clone();
             let routes = super::super::llm::plan_routes(cfg, &self.llm_providers).reply;
             let options = ConsolidationOptions {
                 episodes: cfg.episodic,
                 members: cfg.members,
+                #[cfg(test)]
                 policy: cfg.memory.sanitized(),
             };
             let permit = permit.clone();
+            let settings_reader = Arc::clone(&self.settings);
+            let config = cfg.clone();
+            let search = super::super::llm::search::Search::new(&cfg.search, &self.llm_search_keys);
+            let writer = super::super::local_node_id();
             tokio::spawn(async move {
                 let _admission = admission;
                 let Some(window) = flight.window.as_ref() else {
@@ -89,8 +94,65 @@ impl Worker {
                 let result = if routes.is_empty() {
                     Err("no_route")
                 } else {
-                    memory::consolidate(store, &http, &routes, local_id, window, &options, permit)
-                        .await
+                    let binding = super::super::llm::memory_binding::snapshot(
+                        &store,
+                        memory::Scope::Group(local_id),
+                        (0, 0, 0, 0),
+                    );
+                    match binding {
+                        Ok(binding) => {
+                            let expected = config.clone();
+                            let reader = Arc::clone(&settings_reader);
+                            let captured = permit.clone();
+                            let current: super::super::llm::learner::Current =
+                                Arc::new(move || {
+                                    captured.is_current()
+                                        && reader.load().is_ok_and(|settings| {
+                                            settings.config.0.enabled
+                                                && settings.config.0.llm.enabled
+                                                && settings.config.0.llm.learning_enabled(local_id)
+                                                && settings.config.0.llm.learning
+                                                    == expected.learning
+                                                && settings.config.0.llm.episodic
+                                                    == expected.episodic
+                                                && settings.config.0.llm.members == expected.members
+                                        })
+                                });
+                            let expected = config.clone();
+                            let reader = Arc::clone(&settings_reader);
+                            let publication_current: super::super::llm::learner::Current =
+                                Arc::new(move || {
+                                    permit.publication_current()
+                                        && reader.load().is_ok_and(|settings| {
+                                            settings.config.0.enabled
+                                                && settings.config.0.llm.enabled
+                                                && settings.config.0.llm.learning_enabled(local_id)
+                                                && settings.config.0.llm.learning
+                                                    == expected.learning
+                                                && settings.config.0.llm.episodic
+                                                    == expected.episodic
+                                                && settings.config.0.llm.members == expected.members
+                                        })
+                                });
+                            super::super::llm::learner::run(super::super::llm::learner::Request {
+                                store,
+                                memory: &learning_memory,
+                                http: &http,
+                                routes: &routes,
+                                search,
+                                config: &config,
+                                binding,
+                                writer,
+                                current,
+                                publication_current,
+                                window,
+                                options: &options,
+                                related: Vec::new(),
+                            })
+                            .await
+                        }
+                        Err(_) => Err("binding"),
+                    }
                 };
                 match result {
                     Ok(counts) => tracing::debug!(

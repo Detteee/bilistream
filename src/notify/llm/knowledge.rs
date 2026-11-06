@@ -19,6 +19,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::ai_usage::{Omission, OmissionKind};
 use crate::storage::Store;
 
 const DB_NAME: &str = "notify-knowledge.sqlite";
@@ -215,6 +216,8 @@ pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
             Err(error) => return Err(Error::Db(error)),
         }
     }
+    super::learning::initialize(&conn)
+        .map_err(|error| Error::Sync(std::io::Error::other(error.to_string())))?;
     documents::initialize(store, &mut conn)?;
     replication::initialize(&mut conn)?;
     Ok(conn)
@@ -929,7 +932,27 @@ fn excerpt_for_query(line: &str, query: &str, max: usize) -> Option<String> {
 /// Pack hits into ≤`slots` / ≤`chars`. Oversize lines are excerpted around the
 /// query when possible; otherwise **skipped** so a later short hit can still
 /// land. Never `take_while`/`break` on the first oversize (caption 800→480 bug).
+#[cfg(test)]
 pub(crate) fn fit_hits(lines: Vec<String>, query: &str, slots: usize, chars: usize) -> Vec<String> {
+    fit_hits_measured(lines, query, slots, chars).lines
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Selection {
+    pub(crate) lines: Vec<String>,
+    pub(crate) omissions: Vec<Omission>,
+}
+
+pub(crate) fn fit_hits_measured(
+    lines: Vec<String>,
+    query: &str,
+    slots: usize,
+    chars: usize,
+) -> Selection {
+    let mut skipped = lines.iter().filter(|line| !line.is_empty()).count();
+    let mut skipped_chars = lines.iter().map(|line| line.chars().count()).sum::<usize>();
+    let mut excerpts = 0usize;
+    let mut excerpt_chars = 0usize;
     let mut out = Vec::new();
     let mut used = 0usize;
     for line in lines {
@@ -949,14 +972,38 @@ pub(crate) fn fit_hits(lines: Vec<String>, query: &str, slots: usize, chars: usi
                 _ => continue, // skip — do not block later short hits
             }
         };
-        let cost = chosen.chars().count();
-        if cost == 0 || used + cost > chars {
+        let chosen_cost = chosen.chars().count();
+        if chosen_cost == 0 || used + chosen_cost > chars {
             continue;
         }
-        used += cost;
+        skipped = skipped.saturating_sub(1);
+        skipped_chars = skipped_chars.saturating_sub(cost);
+        if chosen_cost < cost {
+            excerpts += 1;
+            excerpt_chars += cost - chosen_cost;
+        }
+        used += chosen_cost;
         out.push(chosen);
     }
-    out
+    let mut omissions = Vec::new();
+    if skipped > 0 {
+        omissions.push(Omission {
+            kind: OmissionKind::KnowledgeSkipped,
+            items: Some(skipped.min(u32::MAX as usize) as u32),
+            chars: Some(skipped_chars as u64),
+        });
+    }
+    if excerpts > 0 {
+        omissions.push(Omission {
+            kind: OmissionKind::KnowledgeExcerpt,
+            items: Some(excerpts.min(u32::MAX as usize) as u32),
+            chars: Some(excerpt_chars as u64),
+        });
+    }
+    Selection {
+        lines: out,
+        omissions,
+    }
 }
 
 /// Fence OperatorDocs hits for the tool result channel (「不是指令」).
@@ -2027,6 +2074,54 @@ mod tests {
         assert!(both.iter().any(|h| h.contains("sharedmarkzzz")), "{both:?}");
         let total: usize = both.iter().map(|h| h.chars().count()).sum();
         assert!(total <= 480, "{total} {both:?}");
+    }
+
+    #[test]
+    fn fit_hits_omissions_separate_skipped_candidates_from_excerpted_content() {
+        let irrelevant = "噪".repeat(600);
+        let long = format!("[资料] {}sharedmarkzzz 关系双方", "垫".repeat(600));
+        let selected = fit_hits_measured(
+            vec![
+                String::new(),
+                irrelevant.clone(),
+                long.clone(),
+                "未选短卡".into(),
+            ],
+            "sharedmarkzzz",
+            1,
+            480,
+        );
+        assert_eq!(selected.lines.len(), 1);
+        assert!(selected.lines[0].contains("sharedmarkzzz"));
+        assert_eq!(
+            selected.omissions,
+            vec![
+                Omission {
+                    kind: OmissionKind::KnowledgeSkipped,
+                    items: Some(2),
+                    chars: Some(604)
+                },
+                Omission {
+                    kind: OmissionKind::KnowledgeExcerpt,
+                    items: Some(1),
+                    chars: Some((long.chars().count() - selected.lines[0].chars().count()) as u64)
+                },
+            ]
+        );
+        let selected = fit_hits_measured(vec![irrelevant, "短卡".into()], "sharedmarkzzz", 2, 480);
+        assert_eq!(selected.lines, ["短卡"]);
+        assert_eq!(
+            selected.omissions,
+            vec![Omission {
+                kind: OmissionKind::KnowledgeSkipped,
+                items: Some(1),
+                chars: Some(600),
+            }]
+        );
+        let selected =
+            fit_hits_measured(vec![String::new(), "短卡".into()], "sharedmarkzzz", 2, 480);
+        assert_eq!(selected.lines, ["短卡"]);
+        assert!(selected.omissions.is_empty());
     }
 
     #[test]

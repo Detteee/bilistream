@@ -177,9 +177,18 @@ async fn probe(permit: ResourcePermit, store: Arc<Store>, body: Bytes) -> Result
     })
     .await
     .ok_or(Error::Store)??;
-    let description = complete::describe_image(&complete::client(), &route, image)
-        .await
-        .map_err(Error::Model)?;
+    let description = llm::usage::scope(
+        crate::ai_usage::UsageContext::new(
+            crate::ai_usage::Purpose::Probe,
+            crate::ai_usage::Scene::Admin,
+            None,
+        ),
+        Vec::new(),
+        Vec::new(),
+        complete::describe_image(&complete::client(), &route, image),
+    )
+    .await
+    .map_err(Error::Model)?;
     let description = prompt::clean_image_description(&description);
     if description.is_empty() {
         return Err(Error::Model(complete::Fail::Body));
@@ -569,7 +578,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_image_request_is_cancelled_by_the_shared_probe_deadline() {
         let relay = Relay::start(
             200,
@@ -580,14 +589,28 @@ mod tests {
         let panel = Panel::new(&relay, None);
         let permit = ResourcePermit::admit(Arc::new(tokio::sync::Semaphore::new(1)))
             .unwrap_or_else(|_| panic!("free resource slot"));
-        let reply = respond(
+        let request = respond(
             permit,
             Arc::clone(&panel.store.1),
             Bytes::from(payload().to_string()),
             Duration::from_millis(100),
-        )
-        .await;
-        let (status, response) = response(reply).await;
+        );
+        tokio::pin!(request);
+        let started = Instant::now();
+        while relay.seen().is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "image request did not reach the relay"
+            );
+            tokio::select! {
+                response = &mut request => {
+                    panic!("probe completed before its image request: {}", response.status());
+                }
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let (status, response) = response(request.await).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(response["data"]["code"], "vision_timeout");
         assert_eq!(relay.seen().len(), 1);

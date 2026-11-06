@@ -4,6 +4,8 @@ import { initNotifyLlm } from './notify-llm.js';
 import { initBili, refreshBili } from './notify-bili.js';
 
 export { loadNotifySettings } from './notify.js';
+export { openNotifyLlmModelEditor } from './notify-llm.js';
+export { activateLlmTab } from './notify-llm-tabs.js';
 export async function refreshNotifyStatus() {
   await Promise.allSettled([refreshQqStatus(), refreshBili()]);
 }

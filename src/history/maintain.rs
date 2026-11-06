@@ -407,7 +407,7 @@ fn checkpoint(conn: &Connection, truncate: bool) -> rusqlite::Result<bool> {
 /// just the first batch: a reader can pin every later commit in that tick.
 /// Standalone migration/rollup callers without configured limits keep the
 /// default SQLite journal policy (a negative journal_size_limit).
-fn admit_maintenance(conn: &Connection) -> rusqlite::Result<bool> {
+pub(crate) fn admit_maintenance(conn: &Connection) -> rusqlite::Result<bool> {
     let limit: i64 = conn.query_row("PRAGMA journal_size_limit", [], |row| row.get(0))?;
     if limit <= 0 {
         return Ok(true);
@@ -499,6 +499,8 @@ pub(crate) fn tick(
         )?;
     }
     report.other_deleted += prune_sessions(conn, now, r, evict)?;
+    report.other_deleted +=
+        super::ai_usage::prune(conn, age, if evict { 0 } else { r.event_rows })?;
     report.other_deleted += prune_book_and_boots(conn, now, r, evict)?;
     let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
     if free > 0 && admit_maintenance(conn)? {
@@ -542,6 +544,18 @@ pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<u64> {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(error);
             }
+        }
+    }
+    match super::ai_usage::clear(
+        conn,
+        crate::storage::now(),
+        crate::ai_usage::meter_boot(),
+        crate::ai_usage::allocated_sequence(),
+    ) {
+        Ok(deleted) => rows += deleted as u64,
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(error);
         }
     }
     if let Err(error) = conn.execute_batch("COMMIT") {

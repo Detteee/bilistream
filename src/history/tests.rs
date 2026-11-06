@@ -313,13 +313,13 @@ fn read_path_indexes_exist_after_migration() {
 }
 
 #[test]
-fn a_fresh_database_is_v8_without_the_dead_rollup_table() {
-    let dir = tmp("fresh-v8");
+fn a_fresh_database_is_v9_without_the_dead_rollup_table() {
+    let dir = tmp("fresh-v9");
     let conn = schema::open_rw(&dir.join("history.sqlite")).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     for table in ["samples_1h", "bili_lives_v6"] {
         let count: i64 = conn
             .query_row(
@@ -427,27 +427,51 @@ fn schema_shape(conn: &rusqlite::Connection) -> Vec<String> {
 
 /// Every stored row of every table (views excluded), in a stable order.
 fn contents(conn: &rusqlite::Connection) -> Vec<String> {
+    contents_with_projection(conn, false)
+}
+
+fn legacy_contents(conn: &rusqlite::Connection) -> Vec<String> {
+    contents_with_projection(conn, true)
+}
+
+fn contents_with_projection(conn: &rusqlite::Connection, legacy: bool) -> Vec<String> {
     let mut out = Vec::new();
     for table in rows(
         conn,
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
     ) {
         let table = table.trim_start_matches("Text(\"").trim_end_matches("\")");
-        let width: usize = conn
-            .query_row(
-                &format!("SELECT count(*) FROM pragma_table_info('{table}')"),
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap() as usize;
-        let order = (1..=width)
+        if legacy && matches!(table, "ai_attempts" | "ai_usage_state") {
+            continue;
+        }
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .unwrap()
+            .query_map([table], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .into_iter()
+            .filter(|name| !(legacy && table == "events" && name == "payload"))
+            .collect();
+        let order = (1..=columns.len())
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
             .join(",");
         out.extend(
-            rows(conn, &format!("SELECT * FROM \"{table}\" ORDER BY {order}"))
-                .into_iter()
-                .map(|row| format!("{table}: {row}")),
+            rows(
+                conn,
+                &format!(
+                    "SELECT {} FROM \"{table}\" ORDER BY {order}",
+                    columns
+                        .iter()
+                        .map(|column| format!("\"{column}\""))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            )
+            .into_iter()
+            .map(|row| format!("{table}: {row}")),
         );
     }
     out
@@ -481,27 +505,28 @@ fn the_v6_fixture_is_what_28a20792_wrote() {
 }
 
 #[test]
-fn a_fresh_v8_database_has_exactly_the_schema_of_a_bumped_28a20792_v6() {
+fn a_fresh_v9_database_has_exactly_the_schema_of_a_bumped_28a20792_v6() {
     let fresh = schema::open_rw(&tmp("fresh-shape").join("history.sqlite")).unwrap();
     let bumped = schema::open_rw(&v6_fixture("bumped-shape")).unwrap();
     let (fresh, bumped) = (schema_shape(&fresh), schema_shape(&bumped));
     assert!(fresh.iter().any(|row| row.contains("sample_frames")));
-    assert!(fresh.contains(&"user_version=[\"Integer(8)\"]".to_string()));
+    assert!(fresh.contains(&"user_version=[\"Integer(9)\"]".to_string()));
     assert!(fresh.contains(&"auto_vacuum=[\"Integer(2)\"]".to_string()));
     assert_eq!(fresh, bumped);
 }
 
 #[test]
-fn the_v6_to_v8_bump_adds_the_prune_index_and_keeps_every_row() {
+fn the_v6_to_v9_bump_adds_usage_and_keeps_every_legacy_row() {
     let path = v6_fixture("bump-rows");
     let before = contents(&rusqlite::Connection::open(&path).unwrap());
     assert!(before.len() > 30, "{} rows", before.len());
     let conn = schema::open_rw(&path).unwrap();
-    assert_eq!(contents(&conn), before);
+    assert_eq!(legacy_contents(&conn), before);
+    assert_usage_migration(&conn);
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let indexed: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bili_lives_room_started'",
@@ -510,9 +535,9 @@ fn the_v6_to_v8_bump_adds_the_prune_index_and_keeps_every_row() {
         )
         .unwrap();
     assert_eq!(indexed, 1);
+    let upgraded = contents(&conn);
     drop(conn);
-    // Reopening a v8 file is a no-op too.
-    assert_eq!(contents(&schema::open_rw(&path).unwrap()), before);
+    assert_eq!(contents(&schema::open_rw(&path).unwrap()), upgraded);
 }
 
 /// v0.8.0 shipped v7 files, which are the v6 schema with a different
@@ -526,11 +551,12 @@ fn a_shipped_v7_file_gains_the_prune_index_without_rewriting_rows() {
     }
     let before = contents(&rusqlite::Connection::open(&path).unwrap());
     let conn = schema::open_rw(&path).unwrap();
-    assert_eq!(contents(&conn), before);
+    assert_eq!(legacy_contents(&conn), before);
+    assert_usage_migration(&conn);
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let indexed: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bili_lives_room_started'",
@@ -539,6 +565,43 @@ fn a_shipped_v7_file_gains_the_prune_index_without_rewriting_rows() {
         )
         .unwrap();
     assert_eq!(indexed, 1);
+}
+
+fn assert_usage_migration(conn: &rusqlite::Connection) {
+    assert_eq!(
+        rows(conn, "SELECT count(*) FROM ai_attempts"),
+        ["Integer(0)"]
+    );
+    assert_eq!(rows(conn, "SELECT count(*) FROM ai_usage_state WHERE id=1 AND recording_since IS NULL AND clear_meter_boot IS NULL AND loss_count=0"), ["Integer(1)"]);
+    assert_eq!(
+        rows(
+            conn,
+            "SELECT count(*) FROM events WHERE payload IS NOT NULL"
+        ),
+        ["Integer(0)"]
+    );
+    assert_eq!(
+        rows(
+            conn,
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='events_kind_time'"
+        ),
+        ["Integer(1)"]
+    );
+}
+
+#[test]
+fn a_shipped_v8_file_gains_usage_without_changing_legacy_rows() {
+    let path = v6_fixture("v8-upgrade");
+    let before = {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at); PRAGMA user_version=8;").unwrap();
+        contents(&conn)
+    };
+    let conn = schema::open_rw(&path).unwrap();
+    assert_eq!(legacy_contents(&conn), before);
+    assert_usage_migration(&conn);
+    let fresh = schema::open_rw(&tmp("fresh-v8-upgrade-shape").join("history.sqlite")).unwrap();
+    assert_eq!(schema_shape(&conn), schema_shape(&fresh));
 }
 
 /// The prune's per-row question is "did a newer live start in this room?".
@@ -800,10 +863,11 @@ fn a_v6_file_with_a_crash_left_wal_upgrades_with_the_wal_applied() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
-        let got = contents(&conn);
+        assert_eq!(version, 9);
+        let got = legacy_contents(&conn);
         assert!(got.iter().any(|row| row.contains("synthetic_wal_row")));
         assert_eq!(got, expected);
+        assert_usage_migration(&conn);
     }
 }
 
@@ -2161,7 +2225,16 @@ async fn every_history_route_is_401_without_a_session() {
         .await;
     });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    for route in ["status", "summary", "sessions", "events", "stats"] {
+    for route in [
+        "status",
+        "summary",
+        "sessions",
+        "events",
+        "stats",
+        "ai-usage",
+        "ai-usage/requests",
+        "ai-usage/context",
+    ] {
         let url = format!("http://{addr}/api/history/{route}?from=1&to=2");
         let response = http.get(&url).send().await.unwrap();
         assert_eq!(response.status(), 401, "/api/history/{route}");

@@ -197,11 +197,14 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
         .collect();
     let (search_keys, _) = crate::notify::store::load_llm_search_keys(store).unwrap_or_default();
     let (decide_key, _) = crate::notify::store::load_llm_decide_key(store).unwrap_or_default();
+    let (memory, members, memory_stamp) = llm_api::long_memory_view(store, &group_names);
     view["llm"] = json!({
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
-        "memory": llm_api::memory_view(store, &group_names),
+        "memory": memory,
+        "memory_stamp": memory_stamp,
+        "memory_cleanup_pending": notify::llm::memory::cleanup::pending(store).map_or(true, |pending| !pending.is_empty()),
         "memory_knobs": llm_config.memory.sanitized(),
-        "members": llm_api::member_view(store, &group_names),
+        "members": members,
         "personas": llm_api::personas_view(store),
         "search": llm_api::search_view(&llm_config.search, &search_keys),
         "tools": {
@@ -487,6 +490,13 @@ fn store_error(error: std::io::Error) -> UpdateError {
 }
 
 pub(super) fn store_error_reply(error: std::io::Error) -> Response {
+    if notify::llm::memory::cleanup::is_pending(&error) {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(json!({"code":"memory_cleanup_pending","outcome":"committed"})),
+            "记忆已清除，关联知识清理待完成，请重新读取核对",
+        );
+    }
     if notify::bot_profile::is_too_large(&error) {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -2298,7 +2308,13 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(settings_view(&store).unwrap(), first);
+        let mut after = settings_view(&store).unwrap();
+        assert!(
+            after["llm"]["participation"]["now"].as_u64().unwrap()
+                >= first["llm"]["participation"]["now"].as_u64().unwrap()
+        );
+        after["llm"]["participation"]["now"] = first["llm"]["participation"]["now"].clone();
+        assert_eq!(after, first);
     }
 
     #[test]
@@ -3025,6 +3041,40 @@ mod tests {
             "openid must not appear in settings view"
         );
         assert!(!text.contains("api_key"));
+    }
+
+    #[test]
+    fn learning_modes_round_trip_through_settings_patch_and_projection() {
+        let (_root, store) = temp_store();
+        let current = notify::config::NotifyConfig::default();
+        let config = updated_config(
+            &store,
+            &current,
+            &json!({"llm":{
+                "enabled":true,
+                "group_modes":{"7":"learn","8":"off"},
+                "learning":{"search_enabled":true,"model_attempts_per_hour":18}
+            }}),
+        )
+        .unwrap();
+        store::save_config(&store, &config, None).unwrap();
+        let view = settings_view_for_tests(&store).unwrap();
+        assert_eq!(view["config"]["llm"]["group_modes"]["7"], "learn");
+        assert_eq!(view["config"]["llm"]["group_modes"]["8"], "off");
+        assert_eq!(view["config"]["llm"]["learning"]["search_enabled"], true);
+        assert_eq!(
+            view["config"]["llm"]["learning"]["model_attempts_per_hour"],
+            18
+        );
+        assert_eq!(
+            view["config"]["llm"]["learning"]["batches_per_scope_hour"],
+            6
+        );
+        let loaded = store::load_config(&store).unwrap().0;
+        assert!(loaded.llm.learning_enabled(7));
+        assert!(!loaded.llm.chat_enabled(7));
+        assert!(!loaded.llm.learning_enabled(8));
+        assert!(loaded.llm.chat_enabled(9));
     }
 
     #[test]

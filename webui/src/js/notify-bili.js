@@ -3,7 +3,7 @@ import { isViewActive } from './state.js';
 import { nodeManagementUrl } from './notify-management.js';
 import {
   createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine,
-  assistantLine, biliManagementView, policySummary, liveViewLine,
+  assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, memoryLinkLine, biliMemoryRows,
 } from './notify-bili-state.js';
 
 const PATH = '/api/danmaku-bot';
@@ -16,12 +16,14 @@ export function createBiliController({
   const $ = id => doc.getElementById(`notify-bili-${id}`);
   const draft = createBiliDraft();
   const sourceControls = new Map();
+  const nameDrafts = new Map();
   const sourceNotice = doc.createElement('p');
   let status = null;
   let documents = null;
   let sourceError = '';
   let sourcesLoading = false;
   let memory = null;
+  let memoryPending = false;
   let busy = false;
   let refreshing = null;
   let refreshSourcesRequested = false;
@@ -138,9 +140,35 @@ export function createBiliController({
     const policy = draft.value;
     const errors = draft.errors;
     const inputs = draft.inputs;
-    for (const id of ['enabled', 'episodic', 'members']) {
+    for (const id of ['episodic', 'members']) {
       if (policy) $(id).checked = Boolean(policy[id]);
       $(id).disabled = busy || !view.writable || !policy;
+    }
+    if ($('mode')) {
+      $('mode').value = policyMode(policy);
+      $('mode').disabled = busy || !view.writable || !policy;
+    }
+    if ($('enabled')) {
+      $('enabled').checked = policyMode(policy) === 'participate';
+      $('enabled').disabled = busy || !view.writable || !policy;
+    }
+    const selector = $('memory-link');
+    if (selector) {
+      const candidates = status?.memory_link?.candidates || [];
+      const key = link => link ? `${link.group_local_id}:${link.group_binding}` : '';
+      const options = [{value:'',label:'本直播间（独立）',disabled:false}, ...candidates.map(candidate => ({
+        value:key(candidate),label:`${candidate.name} · 群 ${candidate.group_local_id}${candidate.memory_ready ? '' : '（待就绪）'}`,disabled:!candidate.available,
+      }))];
+      const selected = key(policy?.memory_link);
+      if (selected && !options.some(option => option.value === selected)) options.push({value:selected,label:'当前关联不可用，请重新选择',disabled:true});
+      const signature = JSON.stringify(options);
+      if (selector.dataset.options !== signature) {
+        selector.replaceChildren(...options.map(row => { const option=doc.createElement('option'); option.value=row.value; option.textContent=row.label; option.disabled=row.disabled; return option; }));
+        selector.dataset.options = signature;
+      }
+      selector.value = selected;
+      selector.disabled = busy || !view.writable || !policy;
+      text('memory-link-status', memoryLinkLine(status, policy?.memory_link));
     }
     $('live-view').checked = Boolean(policy?.live_view);
     $('live-view').disabled = busy || !view.writable || !policy;
@@ -159,7 +187,7 @@ export function createBiliController({
       $(`${kind}-limit`).disabled = busy || !view.writable || !enabled;
       $(`${kind}-limit`).setAttribute('aria-invalid', errors[field] ? 'true' : 'false');
     }
-    const policyBlocked = (policy?.enabled || policy?.live_view) && status?.account?.takeover_ready !== true;
+    const policyBlocked = (policyMode(policy) !== 'off' || policy?.live_view || policy?.memory_link) && status?.account?.takeover_ready !== true;
     $('save').disabled = busy || !view.writable || !draft.dirty || draft.conflict || Boolean(policyBlocked);
     $('reload').disabled = busy || Boolean(refreshing);
     if ($('policy-retry')) {
@@ -216,8 +244,11 @@ export function createBiliController({
       text('view-status', liveViewLine(status.assistant?.view, status.policy));
     }
     for (const id of ['bind', 'check', 'unbind']) $(id).disabled = busy || !view.writable || (id === 'bind' ? !view.bind : !account.configured);
-    $('memory-clear').disabled = busy || !view.memoryWritable;
-    text('memory-access', view.memoryWritable ? '本节点可清理直播间记忆。' : `可在此查阅；清理记忆由当前聊天节点 ${nodeLine(status?.ai_owner)} 管理。`);
+    $('memory-clear').disabled = busy || !view.memoryWritable || memoryPending || memory?.cleanup_pending===true;
+    if($('memory-clear-origin')){$('memory-clear-origin').hidden=!memory?.shared_with_qq;$('memory-clear-origin').disabled=busy||!view.memoryWritable||memoryPending||memory?.cleanup_pending===true||!memory?.origin;}
+    for(const button of $('memory-list')?.querySelectorAll?.('[data-bili-name-save]') || [])button.disabled=busy||!view.memoryWritable||button.dataset.blocked==='true';
+    text('memory-clear', status?.policy?.memory_link ? '清空关联群共享记忆' : '清空本直播间记忆');
+    text('memory-access', view.memoryWritable ? (status?.policy?.memory_link ? '清理会影响所选 QQ 群及关联直播间，独立房间历史保留。' : '本节点可清理直播间记忆。') : `可在此查阅；清理记忆由当前聊天节点 ${nodeLine(status?.ai_owner)} 管理。`);
     paintPolicy();
     paintLogin();
   }
@@ -287,11 +318,42 @@ export function createBiliController({
     const response = await read(`${PATH}/memory`);
     if (!response?.success) throw new Error(response?.message || '记忆读取未完成');
     memory = response.data;
-    const episodes = memory.episodes || [];
-    const members = memory.members || [];
-    const rows = [...episodes.map(row => row.text), ...members.map(row => `${row.label || '观众'}：${row.facts}`)];
-    text('memory-summary', rows.length ? `直播间里的事 ${episodes.length} 条 · 观众备注 ${members.length} 条` : '本直播间还没有长期记忆。');
-    $('memory-list').replaceChildren(...rows.map(value => { const item = doc.createElement('li'); item.textContent = value; return item; }));
+    if(memory.cleanup_pending!==true)memoryPending=false;
+    paintMemory();
+  }
+  function paintMemory(){
+    const all=biliMemoryRows(memory);
+    const rows=biliMemoryRows(memory,$('memory-query')?.value || '');
+    const episodes=all.filter(row=>row.kind==='episode');
+    const members=all.filter(row=>row.kind!=='episode');
+    const location = memory.shared_with_qq ? `与群 ${memory.domain?.local_id} 共享` : '本直播间';
+    text('memory-summary', (all.length ? `${location} · 事件 ${episodes.length} 条 · 成员备注 ${members.length} 条${rows.length===all.length?'':` · 匹配 ${rows.length} 条`}` : `${location}还没有长期记忆。`)+(memory.cleanup_pending?' 关联知识清理待完成。':memory.memory_ready===false?' 目标记忆等待同步。':''));
+    $('memory-list').replaceChildren(...rows.map(row=>{
+      const item=doc.createElement('li');const description=doc.createElement('span');description.textContent=row.text;item.append(description);
+      if(row.member){
+        const member=row.member;const key=`${JSON.stringify(memory.domain)}:${memory.link_generation}:${member.key}`;
+        let draft=nameDrafts.get(key);
+        if(!draft || !draft.dirty&&!draft.pending){draft={name:member.names?.preferred?.value || '',revision:member.names?.revision || 0,dirty:false,pending:false};nameDrafts.set(key,draft);}
+        if(draft.pending&&(member.names?.revision||0)>draft.revision&&(member.names?.preferred?.value||'')===draft.name){draft={name:draft.name,revision:member.names.revision,dirty:false,pending:false};nameDrafts.set(key,draft);}
+        const blocked=draft.pending||draft.revision!==(member.names?.revision||0);
+        const editor=doc.createElement('details');editor.open=draft.dirty||blocked;
+        const summary=doc.createElement('summary');summary.textContent='改称呼';
+        const input=doc.createElement('input');input.type='text';input.maxLength=64;input.value=draft.name;input.setAttribute('aria-label',`${member.display_name || member.label || '成员'} 的偏好称呼`);
+        input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;});
+        const save=doc.createElement('button');save.type='button';save.className='btn-secondary compact-btn';save.textContent='保存称呼';save.dataset.biliNameSave='';save.dataset.blocked=String(blocked);save.disabled=busy||!management().memoryWritable||blocked;
+        const expected={key:member.key,expected_revision:draft.revision,expected_domain:memory.domain,expected_link_generation:memory.link_generation};
+        save.addEventListener('click',()=>action(async()=>{
+          admission('memory');if(blocked)return;
+          try{await request('POST','/memory/member-name',{...expected,name:draft.name});nameDrafts.delete(key);await loadMemory();message('称呼已保存');}
+          catch(error){if(error?.body?.data?.outcome==='committed'||!error.status)draft.pending=true;paintMemory();throw error;}
+        }));
+        editor.append(summary,input,save);
+        if(blocked){const hint=doc.createElement('p');hint.className='settings-help-text';hint.textContent=draft.pending?'保存结果待确认，请刷新记忆；不会重复提交。':`服务器称呼已变化，草稿保留。当前称呼：${member.display_name || member.label}`;editor.append(hint);}
+        if(draft.dirty&&!draft.pending){const discard=doc.createElement('button');discard.type='button';discard.className='btn-ghost compact-btn';discard.textContent='载入已保存称呼';discard.addEventListener('click',()=>{if(confirm('放弃此成员未保存的称呼并载入已保存值？')){nameDrafts.delete(key);paintMemory();}});editor.append(discard);}
+        item.append(editor);
+      }
+      return item;
+    }));
   }
   const onVisibility = () => { if (visible()) { refresh(); schedulePoll(); } else stopPoll(); };
   function init() {
@@ -302,18 +364,38 @@ export function createBiliController({
     interval = timers.setInterval(() => { if (visible()) refresh(); }, 15000);
     $('memory-panel').addEventListener('toggle', () => { if ($('memory-panel').open && visible()) return action(loadMemory); });
     $('memory-refresh').addEventListener('click', () => action(loadMemory));
-    $('memory-clear').addEventListener('click', () => action(async () => {
+    const clearMemory=onlyOrigin=>action(async()=>{
       admission('memory');
+      if(memoryPending||memory?.cleanup_pending)return;
       if (!memory) await loadMemory();
-      if (!confirm('清空本直播间的长期记忆？直播间里的事与观众备注都会删除。')) return;
+      if(onlyOrigin&&(!memory.shared_with_qq||!memory.origin))return;
+      if (!confirm(onlyOrigin ? `清除本直播间在群 ${memory.domain?.local_id} 中的来源贡献？该 QQ 群的其他来源记忆保留，关联保持不变。` : memory.shared_with_qq ? `清空群 ${memory.domain?.local_id} 的共享记忆？会影响该 QQ 群和关联直播间的事件与成员备注，旧独立房间历史保留。` : '清空本直播间的长期记忆？直播间里的事与观众备注都会删除。')) return;
       admission('memory');
-      await request('DELETE', '/memory', { expected_revision: memory.revision });
-      await loadMemory(); message('本直播间的长期记忆已清空');
-    }));
+      try{
+        await request('DELETE', '/memory', { expected_revision: memory.revision,
+          expected_domain:memory.domain,expected_link_generation:memory.link_generation,
+          ...(memory.knowledge_receipt?{expected_knowledge_receipt:memory.knowledge_receipt}:{}),
+          ...(onlyOrigin?{origin:memory.origin}:{}) });
+        await loadMemory(); message(onlyOrigin?'本直播间的来源贡献已清除':'所选记忆域已清空');
+      }catch(error){if(error?.body?.data?.outcome==='committed'||!error.status)memoryPending=true;throw error;}
+    });
+    $('memory-clear').addEventListener('click',()=>clearMemory(false));
+    $('memory-clear-origin')?.addEventListener('click',()=>clearMemory(true));
+    $('memory-query')?.addEventListener('input',()=>{if(memory)paintMemory();});
     $('refresh').addEventListener('click', () => refresh({ sources: true }));
-    for (const id of ['enabled', 'episodic', 'members']) $(id).addEventListener('change', () => {
+    for (const id of ['enabled', 'episodic', 'members']) $(id)?.addEventListener('change', () => {
       if ($(id).disabled || !management().writable) return;
-      draft.edit({ [id]: $(id).checked }); edited();
+      draft.edit(id === 'enabled' ? {mode:$(id).checked ? 'participate' : 'off',enabled:$(id).checked} : { [id]: $(id).checked }); edited();
+    });
+    $('mode')?.addEventListener('change', () => {
+      if ($('mode').disabled || !management().writable) return;
+      draft.edit({ mode:$('mode').value, enabled:$('mode').value === 'participate' }); edited();
+    });
+    $('memory-link')?.addEventListener('change', () => {
+      if ($('memory-link').disabled || !management().writable) return;
+      const selected = (status?.memory_link?.candidates || []).find(row => `${row.group_local_id}:${row.group_binding}` === $('memory-link').value);
+      if ($('memory-link').value && !selected?.available) return;
+      draft.edit({memory_link:selected ? {room_id:status.account.room_id,group_local_id:selected.group_local_id,group_binding:selected.group_binding} : null}); edited();
     });
     $('live-view').addEventListener('change', () => {
       if ($('live-view').disabled || !management().writable) return;
@@ -340,7 +422,7 @@ export function createBiliController({
         const field = Object.keys(errors)[0];
         throw Object.assign(new Error(errors[field]), { field: field === 'talk' ? 'talk-value' : field.replace('_', '-') });
       }
-      if ((draft.value.enabled || draft.value.live_view) && status.account.takeover_ready !== true) throw new Error('候选节点能力尚未就绪，暂不能启用聊天或画面观看。');
+      if ((policyMode(draft.value) !== 'off' || draft.value.live_view || draft.value.memory_link) && status.account.takeover_ready !== true) throw new Error('候选节点能力尚未就绪，暂不能启用学习、聊天或画面观看。');
       const data = await request('PUT', '', draft.payload());
       status = data; draft.replace(data); message('直播间设置已保存');
     }, 'policy'));

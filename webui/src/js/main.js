@@ -74,6 +74,24 @@ const notify = createNotifyLoader({
   reload: () => window.location.reload(),
 });
 
+document.addEventListener('bilistream:open-model-editor', event => {
+  const target = event.detail;
+  if (!target || typeof target.providerId !== 'string' || typeof target.modelId !== 'string') return;
+  activateView('notify');
+  notify.openModelEditor({ providerId: target.providerId, modelId: target.modelId, returnTo: 'analytics' });
+});
+document.addEventListener('bilistream:open-memory-settings', () => {
+  activateView('notify');
+  notify.openMemorySettings();
+});
+document.addEventListener('bilistream:open-judge-settings', () => {
+  activateView('notify');
+  notify.openJudgeSettings();
+});
+document.addEventListener('bilistream:open-ai-usage', event => {
+  if (analytics.queueUsageTarget(event.detail)) activateView('analytics');
+});
+
 function loadViewData(name) {
   switch (name) {
     case 'overview':

@@ -135,7 +135,7 @@ pub(crate) fn export(store: &Store) -> io::Result<Copy> {
             .get(policy::RECORD)
             .filter(|doc| !doc.value.is_null())
             .cloned()
-            .map(|d| policy::parse(Some(d)).map(|r| r.0))
+            .map(policy::export)
             .transpose()?,
         notices: notices::parse(docs.get(notices::RECORD).cloned())?,
     })
@@ -156,7 +156,7 @@ pub(crate) fn accept(
         record.validate()?;
     }
     if let Some(record) = &incoming.policy {
-        record.policy.validate()?;
+        record.validate()?;
     }
     if let Some(record) = &incoming.notices {
         record.validate()?;

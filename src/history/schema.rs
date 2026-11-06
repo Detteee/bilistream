@@ -4,11 +4,11 @@
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 
-/// Older versions this build opens: 28a20792's v6 and the shipped v7. Both
-/// upgrade by adding the v8 prune index and setting `user_version`; no row is
-/// rewritten, so an interrupted upgrade cannot lose history.
+/// Older versions this build opens: 28a20792's v6 and the shipped v7/v8.
+/// Upgrades add indexes, usage tables and a nullable event payload inside one
+/// transaction, preserving existing history rows.
 const UPGRADABLE_VERSION: i64 = 6;
 
 /// The v8 schema: the `sqlite_master` SQL of a v6 database built by
@@ -306,10 +306,10 @@ fn refusal(version: i64, has_schema: bool) -> Option<rusqlite::Error> {
         0 if has_schema => Some(refuse(
             "统计数据库没有版本号，无法识别；请删除该统计数据库后重新创建".into(),
         )),
-        0 | UPGRADABLE_VERSION | 7 | SCHEMA_VERSION => None,
+        0 | UPGRADABLE_VERSION | 7 | 8 | SCHEMA_VERSION => None,
         v if v > SCHEMA_VERSION => Some(refuse("统计数据库版本较新".into())),
         v => Some(refuse(format!(
-            "统计数据库版本过旧 (v{v})，本版本只能升级 v6 与 v7；请先用上一版本打开一次完成升级，或删除该统计数据库后重新创建"
+            "统计数据库版本过旧 (v{v})，本版本只能升级 v6、v7 与 v8；请先用上一版本打开一次完成升级，或删除该统计数据库后重新创建"
         ))),
     }
 }
@@ -356,6 +356,11 @@ fn open_rw_once(path: &Path) -> rusqlite::Result<Connection> {
                  ON bili_lives(room, started_at);",
             )?;
         }
+        tx.execute_batch(super::ai_usage::SCHEMA)?;
+        tx.execute_batch(
+            "ALTER TABLE events ADD COLUMN payload TEXT;
+             CREATE INDEX events_kind_time ON events(kind,at);",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
     }

@@ -106,6 +106,29 @@ pub(crate) async fn live(
     plan: &ReplyPlan,
     search: Option<&Search>,
     brief: &Brief<'_>,
+    knowledge: &super::knowledge::Selection,
+    deadline: tokio::time::Instant,
+) -> Result<String, Miss> {
+    let context = crate::ai_usage::UsageContext::new(
+        crate::ai_usage::Purpose::Caption,
+        crate::ai_usage::Scene::Background,
+        None,
+    );
+    super::usage::scope(
+        context,
+        Vec::new(),
+        knowledge.omissions.clone(),
+        live_inner(http, card, plan, search, brief, &knowledge.lines, deadline),
+    )
+    .await
+}
+
+async fn live_inner(
+    http: &reqwest::Client,
+    card: &str,
+    plan: &ReplyPlan,
+    search: Option<&Search>,
+    brief: &Brief<'_>,
     knowledge: &[String],
     deadline: tokio::time::Instant,
 ) -> Result<String, Miss> {

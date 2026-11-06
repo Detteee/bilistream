@@ -181,6 +181,7 @@ pub struct JudgedRoute {
     pub(crate) sampling: crate::notify::llm::decide::Sampling,
     pub(crate) permit: crate::notify::authority::Permit,
     pub(crate) trigger: crate::notify::llm::Trigger,
+    pub(crate) usage_context: crate::ai_usage::UsageContext,
 }
 
 /// `Debug` is manual: openids and message text (which may be the pairing
@@ -268,6 +269,7 @@ pub enum GatewayEvent {
         /// it is stored or logged; `None` when the frame omits it, and then no
         /// profile is read or written for this turn.
         author: Option<String>,
+        observed_name: Option<crate::notify::llm::memory::ObservedName>,
         /// Proven current-author text; shared/card text is kept in `rich`.
         content: String,
         rich: Option<Arc<RichContent>>,
@@ -287,6 +289,7 @@ pub enum GatewayEvent {
         msg_id: String,
         /// `author.member_openid`, same rule as [`GatewayEvent::GroupAt`].
         author: Option<String>,
+        observed_name: Option<crate::notify::llm::memory::ObservedName>,
         /// Raw text, same rule as [`GatewayEvent::GroupAt`].
         content: String,
         rich: Option<Arc<RichContent>>,
@@ -375,6 +378,7 @@ impl std::fmt::Debug for GatewayEvent {
                 openid: _,
                 msg_id,
                 author,
+                observed_name: _,
                 content: _,
                 rich: _,
                 attachment,
@@ -394,6 +398,7 @@ impl std::fmt::Debug for GatewayEvent {
                 openid: _,
                 msg_id,
                 author,
+                observed_name: _,
                 content: _,
                 rich: _,
                 author_bot,
@@ -482,6 +487,30 @@ fn member_of(data: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn observed_name(
+    data: &serde_json::Value,
+    at: u64,
+) -> Option<crate::notify::llm::memory::ObservedName> {
+    use crate::notify::llm::memory::{names::NameSource, ObservedName};
+    let author = data.get("author")?;
+    let identity = member_of(data)?;
+    [
+        ("card", NameSource::QqCard),
+        ("nickname", NameSource::QqNickname),
+        ("username", NameSource::QqUsername),
+        ("name", NameSource::QqName),
+    ]
+    .into_iter()
+    .filter_map(|(field, source)| {
+        let value = author.get(field)?.as_str()?;
+        if value.contains(&identity) {
+            return None;
+        }
+        ObservedName::new(value, source, at)
+    })
+    .next()
+}
+
 /// Whether the server-marked mention list says one of the mentions is the bot.
 ///
 /// QQ fills `mentions[].is_you` only on some payloads; when it does, it is the
@@ -565,6 +594,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
                 openid: text(data, "group_openid")?,
                 msg_id: text(data, "id")?,
                 author: member_of(data),
+                observed_name: observed_name(data, now),
                 attachment: current_attachment(&normalized),
                 quote: Quote::of(data, normalized.rich.as_deref()),
                 content: normalized.authored_text,
@@ -580,6 +610,7 @@ pub fn parse_dispatch(kind: &str, data: &serde_json::Value, now: u64) -> Option<
                 openid: text(data, "group_openid")?,
                 msg_id: text(data, "id")?,
                 author: member_of(data),
+                observed_name: observed_name(data, now),
                 attachment: current_attachment(&normalized),
                 mentions_bot: mentions_bot(data),
                 quote: Quote::of(data, normalized.rich.as_deref()),
@@ -1094,6 +1125,46 @@ mod tests {
     fn author_id_is_not_an_openid() {
         let raw = r#"{"op":0,"t":"C2C_MESSAGE_CREATE","d":{"id":"m","content":"x","author":{"id":"U1"}}}"#;
         assert!(parse_frame(raw, 0).unwrap().event.is_none());
+    }
+
+    #[test]
+    fn observed_names_use_only_identified_outer_author_fields() {
+        let data = serde_json::json!({
+            "group_openid":"group","id":"message","content":"路过",
+            "author":{"member_openid":"outer-identity","card":"群名片","nickname":"昵称"},
+            "msg_elements":[{"author":{"member_openid":"quoted-identity","card":"内层作者"},"content":"引用正文"}]
+        });
+        for kind in ["GROUP_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"] {
+            let event = parse_dispatch(kind, &data, 42).unwrap();
+            let (author, name) = match event {
+                GatewayEvent::GroupAt {
+                    author,
+                    observed_name,
+                    ..
+                }
+                | GatewayEvent::GroupMessage {
+                    author,
+                    observed_name,
+                    ..
+                } => (author, observed_name.unwrap()),
+                _ => unreachable!(),
+            };
+            assert_eq!(author.as_deref(), Some("outer-identity"));
+            assert_eq!(name.value, "群名片");
+            assert_eq!(name.at, 42);
+            assert_eq!(
+                name.source,
+                crate::notify::llm::memory::names::NameSource::QqCard
+            );
+        }
+        let mut missing = data.clone();
+        missing["author"] = serde_json::json!({"member_openid":"outer-identity"});
+        assert!(observed_name(&missing, 42).is_none());
+        missing["author"] = serde_json::json!({"card":"没有身份"});
+        assert!(observed_name(&missing, 42).is_none());
+        missing["author"] =
+            serde_json::json!({"member_openid":"outer-identity","card":"outer-identity"});
+        assert!(observed_name(&missing, 42).is_none());
     }
 
     #[test]

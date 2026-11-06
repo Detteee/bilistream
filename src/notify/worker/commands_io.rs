@@ -4,6 +4,180 @@
 use super::*;
 
 impl Worker {
+    fn register_learning_line(&self, group: &str, message_id: &str, text: &str, at: u64) {
+        use super::super::llm::{learner::related, memory, memory_binding};
+        let Some((local_id, _)) = self.roster.assistant_target(group) else {
+            return;
+        };
+        if !self.cfg.llm.learning_enabled(local_id) {
+            return;
+        }
+        let scope = memory::Scope::Group(local_id);
+        let Ok(binding) = memory_binding::snapshot(&self.store, scope, (0, 0, 0, 0)) else {
+            return;
+        };
+        let Ok(origin) = memory_binding::origin_for_scope(&self.store, scope) else {
+            return;
+        };
+        if self
+            .participation
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .learning_lines(group, &[message_id.into()])
+            .is_empty()
+        {
+            return;
+        }
+        let source = Arc::downgrade(&self.participation);
+        let group = group.to_owned();
+        let settings = Arc::clone(&self.settings);
+        let reader: related::Reader = Arc::new(move |ids| {
+            if !settings.load().is_ok_and(|settings| {
+                settings.config.0.enabled
+                    && settings.config.0.llm.learning_enabled(local_id)
+                    && settings
+                        .groups
+                        .assistant_target(&group)
+                        .is_some_and(|(held, _)| held == local_id)
+            }) {
+                return Vec::new();
+            }
+            source
+                .upgrade()
+                .map(|source| {
+                    source
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .learning_lines(&group, ids)
+                })
+                .unwrap_or_default()
+        });
+        related::register(
+            &self.llm_memory,
+            related::Registration {
+                binding,
+                origin,
+                message_id: message_id.into(),
+                at,
+                topics: related::topics(text),
+            },
+            reader,
+        );
+    }
+
+    async fn assistant_correction(
+        &mut self,
+        scope: super::super::llm::memory::Scope,
+        target: &str,
+        actor: &str,
+        message_id: &str,
+        text: &str,
+    ) -> bool {
+        use super::super::llm::{behavior, memory::Scope};
+        let Some(permit) = self.owner_permit.as_ref().map(authority::Permit::assistant) else {
+            return false;
+        };
+        let active = permit.clone();
+        let receipt = behavior::correct_receipt(behavior::CorrectionInput {
+            store: Arc::clone(&self.store),
+            scope,
+            actor: actor.into(),
+            broadcaster: None,
+            message_id: message_id.into(),
+            text: text.into(),
+            current: Arc::new(move || active.is_current()),
+            publication_current: Arc::new(move || permit.publication_current()),
+        })
+        .await;
+        let Some(receipt) = receipt else {
+            return false;
+        };
+        let participating = match scope {
+            Scope::Group(id) => self.cfg.llm.chat_enabled(id),
+            Scope::Direct => self.cfg.llm.direct,
+            Scope::Bilibili(_) => false,
+        };
+        if !participating {
+            return true;
+        }
+        let store = Arc::clone(&self.store);
+        let snapshot = tokio::task::spawn_blocking(move || behavior::snapshot(&store, scope))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let Some(snapshot) = snapshot.filter(|snapshot| snapshot.allows(receipt.text())) else {
+            return true;
+        };
+        let Some(sender) = self.group_sender().map(|sender| sender.assistant()) else {
+            return true;
+        };
+        let rules = snapshot.guard(Arc::clone(&self.store));
+        let settings = Arc::clone(&self.settings);
+        let expected_target = target.to_owned();
+        let sender = sender.with_current(Arc::new(move || {
+            rules()
+                && settings.load().is_ok_and(|settings| {
+                    settings.config.0.enabled
+                        && settings.config.0.llm.enabled
+                        && match scope {
+                            Scope::Group(id) => {
+                                settings.config.0.llm.chat_enabled(id)
+                                    && settings
+                                        .groups
+                                        .assistant_target(&expected_target)
+                                        .is_some_and(|(held, _)| held == id)
+                            }
+                            Scope::Direct => {
+                                settings.config.0.llm.direct
+                                    && settings
+                                        .openid
+                                        .openid
+                                        .as_ref()
+                                        .is_some_and(|id| id.expose() == expected_target)
+                            }
+                            Scope::Bilibili(_) => false,
+                        }
+                })
+        }));
+        if scope == Scope::Direct {
+            let Some(passive) = self
+                .passive
+                .as_mut()
+                .filter(|passive| passive.msg_id == message_id && passive.usable(now_secs()))
+            else {
+                return true;
+            };
+            passive.replies_used += 1;
+            let _ = group_send::reply_c2c_passive(
+                &sender,
+                target,
+                message_id,
+                passive.replies_used,
+                80,
+                receipt.text(),
+                || sender.is_current(),
+            )
+            .await;
+        } else {
+            let ticket = self
+                .gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .admit_passive(now_secs(), Chat::Group, target, Some(message_id));
+            if let Ok(ticket) = ticket {
+                let _ = group_send::reply_passive(
+                    &sender,
+                    target,
+                    &ticket.msg_id,
+                    ticket.seq,
+                    receipt.text(),
+                )
+                .await;
+            }
+        }
+        true
+    }
+
     pub(super) async fn handle_command(&mut self, command: Command) {
         let now = now_secs();
         match command {
@@ -277,6 +451,18 @@ impl Worker {
                             &content,
                             attachment.as_ref(),
                         ));
+                        if self
+                            .assistant_correction(
+                                super::super::llm::memory::Scope::Direct,
+                                &openid,
+                                &openid,
+                                &msg_id,
+                                &heard,
+                            )
+                            .await
+                        {
+                            return;
+                        }
                         match super::super::routing::private(&heard) {
                             super::super::routing::Private::Command(cmd) => {
                                 self.answer_command(cmd, now).await;
@@ -313,6 +499,7 @@ impl Worker {
                 openid,
                 msg_id,
                 author,
+                observed_name,
                 content,
                 rich,
                 attachment,
@@ -321,7 +508,27 @@ impl Worker {
             } => {
                 self.note_group(&openid, at, GroupChange::Discovered);
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
+                    .await;
                 let heard = super::super::voice::heard(&content, attachment.as_ref());
+                if let Some((local_id, actor)) = self
+                    .roster
+                    .assistant_target(&openid)
+                    .and_then(|(local_id, _)| author.as_deref().map(|actor| (local_id, actor)))
+                {
+                    if self
+                        .assistant_correction(
+                            super::super::llm::memory::Scope::Group(local_id),
+                            &openid,
+                            actor,
+                            &msg_id,
+                            &heard,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                }
                 self.answer_group_at(
                     &openid,
                     &msg_id,
@@ -330,13 +537,16 @@ impl Worker {
                     quote.as_ref(),
                     author.as_deref(),
                     rich.as_ref(),
+                    observed_name.as_ref(),
                     at,
                 );
+                self.register_learning_line(&openid, &msg_id, &heard, at);
             }
             GatewayEvent::GroupMessage {
                 openid,
                 msg_id,
                 author,
+                observed_name,
                 content,
                 rich,
                 author_bot,
@@ -346,6 +556,32 @@ impl Worker {
                 at,
             } => {
                 self.note_arrival(Chat::Group, &openid, &msg_id, at);
+                if !author_bot {
+                    self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
+                        .await;
+                    if let Some((local_id, actor)) = self
+                        .roster
+                        .assistant_target(&openid)
+                        .and_then(|(local_id, _)| author.as_deref().map(|actor| (local_id, actor)))
+                    {
+                        let addressed = mentions_bot
+                            || super::super::routing::mentions(&content, &self.cfg.qq.app_id)
+                            || super::super::routing::calls_bot(&content, &self.cfg.llm.aliases);
+                        if addressed
+                            && self
+                                .assistant_correction(
+                                    super::super::llm::memory::Scope::Group(local_id),
+                                    &openid,
+                                    actor,
+                                    &msg_id,
+                                    &content,
+                                )
+                                .await
+                        {
+                            return;
+                        }
+                    }
+                }
                 self.answer_group_message(
                     &openid,
                     &msg_id,
@@ -356,8 +592,12 @@ impl Worker {
                     mentions_bot,
                     author.as_deref(),
                     rich.as_ref(),
+                    observed_name.as_ref(),
                     at,
                 );
+                if !author_bot {
+                    self.register_learning_line(&openid, &msg_id, &content, at);
+                }
             }
             GatewayEvent::Judged {
                 openid,
@@ -390,6 +630,7 @@ impl Worker {
                         purpose: route.purpose,
                         sampling: Some(route.sampling),
                         judged_trigger: Some(route.trigger),
+                        usage_context: Some(&route.usage_context),
                     },
                     now.max(at),
                 );

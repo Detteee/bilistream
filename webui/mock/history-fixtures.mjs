@@ -1,4 +1,5 @@
 import { stopLiveDataToBili } from '../src/js/analytics-format.js';
+import { usageRoute } from './usage-fixtures.mjs';
 // Synthetic /api/history/* responses for the 统计 view. Shapes follow
 // Architect's contract (.trellis/tasks/10-11-analytics-dashboard/design.md §9).
 // All data is fake, deterministic for a given `now`, and labelled 示例.
@@ -443,6 +444,8 @@ export function historyRoute(path, params, mode, ok, nowSec = Math.floor(Date.no
   if (!path.startsWith('/api/history/')) return null;
   if (mode === 'missing') return [404, { success: false, message: `Unknown route: ${path}` }];
   if (mode === 'error') return [500, { success: false, message: '示例错误：history.sqlite 无法打开' }];
+  const usage = usageRoute(path, params, mode, ok);
+  if (usage) return usage;
   const q = Object.fromEntries(params);
   q.to = Number(q.to) || nowSec;
   q.from = Number(q.from) || q.to - DAY;

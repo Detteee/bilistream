@@ -563,6 +563,60 @@ fn failover_only_moves_on_a_failure_the_next_relay_could_fix() {
 }
 
 #[tokio::test]
+async fn learning_admission_debits_fallback_and_rejects_before_http() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let first = Relay::start([Reply::status(503)]).await;
+    let second = Relay::start([Reply::text("不应请求")]).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&attempts);
+    let admission: AttemptAdmission = Arc::new(move || {
+        let admitted = count.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move { admitted })
+    });
+    let result = chat_learning(
+        &client(),
+        &[
+            first.route(Protocol::ChatCompletions),
+            second.route(Protocol::ChatCompletions),
+        ],
+        &turn(),
+        &|| true,
+        admission,
+    )
+    .await;
+    assert_eq!(result, Err(Fail::NoRoute));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(first.seen().len(), 1);
+    assert!(second.seen().is_empty());
+}
+
+#[tokio::test]
+async fn learning_rechecks_permission_after_async_budget_admission() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let relay = Relay::start([Reply::text("不应请求")]).await;
+    let live = Arc::new(AtomicBool::new(true));
+    let retired = Arc::clone(&live);
+    let admission: AttemptAdmission = Arc::new(move || {
+        let retired = Arc::clone(&retired);
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            retired.store(false, Ordering::SeqCst);
+            true
+        })
+    });
+    let result = chat_learning(
+        &client(),
+        &[relay.route(Protocol::ChatCompletions)],
+        &turn(),
+        &|| live.load(Ordering::SeqCst),
+        admission,
+    )
+    .await;
+    assert_eq!(result, Err(Fail::NoRoute));
+    assert!(relay.seen().is_empty());
+}
+
+#[tokio::test]
 async fn a_dead_relay_is_skipped_and_the_next_one_answers() {
     let dead = Relay::start([Reply::status(401)]).await;
     let alive = Relay::start([Reply::ok(

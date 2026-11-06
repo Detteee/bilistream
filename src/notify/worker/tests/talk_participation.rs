@@ -16,6 +16,7 @@ fn tune(store: &Store, willingness: u8, task_limit: Option<u32>) {
 
 fn from_member(author: &str, content: &str, id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        observed_name: None,
         rich: None,
         openid: GROUP.into(),
         msg_id: id.into(),
@@ -112,6 +113,7 @@ async fn twenty_one_explicit_mentions_do_not_hit_an_implicit_hourly_ceiling() {
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
     tune(&store, 0, None);
+    exhaust_learning_budget(&store);
     let (mut worker, now) = worker_with(&store).await;
 
     for index in 0..21 {

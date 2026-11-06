@@ -558,7 +558,6 @@ struct ConsolidationClock {
 
 struct Identity {
     openid: Option<String>,
-    addressed: bool,
 }
 
 #[derive(Default)]
@@ -573,28 +572,24 @@ impl std::fmt::Debug for Identities {
 }
 
 impl Identities {
-    fn record(&mut self, line: &LogLine, signal: Signal, author: Option<&str>) {
+    fn record(&mut self, line: &LogLine, author: Option<&str>) {
         let Some(author) = author.filter(|value| !value.is_empty()) else {
             return;
         };
-        let addressed = signal.addressed() || signal == Signal::NameHit;
         self.0
             .entry(line.msg_id.clone())
             .and_modify(|held| {
                 if held.openid.as_deref() != Some(author) {
                     held.openid = None;
                 }
-                held.addressed |= addressed;
             })
             .or_insert_with(|| Identity {
                 openid: Some(author.into()),
-                addressed,
             });
     }
 
     fn eligible(&self, log: &[LogLine]) -> std::collections::BTreeMap<String, String> {
         let mut resolved = HashMap::<u16, Option<String>>::new();
-        let mut addressed = std::collections::HashSet::new();
         for line in log {
             let Speaker::Member(tag) = line.speaker else {
                 continue;
@@ -605,9 +600,6 @@ impl Identities {
             let Some(identity) = self.0.get(&line.msg_id) else {
                 continue;
             };
-            if identity.addressed {
-                addressed.insert(tag);
-            }
             resolved
                 .entry(tag)
                 .and_modify(|held| {
@@ -619,13 +611,7 @@ impl Identities {
         }
         resolved
             .into_iter()
-            .filter_map(|(tag, openid)| {
-                addressed
-                    .contains(&tag)
-                    .then_some(openid)
-                    .flatten()
-                    .map(|openid| (Speaker::Member(tag).label(), openid))
-            })
+            .filter_map(|(tag, openid)| openid.map(|openid| (Speaker::Member(tag).label(), openid)))
             .collect()
     }
 }
@@ -952,7 +938,7 @@ impl ParticipationBook {
         // request emptied. Expiry is checked here so the first line after the
         // mute counts normally.
         let already_muted = muted_until(state, now).is_some();
-        state.identities.record(&line, signal, author);
+        state.identities.record(&line, author);
         let inserted = state.log.push(line);
         state
             .identities
@@ -1682,9 +1668,6 @@ impl ParticipationBook {
         now: u64,
     ) -> Option<ConsolidationWindow> {
         let state = self.groups.get_mut(group)?;
-        if muted_until(state, now).is_some() {
-            return None;
-        }
         let clock = &state.consolidation;
         let pending = clock.seen.saturating_sub(clock.processed);
         if clock.inflight
@@ -1723,6 +1706,7 @@ impl ParticipationBook {
             log,
             speakers,
             captured: state.consolidation.seen,
+            received: pending,
             cursor,
         })
     }
@@ -1779,6 +1763,19 @@ impl ParticipationBook {
             Some(state) => state.log.transcript(skip_msg_id, now, budget),
             None => Transcript::default(),
         }
+    }
+
+    pub(crate) fn learning_lines(&self, group: &str, ids: &[String]) -> Vec<LogLine> {
+        let Some(state) = self.groups.get(group) else {
+            return Vec::new();
+        };
+        state
+            .log
+            .lines()
+            .filter(|line| ids.iter().take(8).any(|id| id == &line.msg_id))
+            .take(8)
+            .cloned()
+            .collect()
     }
 
     /// What the line `msg_id` quoted, if it is still in the transcript.

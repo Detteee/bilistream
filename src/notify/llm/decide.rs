@@ -16,11 +16,16 @@ use zeroize::Zeroizing;
 
 use super::complete;
 use super::room;
+use crate::ai_usage::{
+    Attempt, ContextSnapshot, ModelSnapshot, Outcome, Protocol, Purpose as UsagePurpose, Scene,
+    SourceCount, SourceKind, Stage, UsageContext,
+};
 use crate::notify::config::{DecideStyle, LlmDecide, MAX_DECIDE_PER_HOUR};
 
 /// Judging is on the critical path of "somebody said something"; four seconds
 /// is generous for a classifier and short enough to still feel like a chat.
 pub(crate) const JUDGE_TIMEOUT: Duration = Duration::from_secs(4);
+const JUDGE_BODY_LIMIT: usize = 256 * 1024;
 
 /// The vendor's own address when the operator left the field empty.
 pub(crate) const DEFAULT_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -53,6 +58,416 @@ impl Error {
             Error::Blocked => "judge_blocked",
             Error::Upstream => "judge_upstream",
         }
+    }
+}
+
+#[cfg(test)]
+mod metering_tests {
+    use super::*;
+    use crate::ai_usage::{AttemptFinished, CaptureState, UsageState};
+    use crate::events::{Bus, Event, EventKind};
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{mpsc, oneshot};
+
+    struct Server {
+        endpoint: String,
+        seen: oneshot::Receiver<Value>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn server(
+        status: StatusCode,
+        content_type: &'static str,
+        body: String,
+        delay: Duration,
+    ) -> Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (sender, seen) = oneshot::channel();
+        let sender = Arc::new(Mutex::new(Some(sender)));
+        let handler = move |Json(request): Json<Value>| {
+            let sender = Arc::clone(&sender);
+            let body = body.clone();
+            async move {
+                if let Some(sender) = sender.lock().unwrap().take() {
+                    let _ = sender.send(request);
+                }
+                tokio::time::sleep(delay).await;
+                (
+                    status,
+                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+            }
+        };
+        let routes = Router::new()
+            .route("/v1/chat/completions", post(handler.clone()))
+            .route("/v1/systemone", post(handler));
+        let task = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        Server {
+            endpoint,
+            seen,
+            task,
+        }
+    }
+
+    fn cfg(endpoint: &str) -> LlmDecide {
+        crate::install_crypto_provider();
+        LlmDecide {
+            enabled: true,
+            endpoint: endpoint.to_string(),
+            model: "judge-model".to_string(),
+            style: DecideStyle::Chat,
+            ..LlmDecide::default()
+        }
+    }
+
+    fn situation() -> Situation {
+        Situation {
+            now: 1000,
+            bilibili: true,
+            line: "private candidate, never persisted".to_string(),
+            log: vec![room::LogLine::member(
+                990,
+                Some("raw-private-member"),
+                "previous secret text",
+                false,
+                false,
+                "line-1",
+            )],
+            ours: Some("previous assistant text".to_string()),
+            ..Situation::default()
+        }
+    }
+
+    fn receipt(valid_verdict: bool) -> Value {
+        json!({
+            "model":"judge-model",
+            "usage":{"prompt_tokens":80,"completion_tokens":20,"total_tokens":100,
+                "prompt_tokens_details":{"cached_tokens":30}},
+            "choices":[{"message":{"content":if valid_verdict {
+                "{\"should_reply\":0.95,\"intent\":\"asking_the_bot\"}"
+            } else { "invalid verdict" }}}]
+        })
+    }
+
+    fn bus() -> (Arc<Bus>, mpsc::Receiver<Arc<Event>>) {
+        let bus = Arc::new(Bus::new());
+        let receiver = bus.register("judge-usage", 8, |kind| {
+            matches!(
+                kind,
+                EventKind::AiUsageStarted(_) | EventKind::AiUsageFinished(_)
+            )
+        });
+        bus.seal();
+        (bus, receiver)
+    }
+
+    fn finished(receiver: &mut mpsc::Receiver<Arc<Event>>) -> AttemptFinished {
+        let first = receiver.try_recv().unwrap();
+        let second = receiver.try_recv().unwrap();
+        let EventKind::AiUsageStarted(started) = &first.kind else {
+            panic!("missing start")
+        };
+        let EventKind::AiUsageFinished(finished) = &second.kind else {
+            panic!("missing finish")
+        };
+        assert_eq!(started.as_ref(), &finished.started);
+        assert!(receiver.try_recv().is_err());
+        (**finished).clone()
+    }
+
+    #[tokio::test]
+    async fn http_usage_survives_invalid_verdict_into_history_summary_and_context() {
+        let mut server = server(
+            StatusCode::OK,
+            "application/json",
+            receipt(false).to_string(),
+            Duration::ZERO,
+        )
+        .await;
+        let judge = Judge::new(&cfg(&server.endpoint), "synthetic-private-key").unwrap();
+        let mut attribution =
+            UsageContext::new(UsagePurpose::Reply, Scene::Background, Some("bili:room"));
+        attribution.memory_domain_ref = Some("qq:linked-memory".to_string());
+        attribution.binding_generation = Some(7);
+        attribution.batch_id = Some("batch-one".to_string());
+        let situation = situation();
+        let (bus, mut receiver) = bus();
+        let result =
+            crate::events::with_test_bus(bus, judge.ask_metered(&situation, &attribution)).await;
+        assert_eq!(result, Err(Error::Rejected));
+        let sent = (&mut server.seen).await.unwrap();
+        let finished = finished(&mut receiver);
+        assert_eq!(finished.outcome, Outcome::InvalidResponse);
+        assert_eq!(finished.http_status, Some(200));
+        assert_eq!(finished.usage.total_tokens, Some(100));
+        assert_eq!(finished.usage.cache_read_tokens, Some(30));
+        assert_eq!(finished.started.attribution.purpose, UsagePurpose::Judge);
+        assert_eq!(
+            finished.started.attribution.origin_purpose,
+            UsagePurpose::Reply
+        );
+        assert_eq!(finished.started.attribution.scene, Scene::BiliRoom);
+        assert_eq!(finished.started.attribution.stage, Stage::Judge);
+        assert_eq!(
+            finished.started.attribution.operation_id,
+            attribution.operation_id
+        );
+        assert_eq!(finished.started.attribution.binding_generation, Some(7));
+        assert_eq!(finished.started.model.provider_id, "__judge__");
+        assert_eq!(finished.started.model.context_window_tokens, None);
+        assert_eq!(finished.started.context.requested_output_tokens, None);
+        let snapshot = &finished.started.context;
+        assert_eq!(snapshot.capture_state, CaptureState::Partial);
+        assert_eq!(snapshot.request.messages, 2);
+        let current = snapshot
+            .sources
+            .iter()
+            .find(|source| source.kind == SourceKind::CurrentInput)
+            .unwrap();
+        assert_eq!(current.chars, situation.line.chars().count() as u64);
+        let rules = snapshot
+            .sources
+            .iter()
+            .find(|source| source.kind == SourceKind::PersonaRules)
+            .unwrap();
+        assert_eq!(
+            rules.chars,
+            sent["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count() as u64
+        );
+        assert!(snapshot
+            .sources
+            .iter()
+            .any(|source| source.kind == SourceKind::History && source.chars > 0));
+        assert_eq!(
+            snapshot
+                .sources
+                .iter()
+                .map(|source| source.chars)
+                .sum::<u64>(),
+            snapshot.request.text_chars
+        );
+        let encoded = serde_json::to_string(&finished).unwrap();
+        for private in [
+            "private candidate",
+            "previous secret text",
+            "raw-private-member",
+            "synthetic-private-key",
+            &server.endpoint,
+        ] {
+            assert!(!encoded.contains(private));
+        }
+
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(crate::history::ai_usage::SCHEMA)
+            .unwrap();
+        crate::history::ai_usage::record_started(
+            &connection,
+            "node",
+            &finished.started,
+            str::to_string,
+        )
+        .unwrap();
+        crate::history::ai_usage::record_finished(&connection, "node", &finished, str::to_string)
+            .unwrap();
+        let query = crate::history::ai_usage::UsageQuery {
+            from: finished.started.started_at.saturating_sub(1) as i64,
+            to: (finished.finished_at + 1) as i64,
+            ..crate::history::ai_usage::UsageQuery::default()
+        };
+        let summary = crate::history::ai_usage::summary(&connection, "node", &query).unwrap();
+        assert_eq!(summary.totals.attempts, 1);
+        assert_eq!(summary.totals.failed_attempts, 1);
+        assert_eq!(summary.totals.total_tokens, 100);
+        assert_eq!(summary.purposes[0].key, "judge");
+        let id = format!(
+            "node:{:x}:{}",
+            finished.started.meter_boot, finished.started.sequence
+        );
+        let context = crate::history::ai_usage::context(&connection, "node", &query, &id).unwrap();
+        let request = context.request.unwrap();
+        assert_eq!(request.usage.total_tokens, Some(100));
+        assert_eq!(request.started.context, finished.started.context);
+        assert_eq!(
+            request.started.attribution.memory_domain_ref.as_deref(),
+            Some("qq:linked-memory")
+        );
+        assert_eq!(context.operation.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_success_and_html_responses_keep_reported_usage_and_existing_errors() {
+        for (status, content_type, error, outcome) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "application/json",
+                Error::Busy,
+                Outcome::HttpError,
+            ),
+            (
+                StatusCode::BAD_GATEWAY,
+                "application/json",
+                Error::Upstream,
+                Outcome::HttpError,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "application/json",
+                Error::Rejected,
+                Outcome::HttpError,
+            ),
+            (
+                StatusCode::OK,
+                "text/html",
+                Error::Blocked,
+                Outcome::InvalidResponse,
+            ),
+        ] {
+            let server = server(
+                status,
+                content_type,
+                receipt(true).to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let judge = Judge::new(&cfg(&server.endpoint), "synthetic-key").unwrap();
+            let (bus, mut receiver) = bus();
+            let result = crate::events::with_test_bus(bus, judge.ask(&situation())).await;
+            assert_eq!(result, Err(error));
+            let recorded = finished(&mut receiver);
+            assert_eq!(recorded.outcome, outcome);
+            assert_eq!(recorded.http_status, Some(status.as_u16()));
+            assert_eq!(recorded.usage.total_tokens, Some(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_has_admin_attribution_and_typesafe_usage_stays_unsupported() {
+        for protocol in [DecideStyle::Chat, DecideStyle::Typesafe] {
+            let mut reply = receipt(true);
+            reply["answers"] =
+                json!({"should_reply":{"noul":0.95},"intent":{"choice":"asking_the_bot"}});
+            let server = server(
+                StatusCode::OK,
+                "application/json",
+                reply.to_string(),
+                Duration::ZERO,
+            )
+            .await;
+            let mut cfg = cfg(&server.endpoint);
+            cfg.enabled = false;
+            cfg.style = protocol;
+            let judge = Judge::probe(&cfg, "synthetic-key").unwrap();
+            let (bus, mut receiver) = bus();
+            let result = crate::events::with_test_bus(bus, judge.ask(&situation())).await;
+            assert!(result.unwrap().speak);
+            let recorded = finished(&mut receiver);
+            assert_eq!(recorded.outcome, Outcome::Success);
+            assert_eq!(recorded.started.attribution.purpose, UsagePurpose::Probe);
+            assert_eq!(
+                recorded.started.attribution.origin_purpose,
+                UsagePurpose::Probe
+            );
+            assert_eq!(recorded.started.attribution.scene, Scene::Admin);
+            assert_eq!(recorded.started.attribution.stage, Stage::Probe);
+            assert_eq!(recorded.started.model.provider_id, "__judge__");
+            if protocol == DecideStyle::Typesafe {
+                assert_eq!(recorded.started.model.protocol, Protocol::Typesafe);
+                assert_eq!(recorded.usage.state, UsageState::Unsupported);
+                assert_eq!(recorded.usage.total_tokens, None);
+                assert_eq!(
+                    recorded.started.context.capture_state,
+                    CaptureState::Unsupported
+                );
+            } else {
+                assert_eq!(recorded.usage.total_tokens, Some(100));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_timeout_finishes_once_without_an_invented_receipt() {
+        let server = server(
+            StatusCode::OK,
+            "application/json",
+            receipt(true).to_string(),
+            JUDGE_TIMEOUT * 2,
+        )
+        .await;
+        let judge = Judge::new(&cfg(&server.endpoint), "synthetic-key").unwrap();
+        let (bus, mut receiver) = bus();
+        let result = crate::events::with_test_bus(bus, judge.ask(&situation())).await;
+        assert_eq!(result, Err(Error::Unreachable));
+        let recorded = finished(&mut receiver);
+        assert_eq!(recorded.outcome, Outcome::Timeout);
+        assert_eq!(recorded.http_status, None);
+        assert_eq!(recorded.usage.total_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn caller_cancellation_finishes_the_admitted_http_attempt() {
+        let mut server = server(
+            StatusCode::OK,
+            "application/json",
+            receipt(true).to_string(),
+            JUDGE_TIMEOUT * 2,
+        )
+        .await;
+        let judge = Judge::new(&cfg(&server.endpoint), "synthetic-key").unwrap();
+        let (bus, mut receiver) = bus();
+        let situation = situation();
+        crate::events::with_test_bus(bus, async {
+            let mut call = Box::pin(judge.ask(&situation));
+            tokio::select! {
+                _ = &mut server.seen => {},
+                _ = &mut call => panic!("delayed judge completed before cancellation"),
+            }
+            drop(call);
+        })
+        .await;
+        let recorded = finished(&mut receiver);
+        assert_eq!(recorded.outcome, Outcome::Cancelled);
+        assert_eq!(recorded.usage.total_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn request_preflight_is_uncounted_and_response_reads_are_capped() {
+        let mut server = server(
+            StatusCode::OK,
+            "application/json",
+            "x".repeat(JUDGE_BODY_LIMIT + 1),
+            Duration::ZERO,
+        )
+        .await;
+        let judge = Judge::new(&cfg(&server.endpoint), "synthetic-key").unwrap();
+        let (bus, mut receiver) = bus();
+        let mut oversized = situation();
+        oversized.line = "x".repeat(JUDGE_BODY_LIMIT + 1);
+        crate::events::with_test_bus(Arc::clone(&bus), async {
+            assert_eq!(judge.ask(&oversized).await, Err(Error::Rejected));
+        })
+        .await;
+        assert!(receiver.try_recv().is_err());
+        assert!(server.seen.try_recv().is_err());
+        let result = crate::events::with_test_bus(bus, judge.ask(&situation())).await;
+        assert_eq!(result, Err(Error::Blocked));
+        let recorded = finished(&mut receiver);
+        assert_eq!(recorded.outcome, Outcome::InvalidResponse);
+        assert_eq!(recorded.http_status, Some(200));
+        assert_eq!(recorded.usage.total_tokens, None);
     }
 }
 
@@ -233,6 +648,7 @@ pub(crate) struct Judge {
     model: String,
     confidence: u16,
     style: DecideStyle,
+    usage_purpose: UsagePurpose,
 }
 
 impl Judge {
@@ -242,7 +658,10 @@ impl Judge {
         if !cfg.enabled {
             return None;
         }
-        Self::probe(cfg, key)
+        Self::probe(cfg, key).map(|mut judge| {
+            judge.usage_purpose = UsagePurpose::Judge;
+            judge
+        })
     }
 
     /// The same judge with the switch ignored: the panel's「测试」button has to
@@ -274,6 +693,7 @@ impl Judge {
             },
             confidence: cfg.confidence_permille.min(1_000),
             style: cfg.style,
+            usage_purpose: UsagePurpose::Probe,
         })
     }
 
@@ -285,7 +705,18 @@ impl Judge {
     /// Ask. Every error means silence, and the caller is expected to log the
     /// code rather than the body: the body is a probability about somebody's
     /// sentence.
+    #[cfg(test)]
     pub(crate) async fn ask(&self, situation: &Situation) -> Result<Verdict, Error> {
+        let scene = self.usage_scene(situation, self.usage_purpose);
+        let context = UsageContext::new(self.usage_purpose, scene, None);
+        self.ask_metered(situation, &context).await
+    }
+
+    pub(crate) async fn ask_metered(
+        &self,
+        situation: &Situation,
+        context: &UsageContext,
+    ) -> Result<Verdict, Error> {
         let (url, body) = match self.style {
             DecideStyle::Typesafe => (
                 typesafe_url(&self.endpoint),
@@ -296,7 +727,7 @@ impl Judge {
                 chat_request(&self.model, situation),
             ),
         };
-        let reply = self
+        let request = self
             .http
             .post(&url)
             .bearer_auth(self.key.as_str())
@@ -312,12 +743,53 @@ impl Judge {
             )
             .timeout(JUDGE_TIMEOUT)
             .json(&body)
-            .send()
-            .await
+            .build()
             .map_err(|_| Error::Unreachable)?;
-        if reply.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(Error::Busy);
+        if request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .is_some_and(|bytes| bytes.len() > JUDGE_BODY_LIMIT)
+        {
+            return Err(Error::Rejected);
         }
+        let protocol = match self.style {
+            DecideStyle::Typesafe => Protocol::Typesafe,
+            DecideStyle::Chat => Protocol::ChatCompletions,
+        };
+        let purpose = if self.usage_purpose == UsagePurpose::Probe
+            || context.purpose == UsagePurpose::Probe
+        {
+            UsagePurpose::Probe
+        } else {
+            UsagePurpose::Judge
+        };
+        let stage = if purpose == UsagePurpose::Probe {
+            Stage::Probe
+        } else {
+            Stage::Judge
+        };
+        let mut context = context.clone_for_stage(purpose, stage);
+        context.scene = self.usage_scene(situation, purpose);
+        let mut attempt = Attempt::begin(
+            context,
+            ModelSnapshot::new("__judge__", &self.model, protocol, 0),
+            usage_snapshot(protocol, &body),
+        );
+        let reply = match self.http.execute(request).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                attempt.finish(
+                    if error.is_timeout() {
+                        Outcome::Timeout
+                    } else {
+                        Outcome::TransportError
+                    },
+                    None,
+                );
+                return Err(Error::Unreachable);
+            }
+        };
+        let status = reply.status();
         // A wall announces itself as HTML, whatever the status says. Saying
         // "the judge rejected us" here would send the operator hunting for a
         // model name when the fix is on the network side.
@@ -327,25 +799,127 @@ impl Judge {
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok()),
         );
-        if html {
-            return Err(Error::Blocked);
+        let bytes = crate::plugins::http::response_bytes_limited(reply, JUDGE_BODY_LIMIT).await;
+        let body = bytes
+            .as_ref()
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        if let Some(body) = &body {
+            attempt.observe_response(body);
         }
-        if reply.status().is_server_error() {
-            return Err(Error::Upstream);
+        let status_error = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Some(Error::Busy)
+        } else if html {
+            Some(Error::Blocked)
+        } else if status.is_server_error() {
+            Some(Error::Upstream)
+        } else if !status.is_success() {
+            Some(Error::Rejected)
+        } else {
+            None
+        };
+        if let Some(error) = status_error {
+            attempt.finish(
+                if status.is_success() {
+                    Outcome::InvalidResponse
+                } else {
+                    Outcome::HttpError
+                },
+                Some(status.as_u16()),
+            );
+            return Err(error);
         }
-        if !reply.status().is_success() {
-            return Err(Error::Rejected);
-        }
-        let body: Value = match reply.json().await {
-            Ok(body) => body,
-            Err(_) => return Err(Error::Blocked),
+        let body = match body {
+            Some(body) => body,
+            None => {
+                let outcome = bytes.err().map_or(Outcome::InvalidResponse, |error| {
+                    if error
+                        .get_ref()
+                        .and_then(|error| error.downcast_ref::<reqwest::Error>())
+                        .is_some_and(reqwest::Error::is_timeout)
+                    {
+                        Outcome::Timeout
+                    } else if error.kind() == std::io::ErrorKind::InvalidData {
+                        Outcome::InvalidResponse
+                    } else {
+                        Outcome::TransportError
+                    }
+                });
+                attempt.finish(outcome, Some(status.as_u16()));
+                return Err(Error::Blocked);
+            }
         };
         let verdict = match self.style {
             DecideStyle::Typesafe => read(&body, self.confidence),
             DecideStyle::Chat => read_chat(&body, self.confidence),
         };
+        attempt.finish(
+            if verdict.is_some() {
+                Outcome::Success
+            } else {
+                Outcome::InvalidResponse
+            },
+            Some(status.as_u16()),
+        );
         verdict.ok_or(Error::Rejected)
     }
+
+    fn usage_scene(&self, situation: &Situation, purpose: UsagePurpose) -> Scene {
+        if purpose == UsagePurpose::Probe {
+            Scene::Admin
+        } else if situation.bilibili {
+            Scene::BiliRoom
+        } else {
+            Scene::QqGroup
+        }
+    }
+}
+
+fn usage_snapshot(protocol: Protocol, body: &Value) -> ContextSnapshot {
+    let mut snapshot = ContextSnapshot::from_request(protocol, body);
+    if protocol != Protocol::ChatCompletions {
+        return snapshot;
+    }
+    let count = |value: &Value| value.as_str().map_or(0, |text| text.chars().count() as u64);
+    let rules = count(&body["messages"][0]["content"]);
+    let state = body["messages"][1]["content"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let Some(state) = state else {
+        return snapshot;
+    };
+    let current = count(&state["candidate"]) + count(&state["candidate_shared_material"]);
+    let log = state["room"]["log"].as_array();
+    let history = log.map_or(0, |lines| {
+        lines
+            .iter()
+            .map(|line| {
+                count(&line["said"])
+                    + count(&line["shared_material"])
+                    + count(&line["quoting"]["said"])
+            })
+            .sum::<u64>()
+    }) + count(&state["room"]["assistant_last"]);
+    snapshot.attribute_sources(&[
+        SourceCount {
+            kind: SourceKind::PersonaRules,
+            chars: rules,
+            items: 1,
+        },
+        SourceCount {
+            kind: SourceKind::CurrentInput,
+            chars: current,
+            items: 1,
+        },
+        SourceCount {
+            kind: SourceKind::History,
+            chars: history,
+            items: log
+                .map_or(0, |lines| lines.len().min(u32::MAX as usize) as u32)
+                .saturating_add(u32::from(state["room"]["assistant_last"].is_string())),
+        },
+    ]);
+    snapshot
 }
 
 /// Whether the content type says a wall answered: an HTML page, whatever the
@@ -603,7 +1177,7 @@ pub(crate) fn state(situation: &Situation) -> Value {
         .map(|line| {
             let mut row = json!({
                 "ago_secs": situation.now.saturating_sub(line.at),
-                "who": line.speaker.label(),
+                "who": line.speaker_label(),
                 "said": line.text.as_str(),
                 "addressed_to_bot": line.addressed,
             });

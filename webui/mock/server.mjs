@@ -7,6 +7,7 @@ import { historyRoute, HISTORY_MODES } from './history-fixtures.mjs';
 import { createNotifyState } from './notify-fixtures.mjs';
 import { createBiliState } from './bili-fixtures.mjs';
 import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
+import { createLearningFixture } from './learning-fixtures.mjs';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const ok = data => ({ success: true, data });
@@ -43,6 +44,7 @@ function streamActionFixtures(legacy) {
 }
 
 export function createMockServer() {
+  const learning = createLearningFixture();
   let needsSetup = false;
   let panelPassword = null, panelGeneration = 1, remoteListener = false, setupResponseLoss = false;
   let passwordAttempts = 0, setupAttempts = 0;
@@ -216,6 +218,11 @@ export function createMockServer() {
       if (path === '/__test/history') {
         for (const event of events) event.write('event: history\ndata: changed\n\n');
         return send({ pushed: events.size });
+      }
+      if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-')) {
+        let text='';for await(const chunk of req)text+=chunk;
+        const action=learning.route(req.method,path,JSON.parse(text||'{}'));
+        return action?send(action[1],action[0]):send({success:false},404);
       }
       if (path.startsWith('/api/notify/llm/stickers/bilibili') || path.startsWith('/mock/bili-emotes/')) {
         let text='';for await(const chunk of req)text+=chunk;

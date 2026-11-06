@@ -2968,6 +2968,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
     const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-query-1".into(),
@@ -2989,6 +2990,7 @@ async fn a_new_unticked_group_answers_query_on_the_first_at() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-hi-1".into(),

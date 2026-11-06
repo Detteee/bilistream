@@ -132,6 +132,9 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/history/sessions", get(api::history::sessions))
         .route("/history/events", get(api::history::events))
         .route("/history/stats", get(api::history::stats))
+        .route("/history/ai-usage", get(api::ai_usage::summary))
+        .route("/history/ai-usage/requests", get(api::ai_usage::requests))
+        .route("/history/ai-usage/context", get(api::ai_usage::context))
         .route("/history/clean", post(api::history::clean))
         .route(
             "/cluster/v1/history",
@@ -270,6 +273,39 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         .route("/notify/llm/packs/community", get(api::community_llm_packs))
         .route("/notify/llm/memory", delete(api::delete_llm_memory))
         .route("/notify/llm/members", delete(api::delete_llm_member))
+        .route(
+            "/notify/llm/members/name",
+            post(api::update_llm_member_name),
+        )
+        .route("/notify/llm/learning", get(api::notify_learning::list))
+        .route(
+            "/notify/llm/learning/export",
+            get(api::notify_learning::export),
+        )
+        .route(
+            "/notify/llm/learning/administrators",
+            put(api::notify_learning::administrators),
+        )
+        .route(
+            "/notify/llm/learning/characters",
+            get(api::notify_learning::characters).put(api::notify_learning::save_character),
+        )
+        .route(
+            "/notify/llm/learning/changes/{id}",
+            get(api::notify_learning::detail),
+        )
+        .route(
+            "/notify/llm/learning/changes/{id}/review",
+            post(api::notify_learning::review),
+        )
+        .route(
+            "/notify/llm/learning/changes/{id}/revert",
+            post(api::notify_learning::revert),
+        )
+        .route(
+            "/notify/llm/learning/entries/{id}",
+            put(api::notify_learning::edit),
+        )
         .route("/notify/llm/personas", put(api::update_llm_personas))
         .route(
             "/notify/llm/personas/presets",
@@ -397,7 +433,14 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
                 .route("/account/login/commit", post(api::danmaku_bot::login_commit))
                 .route("/account/login/cancel", post(api::danmaku_bot::login_cancel))
                 .route("/sources", get(api::danmaku_bot::sources))
-                .route("/memory", get(api::danmaku_bot::memory).delete(api::danmaku_bot::clear_memory))
+                .route(
+                    "/memory",
+                    get(api::danmaku_bot::memory).delete(api::danmaku_bot::clear_memory),
+                )
+                .route(
+                    "/memory/member-name",
+                    post(api::danmaku_bot::set_member_name),
+                )
                 .route("/preview", post(api::danmaku_bot::preview))
                 .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )

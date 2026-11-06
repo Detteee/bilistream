@@ -7,6 +7,7 @@ import { formatUtc8 } from './notify-state.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
 import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
+import { providerSummary } from './notify-llm-provider-browser.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -28,6 +29,7 @@ export function createCardsState() {
   return {
     providerKeys: new Map(),
     expandedModels: new Set(),
+    openProviderModel: null,
     providerDraft: null,
     editingProvider: null,
     searchProviderKeys: new Map(),
@@ -36,6 +38,7 @@ export function createCardsState() {
     personaEditor: { open: false, mode: 'card', id: '' },
     personaDraftDefault: null,
     memoryFilters: { group: '', kind: 'all', query: '' },
+    memberNameDrafts: new Map(),
   };
 }
 
@@ -207,7 +210,18 @@ function providerRows(doc, providers, options = {}) {
     const tag = doc.createElement('span');
     tag.className = 'cluster-badge notify-llm-provider-tag';
     tag.textContent = preset ? '预设' : '自定义';
-    info.append(dot, name, tag);
+    const titleLine = doc.createElement('div');
+    titleLine.className = 'notify-llm-provider-title-line';
+    titleLine.append(dot, name, tag);
+    const summary = providerSummary(provider, options.roles);
+    const description = doc.createElement('small');
+    description.className = 'notify-llm-provider-description';
+    description.textContent = `${summary.host} · ${summary.protocol} · ${summary.models} 个模型`;
+    description.title = summary.host;
+    const status = doc.createElement('small');
+    status.className = 'notify-llm-provider-status';
+    status.textContent = [summary.credential, ...summary.roles].join(' · ');
+    info.append(titleLine, description, status);
 
     const actions = doc.createElement('div');
     actions.className = 'notify-llm-provider-actions';
@@ -264,29 +278,18 @@ function providerEditor(doc, provider, options = {}) {
   save.type = 'button';
   save.id = `notify-llm-provider-save-${key}`;
   save.className = 'btn-primary compact-btn notify-llm-provider-save';
-  save.textContent = '保存';
+  save.textContent = '保存提供商';
   save.disabled = disabled;
   save.addEventListener('click', () => handlers.saveProviderEditor?.(key));
   actions.append(cancel, save);
   head.append(nameField, actions);
   editor.append(head);
 
-  if (key === NEW_PROVIDER_ID) {
-    const presets = doc.createElement('div');
-    presets.className = 'notify-llm-provider-presets';
-    const google = doc.createElement('button');
-    google.type = 'button';
-    google.id = 'notify-llm-provider-google-preset';
-    google.className = 'btn-secondary compact-btn';
-    google.textContent = '填入 Google Gemini 预设';
-    google.disabled = disabled;
-    google.addEventListener('click', () => handlers.fillProviderPreset?.('google-gemini'));
-    const hint = doc.createElement('small');
-    hint.className = 'settings-help-text';
-    hint.textContent = '官方 OpenAI 兼容接口；填入后仍需保存这张卡。';
-    presets.append(google, hint);
-    editor.append(presets);
-  }
+  const url = textInput(doc, `notify-llm-provider-url-${key}`, 'notify-mono', provider.base_url, preset?.base_url || 'https://api.example.com');
+  url.inputMode = 'url';
+  url.disabled = disabled;
+  url.setAttribute('aria-describedby', `notify-llm-provider-url-hint-${key}`);
+  editor.append(field(doc, url.id, 'API 地址', url, '只接受 https（本机可以是 http）；地址与密钥只在明确操作后发送。', `notify-llm-provider-url-hint-${key}`));
 
   const keyField = doc.createElement('div');
   keyField.className = 'control-group notify-llm-provider-key-field';
@@ -321,34 +324,26 @@ function providerEditor(doc, provider, options = {}) {
     clear.className = 'btn-ghost compact-btn btn-danger notify-llm-provider-clear-key';
     clear.textContent = '清除已保存的密钥';
     clear.disabled = disabled;
-    clear.addEventListener('click', () => {
-      state.providerKeys.set(key, null);
-      refreshProviderSection();
-    });
+    clear.addEventListener('click', () => handlers.clearProviderKey?.(key));
     keyField.append(clear);
   }
   editor.append(keyField);
 
   const details = doc.createElement('details');
   details.className = 'notify-llm-provider-details';
-  details.open = true;
+  details.open = false;
   const summary = doc.createElement('summary');
   summary.className = 'notify-llm-provider-summary';
-  summary.textContent = '自定义设置';
+  summary.textContent = '高级自定义设置';
   details.append(summary);
 
   const fields = doc.createElement('div');
   fields.className = 'cluster-settings-fields notify-llm-provider-fields';
-  const url = textInput(doc, `notify-llm-provider-url-${key}`, 'notify-mono', provider.base_url, preset?.base_url || 'https://api.example.com');
-  url.inputMode = 'url';
-  url.disabled = disabled;
-  url.setAttribute('aria-describedby', `notify-llm-provider-url-hint-${key}`);
   const protocol = selectInput(doc, `notify-llm-provider-protocol-${key}`, '', LLM_PROTOCOLS, PROTOCOL_LABELS, provider.protocol);
   const auth = selectInput(doc, `notify-llm-provider-auth-${key}`, '', LLM_AUTHS, AUTH_LABELS, provider.auth);
   const thinking = selectInput(doc, `notify-llm-provider-thinking-${key}`, '', LLM_THINKING_FORMATS, THINKING_LABELS, provider.thinking_format);
   for (const select of [protocol, auth, thinking]) select.disabled = disabled;
   fields.append(
-    field(doc, url.id, 'API 地址', url, `请填写兼容「${PROTOCOL_LABELS[provider.protocol] || provider.protocol}」协议的地址；只接受 https（本机可以是 http）。`, `notify-llm-provider-url-hint-${key}`),
     field(doc, protocol.id, 'API 协议', protocol),
     field(doc, auth.id, '认证方式', auth),
     field(doc, thinking.id, '思维链格式', thinking),
@@ -481,9 +476,27 @@ function effortRow(doc, key, modelIndex, item, effortIndex, disabled, thinkingFo
 }
 
 function modelRow(doc, key, model, modelIndex, disabled, expanded, thinkingFormat) {
-  const row = doc.createElement('div');
+  const row = doc.createElement('details');
   row.className = 'notify-llm-model-row';
+  row.id = `notify-llm-model-row-${key}-${modelIndex}`;
   row.dataset.modelIndex = String(modelIndex);
+  row.name = `notify-llm-model-directory-${key}`;
+  const modelKey = `${key}:${modelIndex}`;
+  row.open = state.openProviderModel === modelKey;
+  row.addEventListener('toggle', () => {
+    if (row.isConnected === false) return;
+    if (row.open) state.openProviderModel = modelKey;
+    else if (state.openProviderModel === modelKey) state.openProviderModel = null;
+  });
+  const summary = doc.createElement('summary');
+  summary.className = 'notify-llm-model-summary';
+  const modelName = doc.createElement('strong');
+  modelName.textContent = model.name || model.id || '新模型';
+  const modelMeta = doc.createElement('small');
+  const contextLabel = model.context_window ? `${modelTokensInput(model.context_window)} 配置窗口` : '窗口未知';
+  modelMeta.textContent = `${model.id || '待填写 ID'} · ${model.vision ? '支持图像' : '文字'} · ${contextLabel}`;
+  summary.append(modelName, modelMeta);
+  row.append(summary);
 
   const id = textInput(doc, `notify-llm-model-id-${key}-${modelIndex}`, 'notify-llm-model-id notify-mono', model.id, 'deepseek-flash');
   id.maxLength = 120;
@@ -545,8 +558,11 @@ function modelRow(doc, key, model, modelIndex, disabled, expanded, thinkingForma
     compactField(doc, reasoning.id, '推理', reasoning),
     effortButton,
   );
-  row.append(head, identity, limits, capabilities);
-  if (expanded) row.append(effortTable(doc, key, modelIndex, model, disabled, thinkingFormat));
+  const body = doc.createElement('div');
+  body.className = 'notify-llm-model-body';
+  body.append(head, identity, limits, capabilities);
+  if (expanded) body.append(effortTable(doc, key, modelIndex, model, disabled, thinkingFormat));
+  row.append(body);
   return row;
 }
 
@@ -707,6 +723,7 @@ function renderProviders(doc, els, current, options = {}) {
     disabled,
     editing,
     editingKey: state.editingProvider,
+    roles: state.modelRoleDraft || modelRoleValues(current),
   }));
   setText(els.providerCount, `${providers.length} / ${LLM_MAX_PROVIDERS}`);
   setHidden(els.providerEmpty, providers.length > 0 || editing);
@@ -737,6 +754,15 @@ function renderModelRoles(doc, els, current, options = {}) {
   const disabled = options.disabled === true || !current?.ready || state.editingProvider !== null;
   renderModelSelect(doc, els.model, providers, reply, disabled);
   renderModelSelect(doc, els.visionModel, providers, vision, disabled, true);
+  for (const [id, value, image] of [
+    ['notify-llm-model-choose', reply, false],
+    ['notify-llm-vision-choose', vision, true],
+  ]) {
+    const button = doc.getElementById(id);
+    if (!button) continue;
+    button.textContent = modelRoleOptions(providers, value, image).find(item => item.value === value)?.label || '选择模型';
+    button.disabled = disabled;
+  }
   const selectedLabel = (value, image) => modelRoleOptions(providers, value, image).find(item => item.value === value)?.label || '';
   setText(els.modelSelected, selectedLabel(reply, false));
   setText(els.visionSelected, selectedLabel(vision, true));
@@ -868,9 +894,27 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     remove.disabled = disabled || !item.id;
     remove.setAttribute('aria-label', `删除 ${title.textContent} 的这条${kind.textContent}`);
     remove.addEventListener('click', () => item.kind === 'episode'
-      ? handlers.deleteMemory?.(item.local_id, item.id)
-      : handlers.deleteMember?.(item.local_id, item.key, item.title));
+      ? handlers.deleteMemory?.(item.local_id, item.id, item.memory_revision==null?undefined:item)
+      : item.memory_revision==null ? handlers.deleteMember?.(item.local_id, item.key, item.title)
+        : handlers.deleteMember?.(item.local_id, item.key, item.title,item));
     head.append(kind, title, remove);
+    if(item.kind==='member'&&item.name_editable!==false){
+      const draftKey=`${item.local_id}:${item.key}`;
+      let draft=state.memberNameDrafts.get(draftKey);
+      if(!draft || !draft.dirty && !draft.pending){draft={name:item.names?.preferred?.value || '',revision:item.names?.revision || 0,dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
+      if(draft.pending && (item.names?.revision || 0)>draft.revision && (item.names?.preferred?.value || '')===draft.name){draft={name:draft.name,revision:item.names.revision,dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
+      const conflict=draft.revision!==(item.names?.revision || 0);
+      const editor=doc.createElement('details');const summary=doc.createElement('summary');summary.textContent='改称呼';
+      editor.open=draft.dirty||draft.pending;
+      const input=doc.createElement('input');input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled;
+      input.placeholder=item.title;input.setAttribute('aria-label',`${item.title} 的偏好称呼`);
+      input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;});
+      const save=doc.createElement('button');save.type='button';save.className='btn-secondary compact-btn notify-llm-member-name-save';save.textContent=draft.pending?'等待重读核对':'保存称呼';save.disabled=disabled||draft.pending||conflict;
+      save.addEventListener('click',async()=>{save.disabled=true;const saved=await handlers.editMemberName?.(item.local_id,item.key,draft.name,draft.revision);if(!saved)save.disabled=disabled||draft.pending||conflict;});
+      editor.append(summary,input,save);head.append(editor);
+      if(conflict||draft.pending){const hint=doc.createElement('p');hint.className='settings-help-text';hint.textContent=draft.pending?'保存结果待确认，请重新读取；草稿保留。':`服务器称呼已更新为「${item.names?.preferred?.value || item.title}」，原草稿保留。`;editor.append(hint);}
+      if(draft.dirty&&!draft.pending){const discard=doc.createElement('button');discard.type='button';discard.className='btn-ghost compact-btn';discard.textContent='载入已保存称呼';discard.addEventListener('click',()=>{if(globalThis.confirm?.('放弃此成员未保存的称呼并载入已保存值？')){state.memberNameDrafts.delete(draftKey);renderMemoryInto(doc,els,current,disabled);}});editor.append(discard);}
+    }
     const text = doc.createElement('p');
     text.className = 'notify-llm-memory-text';
     text.textContent = item.text;
@@ -879,6 +923,13 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     const at = doc.createElement('time');
     at.textContent = item.at ? formatUtc8(item.at) : '时间不详';
     meta.append(at);
+    if(item.status==='candidate'){const candidate=doc.createElement('span');candidate.textContent='待核对';meta.append(candidate);}
+    if(item.origin){const origin=doc.createElement('span');origin.textContent=item.origin.kind==='bili_room'?`来自 Bili 直播间 ${item.origin.room_id}`:item.origin.kind==='qq_group'?`来自 QQ 群 ${item.origin.local_id}`:'来源未标明';meta.append(origin);}
+    if(item.kind==='member' && item.names?.observed){
+      const source=doc.createElement('span');const observed=item.names.observed;
+      const labels={qq_card:'QQ 群名片',qq_nickname:'QQ 昵称',qq_username:'QQ 名字',qq_name:'QQ 名字',bilibili:'Bili 昵称'};
+      source.textContent=`${labels[observed.source] || '平台观察名'}：${observed.value}${item.names.preferred ? ' · 已设偏好称呼' : ''}`;meta.append(source);
+    }
     if (item.kind === 'episode') {
       const mark = doc.createElement('span');
       mark.textContent = `重要度 ${item.importance}/5${item.expires_at > 0 ? ` · ${formatUtc8(item.expires_at)} 到期` : ''}`;
@@ -903,7 +954,8 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       line.textContent = `${group.label || `群 ${group.local_id}`} · ${memoryStatusLine(status)}${status?.at ? ` · ${formatUtc8(status.at)}` : ''}`;
       return line;
     }));
-    setHidden(els.memoryStatus, groups.length === 0);
+    if(current?.memoryCleanupPending){const pending=doc.createElement('p');pending.className='settings-help-text';pending.textContent='记忆已清除，关联知识清理待完成，请稍后重新读取。';els.memoryStatus.append(pending);}
+    setHidden(els.memoryStatus, groups.length === 0&&!current?.memoryCleanupPending);
   }
 }
 

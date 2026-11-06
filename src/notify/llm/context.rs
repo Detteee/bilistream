@@ -215,6 +215,7 @@ mod tests {
                 })
                 .collect(),
             quiet_for: None,
+            omissions: Vec::new(),
         }
     }
 

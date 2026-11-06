@@ -2,6 +2,7 @@
 //! node (`data/history.sqlite`), one writer thread, read-only API queries.
 //! Never synced, never backed up, never in `/status` or logs with secrets.
 
+pub(crate) mod ai_usage;
 pub(crate) mod bili;
 pub(crate) mod capture;
 mod continuation;
@@ -10,6 +11,8 @@ pub mod event;
 pub mod live_book;
 pub(crate) mod maintain;
 pub(crate) mod query;
+pub(crate) mod read;
+pub(crate) mod runtime;
 pub(crate) mod schema;
 pub(crate) mod writer;
 
@@ -405,6 +408,7 @@ fn flush_prefix(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &
             set_state(shared, "error", Some(error.to_string()));
             return false;
         }
+        record_usage_coverage(w, shared, now());
         let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
         status.state = "running";
         status.last_batch_at = Some(now());
@@ -436,6 +440,17 @@ fn clear_rows(
     status.last_batch_at = Some(now());
     status.last_error = None;
     Ok(rows)
+}
+
+fn record_usage_coverage(writer: &writer::Writer, shared: &Shared, at: u64) {
+    let bus_dropped = crate::events::dropped()
+        .into_iter()
+        .filter(|(name, _)| matches!(*name, "history" | "unsealed"))
+        .fold(0u64, |total, (_, count)| total.saturating_add(count));
+    let dropped = bus_dropped.saturating_add(shared.dropped.load(Ordering::Relaxed));
+    if let Err(error) = ai_usage::observe_drops(&writer.conn, at, dropped) {
+        set_state(shared, "error", Some(error.to_string()));
+    }
 }
 
 pub(crate) fn run_writer(
@@ -562,6 +577,7 @@ pub(crate) fn run_writer(
             }
             if t >= last_hb + HEARTBEAT_SECS {
                 let _ = w.heartbeat(t);
+                record_usage_coverage(&w, &shared, t);
                 last_hb = t;
             }
             if t >= last_maint + 60 {

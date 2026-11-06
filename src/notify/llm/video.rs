@@ -123,7 +123,8 @@ pub(crate) async fn prepare(
                 biased;
                 _ = &mut cancelled => return Prepared::unavailable("视频处理已取消"),
                 result = tokio::time::timeout_at(until.min(Instant::now()+DESCRIPTION_RESERVE),
-                    complete::describe_with(http, route, image, &instruction)) => result,
+                    super::usage::stage(crate::ai_usage::Purpose::Vision, crate::ai_usage::Stage::VideoView,
+                        complete::describe_with(http, route, image, &instruction))) => result,
             };
             if let Ok(Ok(description)) = result {
                 prepared.description = Some(prompt::clean_image_description(&description))

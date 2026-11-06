@@ -57,6 +57,29 @@ export function createNotifyLoader({ importer, getView, isActive, reload, render
 
   return {
     mount,
+    async openModelEditor(target) {
+      await mount();
+      if (!isActive() || !loaded) return false;
+      return panel?.openNotifyLlmModelEditor?.(target) === true;
+    },
+    async openMemorySettings() {
+      await mount();
+      if (!isActive() || !loaded) return false;
+      panel?.activateLlmTab?.('memory', { focus: true });
+      return true;
+    },
+    async openJudgeSettings() {
+      await mount();
+      if (!isActive() || !loaded) return false;
+      panel?.activateLlmTab?.('gate', { focus: true });
+      const heading = getView()?.querySelector?.('#notify-llm-decide-title');
+      if (heading) {
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+        heading.scrollIntoView({ block: 'start' });
+      }
+      return true;
+    },
     noteStatus() {
       if (!isActive()) return;
       if (pending) dirty = true;

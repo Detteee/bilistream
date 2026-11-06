@@ -25,6 +25,14 @@ use serde::{Deserialize, Serialize};
 use crate::storage::Store;
 
 pub(crate) mod bilibili;
+pub(crate) mod cleanup;
+pub(crate) mod learning;
+pub(crate) mod names;
+mod panel;
+pub(crate) use names::{MemberNames, ObservedName};
+pub(crate) use panel::{
+    delete_episode_checked, delete_member_checked, panel_snapshot, MemberSelection,
+};
 
 /// The record the distilled episodes live in. Deliberately absent from
 /// [`crate::storage::NAMES`], which is what keeps it out of the exportable
@@ -38,6 +46,7 @@ pub(crate) struct ConsolidationWindow {
     pub(crate) log: Vec<super::room::LogLine>,
     pub(crate) speakers: BTreeMap<String, String>,
     pub(crate) captured: u64,
+    pub(crate) received: u64,
     pub(crate) cursor: String,
 }
 
@@ -54,6 +63,7 @@ impl std::fmt::Debug for ConsolidationWindow {
 pub(crate) struct ConsolidationOptions {
     pub(crate) episodes: bool,
     pub(crate) members: bool,
+    #[cfg(test)]
     pub(crate) policy: crate::notify::config::LlmMemory,
 }
 
@@ -132,6 +142,7 @@ pub(crate) const IMPORTANCE_MAX: u8 = 5;
 /// Distillation may ask for one of these lifetimes, in days. `0` means the
 /// fact is meant to outlive the month (`他住在杭州`); the rest are the only
 /// values accepted so a hallucinated `days: 36500` cannot pin a row forever.
+#[cfg(test)]
 const EPISODE_DAYS: [u32; 5] = [0, 1, 7, 30, 90];
 
 /// Member-profile caps. One row per speaker is unbounded by nature — a busy
@@ -141,7 +152,7 @@ const MEMBERS_TOTAL: usize = 1000;
 
 /// What a member profile may carry into the prompt. The whole point is a short
 /// line about *this* speaker, not a dossier.
-const MEMBER_FACTS_CHARS: usize = 360;
+pub(super) const MEMBER_FACTS_CHARS: usize = 360;
 const MEMBER_LABEL_CHARS: usize = 24;
 
 /// How many `@` message ids are remembered per scope. The same message can also
@@ -205,6 +216,7 @@ impl Default for Episode {
 
 /// One episode as the distillation model wrote it, before the write path turns
 /// the lifetime into an absolute [`Episode::expires_at`].
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DistilledEpisode {
     pub text: String,
@@ -212,6 +224,7 @@ pub(crate) struct DistilledEpisode {
     pub days: u32,
 }
 
+#[cfg(test)]
 impl DistilledEpisode {
     /// The lifetime the model asked for, clamped to the accepted ladder. A
     /// value it did not send is treated as "ordinary".
@@ -236,7 +249,7 @@ impl DistilledEpisode {
 /// it and deletes by it, and no openid ever reaches the record, a log line, or
 /// the WebUI. `scope` is implied by `local_id` (member profiles are per group).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Member {
     pub local_id: u32,
     pub key: String,
@@ -245,6 +258,15 @@ pub(crate) struct Member {
     pub label: String,
     pub facts: String,
     pub at: u64,
+    pub names: MemberNames,
+    #[serde(default)]
+    pub origin: Option<super::learning::Origin>,
+}
+
+impl Member {
+    pub(crate) fn display_name(&self) -> String {
+        self.names.display(&self.label, &self.key)
+    }
 }
 
 /// A held reply slot. Dropping it is the only way to give the slot back, so a
@@ -289,6 +311,7 @@ impl Drop for BackgroundLease {
 /// method so the budgets cannot be bypassed.
 #[derive(Default)]
 pub(crate) struct Memory {
+    pub(crate) related: super::learner::related::Index,
     short: HashMap<Scope, Ring>,
     inflight: HashMap<Scope, u32>,
     running: u32,
@@ -796,34 +819,7 @@ fn recall_rows<'a>(
 
 }
 
-/// Fold freshly distilled episodes into this group's rows.
-/// One model request and one transaction for both kinds of long memory.
-pub(crate) async fn consolidate(
-    store: Arc<Store>,
-    http: &reqwest::Client,
-    routes: &[super::Route],
-    local_id: u32,
-    window: &ConsolidationWindow,
-    options: &ConsolidationOptions,
-    permit: crate::notify::authority::Permit,
-) -> Result<ConsolidationCounts, &'static str> {
-    if !permit.is_current() {
-        return Err("cancelled");
-    }
-    let (fresh, members) = distill(http, routes, window, options, |identity| {
-        profile(&store, Scope::Group(local_id), identity)
-    }).await?;
-    let now = window.now;
-    let policy = options.policy.sanitized();
-    tokio::task::spawn_blocking(move || {
-        write_consolidation(&store, local_id, fresh, members, now, &policy, Some(permit))
-    })
-    .await
-    .map_err(|_| "store")?
-    .map_err(|_| "store")
-}
-
-
+#[cfg(test)]
 async fn distill(
     http: &reqwest::Client,
     routes: &[super::Route],
@@ -873,6 +869,7 @@ async fn distill(
     Ok((fresh, members))
 }
 
+#[cfg(test)]
 fn write_consolidation(
     store: &Store,
     local_id: u32,
@@ -901,9 +898,7 @@ fn write_consolidation(
             return Err(invalid("记忆整理权限已失效"));
         }
         let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
-            Some(document) => {
-                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
-            }
+            Some(document) => parse_record(document.value)?,
             None => MemoryRecord::default(),
         };
         let keys: std::collections::HashSet<_> = fresh
@@ -928,6 +923,7 @@ fn write_consolidation(
             } else {
                 crate::notify::format::delink(&clip(member.label.trim(), MEMBER_LABEL_CHARS))
             };
+            let names = previous.map(|held| held.names.clone()).unwrap_or_default();
             record
                 .members
                 .retain(|held| !(held.local_id == local_id && held.key == key));
@@ -938,6 +934,8 @@ fn write_consolidation(
                 label,
                 facts: clip(member.facts.trim(), MEMBER_FACTS_CHARS),
                 at: now,
+                names,
+                origin: None,
             });
         }
         cap_members(&mut record.members);
@@ -972,6 +970,7 @@ fn write_consolidation(
 /// twice is one row (the newer write wins on time, the higher mark wins on
 /// importance), so a group that keeps talking about the same thing cannot
 /// fill its budget with duplicates. Caps run after the merge.
+#[cfg(test)]
 pub(crate) fn merge_episodes(
     existing: &mut Vec<Episode>,
     local_id: u32,
@@ -1013,6 +1012,7 @@ fn episode_key(text: &str) -> String {
 }
 
 /// Whether a dated fact has outlived what it was worth.
+#[cfg(test)]
 fn expired(episode: &Episode, now: u64) -> bool {
     episode.expires_at != 0 && now >= episode.expires_at
 }
@@ -1052,6 +1052,7 @@ fn score_fields(keywords: u32, importance: u8, at: u64, now: u64, half_days: u64
 /// What capping is allowed to forget first: the lowest-value row, where value
 /// is importance discounted by age. A high-importance fact survives a fresh
 /// trivial one; two equal marks fall back to age.
+#[cfg(test)]
 fn retention(episode: &Episode, now: u64, half_days: u64) -> f32 {
     f32::from(episode.importance.clamp(1, IMPORTANCE_MAX)) * freshness(now, episode.at, half_days)
 }
@@ -1062,8 +1063,7 @@ pub(crate) fn load_episodes(store: &Store) -> std::io::Result<Vec<Episode>> {
     let Some(document) = store.read(MEMORY_RECORD)? else {
         return Ok(Vec::new());
     };
-    let record: MemoryRecord =
-        serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
+    let record = parse_record(document.value)?;
     Ok(record.episodes)
 }
 
@@ -1078,9 +1078,7 @@ pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Res
     let now = crate::storage::now();
     store.transaction(move |tx| {
         let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
-            Some(document) => {
-                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
-            }
+            Some(document) => parse_record(document.value)?,
             None => MemoryRecord::default(),
         };
         merge_into(&mut record.episodes, &incoming, now);
@@ -1096,25 +1094,42 @@ pub(crate) fn save_episodes(store: &Store, episodes: &[Episode]) -> std::io::Res
 /// The caller is the panel's delete action, which lands after this module; the
 /// function is here rather than there because the merge rules it has to undo
 /// (`read-modify-write` under one transaction) live here.
+#[cfg(test)]
 pub(crate) fn delete_episodes(store: &Store, local_id: u32) -> std::io::Result<u64> {
-    crate::notify::bot_profile::mutate(store, move |tx| {
-        let Some(document) = tx.read(MEMORY_RECORD)? else {
-            return Ok(0);
-        };
-        let mut record: MemoryRecord =
-            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-        let before = record.episodes.len();
-        record
-            .episodes
-            .retain(|episode| episode.local_id != local_id);
-        if record.episodes.len() == before {
-            return Ok(0);
-        }
-        record.revision = record.revision.saturating_add(1);
-        record.updated_at = crate::storage::now();
-        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
-        tx.write(MEMORY_RECORD, value)
-    })
+    let (receipt, removed) = selected_learning(store, |entry| {
+        matches!(entry.value.audience.domain(), Some(super::learning::Domain::QqGroup { local_id: id, .. }) if *id == local_id)
+            && entry.value.kind == super::learning::Kind::Episode
+    })?;
+    let revision = crate::notify::bot_profile::mutate_with_knowledge_receipt(
+        store,
+        &receipt,
+        || Ok(()),
+        move |tx| {
+            let mut record = tx
+                .read(MEMORY_RECORD)?
+                .map(|document| parse_record(document.value))
+                .transpose()?
+                .unwrap_or_default();
+            let before = record.episodes.len();
+            record
+                .episodes
+                .retain(|episode| episode.local_id != local_id);
+            if record.episodes.len() == before && removed.is_empty() {
+                return Ok(0);
+            }
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            cleanup::queue_entries(&mut record, &removed)?;
+            record.revision = record.revision.saturating_add(1);
+            record.updated_at = crate::storage::now();
+            let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+            tx.write(MEMORY_RECORD, value)
+        },
+    )?;
+    cleanup::reconcile(store, &crate::notify::local_node_id(), Arc::new(|| true))?;
+    Ok(revision)
 }
 
 /// Drop every episode of every group — the panel's "clear all" button.
@@ -1122,22 +1137,41 @@ pub(crate) fn delete_episodes(store: &Store, local_id: u32) -> std::io::Result<u
 /// Same transaction rule as [`delete_episodes`]: one read-modify-write, so a
 /// distillation writing a group at the same moment cannot resurrect the rows
 /// this call just cleared.
+#[cfg(test)]
 pub(crate) fn clear_episodes(store: &Store) -> std::io::Result<u64> {
-    crate::notify::bot_profile::mutate(store, move |tx| {
-        let Some(document) = tx.read(MEMORY_RECORD)? else {
-            return Ok(0);
-        };
-        let mut record: MemoryRecord =
-            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-        if record.episodes.is_empty() {
-            return Ok(0);
-        }
-        record.episodes.clear();
-        record.revision = record.revision.saturating_add(1);
-        record.updated_at = crate::storage::now();
-        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
-        tx.write(MEMORY_RECORD, value)
-    })
+    let (receipt, removed) = selected_learning(store, |entry| {
+        matches!(
+            entry.value.audience.domain(),
+            Some(super::learning::Domain::QqGroup { .. })
+        ) && entry.value.kind == super::learning::Kind::Episode
+    })?;
+    let revision = crate::notify::bot_profile::mutate_with_knowledge_receipt(
+        store,
+        &receipt,
+        || Ok(()),
+        move |tx| {
+            let mut record = tx
+                .read(MEMORY_RECORD)?
+                .map(|document| parse_record(document.value))
+                .transpose()?
+                .unwrap_or_default();
+            if record.episodes.is_empty() && removed.is_empty() {
+                return Ok(0);
+            }
+            record.episodes.clear();
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            cleanup::queue_entries(&mut record, &removed)?;
+            record.revision = record.revision.saturating_add(1);
+            record.updated_at = crate::storage::now();
+            let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+            tx.write(MEMORY_RECORD, value)
+        },
+    )?;
+    cleanup::reconcile(store, &crate::notify::local_node_id(), Arc::new(|| true))?;
+    Ok(revision)
 }
 
 pub(crate) fn episode_id(episode: &Episode) -> String {
@@ -1147,55 +1181,170 @@ pub(crate) fn episode_id(episode: &Episode) -> String {
         .to_owned()
 }
 
+#[cfg(test)]
 pub(crate) fn delete_episode(store: &Store, local_id: u32, id: &str) -> std::io::Result<u64> {
+    let (receipt, removed) = selected_learning(store, |entry| {
+        matches!(entry.value.audience.domain(), Some(super::learning::Domain::QqGroup { local_id: held, .. }) if *held == local_id)
+            && entry.id == id
+            && entry.value.kind == super::learning::Kind::Episode
+    })?;
     let id = id.to_string();
-    crate::notify::bot_profile::mutate(store, move |tx| {
-        let Some(document) = tx.read(MEMORY_RECORD)? else {
-            return Ok(0);
-        };
-        let mut record: MemoryRecord =
-            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-        let before = record.episodes.len();
-        record
-            .episodes
-            .retain(|episode| !(episode.local_id == local_id && episode_id(episode) == id));
-        if before == record.episodes.len() {
-            return Ok(0);
-        }
-        record.revision = record.revision.saturating_add(1);
-        record.updated_at = crate::storage::now();
-        tx.write(
-            MEMORY_RECORD,
-            serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
-        )
-    })
+    let revision = crate::notify::bot_profile::mutate_with_knowledge_receipt(
+        store,
+        &receipt,
+        || Ok(()),
+        move |tx| {
+            let mut record = tx
+                .read(MEMORY_RECORD)?
+                .map(|document| parse_record(document.value))
+                .transpose()?
+                .unwrap_or_default();
+            let before = record.episodes.len();
+            record
+                .episodes
+                .retain(|episode| !(episode.local_id == local_id && episode_id(episode) == id));
+            if before == record.episodes.len() && removed.is_empty() {
+                return Ok(0);
+            }
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            cleanup::queue_entries(&mut record, &removed)?;
+            record.revision = record.revision.saturating_add(1);
+            record.updated_at = crate::storage::now();
+            tx.write(
+                MEMORY_RECORD,
+                serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
+            )
+        },
+    )?;
+    cleanup::reconcile(store, &crate::notify::local_node_id(), Arc::new(|| true))?;
+    Ok(revision)
+}
+
+#[cfg(test)]
+fn selected_learning(
+    store: &Store,
+    matching: impl Fn(&super::learning::Entry) -> bool,
+) -> std::io::Result<(String, Vec<super::learning::Entry>)> {
+    let _publication = super::knowledge::replication::publication(store)?;
+    let receipt = super::knowledge::replication::receipt(store)?;
+    let entries = super::learning::memory_entries(store).map_err(std::io::Error::other)?;
+    Ok((
+        receipt,
+        entries
+            .into_iter()
+            .filter(|entry| {
+                entry.value.status != super::learning::Status::Retracted && matching(entry)
+            })
+            .collect(),
+    ))
 }
 
 /// The unified list's explicit clear action; salt and unrelated groups survive.
+#[cfg(test)]
 pub(crate) fn clear_long_memory(store: &Store, local_id: Option<u32>) -> std::io::Result<u64> {
-    crate::notify::bot_profile::mutate(store, move |tx| {
-        let Some(document) = tx.read(MEMORY_RECORD)? else {
-            return Ok(0);
-        };
-        let mut record: MemoryRecord =
-            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-        let before = record.episodes.len() + record.members.len();
-        record
-            .episodes
-            .retain(|episode| local_id.is_some_and(|id| episode.local_id != id));
-        record
-            .members
-            .retain(|member| local_id.is_some_and(|id| member.local_id != id));
-        if before == record.episodes.len() + record.members.len() {
-            return Ok(0);
+    clear_long_memory_checked(store, local_id, None, Arc::new(|| true))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_long_memory_checked(
+    store: &Store,
+    local_id: Option<u32>,
+    expected_revision: Option<u64>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> std::io::Result<u64> {
+    clear_long_memory_with_knowledge_receipt(store, local_id, expected_revision, None, current)
+}
+
+pub(crate) fn clear_long_memory_with_knowledge_receipt(
+    store: &Store,
+    local_id: Option<u32>,
+    expected_revision: Option<u64>,
+    expected_knowledge_receipt: Option<&str>,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> std::io::Result<u64> {
+    let (receipt, learned) = {
+        let _publication = super::knowledge::replication::publication(store)?;
+        let receipt = super::knowledge::replication::receipt(store)?;
+        if expected_knowledge_receipt.is_some_and(|expected| expected != receipt) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "学习知识已更新，请重新读取",
+            ));
         }
-        record.revision = record.revision.saturating_add(1);
-        record.updated_at = crate::storage::now();
-        tx.write(
-            MEMORY_RECORD,
-            serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
-        )
-    })
+        let learned = super::learning::memory_entries(store).map_err(std::io::Error::other)?;
+        (receipt, learned)
+    };
+    let checking = Arc::clone(&current);
+    let revision = crate::notify::bot_profile::mutate_with_knowledge_receipt(
+        store,
+        &receipt,
+        || Ok(()),
+        move |tx| {
+            if !checking()
+                || expected_revision.is_some_and(|expected| {
+                    tx.revision(MEMORY_RECORD).ok().flatten().unwrap_or(0) != expected
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "记忆或关联已更新，请重新读取",
+                ));
+            }
+            let mut record = tx
+                .read(MEMORY_RECORD)?
+                .map(|document| parse_record(document.value))
+                .transpose()?
+                .unwrap_or_default();
+            let before = record.episodes.len() + record.members.len();
+            let mut domains = cleanup::domains(tx, &learned, local_id)?;
+            for head in &record.clear_heads {
+                if matches!(&head.domain, super::learning::Domain::QqGroup { local_id: id, .. } if local_id.is_none_or(|selected| *id == selected))
+                    && !domains.contains(&head.domain)
+                {
+                    domains.push(head.domain.clone());
+                }
+            }
+            record
+                .episodes
+                .retain(|episode| local_id.is_some_and(|id| episode.local_id != id));
+            record
+                .members
+                .retain(|member| local_id.is_some_and(|id| member.local_id != id));
+            let changed = before != record.episodes.len() + record.members.len()
+            || learned.iter().any(|entry| matches!(entry.value.audience.domain(), Some(super::learning::Domain::QqGroup { local_id: id, .. }) if local_id.is_none_or(|selected| *id == selected)));
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            for domain in domains {
+                cleanup::queue(
+                    &mut record.cleanup,
+                    &mut record.clear_heads,
+                    domain,
+                    record.generation,
+                    super::learning::DeleteSelection::Domain,
+                )?;
+            }
+            record.revision = record.revision.saturating_add(1);
+            record.updated_at = crate::storage::now();
+            let revision = tx.write(
+                MEMORY_RECORD,
+                serde_json::to_value(record).map_err(|_| invalid("记忆记录格式无效"))?,
+            )?;
+            if !checking() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "记忆关联已变化",
+                ));
+            }
+            Ok(if changed { revision } else { 0 })
+        },
+    )?;
+    cleanup::reconcile(store, &crate::notify::local_node_id(), current)?;
+    Ok(revision)
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,9 +1429,7 @@ pub(crate) fn save_member(
     let scope = Scope::Group(local_id);
     store.transaction(move |tx| {
         let mut record: MemoryRecord = match tx.read(MEMORY_RECORD)? {
-            Some(document) => {
-                serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?
-            }
+            Some(document) => parse_record(document.value)?,
             None => MemoryRecord::default(),
         };
         if record.salt.is_empty() {
@@ -1291,6 +1438,12 @@ pub(crate) fn save_member(
         let Some(key) = member_key(&record.salt, scope, &openid) else {
             return Ok(0);
         };
+        let names = record
+            .members
+            .iter()
+            .find(|member| member.local_id == local_id && member.key == key)
+            .map(|member| member.names.clone())
+            .unwrap_or_default();
         record
             .members
             .retain(|member| !(member.local_id == local_id && member.key == key));
@@ -1300,6 +1453,8 @@ pub(crate) fn save_member(
             label,
             facts,
             at: now,
+            names,
+            origin: None,
         });
         cap_members(&mut record.members);
         record.revision = record.revision.saturating_add(1);
@@ -1315,33 +1470,242 @@ pub(crate) fn load_members(store: &Store) -> std::io::Result<Vec<Member>> {
     let Some(document) = store.read(MEMORY_RECORD)? else {
         return Ok(Vec::new());
     };
-    let mut record: MemoryRecord =
-        serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-    record.members.sort_by_key(|a| std::cmp::Reverse(a.at));
+    let mut record = parse_record(document.value)?;
+    record.members.sort_by_key(|member| {
+        std::cmp::Reverse(
+            member
+                .at
+                .max(member.names.observed.as_ref().map_or(0, |name| name.at)),
+        )
+    });
     Ok(record.members)
 }
 
-/// Drop one profile — the panel's per-row delete button.
-pub(crate) fn delete_member(store: &Store, local_id: u32, key: &str) -> std::io::Result<u64> {
-    let key = key.to_owned();
-    crate::notify::bot_profile::mutate(store, move |tx| {
-        let Some(document) = tx.read(MEMORY_RECORD)? else {
-            return Ok(0);
-        };
-        let mut record: MemoryRecord =
-            serde_json::from_value(document.value).map_err(|_| invalid("记忆记录格式无效"))?;
-        let before = record.members.len();
-        record
+pub(crate) fn names_limited(store: &Store) -> bool {
+    read_record(store).is_some_and(|record| record.names_limited)
+}
+
+pub(crate) fn observe_member(
+    store: &Store,
+    local_id: u32,
+    identity: &str,
+    observed: ObservedName,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> std::io::Result<bool> {
+    observe_member_from(
+        store,
+        local_id,
+        Scope::Group(local_id),
+        identity,
+        observed,
+        current,
+    )
+}
+
+pub(crate) fn observe_member_from(
+    store: &Store,
+    local_id: u32,
+    source_scope: Scope,
+    identity: &str,
+    observed: ObservedName,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> std::io::Result<bool> {
+    if local_id == 0 || identity.is_empty() || !current() {
+        return Ok(false);
+    }
+    if matches!(
+        source_scope,
+        Scope::Direct | Scope::Group(0) | Scope::Bilibili(0)
+    ) {
+        return Err(invalid("成员来源无效"));
+    }
+    if let Some(record) = read_record(store) {
+        let key = member_key(&record.salt, source_scope, identity);
+        if let Some(held) = record
             .members
-            .retain(|member| !(member.local_id == local_id && member.key == key));
-        if record.members.len() == before {
-            return Ok(0);
+            .iter()
+            .find(|member| member.local_id == local_id && Some(&member.key) == key.as_ref())
+        {
+            if !held.names.clone().observe(observed.clone()) {
+                return Ok(false);
+            }
+        }
+    }
+    let identity = identity.to_owned();
+    let origin = super::memory_binding::origin_for_scope(store, source_scope).ok();
+    crate::notify::bot_profile::mutate(store, move |tx| {
+        if !current() {
+            return Err(invalid("成员观察权限已失效"));
+        }
+        let mut record = tx
+            .read(MEMORY_RECORD)?
+            .map(|document| parse_record(document.value))
+            .transpose()?
+            .unwrap_or_default();
+        if record.salt.is_empty() {
+            record.salt = new_salt()?;
+        }
+        let key = member_key(&record.salt, source_scope, &identity)
+            .ok_or_else(|| invalid("成员身份无效"))?;
+        let previous = record.members.clone();
+        let index = match record
+            .members
+            .iter()
+            .position(|member| member.local_id == local_id && member.key == key)
+        {
+            Some(index) => index,
+            None if record.members.len() >= MEMBERS_TOTAL
+                || record
+                    .members
+                    .iter()
+                    .filter(|member| member.local_id == local_id)
+                    .count()
+                    >= MEMBERS_PER_GROUP =>
+            {
+                record.names_limited = true;
+                tx.write(
+                    MEMORY_RECORD,
+                    serde_json::to_value(record).map_err(std::io::Error::other)?,
+                )?;
+                return Ok(false);
+            }
+            None => {
+                record.members.push(Member {
+                    local_id,
+                    key,
+                    at: observed.at,
+                    origin: origin.clone(),
+                    ..Default::default()
+                });
+                record.members.len() - 1
+            }
+        };
+        if !record.members[index].names.observe(observed.clone()) {
+            return Ok(false);
+        }
+        let accepted =
+            names::trim_aliases(record.members.iter_mut().map(|member| &mut member.names));
+        if !accepted {
+            record.members = previous;
+        }
+        record.names_limited = !accepted;
+        record.revision = record.revision.saturating_add(1);
+        record.updated_at = observed.at;
+        if !current() {
+            return Err(invalid("成员观察权限已失效"));
+        }
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(record).map_err(std::io::Error::other)?,
+        )?;
+        Ok(accepted)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn set_member_name(
+    store: &Store,
+    local_id: u32,
+    key: &str,
+    expected_revision: u64,
+    value: &str,
+) -> std::io::Result<u64> {
+    set_member_name_guarded(
+        store,
+        local_id,
+        key,
+        expected_revision,
+        value,
+        Arc::new(|| true),
+    )
+}
+
+pub(crate) fn set_member_name_guarded(
+    store: &Store,
+    local_id: u32,
+    key: &str,
+    expected_revision: u64,
+    value: &str,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> std::io::Result<u64> {
+    let key = key.to_owned();
+    let value = value.to_owned();
+    crate::notify::bot_profile::mutate(store, move |tx| {
+        if !current() {
+            return Err(invalid("成员称呼修改权限已失效"));
+        }
+        let mut record = tx
+            .read(MEMORY_RECORD)?
+            .map(|document| parse_record(document.value))
+            .transpose()?
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "成员已不存在"))?;
+        let member = record
+            .members
+            .iter_mut()
+            .find(|member| member.local_id == local_id && member.key == key)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "成员已不存在"))?;
+        if member.names.revision != expected_revision {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "成员称呼已更新，请刷新后重试",
+            ));
+        }
+        member.names.set_preferred(&value, crate::storage::now())?;
+        let revision = member.names.revision;
+        if !names::trim_aliases(record.members.iter_mut().map(|member| &mut member.names)) {
+            return Err(invalid("成员称呼容量已满"));
         }
         record.revision = record.revision.saturating_add(1);
         record.updated_at = crate::storage::now();
-        let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
-        tx.write(MEMORY_RECORD, value)
+        if !current() {
+            return Err(invalid("成员称呼修改权限已失效"));
+        }
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(record).map_err(std::io::Error::other)?,
+        )?;
+        Ok(revision)
     })
+}
+
+/// Drop one profile — the panel's per-row delete button.
+#[cfg(test)]
+pub(crate) fn delete_member(store: &Store, local_id: u32, key: &str) -> std::io::Result<u64> {
+    let (receipt, removed) = selected_learning(
+        store,
+        |entry| matches!(&entry.value.audience, super::learning::Audience::Member { domain: super::learning::Domain::QqGroup { local_id: held, .. }, key: held_key, .. } if *held == local_id && held_key == key),
+    )?;
+    let key = key.to_owned();
+    let revision = crate::notify::bot_profile::mutate_with_knowledge_receipt(
+        store,
+        &receipt,
+        || Ok(()),
+        move |tx| {
+            let mut record = tx
+                .read(MEMORY_RECORD)?
+                .map(|document| parse_record(document.value))
+                .transpose()?
+                .unwrap_or_default();
+            let before = record.members.len();
+            record
+                .members
+                .retain(|member| !(member.local_id == local_id && member.key == key));
+            if record.members.len() == before && removed.is_empty() {
+                return Ok(0);
+            }
+            record.generation = record
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            cleanup::queue_entries(&mut record, &removed)?;
+            record.revision = record.revision.saturating_add(1);
+            record.updated_at = crate::storage::now();
+            let value = serde_json::to_value(&record).map_err(|_| invalid("记忆记录格式无效"))?;
+            tx.write(MEMORY_RECORD, value)
+        },
+    )?;
+    cleanup::reconcile(store, &crate::notify::local_node_id(), Arc::new(|| true))?;
+    Ok(revision)
 }
 
 /// The one injected line: `阿草：喜欢美式 · 3 天前` when a label is known, the
@@ -1355,10 +1719,17 @@ fn member_line(member: &Member, now: u64) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let facts = clip(&facts, MEMBER_FACTS_CHARS);
-    let label = clip(member.label.trim(), MEMBER_LABEL_CHARS);
+    let label = member.display_name();
     let line = if facts.is_empty() {
-        String::new()
-    } else if label.is_empty() {
+        if member.names.preferred.is_some() || member.names.observed.is_some() {
+            format!("称呼：{label}")
+        } else {
+            String::new()
+        }
+    } else if member.label.is_empty()
+        && member.names.preferred.is_none()
+        && member.names.observed.is_none()
+    {
         facts
     } else {
         format!("{label}：{facts}")
@@ -1387,7 +1758,7 @@ fn age(observed_at: u64, now: u64) -> String {
 
 fn read_record(store: &Store) -> Option<MemoryRecord> {
     match store.read(MEMORY_RECORD) {
-        Ok(Some(document)) => match serde_json::from_value(document.value) {
+        Ok(Some(document)) => match parse_record(document.value) {
             Ok(record) => Some(record),
             Err(_) => {
                 tracing::debug!("LLM 助手：记忆记录格式无效，本次不注入档案");
@@ -1404,6 +1775,7 @@ fn read_record(store: &Store) -> Option<MemoryRecord> {
 
 /// Newest per group and overall wins; the rest age out. Applied on every write,
 /// which is also what keeps a long-lived record from growing without bound.
+#[cfg(test)]
 fn cap_members(members: &mut Vec<Member>) {
     members.sort_by_key(|a| std::cmp::Reverse(a.at));
     let mut per_group: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
@@ -1575,9 +1947,10 @@ struct ChannelDoc {
     aliases: Vec<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemoryRecord {
+    schema: u8,
     revision: u64,
     updated_at: u64,
     episodes: Vec<Episode>,
@@ -1587,18 +1960,122 @@ struct MemoryRecord {
     /// none, and then nothing is looked up until a profile is written.
     salt: String,
     members: Vec<Member>,
+    names_limited: bool,
+    generation: u64,
+    clear_heads: Vec<super::learning::ClearHead>,
+    cleanup: Vec<super::learning::Deletion>,
+}
+
+impl Default for MemoryRecord {
+    fn default() -> Self {
+        Self {
+            schema: 3,
+            revision: 0,
+            updated_at: 0,
+            episodes: Vec::new(),
+            salt: String::new(),
+            members: Vec::new(),
+            names_limited: false,
+            generation: 0,
+            clear_heads: Vec::new(),
+            cleanup: Vec::new(),
+        }
+    }
+}
+
+fn parse_record(mut value: serde_json::Value) -> std::io::Result<MemoryRecord> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| invalid("记忆记录格式无效"))?;
+    if !object.contains_key("schema") {
+        if [
+            "names_limited",
+            "generation",
+            "learned",
+            "cleanup",
+            "clear_heads",
+        ]
+        .iter()
+        .any(|field| object.contains_key(*field))
+            || object
+                .get("members")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|members| members.iter().any(|member| member.get("names").is_some()))
+        {
+            return Err(invalid("记忆记录版本混用"));
+        }
+        object.insert("schema".into(), serde_json::json!(3));
+        if let Some(members) = object
+            .get_mut("members")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for member in members {
+                member
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("记忆记录格式无效"))?
+                    .insert("names".into(), serde_json::json!({}));
+            }
+        }
+        let defaults =
+            serde_json::to_value(MemoryRecord::default()).map_err(std::io::Error::other)?;
+        for (field, value) in defaults
+            .as_object()
+            .ok_or_else(|| invalid("记忆记录格式无效"))?
+        {
+            object.entry(field.clone()).or_insert_with(|| value.clone());
+        }
+    }
+    let record: MemoryRecord =
+        serde_json::from_value(value).map_err(|_| invalid("记忆记录格式无效"))?;
+    if record.schema != 3
+        || record.members.iter().any(|member| !member.names.valid())
+        || record
+            .members
+            .iter()
+            .map(|member| member.names.bytes())
+            .sum::<usize>()
+            > names::MAX_BYTES
+    {
+        return Err(invalid("成员称呼记录格式无效"));
+    }
+    cleanup::validate_heads(&record.cleanup, &record.clear_heads, record.generation)?;
+    if record
+        .clear_heads
+        .iter()
+        .any(|head| !matches!(head.domain, super::learning::Domain::QqGroup { .. }))
+    {
+        return Err(invalid("群记忆清理域无效"));
+    }
+    Ok(record)
+}
+
+pub(crate) fn canonicalize_tx(tx: &mut crate::storage::Transaction<'_>) -> std::io::Result<bool> {
+    let Some(document) = tx.read(MEMORY_RECORD)? else {
+        return Ok(false);
+    };
+    let legacy = document.value.get("schema").is_none();
+    let record = parse_record(document.value)?;
+    if legacy {
+        tx.write(
+            MEMORY_RECORD,
+            serde_json::to_value(record).map_err(std::io::Error::other)?,
+        )?;
+    }
+    Ok(legacy)
 }
 
 /// An explicit empty copy is a deletion, not a missing synchronization payload.
 pub(crate) fn empty_copy() -> serde_json::Value {
-    serde_json::json!({"revision":0,"updated_at":0,"episodes":[],"salt":"","members":[]})
+    serde_json::json!({"schema":3,"revision":0,"updated_at":0,"episodes":[],"salt":"","members":[],"names_limited":false,"generation":0,"clear_heads":[],"cleanup":[]})
 }
 
 /// Validate a signed logical copy without changing its salt, keys or expiry.
 /// The transport owns its body cap and the canonical group-roster comparison.
 pub(crate) fn validate_copy(value: &serde_json::Value) -> std::io::Result<()> {
-    let record: MemoryRecord =
-        serde_json::from_value(value.clone()).map_err(|_| invalid("记忆同步内容格式无效"))?;
+    if value.get("schema").and_then(serde_json::Value::as_u64) != Some(3) {
+        return Err(invalid("记忆同步版本无效"));
+    }
+    let record = parse_record(value.clone())?;
     if record.episodes.len() > 1000
         || record.members.len() > MEMBERS_TOTAL
         || (!record.salt.is_empty() && unhex(&record.salt).is_none_or(|salt| salt.len() != 32))
@@ -1626,7 +2103,9 @@ pub(crate) fn validate_copy(value: &serde_json::Value) -> std::io::Result<()> {
             || member.key.len() != 16
             || !member.key.bytes().all(|ch| ch.is_ascii_hexdigit())
             || member.label.chars().count() > MEMBER_LABEL_CHARS
-            || member.facts.trim().is_empty()
+            || (member.facts.trim().is_empty()
+                && member.names.observed.is_none()
+                && member.names.preferred.is_none())
             || member.facts.chars().count() > MEMBER_FACTS_CHARS
             || is_rejected(&member.label)
             || is_rejected(&member.facts)
@@ -1680,6 +2159,7 @@ fn merge_into(existing: &mut Vec<Episode>, incoming: &[Episode], now: u64) {
 /// caller that saves only what it just learned cannot erase what the group
 /// already had — the record is the union, and the panel's delete button is the
 /// only thing that removes rows.
+#[cfg(test)]
 fn absorb(existing: &mut Vec<Episode>, episode: Episode) {
     let key = episode_key(&episode.text);
     if let Some(previous) = existing
@@ -1701,6 +2181,7 @@ fn absorb(existing: &mut Vec<Episode>, episode: Episode) {
 /// repeating something durable does not push it out for this evening's small
 /// talk. `EPISODES_PER_GROUP` stays the hard ceiling the panel's counters
 /// promise.
+#[cfg(test)]
 fn cap_episodes(episodes: &mut Vec<Episode>, now: u64, policy: &crate::notify::config::LlmMemory) {
     episodes.retain(|episode| !expired(episode, now));
     let mut order: Vec<usize> = (0..episodes.len()).collect();
@@ -1932,12 +2413,26 @@ mod tests {
     #[test]
     fn logical_memory_copy_preserves_identity_and_rejects_invalid_scopes() {
         assert!(validate_copy(&empty_copy()).is_ok());
-        let value = serde_json::json!({"revision":8,"updated_at":20,
+        let value = serde_json::json!({"schema":3,"revision":8,"updated_at":20,"names_limited":false,"generation":0,"clear_heads":[],"cleanup":[],
             "salt":"ab".repeat(32),"episodes":[{"local_id":7,"text":"喜欢猫","at":10,"importance":3,"expires_at":99}],
-            "members":[{"local_id":7,"key":"abcdef1234567890","label":"小明","facts":"喜欢猫","at":11}]});
+            "members":[{"local_id":7,"key":"abcdef1234567890","label":"小明","facts":"喜欢猫","at":11,"names":{}}]});
         let original = value.clone();
         assert!(validate_copy(&value).is_ok());
         assert_eq!(value, original);
+        for field in [
+            "episodes",
+            "salt",
+            "members",
+            "names_limited",
+            "generation",
+            "clear_heads",
+            "cleanup",
+        ] {
+            let mut incomplete = value.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(validate_copy(&incomplete).is_err(), "missing {field}");
+        }
+        assert!(validate_copy(&serde_json::json!({"schema":3})).is_err());
         for field in ["local_id", "key", "facts"] {
             let mut bad = value.clone();
             bad["members"][0][field] = match field {
@@ -2645,11 +3140,13 @@ mod tests {
 
     fn a_member(facts: &str, at: u64) -> Member {
         Member {
+            names: MemberNames::default(),
             local_id: 7,
             key: "k1".to_string(),
             label: "阿草".to_string(),
             facts: facts.to_string(),
             at,
+            origin: None,
         }
     }
 
@@ -2694,6 +3191,8 @@ mod tests {
     fn member_caps_keep_the_newest_rows_per_group_and_overall() {
         let mut members: Vec<Member> = (0..(MEMBERS_PER_GROUP + 5))
             .map(|id| Member {
+                names: MemberNames::default(),
+                origin: None,
                 local_id: 7,
                 key: format!("k{id}"),
                 label: String::new(),
@@ -2702,6 +3201,8 @@ mod tests {
             })
             .collect();
         members.push(Member {
+            names: MemberNames::default(),
+            origin: None,
             local_id: 8,
             key: "other".to_string(),
             label: String::new(),

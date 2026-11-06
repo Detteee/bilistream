@@ -293,7 +293,7 @@ test('提供商空态显示 0 / 8 与添加入口，不渲染卡片', () => {
   assert.equal(els.providerAdd.disabled, false);
 });
 
-test('提供商卡片只由 set 决定密钥圆点，折叠态不显示 Key 或地址', () => {
+test('提供商卡片按 set 显示凭据配置状态，并展示安全主机与模型摘要', () => {
   const preset = LLM_PRESETS.find(item => item.key === 'deepseek');
   const providers = [
     provider({ id: 'p1', name: preset.label, base_url: preset.base_url, set: true, models: [model({ id: 'deepseek-flash' })] }),
@@ -318,8 +318,12 @@ test('提供商卡片只由 set 决定密钥圆点，折叠态不显示 Key 或�
   assert.deepEqual(findByClass(els.providerList, 'notify-llm-provider-delete').map(node => node.textContent), ['删除', '删除']);
 
   const text = pageText(els.providerList);
-  assert.equal(text.includes('relay.example'), false);
-  assert.equal(text.includes('api.deepseek.com'), false);
+  assert.equal(text.includes('relay.example'), true);
+  assert.equal(text.includes('api.deepseek.com'), true);
+  assert.equal(text.includes('https://'), false);
+  assert.equal(text.includes('/v1'), false);
+  assert.match(text, /1 个模型/);
+  assert.match(text, /密钥已配置/);
   assert.equal(text.includes('sk-'), false);
 });
 
@@ -851,7 +855,7 @@ test('empty group and member labels have readable fallbacks', () => {
   const profiles = [member({ local_id: 7, group: '', label: '', facts: '记得他怕冷。', at: 5 })];
   assert.deepEqual(normalizeMemberProfiles([{ local_id: 1 }, { local_id: 2, key: 'a' }]).map(item => item.local_id), [2]);
   const { els } = render(notifyData({ profiles }));
-  assert.match(els.memoryGroups.textContent, /群 7 · 群友/);
+  assert.match(els.memoryGroups.textContent, /群 7 · 成员 012345/);
   const empty = render(notifyData()).els;
   assert.equal(empty.memoryEmpty.hidden, false);
   assert.equal(empty.memoryCount.textContent, '0 条');

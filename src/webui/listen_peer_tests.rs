@@ -89,6 +89,59 @@ fn signed_request(
 }
 
 #[tokio::test]
+async fn typed_history_dispatch_requires_signatures_and_rejects_invalid_queries() {
+    let (root, auth) = installation().await;
+    let app = crate::webui::server::build_app(crate::AppState::new(), Arc::clone(&auth));
+    for name in [
+        "ai_usage",
+        "ai_usage_requests",
+        "ai_usage_context",
+        "runtime",
+        "summary",
+    ] {
+        let body = serde_json::json!({
+            "name": name,
+            "query": {"from": 1, "to": 2, "unexpected_field": "reject"}
+        });
+        let unsigned = Request::builder()
+            .method("POST")
+            .uri(routes::HISTORY.path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(unsigned).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "{name}"
+        );
+        let mut signed = signed_request(
+            &auth,
+            routes::HISTORY,
+            1,
+            PeerScope::Ordinary,
+            serde_json::to_vec(&body).unwrap(),
+        );
+        signed.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let response = app.clone().oneshot(signed).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name}");
+        assert!(
+            response.headers().contains_key(header::AUTHORIZATION),
+            "{name}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["success"], false, "{name}");
+    }
+    drop((app, auth));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn cancelled_peer_mutation_finishes_before_membership_revokes_its_revision() {
     let (root, auth) = installation().await;
     let membership = auth.runtime.membership.clone();

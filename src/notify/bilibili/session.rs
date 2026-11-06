@@ -7,31 +7,50 @@ pub(super) async fn prepare(
     account: &account::AccountSnapshot,
     guard: &Guard,
 ) -> bool {
-    let changed = {
-        let held = room.lock().unwrap_or_else(|p| p.into_inner());
-        held.id != account.room_id
-            || held.binding
-                != (
-                    account.uid,
-                    account.generation,
-                    account.credential_revision,
-                    account.local_epoch,
-                )
-            || held.owner.as_ref() != Some(&ctx.permit)
+    let source_binding = (
+        account.uid,
+        account.generation,
+        account.credential_revision,
+        account.local_epoch,
+    );
+    let memory_binding = llm::memory_binding::snapshot(
+        &ctx.store,
+        llm::memory::Scope::Bilibili(account.room_id),
+        source_binding,
+    )
+    .ok();
+    let (source_changed, memory_changed) = {
+        let held = room.lock().unwrap_or_else(|error| error.into_inner());
+        (
+            held.id != account.room_id
+                || held.binding != source_binding
+                || held.owner.as_ref() != Some(&ctx.permit),
+            held.memory_binding.as_ref() != memory_binding.as_ref(),
+        )
     };
+    if memory_binding.is_none() {
+        room.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace_memory_binding(None, &ctx.memory, now());
+        return false;
+    }
     let revision = ctx
         .store
         .revision(llm::memory::bilibili::RECORD)
         .ok()
         .flatten();
-    if !changed
+    if !source_changed
+        && !memory_changed
         && room
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .restored_revision
             == revision
     {
-        return true;
+        return guard()
+            && memory_binding
+                .as_ref()
+                .is_some_and(|binding| binding.is_current(&ctx.store, source_binding));
     }
     let restored = match llm::memory::bilibili::load(&ctx.store) {
         Ok(value) => value,
@@ -39,24 +58,23 @@ pub(super) async fn prepare(
     };
     let at = now();
     let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
-    if !(guard)() {
+    if !(guard)()
+        || !memory_binding
+            .as_ref()
+            .is_some_and(|binding| binding.is_current(&ctx.store, source_binding))
+    {
         return false;
     }
-    if changed {
+    if source_changed {
         held.abort();
         *held = Room {
             id: account.room_id,
-            binding: (
-                account.uid,
-                account.generation,
-                account.credential_revision,
-                account.local_epoch,
-            ),
+            binding: source_binding,
             owner: Some(ctx.permit.clone()),
             ..Room::default()
         };
-        llm::memory::lock(&ctx.memory).rotate_bilibili();
     }
+    held.replace_memory_binding(memory_binding, &ctx.memory, at);
     held.restored_revision = revision;
     if let Some(record) = restored.filter(|record| record.control.room_id == account.room_id) {
         let control = record.control;
@@ -84,9 +102,20 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
         return;
     };
-    if event.room_id != account.room_id || !prepare(room, &ctx, &account, &guard).await {
+    if !policy.learning_enabled()
+        || event.room_id != account.room_id
+        || !prepare(room, &ctx, &account, &guard).await
+    {
         return;
     }
+    let Some(memory_binding) = room
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .memory_binding
+        .clone()
+    else {
+        return;
+    };
     if let Some(emote) = &event.emoticon {
         event.text = crate::notify::stickers::bilibili::history(
             &ctx.store,
@@ -95,13 +124,128 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             &emote.name,
         );
     }
-    let id = event.message_id.clone().unwrap_or_else(|| {
-        let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
-        held.input_seq = held.input_seq.wrapping_add(1);
-        format!("local:{}", held.input_seq)
-    });
+    let Some(id) = event.message_id.clone().or_else(|| {
+        room.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .local_message_id()
+    }) else {
+        return;
+    };
     let key = group(event.room_id);
     let author = event.uid.map(|uid| uid.to_string());
+    if !event.automation && !event.ambiguous_self {
+        if let Some(actor) = author.as_ref() {
+            let saved = ctx.clone();
+            let expected = account.clone();
+            let live = Arc::clone(alive);
+            let revision = ctx.store.revision(policy::RECORD).ok().flatten();
+            let publication_current: Guard = Arc::new(move || {
+                live.load(Ordering::Acquire)
+                    && saved.permit.publication_current()
+                    && expected.is_current_in(&saved.store, &saved.cfg)
+                    && saved.store.revision(policy::RECORD).ok().flatten() == revision
+            });
+            if let Some(receipt) = llm::behavior::correct_receipt(llm::behavior::CorrectionInput {
+                store: Arc::clone(&ctx.store),
+                scope: llm::memory::Scope::Bilibili(event.room_id),
+                actor: actor.clone(),
+                broadcaster: account.broadcaster_uid,
+                message_id: id.clone(),
+                text: event.text.clone(),
+                current: Arc::clone(&guard),
+                publication_current,
+            })
+            .await
+            {
+                if policy.chat_enabled() {
+                    let store = Arc::clone(&ctx.store);
+                    let scope = llm::memory::Scope::Bilibili(event.room_id);
+                    if let Some(snapshot) =
+                        tokio::task::spawn_blocking(move || llm::behavior::snapshot(&store, scope))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    {
+                        if snapshot.allows(receipt.text()) {
+                            let rules = snapshot.guard(Arc::clone(&ctx.store));
+                            let original = Arc::clone(&guard);
+                            let current: Guard = Arc::new(move || original() && rules());
+                            let _ = transport::send_ai(
+                                account,
+                                receipt.text(),
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_secs(JOB_SECS),
+                                current,
+                                transport::AiOptions {
+                                    native: None,
+                                    accepted: None,
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let observed_name = author
+        .as_ref()
+        .filter(|identity| !event.name.contains(identity.as_str()))
+        .and_then(|_| {
+            llm::memory::ObservedName::new(
+                &event.name,
+                llm::memory::names::NameSource::Bilibili,
+                event.at,
+            )
+        });
+    if !event.automation && !event.ambiguous_self && policy.members {
+        if let Some((identity, observed)) = author.clone().zip(observed_name.clone()) {
+            let store = Arc::clone(&ctx.store);
+            let writer = ctx.cfg.cluster.node_id.clone();
+            let room_id = event.room_id;
+            let source = (
+                account.uid,
+                account.generation,
+                account.credential_revision,
+                account.local_epoch,
+            );
+            let binding = llm::memory_binding::snapshot(
+                &store,
+                llm::memory::Scope::Bilibili(room_id),
+                source,
+            );
+            let Ok(binding) = binding else {
+                return;
+            };
+            let current_store = Arc::clone(&store);
+            let original = Arc::clone(&guard);
+            let domain = binding.domain.clone();
+            let current: Guard =
+                Arc::new(move || original() && binding.is_current(&current_store, source));
+            if !matches!(
+                tokio::task::spawn_blocking(move || match domain {
+                    llm::learning::Domain::QqGroup { local_id, .. } =>
+                        llm::memory::observe_member_from(
+                            &store,
+                            local_id,
+                            llm::memory::Scope::Bilibili(room_id),
+                            &identity,
+                            observed,
+                            current
+                        ),
+                    llm::learning::Domain::BiliRoom { .. } =>
+                        llm::memory::bilibili::observe_member(
+                            &store, room_id, &identity, observed, &writer, current
+                        ),
+                })
+                .await,
+                Ok(Ok(_))
+            ) {
+                tracing::debug!("直播间成员称呼保存未完成");
+            }
+        }
+    }
     let replied = replies_to_bot(&event, &account, &llm::memory::lock(&ctx.memory));
     let signal = if replied {
         Signal::ReplyToBot
@@ -117,9 +261,12 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
     } else {
         Signal::Skip
     };
-    {
+    let should_chat = {
         let mut held = room.lock().unwrap_or_else(|p| p.into_inner());
-        if !(guard)() {
+        if !(guard)()
+            || held.memory_binding.as_ref() != Some(&memory_binding)
+            || !memory_binding.is_current(&ctx.store, memory_binding.source_binding)
+        {
             return;
         }
         held.last_input = now();
@@ -135,6 +282,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             crate::notify::format::emoji_only(&event.text),
             &id,
         )
+        .with_name(observed_name)
         .quoting(event.reply_message_id.as_ref().map(|_| llm::room::Quoted {
             text: String::new(),
             ours: replied,
@@ -142,15 +290,69 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
         let entry = held
             .book
             .entry_from(&key, event.at, line, signal, author.as_deref());
-        if entry != participation::Entry::Proceed
-            || event.command
-            || event.ambiguous_self
-            || !policy.enabled
-        {
+        entry == participation::Entry::Proceed
+            && !event.command
+            && !event.ambiguous_self
+            && policy.chat_enabled()
+    };
+    let scope = llm::memory::Scope::Bilibili(event.room_id);
+    let source_binding = (
+        account.uid,
+        account.generation,
+        account.credential_revision,
+        account.local_epoch,
+    );
+    if let (Ok(binding), Ok(origin)) = (
+        llm::memory_binding::snapshot(&ctx.store, scope, source_binding),
+        llm::memory_binding::origin_for_scope(&ctx.store, scope),
+    ) {
+        if binding != memory_binding {
             return;
         }
+        let source = Arc::downgrade(room);
+        let group = key.clone();
+        let current = Arc::clone(&guard);
+        let expected_binding = binding.clone();
+        let reader: llm::learner::related::Reader = Arc::new(move |ids| {
+            if !current() {
+                return Vec::new();
+            }
+            source
+                .upgrade()
+                .map(|source| {
+                    let held = source.lock().unwrap_or_else(|error| error.into_inner());
+                    if held.memory_binding.as_ref() != Some(&expected_binding) {
+                        return Vec::new();
+                    }
+                    held.book.learning_lines(&group, ids)
+                })
+                .unwrap_or_default()
+        });
+        llm::learner::related::register(
+            &ctx.memory,
+            llm::learner::related::Registration {
+                binding,
+                origin,
+                message_id: id.clone(),
+                at: event.at,
+                topics: llm::learner::related::topics(&event.text),
+            },
+            reader,
+        );
     }
-    turn::admit(room, Candidate { event, id }, alive).await;
+    if !should_chat {
+        return;
+    }
+    turn::admit(
+        room,
+        Candidate {
+            event,
+            id,
+            memory_binding,
+        },
+        alive,
+    )
+    .await;
 }
 
 impl Room {
@@ -228,6 +430,138 @@ impl Room {
 mod tests {
     use super::*;
     use crate::notify::test_support::TestStore;
+
+    #[tokio::test]
+    async fn changing_memory_links_retires_old_windows_and_local_ids() {
+        use crate::notify::{config::NotifyConfig, groups};
+
+        crate::install_crypto_provider();
+        let temporary = TestStore::new("bili-link-window");
+        let mut config = crate::test_support::config("bili-link-window", 1);
+        config.cluster.enabled = false;
+        config.bililive.room = 42;
+        config.bililive.credentials = crate::config::Credentials {
+            sessdata: "session".into(),
+            bili_jct: "csrf".into(),
+            dede_user_id: "222".into(),
+            ..Default::default()
+        };
+        temporary
+            .1
+            .write("config.json", serde_json::to_value(&config).unwrap())
+            .unwrap();
+        let mut notify = NotifyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        notify.llm.enabled = true;
+        notify.qq.app_id = "123456789".into();
+        store::save_config(&temporary.1, &notify, None).unwrap();
+        for identity in ["group-alpha", "group-beta"] {
+            groups::discovered(&temporary.1, identity, 1, "bili-link-window").unwrap();
+        }
+        let roster = groups::load(&temporary.1).unwrap();
+        groups::save_changes(
+            &temporary.1,
+            roster.revision,
+            groups::RosterEdit {
+                enabled: &[(1, true), (2, true)],
+                assistant: &[(1, true), (2, true)],
+                rename: None,
+            },
+            "bili-link-window",
+            2,
+        )
+        .unwrap();
+        let settings = Arc::new(store::SettingsReader::new(Arc::clone(&temporary.1)));
+        let permit = authority::Permit::new(
+            Arc::clone(&temporary.1),
+            Arc::clone(&settings),
+            authority::PermitIdentity::read(&settings).unwrap(),
+            None,
+            authority::PermitEvidence {
+                profile: Default::default(),
+                recovery: Default::default(),
+                capable: true,
+                credentials_ready: true,
+                gateway: true,
+                recovery_secs: 0,
+                fallback_since: None,
+                now: now(),
+                observed_at: std::time::Instant::now(),
+            },
+        );
+        let ctx = Context {
+            permit,
+            store: Arc::clone(&temporary.1),
+            settings,
+            memory: Arc::new(Mutex::new(llm::memory::Memory::new())),
+            images: Default::default(),
+            http: llm::complete::client(),
+            cfg: Arc::new(config.clone()),
+        };
+        let account = account::snapshot_from(&temporary.1, &config)
+            .unwrap()
+            .unwrap();
+        let room = Arc::new(Mutex::new(Room::default()));
+        let current: Guard = Arc::new(|| true);
+        assert!(prepare(&room, &ctx, &account, &current).await);
+        let original_id = room.lock().unwrap().local_message_id().unwrap();
+        for local_id in [Some(1), Some(2), None] {
+            let at = now();
+            for index in 0..20 {
+                room.lock().unwrap().book.entry_from(
+                    &group(42),
+                    at,
+                    llm::room::LogLine::member(
+                        at,
+                        Some("viewer"),
+                        "旧域独有记录",
+                        false,
+                        false,
+                        format!("old-{index}"),
+                    ),
+                    Signal::Skip,
+                    Some("viewer"),
+                );
+            }
+            let old_lease =
+                llm::memory::Memory::begin(&ctx.memory, llm::memory::Scope::Bilibili(42)).unwrap();
+            let (mut policy, revision) = policy::load(&temporary.1).unwrap();
+            policy.memory_link = local_id.map(|local_id| {
+                let settings = store::load_settings(&temporary.1).unwrap();
+                let target = settings
+                    .groups
+                    .groups
+                    .iter()
+                    .find(|target| target.local_id == local_id)
+                    .unwrap();
+                policy::MemoryLink {
+                    room_id: 42,
+                    group_local_id: local_id,
+                    group_binding: llm::memory_binding::group_binding(&settings.config.0, target)
+                        .unwrap(),
+                }
+            });
+            policy::save(
+                &temporary.1,
+                revision,
+                policy,
+                account::WriterGuard::capture(&temporary.1, &config).unwrap(),
+            )
+            .unwrap();
+            assert!(prepare(&room, &ctx, &account, &current).await);
+            assert!(!old_lease.is_current());
+            let mut held = room.lock().unwrap();
+            assert!(held.book.take_consolidation(&group(42), at + 601).is_none());
+            assert!(held
+                .book
+                .transcript(&group(42), "", at, llm::room::TranscriptBudget::default())
+                .said
+                .is_empty());
+            assert_ne!(held.local_message_id().unwrap(), original_id);
+        }
+    }
 
     #[test]
     fn unknown_late_echo_does_not_charge_new_reply_and_registered_fragments_charge_once() {

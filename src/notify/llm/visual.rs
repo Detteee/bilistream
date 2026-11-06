@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::{complete, image_state, prompt, Image, Picture, ReplyPlan};
+use super::{characters, complete, image_state, prompt, Image, Picture, ReplyPlan};
 use crate::notify::qq::gateway::Attachment;
 use crate::notify::stickers::understand::{self, CaptureInput, ImageFacts, ImageSource, SourceKind};
 use crate::storage::Store;
@@ -70,6 +70,8 @@ pub(crate) struct Prepared {
     description: Option<String>,
     pub(crate) source: Option<String>,
     pub(crate) meaning: Option<String>,
+    pub(crate) characters: Option<String>,
+    pub(crate) characters_current: Option<super::live::Guard>,
 }
 
 impl Prepared {
@@ -109,22 +111,29 @@ pub(crate) async fn prepare(
     url: Option<&str>,
     deadline: Instant,
 ) -> Prepared {
-    prepare_for(http, plan, url, deadline, None).await
+    prepare_for(http, plan, url, deadline, None, None, Arc::new(|| true)).await
 }
 
-pub(crate) async fn prepare_group(
+pub(crate) async fn prepare_context(
     http: &reqwest::Client,
     plan: &ReplyPlan,
-    group: &Group,
-    store: &Arc<Store>,
+    url: Option<&str>,
+    group: Option<&Group>,
+    context: (&Arc<Store>, super::memory::Scope, &str),
     deadline: Instant,
+    current: super::live::Guard,
 ) -> Prepared {
+    let url = group
+        .map(|group| group.source.attachment.url.as_str())
+        .or(url);
     prepare_for(
         http,
         plan,
-        Some(&group.source.attachment.url),
+        url,
         deadline,
-        Some((group, store)),
+        group.map(|group| (group, context.0)),
+        Some(context),
+        current,
     )
     .await
 }
@@ -135,7 +144,12 @@ async fn prepare_for(
     url: Option<&str>,
     deadline: Instant,
     group: Option<(&Group, &Arc<Store>)>,
+    character_context: Option<(&Arc<Store>, super::memory::Scope, &str)>,
+    current: super::live::Guard,
 ) -> Prepared {
+    if !current() {
+        return Prepared::default();
+    }
     let Some((primary, url)) = plan.reply.first().zip(url) else {
         return Prepared::default();
     };
@@ -150,29 +164,125 @@ async fn prepare_for(
     if until <= Instant::now() {
         return Prepared::default();
     }
-    let hash = group.is_some() && plan.vision.is_some();
+    let hash = (group.is_some() && plan.vision.is_some()) || character_context.is_some();
     let Ok(Some(loaded)) = timeout_at(until, complete::fetch_image_bytes(http, url, hash)).await
     else {
         return Prepared::default();
     };
+    if !current() {
+        return Prepared::default();
+    }
     let picture = Some(loaded.image.picture);
+    let character_plan = match (character_context, loaded.sha256.as_deref()) {
+        (Some((store, scope, question)), Some(hash)) => {
+            let saved = Arc::clone(store);
+            let question = question.to_owned();
+            let hash = hash.to_owned();
+            timeout_at(
+                until,
+                tokio::task::spawn_blocking(move || {
+                    characters::plan(&saved, scope, &question, &hash)
+                }),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|plan| plan.relevant(character_context.map_or("", |(_, _, question)| question)))
+        }
+        _ => None,
+    };
+    let mut character_meaning = character_plan.as_ref().and_then(|plan| plan.exact.clone());
+    let character_guard = character_plan
+        .as_ref()
+        .zip(character_context)
+        .zip(loaded.sha256.as_ref())
+        .map(|((plan, (store, scope, question)), hash)| {
+            characters::guard(
+                Arc::clone(store),
+                scope,
+                question.into(),
+                hash.clone(),
+                plan.version.clone(),
+            )
+        });
+    let current: super::live::Guard = match character_guard.clone() {
+        Some(characters) => Arc::new(move || current() && characters()),
+        None => current,
+    };
+    let revoked = || Prepared {
+        characters_current: Some(Arc::clone(&current)),
+        ..Prepared::default()
+    };
+    if !current() {
+        return revoked();
+    }
+    let mut main_image = loaded.image.clone();
+    let mut comparison = None;
+    if let (Some(plan), Some((store, _, _))) = (&character_plan, character_context) {
+        if plan.exact.is_none() {
+            let slots = match loaded.image.picture {
+                Picture::Animation(info) => usize::from(info.sample_count),
+                Picture::Still => 1,
+                _ => 4,
+            };
+            let pixels = characters::prepare_references(
+                http,
+                store,
+                plan,
+                loaded.image.clone(),
+                slots,
+                until,
+            )
+            .await;
+            main_image = pixels.image.clone();
+            if primary.model.vision {
+                character_meaning = Some(format!("{}\n{}", plan.render(), pixels.layout));
+            }
+            comparison = Some(pixels);
+        }
+    }
+    if !current() {
+        return revoked();
+    }
     let Some((group, store)) = group else {
         // Neutral E calls only need prepared pixels; do not retain an upload's
         // original bytes throughout the model request.
         drop(loaded.original);
         if primary.model.vision {
             return Prepared {
-                image: Some(loaded.image),
+                image: Some(main_image),
                 picture,
+                characters: character_meaning,
+                characters_current: character_guard,
                 ..Prepared::default()
             };
         }
         let Some(route) = plan.vision.as_ref() else {
             return Prepared::default();
         };
+        if let (Some(character_plan), Some(comparison)) = (&character_plan, comparison) {
+            let result = timeout_at(
+                until,
+                describe_characters(http, route, character_plan, comparison),
+            )
+            .await;
+            return match result {
+                Ok(Ok((facts, observations))) if current() => Prepared {
+                    description: Some(facts.render()),
+                    picture,
+                    characters: Some(observations.render()),
+                    characters_current: character_guard,
+                    ..Prepared::default()
+                },
+                _ => Prepared {
+                    characters_current: character_guard,
+                    ..Prepared::default()
+                },
+            };
+        }
         let description =
             match timeout_at(until, complete::describe_image(http, route, loaded.image)).await {
-                Ok(Ok(text)) => {
+                Ok(Ok(text)) if current() => {
                     Some(prompt::clean_image_description(&text)).filter(|s| !s.is_empty())
                 }
                 _ => None,
@@ -180,15 +290,19 @@ async fn prepare_for(
         return Prepared {
             description,
             picture,
+            characters: character_meaning,
+            characters_current: character_guard,
             ..Prepared::default()
         };
     };
 
     if plan.vision.is_none() {
         return Prepared {
-            image: Some(loaded.image),
+            image: Some(main_image),
             picture,
             source: Some(group.source.reference()),
+            characters: character_meaning,
+            characters_current: character_guard,
             ..Prepared::default()
         };
     }
@@ -200,17 +314,63 @@ async fn prepare_for(
     // collection needs original bytes after preparation.
     let original = group.collect.then_some(loaded.original);
     let mut facts = image_state::lock(&group.state).get(&hash);
+    let character_key = character_plan
+        .as_ref()
+        .zip(plan.vision.as_ref())
+        .map(|(plan, route)| {
+            plan.cache_key(
+                &hash,
+                &format!("{}:{}", route.provider.id, route.model.id),
+                loaded.image.picture,
+                comparison
+                    .as_ref()
+                    .map_or(&[], |pixels| pixels.references.as_slice()),
+            )
+        });
+    let mut observations = character_key
+        .as_deref()
+        .and_then(|key| image_state::lock(&group.state).characters(key));
+    let needs_characters = character_plan
+        .as_ref()
+        .is_some_and(|plan| plan.exact.is_none())
+        && observations.is_none();
     let can_recognize = !primary.model.vision || group.collect;
-    if facts.is_none() && can_recognize && Instant::now() < until {
+    if (facts.is_none() || needs_characters) && can_recognize && Instant::now() < until {
         if let Some(route) = plan.vision.as_ref().filter(|route| route.wire().is_some()) {
+            if !current() {
+                return revoked();
+            }
             let extra = primary.model.vision.then_some(group.extra_limit);
-            if let Some(lease) = image_state::Recognition::begin(&group.state, &hash, extra) {
-                if let Ok(Ok(parsed)) = timeout_at(
-                    until,
-                    describe_facts(http, route, loaded.image.clone()),
-                )
-                .await
+            let lease = if needs_characters {
+                image_state::Recognition::begin_context(&group.state, &hash, extra)
+            } else {
+                image_state::Recognition::begin(&group.state, &hash, extra)
+            };
+            if let Some(lease) = lease {
+                if let (Some(character_plan), Some(comparison)) = (&character_plan, comparison) {
+                    if let Ok(Ok((parsed, identified))) = timeout_at(
+                        until,
+                        describe_characters(http, route, character_plan, comparison),
+                    )
+                    .await
+                    {
+                        if !current() {
+                            return revoked();
+                        }
+                        lease.finish(parsed.clone());
+                        facts = Some(parsed);
+                        if let Some(key) = &character_key {
+                            image_state::lock(&group.state)
+                                .remember_characters(key.clone(), identified.clone());
+                        }
+                        observations = Some(identified);
+                    }
+                } else if let Ok(Ok(parsed)) =
+                    timeout_at(until, describe_facts(http, route, loaded.image.clone())).await
                 {
+                    if !current() {
+                        return revoked();
+                    }
                     lease.finish(parsed.clone());
                     facts = Some(parsed);
                 }
@@ -221,10 +381,15 @@ async fn prepare_for(
             }
         }
     }
+    if let Some(observations) = observations {
+        character_meaning = Some(observations.render());
+    }
     let mut prepared = Prepared {
-        image: primary.model.vision.then_some(loaded.image),
+        image: primary.model.vision.then_some(main_image),
         picture,
         description: facts.as_ref().map(ImageFacts::render),
+        characters: character_meaning,
+        characters_current: character_guard,
         ..Prepared::default()
     };
     if prepared.seen() {
@@ -257,7 +422,7 @@ async fn prepare_for(
                     &original,
                     &hash,
                     crate::storage::now(),
-                    || active.load(Ordering::Acquire) && Instant::now() < until,
+                    || active.load(Ordering::Acquire) && Instant::now() < until && current(),
                 );
             }
             meaning
@@ -268,6 +433,35 @@ async fn prepare_for(
         drop(guard);
     }
     prepared
+}
+
+async fn describe_characters(
+    http: &reqwest::Client,
+    route: &complete::Route,
+    plan: &characters::Plan,
+    pixels: characters::Visual,
+) -> Result<(ImageFacts, characters::Observations), complete::Fail> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Combined {
+        facts: ImageFacts,
+        characters: characters::Observations,
+    }
+    let instruction = format!(
+        "只返回JSON对象，顶层字段facts与characters。facts仅描述第1输入区，字段visible_text、visual、suggested_usage、perspective，与下述中性规则一致。characters是至多4项数组，每项字段character_id（候选ID或null）、region（输入区中的人物区域／采样）、basis（reference_comparison/model_prior_candidate/unknown）、evidence（可见支持或反对线索）。未看过对应参考只能model_prior_candidate；模糊/其他人物可unknown并令character_id=null；多人逐区域区分。不要把参考图区当成当前人物。{}\n{}\n中性事实规则：{}",
+        pixels.layout,
+        plan.render(),
+        FACT_INSTRUCTION
+    );
+    let raw = complete::describe_with(http, route, pixels.image, &instruction).await?;
+    if raw.len() > 8192 {
+        return Err(complete::Fail::Body);
+    }
+    let combined: Combined = serde_json::from_str(&raw).map_err(|_| complete::Fail::Body)?;
+    if !combined.facts.valid() || !combined.characters.validate(plan, &pixels.references) {
+        return Err(complete::Fail::Body);
+    }
+    Ok((combined.facts, combined.characters))
 }
 
 /// A canceled/expired turn cannot begin intake publication after acquiring the

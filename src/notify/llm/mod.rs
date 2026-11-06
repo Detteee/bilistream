@@ -16,26 +16,34 @@
 //! [`crate::notify::config::llm_base_url_allowed`]: one guard for the panel and
 //! the wire alike.
 
+pub(crate) mod behavior;
 pub mod brief;
+pub(crate) mod characters;
 pub(crate) mod comment;
 pub(crate) mod complete;
 pub(crate) mod context;
 pub(crate) mod generation;
 pub(crate) mod decide;
+pub(crate) mod expression;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
+pub(crate) mod learner;
+pub(crate) mod learning;
 pub(crate) mod live;
 pub(crate) mod meme;
 pub(crate) mod memory;
+pub(crate) mod memory_binding;
 pub(crate) mod models;
 pub(crate) mod packs;
 pub(crate) mod persona_presets;
 pub(crate) mod picture;
 pub(crate) mod prompt;
 pub(crate) mod room;
+pub(crate) mod runtime;
 pub(crate) mod search;
 pub(crate) mod streams;
 pub(crate) mod tools;
+pub(crate) mod usage;
 pub(crate) mod video;
 pub(crate) mod visual;
 
@@ -591,6 +599,7 @@ pub(crate) struct Job {
     /// all was already decided.
     pub(crate) trigger: Trigger,
     pub(crate) purpose: decide::Purpose,
+    pub(crate) usage_context: Option<crate::ai_usage::UsageContext>,
     /// `author.member_openid` of the person being answered, if the frame named
     /// one. Hashed once and never logged: it is the input to a member profile,
     /// not a field the record may carry.
@@ -696,7 +705,13 @@ const STICKER_CAPTION: &str = "看这个";
 
 /// 发一条带表情的被动回复；标记找不到图或 QQ 拒收都返回 `None`，让调用方
 /// 退回纯文本。
-async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send::Outcome> {
+async fn send_sticker(
+    job: &Job,
+    sender: &group_send::Sender,
+    caption: &str,
+    name: &str,
+    behavior: &behavior::Snapshot,
+) -> Option<group_send::Outcome> {
     if !job.stickers.keys.iter().any(|offered| offered == name) {
         return None;
     }
@@ -710,6 +725,14 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
     } else {
         caption
     };
+    let rendered = group_send::passive_text(caption, format::MAX_CHARS)?;
+    if !behavior.allows(&format::delink(caption))
+        || !behavior.allows(&rendered)
+        || !job.is_current()
+        || !sender.is_current()
+    {
+        return None;
+    }
     let catalog = job.stickers.clone();
     let store = Arc::clone(&job.store);
     let key = name.to_string();
@@ -717,7 +740,7 @@ async fn send_sticker(job: &Job, caption: &str, name: &str) -> Option<group_send
         .await
         .ok()??;
     let outcome = group_send::reply_sticker(
-        &job.sender,
+        sender,
         &job.openid,
         &ticket.msg_id,
         ticket.seq,
@@ -753,7 +776,19 @@ fn replay(history: Vec<(String, String)>, scope: memory::Scope) -> Vec<(String, 
 /// attachment, an unreadable memory record, or a missing snapshot each cost
 /// their own contribution and nothing else. Only the relay call itself is
 /// allowed to end the attempt without a send.
-pub(crate) async fn run(job: Job) -> Option<String> {
+pub(crate) async fn run(mut job: Job) -> Option<String> {
+    let store = Arc::clone(&job.store);
+    let scope = job.lease.scope();
+    let behavior = tokio::task::spawn_blocking(move || behavior::snapshot(&store, scope))
+        .await
+        .ok()?
+        .ok()?;
+    let context_guard = behavior.guard(Arc::clone(&job.store));
+    let identity = characters::identity_guard(Arc::clone(&job.store));
+    let previous = job.sender.clone();
+    job.sender = job.sender.with_current(Arc::new(move || {
+        previous.is_current() && context_guard() && identity()
+    }));
     let job = Arc::new(job);
     // The lease is the proof this reply owns the slot, so it is also where the
     // scope comes from: holding it keeps the slot, dropping it frees the slot.
@@ -773,21 +808,39 @@ pub(crate) async fn run(job: Job) -> Option<String> {
     if !job.is_current() {
         return None;
     }
-    let (text, picture_seen) = match generated {
-        Ok(generated) => (generated.text, generated.picture_seen),
-        Err(fail) => {
+    let (text, picture_seen, context_guard) = match generated {
+        Ok(generated) => {
+            let context = generated.context_guard;
+            let evidence = generated.live_guard;
+            let guard: live::Guard =
+                Arc::new(move || context() && evidence.as_ref().is_none_or(|guard| guard()));
+            (generated.text, generated.picture_seen, guard)
+        }
+        Err(generation::Error::Revoked) => return None,
+        Err(generation::Error::Model { fail, current }) => {
             log_generation_failure(scope, job.trigger, fail, generation_started.elapsed());
-            let (outcome, delivered) = send(&job, FAILED_LINE.to_string()).await;
+            let previous = job.sender.clone();
+            let sender = job
+                .sender
+                .clone()
+                .with_current(Arc::new(move || previous.is_current() && current()));
+            let (outcome, delivered) =
+                send(&job, &sender, FAILED_LINE.to_string(), &behavior).await;
             log_outcome(&job, &outcome);
             return outcome.sent.then_some(delivered);
         }
     };
+    let previous = job.sender.clone();
+    let sender = job
+        .sender
+        .clone()
+        .with_current(Arc::new(move || previous.is_current() && context_guard()));
     // 表情包标记只按名字查本地清单，查不到就当没写过：正文照发。
     let (mut text, sticker) = split_sticker(&text);
     let mut sticker_sent: Option<String> = None;
     let (outcome, text) = match sticker.as_deref() {
         Some(name) if matches!(scope, memory::Scope::Group(_)) => {
-            match send_sticker(&job, &text, name).await {
+            match send_sticker(&job, &sender, &text, name, &behavior).await {
                 Some(outcome) => {
                     sticker_sent = Some(name.to_string());
                     (outcome, text)
@@ -798,7 +851,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
                     if text.trim().is_empty() {
                         text = STICKER_FALLBACK.to_string();
                     }
-                    send(&job, text).await
+                    send(&job, &sender, text, &behavior).await
                 }
             }
         }
@@ -812,7 +865,7 @@ pub(crate) async fn run(job: Job) -> Option<String> {
                     EMPTY_FALLBACK.to_string()
                 };
             }
-            send(&job, text).await
+            send(&job, &sender, text, &behavior).await
         }
     };
     if !job.is_current() {
@@ -920,7 +973,12 @@ fn log_outcome(job: &Job, outcome: &group_send::Outcome) {
 /// channel is derived from the scope rather than passed in beside it.
 /// Returns only the delivered prefix when a later chunk fails or the passive
 /// window is spent. One logical reply still records social pressure once.
-async fn send(job: &Job, text: String) -> (group_send::Outcome, String) {
+async fn send(
+    job: &Job,
+    sender: &group_send::Sender,
+    text: String,
+    behavior: &behavior::Snapshot,
+) -> (group_send::Outcome, String) {
     if text.trim().is_empty() {
         // A blank passive message is refused by QQ: refuse it here instead, so
         // the log says why nothing reached the group.
@@ -931,16 +989,27 @@ async fn send(job: &Job, text: String) -> (group_send::Outcome, String) {
     // carries far less than a model can write, and truncating it loses the
     // point of the answer. `reply_for` stops at the window's budget.
     let parts = format::chunk(&text, format::CHUNK_CHARS);
+    let rendered = parts
+        .iter()
+        .filter_map(|part| group_send::passive_text(part, format::CHUNK_CHARS))
+        .collect::<String>();
+    if !behavior.allows(&format::delink(&text))
+        || !behavior.allows(&rendered)
+        || !job.is_current()
+        || !sender.is_current()
+    {
+        return (group_send::Outcome::refused(None, 0), String::new());
+    }
     let mut outcome = group_send::Outcome::refused(None, 0);
     let mut delivered = 0;
     for (index, part) in parts.iter().enumerate() {
-        if !job.is_current() {
+        if !job.is_current() || !sender.is_current() {
             return (group_send::Outcome::refused(None, 0), String::new());
         }
         let Some(reply) = reply_for(job, index) else {
             break;
         };
-        let step = send_one(job, &reply, part).await;
+        let step = send_one(job, sender, &reply, part).await;
         if !step.sent {
             job.observe(&step);
             return if outcome.sent {
@@ -983,16 +1052,21 @@ fn reply_for(job: &Job, index: usize) -> Option<outbound::Reply> {
         .map(outbound::Reply::Passive)
 }
 
-async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send::Outcome {
+async fn send_one(
+    job: &Job,
+    sender: &group_send::Sender,
+    reply: &outbound::Reply,
+    text: &str,
+) -> group_send::Outcome {
     const LIMIT: usize = format::CHUNK_CHARS;
     match (job.scope, reply) {
         (memory::Scope::Bilibili(_), _) => group_send::Outcome::refused(None, 0),
         (_, outbound::Reply::Active) => {
-            group_send::reply_active(&job.sender, &job.openid, LIMIT, text).await
+            group_send::reply_active(sender, &job.openid, LIMIT, text).await
         }
         (memory::Scope::Direct, outbound::Reply::Passive(ticket)) => group_send::Outcome::bare(
             group_send::reply_c2c_passive(
-                &job.sender,
+                sender,
                 &job.openid,
                 &ticket.msg_id,
                 ticket.seq,
@@ -1004,7 +1078,7 @@ async fn send_one(job: &Job, reply: &outbound::Reply, text: &str) -> group_send:
         ),
         (memory::Scope::Group(_), outbound::Reply::Passive(ticket)) => {
             group_send::reply_passive_tracked(
-                &job.sender,
+                sender,
                 &job.openid,
                 &ticket.msg_id,
                 ticket.seq,
@@ -1023,6 +1097,16 @@ impl Job {
     pub(crate) fn is_current(&self) -> bool {
         if !self.lease.is_current() || !self.sender.is_current() {
             return false;
+        }
+        if let memory::Scope::Group(local_id) = self.scope {
+            return self.settings.load().is_ok_and(|settings| {
+                settings.config.0.enabled
+                    && settings.config.0.llm.chat_enabled(local_id)
+                    && settings
+                        .groups
+                        .assistant_target(&self.openid)
+                        .is_some_and(|(current_id, _)| current_id == local_id)
+            });
         }
         if self.scope != memory::Scope::Direct {
             return true;
@@ -1059,30 +1143,64 @@ impl Job {
 /// The query is the message plus the tail of the room transcript: 「那你还记得
 /// 上次说的吗」 carries no keyword on its own, but the lines right before it do.
 /// A broken sealed record costs the episodes, not the reply.
-fn recall(job: &generation::Request<'_>, asked: &context::Asked) -> Vec<String> {
+fn recall_bound(
+    job: &generation::Request<'_>,
+    asked: &context::Asked,
+    binding: Option<&memory_binding::MemoryBinding>,
+) -> Vec<String> {
     if !job.episodic {
         return Vec::new();
     }
-    if let memory::Scope::Bilibili(room) = job.lease.scope() {
-        return memory::bilibili::recall(job.store, room, &asked.focus(), &asked.window, job.now, job.memory_cfg);
-    }
-    match memory::load_episodes(job.store) {
-        // The scope goes in, not a pre-filtered slice: making the boundary a
-        // parameter of `recall` is what stops a future caller from injecting
-        // another group's history by forgetting to filter.
-        Ok(episodes) => memory::Memory::recall_with(
-            &episodes,
-            job.lease.scope(),
+    let scope = binding
+        .map(|binding| match binding.domain {
+            learning::Domain::QqGroup { local_id, .. } => memory::Scope::Group(local_id),
+            learning::Domain::BiliRoom { room_id } => memory::Scope::Bilibili(room_id),
+        })
+        .unwrap_or_else(|| job.lease.scope());
+    let mut recalled = match scope {
+        memory::Scope::Bilibili(room) => memory::bilibili::recall(
+            job.store,
+            room,
             &asked.focus(),
             &asked.window,
             job.now,
             job.memory_cfg,
         ),
-        Err(_) => {
-            tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
-            Vec::new()
+        _ => match memory::load_episodes(job.store) {
+            // The scope goes in, not a pre-filtered slice: making the boundary a
+            // parameter of `recall` is what stops a future caller from injecting
+            // another group's history by forgetting to filter.
+            Ok(episodes) => memory::Memory::recall_with(
+                &episodes,
+                scope,
+                &asked.focus(),
+                &asked.window,
+                job.now,
+                job.memory_cfg,
+            ),
+            Err(_) => {
+                tracing::debug!("LLM 助手：情景记忆读取失败，本轮不带记忆");
+                Vec::new()
+            }
+        },
+    };
+    if let Some(binding) = binding {
+        let learned = memory::learning::recall(
+            job.store,
+            &binding.domain,
+            &asked.focus(),
+            &asked.window,
+            job.now,
+            job.memory_cfg,
+        );
+        for text in learned {
+            if !recalled.contains(&text) {
+                recalled.insert(0, text);
+            }
         }
     }
+    recalled.truncate(4);
+    recalled
 }
 
 /// P: the operator's card, or the shipped one when they have not written one.

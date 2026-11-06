@@ -118,6 +118,7 @@ pub(crate) struct TurnTools {
     pub meme: Option<MemeHandle>,
     pub streams: Option<streams::Streams>,
     pub live: Option<live::Turn>,
+    pub runtime: Option<super::runtime::Runtime>,
     pub max_steps: u8,
     pub web_uses: u8,
     pub kb_uses: u8,
@@ -176,6 +177,10 @@ impl TurnTools {
         if live.is_some() {
             schemas.push(live::schema());
         }
+        let runtime = super::runtime::Runtime::from_store(store);
+        if runtime.is_some() {
+            schemas.push(super::runtime::schema());
+        }
         if schemas.is_empty() {
             return None;
         }
@@ -186,6 +191,7 @@ impl TurnTools {
             meme,
             streams,
             live,
+            runtime,
             max_steps: MAX_TOOL_STEPS,
             web_uses,
             kb_uses,
@@ -203,6 +209,7 @@ impl TurnTools {
             meme: None,
             streams: None,
             live: None,
+            runtime: None,
             max_steps: MAX_TOOL_STEPS,
             web_uses: uses,
             kb_uses: 0,
@@ -218,7 +225,7 @@ impl TurnTools {
         kb_spent: u8,
         meme_spent: u8,
         stream_spent: u8,
-        live_spent: bool,
+        observations_spent: (bool, bool),
     ) -> bool {
         if spent >= self.max_steps {
             return false;
@@ -227,7 +234,12 @@ impl TurnTools {
         let kb_left = self.kb.is_some() && kb_spent < self.kb_uses;
         let meme_left = self.meme.is_some() && meme_spent < self.meme_uses;
         let stream_left = self.streams.is_some() && stream_spent < streams::MAX_USES;
-        web_left || kb_left || meme_left || stream_left || (self.live.is_some() && !live_spent)
+        web_left
+            || kb_left
+            || meme_left
+            || stream_left
+            || (self.live.is_some() && !observations_spent.0)
+            || (self.runtime.is_some() && !observations_spent.1)
     }
 }
 

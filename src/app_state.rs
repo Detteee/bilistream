@@ -195,6 +195,17 @@ impl AppState {
         cache.clone()
     }
 
+    pub(crate) fn cached_runtime_media(&self) -> Option<(bool, Option<f32>, Option<f32>)> {
+        let cache = recover_lock(self.inner.status.read(), "webui status cache");
+        cache.as_ref().map(|status| {
+            (
+                status.bilibili.ffmpeg_running,
+                status.bilibili.stream_bitrate_kbps,
+                status.bilibili.stream_speed,
+            )
+        })
+    }
+
     pub fn request_status_refresh(&self) {
         self.inner.status_refresh.notify_one();
     }

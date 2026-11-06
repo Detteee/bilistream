@@ -77,6 +77,7 @@ pub(crate) enum Tool {
     Live,
     History,
     View,
+    Runtime,
     Unknown,
 }
 
@@ -90,6 +91,7 @@ impl Tool {
             "live_status" => Self::Live,
             "stream_history" => Self::History,
             "live_view" => Self::View,
+            "runtime_status" => Self::Runtime,
             _ => Self::Unknown,
         }
     }
@@ -103,6 +105,7 @@ impl Tool {
             Self::Live => "live_status",
             Self::History => "stream_history",
             Self::View => "live_view",
+            Self::Runtime => "runtime_status",
             // Call::name overrides this with the raw id for Unknown.
             Self::Unknown => "unknown",
         }
@@ -110,9 +113,13 @@ impl Tool {
 
     fn field(self) -> Option<&'static str> {
         match self {
-            Self::Search | Self::Kb | Self::Meme | Self::Live | Self::History | Self::View => {
-                Some("query")
-            }
+            Self::Search
+            | Self::Kb
+            | Self::Meme
+            | Self::Live
+            | Self::History
+            | Self::View
+            | Self::Runtime => Some("query"),
             Self::Read => Some("url"),
             Self::Unknown => None,
         }
@@ -147,7 +154,10 @@ impl Call {
             other => other.clone(),
         };
         let field = tool.field()?;
-        let arg = if matches!(tool, Tool::Live | Tool::History | Tool::View) {
+        let arg = if matches!(
+            tool,
+            Tool::Live | Tool::History | Tool::View | Tool::Runtime
+        ) {
             value[field].as_str()?
         } else {
             value[field].as_str().unwrap_or("")
@@ -196,6 +206,7 @@ impl Call {
             // A known YouTube channel ID is case-sensitive.
             Tool::History => format!("history:{}", self.arg),
             Tool::View => format!("view:{}", self.arg),
+            Tool::Runtime => format!("runtime:{}", self.arg.to_lowercase()),
             Tool::Unknown => format!("unknown:{}", self.arg),
         }
     }
@@ -442,28 +453,56 @@ impl Search {
         query: &str,
         budget: u8,
     ) -> (Result<Vec<Hit>, Error>, u8) {
+        self.run_admitted(http, query, budget, None).await
+    }
+
+    pub(crate) async fn run_admitted(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+        admission: Option<&super::complete::AttemptAdmission>,
+    ) -> (Result<Vec<Hit>, Error>, u8) {
+        let (outcome, attempts, _) = self
+            .run_admitted_measured(http, query, budget, admission)
+            .await;
+        (outcome, attempts)
+    }
+
+    pub(crate) async fn run_admitted_measured(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+        admission: Option<&super::complete::AttemptAdmission>,
+    ) -> (Result<Vec<Hit>, Error>, u8, u8) {
         let query = query.trim();
         if query.is_empty() {
-            return (Ok(Vec::new()), 0);
+            return (Ok(Vec::new()), 0, 0);
         }
         if budget == 0 || self.candidates.is_empty() {
-            return (Err(Error::Unreachable), 0);
+            return (Err(Error::Unreachable), 0, 0);
         }
         if self.mode == SearchMode::Aggregate {
             return self
-                .run_aggregate(http, query, budget, SEARCH_TIMEOUT)
+                .run_aggregate_admitted(http, query, budget, SEARCH_TIMEOUT, admission)
                 .await;
         }
         let primary = &self.candidates[0];
         let primary_cache_key = cache_key(primary, query);
         if let Some(hits) = cached(&primary_cache_key, Instant::now()) {
-            return (Ok(hits), 0);
+            return (Ok(hits), 0, 1);
         }
         let mut last_err = Error::Unreachable;
         let mut hops: u8 = 0;
         for (i, provider) in self.candidates.iter().enumerate() {
             if hops >= budget {
                 break;
+            }
+            if let Some(admit) = admission {
+                if !admit().await {
+                    break;
+                }
             }
             hops = hops.saturating_add(1);
             let cache_key = cache_key(provider, query);
@@ -475,11 +514,11 @@ impl Search {
                     }
                     // Write the successful hop's key only — never cache A as B.
                     remember(&cache_key, &hits, Instant::now());
-                    return (Ok(hits), hops);
+                    return (Ok(hits), hops, 0);
                 }
                 Err(Error::Refused) => {
                     // 4xx: stop; paid 4xx must not fall through to free engines.
-                    return (Err(Error::Refused), hops);
+                    return (Err(Error::Refused), hops, 0);
                 }
                 Err(Error::Unreachable) => {
                     if i + 1 < self.candidates.len() && hops < budget {
@@ -495,12 +534,13 @@ impl Search {
                 }
             }
         }
-        (Err(last_err), hops)
+        (Err(last_err), hops, 0)
     }
 
     /// Select slots before consulting cache: a hit never buys a third source
     /// or a second slot when the turn has only one use left. Dropping pending
     /// futures at the shared deadline cancels their requests.
+    #[cfg(test)]
     async fn run_aggregate(
         &self,
         http: &reqwest::Client,
@@ -508,18 +548,39 @@ impl Search {
         budget: u8,
         timeout: Duration,
     ) -> (Result<Vec<Hit>, Error>, u8) {
+        let (outcome, attempts, _) = self
+            .run_aggregate_admitted(http, query, budget, timeout, None)
+            .await;
+        (outcome, attempts)
+    }
+
+    async fn run_aggregate_admitted(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+        timeout: Duration,
+        admission: Option<&super::complete::AttemptAdmission>,
+    ) -> (Result<Vec<Hit>, Error>, u8, u8) {
         let deadline = tokio::time::Instant::now() + timeout;
         let slots = self.candidates.len().min(2).min(usize::from(budget));
         let providers = &self.candidates[..slots];
         let mut results = vec![Err(Error::Unreachable); slots];
         let mut started = [false; 2];
+        let mut cache_hits = 0;
         let mut pending = FuturesUnordered::new();
         for ((index, provider), started) in providers.iter().enumerate().zip(&mut started) {
             let key = cache_key(provider, query);
             if let Some(hits) = cached(&key, Instant::now()) {
+                cache_hits += 1;
                 results[index] = Ok(hits);
             } else {
                 pending.push(async move {
+                    if let Some(admit) = admission {
+                        if !admit().await {
+                            return (index, key, Err(Error::Unreachable));
+                        }
+                    }
                     *started = true;
                     (index, key, self.lookup(http, provider, query).await)
                 });
@@ -537,11 +598,11 @@ impl Search {
         drop(pending);
         let attempts = started.into_iter().filter(|started| *started).count() as u8;
         if results.iter().any(Result::is_ok) {
-            (Ok(merge_hits(providers, &results)), attempts)
+            (Ok(merge_hits(providers, &results)), attempts, cache_hits)
         } else if results.contains(&Err(Error::Refused)) {
-            (Err(Error::Refused), attempts)
+            (Err(Error::Refused), attempts, cache_hits)
         } else {
-            (Err(Error::Unreachable), attempts)
+            (Err(Error::Unreachable), attempts, cache_hits)
         }
     }
 
@@ -686,7 +747,16 @@ impl Search {
             SearchKind::Exa => parse_exa(&body),
             SearchKind::Serper => parse_serper(&body),
         };
-        Ok(hits)
+        Ok(hits
+            .into_iter()
+            .map(|mut hit| {
+                hit.sources = vec![HitSource {
+                    provider_id: provider.id.clone(),
+                    kind: provider.kind,
+                }];
+                hit
+            })
+            .collect())
     }
 }
 
@@ -2177,7 +2247,11 @@ mod aggregate_tests {
         assert_eq!((a.calls(), b.calls(), third.calls()), (2, 2, 0));
         let raw = cached(&cache_key(&a.provider, "budget"), Instant::now()).unwrap();
         assert!(
-            raw.iter().all(|h| h.sources.is_empty()),
+            raw.iter().all(|hit| hit.sources
+                == [HitSource {
+                    provider_id: a.provider.id.clone(),
+                    kind: a.provider.kind,
+                }]),
             "cache must hold provider results only"
         );
     }
@@ -2196,6 +2270,101 @@ mod aggregate_tests {
             (Ok(Vec::new()), 0)
         );
         assert_eq!(source.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn measured_cache_reads_remain_distinct_from_admitted_requests() {
+        let first = Source::start("meter-first", 200, &[], false).await;
+        let second = Source::start(
+            "meter-second",
+            200,
+            &[("結果", "https://example.test/cache-meter")],
+            false,
+        )
+        .await;
+        let search = router(&[&first, &second]);
+        let client = http();
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "metered-cache", 1, None)
+            .await;
+        assert!(result.unwrap().is_empty());
+        assert_eq!((attempts, cache_hits), (1, 0));
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "metered-cache", 2, None)
+            .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!((attempts, cache_hits), (1, 1));
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "metered-cache", 2, None)
+            .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!((attempts, cache_hits), (0, 2));
+        assert_eq!((first.calls(), second.calls()), (1, 1));
+        assert_eq!(
+            search
+                .run_admitted_measured(&client, "metered-cache", 0, None)
+                .await,
+            (Err(Error::Unreachable), 0, 0)
+        );
+        assert_eq!(
+            search.run_admitted_measured(&client, " ", 2, None).await,
+            (Ok(Vec::new()), 0, 0)
+        );
+
+        let rejected: super::super::complete::AttemptAdmission =
+            Arc::new(|| Box::pin(async { false }));
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "not-cached", 2, Some(&rejected))
+            .await;
+        assert_eq!(result, Err(Error::Unreachable));
+        assert_eq!((attempts, cache_hits), (0, 0));
+        assert_eq!((first.calls(), second.calls()), (1, 1));
+        let mut priority = search.clone();
+        priority.mode = SearchMode::Priority;
+        assert_eq!(
+            priority
+                .run_admitted_measured(&client, "metered-cache", 1, Some(&rejected))
+                .await,
+            (Ok(Vec::new()), 0, 1)
+        );
+        assert_eq!(
+            priority
+                .run_admitted(&client, "metered-cache", 1, Some(&rejected))
+                .await,
+            (Ok(Vec::new()), 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn measured_failed_and_denied_source_cannot_erase_other_cached_source() {
+        let cached_source = Source::start(
+            "meter-cached",
+            200,
+            &[("保留", "https://example.test/retained")],
+            false,
+        )
+        .await;
+        let failure = Source::start("meter-failed", 503, &[], false).await;
+        let search = router(&[&cached_source, &failure]);
+        let client = http();
+        assert!(search
+            .run_admitted_measured(&client, "mixed-failed", 1, None)
+            .await
+            .0
+            .is_ok());
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "mixed-failed", 2, None)
+            .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!((attempts, cache_hits), (1, 1));
+        let rejected: super::super::complete::AttemptAdmission =
+            Arc::new(|| Box::pin(async { false }));
+        let (result, attempts, cache_hits) = search
+            .run_admitted_measured(&client, "mixed-failed", 2, Some(&rejected))
+            .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!((attempts, cache_hits), (0, 1));
+        assert_eq!((cached_source.calls(), failure.calls()), (1, 1));
     }
 
     #[tokio::test]

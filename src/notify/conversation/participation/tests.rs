@@ -1603,6 +1603,7 @@ fn memory_consolidation_triggers_at_twenty_or_six_after_idle() {
     book.entry(GROUP, 1_022, member(1_022, "第二十条", "m19"), Signal::Skip);
     let window = book.take_consolidation(GROUP, 1_022).unwrap();
     assert_eq!(window.captured, 20);
+    assert_eq!(window.received, 20);
     assert_eq!(book.consolidating(), 1);
     assert!(book.take_consolidation(GROUP, 2_000).is_none());
 
@@ -1663,11 +1664,44 @@ fn failed_consolidation_cools_down_and_success_keeps_new_lines_pending() {
     assert!(book.take_consolidation(GROUP, 2_202).is_none());
     let next = book.take_consolidation(GROUP, 2_203).unwrap();
     assert_eq!(next.log.len(), 6);
+    assert_eq!(next.captured, 26);
+    assert_eq!(next.received, 6);
     assert!(next.log.iter().all(|line| line.msg_id.starts_with('n')));
 }
 
 #[test]
-fn consolidation_resolves_only_addressed_unambiguous_member_labels() {
+fn social_silence_preserves_learning_without_allowing_participation() {
+    let mut book = ParticipationBook::default();
+    book.entry(
+        GROUP,
+        1_000,
+        member(1_000, "别说话了", "stop"),
+        Signal::Addressed,
+    );
+    for index in 0..20 {
+        book.entry(
+            GROUP,
+            1_001,
+            member(1_001, "游戏的新赛季开始了", &format!("silent-{index}")),
+            Signal::Skip,
+        );
+    }
+    assert!(book.mute_until(GROUP).is_some_and(|until| until > 1_002));
+    assert!(matches!(
+        book.plan(
+            GROUP,
+            1_002,
+            Signal::Addressed,
+            Gate::test(true, true, POST_BOT_JUDGE_SECS)
+        ),
+        Plan::Ignore(_)
+    ));
+    let window = book.take_consolidation(GROUP, 1_002).unwrap();
+    assert!(window.log.iter().any(|line| line.msg_id == "silent-19"));
+}
+
+#[test]
+fn consolidation_resolves_observed_unambiguous_member_labels() {
     let mut book = ParticipationBook::default();
     let entries = [
         (1, Some("private-a"), Signal::Addressed),
@@ -1683,9 +1717,11 @@ fn consolidation_resolves_only_addressed_unambiguous_member_labels() {
         book.entry_from(GROUP, 1_000, line, signal, author);
     }
     let window = book.take_consolidation(GROUP, 1_600).unwrap();
-    assert_eq!(window.speakers.len(), 2);
+    assert_eq!(window.speakers.len(), 3);
     assert_eq!(window.speakers["群友#001"], "private-a");
     assert_eq!(window.speakers["群友#002"], "private-b");
+    assert_eq!(window.speakers["群友#003"], "private-c");
+    assert!(!window.speakers.contains_key("群友#004"));
     let debug = format!("{window:?} {book:?}");
     for author in [
         "private-a",

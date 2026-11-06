@@ -17,6 +17,7 @@ pub(crate) type Shared = Arc<Mutex<ImageState>>;
 #[derive(Default)]
 pub(crate) struct ImageState {
     facts: HashMap<String, (Instant, ImageFacts)>,
+    characters: HashMap<String, (Instant, super::characters::Observations)>,
     inflight: HashSet<String>,
     extra: VecDeque<Instant>,
 }
@@ -37,6 +38,8 @@ pub(crate) fn lock(state: &Shared) -> MutexGuard<'_, ImageState> {
 impl ImageState {
     fn prune(&mut self, now: Instant) {
         self.facts
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < FACT_TTL);
+        self.characters
             .retain(|_, (at, _)| now.saturating_duration_since(*at) < FACT_TTL);
         while self
             .extra
@@ -62,6 +65,32 @@ impl ImageState {
         self.prune(Instant::now());
         self.facts.get(hash).map(|(_, facts)| facts.clone())
     }
+
+    pub(crate) fn characters(&mut self, key: &str) -> Option<super::characters::Observations> {
+        self.prune(Instant::now());
+        self.characters
+            .get(key)
+            .map(|(_, observations)| observations.clone())
+    }
+
+    pub(crate) fn remember_characters(
+        &mut self,
+        key: String,
+        observations: super::characters::Observations,
+    ) {
+        self.prune(Instant::now());
+        if self.characters.len() >= FACT_LIMIT {
+            if let Some(oldest) = self
+                .characters
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone())
+            {
+                self.characters.remove(&oldest);
+            }
+        }
+        self.characters.insert(key, (Instant::now(), observations));
+    }
 }
 
 /// Dropping a canceled request releases only its hash reservation. An extra
@@ -82,7 +111,20 @@ impl Recognition {
         Self::reserve(state, hash, Some(extra_limit), true)
     }
 
-    fn reserve(state: &Shared, hash: &str, extra_limit: Option<u32>, refresh: bool) -> Option<Self> {
+    pub(crate) fn begin_context(
+        state: &Shared,
+        hash: &str,
+        extra_limit: Option<u32>,
+    ) -> Option<Self> {
+        Self::reserve(state, hash, extra_limit, true)
+    }
+
+    fn reserve(
+        state: &Shared,
+        hash: &str,
+        extra_limit: Option<u32>,
+        refresh: bool,
+    ) -> Option<Self> {
         let mut cache = lock(state);
         let now = Instant::now();
         cache.prune(now);

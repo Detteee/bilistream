@@ -4,11 +4,13 @@
 // 实例，由 `initNotifyLlm` 建。这样「谁改了什么」只有一处可查，也不会出现两个
 // 页签各持一份模块状态的老问题。
 import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
-import { bindDialog } from './dialog.js';
+import { bindDialog, bindListboxKeyboard } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
 import { settingsWriterView } from './notify-management.js';
-import { parseModelTokens } from './notify-llm-view.js';
+import { parseModelTokens, normalizeLearning, learningProblem, memoryDeletePrecondition } from './notify-llm-view.js';
+import { createLearningReview } from './notify-llm-learning.js';
+import { createCharacterEditor } from './notify-llm-characters.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
@@ -19,6 +21,7 @@ import { activateLlmTab } from './notify-llm-tabs.js';
 import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
 import { bindPersonaPresets } from './notify-llm-preset-forms.js';
 import { bindStickerManager } from './notify-llm-sticker-forms.js';
+import { bindProviderBrowser, modelEditorTarget, rolePickerRows } from './notify-llm-provider-browser.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -83,7 +86,10 @@ export function createLlmPanel({ onReload } = {}) {
     decideKeyTouched: false,
     decideThresholdTouched: false,
     modelRoleDraft: null,
+    providerBaseline: null,
+    modelReturnTo: null,
     visionProbe: { busy: false, token: 0 },
+    memoryPending: false,
     picker: {
       open: false,
       token: 0,
@@ -100,6 +106,70 @@ export function createLlmPanel({ onReload } = {}) {
   };
   state.reload = typeof onReload === 'function' ? onReload : null;
   const lockedControls = new Map();
+  const groupModeControls = new Map();
+  let groupModes = {};
+  const learningElement = id => document.getElementById(`notify-llm-learning-${id}`);
+  const learningReview = createLearningReview({canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
+  const characterEditor = createCharacterEditor({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
+
+function readLearning() {
+  const previous = normalizeLearning(state.view?.learning);
+  return {
+    search_enabled: learningElement('search')?.checked ?? previous.search_enabled,
+    public_topics: learningElement('topics') ? learningElement('topics').value.split('\n').map(value=>value.trim()).filter(Boolean) : previous.public_topics,
+    batches_per_scope_hour: learningElement('batches') ? Number(learningElement('batches').value) : previous.batches_per_scope_hour,
+    model_attempts_per_hour: learningElement('models') ? Number(learningElement('models').value) : previous.model_attempts_per_hour,
+    searches_per_hour: learningElement('searches') ? Number(learningElement('searches').value) : previous.searches_per_hour,
+  };
+}
+
+function paintLearningSettings(replace = false) {
+  const value = normalizeLearning(state.view?.learning);
+  if(replace){
+    groupModes={...state.view?.groupModes};
+    if(learningElement('topics'))learningElement('topics').value=value.public_topics.join('\n');
+    if(learningElement('search'))learningElement('search').checked=value.search_enabled;
+    for(const [id,key] of [['batches','batches_per_scope_hour'],['models','model_attempts_per_hour'],['searches','searches_per_hour']]) if(learningElement(id))learningElement(id).value=String(value[key]);
+  }
+  for(const id of ['topics','search','batches','models','searches'])if(learningElement(id))learningElement(id).disabled=state.busy || !state.writer.writable || !state.view?.ready;
+  const container=document.getElementById('notify-llm-group-modes');
+  const controls=[];
+  for(const group of state.view?.assistantGroups || []){
+    let control=groupModeControls.get(group.local_id);
+    if(!control){
+      const label=document.createElement('label');const title=document.createElement('span');const select=document.createElement('select');
+      for(const [value,text] of [['off','关闭'],['learn','只学习'],['participate','参与并学习']]){const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option);}
+      select.addEventListener('change',()=>{groupModes[group.local_id]=select.value;markDirty();});label.append(title,select);control={label,title,select};groupModeControls.set(group.local_id,control);
+    }
+    control.title.textContent=group.name || group.label || `群 ${group.local_id}`;
+    control.select.value=groupModes[group.local_id] || 'participate';
+    control.select.disabled=state.busy || !state.writer.writable;
+    controls.push(control.label);
+  }
+  if(container){const previous=Array.from(container.children);if(previous.length!==controls.length || previous.some((row,index)=>row!==controls[index]))container.replaceChildren(...controls);}
+  const adminList=document.getElementById('notify-learning-admin-list');
+  adminList?.replaceChildren(...(state.view?.administrators || []).map(admin=>{const item=document.createElement('li');item.textContent=admin.label || '已授权账号';return item;}));
+  const scope=document.getElementById('notify-learning-admin-scope');
+  if(scope){const held=scope.value;const options=(state.view?.assistantGroups || []).map(group=>[`qq:${group.local_id}`,group.name || group.label || `群 ${group.local_id}`]);
+    const room=typeof window==='undefined'?0:window.configData?.bililive?.room || window.configData?.room;
+    if(room)options.push([`bilibili:${room}`,`Bili 直播间 ${room}`]);
+    const signature=JSON.stringify(options);if(scope.dataset.options!==signature){scope.replaceChildren(...options.map(([value,text])=>{const option=document.createElement('option');option.value=value;option.textContent=text;return option;}));scope.dataset.options=signature;scope.value=held || options[0]?.[0] || '';}
+  }
+  for(const id of ['scope','actor','label','save','remove']){const control=document.getElementById(`notify-learning-admin-${id}`);if(control)control.disabled=state.busy || !state.writer.writable;}
+}
+
+async function saveAdministrator(remove) {
+  if(!writerAllows(elements().configError))return;
+  const get=id=>document.getElementById(`notify-learning-admin-${id}`);
+  const [platform,id]=String(get('scope')?.value || '').split(':');
+  const actor=String(get('actor')?.value || '').trim();
+  try{
+    await putJson('/api/notify/llm/learning/administrators',{expected_revision:state.view.revision,platform,
+      local_id:platform==='qq'?Number(id):null,room_id:platform==='bilibili'?Number(id):null,
+      actor,label:String(get('label')?.value || '').trim(),remove});
+    get('actor').value='';get('message').textContent='管理员设置已保存';await reloadPanel();
+  }catch(error){get('message').textContent=errorMessage(error);}
+}
 
 function releaseWriterControls() {
   for (const [control, previous] of lockedControls) control[previous.property] = previous.value;
@@ -109,6 +179,9 @@ function releaseWriterControls() {
 function applyWriterControls() {
   const els = elements();
   const writer = state.writer;
+  if(state.memoryPending){
+    for(const control of [els.memoryClear,...(document.querySelectorAll?.('.notify-llm-memory-delete') || [])])if(control)control.disabled=true;
+  }
   setText(els.managementText, writer.text);
   if (els.management) els.management.dataset.state = writer.state;
   if (els.managementLink) {
@@ -130,7 +203,7 @@ function applyWriterControls() {
   };
   for (const key of [
     'enabled','commentLive','commentGrace','pins','aliases','talkRange','talkValue','postBotSeconds','replyLimitEnabled','replyLimit',
-    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','providerAdd','saveConfig',
+    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','modelChoose','visionChoose','providerAdd','saveConfig',
     'memoryRoomLines','memoryRoomChars','memoryIdleSecs','memoryShortTurns','memoryShortChars','memoryImportance',
     'memoryFreshHalfDays','memoryEpisodesPerGroup','memoryEpisodesTotal','memoryClear',
     'searchEnabled','searchMode','searchUses','searchProviderAdd','searchSave',
@@ -144,7 +217,7 @@ function applyWriterControls() {
   for (const selector of [
     '.notify-llm-provider-delete','.notify-llm-provider-save','.notify-llm-persona-restore',
     '.notify-llm-persona-default-action','.notify-llm-persona-delete','.notify-llm-persona-save-as',
-    '.notify-llm-memory-delete','.notify-llm-participation-unmute','.notify-llm-meme-delete',
+    '.notify-llm-memory-delete','.notify-llm-member-name','.notify-llm-member-name-save','.notify-llm-participation-unmute','.notify-llm-meme-delete',
     '.notify-llm-knowledge-scope-id',
   ]) for (const control of document.querySelectorAll?.(selector) || []) lock(control);
   for (const container of [els.providerList, els.searchProviderList]) {
@@ -171,6 +244,9 @@ function updateWriterStatus(data) {
   applyWriterControls();
   syncSaveConfigEnabled();
   stickerManager.status(data?.image_collection ?? null);
+  paintLearningSettings();
+  learningReview.availabilityChanged();
+  characterEditor.availabilityChanged();
 }
 
 function isConflict(error) {
@@ -267,9 +343,9 @@ function errorMessage(error) {
   const handlers = {
     beginProviderEdit, deleteProvider, cancelProviderEdit, saveProviderEditor, fillProviderPreset,
     restoreProviderModels, addProviderModel, removeProviderModel, toggleProviderEfforts,
-    addProviderEffort, removeProviderEffort, changeProviderReasoning,
+    addProviderEffort, removeProviderEffort, changeProviderReasoning, clearProviderKey,
     openModelPicker, closeModelPicker, togglePickerModel, toggleAllPickerModels,
-    addPickedModels, deleteMemory, deleteMember, deleteSticker, unmuteGroup, editStickerTags,
+    addPickedModels, deleteMemory, deleteMember, editMemberName, deleteSticker, unmuteGroup, editStickerTags,
     editPersona, editBuiltinPersona, copyBuiltinPersona, restoreBuiltinPersona,
     setDefaultPersona, deletePersona,
     beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
@@ -295,6 +371,16 @@ function errorMessage(error) {
     doc: document, state, getView: () => state.view, setBusy, reload: reloadPanel,
     notify: showNotification, openCard: id => editPersona(id),
     canWrite: () => state.writer.writable,
+  });
+
+  const providerBrowser = bindProviderBrowser({
+    doc: document, getView: () => state.view, getRoles: currentModelRoles,
+    canChoose: () => !state.busy && state.view?.ready === true && state.writer.writable && state.editingProvider === null,
+    onPreset: presetKey => {
+      beginProviderAdd();
+      if (presetKey !== 'custom') fillProviderPreset(presetKey);
+    },
+    onRole: changeModelRole, bindDialog, bindListboxKeyboard,
   });
 
 // ---------- DOM 读取 ----------
@@ -385,9 +471,11 @@ function beginProviderEdit(key) {
   const provider = state.view.providers.find(item => providerKey(item) === key);
   if (!provider) return;
   state.providerDraft = state.view.providers.map(cloneProvider);
+  state.providerBaseline = JSON.stringify(providersPayload(state.providerDraft, new Map()));
   state.editingProvider = key;
   state.providerKeys.clear();
   state.expandedModels.clear();
+  state.openProviderModel = provider.models.length ? `${key}:0` : null;
   hideError(elements().providerError);
   setText(elements().providerResult, '');
   refreshProviderSection();
@@ -406,21 +494,43 @@ function beginProviderAdd() {
     models: [],
   }));
   state.editingProvider = NEW_PROVIDER_ID;
+  state.providerBaseline = null;
   state.providerKeys.clear();
   state.expandedModels.clear();
+  state.openProviderModel = null;
   hideError(elements().providerError);
   setText(elements().providerResult, '');
   refreshProviderSection();
   providerInput(`notify-llm-provider-name-${NEW_PROVIDER_ID}`)?.focus?.();
 }
 
+function providerEditDirty() {
+  if (state.editingProvider === null) return false;
+  collectProviderDom(state.editingProvider);
+  return state.providerBaseline === null || state.providerKeys.size > 0
+    || validateProviders(state.providerDraft || []).length > 0
+    || JSON.stringify(providersPayload(state.providerDraft || [], new Map())) !== state.providerBaseline;
+}
+
 function cancelProviderEdit() {
-  if (state.busy || state.editingProvider === null) return;
+  if (state.busy || state.editingProvider === null) return false;
+  if (providerEditDirty() && typeof window !== 'undefined' && typeof window.confirm === 'function'
+    && !window.confirm('放弃这张提供商卡片的未保存修改？角色设置草稿会保留。')) return false;
   state.editingProvider = null;
   state.providerDraft = null;
+  state.providerBaseline = null;
   state.providerKeys.clear();
   state.expandedModels.clear();
+  state.openProviderModel = null;
   hideError(elements().providerError);
+  refreshProviderSection();
+  return true;
+}
+
+function clearProviderKey(key) {
+  if (state.busy || state.editingProvider !== key || !state.writer.writable) return;
+  collectProviderDom(key);
+  state.providerKeys.set(key, null);
   refreshProviderSection();
 }
 
@@ -431,6 +541,7 @@ function fillProviderPreset(presetKey) {
   if (!preset || !provider) return;
   Object.assign(provider, cloneProvider({ ...preset, id: '', name: preset.label }));
   state.expandedModels.clear();
+  state.openProviderModel = provider.models.length ? `${NEW_PROVIDER_ID}:0` : null;
   refreshProviderSection();
   setText(elements().providerResult, '已填入预设草稿。输入密钥并保存这张卡后，才能选择其中的模型。');
 }
@@ -453,6 +564,7 @@ function restoreProviderModels(key) {
   collectProviderDom(key);
   provider.models = preset.models.map(normalizeModel);
   state.expandedModels.clear();
+  state.openProviderModel = provider.models.length ? `${key}:0` : null;
   refreshProviderSection();
   markDirty();
 }
@@ -463,6 +575,7 @@ function addProviderModel(key) {
   const provider = draftProvider(key);
   if (!provider || provider.models.length >= LLM_MAX_MODELS) return;
   provider.models.push(normalizeModel({}));
+  state.openProviderModel = `${key}:${provider.models.length - 1}`;
   refreshProviderSection();
   providerInput(`notify-llm-model-id-${key}-${provider.models.length - 1}`)?.focus();
   markDirty();
@@ -475,6 +588,7 @@ function removeProviderModel(key, modelIndex) {
   if (!provider) return;
   provider.models.splice(modelIndex, 1);
   state.expandedModels.clear();
+  state.openProviderModel = provider.models.length ? `${key}:${Math.min(modelIndex, provider.models.length - 1)}` : null;
   refreshProviderSection();
   markDirty();
 }
@@ -651,12 +765,57 @@ function setBusy(next) {
   refreshVisionControls();
   refreshTalkControls();
   applyWriterControls();
+  paintLearningSettings();
 }
 
 function currentModelRoles() {
   const els = elements();
   const saved = modelRoleValues(state.view);
   return { reply: els.model?.value ?? saved.reply, vision: els.visionModel?.value ?? saved.vision };
+}
+
+function changeModelRole(role, value) {
+  if (state.busy || !state.view?.ready || !state.writer.writable || state.editingProvider !== null) return;
+  const rows = rolePickerRows(state.view.providers, currentModelRoles()[role], role === 'vision');
+  if (!rows.some(row => row.value === value && !row.stale)) return;
+  const select = role === 'vision' ? elements().visionModel : elements().model;
+  if (!select) return;
+  select.value = value;
+  modelRoleChanged();
+}
+
+function modelRoleChanged() {
+  state.modelRoleDraft = currentModelRoles();
+  clearVisionResult();
+  refreshModelRoles();
+  markDirty();
+}
+
+function openModelEditor({ providerId, modelId, returnTo } = {}) {
+  if (state.busy || !state.view?.ready) return false;
+  activateLlmTab('channels');
+  const target = modelEditorTarget(state.view.providers, providerId, modelId);
+  if (!target) {
+    showError(elements().providerError, '该模型已从提供商目录移除。历史用量仍保留原模型与容量。');
+    elements().providerError?.focus?.();
+    return false;
+  }
+  if (state.editingProvider !== null && state.editingProvider !== providerId && !cancelProviderEdit()) return false;
+  if (state.editingProvider === null) beginProviderEdit(providerId);
+  else collectProviderDom(providerId);
+  const draftIndex = draftProvider(providerId)?.models.findIndex(model => model.id === modelId) ?? -1;
+  if (draftIndex < 0) {
+    showError(elements().providerError, '此模型已在当前草稿中移除；请先保存或取消该草稿。');
+    return false;
+  }
+  state.openProviderModel = `${providerId}:${draftIndex}`;
+  state.modelReturnTo = returnTo === 'analytics' ? 'analytics' : null;
+  setHidden(elements().modelReturn, !state.modelReturnTo);
+  refreshProviderSection();
+  const input = providerInput(`notify-llm-model-ctx-${providerId}-${draftIndex}`);
+  input?.focus?.();
+  input?.scrollIntoView?.({ block: 'center', behavior: 'auto' });
+  return true;
 }
 
 function refreshModelRoles() {
@@ -672,7 +831,7 @@ function refreshVisionControls() {
   const roles = currentModelRoles();
   const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision).vision;
   const unavailable = state.busy || !state.view?.ready || state.editingProvider !== null;
-  for (const select of [els.model, els.visionModel]) if (select) select.disabled = unavailable;
+  for (const select of [els.model, els.visionModel, els.modelChoose, els.visionChoose]) if (select) select.disabled = unavailable;
   if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
   if (els.visionTest) {
     els.visionTest.disabled = unavailable || state.visionProbe.busy || !configured || Boolean(visionFileProblem(els.visionFile?.files?.[0]));
@@ -1565,7 +1724,13 @@ async function saveConfig() {
   const reply = modelPair(roles.reply);
   const vision = modelPair(roles.vision);
   const collection = stickerManager.settings();
+  const learning = readLearning();
+  const capturedGroupModes = { ...groupModes };
+  const learningIssue = learningProblem(learning);
+  if(learningIssue){showError(els.configError,learningIssue);return;}
   const patch = llmPatch({
+    groupModes,
+    learning,
     enabled: document.getElementById(IDS.enabled)?.checked === true,
     // 开播通知的一句话与其它 llm 开关共用同一条 patch 保存路径。
     commentLive: document.getElementById(IDS.commentLive)?.checked === true,
@@ -1645,6 +1810,11 @@ async function saveConfig() {
       showNotification('群助手设置冲突，已重新读取', 'warning');
       await reloadPanel();
       restoreControlDraft(draft);
+      groupModes = capturedGroupModes;
+      if(learningElement('topics'))learningElement('topics').value=learning.public_topics.join('\n');
+      if(learningElement('search'))learningElement('search').checked=learning.search_enabled;
+      for(const [id,key] of [['batches','batches_per_scope_hour'],['models','model_attempts_per_hour'],['searches','searches_per_hour']])if(learningElement(id))learningElement(id).value=String(learning[key]);
+      paintLearningSettings();
       refreshModelRoles();
       refreshTalkControls();
       markDirty();
@@ -1668,6 +1838,9 @@ async function saveProviderEditor(key) {
       for (const [part, context] of [['ctx', true], ['max', false]]) {
         const input = providerInput(`notify-llm-model-${part}-${key}-${index}`);
         if (input && parseModelTokens(input.value, context).error) {
+          state.openProviderModel = `${key}:${index}`;
+          const row = providerInput(`notify-llm-model-row-${key}-${index}`);
+          if (row) row.open = true;
           input.focus();
           return;
         }
@@ -1723,8 +1896,10 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     if (saved.secretRevision !== null) state.view.secretRevision = saved.secretRevision;
     state.editingProvider = null;
     state.providerDraft = null;
+    state.providerBaseline = null;
     state.providerKeys.clear();
     state.expandedModels.clear();
+    state.openProviderModel = null;
     state.dirty = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
     refreshModelRoles();
@@ -1768,21 +1943,22 @@ async function unmuteGroup(localId) {
   }
 }
 
-async function deleteMemory(localId, id) {
-  if (state.busy || !state.view?.ready) return;
+async function deleteMemory(localId, id, row) {
+  if (state.busy || state.memoryPending || !state.view?.ready) return;
   if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
   if (!id && typeof window !== 'undefined' && typeof window.confirm === 'function'
-    && !window.confirm(localId == null ? '清空所有群的长期记忆？群里的事和群友备注都会删除。' : '清空这个群的长期记忆？群里的事和群友备注都会删除。')) return;
+    && !window.confirm(localId == null ? '清空所有群的长期记忆？事件和成员备注都会删除，也会影响关联这些群的 Bili 直播间。独立房间历史保留。' : '清空这个群的长期记忆？事件和成员备注都会删除，也会影响关联此群的 Bili 直播间。独立房间历史保留。')) return;
   state.busy = true;
   setBusy(true);
   try {
-    await deleteJson(id ? memoryDeletePath(localId, id) : memoryClearPath(localId));
+    await deleteJson(id ? memoryDeletePrecondition(memoryDeletePath(localId, id),row) : memoryDeletePrecondition(memoryClearPath(localId),state.view.memoryStamp));
     showNotification(id ? '已删除这条记忆' : '已清空长期记忆', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
+    if(error?.body?.data?.outcome==='committed'||!error.status)state.memoryPending=true;
     setBusy(false);
     showError(els.memoryError, errorMessage(error));
   }
@@ -1798,23 +1974,42 @@ function memberDeleteErrorMessage(error) {
   return errorMessage(error);
 }
 
-async function deleteMember(localId, key, label) {
-  if (state.busy || !state.view?.ready) return;
+async function deleteMember(localId, key, label, row) {
+  if (state.busy || state.memoryPending || !state.view?.ready) return;
   if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
   state.busy = true;
   setBusy(true);
   try {
-    const result = await deleteJson(memberDeletePath(localId, key));
+    const result = await deleteJson(memoryDeletePrecondition(memberDeletePath(localId, key),row));
     const revision = intOr(result?.data?.revision, null);
     if (revision !== null) state.view.revision = revision;
     showNotification(`已删除「${label || '群友'}」的群友备注`, 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
+    if(error?.body?.data?.outcome==='committed'||!error.status)state.memoryPending=true;
     setBusy(false);
     showError(els.memoryError, memberDeleteErrorMessage(error));
+  }
+}
+
+async function editMemberName(localId,key,name,revision) {
+  if(state.busy || !writerAllows(elements().memoryError))return false;
+  const draftKey=`${localId}:${key}`;
+  const draft=state.memberNameDrafts.get(draftKey);
+  if(draft?.pending)return false;
+  hideError(elements().memoryError);
+  try{
+    await postJsonApi('/api/notify/llm/members/name',{local_id:localId,key,name,expected_revision:revision},{replayAfterLogin:false});
+    state.memberNameDrafts.delete(draftKey);
+    await reloadPanel();
+    return true;
+  }catch(error){
+    if(draft&&(error?.body?.data?.outcome==='committed'||!error.status))draft.pending=true;
+    showError(elements().memoryError,draft?.pending?'称呼保存结果待确认，请重新读取后核对，草稿已保留。':errorMessage(error));
+    return false;
   }
 }
 
@@ -2164,6 +2359,11 @@ async function reloadPersonas() {
 }
 
 function wire() {
+  learningReview.wire();
+  characterEditor.wire();
+  for(const id of ['topics','search','batches','models','searches'])learningElement(id)?.addEventListener(id==='search'?'change':'input',markDirty);
+  document.getElementById('notify-learning-admin-save')?.addEventListener('click',()=>saveAdministrator(false));
+  document.getElementById('notify-learning-admin-remove')?.addEventListener('click',()=>saveAdministrator(true));
   const els = elements();
   if (!els.panel) return;
   knowledgeManager.wire();
@@ -2210,14 +2410,10 @@ function wire() {
     screen.updateAliasesCount(els);
     markDirty();
   });
-  const roleChanged = () => {
-    state.modelRoleDraft = currentModelRoles();
-    clearVisionResult();
-    refreshModelRoles();
-    markDirty();
-  };
-  els.model?.addEventListener('change', roleChanged);
-  els.visionModel?.addEventListener('change', roleChanged);
+  els.model?.addEventListener('change', modelRoleChanged);
+  els.visionModel?.addEventListener('change', modelRoleChanged);
+  els.modelChoose?.addEventListener('click', () => providerBrowser.openRole('reply', els.modelChoose));
+  els.visionChoose?.addEventListener('click', () => providerBrowser.openRole('vision', els.visionChoose));
   els.visionFile?.addEventListener('change', () => {
     clearVisionResult();
     const file = elements().visionFile?.files?.[0];
@@ -2318,7 +2514,11 @@ function wire() {
   els.decideSave?.addEventListener('click', saveDecide);
   els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
-  els.providerAdd?.addEventListener('click', beginProviderAdd);
+  els.providerAdd?.addEventListener('click', () => providerBrowser.openPresets(els.providerAdd));
+  providerBrowser.wire();
+  els.modelReturn?.addEventListener('click', () => {
+    if (state.modelReturnTo === 'analytics') document.getElementById('tab-analytics')?.click();
+  });
   const filterMemory = () => {
     state.memoryFilters = {
       group: els.memoryFilterGroup?.value || '',
@@ -2382,6 +2582,8 @@ function wire() {
   function update(data) {
     releaseWriterControls();
     if (!document.getElementById(IDS.panel)) return;
+    if (state.editingProvider !== null) collectProviderDom(state.editingProvider);
+    providerBrowser.close();
     if (state.picker.open) {
       state.picker.open = false;
       state.picker.token += 1;
@@ -2392,6 +2594,7 @@ function wire() {
     const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision).vision;
     const previousSecretRevision = state.view?.secretRevision;
     state.view = llmView(data);
+    state.memoryPending = state.view.memoryCleanupPending;
     state.dirty = false;
     state.searchBusy = false;
     state.searchProviderDraft = null;
@@ -2402,6 +2605,7 @@ function wire() {
     state.decideKeyTouched = false;
     state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
+    paintLearningSettings(true);
     knowledgeManager.updated();
     refreshModelRoles();
     const roles = currentModelRoles();
@@ -2418,6 +2622,7 @@ function wire() {
     update,
     status: updateWriterStatus,
     imageCollectionStatus: data => stickerManager.status(data),
+    openModelEditor,
     state,
     /// 面板元素在不在（notify.js 只在 QQ 通知页渲染时调用）。
     present: () => Boolean(document.getElementById(IDS.panel)),

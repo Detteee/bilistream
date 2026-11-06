@@ -16,20 +16,22 @@ pub enum DocKind {
     #[default]
     Document,
     Glossary,
+    Learning,
 }
 
 impl DocKind {
     pub(super) fn from_db(raw: &str) -> Self {
-        if raw == "glossary" {
-            Self::Glossary
-        } else {
-            Self::Document
+        match raw {
+            "glossary" => Self::Glossary,
+            "learning" => Self::Learning,
+            _ => Self::Document,
         }
     }
     fn as_str(self) -> &'static str {
         match self {
             Self::Document => "document",
             Self::Glossary => "glossary",
+            Self::Learning => "learning",
         }
     }
 }
@@ -94,6 +96,9 @@ pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Err
 }
 
 fn validate(draft: &DocDraft) -> Result<Vec<meme::ParsedEntry>, Error> {
+    if draft.kind == DocKind::Learning {
+        return Err(Error::BadScope);
+    }
     if !extension_ok(&draft.filename) {
         return Err(Error::BadExt);
     }

@@ -95,9 +95,9 @@ impl Caption {
         // Footgun: empty packs alone must NOT skip when docs are non-empty.
         let q = comment::caption_query(&brief);
         let knowledge = if q.is_empty() {
-            Vec::new()
+            llm::knowledge::Selection::default()
         } else {
-            self.sources.caption(&self.store, &q)
+            self.sources.caption_measured(&self.store, &q)
         };
         comment::live(
             &self.http,

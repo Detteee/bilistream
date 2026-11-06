@@ -86,6 +86,17 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     let mut cfg = store::load_config(&source.1).unwrap().0;
     cfg.llm.aliases = vec!["群助手".into()];
     store::save_config(&source.1, &cfg, None).unwrap();
+    let canonical_memory = source.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
+    memory::validate_copy(&canonical_memory).unwrap();
+    for field in ["salt", "episodes", "revision", "updated_at"] {
+        assert_eq!(canonical_memory[field], memory_value[field], "{field}");
+    }
+    for field in ["local_id", "key", "label", "facts", "at"] {
+        assert_eq!(
+            canonical_memory["members"][0][field], memory_value["members"][0][field],
+            "{field}"
+        );
+    }
     let peer = TextPeer {
         source: Arc::clone(&source.1),
         fail_body: AtomicBool::new(true),
@@ -107,7 +118,7 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     assert_eq!(knowledge::list(&target.1).unwrap()[0].id, doc.id);
     assert_eq!(
         target.1.read(memory::MEMORY_RECORD).unwrap().unwrap().value,
-        memory_value
+        canonical_memory
     );
     assert!(bot_profile::status(&target.1).unwrap().text_data_current);
     knowledge::delete(&source.1, &doc.id).unwrap();

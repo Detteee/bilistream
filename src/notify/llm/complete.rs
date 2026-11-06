@@ -31,6 +31,10 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// One neutral tool observation, including its query association and result.
 const TOOL_OBSERVATION_LIMIT: usize = 4096;
 
+pub(crate) type AttemptAdmission = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+>;
+
 /// One relay, fully resolved: which endpoint, how to authenticate it, which
 /// dialect it speaks for the reasoning switch, and which model to ask for.
 /// Built at reply time from a catalog plus its sealed provider, never stored.
@@ -181,12 +185,15 @@ pub fn failover(fail: Fail) -> bool {
 /// retries. Native assistant/tool messages stay inside their own `talk`.
 #[derive(Default)]
 struct ToolState {
+    admission: Option<AttemptAdmission>,
     spent: u8,
     web_spent: u8,
     kb_spent: u8,
     meme_spent: u8,
     stream_spent: u8,
     live_spent: bool,
+    runtime_spent: bool,
+    runtime_guard: Option<super::live::Guard>,
     live: Option<super::live::Evidence>,
     asked_before: Vec<String>,
     // Exact links, independent of the clipped evidence shown to a fallback.
@@ -203,12 +210,13 @@ impl ToolState {
             self.kb_spent,
             self.meme_spent,
             self.stream_spent,
-            self.live_spent,
+            (self.live_spent, self.runtime_spent),
         )
     }
 
     fn is_current(&self, current: &(dyn Fn() -> bool + Sync)) -> bool {
         current()
+            && self.runtime_guard.as_ref().is_none_or(|guard| guard())
             && self
                 .live
                 .as_ref()
@@ -216,16 +224,23 @@ impl ToolState {
     }
 
     fn completed(&self, text: String) -> Completion {
+        let live_guard = self
+            .live
+            .as_ref()
+            .filter(|live| live.seen)
+            .map(|live| std::sync::Arc::clone(&live.current));
+        let live_guard = match (live_guard, self.runtime_guard.clone()) {
+            (Some(live), Some(runtime)) => {
+                Some(std::sync::Arc::new(move || live() && runtime()) as super::live::Guard)
+            }
+            (live, runtime) => live.or(runtime),
+        };
         Completion {
             text,
             live_seen: self.live.as_ref().is_some_and(|live| live.seen),
             // Only evidence actually selected by live_view adds a source
             // condition. Mounting the tool never retires ordinary text turns.
-            live_guard: self
-                .live
-                .as_ref()
-                .filter(|live| live.seen)
-                .map(|live| std::sync::Arc::clone(&live.current)),
+            live_guard,
         }
     }
 
@@ -322,8 +337,34 @@ pub(crate) async fn chat_evidence(
     tools: Option<&TurnTools>,
     current: &(dyn Fn() -> bool + Sync),
 ) -> Result<Completion, Fail> {
+    chat_admitted(http, routes, messages, tools, current, None).await
+}
+
+pub(crate) async fn chat_learning(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+    current: &(dyn Fn() -> bool + Sync),
+    admission: AttemptAdmission,
+) -> Result<String, Fail> {
+    chat_admitted(http, routes, messages, None, current, Some(admission))
+        .await
+        .map(|reply| reply.text)
+}
+
+async fn chat_admitted(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+    tools: Option<&TurnTools>,
+    current: &(dyn Fn() -> bool + Sync),
+    admission: Option<AttemptAdmission>,
+) -> Result<Completion, Fail> {
     let mut last = Fail::NoRoute;
-    let mut state = ToolState::default();
+    let mut state = ToolState {
+        admission,
+        ..ToolState::default()
+    };
     let has_image = messages.iter().any(|message| message.image.is_some());
     let mut image_failed = Vec::new();
     // A static attachment retains its established vision-first behavior. Merely
@@ -333,7 +374,7 @@ pub(crate) async fn chat_evidence(
             let Some((url, headers)) = route.wire() else {
                 continue;
             };
-            match talk(
+            let attempt = talk(
                 http,
                 (&url, &headers),
                 route,
@@ -341,9 +382,13 @@ pub(crate) async fn chat_evidence(
                 route.model.vision,
                 tools,
                 (&mut state, current),
-            )
-            .await
-            {
+            );
+            let result = if index > 0 {
+                super::usage::fallback(attempt).await
+            } else {
+                attempt.await
+            };
+            match result {
                 Ok(text) => return Ok(state.completed(text)),
                 Err(error) if error.pixels => {
                     image_failed.push(index);
@@ -364,7 +409,7 @@ pub(crate) async fn chat_evidence(
         let Some((url, headers)) = route.wire() else {
             continue;
         };
-        match talk(
+        match super::usage::fallback(talk(
             http,
             (&url, &headers),
             route,
@@ -372,7 +417,7 @@ pub(crate) async fn chat_evidence(
             false,
             tools,
             (&mut state, current),
-        )
+        ))
         .await
         {
             Ok(text) => return Ok(state.completed(text)),
@@ -423,7 +468,13 @@ pub(crate) async fn describe_with(
         schemas: &[],
         reference: None,
     };
-    match send(http, &url, &headers, &route, &round).await? {
+    match super::usage::stage(
+        crate::ai_usage::Purpose::Vision,
+        crate::ai_usage::Stage::ImageFacts,
+        send(http, &url, &headers, &route, &round),
+    )
+    .await?
+    {
         Reply::Text(text) => Ok(text),
         Reply::Tools(_) => Err(Fail::Body),
     }
@@ -477,6 +528,11 @@ async fn talk(
             schemas,
             reference: reference.as_ref(),
         };
+        if let Some(admit) = state.admission.as_ref() {
+            if !admit().await || !state.is_current(current) {
+                return Err(Fail::NoRoute.into());
+            }
+        }
         let reply = send(http, url, headers, route, &round).await;
         if !state.is_current(current) {
             return Err(Fail::NoRoute.into());
@@ -629,6 +685,22 @@ async fn talk(
                                 }
                             }
                         }
+                        search::Tool::Runtime => match tools.runtime.as_ref() {
+                            None => tools::refuse_unknown(call.name()),
+                            Some(_) if state.runtime_spent => {
+                                "本轮已读取运行事实，不重复查询。".into()
+                            }
+                            Some(runtime) => {
+                                state.runtime_spent = true;
+                                match runtime.read(&call.arg).await {
+                                    Ok((text, guard, _)) => {
+                                        state.runtime_guard = Some(guard);
+                                        text
+                                    }
+                                    Err(reason) => reason.into(),
+                                }
+                            }
+                        },
                         search::Tool::View => match tools.live.as_ref() {
                             None => tools::refuse_unknown(call.name()),
                             Some(_) if state.live_spent => {
@@ -738,37 +810,95 @@ async fn send(
             array.extend(reference);
         }
     }
-    let reply = http
+    let request = http
         .post(url)
         .timeout(REQUEST_TIMEOUT)
         .headers(headers.clone())
         .json(&body)
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
+        .build()
+        .map_err(|_| Fail::BadRequest)?;
+    let images_removed = if round.image {
+        0
+    } else {
+        round
+            .messages
+            .iter()
+            .filter(|message| message.image.is_some())
+            .count()
+            + usize::from(
+                round
+                    .reference
+                    .is_some_and(|message| message.image.is_some()),
+            )
+    };
+    let mut metered = super::usage::begin(route, &body, !round.extra.is_empty(), images_removed);
+    let reply = http.execute(request).await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => {
+            let fail = if error.is_timeout() {
                 Fail::Timeout
             } else {
-                // Every remaining transport failure (connect, TLS, redirect
-                // loop) means the same thing to us: try the next relay.
                 Fail::Connect
-            }
-        })?;
+            };
+            metered.finish(
+                if fail == Fail::Timeout {
+                    crate::ai_usage::Outcome::Timeout
+                } else {
+                    crate::ai_usage::Outcome::TransportError
+                },
+                None,
+            );
+            return Err(fail);
+        }
+    };
     let status = reply.status().as_u16();
     if !(200..300).contains(&status) {
         // Drain so the connection can be reused. The body is never logged: it
         // can echo the request.
-        let _ = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT).await;
+        if let Ok(bytes) = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT).await {
+            if let Ok(value) = serde_json::from_slice(&bytes) {
+                metered.observe_response(&value);
+            }
+        }
+        metered.finish(crate::ai_usage::Outcome::HttpError, Some(status));
         return Err(if status == 400 {
             Fail::BadRequest
         } else {
             Fail::Http(status)
         });
     }
-    let bytes = crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT)
-        .await
-        .map_err(|_| Fail::Body)?;
-    route.protocol.parse_reply(&bytes)
+    let bytes = match crate::plugins::http::response_bytes_limited(reply, BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let timeout = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout);
+            metered.finish(
+                if timeout {
+                    crate::ai_usage::Outcome::Timeout
+                } else {
+                    crate::ai_usage::Outcome::InvalidResponse
+                },
+                Some(status),
+            );
+            return Err(Fail::Body);
+        }
+    };
+    if let Ok(value) = serde_json::from_slice(&bytes) {
+        metered.observe_response(&value);
+    }
+    let result = route.protocol.parse_reply(&bytes);
+    metered.finish(
+        if result.is_ok() {
+            crate::ai_usage::Outcome::Success
+        } else {
+            crate::ai_usage::Outcome::InvalidResponse
+        },
+        Some(status),
+    );
+    result
 }
 
 impl Protocol {
@@ -1398,6 +1528,8 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod usage_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use tests::assert_live_frame_generation;

@@ -423,7 +423,7 @@ async fn cached_observation_posts_one_notice_while_qq_caption_is_blocked() {
             &plan,
             None,
             &brief,
-            &[],
+            &Default::default(),
             tokio::time::Instant::now() + Duration::from_secs(10),
         )
         .await

@@ -138,7 +138,7 @@ async fn delayed_caption_enters_the_next_reply_at_its_delivery_time_without_repl
     assert_eq!(wait_messages(&mock, 3).await.len(), 3);
     let requests = relay.requests();
     assert_eq!(requests.len(), 2);
-    let reference = requests[1].1["messages"][1]["content"].as_str().unwrap();
+    let reference = reference_message(&requests[1].1);
     assert!(reference.contains("【群聊记录】"), "{reference}");
     assert!(
         reference.contains("你（开播通知）: 🟢 主频道 开播了"),

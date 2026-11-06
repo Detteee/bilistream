@@ -37,6 +37,7 @@ pub struct Sender {
     pub api_base: String,
     pub token_url: String,
     pub(crate) permit: Option<super::authority::Permit>,
+    pub(crate) current: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Sender {
@@ -44,6 +45,12 @@ impl Sender {
         self.permit
             .as_ref()
             .is_none_or(super::authority::Permit::is_current)
+            && self.current.as_ref().is_none_or(|current| current())
+    }
+
+    pub(crate) fn with_current(mut self, current: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.current = Some(current);
+        self
     }
 
     pub(crate) fn assistant(mut self) -> Self {
@@ -1046,7 +1053,7 @@ pub(crate) async fn reply_sticker(
 
 /// The sanitised body of a passive reply, or `None` when nothing is left to
 /// send. Split out so the contract is testable without a QQ round trip.
-fn passive_text(raw: &str, limit: usize) -> Option<String> {
+pub(crate) fn passive_text(raw: &str, limit: usize) -> Option<String> {
     let text = format::clip(&delink(raw), limit);
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1638,6 +1645,7 @@ mod tests {
             api_base: mock.base.clone(),
             token_url: mock.token_url(),
             permit: None,
+            current: None,
         }
     }
 

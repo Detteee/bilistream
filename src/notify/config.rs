@@ -276,12 +276,64 @@ pub fn sanitize_prefer_packs(raw: &[String]) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMode {
+    #[default]
+    Off,
+    Learn,
+    Participate,
+}
+
+impl AssistantMode {
+    pub fn learning_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn chat_enabled(self) -> bool {
+        self == Self::Participate
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmLearning {
+    pub search_enabled: bool,
+    pub public_topics: Vec<String>,
+    pub batches_per_scope_hour: u32,
+    pub model_attempts_per_hour: u32,
+    pub searches_per_hour: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantAdministrator {
+    pub origin: String,
+    pub principal: String,
+    pub label: String,
+}
+
+impl Default for LlmLearning {
+    fn default() -> Self {
+        Self {
+            search_enabled: false,
+            public_topics: Vec::new(),
+            batches_per_scope_hour: 6,
+            model_attempts_per_hour: 24,
+            searches_per_hour: 6,
+        }
+    }
+}
+
 /// 群助手 (design §llm). Every switch is here so one record decides what the
 /// helper may do; `enabled` is the master switch and defaults off.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct LlmConfig {
     pub enabled: bool,
+    pub administrators: Vec<AssistantAdministrator>,
+    pub group_modes: BTreeMap<u32, AssistantMode>,
+    pub learning: LlmLearning,
     /// Distil finished turns into episodic memory in the background.
     pub episodic: bool,
     /// Keep a salted per-member key (never an openid) for recall.
@@ -394,6 +446,9 @@ impl Default for LlmConfig {
         Self {
             decide: LlmDecide::default(),
             enabled: false,
+            group_modes: BTreeMap::new(),
+            administrators: Vec::new(),
+            learning: LlmLearning::default(),
             episodic: true,
             members: true,
             auto: false,
@@ -428,6 +483,25 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    pub fn group_mode(&self, local_id: u32) -> AssistantMode {
+        if !self.enabled {
+            AssistantMode::Off
+        } else {
+            self.group_modes
+                .get(&local_id)
+                .copied()
+                .unwrap_or(AssistantMode::Participate)
+        }
+    }
+
+    pub fn learning_enabled(&self, local_id: u32) -> bool {
+        self.group_mode(local_id).learning_enabled()
+    }
+
+    pub fn chat_enabled(&self, local_id: u32) -> bool {
+        self.group_mode(local_id).chat_enabled()
+    }
+
     pub fn sources(&self) -> Option<BTreeMap<String, KnowledgeSource>> {
         self.knowledge_sources.as_ref().map(|sources| {
             sources
@@ -1067,6 +1141,45 @@ fn default_aliases() -> Vec<String> {
 }
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    let mut administrators = std::collections::HashSet::new();
+    if llm.administrators.len() > 32
+        || llm.administrators.iter().any(|administrator| {
+            !crate::notify::llm::knowledge::replication::valid_receipt(&administrator.origin)
+                || !crate::notify::llm::knowledge::replication::valid_receipt(
+                    &administrator.principal,
+                )
+                || administrator.label.trim().is_empty()
+                || administrator.label.chars().count() > 64
+                || administrator.label.chars().any(char::is_control)
+                || !administrators.insert((&administrator.origin, &administrator.principal))
+        })
+    {
+        return Err("助手管理员需绑定有效来源和账号，最多 32 位；展示称呼最多 64 字".into());
+    }
+    if llm.group_modes.len() > 256 || llm.group_modes.contains_key(&0) {
+        return Err("群助手模式需要有效群编号，最多保存 256 个群".into());
+    }
+    if !(1..=6).contains(&llm.learning.batches_per_scope_hour)
+        || !(1..=1200).contains(&llm.learning.model_attempts_per_hour)
+        || !(1..=120).contains(&llm.learning.searches_per_hour)
+    {
+        return Err("学习额度需为每群每小时 1–6 批、模型 1–1200 次、搜索 1–120 次".into());
+    }
+    let mut public_topics = std::collections::HashSet::new();
+    if llm.learning.public_topics.len() > 32
+        || llm.learning.public_topics.iter().any(|topic| {
+            topic.trim().is_empty()
+                || topic != topic.trim()
+                || topic.chars().count() > 64
+                || topic.len() > 192
+                || topic.chars().any(char::is_control)
+                || topic.contains("://")
+                || topic.starts_with("www.")
+                || !public_topics.insert(topic)
+        })
+    {
+        return Err("学习关注主题最多 32 个，每项需为不重复的 1–64 字纯文本，不能含网址".into());
+    }
     if llm
         .reply_tasks_per_hour
         .is_some_and(|limit| !(1..=MAX_REPLY_TASKS_PER_HOUR).contains(&limit))
@@ -1431,6 +1544,73 @@ pub fn llm_base_url_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_modes_keep_old_switches_and_separate_learning_from_chat() {
+        let disabled: LlmConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!disabled.learning_enabled(1));
+        assert!(!disabled.chat_enabled(1));
+        let mut enabled: LlmConfig =
+            serde_json::from_value(serde_json::json!({"enabled":true})).unwrap();
+        assert!(enabled.learning_enabled(1));
+        assert!(enabled.chat_enabled(1));
+        enabled.group_modes.insert(1, AssistantMode::Learn);
+        enabled.group_modes.insert(2, AssistantMode::Off);
+        assert!(enabled.learning_enabled(1));
+        assert!(!enabled.chat_enabled(1));
+        assert!(!enabled.learning_enabled(2));
+        assert!(enabled.chat_enabled(3));
+        let serialized = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(serialized["group_modes"]["1"], "learn");
+        assert_eq!(
+            serde_json::from_value::<LlmConfig>(serialized).unwrap(),
+            enabled
+        );
+        enabled.enabled = false;
+        assert!(!enabled.learning_enabled(1));
+        assert!(serde_json::from_value::<LlmConfig>(
+            serde_json::json!({"group_modes":{"1":"always"}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn learning_limits_are_finite_and_search_requires_explicit_enable() {
+        let mut config = NotifyConfig::default();
+        assert!(!config.llm.learning.search_enabled);
+        assert_eq!(config.llm.learning.batches_per_scope_hour, 6);
+        assert_eq!(config.llm.learning.model_attempts_per_hour, 24);
+        assert_eq!(config.llm.learning.searches_per_hour, 6);
+        assert!(validate(&config).is_ok());
+        config.llm.learning.batches_per_scope_hour = 7;
+        assert!(validate(&config).is_err());
+        config.llm.learning = LlmLearning::default();
+        config.llm.learning.model_attempts_per_hour = 0;
+        assert!(validate(&config).is_err());
+        config.llm.learning = LlmLearning::default();
+        config.llm.learning.searches_per_hour = 121;
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn public_learning_topics_are_explicit_bounded_plain_terms() {
+        let mut config = NotifyConfig::default();
+        assert!(config.llm.learning.public_topics.is_empty());
+        for topics in [
+            vec![String::new()],
+            vec![" APEX".into()],
+            vec!["APEX".into(), "APEX".into()],
+            vec!["https://example.com".into()],
+            vec!["www.example.com".into()],
+            vec!["name\nsecret".into()],
+            vec!["字".repeat(65)],
+        ] {
+            config.llm.learning.public_topics = topics;
+            assert!(validate(&config).is_err());
+        }
+        config.llm.learning.public_topics = vec!["APEX".into(), "胡桃のあ".into()];
+        assert!(validate(&config).is_ok());
+    }
 
     #[test]
     fn image_collection_defaults_off_and_extra_allowance_is_bounded() {

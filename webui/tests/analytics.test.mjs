@@ -836,7 +836,7 @@ test('排行面板: 头像来自直播列表，离线频道回退 Holodex 图，
   assert.match(view, /channelPhotos = photoIndex\(reply\?\.data\);/);
   assert.match(view, /photoVersion\+\+;/);
   assert.match(view, /\}, \(\) => \{\}\);/, 'photos are decoration: a failed fetch is swallowed');
-  assert.match(view, /loadChannelPhotos\(\);\n  refresh\(\);/, 'mount loads them once, then paints');
+  assert.match(view, /function selectAnalyticsSection\(/, 'relay lifecycle owns the photo-loading entry point');
   assert.match(view, /photoController\?\.abort\(\);/);
   // …and it may only repaint over a payload of this range (R11).
   assert.match(view, /if \(range && \(view\.summaryKey === rangeKey\(range\) \|\| view\.sessionsKey === rangeKey\(range\)\)\) renderDurationRank\(range\);/);
@@ -1139,6 +1139,7 @@ async function staleHarness() {
     $: id => (id === 'analytics-refresh-btn' ? button : id === 'analytics-autorefresh' ? select : { open: false }),
     refresh: options => rounds.push(options || {}),
     hoverPause: false,
+    analyticsSection: 'relay', usagePanel: null,
     deps: { isDashboardVisible: () => true },
     setInterval: (callback, ms) => ticks.push({ callback, ms }),
     clearInterval: () => {},
@@ -1195,6 +1196,49 @@ test('R3: a history push only marks the view stale; the dot needs 自动刷新=�
   assert.equal(button.getAttribute('title'), null, 'the markup had no title, so none is invented');
 });
 
+test('AI statistics stops relay work and its source charts before starting shared usage reads', async () => {
+  const calls = [];
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { open: false, hidden: false, attrs: {}, setAttribute(key, value) { this.attrs[key] = value; }, close() { this.open = false; } });
+    return elements.get(id);
+  };
+  const context = {
+    analyticsSection: 'relay', generation: 0, liveTimer: 10, autoTimer: 11,
+    root: { classList: { toggle: (...args) => calls.push(['class', ...args]) } }, $: get,
+    refreshController: { abort: () => calls.push('cancel-refresh') }, eventsController: { abort: () => calls.push('cancel-events') },
+    detailController: { abort: () => calls.push('cancel-detail') }, photoController: { abort: () => calls.push('cancel-photos') },
+    clearInterval: timer => calls.push(['stop-timer', timer]), destroyAllCharts: () => calls.push('destroy'),
+    usagePanel: { mount: () => calls.push('usage-mount'), unmount: () => calls.push('usage-unmount') },
+    startLive: () => calls.push('live'), startAutoRefresh: () => calls.push('auto'), loadChannelPhotos: () => calls.push('photos'), refresh: () => calls.push('refresh'),
+  };
+  vm.runInNewContext(`${await sliceFunction('selectAnalyticsSection')}\nglobalThis.select = selectAnalyticsSection;`, context);
+  context.select('usage');
+  assert.equal(context.analyticsSection, 'usage');
+  assert.equal(context.generation, 1);
+  assert.equal(context.liveTimer, 0);
+  assert.equal(context.autoTimer, 0);
+  assert.ok(calls.includes('cancel-refresh') && calls.includes('cancel-events'));
+  assert.ok(calls.indexOf('destroy') < calls.indexOf('usage-mount'));
+  assert.equal(calls.includes('refresh'), false);
+  context.select('relay');
+  assert.deepEqual(calls.slice(-5), ['usage-unmount', 'live', 'auto', 'photos', 'refresh']);
+  assert.equal(get('analytics-usage').hidden, true);
+});
+
+test('AI selection leaves the existing relay auto-refresh timer stopped', async () => {
+  const harness = await staleHarness();
+  harness.select.value = '30';
+  harness.ctx.analyticsSection = 'usage';
+  harness.start();
+  assert.equal(harness.ticks.length, 0);
+  let notifications = 0;
+  harness.ctx.usagePanel = { noteHistory() { notifications++; } };
+  harness.note();
+  assert.equal(notifications, 1);
+  assert.equal(harness.rounds.length, 0);
+});
+
 test('R3: the auto-refresh tick runs only while the view is stale', async () => {
   const { ctx, button, select, rounds, ticks, start, setStale } = await staleHarness();
   select.value = '60';
@@ -1233,7 +1277,7 @@ test('R3: the loading line waits 400 ms and the round clears it', async () => {
   assert.match(body, /for \(const key of roundKeys\) clearPending\(key\)/, 'and any line it raised');
   assert.match(body, /controller\.signal\.addEventListener\('abort', \(\) => clearTimeout\(cue\)/, 'an aborted round clears it too');
   assert.match(body, /historyStale = false;\n  paintStale\(\);/, 'a round spends the stale hint');
-  assert.match(view, /export function noteHistory\(\) \{\n  historyStale = true;\n  paintStale\(\);\n\}/);
+  assert.match(view, /export function noteHistory\(/, 'history invalidation remains exported');
   assert.doesNotMatch(view.slice(view.indexOf('export function noteHistory(')), /history\(|refresh\(/, 'noteHistory never fetches');
 });
 

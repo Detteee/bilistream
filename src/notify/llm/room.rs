@@ -19,6 +19,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
+use crate::ai_usage::{Omission, OmissionKind};
+
 /// How many lines the judge reads. Small on purpose: a judge prompt is paid on
 /// every unaddressed message, and old chatter stops being evidence quickly.
 pub(crate) const LOG_LINES: usize = 24;
@@ -127,6 +129,7 @@ pub(crate) struct Quoted {
 pub(crate) struct LogLine {
     pub(crate) at: u64,
     pub(crate) speaker: Speaker,
+    pub(crate) observed_name: Option<super::memory::ObservedName>,
     pub(crate) text: String,
     /// Bounded display material, separate from the member's own words.
     pub(crate) rich_summary: String,
@@ -161,6 +164,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Member(member_label(author)),
+            observed_name: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed,
@@ -169,6 +173,23 @@ impl LogLine {
             notice: false,
             msg_id: msg_id.into(),
             quote: None,
+        }
+    }
+
+    pub(crate) fn with_name(mut self, name: Option<super::memory::ObservedName>) -> Self {
+        if matches!(self.speaker, Speaker::Member(_)) {
+            self.observed_name = name;
+        }
+        self
+    }
+
+    pub(crate) fn speaker_label(&self) -> String {
+        let tag = self.speaker.label();
+        match &self.observed_name {
+            Some(name) if matches!(self.speaker, Speaker::Member(_)) => {
+                format!("{tag}（{}）", name.value)
+            }
+            _ => tag,
         }
     }
 
@@ -197,6 +218,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Bot,
+            observed_name: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -215,6 +237,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::Bot,
+            observed_name: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -230,6 +253,7 @@ impl LogLine {
         Self {
             at,
             speaker: Speaker::OtherBot,
+            observed_name: None,
             text: store_text(text.into()),
             rich_summary: String::new(),
             addressed: false,
@@ -263,6 +287,9 @@ impl RoomLog {
                     // A positively associated Bili echo may arrive after the
                     // initial unconfirmed sighting with the same platform ID.
                     if line.speaker == Speaker::Bot { old.speaker = Speaker::Bot; }
+                    if old.observed_name.is_none() && old.speaker == line.speaker {
+                        old.observed_name = line.observed_name;
+                    }
                     if old.quote.is_none() {
                         old.quote = line.quote;
                     }
@@ -362,7 +389,8 @@ impl RoomLog {
                     && now.saturating_sub(line.at) <= budget.idle_secs
             })
             .collect();
-        let rendered: Vec<LogLine> = eligible.iter().map(|line| for_transcript(line)).collect();
+        let (rendered, clipped_chars): (Vec<LogLine>, Vec<usize>) =
+            eligible.iter().map(|line| for_transcript(line)).unzip();
         let mut take = 0usize;
         let mut used = 0usize;
         for line in &rendered {
@@ -385,12 +413,14 @@ impl RoomLog {
                 skipped_before: 0,
             })
             .collect();
+        let mut kept_indices: Vec<usize> = (0..take).collect();
         if let Some(index) = ours.filter(|index| *index >= take) {
             let line = rendered[index].clone();
             let cost = line_cost(&line);
             let mut dropped = 0usize;
             while !kept.is_empty() && (used + cost > budget.chars || kept.len() >= budget.lines) {
                 if let Some(oldest) = kept.pop() {
+                    kept_indices.pop();
                     used = used.saturating_sub(line_cost(&oldest.line));
                     dropped += 1;
                 }
@@ -402,6 +432,28 @@ impl RoomLog {
                 line,
                 gap_before_secs: None,
                 skipped_before: 0,
+            });
+            kept_indices.push(index);
+        }
+        let mut omissions = Vec::new();
+        let skipped = eligible.len().saturating_sub(kept.len());
+        if skipped > 0 {
+            omissions.push(Omission {
+                kind: OmissionKind::TranscriptLines,
+                items: Some(skipped as u32),
+                chars: None,
+            });
+        }
+        let clipped: Vec<usize> = kept_indices
+            .iter()
+            .map(|index| clipped_chars[*index])
+            .filter(|chars| *chars > 0)
+            .collect();
+        if !clipped.is_empty() {
+            omissions.push(Omission {
+                kind: OmissionKind::TranscriptCharacters,
+                items: Some(clipped.len() as u32),
+                chars: Some(clipped.iter().sum::<usize>() as u64),
             });
         }
         kept.reverse();
@@ -418,6 +470,7 @@ impl RoomLog {
         Transcript {
             said: kept,
             quiet_for,
+            omissions,
         }
     }
 
@@ -472,7 +525,7 @@ impl RoomLog {
                 format!(
                     "-{}s {}: {}{}",
                     now.saturating_sub(line.at),
-                    line.speaker.label(),
+                    line.speaker_label(),
                     line.text,
                     addressed
                 )
@@ -503,6 +556,7 @@ pub(crate) struct Transcript {
     /// Seconds since the newest kept line, when the room has been quiet long
     /// enough that the current message probably starts something new.
     pub(crate) quiet_for: Option<u64>,
+    pub(crate) omissions: Vec<Omission>,
 }
 
 #[cfg(test)]
@@ -513,22 +567,30 @@ impl Transcript {
 }
 
 /// A line clamped for the reply transcript.
-fn for_transcript(line: &LogLine) -> LogLine {
+fn for_transcript(line: &LogLine) -> (LogLine, usize) {
     let cap = if line.speaker == Speaker::Bot {
         TRANSCRIPT_BOT_CHARS
     } else {
         TRANSCRIPT_MEMBER_CHARS
     };
     let mut line = line.clone();
+    let mut omitted_chars = line.text.chars().count().saturating_sub(cap);
     line.text = clip(&line.text, cap);
-    line.rich_summary = crate::notify::format::clip(
-        &line.rich_summary,
-        cap.saturating_sub(line.text.chars().count()),
-    );
+    let rich_cap = cap.saturating_sub(line.text.chars().count());
+    let rich_chars = line.rich_summary.chars().count();
+    if rich_chars > rich_cap {
+        omitted_chars += rich_chars.saturating_sub(rich_cap.saturating_sub(1));
+    }
+    line.rich_summary = crate::notify::format::clip(&line.rich_summary, rich_cap);
     if let Some(quote) = line.quote.as_mut() {
+        omitted_chars += quote
+            .text
+            .chars()
+            .count()
+            .saturating_sub(TRANSCRIPT_QUOTE_CHARS);
         quote.text = clip(&quote.text, TRANSCRIPT_QUOTE_CHARS);
     }
-    line
+    (line, omitted_chars)
 }
 
 /// What a line costs once rendered: label, words, quote, and the punctuation
@@ -538,7 +600,7 @@ fn line_cost(line: &LogLine) -> usize {
         .quote
         .as_ref()
         .map_or(0, |quote| quote.text.chars().count());
-    line.speaker.label().chars().count()
+    line.speaker_label().chars().count()
         + line.text.chars().count()
         + line.rich_summary.chars().count()
         + quoted
@@ -749,6 +811,7 @@ mod tests {
         assert_eq!(transcript.said[1].line.speaker, Speaker::Bot);
         assert!(transcript.said[3].line.notice);
         assert_eq!(transcript.quiet_for, None);
+        assert!(transcript.omissions.is_empty());
     }
 
     #[test]
@@ -760,6 +823,7 @@ mod tests {
         let budget = TranscriptBudget::default();
         let transcript = log.transcript("m3", 5_010, budget);
         assert_eq!(texts(&transcript), ["现在的话题"]);
+        assert!(transcript.omissions.is_empty());
         let empty = log.transcript("m3", 5_010 + budget.idle_secs + 1, budget);
         assert!(empty.is_empty());
     }
@@ -800,6 +864,148 @@ mod tests {
         assert_eq!(transcript.said[0].line.text, "OreApo 是两个人的组合");
         assert_eq!(transcript.said[1].skipped_before, 25);
         assert_eq!(transcript.said[5].line.text, "闲聊 29");
+        assert_eq!(
+            transcript.omissions,
+            vec![Omission {
+                kind: OmissionKind::TranscriptLines,
+                items: Some(25),
+                chars: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn transcript_omissions_count_only_locally_eligible_budget_losses() {
+        let mut log = RoomLog::default();
+        log.push(member(1, "a", "过期", "old"));
+        log.push(member(90, "a", "甲", "one"));
+        log.push(member(91, "b", "乙", "two"));
+        log.push(LogLine::member(92, None, "贴纸", false, true, "sticker"));
+        log.push(member(93, "c", "", "empty"));
+        log.push(member(94, "d", "丙", "three"));
+        log.push(member(95, "e", "当前", "current"));
+        let transcript = log.transcript(
+            "current",
+            100,
+            TranscriptBudget {
+                lines: 2,
+                chars: 1000,
+                idle_secs: 30,
+            },
+        );
+        assert_eq!(texts(&transcript), ["乙", "丙"]);
+        assert!(transcript.said.iter().all(|said| said.skipped_before == 0));
+        assert_eq!(
+            transcript.omissions,
+            vec![Omission {
+                kind: OmissionKind::TranscriptLines,
+                items: Some(1),
+                chars: None,
+            }]
+        );
+        let transcript = log.transcript(
+            "current",
+            100,
+            TranscriptBudget {
+                lines: 10,
+                chars: 20,
+                idle_secs: 30,
+            },
+        );
+        assert_eq!(texts(&transcript), ["丙"]);
+        assert_eq!(
+            transcript.omissions,
+            vec![Omission {
+                kind: OmissionKind::TranscriptLines,
+                items: Some(2),
+                chars: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn transcript_character_omissions_measure_retained_rows_and_quote_clips() {
+        let mut log = RoomLog::default();
+        log.push(
+            member(1, "a", &"字".repeat(300), "long").quoting(Some(Quoted {
+                text: "引".repeat(70),
+                ours: false,
+            })),
+        );
+        log.push(member(2, "b", &"文".repeat(150), "rich").with_rich(Some("料".repeat(100))));
+        let transcript = log.transcript(
+            "next",
+            3,
+            TranscriptBudget {
+                lines: 10,
+                chars: 2000,
+                idle_secs: 30,
+            },
+        );
+        assert_eq!(
+            transcript.said[0].line.text,
+            format!("{}…", "字".repeat(200))
+        );
+        assert_eq!(
+            transcript.said[0].line.quote.as_ref().unwrap().text,
+            format!("{}…", "引".repeat(40))
+        );
+        assert_eq!(
+            transcript.said[1].line.rich_summary,
+            format!("{}…", "料".repeat(49))
+        );
+        assert_eq!(
+            transcript.omissions,
+            vec![Omission {
+                kind: OmissionKind::TranscriptCharacters,
+                items: Some(2),
+                chars: Some(181),
+            }]
+        );
+        let only_rich = log.transcript(
+            "next",
+            3,
+            TranscriptBudget {
+                lines: 1,
+                chars: 2000,
+                idle_secs: 30,
+            },
+        );
+        assert_eq!(
+            only_rich.omissions,
+            vec![
+                Omission {
+                    kind: OmissionKind::TranscriptLines,
+                    items: Some(1),
+                    chars: None
+                },
+                Omission {
+                    kind: OmissionKind::TranscriptCharacters,
+                    items: Some(1),
+                    chars: Some(51)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn transcript_omissions_do_not_invent_evicted_history() {
+        let mut log = RoomLog::default();
+        for index in 0..45 {
+            log.push(member(index, "a", "短句", &format!("id-{index}")));
+        }
+        assert_eq!(log.len(), 40);
+        let transcript = log.transcript(
+            "next",
+            50,
+            TranscriptBudget {
+                lines: 40,
+                chars: 8000,
+                idle_secs: 100,
+            },
+        );
+        assert_eq!(transcript.said.len(), 40);
+        assert!(transcript.omissions.is_empty());
     }
 
     #[test]

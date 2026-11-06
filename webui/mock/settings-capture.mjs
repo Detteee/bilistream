@@ -7,6 +7,7 @@ import { checkNotifyBot } from './notify-bot-checks.mjs';
 import { checkSettingsEditors } from './settings-checks.mjs';
 import { checkMediaSettings } from './media-settings-checks.mjs';
 import { checkStickerInstall } from './sticker-install-checks.mjs';
+import { checkLearning } from './learning-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -99,6 +100,7 @@ try {
   await checkSettingsEditors(tools);
   await checkMediaSettings(tools);
   await checkStickerInstall(tools);
+  await checkLearning(tools);
   await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, themes: ['dark', 'light'], widths: [375, 1440],
     injectedKnowledgeReadFailures }, null, 2));
 } finally {

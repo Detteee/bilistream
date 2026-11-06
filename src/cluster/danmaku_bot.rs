@@ -209,6 +209,21 @@ struct Driver {
     cursors: HashMap<String, Head>,
 }
 
+async fn migrate_policy(store: Arc<Store>, cfg: &Config) -> io::Result<()> {
+    if !crate::cluster::local_monitoring_allowed(cfg)
+        || store.read(policy::RECORD)?.as_ref().is_none_or(|document| {
+            document.value.is_null() || document.value.get("schema").is_some()
+        })
+    {
+        return Ok(());
+    }
+    let guard = account::WriterGuard::capture(&store, cfg)?;
+    tokio::task::spawn_blocking(move || policy::migrate(&store, guard))
+        .await
+        .map_err(io::Error::other)??;
+    Ok(())
+}
+
 impl Driver {
     async fn round(&mut self, store: Arc<Store>, cfg: &Config) -> io::Result<()> {
         let account_stamp = account_sync::stamp(cfg).ok_or_else(invalid)?;
@@ -218,6 +233,7 @@ impl Driver {
             self.membership = None;
             account_sync::mark_ready(cfg, account_stamp);
             conversation_sync::note_reconciled(conversation_stamp);
+            migrate_policy(store, cfg).await?;
             return Ok(());
         }
         let (revision, members) = openid_sync::current_members(&store)?;
@@ -275,6 +291,7 @@ impl Driver {
         if quorum && fresh.is_subset(&received) && takeover_ready(cfg) {
             account_sync::mark_ready(cfg, account_stamp);
             conversation_sync::note_reconciled(conversation_stamp);
+            migrate_policy(store, cfg).await?;
         } else if !takeover_ready(cfg) {
             account_sync::mark_pending();
         }

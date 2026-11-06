@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use rusqlite::params;
 use serde_json::json;
 
-use super::{DocKind, DocMeta, Error, Store};
+use super::{DocKind, DocMeta, Error, Selection, Store};
+use crate::ai_usage::{Omission, OmissionKind};
 use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
 
 #[derive(Debug, Clone)]
@@ -144,8 +145,19 @@ impl SourcePlan {
         local_id: Option<u32>,
         static_hits: Vec<String>,
     ) -> Vec<String> {
+        self.reply_measured(store, query, local_id, static_hits)
+            .lines
+    }
+
+    pub(crate) fn reply_measured(
+        &self,
+        store: &Store,
+        query: &str,
+        local_id: Option<u32>,
+        static_hits: Vec<String>,
+    ) -> Selection {
         if !self.enabled {
-            return Vec::new();
+            return Selection::default();
         }
         let docs = self
             .eligible(store, local_id, false, false)
@@ -167,8 +179,18 @@ impl SourcePlan {
                 super::FTS_CHARS,
             );
         }
-        out = bounded(out, super::FTS_LIMIT, super::FTS_CHARS);
-        let mut used = out.iter().map(|line| line.chars().count()).sum::<usize>();
+        out.extend(learned(store, query));
+        let mut selected = bounded_measured(out, super::FTS_LIMIT, super::FTS_CHARS);
+        let mut used = selected
+            .lines
+            .iter()
+            .map(|line| line.chars().count())
+            .sum::<usize>();
+        let mut skipped = static_hits.iter().filter(|line| !line.is_empty()).count();
+        let mut skipped_chars = static_hits
+            .iter()
+            .map(|line| line.chars().count())
+            .sum::<usize>();
         let mut static_used = 0;
         for line in static_hits.into_iter().take(super::STATIC_LIMIT) {
             let cost = line.chars().count();
@@ -177,16 +199,32 @@ impl SourcePlan {
             {
                 break;
             }
-            out.push(line);
+            if !line.is_empty() {
+                skipped -= 1;
+                skipped_chars -= cost;
+            }
+            selected.lines.push(line);
             static_used += cost;
             used += cost;
         }
-        out
+        if skipped > 0 {
+            selected.omissions.push(Omission {
+                kind: OmissionKind::KnowledgeSkipped,
+                items: Some(skipped.min(u32::MAX as usize) as u32),
+                chars: Some(skipped_chars as u64),
+            });
+        }
+        selected
     }
 
+    #[cfg(test)]
     pub fn caption(&self, store: &Store, query: &str) -> Vec<String> {
+        self.caption_measured(store, query).lines
+    }
+
+    pub(crate) fn caption_measured(&self, store: &Store, query: &str) -> Selection {
         if self.sources.is_none() && self.caption_docs.is_empty() && self.caption_packs.is_empty() {
-            return Vec::new();
+            return Selection::default();
         }
         let docs = self.eligible(store, None, true, true).unwrap_or_default();
         let mut hits = search(store, query, &docs).unwrap_or_default();
@@ -200,7 +238,7 @@ impl SourcePlan {
             );
         }
         // Caption 800-char chunks vs 480 budget: excerpt/skip, never take_while-stop (D).
-        super::fit_hits(
+        super::fit_hits_measured(
             hits,
             query,
             super::CAPTION_FTS_LIMIT,
@@ -214,14 +252,52 @@ impl SourcePlan {
         query: &str,
         local_id: Option<u32>,
     ) -> Result<Vec<String>, Error> {
-        search(store, query, &self.eligible(store, local_id, false, true)?)
+        let mut hits = search(store, query, &self.eligible(store, local_id, false, true)?)?;
+        if self.enabled {
+            hits.extend(learned(store, query));
+        }
+        Ok(bounded(hits, super::FTS_LIMIT, super::FTS_CHARS))
     }
+}
+
+fn learned(store: &Store, query: &str) -> Vec<String> {
+    use super::super::learning::{self, Audience, Kind};
+    learning::recall(
+        store,
+        query,
+        &Audience::Global,
+        super::now_secs(),
+        super::FTS_LIMIT,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|entry| matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary))
+    .map(|entry| {
+        format!(
+            "[学习·{}·{:?}] {}{}",
+            entry.value.topic,
+            entry.value.status,
+            entry.value.text,
+            if entry.value.context.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", entry.value.context)
+            }
+        )
+    })
+    .collect()
 }
 
 /// Reply-path budget. Oversize hits are **skipped** (not `take_while`-stopped) so
 /// a later short hit can still land. Caption uses [`super::fit_hits`] instead,
 /// which also excerpts around the query.
 fn bounded(lines: Vec<String>, slots: usize, chars: usize) -> Vec<String> {
+    bounded_measured(lines, slots, chars).lines
+}
+
+fn bounded_measured(lines: Vec<String>, slots: usize, chars: usize) -> Selection {
+    let mut skipped = lines.iter().filter(|line| !line.is_empty()).count();
+    let mut skipped_chars = lines.iter().map(|line| line.chars().count()).sum::<usize>();
     let mut out = Vec::new();
     let mut used = 0usize;
     for line in lines {
@@ -233,9 +309,25 @@ fn bounded(lines: Vec<String>, slots: usize, chars: usize) -> Vec<String> {
             continue; // skip oversize — do not block later short hits
         }
         used += cost;
+        if !line.is_empty() {
+            skipped -= 1;
+            skipped_chars -= cost;
+        }
         out.push(line);
     }
-    out
+    let omissions = if skipped > 0 {
+        vec![Omission {
+            kind: OmissionKind::KnowledgeSkipped,
+            items: Some(skipped.min(u32::MAX as usize) as u32),
+            chars: Some(skipped_chars as u64),
+        }]
+    } else {
+        Vec::new()
+    };
+    Selection {
+        lines: out,
+        omissions,
+    }
 }
 
 fn pin_ids(docs: &[DocMeta], query: &str, plan: &SourcePlan) -> Vec<String> {
@@ -308,6 +400,49 @@ fn search(store: &Store, query: &str, docs: &[DocMeta]) -> Result<Vec<String>, E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_omissions_count_only_candidates_lost_to_fitting() {
+        let selected =
+            bounded_measured(vec!["长".repeat(100), "短卡".into(), "尾卡".into()], 1, 20);
+        assert_eq!(selected.lines, ["短卡"]);
+        assert_eq!(
+            selected.omissions,
+            vec![Omission {
+                kind: OmissionKind::KnowledgeSkipped,
+                items: Some(2),
+                chars: Some(102),
+            }]
+        );
+        let selected = bounded_measured(vec!["短卡".into(), "尾卡".into()], 2, 20);
+        assert_eq!(selected.lines, ["短卡", "尾卡"]);
+        assert!(selected.omissions.is_empty());
+    }
+
+    #[test]
+    fn static_reply_omissions_keep_stop_behavior_and_exclude_disabled_sources() {
+        let temp = crate::notify::test_support::TestStore::new("usage-knowledge-omissions");
+        let mut plan = SourcePlan {
+            enabled: true,
+            ..Default::default()
+        };
+        let selected =
+            plan.reply_measured(&temp.1, "", None, vec!["长".repeat(300), "短卡".into()]);
+        assert!(selected.lines.is_empty());
+        assert_eq!(
+            selected.omissions,
+            vec![Omission {
+                kind: OmissionKind::KnowledgeSkipped,
+                items: Some(2),
+                chars: Some(302),
+            }]
+        );
+        plan.enabled = false;
+        let selected =
+            plan.reply_measured(&temp.1, "", None, vec!["长".repeat(300), "短卡".into()]);
+        assert!(selected.lines.is_empty());
+        assert!(selected.omissions.is_empty());
+    }
     #[test]
     fn legacy_preferences_and_explicit_document_overrides_share_one_rule() {
         let mut cfg = LlmConfig {

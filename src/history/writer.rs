@@ -204,6 +204,22 @@ impl Writer {
                     params![self.boot_id, self.node, at, version],
                 )?;
                 crash_sweep(&self.conn, &self.node, self.boot_id)?;
+                super::ai_usage::process_started(
+                    &self.conn,
+                    &self.node,
+                    at,
+                    crate::ai_usage::meter_boot(),
+                )?;
+            }
+            EventKind::AiUsageStarted(started) => {
+                super::ai_usage::record_started(&self.conn, &self.node, started, |text| {
+                    self.scrub(text)
+                })?;
+            }
+            EventKind::AiUsageFinished(finished) => {
+                super::ai_usage::record_finished(&self.conn, &self.node, finished, |text| {
+                    self.scrub(text)
+                })?;
             }
             EventKind::SessionStarted {
                 seq,
@@ -659,6 +675,19 @@ impl Writer {
                     ),
                     sid: None,
                 })?;
+                let payload = serde_json::json!({
+                    "version": 1,
+                    "from": from.as_deref().map(|text| self.scrub(text)),
+                    "to": to.as_deref().map(|text| self.scrub(text)),
+                    "failover": failover,
+                });
+                self.conn.execute(
+                    "UPDATE events SET payload=?2 WHERE eid=?1",
+                    params![
+                        format!("{}:{:x}:{}", self.node, self.boot_id, self.counter),
+                        payload.to_string()
+                    ],
+                )?;
             }
             EventKind::QuorumChanged { has_quorum } => {
                 self.record_event(EventRecord {

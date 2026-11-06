@@ -271,6 +271,7 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         user_text: "OreApo是什么",
         trigger: llm::Trigger::NameHit,
         purpose: llm::decide::Purpose::Conversation,
+        usage_context: None,
         speaker: Some("viewer"),
         members: false,
         image_url: None,
@@ -290,10 +291,13 @@ async fn shared_generation_sends_bili_scene_history_and_granted_knowledge_to_rea
         force_followup: false,
         output_units: Some(20),
     };
-    assert_eq!(
-        llm::generation::run(&request, || true).await.unwrap().text,
-        "YT联动在继续"
+    let generated = llm::generation::run(&request, || true);
+    let future_bytes = std::mem::size_of_val(&generated);
+    assert!(
+        future_bytes <= 16 * 1024,
+        "shared generation future uses {future_bytes} bytes"
     );
+    assert_eq!(generated.await.unwrap().text, "YT联动在继续");
     {
         let captured = seen.lock().unwrap();
         assert_eq!(captured.len(), 1);

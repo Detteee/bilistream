@@ -581,14 +581,23 @@ fn model_view(model: &LlmModel) -> Value {
 /// A corrupt record answers an empty list rather than failing the whole
 /// settings read: the panel must still be able to fix the relay, and the
 /// assistant itself treats an unreadable record the same way.
-pub(super) fn memory_view(
+pub(super) fn long_memory_view(
     store: &crate::storage::Store,
     names: &std::collections::HashMap<u32, String>,
-) -> Value {
-    match memory::load_episodes(store) {
-        Ok(episodes) => json!(episodes
-            .iter()
-            .map(|episode| json!({
+) -> (Value, Value, Value) {
+    use crate::notify::llm::learning::{Audience, Domain, Kind, Origin, Status};
+    let snapshot = match memory::panel_snapshot(store) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::debug!("LLM 助手：长期记忆读取失败：{error}");
+            return (json!([]), json!([]), Value::Null);
+        }
+    };
+    let mut episodes = snapshot
+        .episodes
+        .iter()
+        .map(|episode| {
+            json!({
                 "local_id": episode.local_id,
                 "id": memory::episode_id(episode),
                 "group": names.get(&episode.local_id).cloned().unwrap_or_default(),
@@ -596,39 +605,109 @@ pub(super) fn memory_view(
                 "at": episode.at,
                 "importance": episode.importance,
                 "expires_at": episode.expires_at,
-            }))
-            .collect::<Vec<Value>>()),
-        Err(error) => {
-            tracing::debug!("LLM 助手：情景记忆读取失败：{error}");
-            json!([])
-        }
-    }
-}
-
-/// The member profiles as the panel sees them: one row per person, named by the
-/// group they were distilled in. The key is the row's only identity — the openid
-/// it was derived from never leaves the sealed record.
-pub(super) fn member_view(
-    store: &crate::storage::Store,
-    names: &std::collections::HashMap<u32, String>,
-) -> Value {
-    match memory::load_members(store) {
-        Ok(members) => json!(members
-            .iter()
-            .map(|member| json!({
+                "memory_revision":snapshot.revision,"memory_generation":snapshot.generation,
+                "knowledge_receipt":snapshot.knowledge_receipt,
+            })
+        })
+        .collect::<Vec<Value>>();
+    let mut members = snapshot.members.iter().map(|member| {
+        let audience=match &member.origin {
+            Some(Origin::QqGroup {local_id,binding}) if *local_id==member.local_id => Some(Audience::Member {
+                domain:Domain::QqGroup {local_id:*local_id,binding:binding.clone()},origin:member.origin.clone().unwrap(),key:member.key.clone()
+            }),
+            _=>None,
+        };
+        json!({
                 "local_id": member.local_id,
                 "group": names.get(&member.local_id).cloned().unwrap_or_default(),
                 "key": member.key,
                 "label": member.label,
+                "display_name": member.display_name(),
+                "names": member.names,
+                "origin": member.origin,
                 "facts": member.facts,
+                "learned_ids": [],
+                "selection":{"legacy":true,"legacy_origin":member.origin,"audience":audience,"include_learned":false},
+                "name_editable":true,
                 "at": member.at,
-            }))
-            .collect::<Vec<Value>>()),
-        Err(error) => {
-            tracing::debug!("LLM 助手：成员档案读取失败：{error}");
-            json!([])
+                "memory_revision":snapshot.revision,"memory_generation":snapshot.generation,
+                "knowledge_receipt":snapshot.knowledge_receipt,
+            })}).collect::<Vec<Value>>();
+    for entry in snapshot
+        .learned
+        .iter()
+        .filter(|entry| !matches!(entry.value.status, Status::Retracted | Status::Disabled))
+    {
+        let local_id = match &entry.value.audience {
+            Audience::Community {
+                domain: Domain::QqGroup { local_id, .. },
+            }
+            | Audience::Member {
+                domain: Domain::QqGroup { local_id, .. },
+                ..
+            } => *local_id,
+            _ => continue,
+        };
+        if entry.value.kind == Kind::Episode {
+            episodes.push(json!({"local_id":local_id,"id":entry.id,"group":names.get(&local_id).cloned().unwrap_or_default(),
+                "text":entry.value.text,"at":entry.updated_at,"importance":3,"expires_at":entry.value.expires_at.unwrap_or(0),
+                "status":entry.value.status,"memory_revision":snapshot.revision,"memory_generation":snapshot.generation,"knowledge_receipt":snapshot.knowledge_receipt}));
+        } else if let Audience::Member { key, origin, .. } = &entry.value.audience {
+            let audience = json!(entry.value.audience);
+            let index = members.iter().position(|member| {
+                member["local_id"] == local_id
+                    && member["key"] == *key
+                    && member["selection"]["audience"] == audience
+            });
+            let index = index.unwrap_or_else(|| {
+                let named=snapshot.members.iter().find(|member|member.local_id==local_id&&member.key==*key&&member.origin.as_ref()==Some(origin));
+                members.push(json!({"local_id":local_id,"key":key,"group":names.get(&local_id).cloned().unwrap_or_default(),
+                    "label":"","display_name":named.map(|member|member.display_name()).unwrap_or_else(||format!("成员#{key}")),"names":named.map(|member|json!(member.names)).unwrap_or(json!({})),"origin":origin,"facts":"","learned_ids":[],"name_editable":false,"at":entry.updated_at,
+                    "selection":{"legacy":false,"legacy_origin":null,"audience":audience,"include_learned":false},
+                    "memory_revision":snapshot.revision,"memory_generation":snapshot.generation,"knowledge_receipt":snapshot.knowledge_receipt}));
+                members.len()-1
+            });
+            let row = &mut members[index];
+            let previous = row["facts"].as_str().unwrap_or_default();
+            let fact = if entry.value.status == Status::Candidate {
+                format!("{}（待核对）", entry.value.text)
+            } else {
+                entry.value.text.clone()
+            };
+            if previous.is_empty() {
+                row["facts"] = json!(fact);
+            } else if previous != fact {
+                row["facts"] = json!(format!("{previous}；{fact}"));
+            }
+            row["origin"] = json!(origin);
+            row["at"] = json!(row["at"].as_u64().unwrap_or(0).max(entry.updated_at));
+            if let Some(ids) = row["learned_ids"].as_array_mut() {
+                ids.push(json!(entry.id));
+            }
+            row["selection"]["include_learned"] = json!(true);
         }
     }
+    (
+        json!(episodes),
+        json!(members),
+        json!({"memory_revision":snapshot.revision,"memory_generation":snapshot.generation,"knowledge_receipt":snapshot.knowledge_receipt}),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn memory_view(
+    store: &crate::storage::Store,
+    names: &std::collections::HashMap<u32, String>,
+) -> Value {
+    long_memory_view(store, names).0
+}
+
+#[cfg(test)]
+pub(super) fn member_view(
+    store: &crate::storage::Store,
+    names: &std::collections::HashMap<u32, String>,
+) -> Value {
+    long_memory_view(store, names).1
 }
 
 /// What the panel sends when it drops one profile row.
@@ -636,6 +715,48 @@ pub(super) fn member_view(
 pub(crate) struct MemberQuery {
     local_id: u32,
     key: String,
+    expected_revision: Option<u64>,
+    expected_generation: Option<u64>,
+    expected_knowledge_receipt: Option<String>,
+    selection: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberNameUpdate {
+    local_id: u32,
+    key: String,
+    expected_revision: u64,
+    name: String,
+}
+
+pub(crate) async fn update_llm_member_name(
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(update): Json<MemberNameUpdate>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = Arc::clone(auth.runtime().membership.store());
+    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
+    match tokio::task::spawn_blocking(move || {
+        memory::set_member_name_guarded(
+            &store,
+            update.local_id,
+            &update.key,
+            update.expected_revision,
+            &update.name,
+            Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+        )
+    })
+    .await
+    {
+        Ok(Ok(revision)) => reply(StatusCode::OK, Some(json!({"revision": revision})), ""),
+        Ok(Err(error)) => super::store_error_reply(error),
+        Err(_) => reply(StatusCode::INTERNAL_SERVER_ERROR, None, "称呼保存未完成"),
+    }
 }
 
 pub(crate) async fn delete_llm_member(
@@ -647,12 +768,48 @@ pub(crate) async fn delete_llm_member(
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
+    if query.expected_revision.is_some() != query.expected_generation.is_some() {
+        return reply(StatusCode::BAD_REQUEST, None, "记忆版本参数不完整");
+    }
+    let selection = match query.selection.as_deref() {
+        Some(raw) if raw.len() <= 4096 && query.expected_revision.is_some() => {
+            match serde_json::from_str::<memory::MemberSelection>(raw) {
+                Ok(selection) => selection,
+                Err(_) => {
+                    return reply(
+                        StatusCode::BAD_REQUEST,
+                        None,
+                        "成员删除范围无效，请重新读取",
+                    )
+                }
+            }
+        }
+        Some(_) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                None,
+                "成员删除范围无效，请重新读取",
+            )
+        }
+        None => memory::MemberSelection {
+            legacy: true,
+            legacy_origin: None,
+            audience: None,
+            include_learned: false,
+        },
     };
+    let store = Arc::clone(auth.runtime().membership.store());
+    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     match tokio::task::spawn_blocking(move || {
-        memory::delete_member(&store, query.local_id, &query.key)
+        memory::delete_member_checked(
+            &store,
+            query.local_id,
+            &query.key,
+            query.expected_revision.zip(query.expected_generation),
+            query.expected_knowledge_receipt,
+            selection,
+            Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+        )
     })
     .await
     {
@@ -1110,7 +1267,12 @@ pub(crate) async fn test_llm_decide(
         trigger_reason: None,
     };
     let started = std::time::Instant::now();
-    match judge.ask(&situation).await {
+    let usage = crate::ai_usage::UsageContext::new(
+        crate::ai_usage::Purpose::Probe,
+        crate::ai_usage::Scene::Admin,
+        None,
+    );
+    match judge.ask_metered(&situation, &usage).await {
         Ok(verdict) => reply(
             StatusCode::OK,
             Some(json!({
@@ -2213,6 +2375,9 @@ pub(crate) struct MemoryQuery {
     id: Option<String>,
     #[serde(default)]
     all: bool,
+    expected_revision: Option<u64>,
+    expected_generation: Option<u64>,
+    expected_knowledge_receipt: Option<String>,
 }
 
 fn load_config(
@@ -2245,6 +2410,7 @@ fn relay_store_error(error: std::io::Error) -> RelayError {
 }
 
 /// Delete one group's episodes, or every group's when `local_id` is `None`.
+#[cfg(test)]
 fn apply_memory_delete(
     store: &crate::storage::Store,
     local_id: Option<u32>,
@@ -2264,11 +2430,31 @@ pub(crate) async fn delete_llm_memory(
     if !mutation_allowed(&auth, &headers, generation) {
         return forbidden_origin();
     }
+    if query.all
+        && (query.expected_revision.is_none() || query.expected_knowledge_receipt.is_none())
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            None,
+            "清空记忆需要当前版本，请重新读取",
+        );
+    }
+    if !query.all && query.id.is_none() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code":"invalid_field","field":"id"})),
+            "请重新读取并明确选择记忆或清空范围",
+        );
+    }
     if query.id.as_ref().is_some_and(|id| {
         query.all
             || query.local_id.is_none()
-            || id.len() != 16
-            || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !(id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || id.len() == 67
+                    && id.starts_with("le_")
+                    && id[3..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || id.starts_with("le_")
+                && (query.expected_revision.is_none() || query.expected_generation.is_none())
     }) {
         return reply(
             StatusCode::BAD_REQUEST,
@@ -2276,17 +2462,34 @@ pub(crate) async fn delete_llm_memory(
             "这条记忆的标识无效，请重新读取后再试",
         );
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
+    if query.expected_revision.is_some() != query.expected_generation.is_some() {
+        return reply(StatusCode::BAD_REQUEST, None, "记忆版本参数不完整");
+    }
+    let store = Arc::clone(auth.runtime().membership.store());
+    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     let result = tokio::task::spawn_blocking(move || {
         if query.all {
-            memory::clear_long_memory(&store, query.local_id)
+            memory::clear_long_memory_with_knowledge_receipt(
+                &store,
+                query.local_id,
+                query.expected_revision,
+                query.expected_knowledge_receipt.as_deref(),
+                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+            )
         } else if let (Some(local_id), Some(id)) = (query.local_id, query.id) {
-            memory::delete_episode(&store, local_id, &id)
+            memory::delete_episode_checked(
+                &store,
+                local_id,
+                &id,
+                query.expected_revision.zip(query.expected_generation),
+                query.expected_knowledge_receipt,
+                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+            )
         } else {
-            apply_memory_delete(&store, query.local_id)
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "记忆删除范围无效",
+            ))
         }
     })
     .await;
@@ -3600,6 +3803,341 @@ mod tests {
         let orphan = member_view(&store.1, &std::collections::HashMap::new());
         assert_eq!(orphan[0]["group"], "");
         assert_eq!(orphan[0]["key"], rows[0]["key"]);
+    }
+
+    #[tokio::test]
+    async fn member_name_api_uses_name_revision_and_keeps_duplicate_people_separate() {
+        use axum::{body::Body, http::Request, routing::post, Router};
+        use tower::ServiceExt;
+        let temporary = TestStore::new("member-name-api-cas");
+        for identity in ["first-person", "second-person"] {
+            memory::observe_member(
+                &temporary.1,
+                1,
+                identity,
+                memory::ObservedName::new("同名成员", memory::names::NameSource::QqNickname, 10)
+                    .unwrap(),
+                Arc::new(|| true),
+            )
+            .unwrap();
+        }
+        let rows = memory::load_members(&temporary.1).unwrap();
+        let target = &rows[0];
+        let auth = AuthState::open(Arc::clone(&temporary.1), None).unwrap();
+        let app = Router::new()
+            .route("/", post(update_llm_member_name))
+            .layer(Extension(auth))
+            .layer(Extension(AuthGeneration(None)));
+        let request = |revision| {
+            Request::post("/")
+            .header("content-type", "application/json").header("host", "127.0.0.1").header("origin", "http://127.0.0.1")
+            .body(Body::from(serde_json::to_vec(&json!({"local_id":1,"key":target.key,"name":"人工偏好称呼","expected_revision":revision})).unwrap())).unwrap()
+        };
+        let response = app
+            .clone()
+            .oneshot(request(target.names.revision))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app.oneshot(request(target.names.revision)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let view = member_view(&temporary.1, &std::collections::HashMap::new());
+        let rows = view.as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["display_name"] == "人工偏好称呼")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["display_name"] == "同名成员")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter().find(|row| row["key"] == target.key).unwrap()["names"]["revision"],
+            target.names.revision + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn learned_memory_projection_merges_identity_and_deletes_only_the_cas_target() {
+        use crate::notify::llm::learning::{self, Audience, Domain, Kind, Origin};
+        use axum::{body::Body, http::Request, routing::delete, Router};
+        use tower::ServiceExt;
+        let temporary = TestStore::new("learned-memory-panel-api");
+        for identity in ["qq-person", "bili-person"] {
+            memory::observe_member(
+                &temporary.1,
+                1,
+                identity,
+                memory::ObservedName::new("同名", memory::names::NameSource::QqNickname, 10)
+                    .unwrap(),
+                Arc::new(|| true),
+            )
+            .unwrap();
+        }
+        let members = memory::load_members(&temporary.1).unwrap();
+        let domain = Domain::QqGroup {
+            local_id: 1,
+            binding: "a".repeat(64),
+        };
+        let origin = Origin::QqGroup {
+            local_id: 1,
+            binding: "a".repeat(64),
+        };
+        let saved_origin = origin.clone();
+        temporary
+            .1
+            .transaction(move |transaction| {
+                let mut record = transaction.read("notify-llm-memory")?.unwrap().value;
+                for member in record["members"].as_array_mut().unwrap() {
+                    member["origin"] = json!(saved_origin);
+                }
+                transaction.write("notify-llm-memory", record)
+            })
+            .unwrap();
+        let evidence = learning::Evidence {
+            id: "e1".into(),
+            source: learning::Source::Runtime {
+                reference: "fixture_event".into(),
+                subject: "fixture_subject".into(),
+            },
+            audience: Audience::Global,
+            public_topic: true,
+            observed_at: crate::storage::now(),
+            occurred_at: None,
+            excerpt: "测试依据".into(),
+        };
+        let mut member_evidence = evidence.clone();
+        member_evidence.id = "e2".into();
+        member_evidence.source = learning::Source::Runtime {
+            reference: "fixture_member_event".into(),
+            subject: "fixture_subject".into(),
+        };
+        let values = [
+            learning::Value {
+                kind: Kind::Episode,
+                topic: "APEX".into(),
+                predicate: "活动".into(),
+                text: "本群新学到的事件".into(),
+                context: String::new(),
+                audience: Audience::Community {
+                    domain: domain.clone(),
+                },
+                status: learning::Status::Observed,
+                evidence_ids: vec!["e1".into()],
+                valid_from: None,
+                expires_at: None,
+            },
+            learning::Value {
+                kind: Kind::MemberNote,
+                topic: "成员偏好".into(),
+                predicate: "备注".into(),
+                text: "只属于第一位成员的学习备注".into(),
+                context: String::new(),
+                audience: Audience::Member {
+                    domain: domain.clone(),
+                    origin: origin.clone(),
+                    key: members[0].key.clone(),
+                },
+                status: learning::Status::Observed,
+                evidence_ids: vec!["e2".into()],
+                valid_from: None,
+                expires_at: None,
+            },
+        ];
+        let batch = learning::freeze(
+            &temporary.1,
+            learning::BatchDraft {
+                id: "lb_panel_projection".into(),
+                usage_batch_id: None,
+                captured_at: crate::storage::now(),
+                guard: learning::Guard {
+                    domain: domain.clone(),
+                    source: origin,
+                    deletion_generation: 0,
+                    memory_generation: 0,
+                    link_generation: 0,
+                    permission_generation: "test_permissions".into(),
+                },
+                cursor: 1,
+                evidence: vec![evidence, member_evidence],
+                candidates: values
+                    .iter()
+                    .cloned()
+                    .map(|value| learning::Candidate {
+                        target_id: None,
+                        expected_revision: 0,
+                        before: None,
+                        value,
+                    })
+                    .collect(),
+                usage: Default::default(),
+            },
+        )
+        .unwrap();
+        learning::commit(&temporary.1, &batch.draft.id, &batch.draft.guard).unwrap();
+        let names = std::collections::HashMap::from([(1, "示例群".into())]);
+        let (episodes, profiles, _) = long_memory_view(&temporary.1, &names);
+        assert_eq!(episodes.as_array().unwrap().len(), 1);
+        assert_eq!(profiles.as_array().unwrap().len(), 2);
+        assert_eq!(
+            profiles
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["facts"].as_str().unwrap().contains("学习备注"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            profiles
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == members[0].key)
+                .unwrap()["display_name"],
+            "同名"
+        );
+        let row = &episodes[0];
+        let path=format!("/?local_id=1&id={}&expected_revision={}&expected_generation={}&expected_knowledge_receipt={}",row["id"].as_str().unwrap(),row["memory_revision"],row["memory_generation"],row["knowledge_receipt"].as_str().unwrap());
+        let auth = AuthState::open(Arc::clone(&temporary.1), None).unwrap();
+        let app = Router::new()
+            .route("/", delete(delete_llm_memory))
+            .layer(Extension(auth))
+            .layer(Extension(AuthGeneration(None)));
+        let request = || {
+            Request::delete(&path)
+                .header("host", "127.0.0.1")
+                .header("origin", "http://127.0.0.1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        learning::mark_reviewed_guarded(&temporary.1, &batch.change_id(0), &|| true).unwrap();
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let (refreshed, _, _) = long_memory_view(&temporary.1, &names);
+        assert_eq!(refreshed[0]["memory_revision"], row["memory_revision"]);
+        let path=format!("/?local_id=1&id={}&expected_revision={}&expected_generation={}&expected_knowledge_receipt={}",refreshed[0]["id"].as_str().unwrap(),refreshed[0]["memory_revision"],refreshed[0]["memory_generation"],refreshed[0]["knowledge_receipt"].as_str().unwrap());
+        let request = || {
+            Request::delete(&path)
+                .header("host", "127.0.0.1")
+                .header("origin", "http://127.0.0.1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let (episodes, profiles, _) = long_memory_view(&temporary.1, &names);
+        assert!(episodes.as_array().unwrap().is_empty());
+        assert_eq!(profiles.as_array().unwrap().len(), 2);
+        assert!(profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["facts"].as_str().unwrap().contains("学习备注")));
+
+        let other_domain = Domain::QqGroup {
+            local_id: 1,
+            binding: "b".repeat(64),
+        };
+        let other_origin = Origin::QqGroup {
+            local_id: 1,
+            binding: "b".repeat(64),
+        };
+        let mut other_value = values[1].clone();
+        other_value.audience = Audience::Member {
+            domain: other_domain.clone(),
+            origin: other_origin.clone(),
+            key: members[0].key.clone(),
+        };
+        other_value.text = "另一绑定的独立备注".into();
+        let mut draft = batch.draft.clone();
+        draft.id = "lb_panel_other_binding".into();
+        draft.guard.domain = other_domain;
+        draft.guard.source = other_origin;
+        draft.guard.memory_generation = memory::panel_snapshot(&temporary.1).unwrap().generation;
+        draft.evidence.retain(|evidence| evidence.id == "e2");
+        draft.evidence[0].source = learning::Source::Runtime {
+            reference: "other_binding_event".into(),
+            subject: "fixture_subject".into(),
+        };
+        draft.candidates = vec![learning::Candidate {
+            target_id: None,
+            expected_revision: 0,
+            before: None,
+            value: other_value,
+        }];
+        let other_batch = learning::freeze(&temporary.1, draft).unwrap();
+        learning::commit(
+            &temporary.1,
+            &other_batch.draft.id,
+            &other_batch.draft.guard,
+        )
+        .unwrap();
+        let (_, profiles, _) = long_memory_view(&temporary.1, &names);
+        assert_eq!(profiles.as_array().unwrap().len(), 3);
+        let orphan = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["facts"] == "另一绑定的独立备注")
+            .unwrap();
+        assert_eq!(orphan["name_editable"], false);
+        assert_ne!(orphan["display_name"], "同名");
+        assert_eq!(orphan["selection"]["legacy"], false);
+        let mut url = reqwest::Url::parse("http://127.0.0.1/").unwrap();
+        url.query_pairs_mut()
+            .append_pair("local_id", "1")
+            .append_pair("key", orphan["key"].as_str().unwrap())
+            .append_pair("expected_revision", &orphan["memory_revision"].to_string())
+            .append_pair(
+                "expected_generation",
+                &orphan["memory_generation"].to_string(),
+            )
+            .append_pair(
+                "expected_knowledge_receipt",
+                orphan["knowledge_receipt"].as_str().unwrap(),
+            )
+            .append_pair("selection", &orphan["selection"].to_string());
+        let path = format!("/?{}", url.query().unwrap());
+        let auth = AuthState::open(Arc::clone(&temporary.1), None).unwrap();
+        let app = Router::new()
+            .route("/", delete(delete_llm_member))
+            .layer(Extension(auth))
+            .layer(Extension(AuthGeneration(None)));
+        let request = || {
+            Request::delete(&path)
+                .header("host", "127.0.0.1")
+                .header("origin", "http://127.0.0.1")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let (_, profiles, _) = long_memory_view(&temporary.1, &names);
+        assert_eq!(profiles.as_array().unwrap().len(), 2);
+        assert!(profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["facts"].as_str().unwrap().contains("学习备注")));
     }
 }
 

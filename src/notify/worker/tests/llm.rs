@@ -289,7 +289,6 @@ fn catalog() -> crate::notify::config::Provider {
 fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
     let (mut cfg, revision) = store::load_config(store).unwrap();
     cfg.llm.enabled = enabled;
-    // Background consolidation would add a relay call and blur reply counts.
     cfg.llm.episodic = false;
     cfg.llm.members = false;
     cfg.llm.model = "m-1".into();
@@ -303,6 +302,45 @@ fn configure_assistant(store: &Store, relay: &Relay, enabled: bool) {
         None,
     )
     .unwrap();
+}
+
+fn exhaust_learning_budget(store: &Arc<Store>) {
+    use crate::notify::llm::{learning, memory_binding};
+    let scope = memory::Scope::Group(1);
+    let binding = memory_binding::snapshot(store, scope, (0, 0, 0, 0)).unwrap();
+    let guard = learning::Guard {
+        deletion_generation: learning::generation(store, &binding.domain).unwrap(),
+        memory_generation: memory::learning::generation(store, &binding.domain).unwrap(),
+        source: memory_binding::origin_for_scope(store, scope).unwrap(),
+        domain: binding.domain,
+        link_generation: binding.link_generation,
+        permission_generation: "reply-count-fixture".into(),
+    };
+    let limits = store::load_config(store).unwrap().0.llm.learning;
+    for _ in 0..limits.batches_per_scope_hour {
+        learning::reserve_attempt(
+            store,
+            &guard,
+            &limits,
+            learning::AttemptKind::Batch,
+            now_secs(),
+        )
+        .unwrap();
+    }
+}
+
+fn reference_message(body: &Value) -> &str {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|message| {
+            (message["role"] == "system")
+                .then(|| message["content"].as_str())
+                .flatten()
+        })
+        .expect("the reference is the final system message")
 }
 
 fn configure_image_roles(store: &Store, writer: &Relay, eyes: &Relay, direct_pixels: bool) {
@@ -452,6 +490,7 @@ fn judged<'a>(
             informative: true,
         }),
         judged_trigger: Some(crate::notify::llm::Trigger::Judged),
+        usage_context: None,
     }
 }
 
@@ -497,6 +536,7 @@ fn private(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
 
 fn at(content: &str, msg_id: &str, now: u64) -> GatewayEvent {
     GatewayEvent::GroupAt {
+        observed_name: None,
         rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
@@ -515,6 +555,61 @@ async fn worker_with(store: &Arc<Store>) -> (Worker, u64) {
     worker.apply_digest(&single_node(), false, now);
     worker.ensure_control_baseline(now).await;
     (worker, now)
+}
+
+#[tokio::test]
+async fn real_outer_names_reach_durable_members_without_facts_or_model_calls() {
+    crate::install_crypto_provider();
+    let mock = MockQq::start().await;
+    let relay = Relay::start([]).await;
+    let (_temp, store) = store();
+    configure(&store, &mock, OPENID);
+    configure_assistant(&store, &relay, true);
+    tick_the_assistant(&store);
+    let (mut cfg, revision) = store::load_config(&store).unwrap();
+    cfg.llm.members = true;
+    cfg.llm.auto = false;
+    store::save_config(&store, &cfg, revision).unwrap();
+    let (mut worker, now) = worker_with(&store).await;
+    for (index, identity, name) in [
+        (0, "outer-speaker-a", "小明"),
+        (1, "outer-speaker-a", "改名后"),
+        (2, "outer-speaker-b", "改名后"),
+    ] {
+        let event = gateway::parse_dispatch("GROUP_MESSAGE_CREATE", &json!({
+            "group_openid":GROUP,"id":format!("observed-{index}"),"content":"路过看看",
+            "author":{"member_openid":identity,"card":name},
+            "message_type":101,"msg_elements":[{"author":{"member_openid":"forwarded-speaker","card":"转发内作者"},"content":"不是外层发言人"}]
+        }), now + index).unwrap();
+        worker.handle_gateway_event(event).await;
+    }
+    let rows = memory::load_members(&store).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].key, rows[1].key);
+    assert!(rows
+        .iter()
+        .all(|member| member.display_name() == "改名后" && member.facts.is_empty()));
+    assert_eq!(
+        rows.iter()
+            .flat_map(|member| &member.names.aliases)
+            .map(|name| name.value.as_str())
+            .collect::<Vec<_>>(),
+        ["小明"]
+    );
+    let log = worker
+        .participation
+        .lock()
+        .unwrap()
+        .judge_snapshot(GROUP, now + 3)
+        .log;
+    assert!(log
+        .iter()
+        .any(|line| line.speaker_label().contains("改名后")));
+    assert!(log
+        .iter()
+        .all(|line| !line.speaker_label().contains("outer-speaker")));
+    assert_eq!(relay.calls(), 0);
+    assert!(mock.messages().is_empty());
 }
 
 #[tokio::test]
@@ -637,10 +732,14 @@ async fn a_jev_approved_question_assembles_transcript_memory_glossary_and_knowle
     let messages = requests[0].1["messages"].as_array().unwrap();
     assert_eq!(
         messages.len(),
-        3,
-        "one stable head, one reference block and the current user line"
+        4,
+        "stable head, selected identity, reference block and current user line"
     );
-    let reference = messages[1]["content"].as_str().unwrap();
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("当前选定角色形象"));
+    let reference = reference_message(&requests[0].1);
     assert_eq!(reference.matches("先前机器人回复证据").count(), 1);
     for evidence in [
         "【群聊记录】",
@@ -699,6 +798,7 @@ async fn two_hundred_busy_lines_in_ten_minutes_stay_within_jev_share_and_an_at_a
     configure_judge(&store, &judge);
     switch_auto(&store);
     tick_the_assistant(&store);
+    exhaust_learning_budget(&store);
     let (mut worker, now) = worker_with(&store).await;
     {
         let mut book = worker.participation.lock().unwrap();
@@ -816,6 +916,7 @@ async fn a_busy_room_samples_near_the_judge_target_with_fixed_rolls() {
     configure_judge(&store, &judge);
     switch_auto(&store);
     tick_the_assistant(&store);
+    exhaust_learning_budget(&store);
     let (mut worker, now) = worker_with(&store).await;
     {
         let mut book = worker.participation.lock().unwrap();
@@ -1026,8 +1127,8 @@ async fn a_group_reply_reads_its_own_earlier_answer_from_the_transcript() {
         .iter()
         .filter_map(|message| message["role"].as_str())
         .collect();
-    assert_eq!(roles, ["system", "system", "user"], "{body}");
-    let tail = messages[1]["content"].as_str().unwrap_or_default();
+    assert_eq!(roles, ["system", "system", "system", "user"], "{body}");
+    let tail = reference_message(body);
     assert!(tail.contains("【群聊记录】"), "{tail}");
     assert!(tail.contains("- 你: 在的"), "{tail}");
     assert!(tail.contains("在吗（对你说的）"), "{tail}");
@@ -1440,6 +1541,7 @@ async fn an_image_attachment_is_only_offered_to_a_vision_route() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-img-1".into(),
@@ -1556,6 +1658,7 @@ async fn failed_or_missing_image_view_keeps_a_picture_only_reply() {
         }
         worker
             .handle_gateway_event(GatewayEvent::GroupAt {
+                observed_name: None,
                 rich: None,
                 openid: GROUP.into(),
                 msg_id: "picture-only".into(),
@@ -1756,6 +1859,7 @@ async fn image_and_provider_fallback_do_not_renew_the_slow_tool_deadline() {
     let started = tokio::time::Instant::now();
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "deadline-image".into(),
@@ -1828,6 +1932,7 @@ async fn a_voice_message_reaches_the_relay_as_qqs_transcript() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-voice-1".into(),
@@ -1864,6 +1969,7 @@ async fn a_voice_message_without_a_transcript_says_it_cannot_hear() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-voice-2".into(),
@@ -1942,6 +2048,7 @@ async fn two_groups_never_see_each_others_memory() {
     worker.cfg.llm.episodic = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: OTHER.into(),
             msg_id: "g-two-1".into(),
@@ -2220,9 +2327,12 @@ async fn a_private_reply_continues_the_passive_sequence() {
         received_at: now,
         replies_used: 1,
     });
+    worker.note_arrival(Chat::C2c, OPENID, "c-seq-1", now);
     worker.answer_private_chat(OPENID, "c-seq-1", "在吗", None, None, now);
     let messages = wait_messages(&mock, 1).await;
     assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(messages[0].1["content"], "在的");
     assert_eq!(messages[0].1["msg_seq"], 2, "接着已用掉的那个号往后排");
 }
 
@@ -2237,6 +2347,7 @@ fn switch_auto(store: &Store) {
 /// A full message, with the server's own mention verdict.
 fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        observed_name: None,
         rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
@@ -2253,6 +2364,7 @@ fn full(content: &str, msg_id: &str, at: u64, mentions_bot: bool) -> GatewayEven
 /// A routine message from the widened range: no `@` anywhere near it.
 fn chat(content: &str, msg_id: &str, at: u64) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        observed_name: None,
         rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
@@ -2325,6 +2437,7 @@ async fn our_own_messages_never_trigger_a_reply() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupMessage {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-auto-3".into(),
@@ -2370,6 +2483,7 @@ async fn a_message_already_answered_as_an_at_is_not_answered_twice() {
 /// A routine message that quotes another one, the way QQ pushes it.
 fn quoting(content: &str, msg_id: &str, at: u64, ids: &[&str], quoted: &str) -> GatewayEvent {
     GatewayEvent::GroupMessage {
+        observed_name: None,
         rich: None,
         openid: GROUP.into(),
         msg_id: msg_id.into(),
@@ -2516,6 +2630,7 @@ async fn an_at_that_quotes_a_member_hands_the_quote_to_the_model() {
 
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "g-quote-6".into(),
@@ -2618,6 +2733,7 @@ async fn a_member_profile_only_reaches_the_group_it_was_distilled_in() {
     worker.cfg.llm.members = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: OTHER.into(),
             msg_id: "g-profile-1".into(),
@@ -2674,6 +2790,7 @@ async fn a_speaker_without_a_profile_adds_no_member_section() {
     worker.cfg.llm.members = true;
     worker
         .handle_gateway_event(GatewayEvent::GroupAt {
+            observed_name: None,
             rich: None,
             openid: OTHER.into(),
             msg_id: "g-profile-2".into(),
@@ -2802,7 +2919,7 @@ async fn scoped_pack_keys_send_only_the_allowed_picture_and_keep_text_for_other_
     assert_eq!(sent[2].1["content"], "剩下的文字");
     assert_ne!(sent[2].1["msg_type"], 7);
     let requests = relay.seen.lock().unwrap();
-    let reference = requests[0].1["messages"][1]["content"].as_str().unwrap();
+    let reference = reference_message(&requests[0].1);
     assert!(reference.contains("allowed:general") && reference.contains("适合日常聊天"));
     assert!(!reference.contains("other:general"));
 }
@@ -3368,6 +3485,7 @@ async fn the_judge_sees_ignored_lines_and_other_bots() {
     // must know it spoke.
     worker
         .handle_gateway_event(GatewayEvent::GroupMessage {
+            observed_name: None,
             rich: None,
             openid: GROUP.into(),
             msg_id: "judge-other".into(),
@@ -3921,86 +4039,173 @@ async fn the_caption_uses_the_rosters_pet_name_not_the_channel_title() {
 
 #[tokio::test]
 async fn background_consolidation_merges_two_eligible_members_in_one_call() {
+    use crate::notify::llm::{learning, memory_binding};
+
     crate::install_crypto_provider();
     let mock = MockQq::start().await;
-    let a = "private-member-a";
-    let b = "private-member-b";
-    let c = "private-unaddressed";
+    let first_author = "private-member-a";
+    let second_author = "private-member-b";
+    let bystander = "private-unaddressed";
     let label = |openid| {
         crate::notify::llm::room::Speaker::Member(crate::notify::llm::room::member_label(Some(
             openid,
         )))
         .label()
     };
-    let mut notes = serde_json::Map::new();
-    for (author, facts) in [
-        (a, "喜欢美式，也看联动"),
-        (b, "爱喝茶"),
-        (c, "不得写入的旁观者备注"),
-    ] {
-        notes.insert(label(author), json!({ "label": "", "facts": facts }));
-    }
+    let changes = json!([
+        {"kind":"episode","topic":"周五联动","predicate":"计划","text":"周五一起看联动","context":"本群约定","evidence_ids":["e2"],"target":null,"member":null,"uncertain":false,"expires_days":7},
+        {"kind":"member_note","topic":"交流偏好","predicate":"interests","text":"喜欢美式，也看联动","context":"本人消息","evidence_ids":["e2"],"target":null,"member":label(first_author),"uncertain":false,"expires_days":null},
+        {"kind":"member_note","topic":"饮品偏好","predicate":"drink_preference","text":"爱喝茶","context":"本人消息","evidence_ids":["e1"],"target":null,"member":label(second_author),"uncertain":false,"expires_days":null}
+    ]);
     let relay = Relay::start([(
         200,
-        answer(&json!({ "episodes": ["周五一起看联动"], "members": notes }).to_string()),
+        answer(&json!({"changes":changes,"public_claims":[],"search":null}).to_string()),
     )])
     .await;
     let (_temp, store) = store();
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
-    memory::save_member(&store, 1, a, "阿甲", "喜欢美式", 100).unwrap();
-    let (mut worker, now) = worker_with(&store).await;
-    worker.cfg.llm.episodic = true;
-    worker.cfg.llm.members = true;
+    let (mut config, revision) = store::load_config(&store).unwrap();
+    config.llm.episodic = true;
+    config.llm.members = true;
+    store::save_config(&store, &config, revision).unwrap();
+    memory::save_member(&store, 1, first_author, "阿甲", "喜欢美式", 100).unwrap();
+    memory::save_member(&store, 1, bystander, "阿丙", "保留既有备注", 100).unwrap();
+    memory::observe_member(
+        &store,
+        1,
+        first_author,
+        memory::ObservedName::new(
+            "甲的观察名",
+            memory::names::NameSource::QqNickname,
+            now_secs(),
+        )
+        .unwrap(),
+        Arc::new(|| true),
+    )
+    .unwrap();
+    let sealed_before = store.read(memory::MEMORY_RECORD).unwrap().unwrap().value;
+    let binding = memory_binding::snapshot(&store, memory::Scope::Group(1), (0, 0, 0, 0)).unwrap();
+    let origin = memory_binding::origin_for_scope(&store, memory::Scope::Group(1)).unwrap();
+    let (worker, now) = worker_with(&store).await;
     {
         let mut book = worker.participation.lock().unwrap();
-        for i in 0..20 {
-            let author = [a, b, c][i % 3];
-            let signal = if i < 2 {
+        for index in 0..20 {
+            let author = [first_author, second_author, bystander][index % 3];
+            let signal = if index < 2 {
                 participation::Signal::Addressed
             } else {
                 participation::Signal::Skip
             };
+            let text = if author == first_author {
+                "我喜欢美式，也看联动，周五一起看联动"
+            } else if author == second_author {
+                "我爱喝茶"
+            } else {
+                "我只是在旁边看大家聊天"
+            };
             let line = crate::notify::llm::room::LogLine::member(
                 now,
                 Some(author),
-                "有依据的群聊",
+                text,
                 false,
                 false,
-                format!("memory-{i}"),
+                format!("memory-{index}"),
             );
             book.entry_from(GROUP, now, line, signal, Some(author));
         }
     }
     worker.maybe_consolidate(now);
     worker.maybe_consolidate(now);
-    for _ in 0..400 {
-        if worker.participation.lock().unwrap().consolidating() == 0 {
-            break;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while worker.participation.lock().unwrap().consolidating() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    })
+    .await
+    .unwrap();
     assert_eq!(relay.calls(), 1);
     let request = &relay.requests()[0].1;
     assert!(request.get("tools").is_none());
     assert!((768..=2048).contains(&request["max_tokens"].as_u64().unwrap()));
     let input = request["messages"][1]["content"].as_str().unwrap();
     assert!(input.contains("喜欢美式"));
-    for author in [a, b, c] {
+    for author in [first_author, second_author, bystander] {
         assert!(!input.contains(author));
     }
-    assert!(memory::profile(&store, memory::Scope::Group(1), a)
-        .unwrap()
-        .contains("也看联动"));
-    assert!(memory::profile(&store, memory::Scope::Group(1), b)
-        .unwrap()
-        .contains("爱喝茶"));
-    assert!(memory::profile(&store, memory::Scope::Group(1), c).is_none());
-    assert_eq!(memory::load_episodes(&store).unwrap().len(), 1);
+    assert!(
+        memory::learning::profile_for(&store, &binding.domain, &origin, first_author)
+            .unwrap()
+            .contains("也看联动")
+    );
+    assert!(
+        memory::learning::profile_for(&store, &binding.domain, &origin, second_author)
+            .unwrap()
+            .contains("爱喝茶")
+    );
+    let bystander_profile = memory::profile(&store, memory::Scope::Group(1), bystander).unwrap();
+    assert!(bystander_profile.contains("保留既有备注"));
+    assert_eq!(
+        memory::learning::profile_for(&store, &binding.domain, &origin, bystander),
+        Some(bystander_profile)
+    );
+    assert_eq!(
+        store.read(memory::MEMORY_RECORD).unwrap().unwrap().value,
+        sealed_before
+    );
+    let entries = learning::list(&store, 10).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.value.kind == learning::Kind::Episode)
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.value.kind == learning::Kind::MemberNote)
+            .count(),
+        2
+    );
+    let bystander_audience =
+        memory::learning::member_audience_for(&store, &binding.domain, &origin, bystander).unwrap();
+    assert!(!entries.iter().any(|entry| {
+        entry.value.kind == learning::Kind::MemberNote && entry.value.audience == bystander_audience
+    }));
+    let first_note = entries
+        .iter()
+        .find(|entry| entry.value.text == "喜欢美式，也看联动")
+        .unwrap();
+    let second_note = entries
+        .iter()
+        .find(|entry| entry.value.text == "爱喝茶")
+        .unwrap();
+    for (entry, message_id) in [(first_note, "memory-18"), (second_note, "memory-19")] {
+        let source = learning::evidence(&store, &entry.value.evidence_ids[0]).unwrap();
+        let learning::Audience::Member { key, .. } = &entry.value.audience else {
+            panic!("member audience")
+        };
+        assert!(
+            matches!(source.source, learning::Source::Message { message_id: actual, speaker_key: Some(speaker), .. } if actual == message_id && speaker == *key)
+        );
+    }
+    worker.maybe_consolidate(now + 1);
+    assert_eq!(worker.participation.lock().unwrap().consolidating(), 0);
+    assert_eq!(relay.calls(), 1);
+    assert_eq!(
+        learning::batches(&store, 10)
+            .unwrap()
+            .iter()
+            .map(|batch| batch.usage.model_attempts)
+            .sum::<u32>(),
+        1
+    );
     let book = worker.participation.lock().unwrap().snapshot(now);
     assert_eq!(book.groups[0].memory_status.outcome, Some("ok"));
     assert_eq!(book.groups[0].memory_status.counts.members, 2);
+    assert_eq!(book.groups[0].memory_status.counts.episodes, 1);
     assert!(
         mock.messages().is_empty(),
         "consolidation sends no chat message"
@@ -4049,7 +4254,7 @@ async fn ordinary_glossary_slang_reaches_jev_and_the_reply_reference() {
     worker.handle_gateway_event(verdict).await;
     wait_messages(&mock, 1).await;
     let body = &relay.requests()[0].1;
-    let reference = body["messages"][1]["content"].as_str().unwrap();
+    let reference = reference_message(body);
     assert!(reference.contains("【梗参考】"));
     assert!(reference.contains("可能不准确"));
     assert!(reference.contains("群里用来接这个梗"));

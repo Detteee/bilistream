@@ -89,7 +89,7 @@ pub(crate) fn parse(room_id: u64, info: &Value, at: u64) -> Option<ChatEvent> {
         .as_str()
         .filter(|name| !name.trim().is_empty())
         .or_else(|| info[2][1].as_str())
-        .unwrap_or("未知观众");
+        .unwrap_or("");
     let extra = match &nested["extra"] {
         Value::String(raw) if raw.len() <= 16 * 1024 => {
             serde_json::from_str(raw).unwrap_or(Value::Null)

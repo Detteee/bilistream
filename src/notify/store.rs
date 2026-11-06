@@ -811,6 +811,21 @@ where
     let _publication = super::llm::knowledge::replication::publication(store)?;
     let receipt = super::llm::knowledge::replication::receipt(store)?;
     super::bot_profile::preserve_resource_binding(store)?;
+    if copy
+        .bot_profile
+        .as_ref()
+        .is_some_and(|profile| profile.meta.knowledge_receipt == receipt)
+    {
+        let behavior = super::llm::learning::behavior_index(store)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if copy
+            .bot_profile
+            .as_ref()
+            .is_some_and(|profile| profile.meta.behavior_fingerprints != behavior)
+        {
+            return Err(invalid_copy());
+        }
+    }
     let copy = copy.clone();
     let holder = holder.map(str::to_string);
     store.transaction(move |tx| {

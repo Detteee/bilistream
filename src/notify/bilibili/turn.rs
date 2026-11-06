@@ -9,7 +9,11 @@ pub(super) fn with_live_guard(original: Guard, live: Option<Guard>) -> Guard {
 }
 
 pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: &Arc<AtomicBool>) {
-    let Candidate { event, id } = candidate;
+    let Candidate {
+        event,
+        id,
+        memory_binding,
+    } = candidate;
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
         return;
     };
@@ -19,10 +23,17 @@ pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: 
         return;
     }
     if (ctx.cfg.cluster.enabled && !sync::reconciled())
-        || !policy.enabled
+        || !policy.chat_enabled()
         || event.room_id != account.room_id
         || now().saturating_sub(event.at) > JOB_SECS
         || !(guard)()
+        || !memory_binding.is_current(&ctx.store, memory_binding.source_binding)
+        || room
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .memory_binding
+            .as_ref()
+            != Some(&memory_binding)
     {
         return;
     }
@@ -35,7 +46,11 @@ pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: 
         return;
     }
     if llm::memory::Memory::scope_busy(&ctx.memory, scope) {
-        room.lock().unwrap_or_else(|p| p.into_inner()).pending = Some(Candidate { event, id });
+        room.lock().unwrap_or_else(|p| p.into_inner()).pending = Some(Candidate {
+            event,
+            id,
+            memory_binding,
+        });
         return;
     }
     let judge = llm::decide::Judge::new(&cfg.decide, &settings.llm_decide_key);
@@ -101,7 +116,11 @@ pub(super) async fn admit(room: &Arc<Mutex<Room>>, candidate: Candidate, alive: 
             account,
             policy,
             guard,
-            Candidate { event, id },
+            Candidate {
+                event,
+                id,
+                memory_binding,
+            },
             plan,
             judge,
             lease,
@@ -126,10 +145,19 @@ async fn answer(
     if !(guard)() {
         return;
     }
-    let Candidate { event, id } = candidate;
+    let Candidate {
+        event,
+        id,
+        memory_binding,
+    } = candidate;
+    if !memory_binding.is_current(&ctx.store, memory_binding.source_binding) {
+        return;
+    }
     let id = id.as_str();
     let at = now();
     let key = group(event.room_id);
+    let mut usage_context = llm::usage::context(crate::ai_usage::Purpose::Reply, lease.scope());
+    llm::usage::bind(&mut usage_context, Some(&memory_binding));
     let (trigger, purpose, brief, followup) = match plan {
         participation::Plan::Answer(answer) => (answer.trigger, answer.purpose, None, false),
         participation::Plan::AskJudge(view) => {
@@ -166,7 +194,7 @@ async fn answer(
                 trigger_reason: Some("bilibili"),
                 bilibili: true,
             };
-            let verdict = judge.ask(&situation).await;
+            let verdict = judge.ask_metered(&situation, &usage_context).await;
             if !(guard)() {
                 return;
             }
@@ -251,6 +279,7 @@ async fn answer(
         user_text: &event.text,
         trigger,
         purpose,
+        usage_context: Some(&usage_context),
         speaker: speaker.as_deref(),
         members: policy.members,
         image_url: None,
@@ -277,13 +306,21 @@ async fn answer(
     }
     let generated = match generated {
         Ok(generated) => generated,
-        Err(fail) => {
+        Err(llm::generation::Error::Revoked) => return,
+        Err(llm::generation::Error::Model { fail, .. }) => {
             tracing::warn!("直播间助手生成失败：{}", fail.operator_reason());
             return;
         }
     };
     let (text, selected) = llm::split_sticker(&generated.text);
+    let logical = crate::danmaku_bot::text::normalize(&text);
+    let fragments =
+        crate::danmaku_bot::text::render(&text, transport::length(&account).units).concat();
+    if !generated.behavior.allows(&logical) || !generated.behavior.allows(&fragments) {
+        return;
+    }
     let guard = with_live_guard(guard, generated.live_guard);
+    let guard = with_live_guard(guard, Some(generated.context_guard));
     if !guard() { return; }
     let native = stickers.get(selected.as_deref()).filter(|native| native.is_current(&ctx.store, &account));
     if text.trim().is_empty() && native.is_none() {

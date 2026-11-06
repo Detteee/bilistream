@@ -127,6 +127,67 @@ static FAVORITES: LazyLock<List> = LazyLock::new(List::new);
 /// `notify_one` keeps one permit while the worker is busy.
 static WAKE: Notify = Notify::const_new();
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct CachedLearningStream {
+    pub id: String,
+    pub title: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub platform: String,
+}
+
+pub(crate) fn cached_learning_streams(
+    channel_ids: &[String],
+) -> Option<(Vec<CachedLearningStream>, Instant)> {
+    let snapshot = CHANNELS.snapshot()?;
+    cached_learning_rows(&snapshot, channel_ids, Instant::now())
+}
+
+fn cached_learning_rows(
+    snapshot: &StreamListSnapshot,
+    channel_ids: &[String],
+    now: Instant,
+) -> Option<(Vec<CachedLearningStream>, Instant)> {
+    let observed = snapshot.holodex_ok_at?;
+    if now.checked_duration_since(observed)? > 2 * HOLODEX_EVERY || channel_ids.len() > 8 {
+        return None;
+    }
+    let rows =
+        snapshot
+            .items
+            .iter()
+            .filter(|item| item.status == "live" && channel_ids.contains(&item.channel.id))
+            .filter_map(|item| {
+                let platform =
+                    if item.link.as_deref().is_some_and(|link| {
+                        crate::plugins::niconico::live_id_from_link(link).is_some()
+                    }) {
+                        "NC"
+                    } else if item.link.as_deref().is_some_and(|link| {
+                        crate::plugins::twitch::channel_id_from_url(link).is_some()
+                    }) {
+                        "TW"
+                    } else if item.stream_type != "placeholder" {
+                        "YT"
+                    } else {
+                        return None;
+                    };
+                if item.id.is_empty() || item.id.len() > 256 || item.title.trim().is_empty() {
+                    return None;
+                }
+                Some(CachedLearningStream {
+                    id: item.id.clone(),
+                    title: crate::notify::format::clip(&item.title, 200),
+                    channel_id: item.channel.id.clone(),
+                    channel_name: crate::notify::format::clip(&item.channel.name, 64),
+                    platform: platform.into(),
+                })
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+    (!rows.is_empty()).then_some((rows, observed))
+}
+
 fn list(kind: ListKind) -> &'static List {
     match kind {
         ListKind::Channels => &CHANNELS,
@@ -540,5 +601,45 @@ mod tests {
         assert!(ok_at.is_some());
         note_failure(&mut state, "down".to_string());
         assert_eq!(state.holodex_ok_at, ok_at);
+    }
+
+    #[test]
+    fn learning_reads_only_selected_fresh_live_titles() {
+        let now = Instant::now();
+        let item = |channel: &str, title: &str, status: &str| {
+            serde_json::from_value::<StreamItem>(serde_json::json!({
+                "id":format!("{channel}-stream"),"title":title,"type":"stream","status":status,
+                "channel":{"id":channel,"name":channel}
+            }))
+            .unwrap()
+        };
+        let mut snapshot = StreamListSnapshot {
+            items: vec![
+                item("UCkamito", "新シーズンw/ヘンディーさくちゃん", "live"),
+                item("UCother", "其他频道的标题", "live"),
+                item("UCkamito", "过去的标题", "past"),
+            ],
+            holodex_ok_at: Some(now),
+            holodex_every: HOLODEX_EVERY,
+        };
+        let requested = vec!["UCkamito".into()];
+        let (rows, observed) = cached_learning_rows(&snapshot, &requested, now).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "新シーズンw/ヘンディーさくちゃん");
+        assert_eq!(observed, now);
+        assert!(cached_learning_rows(&snapshot, &[], now).is_none());
+        assert!(cached_learning_rows(
+            &snapshot,
+            &requested,
+            now + 2 * HOLODEX_EVERY + Duration::from_secs(1)
+        )
+        .is_none());
+        snapshot.items[0].title = "更新后的联动标题".into();
+        assert_ne!(
+            cached_learning_rows(&snapshot, &requested, now).unwrap().0[0].title,
+            rows[0].title
+        );
+        snapshot.holodex_ok_at = None;
+        assert!(cached_learning_rows(&snapshot, &requested, now).is_none());
     }
 }

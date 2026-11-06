@@ -6,6 +6,9 @@ use crate::config::Config;
 use crate::history::query::{
     self, BadRequest, EventsPage, Query, SessionsPage, StatsParts, SummaryParts,
 };
+use crate::history::read::{
+    acquire_db_slot, install_query_deadline, read_database, QUERIES, QUERY_TIMEOUT,
+};
 use crate::history::MissingNode;
 use axum::{
     extract::Query as Params,
@@ -18,40 +21,18 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(3);
-const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const QUERY_ADMISSION_TIMEOUT: Duration = Duration::from_millis(750);
 pub(crate) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 // Coordinator requests keep their own bound while waiting for the network.
 // Peer reads never acquire this gate: two dashboards must not reserve the
 // permits that their reciprocal peer reads need to finish.
-static COORDINATORS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-static QUERIES: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+pub(super) static COORDINATORS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
-fn install_query_deadline(
-    conn: &rusqlite::Connection,
-    deadline: std::time::Instant,
-) -> rusqlite::Result<()> {
-    // SQLite owns this callback while the blocking task is detached from a
-    // cancelled HTTP caller. Cancellation cannot remove the query deadline.
-    conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))
-}
-
-async fn acquire_db_slot(
-    queries: &Arc<tokio::sync::Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
-    tokio::time::timeout(QUERY_ADMISSION_TIMEOUT, Arc::clone(queries).acquire_owned())
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| "统计查询繁忙".to_string())
-}
-
-async fn admitted_query(
+pub(super) async fn admitted_query(
     queries: &tokio::sync::Semaphore,
     response: impl Future<Output = Response>,
 ) -> Response {
@@ -68,7 +49,7 @@ fn ok(data: Value) -> Response {
 /// Hash the actual merged representation, including peer rows and partial
 /// coverage. A peer commit therefore invalidates an otherwise unchanged
 /// coordinator, and open-session durations also get an honest validator.
-fn conditional_ok(data: Value, headers: &HeaderMap, query_key: &str) -> Response {
+pub(super) fn conditional_ok(data: Value, headers: &HeaderMap, query_key: &str) -> Response {
     use sha2::{Digest, Sha256};
     let bytes = match serde_json::to_vec(&json!({"success":true,"data":data})) {
         Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => bytes,
@@ -257,7 +238,7 @@ mod conditional_tests {
     }
 }
 
-fn fail(status: StatusCode, message: &str) -> Response {
+pub(super) fn fail(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({ "success": false, "message": message })),
@@ -302,6 +283,13 @@ pub(crate) fn resolve_scope(cfg: &Config, raw: Option<&str>) -> Result<Scope, Ba
 pub(crate) struct PeerRequest {
     pub name: String,
     pub query: Query,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerEnvelope {
+    name: String,
+    query: Value,
 }
 
 type PeerFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, MissingNode>> + Send + 'a>>;
@@ -432,58 +420,6 @@ async fn run_local(req: PeerRequest, node: String) -> Result<Value, String> {
         None => Ok(empty_parts(&req, &node)),
     })
     .await
-}
-
-/// Shared execution boundary: the blocking reader owns both its permit and
-/// its SQLite deadline independently of its HTTP caller's lifetime.
-async fn read_database(
-    path: std::path::PathBuf,
-    queries: &Arc<tokio::sync::Semaphore>,
-    read: impl FnOnce(Option<&rusqlite::Connection>) -> rusqlite::Result<Value> + Send + 'static,
-) -> Result<Value, String> {
-    let permit = acquire_db_slot(queries).await?;
-    let deadline = std::time::Instant::now() + QUERY_TIMEOUT;
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::task::spawn_blocking(move || {
-        // The SQL work owns the permit even if its HTTP caller disappears
-        // or times out while SQLite is processing the interrupt.
-        let _permit = permit;
-        if !path.exists() {
-            return read(None).map_err(|error| error.to_string());
-        }
-        let conn = crate::history::schema::open_ro(&path).map_err(|e| e.to_string())?;
-        if std::time::Instant::now() >= deadline {
-            return Err("统计查询超时".into());
-        }
-        install_query_deadline(&conn, deadline).map_err(|error| error.to_string())?;
-        let _ = tx.send(conn.get_interrupt_handle());
-        read(Some(&conn)).map_err(|e| {
-            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
-                "统计查询超时".into()
-            } else {
-                e.to_string()
-            }
-        })
-    });
-    let interrupt = tokio::time::timeout(QUERY_TIMEOUT, rx)
-        .await
-        .ok()
-        .and_then(Result::ok);
-    match tokio::time::timeout(
-        deadline.saturating_duration_since(std::time::Instant::now()),
-        task,
-    )
-    .await
-    {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("统计查询失败".into()),
-        Err(_) => {
-            if let Some(handle) = interrupt {
-                handle.interrupt();
-            }
-            Err("统计查询超时".into())
-        }
-    }
 }
 
 /// Key a clamping peer adds to its reply; stripped by the coordinator.
@@ -1031,10 +967,53 @@ pub async fn status(headers: HeaderMap) -> Response {
 /// signer before this runs), and any body that is not a valid history
 /// query is a 400 before the database is opened.
 pub async fn peer_history(
-    body: Result<Json<PeerRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<PeerEnvelope>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let Ok(Json(mut req)) = body else {
+    let Ok(Json(envelope)) = body else {
         return fail(StatusCode::BAD_REQUEST, "统计查询无效");
+    };
+    if matches!(
+        envelope.name.as_str(),
+        "ai_usage" | "ai_usage_requests" | "ai_usage_context"
+    ) {
+        return super::ai_usage::peer(&envelope.name, envelope.query).await;
+    }
+    if envelope.name == "runtime" {
+        let Ok(mut query) =
+            serde_json::from_value::<crate::history::runtime::RuntimeQuery>(envelope.query)
+        else {
+            return fail(StatusCode::BAD_REQUEST, "运行历史查询无效");
+        };
+        if let Err(error) = query.validate(crate::storage::now() as i64) {
+            return fail(StatusCode::BAD_REQUEST, &error);
+        }
+        let cfg = match crate::config::load_config().await {
+            Ok(cfg) => cfg,
+            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "读取配置失败"),
+        };
+        if !query.nodes.iter().all(|node| {
+            node == &local_node(&cfg) || cfg.cluster.peers.iter().any(|peer| &peer.node_id == node)
+        }) {
+            return fail(StatusCode::BAD_REQUEST, "未知节点");
+        }
+        return match crate::history::runtime::local_recent(local_node(&cfg), query).await {
+            Ok(page) => {
+                let value = serde_json::to_value(page).unwrap_or(Value::Null);
+                if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > 31 * 1024) {
+                    fail(StatusCode::PAYLOAD_TOO_LARGE, "运行历史结果过大")
+                } else {
+                    ok(value)
+                }
+            }
+            Err(_) => fail(StatusCode::SERVICE_UNAVAILABLE, "运行历史暂不可用"),
+        };
+    }
+    let Ok(query) = serde_json::from_value::<Query>(envelope.query) else {
+        return fail(StatusCode::BAD_REQUEST, "统计查询无效");
+    };
+    let mut req = PeerRequest {
+        name: envelope.name,
+        query,
     };
     let cfg = match crate::config::load_config().await {
         Ok(cfg) => cfg,

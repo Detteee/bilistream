@@ -11,6 +11,14 @@ export const CHUNK_ERROR_TITLE = '统计模块加载失败';
 export const CHUNK_ERROR_BODY = '页面可能已更新，请重新加载后再试。';
 export const CHUNK_ERROR_BUTTON = '重新加载页面';
 
+export function usageNavigationTarget(detail, now = Math.floor(Date.now() / 1000)) {
+  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null;
+  const { batchId, from, to, scope = 'cluster' } = detail;
+  if (typeof batchId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(batchId) || scope !== 'cluster') return null;
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || from >= to || to > now + 60 || to - from > 90 * 86400) return null;
+  return { batch_id: batchId, from, to, scope: 'cluster' };
+}
+
 // Replaces the view's content with the error panel and focuses the button.
 export function renderChunkError(view, { doc = view.ownerDocument, reload, prefix = 'analytics', title: heading = CHUNK_ERROR_TITLE } = {}) {
   const el = (tag, className, text) => {
@@ -48,6 +56,8 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
   let pending = null;
   let mounted = null;
   let failed = false;
+  let mounting = null;
+  let queuedUsage = null;
 
   function load() {
     if (!pending) {
@@ -59,28 +69,37 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
     return pending;
   }
 
-  async function mount() {
+  function mount() {
     const view = getView();
-    if (!view || failed) return null;
-    try {
-      const module = await load();
+    if (!view || failed) return Promise.resolve(null);
+    if (mounting) return mounting;
+    mounting = load().then(module => {
       // The user may have left 统计 while the chunk was loading.
       if (!isActive()) return null;
       mounted = module;
-      module.mountAnalytics(view, deps);
+      const target = queuedUsage;
+      queuedUsage = null;
+      module.mountAnalytics(view, deps, target);
       return module;
-    } catch (error) {
+    }).catch(() => {
       failed = true;
       renderChunkError(view, { reload });
       return null;
-    }
+    }).finally(() => { mounting = null; });
+    return mounting;
   }
 
   return {
     load,
     prefetch: () => { load(); },
+    queueUsageTarget(detail) {
+      const target = usageNavigationTarget(detail);
+      if (!target || failed) return false;
+      queuedUsage = target;
+      return true;
+    },
     mount,
-    unmount: () => mounted?.unmountAnalytics(),
+    unmount() { queuedUsage = null; mounted?.unmountAnalytics(); },
     refreshIfVisible: () => mounted?.refreshIfVisible(),
     // A history push marks the view stale instead of refetching it: the
     // 自动刷新 setting owns the cadence (see noteHistory in analytics.js).

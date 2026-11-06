@@ -28,6 +28,7 @@ import {
   eventWindow, levelOf, mergeFeed, pageState, takeMore, withinWindow,
 } from './analytics-events.js';
 import { SHARE_MAX, mergeSharesByName, shareBuckets } from './analytics-share.js';
+import { createUsagePanel } from './analytics-usage.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DAY = 86400;
@@ -55,6 +56,8 @@ let historyClient = null;
 let refreshController = null;
 let detailController = null;
 let eventsController = null;
+let usagePanel = null;
+let analyticsSection = 'relay';
 const charts = new Map();
 // The figure element of each chart panel, so a repaint that only changes the
 // samples reuses the mounted instance instead of rebuilding the panel (R3).
@@ -1509,14 +1512,14 @@ function renderQualityRange(stats, r) {
   mountPendingCharts(bodyOf('quality'));
 }
 async function refreshLive() {
-  if (!mounted || prefs.quality !== 'live' || hoverPause || liveInFlight || !deps.isDashboardVisible()) return;
+  if (!mounted || analyticsSection !== 'relay' || prefs.quality !== 'live' || hoverPause || liveInFlight || !deps.isDashboardVisible()) return;
   liveInFlight = true;
   try {
     const result = await deps.getJson('/api/network-status');
-    if (!mounted || prefs.quality !== 'live') return;
+    if (!mounted || analyticsSection !== 'relay' || prefs.quality !== 'live') return;
     renderLive(result?.data || {});
   } catch (error) {
-    setError('quality', error);
+    if (mounted && analyticsSection === 'relay') setError('quality', error);
   } finally { liveInFlight = false; }
 }
 function renderLive(n) {
@@ -1541,7 +1544,7 @@ function renderLive(n) {
 function startLive() {
   clearInterval(liveTimer);
   liveTimer = 0;
-  if (prefs.quality === 'live') {
+  if (mounted && analyticsSection === 'relay' && prefs.quality === 'live') {
     refreshLive();
     liveTimer = setInterval(refreshLive, 1000);
   }
@@ -2067,7 +2070,7 @@ function paintStale() {
 }
 
 async function refresh({ force = false } = {}) {
-  if (!mounted) return;
+  if (!mounted || analyticsSection !== 'relay') return;
   // A round is the freshest data there is: whatever push marked the view stale
   // is spent the moment it starts.
   historyStale = false;
@@ -2269,7 +2272,7 @@ function startAutoRefresh() {
   clearInterval(autoTimer);
   autoTimer = 0;
   const secs = autoSeconds();
-  if (secs > 0) {
+  if (secs > 0 && analyticsSection === 'relay') {
     autoTimer = setInterval(() => {
       // A push only marks the view stale (noteHistory); this timer is the one
       // thing that turns it into a round, and only while 自动刷新 is on (R3).
@@ -2417,37 +2420,66 @@ function loadChannelPhotos() {
   photoController = new AbortController();
   const { signal } = photoController;
   deps.getJson('/api/holodex/streams', { signal }).then(reply => {
-    if (!mounted) return;
+    if (!mounted || analyticsSection !== 'relay') return;
     channelPhotos = photoIndex(reply?.data);
     repaintChannelRanks();
   }, () => {});
   deps.getJson('/api/channels', { signal }).then(reply => {
-    if (!mounted) return;
+    if (!mounted || analyticsSection !== 'relay') return;
     channelConfigIds = youtubeChannelIds(reply?.channels);
     repaintChannelRanks();
   }, () => {});
 }
 
-export function mountAnalytics(container, injected) {
+function selectAnalyticsSection(section, usageTarget = null) {
+  analyticsSection = section;
+  const usage = section === 'usage';
+  root.classList.toggle('analytics--usage', usage);
+  $('analytics-tab-relay').setAttribute('aria-pressed', String(!usage));
+  $('analytics-tab-usage').setAttribute('aria-pressed', String(usage));
+  $('analytics-usage').hidden = !usage;
+  if (usage) {
+    generation++;
+    refreshController?.abort();
+    eventsController?.abort();
+    detailController?.abort();
+    photoController?.abort();
+    clearInterval(liveTimer);
+    clearInterval(autoTimer);
+    liveTimer = autoTimer = 0;
+    destroyAllCharts();
+    if ($('analytics-detail').open) $('analytics-detail').close();
+    usagePanel.mount(usageTarget);
+  } else {
+    usagePanel.unmount();
+    startLive();
+    startAutoRefresh();
+    loadChannelPhotos();
+    refresh();
+  }
+}
+
+export function mountAnalytics(container, injected, usageTarget = null) {
   if (!root) {
     deps = injected;
     historyClient = createHistoryClient((path, options) => deps.getJson(path, options));
     root = container;
     bindControls();
+    usagePanel = createUsagePanel($('analytics-usage'), { historyClient, isVisible: () => mounted && analyticsSection === 'usage' && deps.isDashboardVisible() });
+    $('analytics-tab-relay').addEventListener('click', () => selectAnalyticsSection('relay'));
+    $('analytics-tab-usage').addEventListener('click', () => selectAnalyticsSection('usage'));
   }
   mounted = true;
   themeObserver?.disconnect();
   themeObserver = new MutationObserver(rebuildCharts);
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-  startLive();
-  startAutoRefresh();
-  loadChannelPhotos();
-  refresh();
+  selectAnalyticsSection(usageTarget ? 'usage' : analyticsSection, usageTarget);
 }
 
 export function unmountAnalytics() {
   if (!mounted) return;
   mounted = false;
+  usagePanel?.unmount();
   generation++;
   refreshController?.abort();
   eventsController?.abort();
@@ -2468,7 +2500,10 @@ export function unmountAnalytics() {
 }
 
 export function refreshIfVisible() {
-  if (mounted && deps.isDashboardVisible()) refresh();
+  if (mounted && deps.isDashboardVisible()) {
+    if (analyticsSection === 'usage') usagePanel.refresh();
+    else refresh();
+  }
 }
 
 /**
@@ -2480,4 +2515,5 @@ export function refreshIfVisible() {
 export function noteHistory() {
   historyStale = true;
   paintStale();
+  usagePanel?.noteHistory();
 }

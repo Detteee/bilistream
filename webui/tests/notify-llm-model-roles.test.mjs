@@ -301,6 +301,78 @@ test('Google 预设按钮只填新卡草稿，完整能力可见且不发送请�
   });
 });
 
+test('可搜索角色选择器使用精确 pair，只有保存角色才发请求', async () => {
+  await withPanel(async ({ els, panel, calls }) => {
+    els.modelChoose.click();
+    assert.equal(els.providerBrowser.hidden, false);
+    els.providerBrowserSearch.value = '002';
+    els.providerBrowserSearch.dispatch('input');
+    const option = els.providerBrowserList.children.find(child => child.dataset.pair === pair('p2', 'same'));
+    assert.ok(option);
+    option.click();
+    assert.equal(els.providerBrowser.hidden, true);
+    assert.equal(els.model.value, pair('p2', 'same'));
+    assert.match(els.modelChoose.textContent, /002/);
+    assert.equal(panel.state.dirty, true);
+    assert.equal(calls.length, 0);
+    await els.saveConfig.click();
+    assert.equal(calls[0].body.config.llm.model_provider, 'p2');
+    assert.equal(calls[0].body.config.llm.model, 'same');
+  });
+});
+
+test('预设目录搜索和自定义入口只打开草稿，不改变角色或联网', async () => {
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    els.providerAdd.click();
+    assert.equal(panel.state.editingProvider, null);
+    assert.equal(els.providerBrowserList.children.length, LLM_PRESETS.length + 1);
+    els.providerBrowserSearch.value = '自定义';
+    els.providerBrowserSearch.dispatch('input');
+    assert.equal(els.providerBrowserList.children.length, 1);
+    els.providerBrowserList.children[0].click();
+    assert.equal(panel.state.editingProvider, '__new__');
+    assert.equal(doc.getElementById('notify-llm-provider-name-__new__').value, '');
+    assert.equal(els.model.value, pair('p1', 'same'));
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('模型规格深链精确定位并保留当前草稿；取消换卡不丢原始容量和密钥', async () => {
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    assert.equal(panel.openModelEditor({ providerId: 'p2', modelId: 'same', returnTo: 'analytics' }), true);
+    assert.equal(panel.state.editingProvider, 'p2');
+    assert.equal(doc.getElementById('notify-llm-model-row-p2-0').open, true);
+    assert.equal(els.modelReturn.hidden, false);
+    doc.getElementById('notify-llm-model-ctx-p2-0').value = 'invalid-capacity';
+    doc.getElementById('notify-llm-provider-key-p2').value = 'staged-only';
+    globalThis.window.confirm = () => false;
+    assert.equal(panel.openModelEditor({ providerId: 'p1', modelId: 'same' }), false);
+    assert.equal(panel.state.editingProvider, 'p2');
+    assert.equal(doc.getElementById('notify-llm-model-ctx-p2-0').value, 'invalid-capacity');
+    assert.equal(panel.state.providerKeys.get('p2'), 'staged-only');
+    assert.equal(panel.openModelEditor({ providerId: 'deleted', modelId: 'same' }), false);
+    assert.match(els.providerError.textContent, /已从提供商目录移除/);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test('完整回读保留正在编辑的提供商输入，展开状态不影响字段收集', async () => {
+  await withPanel(async ({ doc, panel }) => {
+    panel.openModelEditor({ providerId: 'p1', modelId: 'same' });
+    const input = doc.getElementById('notify-llm-model-ctx-p1-0');
+    input.value = '64k';
+    const details = doc.getElementById('notify-llm-model-row-p1-0');
+    details.open = false;
+    details.dispatch('toggle');
+    doc.getElementById('notify-llm-provider-key-p1').value = 'staged-reload';
+    panel.update(data(roleConfig, providers(), 21));
+    assert.equal(doc.getElementById('notify-llm-model-ctx-p1-0').value, '64k');
+    assert.equal(doc.getElementById('notify-llm-model-row-p1-0').open, false);
+    assert.equal(panel.state.providerKeys.get('p1'), 'staged-reload');
+    assert.equal(panel.state.view.revision, 21);
+  });
+});
+
 test('409 重新读取后保留 pair 草稿，用新 revision 重试', async () => {
   let count = 0; let persisted = data();
   await withPanel(async ({ els, panel, calls }) => {

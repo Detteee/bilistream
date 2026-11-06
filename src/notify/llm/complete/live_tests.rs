@@ -44,6 +44,7 @@ fn tools(plan: &ReplyPlan, read: Arc<AtomicUsize>, valid: Arc<AtomicBool>) -> Tu
             skipped_before: 0,
         }],
         quiet_for: None,
+        omissions: Vec::new(),
     };
     let quote = room::Quoted {
         text: "不是主播A，问本房间颜色变化".into(),
@@ -142,6 +143,7 @@ pub(crate) async fn assert_live_frame_generation(
         user_text: "当前直播间的画面是什么颜色？",
         trigger: Trigger::NameHit,
         purpose: decide::Purpose::Conversation,
+        usage_context: None,
         speaker: None,
         members: false,
         image_url: None,
@@ -537,6 +539,7 @@ async fn qq_generation_ignores_a_live_handle_and_does_not_inject_stream_snapshot
         user_text: "今晚晚饭吃什么？",
         trigger: Trigger::NameHit,
         purpose: decide::Purpose::Conversation,
+        usage_context: None,
         speaker: None,
         members: false,
         image_url: None,

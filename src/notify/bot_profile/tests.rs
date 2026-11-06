@@ -545,11 +545,11 @@ fn a_local_roster_mutation_checks_the_original_scope_before_reassociating_contro
 }
 
 #[test]
-fn schema_one_copies_are_refused_and_legacy_pull_cannot_receive_schema_two() {
+fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     let source = configured("profile-policy-wire");
     let target = TestStore::new("profile-policy-wire-target");
     let mut copy = store::export_copy(&source.1).unwrap();
-    assert_eq!(copy.bot_profile.as_ref().unwrap().schema, 2);
+    assert_eq!(copy.bot_profile.as_ref().unwrap().schema, SCHEMA);
     let old = copy.bot_profile.as_mut().unwrap();
     old.schema = 1;
     old.meta.schema = 1;
@@ -557,10 +557,10 @@ fn schema_one_copies_are_refused_and_legacy_pull_cannot_receive_schema_two() {
     assert!(target.1.read(store::CONFIG_RECORD).unwrap().is_none());
     assert!(target.1.read(store::SECRETS_RECORD).unwrap().is_none());
     use crate::notify::openid_sync::pull_sends_bot_profile;
-    for version in [None, Some("1"), Some("true"), Some("garbage")] {
+    for version in [None, Some("1"), Some("2"), Some("true"), Some("garbage")] {
         assert!(!pull_sends_bot_profile(false, version));
     }
-    assert!(pull_sends_bot_profile(false, Some("2")));
+    assert!(pull_sends_bot_profile(false, Some("3")));
     assert!(pull_sends_bot_profile(true, None));
     let legacy = crate::notify::openid_sync::serve_pull(
         &source.1,

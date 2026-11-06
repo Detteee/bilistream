@@ -121,6 +121,9 @@ pub(crate) fn note_reconciled(expected: Option<authority::Permit>) {
     if stamp().as_ref() != Some(&permit) {
         return;
     }
+    if !memory_ready() {
+        return;
+    }
     *RECONCILED.lock().unwrap_or_else(|p| p.into_inner()) = Some(Reconciled {
         permit,
         at: Instant::now(),
@@ -131,6 +134,9 @@ pub(crate) fn reconciled() -> bool {
     let Some(ctx) = super::current_context() else {
         return false;
     };
+    if !memory_ready() {
+        return false;
+    }
     RECONCILED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -140,4 +146,25 @@ pub(crate) fn reconciled() -> bool {
                 && receipt.at.elapsed() < Duration::from_secs(45)
                 && receipt.permit.is_current()
         })
+}
+
+fn memory_ready() -> bool {
+    let Some(ctx) = super::current_context() else {
+        return false;
+    };
+    let Ok(room_id) = u64::try_from(ctx.cfg.bililive.room) else {
+        return false;
+    };
+    let Ok(binding) = crate::notify::llm::memory_binding::snapshot(
+        &ctx.store,
+        crate::notify::llm::memory::Scope::Bilibili(room_id),
+        (0, 0, 0, 0),
+    ) else {
+        return false;
+    };
+    crate::notify::llm::memory::learning::ready(&ctx.store, &binding.domain)
+        && crate::notify::llm::memory::learning::ready(
+            &ctx.store,
+            &crate::notify::llm::learning::Domain::BiliRoom { room_id },
+        )
 }

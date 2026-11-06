@@ -129,6 +129,14 @@ impl Permit {
         self.current(true)
     }
 
+    pub(crate) fn publication_current(&self) -> bool {
+        Self {
+            held: Arc::clone(&self.held),
+            assistant: false,
+        }
+        .current(true)
+    }
+
     fn current(&self, writing: bool) -> bool {
         let held = &self.held;
         let evidence = held

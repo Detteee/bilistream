@@ -306,6 +306,62 @@ fn empty_process(session: FfmpegSession) -> FfmpegProcess {
 }
 
 #[test]
+fn relay_metadata_requires_fresh_actual_push_and_keeps_session_without_cache() {
+    run_supervisor_test(async {
+        reset_stopped_tracking_state();
+        MANUAL_STOP.store(false, Ordering::Relaxed);
+        MANUAL_RESTART.store(false, Ordering::Relaxed);
+        FFMPEG_SUPERVISOR.fencing.send_replace(false);
+        let session = FfmpegSession {
+            run: 70,
+            ordinal: 70,
+        };
+        let mut process = empty_process(session);
+        process.log = SessionLogContext::new(
+            FfmpegStreamIdentity::new("solo", "YT", "Kamito", "UCkamito")
+                .with_episode_id(Some("episode-one")),
+            session,
+        );
+        process.capture.room_id = 99;
+        process.tasks.0.push(tokio::spawn(std::future::pending()));
+        *FFMPEG_SUPERVISOR.lock().await = Some(process);
+        assert!(frame::relay_identity(99).is_none());
+        FFMPEG_PUSH_ACTIVE.store(true, Ordering::Relaxed);
+        LAST_PUSH_PROGRESS_TIME.store(unix_time_secs(), Ordering::Relaxed);
+        assert!(frame::relay_identity(99).is_none());
+        FFMPEG_BITRATE_KBPS.store(1000.0f32.to_bits(), Ordering::Relaxed);
+        let identity = frame::relay_identity(99).unwrap();
+        assert_eq!(identity.source.episode_id.as_deref(), Some("episode-one"));
+        assert!(frame::relay_identity_current(&identity));
+        assert!(frame::relay_identity(100).is_none());
+        let mut registry = FFMPEG_SUPERVISOR.lock().await;
+        assert!(registry.as_ref().unwrap().cache_dir.is_none());
+        assert!(frame::relay_identity(99).is_none());
+        registry.as_mut().unwrap().session.ordinal += 1;
+        drop(registry);
+        assert!(!frame::relay_identity_current(&identity));
+        let identity = frame::relay_identity(99).unwrap();
+        LAST_PUSH_PROGRESS_TIME.store(
+            unix_time_secs() - STARTUP_NO_STATS_TIMEOUT_SECS as u32 - 1,
+            Ordering::Relaxed,
+        );
+        assert!(!frame::relay_identity_current(&identity));
+        LAST_PUSH_PROGRESS_TIME.store(unix_time_secs(), Ordering::Relaxed);
+        assert!(frame::relay_identity_current(&identity));
+        bump_stop_restart_generation();
+        assert!(!frame::relay_identity_current(&identity));
+        FFMPEG_SUPERVISOR.fencing.send_replace(true);
+        assert!(frame::relay_identity(99).is_none());
+        FFMPEG_SUPERVISOR.fencing.send_replace(false);
+        MANUAL_STOP.store(true, Ordering::Relaxed);
+        assert!(frame::relay_identity(99).is_none());
+        MANUAL_STOP.store(false, Ordering::Relaxed);
+        FFMPEG_SUPERVISOR.lock().await.take();
+        reset_stopped_tracking_state();
+    });
+}
+
+#[test]
 fn stderr_reader_preserves_split_utf8_delimiters_and_final_diagnostic() {
     let output = capture_logs(|| {
         run_supervisor_test(async {

@@ -94,7 +94,38 @@ export function biliManagementView(status, config = {}) {
 
 export function policySummary(policy = {}) {
   const limit = value => value == null ? '不限' : `${value} 次/小时`;
-  return `聊天${policy.enabled ? '开启' : '关闭'}，画面观看${policy.live_view ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
+  return `${modeLabel(policyMode(policy))}，记忆${policy.memory_link ? `关联群 ${policy.memory_link.group_local_id}` : '本房间独立'}；画面观看${policy.live_view ? '开启' : '关闭'}，插话意愿 ${policy.talk}；回复任务${limit(policy.task_limit)}，接话判断${limit(policy.judge_limit)}；记住直播间里的事${policy.episodic ? '开启' : '关闭'}，观众备注${policy.members ? '开启' : '关闭'}；知识来源 ${Object.keys(policy.knowledge_docs || {}).length} 个。`;
+}
+
+export function policyMode(policy) { return policy?.mode || (policy?.enabled ? 'participate' : 'off'); }
+export function modeLabel(mode) { return { off:'关闭', learn:'只学习', participate:'参与并学习' }[mode] || '关闭'; }
+export function memoryDomainLabel(link, candidates = []) {
+  if (!link) return '本直播间（独立）';
+  const group = candidates.find(row => row.group_local_id === link.group_local_id && row.group_binding === link.group_binding);
+  return `${group?.name || `群 ${link.group_local_id}`} · 群 ${link.group_local_id}（共享）`;
+}
+
+export function memoryLinkLine(status, desired) {
+  const candidates = status?.memory_link?.candidates || [];
+  const current = memoryDomainLabel(status?.policy?.memory_link, candidates);
+  const next = memoryDomainLabel(desired, candidates);
+  const problem = {group_left:'目标群已退出',group_missing:'目标群不可用',group_binding_changed:'目标群身份已变化，请重新选择',
+    memory_link_room_changed:'直播间已更换，请重新选择记忆来源',profile_pending:'目标记忆等待同步',profile_missing:'目标记忆等待同步',
+    group_memory_disabled:'目标群未启用助手',assistant_disabled:'共用助手已关闭'}[status?.memory_link?.reason];
+  return `${current}${current === next ? '' : ` → ${next}`}。切换保留旧资料，不搬迁历史。${problem ? ` ${problem}。` : ''}`;
+}
+
+export function biliMemoryRows(memory, query='') {
+  const rows=[...(memory?.episodes || []).map(row=>({text:row.text,kind:'episode'})),
+    ...(memory?.members || []).map(row=>({kind:'member',member:row,text:`${row.display_name || row.label || `成员 ${String(row.key || '').slice(0,6)}`}${row.origin?.kind==='bili_room'?` · Bili 直播间 ${row.origin.room_id}`:row.origin?.kind==='qq_group'?` · QQ 群 ${row.origin.local_id}`:''}：${row.facts || '暂无备注'}`})),
+    ...(memory?.learned || []).filter(row=>!['retracted','disabled'].includes(row.value?.status)).map(row=>{
+      const value=row.value;const origin=value.audience?.origin;
+      const source=origin?.kind==='bili_room' ? `Bili 直播间 ${origin.room_id}` : origin?.kind==='qq_group' ? `QQ 群 ${origin.local_id}` : '';
+      const member=(memory.members || []).find(member=>member.key===value.audience?.key);
+      return {kind:value.kind==='member_note'?'member_note':'episode',text:`${value.kind==='member_note' ? `${member?.display_name || member?.label || '成员备注'}${source ? ` · ${source}` : ''}：` : ''}${value.text}${value.status==='candidate'?'（待核对）':''}`};
+    })];
+  const term=query.trim().toLowerCase();
+  return rows.filter(row=>!term||`${row.text} ${JSON.stringify(row.member?.names || {})}`.toLowerCase().includes(term));
 }
 
 export function accountLine(account = {}) {
@@ -130,7 +161,8 @@ export function deliveryLine(send) {
 }
 
 export function assistantLine(assistant, policy) {
-  if (!policy?.enabled) return '聊天回复已关闭';
+  if (policyMode(policy) === 'learn') return assistant?.learning_ready ? '只学习：正在接收和整理，聊天保持静默' : '只学习：等待接收或记忆同步，聊天保持静默';
+  if (policyMode(policy) === 'off') return '聊天回复已关闭';
   if (assistant?.ready) return '聊天回复已就绪';
   if (assistant?.wait_until) return '正在恢复上一节点的调用与静默状态';
   return '聊天回复等待账号、模型或节点同步';

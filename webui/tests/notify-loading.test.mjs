@@ -175,3 +175,27 @@ test('failed import waits for active view before showing one reload action and t
   assert.equal(f.view.inert, false);
   f.reload(); assert.equal(f.calls.reload, 1);
 });
+
+test('model, memory and judge shortcuts await one lazy load and retain drafts', async () => {
+  const fixture = loaderFixture();
+  const opened = [];
+  fixture.panel.openNotifyLlmModelEditor = target => { opened.push(target); return true; };
+  fixture.panel.activateLlmTab = (tab, options) => opened.push({ tab, options });
+  const target = { providerId: 'provider-two', modelId: 'same-model', returnTo: 'analytics' };
+  const opening = fixture.loader.openModelEditor(target);
+  assert.deepEqual(opened, []);
+  fixture.imported.resolve(fixture.panel);
+  fixture.initial.resolve(true);
+  assert.equal(await opening, true);
+  assert.deepEqual(opened, [target]);
+  assert.equal(await fixture.loader.openMemorySettings(), true);
+  assert.deepEqual(opened[1], { tab: 'memory', options: { focus: true } });
+  assert.equal(await fixture.loader.openJudgeSettings(), true);
+  assert.deepEqual(opened[2], { tab: 'gate', options: { focus: true } });
+  assert.equal(fixture.calls.imports, 1);
+  assert.equal(fixture.calls.init, 1);
+  fixture.setActive(false);
+  assert.equal(await fixture.loader.openModelEditor(target), false);
+  assert.equal(await fixture.loader.openJudgeSettings(), false);
+  assert.equal(opened.length, 3);
+});

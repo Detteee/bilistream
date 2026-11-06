@@ -8,6 +8,7 @@ mod images;
 mod payload;
 mod snapshot;
 
+pub(crate) use crate::webui::stream_list::{cached_learning_streams, CachedLearningStream};
 pub(crate) use payload::{OnAirStream, PublicStream};
 pub(crate) use snapshot::{query_stream_facts, query_streams};
 pub use snapshot::remap_after_areas_change;

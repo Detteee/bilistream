@@ -7,6 +7,7 @@ struct ConsolidationFlight {
     room: Arc<Mutex<Room>>,
     id: u64,
     binding: (u64, u64, u64, u64),
+    memory_binding: Option<llm::memory_binding::MemoryBinding>,
     owner: Option<authority::Permit>,
     window: Option<llm::memory::ConsolidationWindow>,
 }
@@ -23,6 +24,7 @@ impl ConsolidationFlight {
             room: Arc::clone(room),
             id,
             binding: held.binding,
+            memory_binding: held.memory_binding.clone(),
             owner: held.owner.clone(),
             window: Some(window),
         })
@@ -33,7 +35,11 @@ impl ConsolidationFlight {
             return;
         };
         let mut held = self.room.lock().unwrap_or_else(|p| p.into_inner());
-        if held.id == self.id && held.binding == self.binding && held.owner == self.owner {
+        if held.id == self.id
+            && held.binding == self.binding
+            && held.memory_binding == self.memory_binding
+            && held.owner == self.owner
+        {
             held.book
                 .finish_consolidation(&group(self.id), &window, result, now().max(window.now));
         }
@@ -124,21 +130,18 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     if !session::prepare(room, &ctx, &account, &guard).await {
         return;
     }
-    emotes::maintain(room, &ctx, &account, &guard, policy.enabled);
+    emotes::maintain(room, &ctx, &account, &guard, policy.chat_enabled());
     view::maintain(room, &ctx, &account, &policy, &guard);
     let (unknown, baseline) = {
         let held = room.lock().unwrap_or_else(|p| p.into_inner());
         (held.unknown_until, held.baseline)
     };
     let viewing = room.lock().unwrap_or_else(|p| p.into_inner()).view.status();
-    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.enabled&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.enabled,"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing});
-    if !policy.enabled || (ctx.cfg.cluster.enabled && !sync::reconciled()) {
+    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.chat_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.chat_enabled(),"mode":policy.effective_mode(),"learning_ready":policy.learning_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing});
+    if !policy.learning_enabled() || (ctx.cfg.cluster.enabled && !sync::reconciled()) {
         return;
     }
-    if !checkpoint(room, &ctx, &guard, false).await
-        || now() < unknown
-        || !(policy.episodic || policy.members)
-    {
+    if !checkpoint(room, &ctx, &guard, false).await || now() < unknown {
         return;
     }
     // Load fallible settings before marking the book inflight.
@@ -155,25 +158,63 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let options = llm::memory::ConsolidationOptions {
         episodes: policy.episodic,
         members: policy.members,
+        #[cfg(test)]
         policy: settings.config.0.llm.memory.clone(),
     };
+    let source_binding = (
+        account.uid,
+        account.generation,
+        account.credential_revision,
+        account.local_epoch,
+    );
+    let Ok(memory_binding) = llm::memory_binding::snapshot(
+        &ctx.store,
+        llm::memory::Scope::Bilibili(account.room_id),
+        source_binding,
+    ) else {
+        return;
+    };
+    if flight.memory_binding.as_ref() != Some(&memory_binding) || !guard() {
+        return;
+    }
+    let policy_revision = ctx.store.revision(policy::RECORD).ok().flatten();
+    let saved = ctx.clone();
+    let expected = account.clone();
+    let expected_learning = settings.config.0.llm.learning.clone();
+    let live = Arc::clone(alive);
+    let publication_current: llm::learner::Current = Arc::new(move || {
+        live.load(Ordering::Acquire)
+            && saved.permit.publication_current()
+            && expected.is_current_in(&saved.store, &saved.cfg)
+            && saved.store.revision(policy::RECORD).ok().flatten() == policy_revision
+            && saved.settings.load().is_ok_and(|settings| {
+                settings.config.0.enabled
+                    && settings.config.0.llm.enabled
+                    && settings.config.0.llm.learning == expected_learning
+            })
+    });
+    let config = settings.config.0.llm.clone();
+    let search = llm::search::Search::new(&config.search, &settings.llm_search_keys);
     let task = tokio::spawn(async move {
         let _admission = admission;
         let Some(window) = flight.window.as_ref() else {
             return;
         };
-        let result = llm::memory::bilibili::consolidate(
-            llm::memory::bilibili::Consolidation {
-                store: ctx.store,
-                http: &ctx.http,
-                routes: &routes,
-                room: account.room_id,
-                writer: ctx.cfg.cluster.node_id.clone(),
-                current: Arc::clone(&guard),
-            },
+        let result = llm::learner::run(llm::learner::Request {
+            store: ctx.store,
+            memory: &ctx.memory,
+            http: &ctx.http,
+            routes: &routes,
+            search,
+            config: &config,
+            binding: memory_binding,
+            writer: ctx.cfg.cluster.node_id.clone(),
+            current: Arc::clone(&guard),
+            publication_current,
             window,
-            &options,
-        )
+            options: &options,
+            related: Vec::new(),
+        })
         .await;
         flight.finish(if guard() { result } else { Err("cancelled") });
     });
@@ -234,6 +275,32 @@ mod tests {
         *room.lock().unwrap() = populated(42, (222, 2, 1, 0), changed_at);
         let replacement = ConsolidationFlight::capture(&room, &live, changed_at).unwrap();
         drop(retry);
+        assert_eq!(room.lock().unwrap().book.consolidating(), 1);
+        drop(replacement);
+        assert_eq!(room.lock().unwrap().book.consolidating(), 0);
+    }
+
+    #[test]
+    fn old_link_flight_cannot_finish_new_link_window() {
+        let at = now();
+        let room = Arc::new(Mutex::new(populated(42, (222, 1, 1, 0), at)));
+        let first = llm::memory_binding::MemoryBinding {
+            domain: llm::learning::Domain::BiliRoom { room_id: 42 },
+            source_scope: llm::memory::Scope::Bilibili(42),
+            source_binding: (222, 1, 1, 0),
+            link_generation: 0,
+        };
+        room.lock().unwrap().memory_binding = Some(first.clone());
+        let current: Guard = Arc::new(|| true);
+        let previous = ConsolidationFlight::capture(&room, &current, at).unwrap();
+        let mut changed = populated(42, (222, 1, 1, 0), at + 1);
+        changed.memory_binding = Some(llm::memory_binding::MemoryBinding {
+            link_generation: 1,
+            ..first
+        });
+        *room.lock().unwrap() = changed;
+        let replacement = ConsolidationFlight::capture(&room, &current, at + 1).unwrap();
+        drop(previous);
         assert_eq!(room.lock().unwrap().book.consolidating(), 1);
         drop(replacement);
         assert_eq!(room.lock().unwrap().book.consolidating(), 0);

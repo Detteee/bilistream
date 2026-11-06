@@ -30,6 +30,7 @@ struct RoomMember {
     label: String,
     facts: String,
     at: u64,
+    names: MemberNames,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -51,31 +52,44 @@ pub(crate) struct Record {
     pub schema: u8,
     pub stamp: bot_profile::Stamp,
     pub control: Control,
-    #[serde(default)]
-    facts_generation: u64,
-    salt: String,
+    pub(super) facts_generation: u64,
+    pub(super) salt: String,
     episodes: Vec<RoomEpisode>,
     members: Vec<RoomMember>,
+    names_limited: bool,
+    pub(super) clear_heads: Vec<super::super::learning::ClearHead>,
+    pub(super) cleanup: Vec<super::super::learning::Deletion>,
 }
 
 impl Default for Record {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: 3,
             stamp: bot_profile::Stamp::default(),
             control: Control::default(),
             facts_generation: 0,
             salt: String::new(),
             episodes: Vec::new(),
             members: Vec::new(),
+            names_limited: false,
+            clear_heads: Vec::new(),
+            cleanup: Vec::new(),
         }
     }
 }
 
 impl Record {
     pub(crate) fn validate(&self) -> io::Result<()> {
+        cleanup::validate_heads(&self.cleanup, &self.clear_heads, self.facts_generation)?;
+        if self
+            .clear_heads
+            .iter()
+            .any(|head| !matches!(head.domain, super::super::learning::Domain::BiliRoom { .. }))
+        {
+            return Err(invalid("直播间清理域无效"));
+        }
         let control = &self.control;
-        if self.schema != 1
+        if self.schema != 3
             || self.stamp.writer.len() > 128
             || self.episodes.len() > MAX_EPISODES
             || self.members.len() > MAX_MEMBERS
@@ -114,7 +128,14 @@ impl Record {
                     || row.facts.chars().count() > MEMBER_FACTS_CHARS
                     || row.label.chars().count() > MEMBER_LABEL_CHARS
                     || is_rejected(&row.facts)
+                    || !row.names.valid()
             })
+            || self
+                .members
+                .iter()
+                .map(|row| row.names.bytes())
+                .sum::<usize>()
+                > names::MAX_BYTES
             || serde_json::to_vec(self).map_err(io::Error::other)?.len() > MAX_BYTES
         {
             return Err(invalid("直播间记忆记录格式无效"));
@@ -123,15 +144,45 @@ impl Record {
     }
 }
 
+fn parse_record(mut value: serde_json::Value) -> io::Result<Record> {
+    if value["schema"] == 1 {
+        if value.get("names_limited").is_some()
+            || value.get("learned").is_some()
+            || value.get("cleanup").is_some()
+            || value.get("clear_heads").is_some()
+            || value["members"]
+                .as_array()
+                .is_some_and(|members| members.iter().any(|member| member.get("names").is_some()))
+        {
+            return Err(invalid("直播间记忆记录版本混用"));
+        }
+        value["schema"] = serde_json::json!(3);
+        value["names_limited"] = serde_json::json!(false);
+        value["clear_heads"] = serde_json::json!([]);
+        value["cleanup"] = serde_json::json!([]);
+        if value.get("facts_generation").is_none() {
+            value["facts_generation"] = serde_json::json!(0);
+        }
+        let members = value["members"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("直播间记忆记录格式无效"))?;
+        for member in members {
+            member
+                .as_object_mut()
+                .ok_or_else(|| invalid("直播间记忆记录格式无效"))?
+                .insert("names".into(), serde_json::json!({}));
+        }
+    }
+    let record: Record = serde_json::from_value(value).map_err(io::Error::other)?;
+    record.validate()?;
+    Ok(record)
+}
+
 pub(crate) fn load(store: &Store) -> io::Result<Option<Record>> {
     store
         .read(RECORD)?
         .filter(|doc| !doc.value.is_null())
-        .map(|doc| {
-            let record: Record = serde_json::from_value(doc.value).map_err(io::Error::other)?;
-            record.validate()?;
-            Ok(record)
-        })
+        .map(|doc| parse_record(doc.value))
         .transpose()
 }
 
@@ -146,14 +197,20 @@ pub(crate) fn mutate<T: Send + 'static>(
         if !current() {
             return Err(invalid("直播间助手权限已失效"));
         }
-        let mut record: Record = tx
-            .read(RECORD)?
-            .filter(|doc| !doc.value.is_null())
-            .map(|doc| serde_json::from_value(doc.value).map_err(io::Error::other))
+        let existing = tx.read(RECORD)?.filter(|doc| !doc.value.is_null());
+        let original = existing.as_ref().map(|doc| doc.value.clone());
+        let mut record: Record = existing
+            .map(|doc| parse_record(doc.value))
             .transpose()?
             .unwrap_or_default();
         record.validate()?;
         let result = change(&mut record)?;
+        if original.as_ref() == Some(&serde_json::to_value(&record).map_err(io::Error::other)?) {
+            if !current() {
+                return Err(invalid("直播间助手权限已失效"));
+            }
+            return Ok(result);
+        }
         record.stamp.revision = record
             .stamp
             .revision
@@ -193,7 +250,7 @@ pub(crate) fn accept(
         let held: Option<Record> = tx
             .read(RECORD)?
             .filter(|doc| !doc.value.is_null())
-            .map(|doc| serde_json::from_value(doc.value).map_err(io::Error::other))
+            .map(|doc| parse_record(doc.value))
             .transpose()?;
         if held
             .as_ref()
@@ -245,27 +302,34 @@ pub(crate) fn profile(store: &Store, room: u64, identity: &str) -> Option<String
         .members
         .iter()
         .find(|row| row.room_id == room && row.key == key)?;
-    let facts = crate::notify::format::delink(&row.facts);
-    Some(if row.label.is_empty() {
-        facts
-    } else {
-        format!(
-            "{}：{facts} · {}",
-            row.label,
-            age(row.at, crate::storage::now())
-        )
-    })
+    let member = Member {
+        local_id: 0,
+        key: row.key.clone(),
+        label: row.label.clone(),
+        facts: row.facts.clone(),
+        at: row.at,
+        names: row.names.clone(),
+        origin: None,
+    };
+    let line = member_line(&member, crate::storage::now());
+    (!line.is_empty()).then_some(line)
 }
 
 pub(crate) fn view(store: &Store, room: u64) -> io::Result<serde_json::Value> {
     let record = load(store)?.unwrap_or_default();
     Ok(serde_json::json!({
         "episodes": record.episodes.iter().filter(|row| row.room_id == room).collect::<Vec<_>>(),
-        "members": record.members.iter().filter(|row| row.room_id == room).collect::<Vec<_>>(),
+        "members": record.members.iter().filter(|row| row.room_id == room).map(|row| serde_json::json!({
+            "room_id": row.room_id, "key": row.key, "label": row.label,
+            "display_name": row.names.display(&row.label, &row.key), "names": row.names,
+            "facts": row.facts, "at": row.at,
+        })).collect::<Vec<_>>(),
         "revision": record.stamp.revision,
+        "names_limited": record.names_limited,
     }))
 }
 
+#[cfg(test)]
 pub(crate) struct Consolidation<'a> {
     pub store: Arc<Store>,
     pub http: &'a reqwest::Client,
@@ -275,6 +339,7 @@ pub(crate) struct Consolidation<'a> {
     pub current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+#[cfg(test)]
 pub(crate) async fn consolidate(
     input: Consolidation<'_>,
     window: &ConsolidationWindow,
@@ -353,13 +418,13 @@ pub(crate) async fn consolidate(
                 let Some(key) = member_key(&record.salt, Scope::Bilibili(room), &identity) else {
                     continue;
                 };
+                let previous = record
+                    .members
+                    .iter()
+                    .find(|row| row.room_id == room && row.key == key);
+                let names = previous.map(|row| row.names.clone()).unwrap_or_default();
                 let label = if member.label.trim().is_empty() {
-                    record
-                        .members
-                        .iter()
-                        .find(|row| row.room_id == room && row.key == key)
-                        .map(|row| row.label.clone())
-                        .unwrap_or_default()
+                    previous.map(|row| row.label.clone()).unwrap_or_default()
                 } else {
                     crate::notify::format::delink(&clip(member.label.trim(), MEMBER_LABEL_CHARS))
                 };
@@ -372,6 +437,7 @@ pub(crate) async fn consolidate(
                     label,
                     facts: clip(member.facts.trim(), MEMBER_FACTS_CHARS),
                     at: now,
+                    names,
                 });
                 counts.members += 1;
             }
@@ -385,7 +451,120 @@ pub(crate) async fn consolidate(
     .map_err(|_| "store")
 }
 
+pub(crate) fn observe_member(
+    store: &Store,
+    room: u64,
+    identity: &str,
+    observed: ObservedName,
+    writer: &str,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> io::Result<bool> {
+    if room == 0 || identity.is_empty() || !current() {
+        return Ok(false);
+    }
+    if let Some(record) = load(store)? {
+        let key = member_key(&record.salt, Scope::Bilibili(room), identity);
+        if let Some(held) = record
+            .members
+            .iter()
+            .find(|row| row.room_id == room && Some(&row.key) == key.as_ref())
+        {
+            if !held.names.clone().observe(observed.clone()) {
+                return Ok(false);
+            }
+        }
+    }
+    let identity = identity.to_owned();
+    mutate(store, writer, current, move |record| {
+        if record.salt.is_empty() {
+            record.salt = new_salt()?;
+        }
+        let key = member_key(&record.salt, Scope::Bilibili(room), &identity)
+            .ok_or_else(|| invalid("成员身份无效"))?;
+        let previous = record.members.clone();
+        let index = match record
+            .members
+            .iter()
+            .position(|row| row.room_id == room && row.key == key)
+        {
+            Some(index) => index,
+            None if record.members.len() >= MAX_MEMBERS => {
+                record.names_limited = true;
+                return Ok(false);
+            }
+            None => {
+                record.members.push(RoomMember {
+                    room_id: room,
+                    key,
+                    label: String::new(),
+                    facts: String::new(),
+                    at: observed.at,
+                    names: MemberNames::default(),
+                });
+                record.members.len() - 1
+            }
+        };
+        if !record.members[index].names.observe(observed) {
+            return Ok(false);
+        }
+        let mut accepted = names::trim_aliases(record.members.iter_mut().map(|row| &mut row.names));
+        while accepted
+            && serde_json::to_vec(record).map_err(io::Error::other)?.len() + 32 > MAX_BYTES
+        {
+            let oldest = record
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| row.names.aliases.first().map(|name| (index, name.at)))
+                .min_by_key(|(_, at)| *at);
+            if let Some((index, _)) = oldest {
+                record.members[index].names.aliases.remove(0);
+            } else {
+                accepted = false;
+            }
+        }
+        if !accepted {
+            record.members = previous;
+        }
+        record.names_limited = !accepted;
+        Ok(accepted)
+    })
+}
+
+pub(crate) fn set_member_name(
+    store: &Store,
+    room: u64,
+    key: &str,
+    expected_revision: u64,
+    value: &str,
+    writer: &str,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> io::Result<u64> {
+    let key = key.to_owned();
+    let value = value.to_owned();
+    mutate(store, writer, current, move |record| {
+        let member = record
+            .members
+            .iter_mut()
+            .find(|row| row.room_id == room && row.key == key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "成员已不存在"))?;
+        if member.names.revision != expected_revision {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "成员称呼已更新，请刷新后重试",
+            ));
+        }
+        member.names.set_preferred(&value, crate::storage::now())?;
+        let revision = member.names.revision;
+        if !names::trim_aliases(record.members.iter_mut().map(|row| &mut row.names)) {
+            return Err(invalid("成员称呼容量已满"));
+        }
+        Ok(revision)
+    })
+}
+
 /// Facts-only clear; paid-attempt/mute state and the member salt survive.
+#[cfg(test)]
 pub(crate) fn clear(
     store: &Store,
     room: u64,
@@ -393,19 +572,53 @@ pub(crate) fn clear(
     writer: &str,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> io::Result<()> {
-    mutate(store, writer, current, move |record| {
-        if record.stamp.revision != expected {
+    clear_with_knowledge_receipt(store, room, expected, None, writer, current)
+}
+
+pub(crate) fn clear_with_knowledge_receipt(
+    store: &Store,
+    room: u64,
+    expected: u64,
+    expected_knowledge_receipt: Option<&str>,
+    writer: &str,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> io::Result<()> {
+    let expected_receipt = match expected_knowledge_receipt {
+        Some(receipt) => receipt.to_owned(),
+        None => super::super::knowledge::replication::receipt(store)?,
+    };
+    {
+        let _publication = super::super::knowledge::replication::publication(store)?;
+        if super::super::knowledge::replication::receipt(store)? != expected_receipt
+            || bot_profile::load(store)?.is_some_and(|meta| meta.text_pending)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "记忆已更新，请刷新后重试",
+                "学习知识已更新，请重新读取",
             ));
         }
-        record.episodes.retain(|row| row.room_id != room);
-        record.members.retain(|row| row.room_id != room);
-        record.facts_generation = record
-            .facts_generation
-            .checked_add(1)
-            .ok_or_else(|| invalid("记忆版本已用尽"))?;
-        Ok(())
-    })
+        mutate(store, writer, Arc::clone(&current), move |record| {
+            if record.stamp.revision != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "记忆已更新，请刷新后重试",
+                ));
+            }
+            record.episodes.retain(|row| row.room_id != room);
+            record.members.retain(|row| row.room_id != room);
+            record.facts_generation = record
+                .facts_generation
+                .checked_add(1)
+                .ok_or_else(|| invalid("记忆版本已用尽"))?;
+            cleanup::queue(
+                &mut record.cleanup,
+                &mut record.clear_heads,
+                super::super::learning::Domain::BiliRoom { room_id: room },
+                record.facts_generation,
+                super::super::learning::DeleteSelection::Domain,
+            )?;
+            Ok(())
+        })?;
+    }
+    cleanup::reconcile(store, writer, current)
 }

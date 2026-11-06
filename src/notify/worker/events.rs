@@ -77,6 +77,7 @@ pub(super) struct Asked<'a> {
     pub(super) purpose: Purpose,
     pub(super) sampling: Option<Sampling>,
     pub(super) judged_trigger: Option<super::super::llm::Trigger>,
+    pub(super) usage_context: Option<&'a crate::ai_usage::UsageContext>,
 }
 
 /// The decision fields that move independently of its outcome. Bundled so
@@ -214,6 +215,97 @@ fn enqueue_inflight_drain(
 }
 
 impl Worker {
+    fn group_learning_enabled(&self, openid: &str) -> bool {
+        self.cfg.enabled
+            && self
+                .roster
+                .assistant_target(openid)
+                .is_some_and(|(local_id, _)| self.cfg.llm.learning_enabled(local_id))
+    }
+
+    fn group_chat_enabled(&self, openid: &str) -> bool {
+        self.cfg.enabled
+            && self
+                .roster
+                .assistant_target(openid)
+                .is_some_and(|(local_id, _)| self.cfg.llm.chat_enabled(local_id))
+    }
+
+    fn group_silent(&self, openid: &str) -> bool {
+        self.roster
+            .query_target(openid)
+            .is_some_and(|(local_id, _)| {
+                self.cfg.llm.group_mode(local_id) == super::super::config::AssistantMode::Learn
+            })
+    }
+
+    fn group_chat_guard(&self, openid: &str) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let settings = Arc::clone(&self.settings);
+        let target = openid.to_owned();
+        let expected = self
+            .roster
+            .assistant_target(openid)
+            .map(|(local_id, _)| local_id);
+        Arc::new(move || {
+            settings.load().is_ok_and(|settings| {
+                settings.config.0.enabled
+                    && settings
+                        .groups
+                        .assistant_target(&target)
+                        .is_some_and(|(local_id, _)| {
+                            Some(local_id) == expected
+                                && settings.config.0.llm.chat_enabled(local_id)
+                        })
+            })
+        })
+    }
+
+    pub(super) async fn observe_member_name(
+        &self,
+        openid: &str,
+        author: Option<&str>,
+        observed: Option<&super::super::llm::memory::ObservedName>,
+    ) {
+        if !self.group_learning_enabled(openid) || !self.cfg.llm.members || !self.gateway_owner {
+            return;
+        }
+        let Some((local_id, _)) = self.roster.assistant_target(openid) else {
+            return;
+        };
+        let Some((author, observed)) = author.zip(observed) else {
+            return;
+        };
+        let Some(permit) = self.owner_permit.clone().map(|permit| permit.assistant()) else {
+            return;
+        };
+        let store = Arc::clone(&self.store);
+        let settings = Arc::clone(&self.settings);
+        let expected_group = openid.to_owned();
+        let author = author.to_owned();
+        let observed = observed.clone();
+        let current = Arc::new(move || {
+            permit.is_current()
+                && settings.load().is_ok_and(|settings| {
+                    settings.config.0.enabled
+                        && settings.config.0.llm.learning_enabled(local_id)
+                        && settings.config.0.llm.members
+                        && settings
+                            .groups
+                            .assistant_target(&expected_group)
+                            .is_some_and(|(current, _)| current == local_id)
+                })
+        });
+        if !matches!(
+            tokio::task::spawn_blocking(move || super::super::llm::memory::observe_member(
+                &store, local_id, &author, observed, current,
+            ))
+            .await,
+            Ok(Ok(_))
+        ) {
+            tracing::debug!("成员称呼保存未完成");
+        }
+    }
+
     pub(super) fn group_sender(&self) -> Option<group_send::Sender> {
         Some(group_send::Sender {
             http: self.http.clone(),
@@ -223,6 +315,7 @@ impl Worker {
             api_base: self.cfg.qq.api_base.clone(),
             token_url: self.cfg.qq.token_url.clone(),
             permit: Some(self.owner_permit.clone()?),
+            current: None,
         })
     }
 
@@ -280,12 +373,31 @@ impl Worker {
         quote: Option<&gateway::Quote>,
         author: Option<&str>,
         rich: Option<&Arc<RichContent>>,
+        observed_name: Option<&super::super::llm::memory::ObservedName>,
         now: u64,
     ) {
         if !self.cfg.enabled || !self.gateway_owner {
             return;
         }
         let content = super::super::format::plain_text(content);
+        if !self.group_learning_enabled(openid) {
+            if !self.group_silent(openid)
+                && matches!(
+                    super::super::routing::group(
+                        &content,
+                        super::super::routing::Heard {
+                            at: true,
+                            ..Default::default()
+                        },
+                        &self.cfg.llm.aliases,
+                    ),
+                    super::super::routing::Group::Query
+                )
+            {
+                self.answer_group_query(openid, msg_id, now);
+            }
+            return;
+        }
         self.observe_group_image(openid, msg_id, &content, attachment, quote, rich, now);
         // Observe before any gate: the transcript is the judge's whole input,
         // and an `@` is the strongest reason the group is paying attention.
@@ -297,6 +409,7 @@ impl Worker {
             is_sticker(&content, attachment),
             msg_id,
         )
+        .with_name(observed_name.cloned())
         .quoting(self.quoted(openid, quote))
         .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
@@ -305,6 +418,9 @@ impl Worker {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry_from(openid, now, line, participation::Signal::Addressed, author);
         if self.entry_stops(entry) {
+            return;
+        }
+        if !self.group_chat_enabled(openid) {
             return;
         }
         match super::super::routing::group(
@@ -443,7 +559,7 @@ impl Worker {
         rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
-        if !self.cfg.enabled || !self.gateway_owner {
+        if !self.cfg.enabled || !self.gateway_owner || !self.group_chat_enabled(openid) {
             return;
         }
         // Line is already in the transcript from the capture-time entry().
@@ -486,6 +602,7 @@ impl Worker {
                     purpose: Purpose::Conversation,
                     sampling: None,
                     judged_trigger: None,
+                    usage_context: None,
                 },
                 trigger,
                 now,
@@ -637,6 +754,7 @@ impl Worker {
                         purpose: answer.purpose,
                         sampling: None,
                         judged_trigger: None,
+                        usage_context: None,
                     },
                     answer.trigger,
                     now,
@@ -818,7 +936,7 @@ impl Worker {
         now: u64,
     ) {
         let mut book = self.participation.lock().unwrap_or_else(|p| p.into_inner());
-        if self.cfg.llm.enabled && self.roster.assistant_target(group).is_some() {
+        if self.group_learning_enabled(group) {
             // A newly shared record/card/media source is not a follow-up to
             // an unrelated previous image. An unavailable quote already has
             // exactly the desired behavior: no guessed image association.
@@ -871,9 +989,12 @@ impl Worker {
     /// 「查询」 from a group the bot is in: one passive reply, rate limited
     /// per group. The first @ after a find must answer; ticking is for 开播.
     pub(super) fn answer_group_query(&mut self, openid: &str, msg_id: &str, now: u64) {
-        let Some((_local_id, target)) = self.roster_query_target(openid) else {
+        let Some((local_id, target)) = self.roster_query_target(openid) else {
             return;
         };
+        if self.group_silent(openid) {
+            return;
+        }
         if !matches!(
             self.group_queries
                 .entry(openid.to_string())
@@ -887,6 +1008,19 @@ impl Worker {
         let Some(sender) = self.group_sender() else {
             return;
         };
+        let settings = Arc::clone(&self.settings);
+        let expected = target.clone();
+        let sender = sender.with_current(Arc::new(move || {
+            settings.load().is_ok_and(|settings| {
+                settings.config.0.enabled
+                    && settings.config.0.llm.group_mode(local_id)
+                        != super::super::config::AssistantMode::Learn
+                    && settings
+                        .groups
+                        .query_target(&expected)
+                        .is_some_and(|(current_id, _)| current_id == local_id)
+            })
+        }));
         let Some(reply) = self.open_reply(Chat::Group, openid, msg_id, now) else {
             return;
         };
@@ -913,6 +1047,9 @@ impl Worker {
         rich: Option<&Arc<RichContent>>,
         now: u64,
     ) {
+        if !self.group_chat_enabled(openid) {
+            return;
+        }
         // D8: @ during J/R-flight does not cancel the flight — coalesce, drain Answer.
         if self.conversation_inflight(openid) {
             self.coalesce_inbound(
@@ -942,6 +1079,7 @@ impl Worker {
                 purpose: Purpose::Conversation,
                 sampling: None,
                 judged_trigger: None,
+                usage_context: None,
             },
             super::super::llm::Trigger::Mention,
             now,
@@ -1152,6 +1290,7 @@ impl Worker {
             // addressed as an `@`, so it keeps the full-length budget.
             trigger: super::super::llm::Trigger::Mention,
             purpose: Purpose::Conversation,
+            usage_context: None,
             // Member profiles are per group: the panel lists them by group, and
             // one-to-one talk never becomes a group's profile.
             speaker: None,
@@ -1195,9 +1334,13 @@ impl Worker {
         mentions_bot: bool,
         author: Option<&str>,
         rich: Option<&Arc<RichContent>>,
+        observed_name: Option<&super::super::llm::memory::ObservedName>,
         now: u64,
     ) {
         if author_bot {
+            if !self.group_learning_enabled(openid) {
+                return;
+            }
             // Another bot is part of the room the judge reads — its lines are
             // what the humans are reacting to — but it never triggers us.
             let line = super::super::llm::room::LogLine::other_bot(
@@ -1221,9 +1364,51 @@ impl Worker {
         let addressed =
             mentions_bot || super::super::routing::mentions(content, &self.cfg.qq.app_id);
         let content = super::super::format::plain_text(content);
+        if !self.group_learning_enabled(openid) {
+            if addressed && !self.group_silent(openid) {
+                let heard = super::super::voice::heard(&content, attachment);
+                if matches!(
+                    super::super::routing::group(
+                        &heard,
+                        super::super::routing::Heard {
+                            at: true,
+                            ..Default::default()
+                        },
+                        &self.cfg.llm.aliases,
+                    ),
+                    super::super::routing::Group::Query
+                ) {
+                    self.answer_group_query(openid, msg_id, now);
+                }
+            }
+            return;
+        }
         self.observe_group_image(openid, msg_id, &content, attachment, quote, rich, now);
         let sticker = is_sticker(&content, attachment);
         let quoted = self.quoted(openid, quote);
+        if !self.group_chat_enabled(openid) {
+            let line = super::super::llm::room::LogLine::member(
+                now, author, &content, addressed, sticker, msg_id,
+            )
+            .with_name(observed_name.cloned())
+            .quoting(quoted)
+            .with_rich(rich.map(|rich| rich.summary(200)));
+            self.participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry_from(
+                    openid,
+                    now,
+                    line,
+                    if addressed {
+                        participation::Signal::Addressed
+                    } else {
+                        participation::Signal::Skip
+                    },
+                    author,
+                );
+            return;
+        }
         if addressed {
             // One observation for the transcript, whether this line came in as
             // an `@` or as a full-message event: the book dedupes by msg id.
@@ -1235,6 +1420,7 @@ impl Worker {
                 sticker,
                 msg_id,
             )
+            .with_name(observed_name.cloned())
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
             let entry = self
@@ -1269,6 +1455,7 @@ impl Worker {
                 sticker,
                 msg_id,
             )
+            .with_name(observed_name.cloned())
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
             self.participation
@@ -1340,6 +1527,7 @@ impl Worker {
             sticker,
             msg_id,
         )
+        .with_name(observed_name.cloned())
         .quoting(quoted)
         .with_rich(rich.map(|rich| rich.summary(200)));
         let entry = self
@@ -1497,6 +1685,7 @@ impl Worker {
                         purpose: answer.purpose,
                         sampling: None,
                         judged_trigger: None,
+                        usage_context: None,
                     },
                     answer.trigger,
                     now,
@@ -1620,6 +1809,9 @@ impl Worker {
         now: u64,
     ) -> Result<(), super::pipeline::Reason> {
         use super::pipeline::Reason;
+        if !self.group_chat_enabled(openid) {
+            return Err(Reason::NotReady);
+        }
         if !self.control_baseline {
             return Err(Reason::NotReady);
         }
@@ -1702,6 +1894,14 @@ impl Worker {
         trigger_reason: Option<&'static str>,
         rich: Option<&Arc<RichContent>>,
     ) {
+        if !self.group_chat_enabled(openid) {
+            self.participation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_judge_inflight(openid, snapshot.now, false);
+            return;
+        }
+        let chat_current = self.group_chat_guard(openid);
         let post_bot = post_bot_armed_at.is_some();
         let ttl = self.cfg.llm.post_bot_judge_secs();
         let tx_early = self.inflight_drain_tx.clone();
@@ -1890,6 +2090,26 @@ impl Worker {
             followup_arm,
             trigger_reason,
         };
+        let usage = self
+            .roster
+            .assistant_target(openid)
+            .map(|(local_id, _)| {
+                let scope = super::super::llm::memory::Scope::Group(local_id);
+                let mut usage =
+                    super::super::llm::usage::context(crate::ai_usage::Purpose::Reply, scope);
+                let binding =
+                    super::super::llm::memory_binding::snapshot(&self.store, scope, (0, 0, 0, 0))
+                        .ok();
+                super::super::llm::usage::bind(&mut usage, binding.as_ref());
+                usage
+            })
+            .unwrap_or_else(|| {
+                crate::ai_usage::UsageContext::new(
+                    crate::ai_usage::Purpose::Reply,
+                    crate::ai_usage::Scene::QqGroup,
+                    None,
+                )
+            });
         let tx = self.gateway_tx.clone();
         let drain_tx = self.inflight_drain_tx.clone();
         let openid = openid.to_string();
@@ -1920,11 +2140,11 @@ impl Worker {
                     false,
                 );
             };
-            if !permit.is_current() {
+            if !permit.is_current() || !chat_current() {
                 return;
             }
-            let verdict = judge.ask(&situation).await;
-            if !permit.is_current() {
+            let verdict = judge.ask_metered(&situation, &usage).await;
+            if !permit.is_current() || !chat_current() {
                 return;
             }
             match verdict {
@@ -1973,6 +2193,7 @@ impl Worker {
                                 sampling,
                                 permit: permit.clone(),
                                 trigger: origin_trigger,
+                                usage_context: usage,
                             },
                             at,
                         })
@@ -2116,7 +2337,7 @@ impl Worker {
     /// Only actual starts debit the attempt budget, including later failures.
     fn shared_tail(&mut self, asked: Asked<'_>, trigger: super::super::llm::Trigger, now: u64) {
         use super::pipeline::{DoorPolicy, Reason};
-        if !self.control_baseline {
+        if !self.control_baseline || !self.group_chat_enabled(asked.openid) {
             return;
         }
         let control_path = if asked.purpose == Purpose::Interjection {
@@ -2140,6 +2361,7 @@ impl Worker {
             purpose,
             sampling: _,
             judged_trigger: _,
+            usage_context,
         } = asked;
         let Some((local_id, _target)) = self.roster.assistant_target(openid) else {
             return;
@@ -2272,7 +2494,9 @@ impl Worker {
             log_reason(Reason::Outbound, "QQ 群助手出站繁忙");
             return;
         };
-        let sender = sender.assistant();
+        let sender = sender
+            .assistant()
+            .with_current(self.group_chat_guard(openid));
         if !sender.is_current() {
             return;
         }
@@ -2305,6 +2529,7 @@ impl Worker {
             trigger,
             purpose,
             speaker: author.map(str::to_string),
+            usage_context: usage_context.cloned(),
             members: self.cfg.llm.members,
             image_url: None,
             group_image: source.map(|source| super::super::llm::visual::Group {

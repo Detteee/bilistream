@@ -203,7 +203,7 @@ export function off() {
 // 预设只填表单，不发任何网络请求；保存后生效。
 // 卡片的「预设」标签按 name + base_url 命中这里；恢复默认模型也只改本地草稿。
 function presetModel(id, name, efforts, vision) {
-  return { id, name, vision: vision === true, context_window: 1000000, max_tokens: 8192, reasoning: '', efforts };
+  return { id, name, vision: vision === true, context_window: 0, max_tokens: 8192, reasoning: '', efforts };
 }
 
 export const LLM_PRESETS = [
@@ -343,6 +343,15 @@ export const IDS = {
   providerCount: 'notify-llm-provider-count',
   providerEmpty: 'notify-llm-provider-empty',
   providerAdd: 'notify-llm-provider-add',
+  providerBrowser: 'notify-llm-provider-browser',
+  providerBrowserTitle: 'notify-llm-provider-browser-title',
+  providerBrowserSearch: 'notify-llm-provider-browser-search',
+  providerBrowserList: 'notify-llm-provider-browser-list',
+  providerBrowserNote: 'notify-llm-provider-browser-note',
+  providerBrowserClose: 'notify-llm-provider-browser-close',
+  modelChoose: 'notify-llm-model-choose',
+  visionChoose: 'notify-llm-vision-choose',
+  modelReturn: 'notify-llm-model-return',
   providerResult: 'notify-llm-provider-result',
   providerError: 'notify-llm-provider-error',
   picker: 'notify-llm-picker',
@@ -1315,6 +1324,10 @@ export function normalizeMemory(memory) {
       // 旧记录没有这两个字段，按“普通、不过期”显示。
       importance: intOr(raw.importance, 3),
       expires_at: intOr(raw.expires_at, 0),
+      memory_revision: raw.memory_revision == null ? null : intOr(raw.memory_revision, null),
+      memory_generation: raw.memory_generation == null ? null : intOr(raw.memory_generation, null),
+      knowledge_receipt: typeof raw.knowledge_receipt === 'string' ? raw.knowledge_receipt : null,
+      status: raw.status || '',
     }];
   });
 }
@@ -1479,15 +1492,39 @@ function searchUses(value, fallback) {
   return clampSearchUses(Number.isInteger(raw) ? raw : fallback);
 }
 
+export function normalizeLearning(raw = {}) {
+  return {
+    search_enabled: raw?.search_enabled === true,
+    public_topics: Array.isArray(raw?.public_topics) ? raw.public_topics.map(String) : [],
+    batches_per_scope_hour: raw?.batches_per_scope_hour ?? 6,
+    model_attempts_per_hour: raw?.model_attempts_per_hour ?? 24,
+    searches_per_hour: raw?.searches_per_hour ?? 6,
+  };
+}
+
+export function learningProblem(value) {
+  if (value.public_topics.length > 32 || new Set(value.public_topics).size !== value.public_topics.length
+    || value.public_topics.some(topic => !topic.trim() || topic !== topic.trim() || Array.from(topic).length > 64
+      || new TextEncoder().encode(topic).length > 192 || /[\u0000-\u001f\u007f]|:\/\/|^www\./u.test(topic))) return '关注主题最多 32 个，每行 1–64 字，不重复且不含网址。';
+  for (const [key, max, label] of [['batches_per_scope_hour',6,'每群整理批数'],['model_attempts_per_hour',1200,'模型调用上限'],['searches_per_hour',120,'搜索调用上限']]) {
+    if (!Number.isInteger(value[key]) || value[key] < 1 || value[key] > max) return `${label}请填写 1–${max} 的整数。`;
+  }
+  return '';
+}
+
 export function llmView(data) {
   const root = data && typeof data === 'object' ? data : null;
   if (!root || !root.config || typeof root.config !== 'object') {
     return {
       ready: false,
       enabled: false,
+      groupModes: {},
+      learning: normalizeLearning(),
+      administrators: [],
       switches: { episodic: true, knowledge: true, members: true, auto: false, direct: true, stickers: true },
       providers: [],
       memory: [],
+      memoryCleanupPending: false,
       memoryKnobs: normalizeMemoryKnobs(null),
       tools: normalizeTools(null),
       kbStats: normalizeKbStats(null),
@@ -1538,6 +1575,11 @@ export function llmView(data) {
   return {
     ready: true,
     enabled: llm.enabled === true,
+    groupModes: { ...(llm.group_modes || {}) },
+    learning: normalizeLearning(llm.learning),
+    administrators: Array.isArray(llm.administrators) ? llm.administrators : [],
+    memoryCleanupPending: root.llm?.memory_cleanup_pending === true,
+    memoryStamp: root.llm?.memory_stamp || null,
     switches: {
       episodic: llm.episodic !== false,
       knowledge: llm.knowledge !== false,
@@ -2580,6 +2622,8 @@ export function llmPatch(input) {
     pins: Array.isArray(source.pins) ? source.pins.map(pin => String(pin).trim()).filter(Boolean) : [],
     aliases: Array.isArray(source.aliases) ? source.aliases.map(name => String(name).trim()).filter(Boolean) : [],
   };
+  if (source.groupModes !== undefined) patch.group_modes = { ...source.groupModes };
+  if (source.learning !== undefined) patch.learning = source.learning;
   if (source.modelProvider !== undefined) patch.model_provider = String(source.modelProvider);
   if (source.visionProvider !== undefined) patch.vision_provider = String(source.visionProvider);
   if (source.visionModel !== undefined) patch.vision_model = String(source.visionModel);
@@ -2632,6 +2676,8 @@ export function llmPatch(input) {
 export function llmPatchMatches(patch, savedLlm) {
   if (!savedLlm || typeof savedLlm !== 'object') return false;
   if (Boolean(savedLlm.enabled) !== patch.enabled) return false;
+  if (patch.group_modes !== undefined && JSON.stringify(patch.group_modes) !== JSON.stringify(savedLlm.group_modes || {})) return false;
+  if (patch.learning !== undefined && JSON.stringify(normalizeLearning(patch.learning)) !== JSON.stringify(normalizeLearning(savedLlm.learning))) return false;
   if ((savedLlm.comment_live === true) !== patch.comment_live) return false;
   if (clampCommentGrace(savedLlm.comment_grace_secs) !== patch.comment_grace_secs) return false;
   if ((savedLlm.episodic !== false) !== patch.episodic) return false;
@@ -2936,12 +2982,19 @@ export function memoryClearPath(localId) {
   return `${memoryDeletePath(localId)}${localId == null ? '?' : '&'}all=true`;
 }
 
+export function memoryDeletePrecondition(path, row) {
+  if(!row || row.memory_revision==null || row.memory_generation==null)return path;
+  const selection=row.selection?`&selection=${encodeURIComponent(JSON.stringify(row.selection))}`:'';
+  const receipt=row.knowledge_receipt?`&expected_knowledge_receipt=${encodeURIComponent(row.knowledge_receipt)}`:'';
+  return `${path}&expected_revision=${encodeURIComponent(row.memory_revision)}&expected_generation=${encodeURIComponent(row.memory_generation)}${receipt}${selection}`;
+}
+
 /** Both stored kinds share the list, filters and sorting. */
 export function memoryRows(episodes, members, filters = {}) {
   const rows = [
     ...normalizeMemory(episodes).map(item => ({ ...item, kind: 'episode', title: '群里的事' })),
     ...normalizeMemberProfiles(members).map(item => ({
-      ...item, id: item.key, kind: 'member', title: item.label || '群友', text: item.facts,
+      ...item, id: item.key, kind: 'member', title: item.display_name, text: item.facts,
     })),
   ];
   const query = String(filters.query ?? '').trim().toLowerCase();
@@ -2949,7 +3002,7 @@ export function memoryRows(episodes, members, filters = {}) {
   const kind = String(filters.kind ?? 'all');
   return rows.filter(row => (!group || String(row.local_id) === group)
     && (kind === 'all' || row.kind === kind)
-    && (!query || `${row.group} ${row.title} ${row.text}`.toLowerCase().includes(query)))
+    && (!query || `${row.group} ${row.title} ${row.text} ${JSON.stringify(row.names || {})}`.toLowerCase().includes(query)))
     .sort((a, b) => b.at - a.at || a.local_id - b.local_id || a.id.localeCompare(b.id));
 }
 
@@ -2966,6 +3019,15 @@ export function normalizeMemberProfiles(members) {
       group: String(raw.group ?? ''),
       key,
       label: String(raw.label ?? ''),
+      display_name: String(raw.display_name || raw.label || `成员 ${key.slice(0, 6)}`),
+      names: raw.names || {},
+      origin: raw.origin || null,
+      name_editable: raw.name_editable !== false,
+      learned_ids: Array.isArray(raw.learned_ids) ? raw.learned_ids : [],
+      selection: raw.selection || null,
+      memory_revision: raw.memory_revision == null ? null : intOr(raw.memory_revision, null),
+      memory_generation: raw.memory_generation == null ? null : intOr(raw.memory_generation, null),
+      knowledge_receipt: typeof raw.knowledge_receipt === 'string' ? raw.knowledge_receipt : null,
       facts: String(raw.facts ?? ''),
       at: intOr(raw.at, 0),
     }];

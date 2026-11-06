@@ -680,11 +680,12 @@ async fn send_watch(
 }
 
 pub(crate) fn conversation_wanted() -> bool {
-    crate::notify::bilibili::holder_ready()
-        && crate::storage::global()
-            .ok()
-            .and_then(|store| super::policy::load(&store).ok())
-            .is_some_and(|(policy, _)| policy.enabled)
+    crate::storage::global()
+        .is_ok_and(|store| conversation_wanted_in(&store, crate::notify::bilibili::holder_ready()))
+}
+
+fn conversation_wanted_in(store: &crate::storage::Store, holder_ready: bool) -> bool {
+    holder_ready && super::policy::load(store).is_ok_and(|(policy, _)| policy.learning_enabled())
 }
 
 /// One owned task on the application runtime. The active native receiver owns
@@ -719,6 +720,30 @@ pub(crate) async fn run_conversation_receiver() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedicated_receiver_is_wanted_for_silent_learning_without_chat_permission() {
+        let temporary = crate::notify::test_support::TestStore::new("bili-silent-receiver");
+        let mut config = crate::test_support::config("silent-receiver", 1);
+        config.cluster.enabled = false;
+        assert!(!conversation_wanted_in(&temporary.1, true));
+        super::super::policy::save(
+            &temporary.1,
+            0,
+            super::super::policy::Policy {
+                mode: Some(crate::notify::config::AssistantMode::Learn),
+                ..Default::default()
+            },
+            account::WriterGuard::capture(&temporary.1, &config).unwrap(),
+        )
+        .unwrap();
+        assert!(conversation_wanted_in(&temporary.1, true));
+        assert!(!conversation_wanted_in(&temporary.1, false));
+        assert!(!super::super::policy::load(&temporary.1)
+            .unwrap()
+            .0
+            .chat_enabled());
+    }
     #[test]
     fn allowance_requires_positive_bounded_real_field() {
         for value in [0, 1001] {

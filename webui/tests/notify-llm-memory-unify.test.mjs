@@ -6,6 +6,7 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const {
   IDS, LLM_MEMORY_DEFAULTS, llmView, memoryRows, memoryDeletePath, memoryClearPath,
   memoryKnobsPatch, memoryStatusLine, normalizeMemoryKnobs,
+  memoryDeletePrecondition,
 } = await import('../src/js/notify-llm-view.js');
 const { bindCards, createCardsState, renderMemoryKnobsInto } = await import('../src/js/notify-llm-cards.js');
 
@@ -67,7 +68,7 @@ test('filtered rendering keeps the shared list and delegates the correct row kin
   const els = elements();
   cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members, participation: { groups: [{ local_id: 1, label: '茶馆', memory: { outcome: 'ok', episodes: 1, members: 1 } }] } });
   assert.equal(els.memoryGroups.children.length, 1);
-  assert.match(els.memoryGroups.textContent, /群友备注茶馆 · 阿茶删除喜欢喝茶/);
+  assert.match(els.memoryGroups.textContent, /群友备注茶馆 · 阿茶删除改称呼保存称呼喜欢喝茶/);
   assert.ok(!els.memoryGroups.textContent.includes('opaque-key'));
   assert.equal(els.memoryClear.textContent, '清空这个群');
   assert.equal(els.memoryCount.textContent, '1 / 3 条');
@@ -91,4 +92,57 @@ test('short context controls render saved budgets and background status uses pla
   assert.equal(memoryStatusLine({ outcome: 'running' }), '正在整理群聊');
   assert.match(memoryStatusLine({ outcome: 'failed' }), /自动重试/);
   assert.equal(memoryStatusLine({ pending: 6 }), '已积累 6 条新消息');
+});
+
+test('member name drafts keep their own CAS through filtering and later platform names', async () => {
+  const state=createCardsState();const submitted=[];
+  const cards=bindCards(state,{editMemberName:async(...args)=>{submitted.push(args);return false;}});
+  const els=elements();
+  const current={memory:[],memberProfiles:[{...members[0],names:{revision:4,preferred:{value:'已保存称呼'}}}]};
+  cards.renderMemoryInto(doc,els,current);
+  const editor=els.memoryGroups.children[0].children[0].children[3];
+  const input=editor.children[1];input.value='未保存称呼';input.listeners.get('input')();
+  cards.renderMemoryInto(doc,els,current);
+  const retained=els.memoryGroups.children[0].children[0].children[3];
+  assert.equal(retained.children[1].value,'未保存称呼');
+  await retained.children[2].listeners.get('click')();
+  assert.deepEqual(submitted,[[1,'opaque-key','未保存称呼',4]]);
+  current.memberProfiles[0].names={revision:5,preferred:{value:'后续人工改名'}};
+  cards.renderMemoryInto(doc,els,current);
+  const conflicted=els.memoryGroups.children[0].children[0].children[3];
+  assert.equal(conflicted.children[1].value,'未保存称呼');
+  assert.equal(conflicted.children[2].disabled,true);
+  assert.match(conflicted.textContent,/后续人工改名/);
+  assert.equal(state.memberNameDrafts.get('1:opaque-key').revision,4);
+});
+
+test('pending memory cleanup remains visible after settings readback without inventing a completed clear', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();
+  const view=llmView({config:{llm:{}},llm:{memory:[],members:[],memory_cleanup_pending:true}});
+  assert.equal(view.memoryCleanupPending,true);
+  cards.renderMemoryInto(doc,els,view);
+  assert.equal(els.memoryStatus.hidden,false);
+  assert.match(els.memoryStatus.textContent,/关联知识清理待完成/);
+});
+
+test('learned memory rows preserve typed deletion id and captured revision through normalization and filters', () => {
+  const learned={local_id:1,id:`le_${'a'.repeat(64)}`,text:'新学习事件',memory_revision:8,memory_generation:3,status:'candidate'};
+  const row=memoryRows([learned],[],{query:'新学习'})[0];
+  assert.equal(row.memory_revision,8);assert.equal(row.memory_generation,3);assert.equal(row.status,'candidate');
+  assert.equal(memoryDeletePrecondition(memoryDeletePath(1,row.id),row),`/api/notify/llm/memory?local_id=1&id=${learned.id}&expected_revision=8&expected_generation=3`);
+  const legacy=memoryRows([{local_id:1,id:'1111111111111111',text:'旧事件',memory_revision:null,memory_generation:null}],[])[0];
+  const repeated=memoryRows([legacy],[])[0];
+  assert.equal(repeated.memory_revision,null);assert.equal(repeated.memory_generation,null);
+  assert.equal(memoryDeletePrecondition(memoryDeletePath(1,repeated.id),repeated),'/api/notify/llm/memory?local_id=1&id=1111111111111111');
+  const selection={legacy:false,legacy_origin:null,audience:{kind:'member',domain:{kind:'qq_group',local_id:1,binding:'binding'},origin:{kind:'bili_room',room_id:7,binding:'room'},key:'same-key'},include_learned:true};
+  const selected=memoryRows([],[{local_id:1,key:'same-key',facts:'选中的备注',name_editable:false,memory_revision:9,memory_generation:4,knowledge_receipt:'c'.repeat(64),learned_ids:Array.from({length:4096},(_,index)=>`le_${String(index).padStart(64,'0')}`),selection}])[0];
+  const path=memoryDeletePrecondition('/api/notify/llm/members?local_id=1&key=same-key',selected);
+  assert.deepEqual(JSON.parse(new URL(path,'http://localhost').searchParams.get('selection')),selection);
+  assert.ok(path.length<1500);assert.ok(!path.includes('learned_ids'));
+  assert.equal(new URL(path,'http://localhost').searchParams.get('expected_knowledge_receipt'),'c'.repeat(64));
+  const view=llmView({config:{llm:{}},llm:{memory_stamp:{memory_revision:9,memory_generation:4,knowledge_receipt:'c'.repeat(64)}}});
+  assert.equal(new URL(memoryDeletePrecondition(memoryClearPath(null),view.memoryStamp),'http://localhost').searchParams.get('expected_knowledge_receipt'),'c'.repeat(64));
+  const cards=bindCards(createCardsState(),{});const els=elements();
+  cards.renderMemoryInto(doc,els,{memory:[],memberProfiles:[selected]});
+  assert.ok(!els.memoryGroups.textContent.includes('改称呼'));
 });

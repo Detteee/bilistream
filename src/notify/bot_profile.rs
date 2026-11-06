@@ -20,7 +20,7 @@ pub const RECORD: &str = "notify-bot-profile";
 pub const PENDING_RECORD: &str = "notify-bot-profile-pending";
 pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
-pub(crate) const SCHEMA: u8 = 2;
+pub(crate) const SCHEMA: u8 = 3;
 
 fn legacy_schema() -> u8 {
     1
@@ -51,6 +51,8 @@ pub struct Meta {
     pub credentials_generation: u64,
     pub binding: Stamp,
     pub knowledge_receipt: String,
+    #[serde(default)]
+    pub behavior_fingerprints: BTreeMap<String, String>,
     /// A knowledge edit is committed separately. Neither export nor runtime
     /// may combine its new corpus with the old published profile.
     #[serde(default)]
@@ -286,6 +288,7 @@ pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
             || meta.send_revision == 0
             || meta.send_revision > meta.stamp.revision
             || !valid_receipt(&meta.knowledge_receipt)
+            || !valid_behavior_index(&meta.behavior_fingerprints)
             || !meta.resources.valid()
         {
             return Err(invalid());
@@ -297,6 +300,13 @@ pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
 
 pub fn load(store: &Store) -> io::Result<Option<Meta>> {
     parse_meta(store.read(RECORD)?)
+}
+
+fn valid_behavior_index(index: &BTreeMap<String, String>) -> bool {
+    index.len() <= 256
+        && index
+            .iter()
+            .all(|(audience, fingerprint)| valid_receipt(audience) && valid_receipt(fingerprint))
 }
 
 fn write_meta(tx: &mut Transaction<'_>, meta: &Meta) -> io::Result<()> {
@@ -439,6 +449,7 @@ fn bump_tx(
     let previous = parse_meta(tx.read(RECORD)?)?;
     let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != SCHEMA);
     canonicalize_policy_tx(tx)?;
+    memory::canonicalize_tx(tx)?;
     let revision = previous
         .as_ref()
         .map_or(0, |meta| meta.stamp.revision)
@@ -468,6 +479,10 @@ fn bump_tx(
             writer: binding.writer,
         },
         knowledge_receipt: receipt.to_string(),
+        behavior_fingerprints: previous
+            .as_ref()
+            .map(|meta| meta.behavior_fingerprints.clone())
+            .unwrap_or_default(),
         text_pending: false,
         resources: resource_stamp,
     };
@@ -553,7 +568,33 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
 {
-    mutate_with(store, false, edit)
+    mutate_with(store, false, || Ok(()), edit)
+}
+
+pub(crate) fn mutate_with_knowledge_receipt<T, F, V>(
+    store: &Store,
+    expected_receipt: &str,
+    validate: V,
+    edit: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
+    V: FnOnce() -> io::Result<()>,
+{
+    mutate_with(
+        store,
+        false,
+        || {
+            if super::llm::knowledge::replication::receipt(store)? != expected_receipt
+                || load(store)?.is_some_and(|meta| meta.text_pending)
+            {
+                return Err(write_refused("knowledge_changed"));
+            }
+            validate()
+        },
+        edit,
+    )
 }
 
 /// Discovery updates last_seen on ordinary incoming messages. Its no-op
@@ -563,16 +604,18 @@ where
     T: Send + 'static,
     F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
 {
-    mutate_with(store, true, edit)
+    mutate_with(store, true, || Ok(()), edit)
 }
 
-fn mutate_with<T, F>(store: &Store, roster_only: bool, edit: F) -> io::Result<T>
+fn mutate_with<T, F, V>(store: &Store, roster_only: bool, validate: V, edit: F) -> io::Result<T>
 where
     T: Send + 'static,
     F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
+    V: FnOnce() -> io::Result<()>,
 {
     let guard = WriteGuard::capture(store)?;
     let _publication = super::llm::knowledge::replication::publication(store)?;
+    validate()?;
     let receipt = match load(store)? {
         Some(meta) => meta.knowledge_receipt,
         None => super::llm::knowledge::replication::receipt(store)?,
@@ -640,6 +683,20 @@ fn schedule_push(store: &Store) {
 
 /// Caller already holds knowledge::replication::publication. Persist the gap
 /// before the separate knowledge transaction, so a crash fails closed.
+pub(crate) fn check_accounting_edit(store: &Store, current_receipt: &str) -> io::Result<()> {
+    let guard = WriteGuard::capture(store)?;
+    let receipt = current_receipt.to_owned();
+    store.transaction(move |tx| {
+        guard.check(tx)?;
+        if parse_meta(tx.read(RECORD)?)?
+            .is_some_and(|meta| meta.text_pending || meta.knowledge_receipt != receipt)
+        {
+            return Err(write_refused("text_publication_pending"));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn begin_text_edit(store: &Store, current_receipt: &str) -> io::Result<()> {
     let guard = WriteGuard::capture(store)?;
     let receipt = current_receipt.to_string();
@@ -664,6 +721,8 @@ pub(crate) fn begin_text_edit(store: &Store, current_receipt: &str) -> io::Resul
 pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     let guard = WriteGuard::capture(store)?;
     let receipt = receipt.to_string();
+    let behavior = super::llm::learning::behavior_index(store)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     let resources = if guard.base.is_none() {
         Some(resources::snapshot(store)?)
     } else {
@@ -671,7 +730,10 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     };
     store.transaction(move |tx| {
         guard.check(tx)?;
-        bump_tx(tx, &guard.writer, &receipt, false, resources.as_ref(), None)
+        bump_tx(tx, &guard.writer, &receipt, false, resources.as_ref(), None)?;
+        let mut meta = parse_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
+        meta.behavior_fingerprints = behavior;
+        write_meta(tx, &meta)
     })?;
     schedule_push(store);
     Ok(())
@@ -746,6 +808,7 @@ impl Copy {
             || self.meta.send_revision == 0
             || self.meta.send_revision > self.meta.stamp.revision
             || !valid_receipt(&self.meta.knowledge_receipt)
+            || !valid_behavior_index(&self.meta.behavior_fingerprints)
             || !self.meta.resources.valid()
             || (self.meta.binding.revision > 0 && !valid_node(&self.meta.binding.writer))
             || serde_json::to_vec(self).map_err(|_| invalid())?.len() > WIRE_LIMIT
@@ -853,6 +916,12 @@ pub(crate) fn finish_pending_at(
     let Some(copy) = pending(store)? else {
         return Ok(false);
     };
+    if copy.meta.behavior_fingerprints
+        != super::llm::learning::behavior_index(store)
+            .map_err(|error| io::Error::other(error.to_string()))?
+    {
+        return Err(invalid());
+    }
     let resources = resources::snapshot(store)?;
     store.transaction(move |tx| {
         if let Some((manifest, local)) = membership {
