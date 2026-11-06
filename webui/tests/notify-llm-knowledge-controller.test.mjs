@@ -5,6 +5,7 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const { bindKnowledgeManager } = await import('../src/js/notify-llm-knowledge-forms.js');
 const { renderKnowledgeManager } = await import('../src/js/notify-llm-knowledge-cards.js');
 const { KNOWLEDGE_IDS, knowledgeDraftDirty } = await import('../src/js/notify-llm-knowledge-view.js');
+const { llmPatch } = await import('../src/js/notify-llm-view.js');
 
 class Element {
   constructor(tag = 'div') {
@@ -45,7 +46,7 @@ async function harness(run, options = {}) {
     packs: [{ id: 'pack', title: '资料包', files: [{ path: '说明.md', selectable: true }] }] };
   const state = { busy: false, writer: { writable: options.writable !== false } };
   const calls = [], confirmations = [];
-  let documentData = initial(), reloads = 0, manager;
+  let documentData = initial(), reloads = 0, dirtyMarks = 0, manager;
   globalThis.document = doc;
   globalThis.window = { confirm: text => { confirmations.push(text); return options.confirm?.() ?? true; } };
   globalThis.fetch = async (path, request = {}) => {
@@ -61,9 +62,9 @@ async function harness(run, options = {}) {
   };
   const render = () => renderKnowledgeManager(doc, els, view, state, manager.handlers, state.busy);
   manager = bindKnowledgeManager({ doc, state, getView: () => view, render, setBusy: value => { state.busy = value; },
-    onDirty() {}, reload: async () => { reloads++; }, canWrite: () => state.writer.writable, writeHint: () => '由 remote 管理，只读。' });
+    onDirty() { dirtyMarks++; }, reload: async () => { reloads++; }, canWrite: () => state.writer.writable, writeHint: () => '由 remote 管理，只读。' });
   manager.wire(); render();
-  try { await run({ els, state, view, manager, calls, confirmations, reloads: () => reloads, render }); }
+  try { await run({ els, state, view, manager, calls, confirmations, reloads: () => reloads, dirtyMarks: () => dirtyMarks, render }); }
   finally { Object.assign(globalThis, original); }
 }
 
@@ -92,6 +93,87 @@ test('remote knowledge allows open, download, filtering, preview and close while
     state.writer.writable = true; manager.availabilityChanged();
     assert.equal(els.knowledgeImportSubmit.disabled, false);
   }, { writable: false });
+});
+
+test('missing source removal edits only the source draft and survives the settings payload without deleting content', async () => {
+  await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
+    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'always',caption:true},
+      removed:{reply:'off',caption:false},'pack:missing':{reply:'search',caption:true}};
+    state.knowledgeSourceDraft={...view.knowledgeSources,existing:{reply:'always',caption:false}};
+    state.knowledgePreview=[{label:'先前预览',items:1,lines:['旧内容']}];
+    await manager.handlers.openKnowledgeFile('existing');
+    change(els.knowledgeEditorBody,'保留编辑中的正文');
+    const draft=state.knowledgeDraft, baseline=draft.baseline;
+    const row=els.knowledgeList.children.find(item=>item.dataset.sourceKey==='removed');
+    assert.match(row.textContent,/来源标识：removed/);
+    assert.match(row.textContent,/移除来源后，请保存群助手设置/);
+    assert.doesNotMatch(row.textContent,/已导入 0 份文档/);
+    const remove=row.children.at(-1).children[0];
+    assert.equal(remove.textContent,'移除来源');
+    assert.equal(remove.disabled,false);
+    await remove.click();
+    assert.equal(dirtyMarks(),1);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].method,'GET');
+    assert.equal(state.knowledgeDraft,draft);assert.equal(draft.baseline,baseline);
+    assert.equal(draft.body,'保留编辑中的正文');assert.equal(draft.revision,4);
+    assert.equal(state.knowledgePreview,null);
+    assert.ok(Object.hasOwn(view.knowledgeSources,'removed'));
+    assert.ok(!els.knowledgeList.children.some(item=>item.dataset.sourceKey==='removed'));
+    const remaining={existing:{reply:'always',caption:false},'pack:pack':{reply:'always',caption:true},'pack:missing':{reply:'search',caption:true}};
+    assert.deepEqual(manager.rules(),remaining);
+    assert.deepEqual(llmPatch({knowledgeSources:manager.rules()}).knowledge_sources,remaining);
+    manager.updated();render();
+    assert.ok(!els.knowledgeList.children.some(item=>item.dataset.sourceKey==='removed'));
+    await els.knowledgeList.children.find(item=>item.dataset.sourceKey==='pack:missing').children.at(-1).children[0].click();
+    assert.equal(Object.hasOwn(manager.rules(),'pack:missing'),false);
+    assert.deepEqual(manager.rules()['pack:pack'],{reply:'always',caption:true});
+    assert.equal(calls.length,1);
+  });
+});
+
+test('missing source removal controls and direct handler obey writer, busy and pending publication guards', async () => {
+  await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
+    view.knowledgeSources={removed:{reply:'off',caption:false}};
+    for(const guard of ['readonly','busy','pending']) {
+      state.writer.writable=guard!=='readonly';state.busy=guard==='busy';
+      state.knowledgePublicationPending=guard==='pending' ? {id:'existing'} : null;
+      render();
+      const row=els.knowledgeList.children.find(item=>item.dataset.sourceKey==='removed');
+      const controls=row.querySelectorAll('[data-knowledge-write]');
+      assert.equal(controls.length,3);
+      assert.ok(controls.every(control=>control.disabled),guard);
+      await row.children.at(-1).children[0].click();
+      manager.handlers.removeKnowledgeSource('removed');
+      assert.equal(state.knowledgeSourceDraft,null,guard);
+      assert.equal(dirtyMarks(),0,guard);
+    }
+    state.writer.writable=true;state.busy=false;state.knowledgePublicationPending=null;
+    manager.availabilityChanged();
+    const row=els.knowledgeList.children.find(item=>item.dataset.sourceKey==='removed');
+    assert.ok(row.querySelectorAll('[data-knowledge-write]').every(control=>!control.disabled));
+    await row.children.at(-1).children[0].click();
+    assert.deepEqual(manager.rules(),{});
+    assert.deepEqual(llmPatch({knowledgeSources:manager.rules()}).knowledge_sources,{});
+    assert.equal(dirtyMarks(),1);assert.equal(calls.length,0);
+  });
+});
+
+test('a missing-source button cannot remove settings for content that reappeared after rendering', async () => {
+  await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
+    view.knowledgeSources={existing:{reply:'off',caption:false},'pack:pack':{reply:'always',caption:true},
+      waiting:{reply:'always',caption:false},'pack:waiting':{reply:'off',caption:false}};
+    render();
+    const buttons=['waiting','pack:waiting'].map(key=>els.knowledgeList.children.find(item=>item.dataset.sourceKey===key).children.at(-1).children[0]);
+    view.knowledge.push({id:'waiting',title:'稍后同步的文档',kind:'document'});
+    view.packs.push({id:'waiting',title:'稍后同步的知识包'});
+    for(const button of buttons)await button.click();
+    for(const key of ['existing','pack:pack','unknown'])manager.handlers.removeKnowledgeSource(key);
+    assert.equal(state.knowledgeSourceDraft,null);
+    assert.equal(dirtyMarks(),0);assert.equal(calls.length,0);
+    render();
+    assert.ok(els.knowledgeList.children.every(row=>!row.children.at(-1).textContent.includes('移除来源')));
+  });
 });
 
 test('initial document read failure is visible outside the hidden editor and clears on successful retry', async () => {

@@ -27,6 +27,23 @@ test('source rows distinguish a pack rule, inherited file and explicit file over
   assert.equal(rows.find(row=>row.key==='d2').kind,'梗词文档');
 });
 
+test('missing sources remain visible until explicitly removed and recover when their content returns',()=>{
+  const view={packs:[],knowledge:[]};
+  const rules={removed:{reply:'off',caption:false},'pack:waiting':{reply:'always',caption:true}};
+  const rows=knowledgeSourceRows(view,rules);
+  assert.deepEqual(rows.map(row=>row.key),['removed','pack:waiting']);
+  assert.ok(rows.every(row=>row.missing));
+  assert.deepEqual(rows[0].usage,{reply:'off',caption:false});
+  assert.deepEqual(rows[1].usage,{reply:'always',caption:true});
+  view.packs=[{id:'waiting',title:'同步完成的知识包'}];
+  view.knowledge=[{id:'removed',title:'同步完成的文档',kind:'document'}];
+  const recovered=knowledgeSourceRows(view,rules);
+  assert.ok(recovered.every(row=>!row.missing));
+  assert.equal(recovered.find(row=>row.key==='removed').usage.reply,'off');
+  assert.equal(recovered.find(row=>row.key==='pack:waiting').usage.caption,true);
+  assert.equal(Object.keys(rules).length,2);
+});
+
 test('full text is preserved in drafts and a changed revision is sent only for existing files',()=>{
   const text='# 梗词\n\nOTBN = 原文\n';
   const draft=knowledgeDraftFromResponse({data:{document:{id:'k1',revision:4,title:'梗词',filename:'梗词.md',kind:'glossary',scope:{local_ids:[3]}},body:text}});

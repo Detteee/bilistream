@@ -44,6 +44,66 @@ export async function checkSettingsEditors({ base, context, command, evaluate, w
     assert.equal((await writes()).length, beforeFailedRead);
     console.log('Compiled initial knowledge Open: one-shot GET 503 displayed outside the hidden editor; retry cleared the error and loaded the document; no write requests.');
 
+    const retainedSources={'k-guide':{reply:'always',caption:true},'k-glossary':{reply:'off',caption:false},'pack:demo-pack':{reply:'search',caption:false}};
+    const missingSources={'removed-document-one':{reply:'off',caption:false},'removed-document-two':{reply:'always',caption:true},'pack:missing-pack':{reply:'search',caption:false}};
+    const sourceRow=key=>`[...document.querySelectorAll('#notify-llm-knowledge-list .notify-llm-source-row')].find(row=>row.dataset.sourceKey===${JSON.stringify(key)})`;
+    const initialSettings=(await (await fetch(`${base}/api/notify`)).json()).data;
+    const seeded=await fetch(`${base}/api/notify`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      expected_revision:initialSettings.revision,config:{llm:{knowledge_sources:{...retainedSources,...missingSources}}},
+    })});
+    assert.ok(seeded.ok);
+    const seededSettings=(await seeded.json()).data;
+    await open('bot-not-owner');
+    const beforeSourceRemoval=(await writes()).length;
+    for(const key of Object.keys(missingSources)) {
+      assert.equal(await evaluate(`${sourceRow(key)}.querySelector('button').disabled`),true);
+      await evaluate(`${sourceRow(key)}.querySelector('button').click()`);
+      assert.equal(await evaluate(`Boolean(${sourceRow(key)})`),true);
+    }
+    assert.equal((await writes()).length,beforeSourceRemoval);
+    await open('bot-takeover');
+    await openFirst();
+    const originalSourceBody=await evaluate(`${element('notify-llm-knowledge-editor-body')}.value`);
+    const sourceEditorDraft=`${originalSourceBody}\n移除来源时保留这段未保存正文。`;
+    await input('notify-llm-knowledge-editor-body',sourceEditorDraft);
+    for(const width of [375,1440])for(const theme of ['dark','light']) {
+      await command('browsingContext.setViewport',{context,viewport:{width,height:1100},devicePixelRatio:1});
+      await evaluate(`document.documentElement.classList.toggle('light-theme',${theme==='light'});${sourceRow('removed-document-one')}.scrollIntoView({block:'center'})`);
+      assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),true);
+      await capture(join(captureDir,`knowledge-missing-sources-${width}-${theme}.png`));
+    }
+    for(const key of Object.keys(missingSources)) {
+      assert.equal(await evaluate(`${sourceRow(key)}.querySelector('button').textContent`),'移除来源');
+      assert.match(await evaluate(`${sourceRow(key)}.textContent`),/移除来源后，请保存群助手设置/);
+      await evaluate(`${sourceRow(key)}.querySelector('button').click()`);
+      assert.equal(await evaluate(`Boolean(${sourceRow(key)})`),false);
+    }
+    assert.equal((await writes()).length,beforeSourceRemoval);
+    assert.equal(await evaluate(`${element('notify-llm-knowledge-editor-body')}.value`),sourceEditorDraft);
+    assert.equal(await evaluate(`${sourceRow('k-guide')}.querySelector('select').value`),'always');
+    assert.equal(await evaluate(`${sourceRow('k-guide')}.querySelector('input').checked`),true);
+    assert.equal(await evaluate(`${sourceRow('k-glossary')}.querySelector('select').value`),'off');
+    await waitFor(`!${element('notify-llm-save-config')}.disabled`);
+    await evaluate(`${element('notify-llm-save-config')}.click()`);
+    await waitFor(`${element('notify-llm-save-config')}.disabled && ${element('notify-llm-config-dirty')}.hidden && !${element('notify-llm-knowledge-new')}.disabled`);
+    const sourceWrites=(await writes()).slice(beforeSourceRemoval);
+    assert.equal(sourceWrites.length,1);
+    assert.equal(sourceWrites[0].path,'/api/notify');
+    assert.equal(sourceWrites[0].patch.expected_revision,seededSettings.revision);
+    assert.deepEqual(sourceWrites[0].patch.config.llm.knowledge_sources,retainedSources);
+    assert.equal(await evaluate(`${element('notify-llm-knowledge-editor-body')}.value`),sourceEditorDraft);
+    const savedSources=(await (await fetch(`${base}/api/notify`)).json()).data;
+    assert.deepEqual(savedSources.config.llm.knowledge_sources,retainedSources);
+    assert.deepEqual(savedSources.llm.knowledge,seededSettings.llm.knowledge);
+    const unchangedDocument=(await (await fetch(`${base}/api/notify/llm/knowledge/k-guide`)).json()).data;
+    assert.equal(unchangedDocument.body,originalSourceBody);
+    await open('bot-takeover');
+    for(const key of Object.keys(missingSources))assert.equal(await evaluate(`Boolean(${sourceRow(key)})`),false);
+    assert.equal(await evaluate(`${sourceRow('k-guide')}.querySelector('select').value`),'always');
+    assert.equal(await evaluate(`${sourceRow('k-glossary')}.querySelector('select').value`),'off');
+    assert.equal((await writes()).length,beforeSourceRemoval+1);
+    console.log('Compiled missing sources: read-only blocked; three actual removal clicks only drafted changes; one CAS settings save preserved valid grants and editor content; cleaned sources stayed absent after reload.');
+
     await open('bot-not-owner');
     const beforeRead = (await knowledgeWrites()).length;
     assert.equal(await evaluate(`${element('notify-llm-knowledge-new')}.disabled`), true);

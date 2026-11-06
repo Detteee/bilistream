@@ -35,7 +35,8 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     const node=el(doc,'div','notify-llm-source-row');node.dataset.sourceKey=row.key;
     const info=el(doc,'div','notify-llm-source-info');
     info.append(el(doc,'strong','',row.title));
-    const note=row.doc ? `${row.kind} · ${row.doc.filename} · ${row.scope}${row.doc.source_pack ? ` · 来自 ${row.doc.source_pack}` : ''}` : `${row.kind} · 已导入 ${row.count} 份文档 · ${row.scope}`;
+    const note=row.missing ? `来源标识：${row.key} · 当前未找到内容。移除来源后，请保存群助手设置。`
+      : row.doc ? `${row.kind} · ${row.doc.filename} · ${row.scope}${row.doc.source_pack ? ` · 来自 ${row.doc.source_pack}` : ''}` : `${row.kind} · 已导入 ${row.count} 份文档 · ${row.scope}`;
     info.append(el(doc,'small','settings-help-text',note));
     const modeLabel=el(doc,'label','notify-llm-source-mode');modeLabel.append(el(doc,'span','','回话'));
     const select=el(doc,'select','notify-llm-source-reply');select.dataset.sourceKey=row.key;select.disabled=writeDisabled;select.dataset.knowledgeWrite='';
@@ -52,6 +53,7 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
       const download=el(doc,'a','btn-ghost compact-btn','下载');download.href=knowledgeDownloadPath(row.doc.id);download.setAttribute('download',row.doc.filename);actions.append(download);
       const remove=button(doc,'删除',writeDisabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';remove.dataset.knowledgeWrite='';actions.append(remove);
     } else if(row.pack) {const importButton=button(doc,'导入文档',writeDisabled,()=>handlers.selectKnowledgeImport?.(row.pack.id));importButton.dataset.knowledgeWrite='';actions.append(importButton);}
+    else if(row.missing) {const remove=button(doc,'移除来源',writeDisabled,()=>handlers.removeKnowledgeSource?.(row.key));remove.dataset.knowledgeWrite='';actions.append(remove);}
     node.append(info,modeLabel,caption,actions);return node;
   }));
   renderEditor(doc,els,view,state,handlers,disabled);

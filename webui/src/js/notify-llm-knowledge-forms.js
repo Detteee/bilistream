@@ -2,7 +2,7 @@
 import { getJson, postJson, putJson } from './api.js';
 import { KNOWLEDGE_IDS, KNOWLEDGE_DOCUMENT_PATH, KNOWLEDGE_PREVIEW_PATH, knowledgeDocumentPath,
   knowledgeDraft, knowledgeDraftBody, knowledgeDraftDirty, knowledgeDraftFromResponse, knowledgeDraftProblem,
-  knowledgeSourceRules, normalizeSourceMap } from './notify-llm-knowledge-view.js';
+  knowledgeSourceRules, knowledgeSourceRows, normalizeSourceMap } from './notify-llm-knowledge-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { botProfileWriteError } from './notify-state.js';
 import { updateKnowledgeAvailability } from './notify-llm-knowledge-cards.js';
@@ -159,6 +159,14 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     state.knowledgeSourceDraft=normalizeSourceMap({...rules(),[key]:{...usage,caption}});
     state.knowledgePreview=null;onDirty();render();
   }
+  function removeKnowledgeSource(key) {
+    if(!ready() || !writable('knowledgeOperationError'))return;
+    const next={...rules()};
+    if(!knowledgeSourceRows(getView(),next).some(row=>row.key===key && row.missing))return;
+    delete next[key];
+    hideError('knowledgeOperationError');
+    state.knowledgeSourceDraft=normalizeSourceMap(next);state.knowledgePreview=null;onDirty();render();
+  }
 
   function selectKnowledgeImport(id) {
     if(!ready())return;
@@ -290,7 +298,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     });
     els.packsInstallSubmit?.addEventListener('click', installKnowledgePack);
   }
-  return {wire,rules,holdPublication,handlers:{openKnowledgeFile,changeKnowledgeSource,changeKnowledgeCaption,syncKnowledgeDraft,selectKnowledgeImport,syncKnowledgeImportScope,syncKnowledgeImportPaths},
+  return {wire,rules,holdPublication,handlers:{openKnowledgeFile,changeKnowledgeSource,changeKnowledgeCaption,removeKnowledgeSource,syncKnowledgeDraft,selectKnowledgeImport,syncKnowledgeImportScope,syncKnowledgeImportPaths},
     availabilityChanged(){updateKnowledgeAvailability(elements(),state,!ready());},
     saved(){state.knowledgeSourceDraft=null;state.knowledgePreview=null;},
     updated(){if(state.knowledgeSourceDraft)onDirty();},

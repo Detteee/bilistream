@@ -271,7 +271,7 @@ test('llmPatchMatches docs prefer; saving docs must not clear packs/search/kb/me
   assert.deepEqual(captionPreferDocsPatch(null, ['keep']), ['keep']);
 });
 
-test('renderKnowledgeInto: dual doc prefer + 未导入 orphan; classes never write packs', () => {
+test('renderKnowledgeInto: dual doc prefer and removable missing sources; classes never write packs', () => {
   const els = makeKnowledgeEls();
   const docs = normalizeKnowledgeDocs(SAMPLE_DOCS);
   const doc = {
@@ -298,7 +298,9 @@ test('renderKnowledgeInto: dual doc prefer + 未导入 orphan; classes never wri
   const captions = new Map(els.knowledgeList.querySelectorAll('.notify-llm-source-caption-input').map(input => [input.dataset.sourceKey, input]));
   assert.equal(captions.get('doc-from-pack')?.checked, true);
   assert.equal(captions.get('ghost-doc')?.checked, true);
-  assert.match(els.knowledgeList.textContent, /未导入/);
+  assert.match(els.knowledgeList.textContent, /来源标识：ghost-doc/);
+  assert.match(els.knowledgeList.textContent, /来源标识：pack:ops-faq/);
+  assert.match(els.knowledgeList.textContent, /移除来源后，请保存群助手设置/);
   assert.equal(els.knowledgeList.querySelectorAll('.notify-llm-doc-prefer-input').length, 0);
 });
 
