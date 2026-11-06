@@ -134,6 +134,36 @@ fn corrupt_or_unvalidated_bot_slot_is_not_a_main_fallback() {
 }
 
 #[test]
+fn main_learning_readiness_requires_learn_without_granting_ai_sending() {
+    use crate::notify::config::AssistantMode;
+    let temporary = TestStore::new("main-learning-status");
+    let cfg = config();
+    for mode in [AssistantMode::Off, AssistantMode::Learn, AssistantMode::Participate] {
+        let (_, revision) = super::super::policy::load(&temporary.1).unwrap();
+        super::super::policy::save(
+            &temporary.1,
+            revision,
+            super::super::policy::Policy {
+                mode: Some(mode),
+                ..Default::default()
+            },
+            WriterGuard::capture(&temporary.1, &cfg).unwrap(),
+        )
+        .unwrap();
+        let view = status(&temporary.1, &cfg).unwrap();
+        assert_eq!(view["effective_sender"], "main");
+        assert_eq!(view["ai_account_ready"], false);
+        assert_eq!(view["learning_account_ready"], mode == AssistantMode::Learn);
+        let mut pending = cfg.clone();
+        pending.cluster.enabled = true;
+        let pending = status(&temporary.1, &pending).unwrap();
+        assert_eq!(pending["effective_sender"], "main");
+        assert_eq!(pending["sync_ready"], false);
+        assert_eq!(pending["learning_account_ready"], false);
+    }
+}
+
+#[test]
 fn credential_refresh_retires_snapshot_but_preserves_binding_generation() {
     let temp = TestStore::new("bili-account-refresh");
     let mut bot = record();

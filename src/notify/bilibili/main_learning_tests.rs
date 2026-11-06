@@ -1,0 +1,334 @@
+use super::*;
+use crate::notify::{
+    config::{AssistantMode, LlmModel, NotifyConfig, Provider},
+    test_support::TestStore,
+};
+use axum::{extract::State, routing::post, Json, Router};
+use serde_json::{json, Value};
+use std::time::Duration;
+
+#[derive(Clone, Default)]
+struct ModelState {
+    requests: Arc<Mutex<Vec<Value>>>,
+    paused: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    sends: Arc<AtomicU64>,
+}
+
+struct Model {
+    base: String,
+    state: ModelState,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Model {
+    async fn start() -> Self {
+        crate::install_crypto_provider();
+        let state = ModelState::default();
+        let app = Router::new()
+            .route("/chat/completions", post(|State(state): State<ModelState>, Json(body): Json<Value>| async move {
+                state.requests.lock().unwrap().push(body);
+                let paused = state.paused.lock().unwrap().take();
+                if let Some(paused) = paused {
+                    let _ = paused.await;
+                }
+                let result = json!({"changes":[{"kind":"episode","topic":"testgame","predicate":"discussion",
+                    "text":"观众在直播间讨论testgame赛季","context":"本次直播间讨论","evidence_ids":["e1"],
+                    "target":null,"member":null,"uncertain":false,"expires_days":7}],"public_claims":[],"search":null});
+                Json(json!({"choices":[{"message":{"role":"assistant","content":result.to_string()},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}))
+            }))
+            .route("/send", post(|State(state): State<ModelState>| async move {
+                state.sends.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"code":0,"message":""}))
+            }))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { base, state, task }
+    }
+
+    async fn wait_for_request(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.state.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("actual learning HTTP request");
+    }
+}
+
+fn fixture(model: &Model, mode: AssistantMode) -> (TestStore, Context) {
+    let temporary = TestStore::new("bili-main-learning");
+    let mut cfg = crate::test_support::config("main-learning", 1);
+    cfg.cluster.enabled = false;
+    cfg.bililive.room = 42;
+    cfg.bililive.credentials = crate::config::Credentials {
+        sessdata: "main-session".into(),
+        bili_jct: "main-csrf".into(),
+        dede_user_id: "111".into(),
+        ..Default::default()
+    };
+    temporary
+        .1
+        .write("config.json", serde_json::to_value(&cfg).unwrap())
+        .unwrap();
+    let mut config = NotifyConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.qq.app_id = "123456789".into();
+    config.llm.enabled = true;
+    config.llm.aliases = vec!["小助手".into()];
+    config.llm.model = "learning-test".into();
+    config.llm.providers = vec![Provider {
+        id: "p1".into(),
+        models: vec![LlmModel {
+            id: "learning-test".into(),
+            max_tokens: 2048,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    store::save_providers(
+        &temporary.1,
+        &config,
+        None,
+        vec![store::LlmProvider::new(
+            "p1",
+            &model.base,
+            "synthetic-model-key",
+        )],
+        None,
+    )
+    .unwrap();
+    set_mode(&temporary.1, &cfg, mode);
+    let settings = Arc::new(store::SettingsReader::new(Arc::clone(&temporary.1)));
+    let permit = authority::Permit::new(
+        Arc::clone(&temporary.1),
+        Arc::clone(&settings),
+        authority::PermitIdentity::read(&settings).unwrap(),
+        None,
+        authority::PermitEvidence {
+            profile: crate::notify::bot_profile::Status {
+                text_data_current: true,
+                ..Default::default()
+            },
+            recovery: Default::default(),
+            capable: true,
+            credentials_ready: true,
+            gateway: true,
+            recovery_secs: 0,
+            fallback_since: None,
+            now: now(),
+            observed_at: std::time::Instant::now(),
+        },
+    )
+    .assistant();
+    assert!(permit.is_current());
+    let context = Context {
+        permit,
+        store: Arc::clone(&temporary.1),
+        settings,
+        memory: Arc::new(Mutex::new(llm::memory::Memory::new())),
+        images: Default::default(),
+        http: llm::complete::client(),
+        cfg: Arc::new(cfg),
+    };
+    (temporary, context)
+}
+
+fn set_mode(store: &Store, cfg: &crate::config::Config, mode: AssistantMode) {
+    let (mut policy, revision) = policy::load(store).unwrap();
+    policy.mode = Some(mode);
+    policy::save(
+        store,
+        revision,
+        policy,
+        account::WriterGuard::capture(store, cfg).unwrap(),
+    )
+    .unwrap();
+}
+
+async fn observe(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
+    for index in 0..20 {
+        let info = json!([
+            [],
+            format!("小助手 testgame赛季讨论第{index}条"),
+            [222, "直播间观众"]
+        ]);
+        let mut event = crate::danmaku_bot::events::parse(42, &info, now()).unwrap();
+        event.message_id = Some(format!("main-learning-{index}"));
+        if index == 19 {
+            event.uid = Some(111);
+            event.name = "主播".into();
+            event.ambiguous_self = true;
+        }
+        session::handle(room, event, alive).await;
+    }
+}
+
+async fn settled(room: &Arc<Mutex<Room>>) {
+    let task = room
+        .lock()
+        .unwrap()
+        .consolidation
+        .clone()
+        .expect("consolidation task admitted");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("learning task settles");
+}
+
+#[tokio::test]
+async fn main_learn_observes_human_messages_and_runs_learning_http_without_chat() {
+    let model = Model::start().await;
+    let (temporary, context) = fixture(&model, AssistantMode::Learn);
+    let room = Arc::new(Mutex::new(Room::default()));
+    let alive = Arc::new(AtomicBool::new(true));
+    TEST_CONTEXT
+        .scope(context.clone(), async {
+            observe(&room, &alive).await;
+            let (observed, memory) = progress(&room.lock().unwrap(), now());
+            assert_eq!(observed, json!({"messages":20,"replies":0,"judged":0}));
+            assert_eq!(memory["pending"], 20);
+            assert!(model.state.requests.lock().unwrap().is_empty());
+            assert!(room.lock().unwrap().flight.is_none());
+            assert!(room.lock().unwrap().pending.is_none());
+            let transcript = room.lock().unwrap().book.transcript(
+                &group(42),
+                "",
+                now(),
+                llm::room::TranscriptBudget::default(),
+            );
+            assert!(transcript
+                .said
+                .iter()
+                .any(|row| row.line.msg_id == "main-learning-19"
+                    && matches!(row.line.speaker, llm::room::Speaker::Member(_))));
+            let members = llm::memory::bilibili::view(&temporary.1, 42).unwrap();
+            assert_eq!(members["members"][0]["display_name"], "直播间观众");
+            maintenance(&room, &alive).await;
+            settled(&room).await;
+            let batches = llm::learning::batches(&temporary.1, 10).unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].usage.model_attempts, 1);
+            assert_eq!(batches[0].usage.received, 20);
+            assert!(batches[0].usage.processed > 0);
+            assert_eq!(llm::learning::changes(&temporary.1, 10).unwrap().len(), 1);
+            let (observed, memory) = progress(&room.lock().unwrap(), now());
+            assert_eq!(observed["replies"], 0);
+            assert_eq!(observed["judged"], 0);
+            assert_eq!(memory["pending"], 0);
+            assert_eq!(memory["outcome"], "ok");
+            assert_eq!(model.state.requests.lock().unwrap().len(), 1);
+            let mut correction = crate::danmaku_bot::events::parse(
+                42,
+                &json!([[], "不要说固定附句", [111, "主播"]]),
+                now(),
+            )
+            .unwrap();
+            correction.message_id = Some("main-owner-correction".into());
+            transport::TEST_REQUEST
+                .scope(
+                    transport::TestRequest {
+                        store: Arc::clone(&temporary.1),
+                        cfg: (*context.cfg).clone(),
+                        url: format!("{}/send", model.base),
+                    },
+                    session::handle(&room, correction, &alive),
+                )
+                .await;
+            assert!(
+                !llm::behavior::snapshot(&temporary.1, llm::memory::Scope::Bilibili(42))
+                    .unwrap()
+                    .allows("固定附句")
+            );
+            assert_eq!(model.state.sends.load(Ordering::Relaxed), 0);
+            assert_eq!(model.state.requests.lock().unwrap().len(), 1);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn main_off_and_participate_never_observe_or_admit_model_work() {
+    let model = Model::start().await;
+    for mode in [AssistantMode::Off, AssistantMode::Participate] {
+        let (temporary, context) = fixture(&model, mode);
+        TEST_CONTEXT
+            .scope(context, async {
+                let room = Arc::new(Mutex::new(Room::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                assert!(resolve(&alive).is_none());
+                observe(&room, &alive).await;
+                maintenance(&room, &alive).await;
+                let (observed, memory) = progress(&room.lock().unwrap(), now());
+                assert_eq!(observed["messages"], 0);
+                assert_eq!(memory["pending"], 0);
+                assert!(room.lock().unwrap().consolidation.is_none());
+                assert!(
+                    llm::memory::bilibili::view(&temporary.1, 42).unwrap()["members"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(model.state.requests.lock().unwrap().is_empty());
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn main_learning_mode_account_and_holder_changes_discard_late_model_results() {
+    for change in ["off", "participate", "account", "holder"] {
+        let model = Model::start().await;
+        let (temporary, context) = fixture(&model, AssistantMode::Learn);
+        let (release, paused) = tokio::sync::oneshot::channel();
+        *model.state.paused.lock().unwrap() = Some(paused);
+        TEST_CONTEXT
+            .scope(context.clone(), async {
+                let room = Arc::new(Mutex::new(Room::default()));
+                let alive = Arc::new(AtomicBool::new(true));
+                observe(&room, &alive).await;
+                let (_, _, _, current) = resolve(&alive).unwrap();
+                maintenance(&room, &alive).await;
+                model.wait_for_request().await;
+                match change {
+                    "off" => set_mode(&temporary.1, &context.cfg, AssistantMode::Off),
+                    "participate" => {
+                        set_mode(&temporary.1, &context.cfg, AssistantMode::Participate)
+                    }
+                    "account" => {
+                        temporary
+                            .1
+                            .write("cookies.json", json!({"changed":true}))
+                            .unwrap();
+                    }
+                    "holder" => context.permit.revoke(),
+                    _ => unreachable!(),
+                }
+                assert!(!current());
+                release.send(()).unwrap();
+                settled(&room).await;
+                assert!(
+                    llm::learning::changes(&temporary.1, 10).unwrap().is_empty(),
+                    "{change}"
+                );
+                assert_eq!(room.lock().unwrap().book.consolidating(), 0);
+                assert_eq!(model.state.requests.lock().unwrap().len(), 1);
+                assert_eq!(model.state.sends.load(Ordering::Relaxed), 0);
+            })
+            .await;
+    }
+}

@@ -87,7 +87,7 @@ export function biliManagementView(status, config = {}) {
     } else {
       kind = 'local'; text = '本节点可管理账号与直播间设置。';
     }
-    if (account.takeover_ready === false) text += '候选节点能力尚未就绪，暂不能绑定账号、启用聊天或观看画面。';
+    if (account.takeover_ready === false) text += '候选节点能力尚未就绪，暂不能绑定账号、启用学习、聊天或观看画面。';
   }
   return { kind, text, owner, writable, bind, memoryWritable: status?.assistant?.holder_ready === true };
 }
@@ -99,6 +99,10 @@ export function policySummary(policy = {}) {
 
 export function policyMode(policy) { return policy?.mode || (policy?.enabled ? 'participate' : 'off'); }
 export function modeLabel(mode) { return { off:'关闭', learn:'只学习', participate:'参与并学习' }[mode] || '关闭'; }
+export function policyAccountError(policy, account = {}) {
+  return policyMode(policy) === 'participate' && account.effective_sender === 'main' && account.ai_account_ready !== true
+    ? 'AI 发言需专用账号。当前主账号可选择“只学习”。' : '';
+}
 export function memoryDomainLabel(link, candidates = []) {
   if (!link) return '本直播间（独立）';
   const group = candidates.find(row => row.group_local_id === link.group_local_id && row.group_binding === link.group_binding);
@@ -133,7 +137,7 @@ export function accountLine(account = {}) {
   const name = id ? `${id.name || '机器人'} · UID ${id.uid}` : '未绑定专用账号';
   const state = { valid: '登录已验证', invalid: '登录失效', unknown: '待验证' }[account.health] || '待验证';
   const effective = account.effective_sender === 'bot' ? '专用账号发送'
-    : account.effective_sender === 'main' ? '主账号发送通知与指令；聊天回复暂停' : '等待账号与节点就绪';
+    : account.effective_sender === 'main' ? `主账号发送通知与指令；${account.learning_account_ready === true ? '只学习账号已就绪' : '可选择只学习'}，AI 发言需专用账号` : '等待账号与节点就绪';
   return { name, state: account.configured ? state : '待绑定', effective };
 }
 
@@ -160,8 +164,11 @@ export function deliveryLine(send) {
   return state;
 }
 
-export function assistantLine(assistant, policy) {
-  if (policyMode(policy) === 'learn') return assistant?.learning_ready ? '只学习：正在接收和整理，聊天保持静默' : '只学习：等待接收或记忆同步，聊天保持静默';
+export function assistantLine(assistant, policy, account = {}) {
+  if (policyMode(policy) === 'learn') {
+    if (account.learning_account_ready === false) return '只学习：等待登录账号就绪，聊天保持静默';
+    return assistant?.learning_ready ? '只学习：正在接收和整理，聊天保持静默' : '只学习：等待接收或记忆同步，聊天保持静默';
+  }
   if (policyMode(policy) === 'off') return '聊天回复已关闭';
   if (assistant?.ready) return '聊天回复已就绪';
   if (assistant?.wait_until) return '正在恢复上一节点的调用与静默状态';

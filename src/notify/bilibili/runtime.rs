@@ -1,6 +1,10 @@
 //! One inbox loop and coalesced control/consolidation maintenance.
 use super::*;
 
+#[cfg(test)]
+#[path = "main_learning_tests.rs"]
+mod main_learning_tests;
+
 /// Completion owns the captured room lifetime. Policy revocation/cancellation
 /// must release its inflight mark without mutating a replacement room.
 struct ConsolidationFlight {
@@ -120,6 +124,22 @@ pub(super) async fn checkpoint(
     saved
 }
 
+fn progress(room: &Room, at: u64) -> (serde_json::Value, serde_json::Value) {
+    let current = room
+        .book
+        .snapshot(at)
+        .groups
+        .into_iter()
+        .find(|view| view.group == group(room.id));
+    let metrics = current.as_ref().map(|view| view.metrics).unwrap_or_default();
+    let memory = current.map(|view| view.memory_status).unwrap_or_default();
+    (
+        serde_json::json!({"messages":metrics.messages,"replies":metrics.replies,"judged":metrics.judged}),
+        serde_json::json!({"at":memory.at,"outcome":memory.outcome,"pending":memory.pending,
+            "episodes":memory.counts.episodes,"members":memory.counts.members}),
+    )
+}
+
 async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let Some((ctx, account, policy, guard)) = resolve(alive) else {
         room.lock().unwrap_or_else(|p| p.into_inner()).abort();
@@ -132,12 +152,13 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     }
     emotes::maintain(room, &ctx, &account, &guard, policy.chat_enabled());
     view::maintain(room, &ctx, &account, &policy, &guard);
-    let (unknown, baseline) = {
+    let (unknown, baseline, observation, consolidation) = {
         let held = room.lock().unwrap_or_else(|p| p.into_inner());
-        (held.unknown_until, held.baseline)
+        let (observation, consolidation) = progress(&held, now());
+        (held.unknown_until, held.baseline, observation, consolidation)
     };
     let viewing = room.lock().unwrap_or_else(|p| p.into_inner()).view.status();
-    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.chat_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.chat_enabled(),"mode":policy.effective_mode(),"learning_ready":policy.learning_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing});
+    *VIEW.lock().unwrap_or_else(|p| p.into_inner()) = serde_json::json!({"ready":policy.chat_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"enabled":policy.chat_enabled(),"mode":policy.effective_mode(),"learning_ready":policy.learning_enabled()&&now()>=unknown&&baseline&&(!ctx.cfg.cluster.enabled||sync::reconciled()),"control_current":baseline,"wait_until":(unknown>now()).then_some(unknown),"room_id":account.room_id,"view":viewing,"observation":observation,"consolidation":consolidation});
     if !policy.learning_enabled() || (ctx.cfg.cluster.enabled && !sync::reconciled()) {
         return;
     }
@@ -185,6 +206,7 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let publication_current: llm::learner::Current = Arc::new(move || {
         live.load(Ordering::Acquire)
             && saved.permit.publication_current()
+            && crate::danmaku_bot::sync::ready(&saved.cfg)
             && expected.is_current_in(&saved.store, &saved.cfg)
             && saved.store.revision(policy::RECORD).ok().flatten() == policy_revision
             && saved.settings.load().is_ok_and(|settings| {

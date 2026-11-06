@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine } from '../src/js/notify-bili-state.js';
+import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine, policyAccountError } from '../src/js/notify-bili-state.js';
 import { createBiliState } from '../mock/bili-fixtures.mjs';
 
 const policy = () => ({ enabled:false, live_view:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
@@ -21,8 +21,20 @@ test('main fallback is shown independently from configured dedicated identity', 
   const line=accountLine({configured:true,identity:{uid:123,name:'bot'},health:'invalid',effective_sender:'main'});
   assert.equal(line.name,'bot · UID 123');
   assert.equal(line.state,'登录失效');
-  assert.match(line.effective,/主账号.*聊天回复暂停/);
+  assert.match(line.effective,/主账号.*可选择只学习.*AI 发言需专用账号/);
   assert.match(accountLine({health:'valid'}).state,/待绑定/);
+});
+
+test('main Learn account readiness stays separate from runtime learning and AI speaking', () => {
+  const account = { effective_sender: 'main', ai_account_ready: false, learning_account_ready: true };
+  assert.match(accountLine(account).effective, /只学习账号已就绪.*AI 发言需专用账号/);
+  assert.equal(policyAccountError({ mode: 'learn' }, account), '');
+  assert.match(policyAccountError({ mode: 'participate' }, account), /AI 发言需专用账号/);
+  assert.equal(policyAccountError({ mode: 'off' }, account), '');
+  assert.match(assistantLine({ learning_ready: false }, { mode: 'learn' }, account), /等待接收或记忆同步/);
+  assert.match(assistantLine({ learning_ready: true }, { mode: 'learn' }, account), /正在接收和整理.*保持静默/);
+  assert.match(assistantLine({ learning_ready: true }, { mode: 'learn' }, { ...account, learning_account_ready: false }), /等待登录账号就绪/);
+  assert.equal(policyAccountError({ mode: 'participate' }, { effective_sender: 'bot', ai_account_ready: true }), '');
 });
 
 test('unknown length stays unconfirmed and grants never expand to every QQ source', () => {
@@ -138,13 +150,16 @@ function fixture() {
     hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {},
     createElement: tag => new Element(tag, doc), getElementById: id => nodes.get(id),
   };
-  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
+  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'mode', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
   const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'preview']);
   for (const id of ids) {
     const node = doc.createElement(buttons.has(id) ? 'button' : 'div');
     node.id = `notify-bili-${id}`; nodes.set(node.id, node);
   }
   const get = id => nodes.get(`notify-bili-${id}`);
+  get('mode').options = ['off', 'learn', 'participate'].map(value => {
+    const option = doc.createElement('option'); option.value = value; return option;
+  });
   get('panel').append(...[...nodes.values()].filter(node => node !== get('panel')));
   get('panel').open = true;
   const requests = [];
@@ -200,6 +215,43 @@ test('controller starts readonly, preserves invalid numeric input and submits or
   assert.equal(request.body.policy.talk, 73);
   assert.equal(request.body.policy.task_limit, 241);
   assert.equal(request.body.expected_revision, 1);
+  view.controller.destroy();
+});
+
+test('controller saves main-account Learn from Off while blocking Participate and retaining the draft', async () => {
+  const view = fixture();
+  view.control({ account: { learning_account_ready: false } });
+  await view.controller.refresh();
+  const options = view.get('mode').options;
+  assert.equal(options.find(option => option.value === 'learn').disabled, false);
+  assert.equal(options.find(option => option.value === 'participate').disabled, true);
+  await view.input('mode', 'learn', 'change');
+  assert.equal(view.get('save').disabled, false, 'saved Off account readiness cannot block selecting Learn');
+  await view.get('save').click();
+  const saved = view.requests.find(row => row.method === 'PUT');
+  assert.equal(saved.body.policy.mode, 'learn');
+  assert.equal(saved.body.policy.enabled, false);
+  assert.equal(saved.body.expected_revision, 1);
+  view.control({ account: { learning_account_ready: true }, assistant: { learning_ready: true } });
+  await view.controller.refresh();
+  assert.match(view.get('effective').textContent, /只学习账号已就绪/);
+  assert.match(view.get('assistant').textContent, /正在接收和整理.*保持静默/);
+  await view.input('talk-value', '87');
+  await view.input('mode', 'participate', 'change');
+  assert.equal(view.get('save').disabled, true);
+  assert.match(view.get('policy-error').textContent, /AI 发言需专用账号/);
+  await view.get('save').dispatch('click');
+  assert.equal(view.stats().save, 1, 'even a dispatched disabled action cannot submit main Participate');
+  await view.controller.refresh();
+  assert.equal(view.get('mode').value, 'participate');
+  assert.equal(view.get('talk-value').value, '87');
+  await view.input('mode', 'learn', 'change');
+  assert.equal(view.get('save').disabled, false);
+  view.control({ account: { takeover_ready: false } });
+  await view.controller.refresh();
+  assert.equal(view.get('save').disabled, true, 'Learn still requires compatible takeover candidates');
+  await view.input('mode', 'off', 'change');
+  assert.equal(view.get('save').disabled, false, 'Off remains available for repair');
   view.controller.destroy();
 });
 

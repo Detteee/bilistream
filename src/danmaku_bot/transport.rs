@@ -688,6 +688,29 @@ fn conversation_wanted_in(store: &crate::storage::Store, holder_ready: bool) -> 
     holder_ready && super::policy::load(store).is_ok_and(|(policy, _)| policy.learning_enabled())
 }
 
+fn conversation_guard(
+    store: Arc<crate::storage::Store>,
+    cfg: Arc<Config>,
+    snapshot: AccountSnapshot,
+    holder: Guard,
+) -> Option<Guard> {
+    let (policy, revision) = super::policy::load(&store).ok()?;
+    if !snapshot.learning_allowed(&policy, &cfg) || !holder() || !snapshot.is_current_in(&store, &cfg) {
+        return None;
+    }
+    Some(Arc::new(move || {
+        holder()
+            && super::sync::ready(&cfg)
+            && snapshot.is_current_in(&store, &cfg)
+            && store
+                .revision(super::policy::RECORD)
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+                == revision
+    }))
+}
+
 /// One owned task on the application runtime. The active native receiver owns
 /// chat when colocated; a QQ-only holder connects directly without the active
 /// node's stop flag. No model work runs on the socket reader.
@@ -695,22 +718,28 @@ pub(crate) async fn run_conversation_receiver() {
     loop {
         events::tick();
         if conversation_wanted() && !crate::plugins::danmaku::is_danmaku_running() {
-            let cfg = crate::config::load_config().await.ok();
-            if let Some((cfg, snapshot)) = cfg.and_then(|cfg| {
-                let selected = account::snapshot(&cfg)
-                    .ok()
-                    .flatten()
-                    .filter(|s| s.dedicated)?;
-                Some((cfg, selected))
-            }) {
-                let selected = snapshot.clone();
-                let _ = tokio::join!(
-                    refresh_length(&selected),
-                    crate::plugins::danmaku_client::run_conversation_client(
-                        snapshot,
-                        Arc::new(cfg)
-                    )
-                );
+            if let (Some(store), Some(cfg), Some(holder)) = (
+                crate::storage::global().ok(),
+                crate::config::load_config().await.ok(),
+                crate::notify::bilibili::holder_guard(),
+            ) {
+                let cfg = Arc::new(cfg);
+                if let Some(snapshot) = account::snapshot_from(&store, &cfg).ok().flatten() {
+                    if let Some(current) = conversation_guard(
+                        store,
+                        Arc::clone(&cfg),
+                        snapshot.clone(),
+                        holder,
+                    ) {
+                        let selected = snapshot.clone();
+                        let _ = tokio::join!(
+                            refresh_length(&selected),
+                            crate::plugins::danmaku_client::run_conversation_client(
+                                snapshot, cfg, current
+                            )
+                        );
+                    }
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -720,6 +749,64 @@ pub(crate) async fn run_conversation_receiver() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn main_learning_receiver_retires_policy_account_and_holder_without_sending() {
+        use crate::notify::config::AssistantMode;
+        crate::install_crypto_provider();
+        let (temporary, cfg, snapshot, _) = watch_fixture();
+        let holder = Arc::new(AtomicBool::new(true));
+        let selected = Arc::clone(&holder);
+        let permit: Guard = Arc::new(move || selected.load(Ordering::Acquire));
+        let capture = || {
+            conversation_guard(
+                Arc::clone(&temporary.1),
+                Arc::new(cfg.clone()),
+                snapshot.clone(),
+                Arc::clone(&permit),
+            )
+        };
+        assert!(capture().is_none());
+        let save = |mode| {
+            let (_, revision) = super::super::policy::load(&temporary.1).unwrap();
+            super::super::policy::save(
+                &temporary.1,
+                revision,
+                super::super::policy::Policy { mode: Some(mode), ..Default::default() },
+                account::WriterGuard::capture(&temporary.1, &cfg).unwrap(),
+            ).unwrap();
+        };
+        save(AssistantMode::Learn);
+        let current = capture().unwrap();
+        assert!(current());
+        let mut pending = cfg.clone();
+        pending.cluster.enabled = true;
+        assert!(conversation_guard(
+            Arc::clone(&temporary.1), Arc::new(pending), snapshot.clone(), Arc::clone(&permit),
+        ).is_none());
+        save(AssistantMode::Participate);
+        assert!(!current());
+        assert!(capture().is_none());
+        save(AssistantMode::Learn);
+        let current = capture().unwrap();
+        holder.store(false, Ordering::Release);
+        assert!(!current());
+        assert!(capture().is_none());
+        holder.store(true, Ordering::Release);
+        let current = capture().unwrap();
+        temporary.1.write("cookies.json", serde_json::json!({"changed":true})).unwrap();
+        assert!(!current());
+        assert!(capture().is_none());
+        let (url, sends, server) = mock_sender(vec![0]).await;
+        let snapshot = account::snapshot_from(&temporary.1, &cfg).unwrap().unwrap();
+        let result = TEST_REQUEST.scope(
+            TestRequest { store: Arc::clone(&temporary.1), cfg, url },
+            send_ai(snapshot, "never send from main", Instant::now() + Duration::from_secs(1), Arc::new(|| true), AiOptions::default()),
+        ).await;
+        assert_eq!(result.failure, Some(DeliveryState::Retired));
+        assert!(sends.lock().unwrap().is_empty());
+        server.abort();
+    }
 
     #[test]
     fn dedicated_receiver_is_wanted_for_silent_learning_without_chat_permission() {

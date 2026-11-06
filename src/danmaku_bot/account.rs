@@ -251,6 +251,13 @@ impl InvalidKey {
 }
 
 impl AccountSnapshot {
+    pub(crate) fn learning_allowed(&self, policy: &super::policy::Policy, cfg: &Config) -> bool {
+        super::sync::ready(cfg)
+            && policy.learning_enabled()
+            && (self.dedicated
+                || policy.effective_mode() == crate::notify::config::AssistantMode::Learn)
+    }
+
     fn key(&self) -> InvalidKey {
         InvalidKey {
             generation: self.generation,
@@ -472,6 +479,7 @@ pub(crate) async fn mark_invalid(snapshot: &AccountSnapshot) -> io::Result<()> {
 
 pub(crate) fn status(store: &Store, cfg: &Config) -> io::Result<serde_json::Value> {
     let (record, revision) = load(store)?;
+    let (policy, _) = super::policy::load(store)?;
     let selected = snapshot_from(store, cfg).ok().flatten();
     let locally_invalid = LOCAL_HEALTH
         .lock()
@@ -490,6 +498,7 @@ pub(crate) fn status(store: &Store, cfg: &Config) -> io::Result<serde_json::Valu
         "room_id":cfg.bililive.room, "broadcaster_uid":positive_uid(&cfg.bililive.credentials.dede_user_id),
         "effective_sender":selected.as_ref().map(|s| if s.dedicated {"bot"} else {"main"}),
         "ai_account_ready":selected.as_ref().is_some_and(|s|s.dedicated),
+        "learning_account_ready":selected.as_ref().is_some_and(|account|account.learning_allowed(&policy,cfg)),
         "sync_ready":super::sync::ready(cfg), "writer_local":crate::cluster::local_monitoring_allowed(cfg),
         "takeover_ready":crate::cluster::danmaku_bot::takeover_ready(cfg),
         "backup":"rebind_after_restore"

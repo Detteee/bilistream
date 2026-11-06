@@ -142,6 +142,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             let publication_current: Guard = Arc::new(move || {
                 live.load(Ordering::Acquire)
                     && saved.permit.publication_current()
+                    && crate::danmaku_bot::sync::ready(&saved.cfg)
                     && expected.is_current_in(&saved.store, &saved.cfg)
                     && saved.store.revision(policy::RECORD).ok().flatten() == revision
             });

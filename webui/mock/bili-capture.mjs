@@ -192,7 +192,14 @@ try {
   assert.equal(await evaluate(`${el('commit')}.disabled&&!${el('cancel')}.disabled`),true);
   await evaluate(`${el('cancel')}.click()`);
   await waitFor(`${el('login')}.hidden`);
-  await control({account:{writer_local:true},mechanical_node:'local'});await refresh();
+  await control({account:{writer_local:true,configured:false,identity:null,health:'unknown',effective_sender:'main',ai_account_ready:false,learning_account_ready:false},mechanical_node:'local'});await refresh();
+  assert.equal(await evaluate(`${el('mode')}.querySelector('option[value="participate"]').disabled`),true,'main account cannot select AI participation');
+  assert.equal(await evaluate(`${el('mode')}.querySelector('option[value="learn"]').disabled`),false,'main account retains Learn selection');
+  assert.match(await evaluate(`${el('effective')}.textContent`),/主账号.*可选择只学习.*AI 发言需专用账号/);
+  const savesBeforeMainLearn=(await statsNow()).save;
+  await evaluate(`${el('mode')}.value='participate';${el('mode')}.dispatchEvent(new Event('change'));${el('save')}.dispatchEvent(new MouseEvent('click'))`);
+  await waitFor(`${el('policy-error')}.textContent.includes('AI 发言需专用账号')`);
+  assert.equal((await statsNow()).save,savesBeforeMainLearn,'main Participate dispatch cannot issue a PUT');
   await evaluate(`${el('mode')}.value='learn';${el('mode')}.dispatchEvent(new Event('change'));${el('memory-link')}.selectedIndex=1;${el('memory-link')}.dispatchEvent(new Event('change'))`);
   const linkDraft=await evaluate(`${el('memory-link')}.value`);
   await refresh();
@@ -202,6 +209,9 @@ try {
   await waitFor(`${el('draft')}.textContent==='与已保存设置一致'&&!${el('refresh')}.disabled`);
   const linked=(await (await fetch(`${base}/api/danmaku-bot`)).json()).data.policy;
   assert.equal(linked.mode,'learn');assert.equal(linked.enabled,false);assert.equal(linked.memory_link.group_local_id,1);
+  await control({account:{learning_account_ready:true},assistant:{learning_ready:true}});await refresh();
+  assert.match(await evaluate(`${el('effective')}.textContent`),/只学习账号已就绪.*AI 发言需专用账号/);
+  assert.match(await evaluate(`${el('assistant')}.textContent`),/正在接收和整理.*保持静默/);
   await control({memories:{episodes:[],members:[{key:'qq-a',display_name:'同名观众',facts:'QQ群成员',origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},names:{revision:2,aliases:[{value:'旧称呼'}]}},{key:'bili-b',display_name:'同名观众',facts:'Bili 观众',origin:{kind:'bili_room',room_id:777,binding:'bili-source'},names:{revision:3}}],
     learned:[{value:{kind:'episode',text:'通过整理新学到的社区事件',status:'observed',audience:{kind:'community'}}}],revision:6,domain:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)},origin:{kind:'bili_room',room_id:777,binding:'bili-source'},link_generation:1,shared_with_qq:true}});
   await evaluate(`${el('memory-refresh')}.click()`);
@@ -256,7 +266,7 @@ try {
   assert.equal(after,before,'hidden panel must not poll');
   const stats=(await (await fetch(`${base}/mock/bili-stats`)).json()).data;
   assert.equal(stats.begin,3);assert.equal(stats.cancel,2);assert.equal(stats.commit,1);
-  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling','learn-mode-save','memory-link-save','linked-rename','member-name-cas','old-name-search','learned-memory-visible','shared-clear-impact'],themes:['dark','light'],widths:[1440,375]},null,2));
+  await writeFile(join(out,'result.json'),JSON.stringify({passed:true,stats,checks:['live-view-save','live-view-dirty-poll','live-view-readiness','live-view-writer-gate','numeric-draft','cap-retention','discard-confirm','conflict-review-retry','remote-link','no-active','sync-pending','room-repair','sources-refresh','qr-role-loss','readonly-preview','hidden-polling','main-learn-save','main-participate-blocked','main-learning-account-status','memory-link-save','linked-rename','member-name-cas','old-name-search','learned-memory-visible','shared-clear-impact'],themes:['dark','light'],widths:[1440,375]},null,2));
   console.log(`Bili compiled controls passed; evidence ${out}`);
 } finally {
   ws?.close();browser.kill();server.closeAllConnections();await new Promise(resolve=>server.close(resolve));await rm(profile,{recursive:true,force:true});

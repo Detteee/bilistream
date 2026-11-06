@@ -52,6 +52,11 @@ static VIEW: LazyLock<Mutex<serde_json::Value>> = LazyLock::new(|| {
     Mutex::new(serde_json::json!({"ready":false,"reason":"qq_holder_unavailable"}))
 });
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CONTEXT: Context;
+}
+
 pub(crate) fn publish_context(
     permit: Option<authority::Permit>,
     store: Arc<Store>,
@@ -74,6 +79,10 @@ pub(crate) fn publish_context(
 }
 
 fn current_context() -> Option<Context> {
+    #[cfg(test)]
+    if let Ok(context) = TEST_CONTEXT.try_with(Clone::clone) {
+        return context.permit.is_current().then_some(context);
+    }
     CONTEXT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -274,16 +283,17 @@ fn resolve(
     let account = account::snapshot_from(&ctx.store, &ctx.cfg)
         .ok()
         .flatten()?;
-    if !account.dedicated {
+    let (policy, revision) = policy::load(&ctx.store).ok()?;
+    if !account.dedicated && !account.learning_allowed(&policy, &ctx.cfg) {
         return None;
     }
-    let (policy, revision) = policy::load(&ctx.store).ok()?;
     let saved = ctx.clone();
     let expected = account.clone();
     let alive = Arc::clone(alive);
     let guard: Guard = Arc::new(move || {
         alive.load(Ordering::Acquire)
             && saved.permit.is_current()
+            && crate::danmaku_bot::sync::ready(&saved.cfg)
             && expected.is_current_in(&saved.store, &saved.cfg)
             && saved
                 .store

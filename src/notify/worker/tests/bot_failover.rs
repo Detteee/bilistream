@@ -150,6 +150,7 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
                 snapshot(&c, now, true),
             ],
         );
+        let now = now_secs();
         let digest = a.digest(now);
         assert!(digest.quorum && digest.source_fence_pending.is_none());
         a.apply_digest(&digest, false, now);
@@ -181,13 +182,17 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
             .turns(memory::Scope::Group(1), now)
             .is_empty());
 
+        let now = now_secs();
         let peers = [
             snapshot(&a, now, false),
             snapshot(&b, now, false),
             snapshot(&c, now, true),
         ];
         install_view(&cb, &peers);
-        b.apply_digest(&b.digest(now), false, now);
+        let now = now_secs();
+        let digest = b.digest(now);
+        assert!(digest.quorum && digest.owner_agreed == Some(true), "{digest:?}");
+        b.apply_digest(&digest, false, now);
         assert_eq!(b.bot_resolution.selected.as_deref(), Some("a"));
         assert!(!b.gateway_owner && b.gateway.is_none());
         // Lose A after the existing source fence. Advance only its recorded
@@ -243,6 +248,7 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
             }
         }
 
+        let now = now_secs();
         let mut live = crate::cluster::cluster_state_read()
             .nodes
             .values()
@@ -254,6 +260,7 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
             .nodes
             .insert("b".into(), current);
         pulse(&cc, "b", &live);
+        let now = now_secs();
         assert!(
             !old_permit.is_current(),
             "the old process cannot use its captured send permit"

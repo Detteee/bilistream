@@ -1597,8 +1597,8 @@ fn connection_config(room_id:u64, credentials:&crate::config::Credentials)->Danm
 /// AI-only socket never observes the stream-active stop flag or executes control.
 pub(crate) async fn run_conversation_client(
     snapshot:crate::danmaku_bot::account::AccountSnapshot, cfg:Arc<Config>,
+    holder:crate::danmaku_bot::transport::Guard,
 )->Result<()> {
-    let Some(holder) = crate::notify::bilibili::holder_guard() else { return Ok(()); };
     let mut client=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&snapshot.credentials),
         cfg.clone(),Arc::new(AtomicBool::new(false)));
     client.selected=Some(snapshot.clone());
