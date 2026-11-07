@@ -75,6 +75,11 @@ fn command_revocation_and_source_notice_keep_original_identity() {
 }
 
 #[test]
+fn bounded_command_load_keeps_receiver_observation_and_safety_progressing() {
+    subprocess("receiver-progress");
+}
+
+#[test]
 fn query_preserves_the_configured_status_address_on_the_wire() {
     subprocess("query");
 }
@@ -265,15 +270,34 @@ async fn server(name: &str, directory: &Path) -> (String, tokio::task::JoinHandl
     let delay = directory.join("delay");
     let delayed = directory.join("delayed");
     let refuse = directory.join("refuse-sync");
+    let held = directory.join("hold-capability");
+    let release = directory.join("release-capability");
+    let synced = directory.join("sync-received");
     let app = crate::webui::server::build_app(crate::AppState::new(), auth).layer(
         axum::middleware::from_fn(move |request: Request, next: Next| {
             let delay = delay.clone();
             let delayed = delayed.clone();
             let refuse = refuse.clone();
+            let held = held.clone();
+            let release = release.clone();
+            let synced = synced.clone();
             async move {
                 if request.uri().path() == "/api/cluster/capabilities" && delay.exists() {
-                    std::fs::write(delayed, b"started").unwrap();
+                    std::fs::write(&delayed, b"started").unwrap();
                     tokio::time::sleep(Duration::from_millis(1300)).await;
+                }
+                if request.uri().path() == "/api/cluster/capabilities" && held.exists() {
+                    std::fs::write(&delayed, b"started").unwrap();
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while !release.exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("bounded held capability");
+                }
+                if request.uri().path() == "/api/cluster/sync-config" {
+                    std::fs::write(synced, b"received").unwrap();
                 }
                 if request.uri().path() == "/api/cluster/sync-config" && refuse.exists() {
                     return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -365,19 +389,8 @@ async fn socket(command: String) -> (String, Arc<AtomicUsize>, tokio::task::Join
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let _ = ws.next().await;
                 if first {
-                    let body = serde_json::to_vec(
-                        &json!({"cmd":"DANMU_MSG","info":[[],command,[1,"owner"]]}),
-                    )
-                    .unwrap();
-                    let mut packet = Vec::with_capacity(16 + body.len());
-                    packet.extend_from_slice(&((16 + body.len()) as u32).to_be_bytes());
-                    packet.extend_from_slice(&16u16.to_be_bytes());
-                    packet.extend_from_slice(&0u16.to_be_bytes());
-                    packet.extend_from_slice(&5u32.to_be_bytes());
-                    packet.extend_from_slice(&1u32.to_be_bytes());
-                    packet.extend_from_slice(&body);
-                    ws.send(tokio_tungstenite::tungstenite::Message::Binary(
-                        packet.into(),
+                    ws.send(socket_message(
+                        json!({"cmd":"DANMU_MSG","info":[[],command,[1,"owner"]]}),
                     ))
                     .await
                     .unwrap();
@@ -387,6 +400,75 @@ async fn socket(command: String) -> (String, Arc<AtomicUsize>, tokio::task::Join
         }
     });
     (url, connections, task)
+}
+
+fn socket_message(value: Value) -> tokio_tungstenite::tungstenite::Message {
+    let body = serde_json::to_vec(&value).unwrap();
+    let mut packet = Vec::with_capacity(16 + body.len());
+    packet.extend_from_slice(&((16 + body.len()) as u32).to_be_bytes());
+    packet.extend_from_slice(&16u16.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&5u32.to_be_bytes());
+    packet.extend_from_slice(&1u32.to_be_bytes());
+    packet.extend_from_slice(&body);
+    tokio_tungstenite::tungstenite::Message::Binary(packet.into())
+}
+
+struct ControlledSocket {
+    url: String,
+    outgoing: tokio::sync::mpsc::Sender<tokio_tungstenite::tungstenite::Message>,
+    heartbeats: Arc<AtomicUsize>,
+    pongs: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ControlledSocket {
+    async fn start() -> Self {
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (outgoing, mut incoming) = tokio::sync::mpsc::channel::<Message>(16);
+        let heartbeats = Arc::new(AtomicUsize::new(0));
+        let pongs = Arc::new(AtomicUsize::new(0));
+        let counted_heartbeats = Arc::clone(&heartbeats);
+        let counted_pongs = Arc::clone(&pongs);
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = socket.next().await;
+            loop {
+                tokio::select! {
+                    message = incoming.recv() => match message {
+                        Some(message) => socket.send(message).await.unwrap(),
+                        None => break,
+                    },
+                    message = socket.next() => match message {
+                        Some(Ok(Message::Binary(bytes))) if bytes.get(8..12) == Some(&2u32.to_be_bytes()) => {
+                            counted_heartbeats.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some(Ok(Message::Pong(bytes))) if bytes.as_ref() == b"bounded-command-progress" => {
+                            counted_pongs.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some(Ok(_)) => {},
+                        _ => break,
+                    },
+                }
+            }
+        });
+        Self {
+            url,
+            outgoing,
+            heartbeats,
+            pongs,
+            task,
+        }
+    }
+}
+
+impl Drop for ControlledSocket {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 async fn sender() -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
@@ -454,12 +536,188 @@ async fn command_node_process() {
             Box::pin(query_status()).await;
         } else if mode == "revocation" {
             Box::pin(revocation()).await;
+        } else if mode == "receiver-progress" {
+            Box::pin(receiver_progress(&directory)).await;
         } else {
             Box::pin(lifecycle(&directory, &mode)).await;
         }
     })
     .await
     .expect("bounded command fixture");
+}
+
+async fn receiver_progress(directory: &Path) {
+    use tracing::instrument::WithSubscriber;
+    let (root_url, root_server) = server("jp", directory).await;
+    let ca = PeerProcess::start(directory, "ca").await;
+    let ny = PeerProcess::start(directory, "ny").await;
+    enroll(&root_url, &ca).await;
+    enroll(&root_url, &ny).await;
+    for peer in [&ca, &ny] {
+        let synced = peer.directory.join("sync-received");
+        if synced.exists() {
+            std::fs::remove_file(synced).unwrap();
+        }
+    }
+    let store = crate::storage::global().unwrap();
+    let mut cfg = load_config().await.unwrap();
+    cfg.youtube.channel_name = "紫宮るな".into();
+    cfg.youtube.channel_id = "UC-runa".into();
+    cfg.youtube.area_v2 = 235;
+    cfg.history.enabled = true;
+    cfg.history.capture = false;
+    crate::config::save_config(&mut cfg).await.unwrap();
+    cluster_observations(&cfg);
+    let revision = store.revision("config.json").unwrap();
+    crate::history::start().await;
+    crate::events::seal();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while crate::history::shared()
+            .unwrap()
+            .status
+            .lock()
+            .unwrap()
+            .state
+            != "running"
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("history writer ready");
+    crate::history::on_bili_started(&cfg, "bounded-command-live");
+    let session = crate::history::SessionGuard::start(&cfg, "YT", "UC-runa", "紫宮るな", None);
+    for peer in [&ca, &ny] {
+        std::fs::write(peer.directory.join("hold-capability"), b"hold").unwrap();
+    }
+    let socket = ControlledSocket::start().await;
+    let (url, seen, send_server) = sender().await;
+    let mut request_cfg = cfg.clone();
+    request_cfg.snapshot = None;
+    let request = crate::danmaku_bot::transport::TestRequest {
+        store: Arc::clone(&store),
+        cfg: request_cfg,
+        url,
+    };
+    let (dispatch, logs) = crate::logging::test_capture::subscriber(tracing::Level::INFO);
+    let run = crate::plugins::danmaku_client::TEST_SOCKET_URL
+        .scope(
+            socket.url.clone(),
+            TEST_SOURCE_STATUS.scope(
+                SourceStatus {
+                    is_live: true,
+                    topic: Some("game".into()),
+                    title: Some("a game".into()),
+                    ..Default::default()
+                },
+                crate::danmaku_bot::transport::TEST_REQUEST.scope(
+                    request,
+                    Box::pin(crate::plugins::danmaku_client::run_active_danmaku_client(
+                        Arc::new(AtomicBool::new(true)),
+                    )),
+                ),
+            ),
+        )
+        .with_subscriber(dispatch);
+    tokio::pin!(run);
+    let check = async {
+        let command = || {
+            socket_message(
+                json!({"cmd":"DANMU_MSG","info":[[],"%转播%YT%紫宮るな%其他单机",[1,"owner"]]}),
+            )
+        };
+        socket.outgoing.send(command()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while [&ca, &ny]
+                .iter()
+                .any(|peer| !peer.directory.join("delayed").exists())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("command held in both signed peer capabilities");
+        for _ in 0..11 {
+            socket.outgoing.send(command()).await.unwrap();
+        }
+        socket
+            .outgoing
+            .send(socket_message(
+                json!({"cmd":"WATCHED_CHANGE","data":{"room_id":77,"num":123}}),
+            ))
+            .await
+            .unwrap();
+        socket.outgoing.send(socket_message(json!({"cmd":"ROOM_CONTENT_AUDIT_REPORT","data":{"audit_title":"bounded receiver safety dispatch"}}))).await.unwrap();
+        socket
+            .outgoing
+            .send(tokio_tungstenite::tungstenite::Message::Ping(
+                b"bounded-command-progress".to_vec().into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let output = logs.text();
+                if output.matches("命令未接收：处理队列已满或已停止").count() == 3
+                    && output.contains("B站房间标题修改已生效：bounded receiver safety dispatch")
+                    && socket.pongs.load(Ordering::SeqCst) == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("bounded queue cannot block receiver safety or ping-pong");
+        assert!(socket.heartbeats.load(Ordering::SeqCst) > 0);
+        assert!(crate::history::flush(Duration::from_secs(2)).await);
+        let connection =
+            rusqlite::Connection::open(store.data_dir().join("history.sqlite")).unwrap();
+        let watched: i64 = connection
+            .query_row(
+                "SELECT watched_count FROM sessions WHERE seq=?1 AND room=77",
+                [session.seq()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(watched, 123);
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(store.revision("config.json").unwrap(), revision);
+        for peer in [&ca, &ny] {
+            assert!(!peer.directory.join("release-capability").exists());
+            assert!(!peer.directory.join("sync-received").exists());
+        }
+        set_danmaku_stop_signal(true);
+    };
+    tokio::select! {
+        result = &mut run => panic!("receiver owner exited before controlled stop: {result:?}"),
+        () = check => {},
+    }
+    tokio::time::timeout(Duration::from_secs(2), &mut run)
+        .await
+        .expect("receiver and queued command owner stop promptly")
+        .unwrap();
+    for peer in [&ca, &ny] {
+        std::fs::write(peer.directory.join("release-capability"), b"release").unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(seen.lock().unwrap().is_empty());
+    assert_eq!(store.revision("config.json").unwrap(), revision);
+    for peer in [&ca, &ny] {
+        assert!(!peer.directory.join("sync-received").exists());
+        let view = browser(&peer.url, "/api/config", None).await;
+        assert_ne!(view["youtube"]["channel_id"], "UC-runa");
+    }
+    assert_eq!(
+        logs.text()
+            .matches("命令未接收：处理队列已满或已停止")
+            .count(),
+        3
+    );
+    drop(session);
+    assert!(crate::history::flush(Duration::from_secs(2)).await);
+    root_server.abort();
+    send_server.abort();
 }
 
 async fn lifecycle(directory: &Path, mode: &str) {
