@@ -72,6 +72,10 @@ function makeDocument() {
   for (const suffix of ['topics', 'search', 'batches', 'models', 'searches']) {
     const element = new Element('input'); element.id = `notify-llm-learning-${suffix}`; nodes.set(element.id, element);
   }
+  for (const suffix of ['panel','count','list','empty','implicit','scope','actor','actor-title','label','help','save','remove','reload','message']) {
+    const element = new Element(suffix==='scope'?'select':['actor','label'].includes(suffix)?'input':'div');
+    element.id=`notify-learning-admin-${suffix}`;nodes.set(element.id,element);
+  }
   const modes=new Element('div');modes.id='notify-llm-group-modes';nodes.set(modes.id,modes);
   return doc;
 }
@@ -310,6 +314,179 @@ test('QQ cleanup and member-name uncertainty publish independent pending scopes 
     assert.equal(scope('qq-memory-cleanup').state,'clean');
     assert.equal(calls.length,2);
   },{respond:()=>response(503,{success:false,data:{outcome:'committed',code:'memory_cleanup_pending'}})});
+});
+
+test('member-name request locks its editor across selection and preserves unrelated AI drafts until confirmed readback',async()=>{
+  let release;
+  const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',facts:'备注',names:{revision:4,preferred:{value:'已保存名字'}}};
+  const memoryData=()=>({...data(),llm:{providers:providers(),members:[member]}});
+  await withPanel(async({doc,els,panel,calls})=>{
+    panel.update(memoryData());
+    els.pins.value='独立AI草稿';els.pins.dispatch('input');
+    const input=doc.getElementById('notify-llm-member-name-1%3Amember-key');
+    input.value='新称呼';input.dispatch('input');
+    const saving=input.parentNode.children.find(child=>child.className.includes('notify-llm-member-name-save')).click();
+    const locked=doc.getElementById(input.id);
+    assert.equal(locked.readOnly,true);
+    assert.equal(locked.parentNode.children.find(child=>child.className.includes('notify-llm-member-name-save')).disabled,true);
+    locked.value='迟到输入';locked.dispatch('input');
+    assert.equal(panel.state.memberNameDrafts.get('1:member-key').name,'新称呼');
+    els.memoryFilterKind.value='names';els.memoryFilterKind.dispatch('change');
+    els.memoryFilterKind.value='content';els.memoryFilterKind.dispatch('change');
+    assert.equal(doc.getElementById(input.id).readOnly,true);
+    assert.equal(els.pins.value,'独立AI草稿');
+    member.names={revision:5,preferred:{value:'新称呼'}};
+    release(response(200,{success:true,data:{revision:5}}));await saving;
+    assert.equal(doc.getElementById(input.id).value,'新称呼');
+    assert.equal(doc.getElementById(input.id).readOnly,false);
+    assert.equal(panel.state.memberNameDrafts.get('1:member-key').revision,5);
+    assert.equal(panel.state.memberNameDrafts.get('1:member-key').dirty,false);
+    assert.equal(els.pins.value,'独立AI草稿');assert.equal(panel.state.commonRevision,11);
+    assert.equal(calls.length,1);
+    assert.deepEqual(calls[0].body,{local_id:1,key:'member-key',name:'新称呼',expected_revision:4});
+  },{reloadData:memoryData,respond:()=>new Promise(resolve=>{release=resolve;})});
+});
+
+const administratorPath='/api/notify/llm/learning/administrators';
+const administratorScope=(local_id=1,binding='a'.repeat(64))=>({platform:'qq',local_id,room_id:null,binding,label:`QQ群 ${local_id} · 示例群`,available:true});
+const administratorView=()=>({revision:11,scopes:[administratorScope(),{platform:'bilibili',local_id:null,room_id:25,binding:'b'.repeat(64),label:'B站直播间 25',available:true}],
+  grants:[{id:`ag_${'1'.repeat(64)}`,label:'同名管理员',resolved:true,scope:administratorScope()},
+    {id:`ag_${'2'.repeat(64)}`,label:'同名管理员',resolved:true,scope:administratorScope(2)},
+    {id:`ag_${'3'.repeat(64)}`,label:'旧授权',resolved:false,scope:null}],implicit_broadcaster:true});
+const administratorControls=doc=>Object.fromEntries(['panel','count','list','empty','implicit','scope','actor','actor-title','label','help','save','remove','reload','message'].map(id=>[id,doc.getElementById(`notify-learning-admin-${id}`)]));
+
+test('administrator list explains scopes, distinguishes same names and revokes the exact historical grant without an actor',async()=>{
+  let current=administratorView();
+  await withPanel(async({doc,els,panel,calls})=>{
+    const admin=administratorControls(doc);
+    await admin.reload.click();
+    assert.equal(admin.list.children.length,3);
+    assert.match(admin.list.children[0].textContent,/QQ群 1/);assert.match(admin.list.children[1].textContent,/QQ群 2/);
+    assert.match(admin.list.children[2].textContent,/原授权范围已不可识别/);
+    assert.ok(!admin.list.textContent.includes('ag_'));assert.ok(!admin.list.textContent.includes('member_openid'));
+    assert.match(admin.implicit.textContent,/无需重复添加/);
+    els.pins.value='保留共用AI草稿';els.pins.dispatch('input');
+    els.searchUses.value='4';els.searchUses.dispatch('input');
+    const originalScope=admin.list.children[2].children[1];
+    await originalScope.click();
+    const writes=calls.filter(call=>call.method==='DELETE');
+    assert.equal(writes.length,1);assert.deepEqual(writes[0].body,{id:`ag_${'3'.repeat(64)}`,expected_revision:11});
+    assert.equal(admin.list.children.length,2);assert.equal(els.pins.value,'保留共用AI草稿');
+    assert.equal(panel.state.commonRevision,12);assert.equal(panel.state.searchVersions.revision,12);
+    assert.equal(els.searchUses.value,'4');
+  },{reloadData:()=>data(roleConfig,providers(),current.revision),respond:request=>{
+    if(request.path===administratorPath&&request.method==='DELETE'){current={...current,revision:12,grants:current.grants.filter(grant=>grant.id!==request.body.id)};return response(200,{success:true,data:{revision:12}});}
+    return response(200,{success:true,data:current});
+  }});
+});
+
+test('administrator platform input validates locally and adds only the selected bound scope',async()=>{
+  let current=administratorView();
+  await withPanel(async({doc,calls})=>{
+    const admin=administratorControls(doc);await admin.reload.click();
+    await admin.save.click();assert.equal(calls.length,1);
+    choose(admin.scope,`qq:1:${'a'.repeat(64)}`);
+    assert.match(admin['actor-title'].textContent,/member_openid/);assert.match(admin.help.textContent,/不是 QQ 号/);
+    admin.actor.value='群昵称';await admin.save.click();assert.equal(calls.length,1);
+    choose(admin.scope,`bilibili:25:${'b'.repeat(64)}`);
+    assert.equal(admin.actor.inputMode,'numeric');assert.match(admin.help.textContent,/不是昵称或直播间号/);
+    for(const invalid of ['','昵称','0','-1','12x','18446744073709551616']){admin.actor.value=invalid;await admin.save.click();}
+    assert.equal(calls.length,1);
+    choose(admin.scope,`qq:1:${'a'.repeat(64)}`);admin.actor.value='GroupMemberOpenid123';admin.label.value='值班示例';
+    await admin.save.click();
+    const writes=calls.filter(call=>call.method==='PUT');assert.equal(writes.length,1);
+    assert.deepEqual(writes[0].body,{platform:'qq',local_id:1,room_id:null,expected_binding:'a'.repeat(64),actor:'GroupMemberOpenid123',label:'值班示例',remove:false,expected_revision:11});
+    assert.equal(admin.actor.value,'');assert.ok(!admin.list.textContent.includes('GroupMemberOpenid123'));
+  },{reloadData:()=>data(roleConfig,providers(),current.revision),respond:request=>{
+    if(request.method==='PUT'){current={...current,revision:12};return response(200,{success:true,data:{revision:12}});}
+    return response(200,{success:true,data:current});
+  }});
+});
+
+test('administrator add requires a readable label and focuses that field without submitting',async()=>{
+  await withPanel(async({doc,calls})=>{
+    const admin=administratorControls(doc);await admin.reload.click();
+    choose(admin.scope,`qq:1:${'a'.repeat(64)}`);admin.actor.value='GroupMemberOpenid123';
+    for(const [label,message] of [['',/请填写备注名/],['   ',/请填写备注名/],['字'.repeat(65),/最多 64/],['示例\n换行',/控制字符/],['示例\u007f名称',/控制字符/],['示例\u0085名称',/控制字符/]]){
+      admin.label.value=label;await admin.save.click();
+      assert.equal(calls.length,1);assert.equal(doc.activeElement,admin.label);assert.match(admin.message.textContent,message);
+      assert.equal(admin.actor.value,'GroupMemberOpenid123');assert.equal(admin.label.value,label);
+    }
+  },{respond:()=>response(200,{success:true,data:administratorView()})});
+});
+
+test('administrator Bili UID is canonicalized without changing QQ identifiers and manual removal needs no label',async()=>{
+  let current=administratorView();
+  await withPanel(async({doc,calls})=>{
+    const admin=administratorControls(doc);await admin.reload.click();
+    choose(admin.scope,`bilibili:25:${'b'.repeat(64)}`);admin.actor.value='000123';admin.label.value='  示例管理员  ';
+    await admin.save.click();
+    const bili=calls.find(call=>call.method==='PUT');assert.equal(bili.body.actor,'123');assert.equal(bili.body.label,'示例管理员');
+    choose(admin.scope,`qq:1:${'a'.repeat(64)}`);admin.actor.value='000123';admin.label.value='';
+    await admin.remove.click();
+    const qq=calls.filter(call=>call.method==='PUT').at(-1);assert.equal(qq.body.actor,'000123');assert.equal(qq.body.remove,true);assert.equal(qq.body.label,'');
+  },{reloadData:()=>data(roleConfig,providers(),current.revision),respond:request=>{
+    if(request.method==='PUT'){current={...current,revision:current.revision+1};return response(200,{success:true,data:{revision:current.revision}});}
+    return response(200,{success:true,data:current});
+  }});
+});
+
+test('unknown administrator write blocks all mutations until explicit successful readback without rebasing common drafts',async()=>{
+  let current=administratorView();let failRead=false;
+  await withPanel(async({doc,els,panel,calls})=>{
+    const admin=administratorControls(doc);await admin.reload.click();
+    els.pins.value='独立未保存草稿';els.pins.dispatch('input');
+    choose(admin.scope,`qq:1:${'a'.repeat(64)}`);admin.actor.value='GroupMemberOpenid123';admin.label.value='原始备注';
+    await admin.save.click();assert.equal(panel.state.administrators.pending.revision,11);
+    await admin.save.click();await admin.list.children[0].children[1].click();
+    assert.equal(calls.filter(call=>call.method==='PUT'||call.method==='DELETE').length,1);
+    assert.equal(admin.actor.value,'GroupMemberOpenid123');assert.match(admin.message.textContent,/结果待确认/);
+    failRead=true;await admin.reload.click();assert.ok(panel.state.administrators.pending);assert.equal(admin.save.disabled,true);
+    failRead=false;current={...current,revision:19};await admin.reload.click();
+    assert.equal(panel.state.administrators.pending,null);assert.equal(panel.state.commonRevision,11);
+    assert.equal(els.pins.value,'独立未保存草稿');assert.match(admin.message.textContent,/核对本次操作结果/);
+    assert.equal(calls.filter(call=>call.method==='PUT'||call.method==='DELETE').length,1);
+  },{respond:request=>{
+    if(request.method==='PUT')throw new TypeError('network lost');
+    if(failRead)throw new TypeError('read failed');
+    return response(200,{success:true,data:current});
+  }});
+});
+
+test('administrator binding conflict preserves entered identity and requires explicit scope reselection',async()=>{
+  let current=administratorView();let first=true;
+  await withPanel(async({doc,panel,calls})=>{
+    const admin=administratorControls(doc);await admin.reload.click();
+    const previous=`qq:1:${'a'.repeat(64)}`;
+    choose(admin.scope,previous);admin.actor.value='GroupMemberOpenid123';admin.label.value='保留备注';
+    await admin.save.click();assert.equal(panel.state.administrators.conflict,true);
+    current={...current,revision:12,scopes:[administratorScope(1,'c'.repeat(64))]};
+    await admin.reload.click();
+    assert.equal(admin.scope.value,previous);assert.equal(admin.save.disabled,true);
+    assert.match(admin.help.textContent,/原先选择.*不可用/);assert.equal(admin.actor.value,'GroupMemberOpenid123');
+    assert.equal(admin.label.value,'保留备注');await admin.save.click();
+    assert.equal(calls.filter(call=>call.method==='PUT').length,1);
+    choose(admin.scope,`qq:1:${'c'.repeat(64)}`);await admin.save.click();
+    const last=calls.filter(call=>call.method==='PUT').at(-1);
+    assert.equal(last.body.expected_binding,'c'.repeat(64));assert.equal(last.body.expected_revision,12);
+  },{reloadData:()=>data(roleConfig,providers(),13),respond:request=>{
+    if(request.method==='PUT'){
+      if(first){first=false;return response(409,{success:false,message:'binding conflict',data:{code:'revision_conflict'}});}
+      current={...current,revision:13};return response(200,{success:true,data:{revision:13}});
+    }
+    return response(200,{success:true,data:current});
+  }});
+});
+
+test('administrator reading works without writer ownership while grant and revoke remain blocked',async()=>{
+  await withPanel(async({doc,panel,calls})=>{
+    panel.status({openid_writer:{node_id:'remote',is_local:false}});
+    const admin=administratorControls(doc);await admin.reload.click();
+    assert.equal(admin.list.children.length,3);assert.equal(admin.reload.disabled,false);
+    assert.equal(admin.list.children[0].children[1].disabled,true);
+    await admin.list.children[0].children[1].click();await admin.save.click();
+    assert.equal(calls.length,1);assert.match(admin.help.textContent,/remote/);
+  },{respond:()=>response(200,{success:true,data:administratorView()})});
 });
 
 test('common local validation focuses its stable control without making a write', async () => {

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, VecDeque},
     io,
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -185,11 +186,135 @@ fn principal(origin: &Origin, actor: &str) -> String {
     learning::hash_json(&("bilistream-assistant-administrator-v1", origin, actor))
 }
 
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct AdministratorScope {
+    platform: &'static str,
+    local_id: Option<u32>,
+    room_id: Option<u64>,
+    binding: String,
+    label: String,
+    available: bool,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct AdministratorGrant {
+    id: String,
+    label: String,
+    resolved: bool,
+    scope: Option<AdministratorScope>,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct AdministratorView {
+    revision: Option<u64>,
+    scopes: Vec<AdministratorScope>,
+    grants: Vec<AdministratorGrant>,
+    implicit_broadcaster: bool,
+}
+
+fn administrator_grant_id(administrator: &AssistantAdministrator) -> String {
+    format!(
+        "ag_{}",
+        learning::hash_json(&(
+            "bilistream-assistant-administrator-selector-v1",
+            &administrator.origin,
+            &administrator.principal,
+        ))
+    )
+}
+
+pub(crate) fn administrator_view(store: &Store) -> io::Result<AdministratorView> {
+    let records = store.read_many(&[
+        store::CONFIG_RECORD,
+        crate::notify::groups::GROUPS_RECORD,
+        "config.json",
+    ])?;
+    let (config, revision) = store::parse_config(records.get(store::CONFIG_RECORD).cloned())?;
+    let roster = crate::notify::groups::parse_roster(
+        records.get(crate::notify::groups::GROUPS_RECORD).cloned(),
+    )?;
+    let mut known = Vec::new();
+    for group in &roster.groups {
+        if let Some(binding) = memory_binding::group_binding(&config, group) {
+            let origin = Origin::QqGroup {
+                local_id: group.local_id,
+                binding,
+            };
+            let label = match group.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                Some(name) => format!("QQ群 {} · {name}", group.local_id),
+                None => format!("QQ群 {}", group.local_id),
+            };
+            known.push((
+                learning::hash_json(&origin),
+                AdministratorScope {
+                    platform: "qq",
+                    local_id: Some(group.local_id),
+                    room_id: None,
+                    binding: learning::hash_json(&origin),
+                    label,
+                    available: group.present,
+                },
+            ));
+        }
+    }
+    let room_id = records
+        .get("config.json")
+        .and_then(|record| record.value.pointer("/bililive/room"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|room_id| *room_id > 0);
+    if let Some(room_id) = room_id {
+        let origin = memory_binding::origin_for_scope(store, Scope::Bilibili(room_id))?;
+        known.push((
+            learning::hash_json(&origin),
+            AdministratorScope {
+                platform: "bilibili",
+                local_id: None,
+                room_id: Some(room_id),
+                binding: learning::hash_json(&origin),
+                label: format!("B站直播间 {room_id}"),
+                available: true,
+            },
+        ));
+    }
+    let grants = config
+        .llm
+        .administrators
+        .iter()
+        .map(|administrator| {
+            let scope = known
+                .iter()
+                .find(|(origin, _)| *origin == administrator.origin)
+                .map(|(_, scope)| scope.clone());
+            AdministratorGrant {
+                id: administrator_grant_id(administrator),
+                label: administrator.label.clone(),
+                resolved: scope.is_some(),
+                scope,
+            }
+        })
+        .collect();
+    Ok(AdministratorView {
+        revision,
+        scopes: known
+            .into_iter()
+            .map(|(_, scope)| scope)
+            .filter(|scope| scope.available)
+            .collect(),
+        grants,
+        implicit_broadcaster: room_id.is_some(),
+    })
+}
+
 fn valid_actor(scope: Scope, actor: &str) -> bool {
     match scope {
         Scope::Group(_) | Scope::Direct => crate::notify::config::validate_openid(actor).is_ok(),
         Scope::Bilibili(_) => actor.parse::<u64>().is_ok_and(|uid| uid > 0),
     }
+}
+
+pub(crate) struct AdministratorPrecondition<'a> {
+    pub revision: u64,
+    pub binding: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -206,7 +331,10 @@ pub(crate) fn set_administrator(
         scope,
         actor,
         label,
-        expected_revision,
+        AdministratorPrecondition {
+            revision: expected_revision,
+            binding: None,
+        },
         remove,
         Arc::new(|| true),
     )
@@ -217,7 +345,7 @@ pub(crate) fn set_administrator_guarded(
     scope: Scope,
     actor: &str,
     label: &str,
-    expected_revision: u64,
+    expected: AdministratorPrecondition<'_>,
     remove: bool,
     current: Current,
 ) -> io::Result<u64> {
@@ -227,14 +355,59 @@ pub(crate) fn set_administrator_guarded(
             "请选择群或直播间并填写真实平台账号标识",
         ));
     }
-    let origin = memory_binding::origin_for_scope(store, scope)?;
-    let origin_id = learning::hash_json(&origin);
-    let principal = principal(&origin, actor);
-    let roster_revision = store.revision(crate::notify::groups::GROUPS_RECORD)?;
-    let (mut config, revision) = store::load_config(store)?;
-    if revision != Some(expected_revision) {
+    let actor = match scope {
+        Scope::Bilibili(_) => Cow::Owned(
+            actor
+                .parse::<u64>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "B站 UID 需为正整数"))?
+                .to_string(),
+        ),
+        _ => Cow::Borrowed(actor),
+    };
+    let records = store.read_many(&[
+        store::CONFIG_RECORD,
+        crate::notify::groups::GROUPS_RECORD,
+        "config.json",
+    ])?;
+    let (mut config, revision) = store::parse_config(records.get(store::CONFIG_RECORD).cloned())?;
+    if revision != Some(expected.revision) {
         return Err(conflict("管理员设置已变更，请重新读取"));
     }
+    let roster_revision = records
+        .get(crate::notify::groups::GROUPS_RECORD)
+        .map(|record| record.revision);
+    let origin = memory_binding::origin_for_scope(store, scope)?;
+    let origin_id = learning::hash_json(&origin);
+    if expected.binding.is_some_and(|binding| binding != origin_id) {
+        return Err(conflict("所选群或直播间的绑定已变更，请重新读取"));
+    }
+    let bound_room = match (scope, expected.binding) {
+        (Scope::Group(local_id), Some(_)) => {
+            let roster = crate::notify::groups::parse_roster(
+                records.get(crate::notify::groups::GROUPS_RECORD).cloned(),
+            )?;
+            if !roster
+                .groups
+                .iter()
+                .any(|group| group.local_id == local_id && group.present)
+            {
+                return Err(conflict("所选群已退出，请重新读取"));
+            }
+            None
+        }
+        (Scope::Bilibili(room_id), Some(_)) => {
+            let configured_room = records
+                .get("config.json")
+                .and_then(|record| record.value.pointer("/bililive/room"))
+                .and_then(serde_json::Value::as_u64);
+            if configured_room != Some(room_id) {
+                return Err(conflict("所选直播间已变更，请重新读取"));
+            }
+            Some(room_id)
+        }
+        _ => None,
+    };
+    let principal = principal(&origin, actor.as_ref());
     config
         .llm
         .administrators
@@ -246,22 +419,86 @@ pub(crate) fn set_administrator_guarded(
             label: label.trim().to_string(),
         });
     }
+    save_administrators_guarded(
+        store,
+        config,
+        revision,
+        roster_revision,
+        bound_room,
+        current,
+    )
+}
+
+pub(crate) fn remove_administrator_guarded(
+    store: &Store,
+    id: &str,
+    expected_revision: u64,
+    current: Current,
+) -> io::Result<u64> {
+    if !id
+        .strip_prefix("ag_")
+        .is_some_and(super::knowledge::replication::valid_receipt)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "管理员授权标识无效，请重新读取",
+        ));
+    }
+    let records = store.read_many(&[store::CONFIG_RECORD, crate::notify::groups::GROUPS_RECORD])?;
+    let (mut config, revision) = store::parse_config(records.get(store::CONFIG_RECORD).cloned())?;
+    if revision != Some(expected_revision) {
+        return Err(conflict("管理员设置已变更，请重新读取"));
+    }
+    let roster_revision = records
+        .get(crate::notify::groups::GROUPS_RECORD)
+        .map(|record| record.revision);
+    let Some(index) = config
+        .llm
+        .administrators
+        .iter()
+        .position(|administrator| administrator_grant_id(administrator) == id)
+    else {
+        return Err(conflict("管理员授权已变更，请重新读取"));
+    };
+    config.llm.administrators.remove(index);
+    save_administrators_guarded(store, config, revision, roster_revision, None, current)
+}
+
+fn save_administrators_guarded(
+    store: &Store,
+    config: crate::notify::config::NotifyConfig,
+    revision: Option<u64>,
+    roster_revision: Option<u64>,
+    bound_room: Option<u64>,
+    current: Current,
+) -> io::Result<u64> {
     crate::notify::config::validate(&config)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let value = serde_json::to_value(config).map_err(io::Error::other)?;
-    bot_profile::mutate(store, move |tx| {
+    bot_profile::mutate(store, move |transaction| {
         if !current() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "管理会话已失效",
             ));
         }
-        if tx.revision(store::CONFIG_RECORD)? != revision
-            || tx.revision(crate::notify::groups::GROUPS_RECORD)? != roster_revision
+        if transaction.revision(store::CONFIG_RECORD)? != revision
+            || transaction.revision(crate::notify::groups::GROUPS_RECORD)? != roster_revision
         {
             return Err(conflict("管理员设置或群绑定已变更，请重新读取"));
         }
-        tx.write(store::CONFIG_RECORD, value)
+        if let Some(room_id) = bound_room {
+            let configured_room = transaction.read("config.json")?.and_then(|record| {
+                record
+                    .value
+                    .pointer("/bililive/room")
+                    .and_then(serde_json::Value::as_u64)
+            });
+            if configured_room != Some(room_id) {
+                return Err(conflict("所选直播间已变更，请重新读取"));
+            }
+        }
+        transaction.write(store::CONFIG_RECORD, value)
     })
 }
 
@@ -736,6 +973,406 @@ mod tests {
         )
         .unwrap();
         fixture
+    }
+
+    fn set_test_room(store: &Store, room_id: i32) {
+        store
+            .transaction(move |transaction| {
+                let mut config = crate::test_support::config("local", 1);
+                config.cluster.enabled = false;
+                config.bililive.room = room_id;
+                transaction.write("config.json", serde_json::to_value(config).unwrap())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn administrator_directory_resolves_current_scope_without_returning_platform_identifiers() {
+        let fixture = fixture();
+        set_test_room(&fixture.1, 4321);
+        let (_, revision) = store::load_config(&fixture.1).unwrap();
+        set_administrator(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            "7654321",
+            "管理员",
+            revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        let view = administrator_view(&fixture.1).unwrap();
+        assert_eq!(view.scopes.len(), 2);
+        assert_eq!(view.grants.len(), 2);
+        assert!(view.implicit_broadcaster);
+        assert_eq!(view.scopes[0].label, "QQ群 1");
+        assert_eq!(view.scopes[1].label, "B站直播间 4321");
+        assert!(view.grants.iter().all(|grant| grant.resolved));
+        assert_ne!(view.grants[0].id, view.grants[1].id);
+        let encoded = serde_json::to_string(&view).unwrap();
+        let (config, _) = store::load_config(&fixture.1).unwrap();
+        for hidden in [
+            "group-a",
+            "admin123",
+            "7654321",
+            &config.llm.administrators[0].principal,
+        ] {
+            assert!(!encoded.contains(hidden));
+        }
+        let original_id = view.grants[0].id.clone();
+        set_administrator(
+            &fixture.1,
+            Scope::Group(1),
+            "admin123",
+            "更清晰的备注",
+            view.revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(administrator_view(&fixture.1)
+            .unwrap()
+            .grants
+            .iter()
+            .any(|grant| grant.id == original_id && grant.label == "更清晰的备注"));
+        crate::notify::groups::left(&fixture.1, "group-a", 3, "local").unwrap();
+        let departed = administrator_view(&fixture.1).unwrap();
+        assert_eq!(departed.scopes.len(), 1);
+        let grant = departed
+            .grants
+            .iter()
+            .find(|grant| grant.id == original_id)
+            .unwrap();
+        assert!(grant.resolved);
+        assert!(!grant.scope.as_ref().unwrap().available);
+    }
+
+    #[test]
+    fn exact_administrator_removal_preserves_same_label_grants_and_removes_unresolved_binding() {
+        let fixture = fixture();
+        let (_, revision) = store::load_config(&fixture.1).unwrap();
+        set_administrator(
+            &fixture.1,
+            Scope::Group(1),
+            "AnotherActor456",
+            "管理员",
+            revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        let (_, revision) = store::load_config(&fixture.1).unwrap();
+        set_administrator(
+            &fixture.1,
+            Scope::Bilibili(9876),
+            "3456789",
+            "管理员",
+            revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        let view = administrator_view(&fixture.1).unwrap();
+        assert_eq!(view.grants.len(), 3);
+        assert!(view.grants.iter().all(|grant| grant.label == "管理员"));
+        assert_ne!(view.grants[0].id, view.grants[1].id);
+        let unresolved_id = view.grants[2].id.clone();
+        assert!(!view.grants[2].resolved);
+        assert!(view.grants[2].scope.is_none());
+        remove_administrator_guarded(
+            &fixture.1,
+            &view.grants[0].id,
+            view.revision.unwrap(),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let after = administrator_view(&fixture.1).unwrap();
+        assert_eq!(after.grants.len(), 2);
+        assert_eq!(after.grants[0].id, view.grants[1].id);
+        remove_administrator_guarded(
+            &fixture.1,
+            &unresolved_id,
+            after.revision.unwrap(),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let final_view = administrator_view(&fixture.1).unwrap();
+        assert_eq!(final_view.grants.len(), 1);
+        assert_eq!(final_view.grants[0].id, view.grants[1].id);
+    }
+
+    #[test]
+    fn administrator_removal_rejects_stale_revision_unknown_selector_and_revoked_session() {
+        let fixture = fixture();
+        let view = administrator_view(&fixture.1).unwrap();
+        let id = &view.grants[0].id;
+        let revision = view.revision.unwrap();
+        let before = store::load_config(&fixture.1).unwrap();
+        for (selector, expected_revision, current, kind) in [
+            (
+                id.clone(),
+                revision.saturating_sub(1),
+                true,
+                io::ErrorKind::WouldBlock,
+            ),
+            (
+                format!("ag_{}", "0".repeat(64)),
+                revision,
+                true,
+                io::ErrorKind::WouldBlock,
+            ),
+            (
+                "管理员".to_owned(),
+                revision,
+                true,
+                io::ErrorKind::InvalidInput,
+            ),
+            (id.clone(), revision, false, io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(
+                remove_administrator_guarded(
+                    &fixture.1,
+                    &selector,
+                    expected_revision,
+                    Arc::new(move || current),
+                )
+                .unwrap_err()
+                .kind(),
+                kind
+            );
+            assert_eq!(store::load_config(&fixture.1).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn administrator_edit_checks_roster_revision_again_at_commit() {
+        let fixture = fixture();
+        let (mut config, revision) = store::load_config(&fixture.1).unwrap();
+        let roster_revision = fixture
+            .1
+            .revision(crate::notify::groups::GROUPS_RECORD)
+            .unwrap();
+        config.llm.administrators.clear();
+        crate::notify::groups::discovered(&fixture.1, "another-group", 3, "local").unwrap();
+        let before = store::load_config(&fixture.1).unwrap();
+        assert_eq!(
+            save_administrators_guarded(
+                &fixture.1,
+                config,
+                revision,
+                roster_revision,
+                None,
+                Arc::new(|| true),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(store::load_config(&fixture.1).unwrap(), before);
+    }
+
+    #[test]
+    fn loaded_administrator_scope_cannot_grant_after_the_same_group_id_rebinds() {
+        let fixture = fixture();
+        let view = administrator_view(&fixture.1).unwrap();
+        let binding = view.scopes[0].binding.clone();
+        fixture
+            .1
+            .transaction(|transaction| {
+                let mut roster = crate::notify::groups::parse_roster(
+                    transaction.read(crate::notify::groups::GROUPS_RECORD)?,
+                )?;
+                roster.groups[0].openid = "replacement-group".into();
+                transaction.write(
+                    crate::notify::groups::GROUPS_RECORD,
+                    serde_json::to_value(roster).unwrap(),
+                )
+            })
+            .unwrap();
+        let before = store::load_config(&fixture.1).unwrap();
+        assert_eq!(
+            set_administrator_guarded(
+                &fixture.1,
+                Scope::Group(1),
+                "AnotherActor456",
+                "管理员",
+                AdministratorPrecondition {
+                    revision: view.revision.unwrap(),
+                    binding: Some(&binding),
+                },
+                false,
+                Arc::new(|| true),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(store::load_config(&fixture.1).unwrap(), before);
+        let rebound = administrator_view(&fixture.1).unwrap();
+        assert_ne!(rebound.scopes[0].binding, binding);
+        assert!(!rebound.grants[0].resolved);
+        remove_administrator_guarded(
+            &fixture.1,
+            &rebound.grants[0].id,
+            rebound.revision.unwrap(),
+            Arc::new(|| true),
+        )
+        .unwrap();
+        assert!(administrator_view(&fixture.1).unwrap().grants.is_empty());
+    }
+
+    #[test]
+    fn loaded_bili_administrator_scope_checks_the_configured_room_before_and_during_commit() {
+        let fixture = fixture();
+        set_test_room(&fixture.1, 4321);
+        let view = administrator_view(&fixture.1).unwrap();
+        let binding = view
+            .scopes
+            .iter()
+            .find(|scope| scope.room_id == Some(4321))
+            .unwrap()
+            .binding
+            .clone();
+        let revision = set_administrator_guarded(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            "7654321",
+            "直播间管理员",
+            AdministratorPrecondition {
+                revision: view.revision.unwrap(),
+                binding: Some(&binding),
+            },
+            false,
+            Arc::new(|| true),
+        )
+        .unwrap();
+        let (mut prepared, _) = store::load_config(&fixture.1).unwrap();
+        prepared.llm.administrators.clear();
+        let roster_revision = fixture
+            .1
+            .revision(crate::notify::groups::GROUPS_RECORD)
+            .unwrap();
+        set_test_room(&fixture.1, 8765);
+        let before = store::load_config(&fixture.1).unwrap();
+        assert_eq!(
+            set_administrator_guarded(
+                &fixture.1,
+                Scope::Bilibili(4321),
+                "7654321",
+                "旧直播间",
+                AdministratorPrecondition {
+                    revision,
+                    binding: Some(&binding)
+                },
+                false,
+                Arc::new(|| true),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            save_administrators_guarded(
+                &fixture.1,
+                prepared,
+                Some(revision),
+                roster_revision,
+                Some(4321),
+                Arc::new(|| true),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(store::load_config(&fixture.1).unwrap(), before);
+    }
+
+    #[test]
+    fn padded_bili_uid_grants_match_runtime_identity_and_qq_ids_remain_exact() {
+        let fixture = fixture();
+        set_test_room(&fixture.1, 4321);
+        fixture
+            .1
+            .transaction(|transaction| {
+                let mut record = crate::danmaku_bot::policy::Record::default();
+                record.policy.mode = Some(crate::notify::config::AssistantMode::Learn);
+                transaction.write(
+                    crate::danmaku_bot::policy::RECORD,
+                    serde_json::to_value(record).unwrap(),
+                )
+            })
+            .unwrap();
+        let (_, revision) = store::load_config(&fixture.1).unwrap();
+        let origin = memory_binding::origin_for_scope(&fixture.1, Scope::Bilibili(4321)).unwrap();
+        let revision = set_administrator(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            "000123",
+            "直播间管理员",
+            revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(authorized(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            &origin,
+            "123",
+            None
+        ));
+        assert!(!authorized(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            &origin,
+            "124",
+            None
+        ));
+        let revision = set_administrator(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            "123",
+            "更新后的备注",
+            revision,
+            false,
+        )
+        .unwrap();
+        assert_eq!(administrator_view(&fixture.1).unwrap().grants.len(), 2);
+        let revision = set_administrator(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            "000123",
+            "",
+            revision,
+            true,
+        )
+        .unwrap();
+        assert!(!authorized(
+            &fixture.1,
+            Scope::Bilibili(4321),
+            &origin,
+            "123",
+            None
+        ));
+        set_administrator(
+            &fixture.1,
+            Scope::Group(1),
+            "000123",
+            "群管理员",
+            revision,
+            false,
+        )
+        .unwrap();
+        let origin = memory_binding::origin_for_scope(&fixture.1, Scope::Group(1)).unwrap();
+        assert!(authorized(
+            &fixture.1,
+            Scope::Group(1),
+            &origin,
+            "000123",
+            None
+        ));
+        assert!(!authorized(
+            &fixture.1,
+            Scope::Group(1),
+            &origin,
+            "123",
+            None
+        ));
     }
 
     fn input(store: &Arc<Store>, actor: &str, message: &str, text: &str) -> CorrectionInput {

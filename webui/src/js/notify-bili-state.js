@@ -119,17 +119,75 @@ export function memoryLinkLine(status, desired) {
   return `${current}${current === next ? '' : ` → ${next}`}。切换保留旧资料，不搬迁历史。${problem ? ` ${problem}。` : ''}`;
 }
 
-export function biliMemoryRows(memory, query='') {
-  const rows=[...(memory?.episodes || []).map(row=>({text:row.text,kind:'episode'})),
-    ...(memory?.members || []).map(row=>({kind:'member',member:row,text:`${row.display_name || row.label || `成员 ${String(row.key || '').slice(0,6)}`}${row.origin?.kind==='bili_room'?` · Bili 直播间 ${row.origin.room_id}`:row.origin?.kind==='qq_group'?` · QQ 群 ${row.origin.local_id}`:''}：${row.facts || '暂无备注'}`})),
-    ...(memory?.learned || []).filter(row=>!['retracted','disabled'].includes(row.value?.status)).map(row=>{
-      const value=row.value;const origin=value.audience?.origin;
-      const source=origin?.kind==='bili_room' ? `Bili 直播间 ${origin.room_id}` : origin?.kind==='qq_group' ? `QQ 群 ${origin.local_id}` : '';
-      const member=(memory.members || []).find(member=>member.key===value.audience?.key);
-      return {kind:value.kind==='member_note'?'member_note':'episode',text:`${value.kind==='member_note' ? `${member?.display_name || member?.label || '成员备注'}${source ? ` · ${source}` : ''}：` : ''}${value.text}${value.status==='candidate'?'（待核对）':''}`};
-    })];
-  const term=query.trim().toLowerCase();
-  return rows.filter(row=>!term||`${row.text} ${JSON.stringify(row.member?.names || {})}`.toLowerCase().includes(term));
+const memoryOrigin = origin => {
+  if (!origin || typeof origin.binding !== 'string' || !origin.binding) return null;
+  if (origin.kind === 'bili_room' && Number.isSafeInteger(origin.room_id) && origin.room_id > 0) return `bili:${origin.room_id}:${origin.binding}`;
+  if (origin.kind === 'qq_group' && Number.isSafeInteger(origin.local_id) && origin.local_id > 0) return `qq:${origin.local_id}:${origin.binding}`;
+  return null;
+};
+const memoryDomain = domain => domain?.kind === 'bili_room' && Number.isSafeInteger(domain.room_id) && domain.room_id > 0 ? `bili:${domain.room_id}`
+  : domain?.kind === 'qq_group' && Number.isSafeInteger(domain.local_id) && domain.local_id > 0 && typeof domain.binding === 'string' && domain.binding ? `qq:${domain.local_id}:${domain.binding}` : null;
+const memorySource = origin => origin?.kind === 'bili_room' ? `Bili 直播间 ${origin.room_id}`
+  : origin?.kind === 'qq_group' ? `QQ 群 ${origin.local_id}` : '来源未标明';
+
+export function biliMemoryScope(memory) {
+  return JSON.stringify([memoryDomain(memory?.domain), memory?.link_generation ?? null, memory?.room_id ?? null]);
+}
+
+export function biliMemoryRows(memory, query = '') {
+  const rows = [];
+  const linked = new Map();
+  for (const [index, member] of (memory?.members || []).entries()) {
+    const origin = memoryOrigin(member.origin);
+    const identity = origin && member.key ? `${origin}:${member.key}` : null;
+    const names = [member.names?.preferred, member.names?.observed, ...(member.names?.aliases || [])].map(name => name?.value).filter(Boolean);
+    const title = member.display_name || member.label || names[0] || '未命名成员';
+    const facts = String(member.facts || '').trim();
+    const row = { id: `member:${identity || `legacy:${member.key || index}`}`, kind: 'member', member, title,
+      source: origin ? memorySource(member.origin) : member.room_id ? `Bili 直播间 ${member.room_id} · 旧称呼记录` : '旧称呼记录',
+      notes: facts ? [{ text: facts, status: null, at: member.at || 0 }] : [], names, at: member.at || 0 };
+    rows.push(row);
+    if (identity) linked.set(identity, row);
+  }
+  for (const [index, entry] of (memory?.episodes || []).entries()) {
+    const content = String(entry.text || '').trim();
+    if (content) rows.push({ id: `episode:${entry.id || index}`, kind: 'episode', title: '社区事件', source: memorySource(entry.origin),
+      notes: [{ text: content, status: null, at: entry.at || 0 }], names: [], at: entry.at || 0 });
+  }
+  for (const [index, entry] of (memory?.learned || []).entries()) {
+    const value = entry.value;
+    if (!value || !['member_note', 'episode'].includes(value.kind) || ['retracted', 'disabled'].includes(value.status)) continue;
+    const content = String(value.text || '').trim();
+    if (!content) continue;
+    const audience = value.audience || {};
+    const origin = memoryOrigin(audience.origin);
+    const matchingDomain = memoryDomain(memory?.domain) && memoryDomain(audience.domain) === memoryDomain(memory.domain);
+    const identity = value.kind === 'member_note' && matchingDomain && origin && audience.key ? `${origin}:${audience.key}` : null;
+    let row = identity ? linked.get(identity) : null;
+    if (!row) {
+      row = { id: identity ? `member:${identity}` : `learned:${entry.id || index}`, kind: value.kind === 'member_note' ? 'member' : 'episode',
+        title: value.kind === 'member_note' ? (audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注') : '社区事件', source: memorySource(audience.origin), notes: [], names: [], at: 0 };
+      rows.push(row);
+      if (identity) linked.set(identity, row);
+    }
+    const at = entry.updated_at || entry.created_at || 0;
+    row.notes.push({ text: content, context: value.context || '', status: value.status, at });
+    row.at = Math.max(row.at, at);
+  }
+  for (const row of rows) {
+    row.notes.sort((left, right) => right.at - left.at);
+    row.text = `${row.title} · ${row.source}${row.notes.length ? `：${row.notes.map(note => `${note.text}${note.status === 'candidate' ? '（待核对）' : ''}`).join('；')}` : ''}`;
+  }
+  const term = String(query).trim().toLowerCase();
+  return rows.filter(row => !term || `${row.text} ${row.names.join(' ')}`.toLowerCase().includes(term));
+}
+
+export function biliMemoryPage(rows, { kind = 'notes', page = 0 } = {}) {
+  const selected = rows.filter(row => kind === 'all' || (kind === 'events' ? row.kind === 'episode'
+    : row.kind === 'member' && (kind === 'names' ? !row.notes.length : row.notes.length > 0)));
+  const pages = Math.max(1, Math.ceil(selected.length / 25));
+  const current = Math.max(0, Math.min(pages - 1, Math.floor(Number(page) || 0)));
+  return { rows: selected.slice(current * 25, (current + 1) * 25), count: selected.length, page: current, pages };
 }
 
 export function accountLine(account = {}) {

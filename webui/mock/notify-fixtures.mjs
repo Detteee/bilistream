@@ -1,4 +1,5 @@
 import { createStickerFixture } from './sticker-fixtures.mjs';
+import { createHash } from 'node:crypto';
 // QQ 通知 mock (/api/notify, /api/notify/status) with the Addendum A rev 2
 // fields. Modes: ok (budget above reserve, passive window open), low (budget at
 // reserve, 下播 skipped_quota with 下播 pending), pending-after-alert (a later
@@ -108,6 +109,18 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   ];
   let memberNotes = [
     { key: 'ab'.repeat(32), local_id: 1, group: '示例群 001', label: '阿茶', facts: '喜欢喝茶，经常参加群里的联动观战。', at: now() - 900 },
+  ];
+  let administratorBinding='a'.repeat(64);
+  let administratorUnknown=false;
+  const administratorScopes=()=>[
+    {platform:'qq',local_id:1,room_id:null,binding:administratorBinding,label:'QQ群 1 · 示例群 001',available:true},
+    {platform:'qq',local_id:2,room_id:null,binding:'b'.repeat(64),label:'QQ群 2 · 示例群 002',available:true},
+    {platform:'bilibili',local_id:null,room_id:10000,binding:'c'.repeat(64),label:'B站直播间 10000',available:true},
+  ];
+  let administratorGrants=[
+    {id:`ag_${'1'.repeat(64)}`,label:'同名管理员',resolved:true,scope:administratorScopes()[0]},
+    {id:`ag_${'2'.repeat(64)}`,label:'同名管理员',resolved:true,scope:administratorScopes()[1]},
+    {id:`ag_${'3'.repeat(64)}`,label:'旧范围管理员',resolved:false,scope:null},
   ];
   let memeEntries = [
     { id: 'm1', term: 'OTBN', meaning: '群里用来接这个梗的缩写', how_to_reply: '顺着当前话题接一句', scope: { all_assistant_groups: true }, scope_summary: '全部助手群', enabled: true, updated_at: now() - 3600, hit_count: 7, last_hit_at: now() - 300 },
@@ -351,12 +364,48 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     },
     // Returns [httpStatus, body] or null when the path is not a notify route.
     route(method, path, body = {}, query = new URLSearchParams()) {
+      if(path==='/mock/qq-memory'){
+        const count=body.names_only?6:200;
+        memoryFacts=[];
+        memberNotes=Array.from({length:count},(_,index)=>({key:`member-${index+1}`,local_id:1,group:'示例群 001',label:`示例成员 ${String(index+1).padStart(3,'0')}`,
+          facts:body.names_only?'':`第 ${index+1} 位成员的示例备注，保留完整内容以供核对。`,at:now()-index,
+          names:{revision:1,observed:{value:`示例成员 ${String(index+1).padStart(3,'0')}`,source:'qq_card'}}}));
+        return [200,{success:true,data:{count}}];
+      }
+      if(path==='/mock/qq-admin-control'){
+        if(body.binding){administratorBinding=body.binding;revision++;}
+        administratorUnknown=body.unknown===true;
+        return [200,{success:true,data:null}];
+      }
       const readingPost = path.endsWith('/test') || path.endsWith('/preview') || path === '/api/notify/llm/packs/install';
       const localResources = path.startsWith('/api/notify/llm/stickers');
       if (['bot-not-owner','bot-no-writer'].includes(mode) && ['PUT','DELETE','POST'].includes(method)
         && path.startsWith('/api/notify') && !readingPost && !localResources) {
         return [409, { success: false, message: '请在当前可写节点保存', data: mode === 'bot-no-writer'
           ? { code: 'no_writer' } : { code: 'not_owner', owner: 'example-primary' } }];
+      }
+      if(path==='/api/notify/llm/learning/administrators'){
+        if(method==='GET')return [200,{success:true,data:{revision,scopes:administratorScopes(),grants:structuredClone(administratorGrants),implicit_broadcaster:true}}];
+        if(body.expected_revision!==revision)return [409,{success:false,message:'管理员设置已变化',data:{code:'revision_conflict'}}];
+        if(method==='DELETE'){
+          if(!administratorGrants.some(grant=>grant.id===body.id))return [409,{success:false,message:'管理员授权已变化'}];
+          administratorGrants=administratorGrants.filter(grant=>grant.id!==body.id);
+        }else if(method==='PUT'){
+          const scope=administratorScopes().find(scope=>scope.platform===body.platform&&scope.local_id===(body.local_id??null)&&scope.room_id===(body.room_id??null));
+          if(!scope||body.expected_binding!==scope.binding)return [409,{success:false,message:'授权范围已变化'}];
+          const id=`ag_${createHash('sha256').update(JSON.stringify([scope.binding,body.actor])).digest('hex')}`;
+          administratorGrants=administratorGrants.filter(grant=>grant.id!==id);
+          if(!body.remove)administratorGrants.push({id,label:body.label,resolved:true,scope});
+        }else return null;
+        revision++;
+        if(administratorUnknown){administratorUnknown=false;return [503,{success:false,message:'保存响应丢失',data:{outcome:'unknown'}}];}
+        return [200,{success:true,data:{revision}}];
+      }
+      if(path==='/api/notify/llm/members/name'&&method==='POST'){
+        const member=memberNotes.find(member=>member.local_id===body.local_id&&member.key===body.key);
+        if(!member||body.expected_revision!==(member.names?.revision||0))return [409,{success:false,message:'称呼已变化'}];
+        member.names={...member.names,revision:body.expected_revision+1,preferred:body.name?{value:body.name}:null};
+        return [200,{success:true,data:{revision:member.names.revision}}];
       }
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
       if (path === '/api/notify/llm/providers' && method === 'PUT') {

@@ -426,6 +426,12 @@ export const IDS = {
   configError: 'notify-llm-config-error',
   saveConfig: 'notify-llm-save-config',
   memoryGroups: 'notify-llm-memory-groups',
+  memoryDetail: 'notify-llm-memory-detail',
+  memorySummary: 'notify-llm-memory-summary',
+  memoryPagePrev: 'notify-llm-memory-page-prev',
+  memoryPageNext: 'notify-llm-memory-page-next',
+  memoryPageLabel: 'notify-llm-memory-page-label',
+  memoryShowAll: 'notify-llm-memory-show-all',
   memoryCount: 'notify-llm-memory-count',
   memoryEmpty: 'notify-llm-memory-empty',
   memoryClear: 'notify-llm-memory-clear',
@@ -3017,9 +3023,28 @@ export function memoryRows(episodes, members, filters = {}) {
   const group = filters.group == null ? '' : String(filters.group);
   const kind = String(filters.kind ?? 'all');
   return rows.filter(row => (!group || String(row.local_id) === group)
-    && (kind === 'all' || row.kind === kind)
+    && (kind === 'all' || kind === 'content' && (row.kind === 'episode' || row.text.trim())
+      || kind === 'names' && row.kind === 'member' && !row.text.trim()
+      || kind === 'member' && row.kind === 'member' && row.text.trim()
+      || kind === 'episode' && row.kind === 'episode')
     && (!query || `${row.group} ${row.title} ${row.text} ${JSON.stringify(row.names || {})}`.toLowerCase().includes(query)))
     .sort((a, b) => b.at - a.at || a.local_id - b.local_id || a.id.localeCompare(b.id));
+}
+
+export function memoryRowKey(row) {
+  return JSON.stringify([row.kind, row.local_id, row.id, row.origin,
+    row.selection?.legacy, row.selection?.legacy_origin, row.selection?.audience]);
+}
+
+export function memoryPage(episodes, members, filters = {}, page = 0) {
+  const all = memoryRows(episodes, members, { group: filters.group });
+  const matched = memoryRows(episodes, members, filters);
+  const pages = Math.max(1, Math.ceil(matched.length / 25));
+  const currentPage = Math.max(0, Math.min(pages - 1, Number.isInteger(page) ? page : 0));
+  return { all, matched, page: currentPage, pages, rows: matched.slice(currentPage * 25, currentPage * 25 + 25),
+    identities: all.filter(row => row.kind === 'member' && row.name_editable !== false).length,
+    notes: all.filter(row => row.kind === 'member' && row.text.trim()).length,
+    episodes: all.filter(row => row.kind === 'episode').length };
 }
 
 // 成员档案：GET 的 llm.members 数组。key 是不透明句柄，只用于删除，不在界面上解释。

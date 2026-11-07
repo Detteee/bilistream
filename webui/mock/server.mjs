@@ -224,9 +224,12 @@ export function createMockServer({ publicPage = false } = {}) {
         for (const event of events) event.write('event: status\ndata: changed\n\n');
         return send({ pushed: events.size });
       }
-      if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-')) {
+      if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-') || path.startsWith('/mock/qq-')) {
         let text='';for await(const chunk of req)text+=chunk;
-        const action=learning.route(req.method,path,JSON.parse(text||'{}'));
+        const patch=JSON.parse(text||'{}');
+        const action=path==='/api/notify/llm/learning/administrators'||path.startsWith('/mock/qq-')
+          ?notify.route(req.method,path,patch):learning.route(req.method,path,patch);
+        if(path==='/api/notify/llm/learning/administrators'&&req.method!=='GET')writes.push({path,method:req.method,patch});
         return action?send(action[1],action[0]):send({success:false},404);
       }
       if (path.startsWith('/api/notify/llm/stickers/bilibili') || path.startsWith('/mock/bili-emotes/')) {

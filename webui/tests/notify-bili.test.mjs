@@ -1,9 +1,65 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine, policyAccountError } from '../src/js/notify-bili-state.js';
+import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine, policyAccountError, biliMemoryRows, biliMemoryPage } from '../src/js/notify-bili-state.js';
 import { createBiliState } from '../mock/bili-fixtures.mjs';
 
 const policy = () => ({ enabled:false, live_view:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
+const memoryDomain = { kind: 'qq_group', local_id: 1, binding: 'group-binding' };
+const memoryOrigin = { kind: 'bili_room', room_id: 777, binding: 'room-binding' };
+const memoryMember = (index, facts = '') => ({ key: `member-${index}`, label: `观众 ${index}`, display_name: `观众 ${index}`,
+  facts, names: { revision: 2, observed: { value: `平台昵称 ${index}` }, aliases: [{ value: `旧称呼 ${index}` }] }, origin: memoryOrigin });
+const memoryData = members => ({ domain: memoryDomain, origin: memoryOrigin, room_id: 777, link_generation: 1, shared_with_qq: true,
+  revision: 6, episodes: [], members, learned: [] });
+
+test('nickname-only records are not counted or rendered as substantive notes', () => {
+  const rows = biliMemoryRows(memoryData(Array.from({ length: 6 }, (_, index) => memoryMember(index))));
+  assert.equal(rows.length, 6);
+  assert.equal(rows.reduce((total, row) => total + row.notes.length, 0), 0);
+  assert.equal(biliMemoryPage(rows).count, 0);
+  assert.equal(biliMemoryPage(rows, { kind: 'names' }).count, 6);
+  assert.equal(rows.some(row => row.text.includes('暂无备注')), false);
+  assert.equal(biliMemoryRows(memoryData([memoryMember(3)]), '旧称呼 3').length, 1);
+});
+
+test('notes merge only under proven domain, origin binding and member identity', () => {
+  const exact = memoryMember(1, '原有备注');
+  const legacy = { ...memoryMember(2), origin: undefined, room_id: 777 };
+  const note = (id, audience, text, status = 'observed') => ({ id, updated_at: 20, value: { kind: 'member_note', audience, text, status } });
+  const memory = { ...memoryData([exact, legacy]), learned: [
+    note('exact', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '新学到的备注'),
+    note('candidate', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '尚待核对的备注', 'candidate'),
+    note('other-origin', { kind: 'member', domain: memoryDomain, origin: { ...memoryOrigin, binding: 'other' }, key: exact.key }, '另一个来源'),
+    note('legacy', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: legacy.key }, '不可推测旧身份'),
+    note('foreign-domain', { kind: 'member', domain: { ...memoryDomain, binding: 'other' }, origin: memoryOrigin, key: exact.key }, '不合并另一域'),
+    note('retracted', { kind: 'member', domain: memoryDomain, origin: memoryOrigin, key: exact.key }, '已撤回', 'retracted'),
+  ] };
+  const rows = biliMemoryRows(memory);
+  assert.equal(rows.length, 5);
+  assert.equal(rows.find(row => row.member === exact).notes.length, 3);
+  assert.equal(rows.find(row => row.member === legacy).notes.length, 0);
+  assert.equal(rows.filter(row => !row.member).length, 3);
+  assert.equal(rows.filter(row => !row.member).some(row => row.title === exact.display_name), false);
+  assert.match(rows.find(row => row.member === exact).text, /待核对/);
+  assert.equal(biliMemoryRows(memory, '已撤回').length, 0);
+  const incompleteDomain = { kind: 'qq_group', local_id: 1 };
+  const unproven = biliMemoryRows({ ...memoryData([exact]), domain: incompleteDomain,
+    learned: [note('incomplete', { kind: 'member', domain: incompleteDomain, origin: memoryOrigin, key: exact.key }, '来源待核对')] });
+  assert.equal(unproven.length, 2);
+  assert.equal(unproven[1].member, undefined);
+});
+
+test('memory paging remains bounded with 225 identities and searches the entire loaded snapshot', () => {
+  const memory = memoryData(Array.from({ length: 225 }, (_, index) => memoryMember(index, index % 2 ? '有效备注' : '')));
+  const rows = biliMemoryRows(memory);
+  const first = biliMemoryPage(rows, { kind: 'all' });
+  assert.equal(first.rows.length, 25);
+  assert.equal(first.pages, 9);
+  assert.equal(biliMemoryPage(rows, { kind: 'all', page: 999 }).page, 8);
+  assert.equal(biliMemoryPage(rows, { kind: 'all', page: 8 }).rows.at(-1).title, '观众 224');
+  assert.equal(biliMemoryPage(rows).count, 112);
+  assert.equal(biliMemoryPage(rows, { kind: 'names' }).count, 113);
+  assert.equal(biliMemoryPage(biliMemoryRows(memory, '旧称呼 224'), { kind: 'all' }).rows[0].member.key, 'member-224');
+});
 
 test('new runtime status cannot overwrite a dirty Bili draft or its CAS baseline', () => {
   const state=createBiliDraft();
@@ -131,14 +187,18 @@ class Element {
   addEventListener(type, listener) { this.listeners.set(type, listener); }
   removeEventListener(type) { this.listeners.delete(type); }
   setAttribute(key, value) { this.attributes[key] = String(value); }
+  getAttribute(key) { return this.attributes[key] ?? null; }
   removeAttribute(key) { delete this.attributes[key]; }
   focus() { if (!this.disabled) this.doc.activeElement = this; }
   querySelectorAll(selector) {
+    const matches = node => selector.startsWith('[data-') ? Object.hasOwn(node.dataset, selector.slice(6, -1).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase()))
+      : node.tagName === selector.toUpperCase();
     return this.children.flatMap(node => [
-      ...(selector === 'select' ? node.tagName === 'SELECT' ? [node] : [] : node.tagName === 'BUTTON' ? [node] : []),
+      ...(matches(node) ? [node] : []),
       ...node.querySelectorAll(selector),
     ]);
   }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   dispatch(type) { return this.listeners.get(type)?.({ target: this }); }
   click() { if (!this.disabled) return this.dispatch('click'); }
 }
@@ -150,13 +210,14 @@ function fixture(options = {}) {
     hidden: false, activeElement: null, addEventListener() {}, removeEventListener() {},
     createElement: tag => new Element(tag, doc), getElementById: id => nodes.get(id),
   };
-  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'mode', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'preview-input', 'preview-output', 'preview'];
-  const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'preview']);
+  const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'mode', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'memory-query', 'memory-kind', 'memory-detail', 'memory-empty', 'memory-hint', 'memory-show-all', 'memory-prev', 'memory-next', 'memory-page', 'preview-input', 'preview-output', 'preview'];
+  const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'memory-show-all', 'memory-prev', 'memory-next', 'preview']);
   for (const id of ids) {
     const node = doc.createElement(buttons.has(id) ? 'button' : 'div');
     node.id = `notify-bili-${id}`; nodes.set(node.id, node);
   }
   const get = id => nodes.get(`notify-bili-${id}`);
+  get('memory-kind').value = 'notes';
   get('mode').options = ['off', 'learn', 'participate'].map(value => {
     const option = doc.createElement('option'); option.value = value; return option;
   });
@@ -166,7 +227,7 @@ function fixture(options = {}) {
   const call = async (method, path, body) => {
     requests.push({ method, path, body: structuredClone(body) });
     const [status, response] = await options.respond?.(method, path, body) || mock.route(method, path, body);
-    if (status >= 400) throw Object.assign(new Error(response.message), { status, data: response.data });
+    if (status >= 400) throw Object.assign(new Error(response.message), { status, data: response.data, body: response });
     return response;
   };
   let confirmed = false;
@@ -215,6 +276,196 @@ test('controller starts readonly, preserves invalid numeric input and submits or
   assert.equal(request.body.policy.talk, 73);
   assert.equal(request.body.policy.task_limit, 241);
   assert.equal(request.body.expected_revision, 1);
+  view.controller.destroy();
+});
+
+test('memory directory keeps a single editor and drafts through query, paging and explicit refresh', async () => {
+  const view = fixture();
+  view.control({ memories: { ...memoryData(Array.from({ length: 225 }, (_, index) => memoryMember(index))), names_limited: true } });
+  await view.controller.refresh();
+  await view.get('memory-refresh').click();
+  assert.match(view.get('memory-summary').textContent, /称呼记录 225 份.*成员备注 0 条.*事件 0 条/);
+  assert.equal(view.get('memory-list').children.length, 0);
+  assert.match(view.get('memory-hint').textContent, /并非完整观众名单/);
+  assert.equal(view.get('memory-show-all').hidden, false);
+  await view.get('memory-show-all').click();
+  assert.equal(view.get('memory-list').children.length, 25);
+  await view.get('memory-next').click();
+  await view.get('memory-list').children[0].children[0].click();
+  assert.match(view.get('memory-detail').textContent, /观众 25/);
+  assert.equal(view.get('memory-list').querySelectorAll('input').length, 0);
+  let input = view.get('memory-detail').querySelector('input');
+  input.value = '称呼草稿'; await input.dispatch('input');
+  const reads = view.stats().memory_read;
+  await view.input('memory-query', '旧称呼 224');
+  assert.equal(view.get('memory-list').children.length, 1);
+  assert.equal(view.get('memory-detail').hidden, true);
+  await view.input('memory-query', '');
+  await view.get('memory-next').click();
+  input = view.get('memory-detail').querySelector('input');
+  assert.equal(input.value, '称呼草稿');
+  assert.equal(view.stats().memory_read, reads, 'local query and paging do not read again');
+  await view.get('memory-refresh').click();
+  input = view.get('memory-detail').querySelector('input');
+  assert.equal(input.value, '称呼草稿');
+  await view.get('memory-detail').querySelector('[data-bili-name-save]').click();
+  const saved = view.stats().name_saves.at(-1);
+  assert.deepEqual(saved, { key: 'member-25', expected_revision: 2, expected_domain: memoryDomain, expected_link_generation: 1, name: '称呼草稿' });
+  assert.equal(view.get('memory-detail').querySelectorAll('input').length, 1);
+  view.controller.destroy();
+});
+
+test('read failure and an unknown name write retain the draft without repeat submission', async () => {
+  let readFailure = false;
+  let unknown = false;
+  const view = fixture({ respond(method, path) {
+    if (readFailure && method === 'GET' && path.endsWith('/memory')) return [503, { success: false, message: '读取暂时失败' }];
+    if (unknown && method === 'POST' && path.endsWith('/memory/member-name')) throw new Error('连接中断');
+  } });
+  view.control({ memories: memoryData([memoryMember(1, '有效备注')]) });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  let input = view.get('memory-detail').querySelector('input');
+  input.value = '保留的称呼'; await input.dispatch('input');
+  readFailure = true; await view.get('memory-refresh').click();
+  assert.match(view.get('memory-hint').textContent, /保留上次读取内容/);
+  assert.equal(view.get('memory-detail').querySelector('input').value, '保留的称呼');
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, true);
+  readFailure = false; await view.get('memory-refresh').click();
+  unknown = true; await view.get('memory-detail').querySelector('[data-bili-name-save]').click();
+  assert.match(view.get('memory-detail').textContent, /保存结果待确认/);
+  const writes = view.requests.filter(request => request.path.endsWith('/memory/member-name')).length;
+  await view.get('memory-detail').querySelector('[data-bili-name-save]').click();
+  await view.get('memory-refresh').click();
+  assert.equal(view.requests.filter(request => request.path.endsWith('/memory/member-name')).length, writes);
+  view.control({ memories: memoryData([{ ...memoryMember(1, '有效备注'), names: { revision: 3, preferred: { value: '保留的称呼' } } }]) });
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, false);
+  view.controller.destroy();
+});
+
+test('an initial failed memory read is not shown as a confirmed empty directory', async () => {
+  const view = fixture({ respond(method, path) {
+    if (method === 'GET' && path.endsWith('/memory')) return [503, { success: false, message: '读取暂时失败' }];
+  } });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-summary').textContent, '尚未读取记忆。');
+  assert.equal(view.get('memory-empty').hidden, true);
+  assert.match(view.get('memory-hint').textContent, /读取暂时失败.*重试/);
+  assert.doesNotMatch(view.get('memory-hint').textContent, /保留上次/);
+  assert.equal(view.get('memory-clear').disabled, true);
+  view.controller.destroy();
+});
+
+test('a memory domain change clears selection and cannot submit an old detached name editor', async () => {
+  const view = fixture();
+  view.control({ memories: memoryData([memoryMember(1, '有效备注')]) });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  const staleSave = view.get('memory-detail').querySelector('[data-bili-name-save]');
+  const input = view.get('memory-detail').querySelector('input'); input.value = '旧域草稿'; await input.dispatch('input');
+  view.control({ memories: { ...memoryData([memoryMember(1, '另一域备注')]), domain: { kind: 'bili_room', room_id: 777 }, link_generation: 2 } });
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-detail').hidden, true);
+  await staleSave.click();
+  assert.equal(view.stats().name_saves.length, 0);
+  await view.get('memory-list').children[0].children[0].click();
+  assert.equal(view.get('memory-detail').querySelector('input').value, '');
+  view.control({ assistant: { holder_ready: false } }); await view.controller.refresh();
+  assert.equal(view.get('memory-detail').querySelector('input').readOnly, true);
+  view.controller.destroy();
+});
+
+test('a saved binding generation change blocks the loaded name editor until memory is reread', async () => {
+  const view = fixture();
+  view.control({ memories: memoryData([memoryMember(1, '有效备注')]), memory_link: { generation: 1 } });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  const input = view.get('memory-detail').querySelector('input'); input.value = '原绑定草稿'; await input.dispatch('input');
+  const save = view.get('memory-detail').querySelector('[data-bili-name-save]');
+  view.control({ memory_link: { generation: 2 } }); await view.controller.refresh();
+  assert.equal(save.disabled, true);
+  assert.equal(input.readOnly, true);
+  assert.equal(input.value, '原绑定草稿');
+  assert.match(view.get('memory-access').textContent, /来源已变化.*刷新/);
+  await save.dispatch('click');
+  assert.equal(view.stats().name_saves.length, 0);
+  view.control({ memories: { ...memoryData([memoryMember(1, '有效备注')]), link_generation: 2 } });
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-detail').hidden, true);
+  await view.get('memory-list').children[0].children[0].click();
+  assert.equal(view.get('memory-detail').querySelector('input').value, '');
+  view.controller.destroy();
+});
+
+test('late memory reads respect current filters and cannot paint after the controller is destroyed', async () => {
+  let hold = false;
+  let finish;
+  let started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const snapshot = memoryData([memoryMember(1, '第一条备注'), memoryMember(2, '第二条备注')]);
+  const view = fixture({ respond(method, path) {
+    if (hold && method === 'GET' && path.endsWith('/memory')) return new Promise(resolve => { finish = resolve; started(); });
+  } });
+  view.control({ memories: snapshot });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  hold = true;
+  const loading = view.get('memory-refresh').click();
+  await waiting;
+  await view.input('memory-query', '第二条备注');
+  finish([200, { success: true, data: snapshot }]); await loading;
+  assert.equal(view.get('memory-detail').hidden, true);
+  assert.equal(view.get('memory-list').children.length, 1);
+  assert.match(view.get('memory-list').textContent, /第二条备注/);
+  const before = view.get('memory-summary').textContent;
+  const closing = view.get('memory-refresh').click();
+  view.controller.destroy();
+  finish([200, { success: true, data: memoryData([]) }]); await closing;
+  assert.equal(view.get('memory-summary').textContent, before);
+});
+
+test('a name conflict retains its original draft and waits for explicit discard after reread', async () => {
+  const view = fixture();
+  view.control({ memories: memoryData([memoryMember(1, '有效备注')]) });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  const input = view.get('memory-detail').querySelector('input'); input.value = '我的称呼草稿'; await input.dispatch('input');
+  view.control({ memories: memoryData([{ ...memoryMember(1, '有效备注'), names: { revision: 3, preferred: { value: '服务器称呼' } } }]) });
+  await view.get('memory-detail').querySelector('[data-bili-name-save]').click();
+  assert.match(view.get('memory-detail').textContent, /称呼版本已变化/);
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, true);
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-detail').querySelector('input').value, '我的称呼草稿');
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, true);
+  assert.equal(view.stats().name_saves.length, 1);
+  view.confirm(true);
+  const discard = view.get('memory-detail').querySelectorAll('button').find(button => button.textContent === '载入已保存称呼');
+  await discard.click();
+  assert.equal(view.get('memory-detail').querySelector('input').value, '服务器称呼');
+  view.controller.destroy();
+});
+
+test('a committed name edit retains its pending state when immediate readback fails', async () => {
+  let failRead = false;
+  const view = fixture({ respond(method, path) {
+    if (method === 'POST' && path.endsWith('/memory/member-name')) failRead = true;
+    if (failRead && method === 'GET' && path.endsWith('/memory')) return [503, { success: false, message: '读取暂时失败' }];
+  } });
+  view.control({ memories: memoryData([memoryMember(1, '有效备注')]) });
+  await view.controller.refresh(); await view.get('memory-refresh').click();
+  await view.get('memory-list').children[0].children[0].click();
+  const input = view.get('memory-detail').querySelector('input'); input.value = '已提交称呼'; await input.dispatch('input');
+  await view.get('memory-detail').querySelector('[data-bili-name-save]').click();
+  assert.equal(view.get('memory-detail').querySelector('input').value, '已提交称呼');
+  assert.match(view.get('memory-detail').textContent, /保存结果待确认/);
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, true);
+  await view.get('memory-detail').querySelector('[data-bili-name-save]').dispatch('click');
+  assert.equal(view.stats().name_saves.length, 1);
+  failRead = false;
+  await view.get('memory-refresh').click();
+  assert.equal(view.get('memory-detail').querySelector('[data-bili-name-save]').disabled, false);
+  assert.equal(view.get('memory-detail').querySelector('input').value, '已提交称呼');
   view.controller.destroy();
 });
 

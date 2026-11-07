@@ -300,12 +300,71 @@ pub(crate) struct EditBody {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdministratorBody {
     expected_revision: u64,
+    expected_binding: Option<String>,
     platform: String,
     local_id: Option<u32>,
     room_id: Option<u64>,
     actor: String,
     label: String,
     remove: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoveAdministratorBody {
+    expected_revision: u64,
+    id: String,
+}
+
+pub(crate) async fn list_administrators(
+    permit: ResourceReadPermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+) -> Response {
+    let store = Arc::clone(auth.runtime().membership.store());
+    permit
+        .reply(move || {
+            match crate::notify::llm::behavior::administrator_view(&store)
+                .and_then(|view| serde_json::to_value(view).map_err(std::io::Error::other))
+            {
+                Ok(view) => reply(StatusCode::OK, Some(view), ""),
+                Err(problem) => super::notify::store_error_reply(problem),
+            }
+        })
+        .await
+}
+
+pub(crate) async fn remove_administrator(
+    permit: ResourcePermit,
+    Extension(auth): Extension<Arc<AuthState>>,
+    generation: Option<Extension<AuthGeneration>>,
+    headers: HeaderMap,
+    Json(body): Json<RemoveAdministratorBody>,
+) -> Response {
+    if !mutation_allowed(&auth, &headers, generation) {
+        return forbidden_origin();
+    }
+    let store = Arc::clone(auth.runtime().membership.store());
+    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
+    permit
+        .reply(move || {
+            match crate::notify::llm::behavior::remove_administrator_guarded(
+                &store,
+                &body.id,
+                body.expected_revision,
+                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+            ) {
+                Ok(revision) => reply(
+                    StatusCode::OK,
+                    Some(json!({"revision":revision})),
+                    "已撤销此项管理员授权",
+                ),
+                Err(problem) if problem.kind() == std::io::ErrorKind::PermissionDenied => {
+                    forbidden_origin()
+                }
+                Err(problem) => super::notify::store_error_reply(problem),
+            }
+        })
+        .await
 }
 
 pub(crate) async fn administrators(
@@ -332,7 +391,10 @@ pub(crate) async fn administrators(
                 scope,
                 &body.actor,
                 &body.label,
-                body.expected_revision,
+                crate::notify::llm::behavior::AdministratorPrecondition {
+                    revision: body.expected_revision,
+                    binding: body.expected_binding.as_deref(),
+                },
                 body.remove,
                 Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
             ) {
@@ -341,6 +403,9 @@ pub(crate) async fn administrators(
                     Some(json!({"revision":revision})),
                     "管理员设置已保存",
                 ),
+                Err(problem) if problem.kind() == std::io::ErrorKind::PermissionDenied => {
+                    forbidden_origin()
+                }
                 Err(problem) => super::notify::store_error_reply(problem),
             }
         })
@@ -587,6 +652,174 @@ mod tests {
 
     async fn payload(response: Response) -> Value {
         serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await.unwrap()).unwrap()
+    }
+
+    fn administrator_fixture() -> crate::notify::test_support::TestStore {
+        let temporary = crate::notify::test_support::TestStore::new("administrator-directory-api");
+        let mut config = crate::notify::config::NotifyConfig::default();
+        config.qq.app_id = "123456789".into();
+        crate::notify::store::save_config(&temporary.1, &config, None).unwrap();
+        crate::notify::groups::discovered(&temporary.1, "private-group-id", 1, "local").unwrap();
+        temporary
+    }
+
+    fn administrator_router(
+        store: Arc<crate::storage::Store>,
+        generation: AuthGeneration,
+    ) -> Router {
+        let auth = AuthState::open(store, None).unwrap();
+        Router::new()
+            .route(
+                "/administrators",
+                get(list_administrators)
+                    .put(administrators)
+                    .delete(remove_administrator),
+            )
+            .layer(Extension(auth))
+            .layer(Extension(Arc::new(tokio::sync::Semaphore::new(1))))
+            .layer(Extension(super::super::notify_resources::ReadSlots(
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            )))
+            .layer(Extension(generation))
+    }
+
+    #[tokio::test]
+    async fn administrator_routes_list_grant_and_revoke_exact_same_label_record() {
+        let temporary = administrator_fixture();
+        let app = administrator_router(Arc::clone(&temporary.1), AuthGeneration(None));
+        let listing = payload(
+            app.clone()
+                .oneshot(request("GET", "/administrators", Value::Null))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let mut revision = listing["data"]["revision"].as_u64().unwrap();
+        assert_eq!(listing["data"]["scopes"][0]["label"], "QQ群 1");
+        assert_eq!(listing["data"]["implicit_broadcaster"], false);
+        let binding = listing["data"]["scopes"][0]["binding"].clone();
+        for actor in ["MemberOpenidFirst", "MemberOpenidSecond"] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "PUT",
+                    "/administrators",
+                    json!({"expected_revision":revision,"expected_binding":binding,
+                        "platform":"qq","local_id":1,"room_id":null,
+                        "actor":actor,"label":"同名管理员","remove":false}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let saved = payload(response).await;
+            revision = saved["data"]["revision"].as_u64().unwrap();
+        }
+        let listing = payload(
+            app.clone()
+                .oneshot(request("GET", "/administrators", Value::Null))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let grants = listing["data"]["grants"].as_array().unwrap();
+        assert_eq!(grants.len(), 2);
+        assert_eq!(grants[0]["label"], grants[1]["label"]);
+        assert_ne!(grants[0]["id"], grants[1]["id"]);
+        for hidden in [
+            "MemberOpenidFirst",
+            "MemberOpenidSecond",
+            "private-group-id",
+            "principal",
+        ] {
+            assert!(!listing.to_string().contains(hidden));
+        }
+        let response = app
+            .clone()
+            .oneshot(request(
+                "DELETE",
+                "/administrators",
+                json!({"expected_revision":revision,"id":grants[0]["id"]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = payload(response).await;
+        assert!(saved["data"]["revision"].as_u64().unwrap() > revision);
+        let listing = payload(
+            app.oneshot(request("GET", "/administrators", Value::Null))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(listing["data"]["grants"].as_array().unwrap().len(), 1);
+        assert_eq!(listing["data"]["grants"][0]["id"], grants[1]["id"]);
+    }
+
+    #[tokio::test]
+    async fn administrator_routes_reject_stale_config_binding_and_browser_authority() {
+        let temporary = administrator_fixture();
+        let (_, revision) = crate::notify::store::load_config(&temporary.1).unwrap();
+        crate::notify::llm::behavior::set_administrator(
+            &temporary.1,
+            memory::Scope::Group(1),
+            "MemberOpenidFirst",
+            "管理员",
+            revision.unwrap(),
+            false,
+        )
+        .unwrap();
+        let app = administrator_router(Arc::clone(&temporary.1), AuthGeneration(None));
+        let listing = payload(
+            app.clone()
+                .oneshot(request("GET", "/administrators", Value::Null))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let revision = listing["data"]["revision"].as_u64().unwrap();
+        let id = listing["data"]["grants"][0]["id"].clone();
+        let before = crate::notify::store::load_config(&temporary.1).unwrap();
+        let stale = json!({"expected_revision":revision-1,"id":id});
+        let response = app
+            .clone()
+            .oneshot(request("DELETE", "/administrators", stale))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                "/administrators",
+                json!({"expected_revision":revision,"expected_binding":"0".repeat(64),
+                    "platform":"qq","local_id":1,"room_id":null,
+                    "actor":"MemberOpenidSecond","label":"管理员","remove":false}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = json!({"expected_revision":revision,"id":id});
+        let mut foreign = request("DELETE", "/administrators", body.clone());
+        foreign
+            .headers_mut()
+            .insert("origin", "http://foreign.invalid".parse().unwrap());
+        assert_eq!(
+            app.oneshot(foreign).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let revoked = administrator_router(Arc::clone(&temporary.1), AuthGeneration(Some(1)));
+        assert_eq!(
+            revoked
+                .oneshot(request("DELETE", "/administrators", body))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            crate::notify::store::load_config(&temporary.1).unwrap(),
+            before
+        );
     }
 
     fn seed(store: &crate::storage::Store) -> learning::Entry {

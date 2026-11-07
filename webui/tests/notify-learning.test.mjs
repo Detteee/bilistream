@@ -247,13 +247,15 @@ test('diff describes actual audience and status without embedding provenance ide
   assert.match(text,/有来源的观察/);assert.ok(!text.includes('opaque'));
 });
 
-test('Bili memory includes sealed learned rows and searches platform aliases without merging names', () => {
+test('Bili memory includes sealed learned rows without borrowing an unproven identity name', () => {
   const memory={members:[{key:'qq-member',display_name:'同名',names:{aliases:[{value:'旧昵称'}]},facts:''},{key:'bili-member',display_name:'同名',facts:''}],
     learned:[{value:{kind:'member_note',text:'Bili 观众的备注',audience:{kind:'member',key:'bili-member',origin:{kind:'bili_room',room_id:77}},status:'observed'}},
       {value:{kind:'episode',text:'已删除的旧事件',status:'retracted'}},{value:{kind:'episode',text:'新事件',status:'candidate'}}]};
   assert.equal(biliMemoryRows(memory,'旧昵称').length,1);
-  assert.equal(biliMemoryRows(memory,'同名').length,3);
+  assert.equal(biliMemoryRows(memory,'同名').length,2);
   assert.equal(biliMemoryRows(memory,'已删除').length,0);
   assert.match(biliMemoryRows(memory,'Bili 观众')[0].text,/Bili 直播间 77/);
+  assert.equal(biliMemoryRows(memory,'Bili 观众')[0].member,undefined);
+  assert.equal(biliMemoryRows(memory,'Bili 观众')[0].title,'观众备注');
   assert.match(biliMemoryRows(memory,'新事件')[0].text,/待核对/);
 });

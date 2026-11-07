@@ -81,7 +81,6 @@ export function createLearningFixture() {
       if(pending){pending=false;publication='pending';return [503,{success:false,message:'已保存，待发布',data:{code:'text_publication_pending',outcome:'committed'}}];}
       return ok({entry:current});
     }
-    if(method==='PUT'&&path.endsWith('/administrators'))return ok({revision:2});
     return [404,{success:false,message:'unknown learning fixture route'}];
   }};
 }

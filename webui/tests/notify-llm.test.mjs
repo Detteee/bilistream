@@ -93,6 +93,7 @@ const IDS = [
   'notify-llm-save-config', 'notify-llm-memory-groups', 'notify-llm-memory-count',
   'notify-llm-memory-empty', 'notify-llm-memory-clear', 'notify-llm-memory-error',
   'notify-llm-memory-filter-group', 'notify-llm-memory-filter-kind', 'notify-llm-memory-search', 'notify-llm-memory-status',
+  'notify-llm-memory-detail', 'notify-llm-memory-summary', 'notify-llm-memory-page-prev', 'notify-llm-memory-page-next', 'notify-llm-memory-page-label', 'notify-llm-memory-show-all',
   'notify-llm-persona-default', 'notify-llm-persona-list', 'notify-llm-persona-count',
   'notify-llm-persona-empty', 'notify-llm-persona-editor-title', 'notify-llm-persona-name',
   'notify-llm-persona-content', 'notify-llm-persona-save', 'notify-llm-persona-cancel',
@@ -820,18 +821,19 @@ test('接话状态渲染静音、指标与最近的决策', () => {
 
 test('long memories share one chronological list and retain group deletion paths', () => {
   const memory = [
-    { local_id: 2, group: 'B 群', text: '旧', at: 10, importance: 5, expires_at: 900 },
-    { local_id: 2, group: 'B 群', text: '新', at: 30 },
-    { local_id: 1, group: '', text: 'A', at: 20, importance: 1 },
+    { id: '1111111111111111', local_id: 2, group: 'B 群', text: '旧', at: 10, importance: 5, expires_at: 900 },
+    { id: '2222222222222222', local_id: 2, group: 'B 群', text: '新', at: 30 },
+    { id: '3333333333333333', local_id: 1, group: '', text: 'A', at: 20, importance: 1 },
   ];
   assert.equal(memoryGroups(memory)[1].label, '群 1');
   assert.equal(memoryDeletePath(123), '/api/notify/llm/memory?local_id=123');
   const { els } = render(notifyData({ memory }));
-  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-row');
+  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-list-item');
   assert.equal(rows.length, 3);
-  assert.deepEqual(rows.map(row => findByClass(row, 'notify-llm-memory-text')[0].textContent), ['新', 'A', '旧']);
-  assert.match(rows[0].textContent, /重要度 3\/5/);
-  assert.match(rows[2].textContent, /到期/);
+  assert.deepEqual(rows.map(row => row.children[2].textContent), ['新', 'A', '旧']);
+  assert.match(els.memoryDetail.textContent, /重要度 3\/5/);
+  rows[2].listeners.get('click')();
+  assert.match(els.memoryDetail.textContent, /到期/);
 });
 
 test('member notes join the same memory list without exposing row keys', () => {
@@ -841,12 +843,12 @@ test('member notes join the same memory list without exposing row keys', () => {
     member({ local_id: 1, group: '甲群', label: '新甲', facts: '第一行\n第二行', at: 50 }),
   ];
   const { els } = render(notifyData({ profiles, memory: [{ local_id: 1, text: '一起看联动', at: 45 }] }));
-  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-row');
+  const rows = findByClass(els.memoryGroups, 'notify-llm-memory-list-item');
   assert.equal(rows.length, 4);
   assert.match(rows[0].textContent, /新甲/);
   assert.match(rows[1].textContent, /一起看联动/);
-  assert.equal(findByClass(rows[0], 'notify-llm-memory-text')[0].textContent, '第一行\n第二行');
-  assert.equal(els.memoryCount.textContent, '4 条');
+  assert.equal(findByClass(els.memoryDetail, 'notify-llm-memory-text')[0].textContent, '第一行\n第二行');
+  assert.equal(els.memoryCount.textContent, '4 条内容');
   assert.equal(els.memoryEmpty.hidden, true);
   assert.ok(!els.memoryGroups.textContent.includes(profiles[0].key));
 });
@@ -855,10 +857,10 @@ test('empty group and member labels have readable fallbacks', () => {
   const profiles = [member({ local_id: 7, group: '', label: '', facts: '记得他怕冷。', at: 5 })];
   assert.deepEqual(normalizeMemberProfiles([{ local_id: 1 }, { local_id: 2, key: 'a' }]).map(item => item.local_id), [2]);
   const { els } = render(notifyData({ profiles }));
-  assert.match(els.memoryGroups.textContent, /群 7 · 成员 012345/);
+  assert.match(els.memoryDetail.textContent, /群 7 · 成员 012345/);
   const empty = render(notifyData()).els;
   assert.equal(empty.memoryEmpty.hidden, false);
-  assert.equal(empty.memoryCount.textContent, '0 条');
+  assert.equal(empty.memoryCount.textContent, '0 条内容');
 });
 
 test('初始化前的 writer 状态会限制写入；切回本机后成员档案开关按原 revision 提交', async () => {
@@ -928,7 +930,7 @@ test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async ()
     initNotifyLlm(async () => {});
     notifyLlmStatus({ openid_writer: { node_id: 'local', is_local: true } });
     notifyLlmUpdate(notifyData({ profiles: [member({ local_id: 3, key: 'fedcba9876543210' })] }));
-    const rows = findByClass(llmElements(doc).memoryGroups, 'notify-llm-memory-row');
+    const rows = findByClass(llmElements(doc).memoryDetail, 'notify-llm-memory-row');
     assert.equal(rows.length, 1);
     const button = findByClass(rows[0], 'notify-llm-memory-delete')[0];
     assert.ok(button, '缺少单条删除按钮');

@@ -3,7 +3,7 @@
 // 状态全部活在 `createLlmPanel()` 的闭包里——模块级没有任何变量，面板只有一份
 // 实例，由 `initNotifyLlm` 建。这样「谁改了什么」只有一处可查，也不会出现两个
 // 页签各持一份模块状态的老问题。
-import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
+import { deleteJson, fetchWithWebUiAuth, getJson, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
 import { bindDialog, bindListboxKeyboard } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
@@ -106,6 +106,7 @@ export function createLlmPanel({ onReload } = {}) {
     modelReturnTo: null,
     visionProbe: { busy: false, token: 0 },
     memoryPending: false,
+    administrators: { view: null, busy: false, writing: false, pending: null, conflict: false, stale: false, message: '' },
     picker: {
       open: false,
       token: 0,
@@ -163,28 +164,150 @@ function paintLearningSettings(replace = false) {
     controls.push(control.label);
   }
   if(container){const previous=Array.from(container.children);if(previous.length!==controls.length || previous.some((row,index)=>row!==controls[index]))container.replaceChildren(...controls);}
-  const adminList=document.getElementById('notify-learning-admin-list');
-  adminList?.replaceChildren(...(state.view?.administrators || []).map(admin=>{const item=document.createElement('li');item.textContent=admin.label || '已授权账号';return item;}));
-  const scope=document.getElementById('notify-learning-admin-scope');
-  if(scope){const held=scope.value;const options=(state.view?.assistantGroups || []).map(group=>[`qq:${group.local_id}`,group.name || group.label || `群 ${group.local_id}`]);
-    const room=typeof window==='undefined'?0:window.configData?.bililive?.room || window.configData?.room;
-    if(room)options.push([`bilibili:${room}`,`Bili 直播间 ${room}`]);
-    const signature=JSON.stringify(options);if(scope.dataset.options!==signature){scope.replaceChildren(...options.map(([value,text])=>{const option=document.createElement('option');option.value=value;option.textContent=text;return option;}));scope.dataset.options=signature;scope.value=held || options[0]?.[0] || '';}
+  paintAdministrators();
+}
+
+function administratorElement(id) {
+  return document.getElementById(`notify-learning-admin-${id}`);
+}
+
+function administratorScopeValue(scope) {
+  return scope?.platform === 'qq' ? `qq:${scope.local_id}:${scope.binding}` : scope?.platform === 'bilibili' ? `bilibili:${scope.room_id}:${scope.binding}` : '';
+}
+
+function paintAdministrators() {
+  if (!administratorElement('panel')) return;
+  const admin = state.administrators;
+  const loaded = admin.view;
+  const blocked = state.busy || admin.busy || !state.writer.writable || !Number.isSafeInteger(loaded?.revision) || Boolean(admin.pending) || admin.conflict || admin.stale;
+  const list = administratorElement('list');
+  const grants = loaded?.grants || [];
+  const signature = JSON.stringify([grants, blocked]);
+  if (list && list.dataset.signature !== signature) {
+    list.dataset.signature = signature;
+    list.replaceChildren(...grants.map(grant => {
+      const row = document.createElement('li');
+      const content = document.createElement('div');
+      const name = document.createElement('strong');name.textContent = grant.label || '未填写备注名';
+      const scope = document.createElement('small');scope.textContent = grant.resolved && grant.scope ? grant.scope.label : '原授权范围已不可识别';
+      const status = document.createElement('span');status.textContent = !grant.resolved ? '历史授权，可直接撤销' : grant.scope?.available === false ? '当前不在可授权范围，可撤销原授权' : '已授权';
+      content.append(name, scope, status);
+      const revoke = document.createElement('button');revoke.type = 'button';revoke.className = 'btn-ghost btn-danger compact-btn';revoke.textContent = '撤销';revoke.disabled = blocked;
+      revoke.setAttribute('aria-label', `撤销「${name.textContent}」在${scope.textContent}的授权`);
+      revoke.addEventListener('click', () => revokeAdministrator(grant));
+      row.append(content, revoke);return row;
+    }));
   }
-  for(const id of ['scope','actor','label','save','remove']){const control=document.getElementById(`notify-learning-admin-${id}`);if(control)control.disabled=state.busy || !state.writer.writable;}
+  setText(administratorElement('count'), loaded ? `· ${grants.length} 项授权` : '');
+  setHidden(administratorElement('empty'), Boolean(grants.length));
+  setText(administratorElement('empty'), loaded ? '尚未添加管理员。' : admin.busy ? '正在读取授权…' : '展开后读取当前授权，也可点击「重新读取授权」。');
+  const implicit = administratorElement('implicit');
+  setHidden(implicit, !loaded?.implicit_broadcaster);
+  setText(implicit, loaded?.implicit_broadcaster ? '直播间主播拥有本房间的管理权限，无需重复添加；列表中的撤销仅移除额外授权。' : '');
+  const scope = administratorElement('scope');
+  const scopes = (loaded?.scopes || []).filter(item => item.available !== false && /^[a-f0-9]{64}$/.test(item.binding));
+  if (scope) {
+    const selected = scope.value;
+    const choices = [['', '请选择 QQ 群或 B站直播间'], ...scopes.map(item => [administratorScopeValue(item), item.label])];
+    if (selected && !choices.some(([value]) => value === selected)) choices.push([selected, '原选择已失效，请重新选择']);
+    const nextSignature = JSON.stringify(choices);
+    if (scope.dataset.options !== nextSignature) {
+      scope.replaceChildren(...choices.map(([value, label]) => {
+        const option = document.createElement('option');option.value = value;option.textContent = label;
+        option.disabled = Boolean(value) && !scopes.some(item => administratorScopeValue(item) === value);return option;
+      }));
+      scope.dataset.options = nextSignature;scope.value = selected || '';
+    }
+  }
+  const selected = scopes.find(item => administratorScopeValue(item) === scope?.value);
+  const actor = administratorElement('actor');
+  setText(administratorElement('actor-title'), selected?.platform === 'qq' ? '群成员 member_openid' : selected?.platform === 'bilibili' ? 'B站账号 UID' : '平台账号标识');
+  if (actor) {actor.inputMode = selected?.platform === 'bilibili' ? 'numeric' : 'text';actor.placeholder = selected?.platform === 'qq' ? '填写本群消息中的 member_openid' : selected?.platform === 'bilibili' ? '填写数字 UID' : '先选择授权范围';}
+  const help = selected?.platform === 'qq' ? '使用这个群的消息事件 author.member_openid，不是 QQ 号、昵称或私聊 openid。标识只提交，不回填。'
+    : selected?.platform === 'bilibili' ? '填写 B站个人主页中的数字 UID，不是昵称或直播间号。此授权仅作用于所选直播间。'
+      : scope?.value ? '原先选择的授权范围已不可用，请明确选择新的群或直播间。填写内容已保留。' : '先选择授权范围；QQ 群与 B站直播间使用不同的账号标识。';
+  setText(administratorElement('help'), !state.writer.writable ? `${help} ${state.writer.text}` : help);
+  for (const id of ['scope', 'actor', 'label']) {const control=administratorElement(id);if(control)control.disabled=blocked;}
+  for (const id of ['save', 'remove']) {const control=administratorElement(id);if(control)control.disabled=blocked || !selected;}
+  const reload=administratorElement('reload');if(reload)reload.disabled=admin.busy;
+  setText(administratorElement('save'), admin.writing ? '正在保存…' : '添加管理员');
+  setText(administratorElement('message'), admin.message);
+  publishNotifyScope({id:'trusted-administrators',label:'可信管理员',target:'notify-learning-admin-panel',state:admin.pending?'pending':admin.writing?'saving':admin.conflict?'conflict':loaded?'clean':'unloaded',detail:admin.pending?'请重新读取授权列表并核对结果，不会重复提交。':admin.conflict?'授权或范围已变化，请重新读取后操作。':''});
+}
+
+async function readAdministrators({ afterWrite = false } = {}) {
+  const admin = state.administrators;
+  if (admin.busy) return;
+  admin.busy = true;paintAdministrators();
+  try{
+    const result = await getJson('/api/notify/llm/learning/administrators');
+    const view = result?.data;
+    if (!view || !Array.isArray(view.scopes) || !Array.isArray(view.grants) || view.revision !== null && !Number.isSafeInteger(view.revision)) throw new Error('授权列表返回不完整，请重新读取。');
+    if (admin.pending && (!Number.isSafeInteger(view.revision) || view.revision < admin.pending.revision)) throw new Error('读取版本尚未覆盖本次操作，请稍后重新读取。');
+    const pending = admin.pending;
+    admin.view = view;admin.conflict = false;admin.stale = false;admin.pending = null;
+    admin.message = afterWrite ? '授权已保存，列表已更新。' : pending ? '已重新读取当前授权，请核对本次操作结果后再操作。' : '已重新读取授权列表。';
+  }catch(error){admin.stale=true;admin.message=`${afterWrite?'授权已保存，':''}读取未完成：${errorMessage(error)}`;}
+  finally{admin.busy=false;paintAdministrators();}
+}
+
+async function changeAdministrator(method, body) {
+  const admin = state.administrators;
+  if (state.busy || admin.busy || admin.pending || admin.conflict || admin.stale || !Number.isSafeInteger(admin.view?.revision) || !writerAllows(administratorElement('message'))) return;
+  const revision = admin.view.revision;
+  admin.busy=true;admin.writing=true;admin.message='正在保存授权…';paintAdministrators();
+  let saved = false;
+  try{
+    const result=await fetchWithWebUiAuth('/api/notify/llm/learning/administrators',{
+      method,headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,expected_revision:revision}),replayAfterLogin:false,
+    },readJsonApiResponse);
+    const nextRevision=result?.data?.revision;
+    if(!Number.isSafeInteger(nextRevision))throw new Error('保存结果未返回版本，请重新读取授权并核对。');
+    acceptIndependentRevision(revision,nextRevision);
+    advanceOtherVersions({revision},{revision:nextRevision},'administrators');
+    admin.pending={revision:nextRevision};saved=true;
+    if(method==='PUT'){const actor=administratorElement('actor');if(actor)actor.value='';}
+  }catch(error){
+    if(error?.body?.data?.outcome==='committed'||!error.status||error.outcomeUncertain||error.status>=500)admin.pending={revision};
+    else if(error.status===409)admin.conflict=true;
+    admin.message=admin.pending?'授权操作结果待确认，请重新读取列表并核对；不会重复提交。':admin.conflict?'授权或范围已变化，填写内容已保留。请重新读取后操作。':errorMessage(error);
+  }finally{admin.busy=false;admin.writing=false;paintAdministrators();}
+  if(saved){
+    try{await reloadPanel();}catch{admin.message='授权已保存，共用设置读取未完成；原草稿已保留。';}
+    await readAdministrators({afterWrite:true});
+  }
 }
 
 async function saveAdministrator(remove) {
-  if(!writerAllows(elements().configError))return;
-  const get=id=>document.getElementById(`notify-learning-admin-${id}`);
-  const [platform,id]=String(get('scope')?.value || '').split(':');
-  const actor=String(get('actor')?.value || '').trim();
-  try{
-    await putJson('/api/notify/llm/learning/administrators',{expected_revision:state.view.revision,platform,
-      local_id:platform==='qq'?Number(id):null,room_id:platform==='bilibili'?Number(id):null,
-      actor,label:String(get('label')?.value || '').trim(),remove});
-    get('actor').value='';get('message').textContent='管理员设置已保存';await reloadPanel();
-  }catch(error){get('message').textContent=errorMessage(error);}
+  const admin=state.administrators;
+  if(state.busy||admin.busy||admin.pending||admin.conflict||admin.stale||!writerAllows(administratorElement('message')))return;
+  const selected=(admin.view?.scopes||[]).find(scope=>scope.available!==false&&/^[a-f0-9]{64}$/.test(scope.binding)&&administratorScopeValue(scope)===administratorElement('scope')?.value);
+  let actor=String(administratorElement('actor')?.value||'').trim();
+  const label=String(administratorElement('label')?.value||'').trim();
+  let problem='';
+  let problemField=selected?'actor':'scope';
+  if(!selected)problem='请选择当前有效的 QQ 群或 B站直播间。';
+  else if(selected.platform==='qq'&&!/^[A-Za-z0-9]{1,128}$/.test(actor))problem='请填写本群消息中的 member_openid（字母和数字），不是 QQ 号或昵称。';
+  else if(selected.platform==='bilibili'&&(!/^\d{1,20}$/.test(actor)||BigInt(actor)===0n||BigInt(actor)>18446744073709551615n))problem='请填写有效的 B站数字 UID。';
+  else if(!remove){
+    problemField='label';
+    if(!label)problem='请填写备注名，便于在授权列表中辨认这位管理员。';
+    else if(Array.from(label).length>64)problem='备注名最多 64 个字。';
+    else if(/[\u0000-\u001f\u007f-\u009f]/.test(label))problem='备注名不能包含换行或控制字符。';
+  }
+  if(problem){admin.message=problem;paintAdministrators();administratorElement(problemField)?.focus?.();return;}
+  if(selected.platform==='bilibili')actor=BigInt(actor).toString();
+  if(remove&&!globalThis.window?.confirm?.(`撤销填写账号在「${selected.label}」的额外管理授权？`))return;
+  await changeAdministrator('PUT',{platform:selected.platform,local_id:selected.local_id??null,room_id:selected.room_id??null,expected_binding:selected.binding,actor,label,remove});
+}
+
+async function revokeAdministrator(grant) {
+  const admin=state.administrators;
+  if(state.busy||admin.busy||admin.pending||admin.conflict||admin.stale||!writerAllows(administratorElement('message')))return;
+  if(!admin.view?.grants.some(current=>current.id===grant.id))return;
+  const scope=grant.resolved&&grant.scope?grant.scope.label:'原授权范围（当前无法识别）';
+  if(!globalThis.window?.confirm?.(`撤销「${grant.label||'未填写备注名'}」在${scope}的额外管理授权？`))return;
+  await changeAdministrator('DELETE',{id:grant.id});
 }
 
 function releaseWriterControls() {
@@ -2201,20 +2324,24 @@ async function editMemberName(localId,key,name,revision) {
   if(state.busy || !writerAllows(elements().memoryError))return false;
   const draftKey=`${localId}:${key}`;
   const draft=state.memberNameDrafts.get(draftKey);
-  if(draft?.pending)return false;
+  if(!draft || draft.pending || draft.saving)return false;
   hideError(elements().memoryError);
+  draft.saving=true;
+  screen.renderMemoryInto(document,elements(),state.view,!state.writer.writable);
   try{
     await postJsonApi('/api/notify/llm/members/name',{local_id:localId,key,name,expected_revision:revision},{replayAfterLogin:false});
-    state.memberNameDrafts.delete(draftKey);
-    screen.publishMemoryScopes(document,state.view);
-    await reloadPanel();
-    return true;
   }catch(error){
-    if(draft&&(error?.body?.data?.outcome==='committed'||!error.status))draft.pending=true;
+    if(error?.body?.data?.outcome==='committed'||!error.status)draft.pending=true;
     screen.publishMemoryScopes(document,state.view);
     showError(elements().memoryError,draft?.pending?'称呼保存结果待确认，请重新读取后核对，草稿已保留。':errorMessage(error));
     return false;
+  }finally{
+    draft.saving=false;
   }
+  draft.pending=true;
+  screen.renderMemoryInto(document,elements(),state.view,!state.writer.writable);
+  try{await reloadPanel();}catch{showError(elements().memoryError,'称呼已保存，重新读取未完成；请重新读取后核对。');}
+  return true;
 }
 
 // ---------- 表情包：交互 ----------
@@ -2569,6 +2696,10 @@ function wire() {
   for(const id of ['topics','search','batches','models','searches'])learningElement(id)?.addEventListener(id==='search'?'change':'input',markDirty);
   document.getElementById('notify-learning-admin-save')?.addEventListener('click',()=>saveAdministrator(false));
   document.getElementById('notify-learning-admin-remove')?.addEventListener('click',()=>saveAdministrator(true));
+  administratorElement('reload')?.addEventListener('click',()=>readAdministrators());
+  administratorElement('panel')?.addEventListener('toggle',()=>{if(administratorElement('panel')?.open&&!state.administrators.view)return readAdministrators();});
+  administratorElement('scope')?.addEventListener('change',()=>{state.administrators.message='';paintAdministrators();});
+  for(const id of ['actor','label'])administratorElement(id)?.addEventListener('input',()=>{if(!state.administrators.busy&&!state.administrators.pending){state.administrators.message='';setText(administratorElement('message'),'');}});
   const els = elements();
   if (!els.panel) return;
   for (const event of ['input', 'change']) els.providerList?.addEventListener(event, publishProvider);
@@ -2743,14 +2874,27 @@ function wire() {
   const filterMemory = () => {
     state.memoryFilters = {
       group: els.memoryFilterGroup?.value || '',
-      kind: els.memoryFilterKind?.value || 'all',
+      kind: els.memoryFilterKind?.value || 'content',
       query: els.memorySearch?.value || '',
     };
+    state.memoryPage = 0;
     screen.renderMemoryInto(document, elements(), state.view, state.busy || !state.view?.ready);
   };
   els.memoryFilterGroup?.addEventListener('change', filterMemory);
   els.memoryFilterKind?.addEventListener('change', filterMemory);
   els.memorySearch?.addEventListener('input', filterMemory);
+  els.memoryShowAll?.addEventListener('click', () => {
+    state.memoryFilters.kind = 'all';
+    state.memoryPage = 0;
+    screen.renderMemoryInto(document, elements(), state.view, state.busy || !state.view?.ready);
+  });
+  for (const [control, delta] of [[els.memoryPagePrev, -1], [els.memoryPageNext, 1]]) {
+    control?.addEventListener('click', () => {
+      if (control.disabled) return;
+      state.memoryPage += delta;
+      screen.renderMemoryInto(document, elements(), state.view, state.busy || !state.view?.ready);
+    });
+  }
   els.memoryClear?.addEventListener('click', () => deleteMemory(state.memoryFilters?.group ? Number(state.memoryFilters.group) : null));
   els.stickerFile?.addEventListener('change', () => {
     const file = els.stickerFile.files?.[0];

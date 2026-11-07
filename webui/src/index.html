@@ -2560,15 +2560,23 @@
                 </section>
                 <section class="notify-bili-card notify-bili-policy" aria-labelledby="notify-bili-chat-title">
                   <h3 id="notify-bili-chat-title" class="subsection-title"><span>本直播间聊天</span><span class="notify-save-mode" data-mode="single">单独保存</span></h3>
+                  <div class="notify-bili-policy-group">
                   <label for="notify-bili-mode">参与模式</label><select id="notify-bili-mode" disabled><option value="off">关闭</option><option value="learn">只学习</option><option value="participate">参与并学习</option></select>
                   <p class="settings-help-text">由当前 QQ 助手节点运行。专用账号不可用时暂停聊天，主账号继续发送通知和指令回复。</p>
+                  </div>
+                  <div class="notify-bili-policy-group">
                   <label class="toggle-label"><span class="toggle-switch"><input id="notify-bili-live-view" type="checkbox" aria-describedby="notify-bili-view-help notify-bili-view-status" disabled><span class="toggle-slider"></span></span><span>观看直播画面</span></label>
                   <p id="notify-bili-view-help" class="settings-help-text">低频保留少量近期转播画面，在相关弹幕需要时帮助理解。需要转播缓存及可用的看图模型；保留画面本身不调用模型。</p>
                   <p id="notify-bili-view-status" class="settings-help-text" role="status">直播画面状态待读取</p>
+                  </div>
+                  <div class="notify-bili-policy-group">
                   <div class="notify-bili-talk"><label for="notify-bili-talk">插话意愿</label><input id="notify-bili-talk" type="range" min="0" max="100" step="1" value="50" aria-describedby="notify-bili-talk-help notify-bili-policy-error" disabled><input id="notify-bili-talk-value" type="number" min="0" max="100" step="1" value="50" inputmode="numeric" aria-label="插话意愿数值" aria-describedby="notify-bili-talk-help notify-bili-policy-error" disabled></div>
                   <p id="notify-bili-talk-help" class="settings-help-text">0 不主动插话，100 更积极；点名与引用仍单独判断。</p>
+                  </div>
+                  <div class="notify-bili-policy-group">
                   <div class="notify-bili-memory-switches"><label><input id="notify-bili-episodic" type="checkbox" checked disabled> 记住直播间里的事</label><label><input id="notify-bili-members" type="checkbox" checked disabled> 记住观众备注</label></div>
                   <div class="control-group"><label for="notify-bili-memory-link">关联群记忆</label><select id="notify-bili-memory-link" aria-describedby="notify-bili-memory-link-status" disabled><option value="">本直播间（独立）</option></select><p class="settings-help-text">共享所选群的社区事件与成员备注；QQ 与 Bili 成员身份分别保存。</p><p id="notify-bili-memory-link-status" class="settings-help-text" role="status"></p></div>
+                  </div>
                   <details><summary>模型调用上限</summary><div class="notify-bili-limits">
                     <label><span><input id="notify-bili-task-limit-enabled" type="checkbox" disabled> 限制每小时回复任务</span><input id="notify-bili-task-limit" type="number" min="1" max="1200" value="60" inputmode="numeric" aria-label="每小时回复任务上限" aria-describedby="notify-bili-policy-error" disabled></label>
                     <label><span><input id="notify-bili-judge-limit-enabled" type="checkbox" checked disabled> 限制每小时接话判断</span><input id="notify-bili-judge-limit" type="number" min="1" max="1200" value="60" inputmode="numeric" aria-label="每小时接话判断上限" aria-describedby="notify-bili-policy-error" disabled></label>
@@ -2584,7 +2592,19 @@
               </div>
               <div class="notify-bili-secondary">
                 <details id="notify-bili-memory-panel"><summary>本直播间的长期记忆</summary><div class="stack">
-                  <p id="notify-bili-memory-summary" class="settings-help-text">展开后读取</p><label for="notify-bili-memory-query">查找名字、旧称呼或记忆内容</label><input id="notify-bili-memory-query" type="search" autocomplete="off"><ul id="notify-bili-memory-list" class="notify-bili-memory"></ul>
+                  <p id="notify-bili-memory-summary" class="settings-help-text" role="status">展开后读取</p>
+                  <div class="notify-bili-memory-toolbar">
+                    <label for="notify-bili-memory-kind">查看<select id="notify-bili-memory-kind"><option value="notes">有备注</option><option value="names">仅称呼</option><option value="events">事件</option><option value="all">全部记录</option></select></label>
+                    <div class="notify-bili-memory-search"><label for="notify-bili-memory-query">查找名字、旧称呼或记忆内容</label><input id="notify-bili-memory-query" type="search" autocomplete="off"></div>
+                  </div>
+                  <p id="notify-bili-memory-hint" class="settings-help-text" role="status" hidden></p>
+                  <p id="notify-bili-memory-empty" class="settings-help-text" hidden></p>
+                  <button id="notify-bili-memory-show-all" type="button" class="btn-secondary" hidden>查看全部称呼记录</button>
+                  <div class="notify-bili-memory-browser">
+                    <ul id="notify-bili-memory-list" class="notify-bili-memory" aria-label="当前页记忆记录"></ul>
+                    <section id="notify-bili-memory-detail" class="notify-bili-memory-detail" tabindex="-1" aria-label="选中记录详情" hidden></section>
+                  </div>
+                  <div class="notify-bili-memory-pagination"><button id="notify-bili-memory-prev" type="button" class="btn-ghost" disabled>上一页</button><span id="notify-bili-memory-page" class="settings-help-text" role="status"></span><button id="notify-bili-memory-next" type="button" class="btn-ghost" disabled>下一页</button></div>
                   <p id="notify-bili-memory-access" class="settings-help-text"></p>
                   <div class="notify-bili-actions"><button id="notify-bili-memory-refresh" type="button" class="btn-secondary" data-bili-action>刷新记忆</button><button id="notify-bili-memory-clear-origin" type="button" class="btn-ghost btn-danger" data-bili-action hidden>清除本直播间的贡献</button><button id="notify-bili-memory-clear" type="button" class="btn-ghost btn-danger" data-bili-action>清空本直播间记忆</button></div>
                 </div></details>
@@ -3251,7 +3271,34 @@
               <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" role="tabpanel" aria-labelledby="notify-llm-tab-persona" tabindex="0" data-notify-pages="resources/persona resources/stickers" hidden>
                 <div class="notify-page-fragment" data-notify-pages="resources/persona">
                 <details class="notify-section" id="notify-character-panel"><summary>自我身份与角色素材</summary><p id="notify-character-access" class="settings-help-text"></p><button id="notify-character-refresh" type="button" class="btn-secondary compact-btn">重新读取角色资料</button><div class="notify-learning-settings"><label>关联类型<select id="notify-character-type"><option value="persona">人格身份</option><option value="asset">图库素材</option></select></label><div id="notify-character-persona-fields"><label>人格<select id="notify-character-persona"></select></label><label>当前角色<select id="notify-character-character"></select></label></div><div id="notify-character-asset-fields" hidden><label>图库素材<select id="notify-character-asset"></select></label><label>图中人物（每行：角色 ID | 位置 | 动作角色）<textarea id="notify-character-depicted" rows="3" placeholder="vspo.noah | 左侧 | 动作施事"></textarea></label><label>外观版本<input id="notify-character-variant" type="text" maxlength="120"></label><label>来源说明<input id="notify-character-source" type="text" maxlength="512"></label><label class="notify-llm-check-row"><input id="notify-character-reference" type="checkbox">作为审核参考素材</label></div><label class="notify-llm-check-row"><input id="notify-character-enabled" type="checkbox" checked>启用此关联</label></div><button id="notify-character-save" type="button" class="btn-primary">保存角色关联</button><p id="notify-character-message" class="settings-help-text" role="status"></p><details><summary>可用角色与来源</summary><pre id="notify-character-catalog" class="notify-learning-current"></pre></details></details>
-                <section class="notify-section"><h3 class="subsection-title">学习风格与管理约束</h3><p class="settings-help-text">基础身份由人格卡决定，学习的表达习惯与管理员约束可以单独查看、修订和撤销。</p><button type="button" class="btn-secondary compact-btn" data-learning-review>查看风格与约束的变更</button><details><summary>可信管理员</summary><ul id="notify-learning-admin-list"></ul><p class="settings-help-text">QQ 使用对应群的 member_openid，Bili 使用 UID；昵称、私聊绑定和群身份不互相代替。标识只提交，不回填。</p><div class="notify-learning-settings"><label>作用对象<select id="notify-learning-admin-scope"></select></label><label>真实平台标识<input id="notify-learning-admin-actor" type="text" autocomplete="off" maxlength="128"></label><label>显示备注<input id="notify-learning-admin-label" type="text" maxlength="64"></label></div><div class="notify-llm-actions"><button id="notify-learning-admin-save" type="button" class="btn-secondary">授权此账号</button><button id="notify-learning-admin-remove" type="button" class="btn-ghost">撤销此账号授权</button></div><p id="notify-learning-admin-message" class="settings-help-text" role="status"></p></details></section>
+                <section class="notify-section">
+                  <h3 class="subsection-title">学习风格与管理约束</h3>
+                  <p class="settings-help-text">基础身份由人格卡决定，学习的表达习惯与管理员约束可以单独查看、修订和撤销。</p>
+                  <button type="button" class="btn-secondary compact-btn" data-learning-review>查看风格与约束的变更</button>
+                  <details id="notify-learning-admin-panel">
+                    <summary>可信管理员 <span id="notify-learning-admin-count"></span></summary>
+                    <p class="notify-admin-help">管理员可在指定群或直播间调整助手的学习风格与约束。授权只对所选范围有效。</p>
+                    <ul id="notify-learning-admin-list" class="notify-admin-grant-list" aria-label="已授权管理员"></ul>
+                    <p id="notify-learning-admin-empty" class="notify-admin-empty">尚未添加管理员。</p>
+                    <p id="notify-learning-admin-implicit" class="notify-admin-help" hidden></p>
+                    <div class="notify-admin-toolbar">
+                      <label>授权范围<select id="notify-learning-admin-scope" aria-describedby="notify-learning-admin-help"></select></label>
+                      <label><span id="notify-learning-admin-actor-title">平台账号标识</span><input id="notify-learning-admin-actor" type="text" autocomplete="off" maxlength="128" aria-describedby="notify-learning-admin-help"></label>
+                      <label>备注名（添加时必填）<input id="notify-learning-admin-label" type="text" maxlength="64" placeholder="例如：值班管理员"></label>
+                    </div>
+                    <p id="notify-learning-admin-help" class="notify-admin-help"></p>
+                    <div class="notify-llm-actions">
+                      <button id="notify-learning-admin-save" type="button" class="btn-secondary">添加管理员</button>
+                      <button id="notify-learning-admin-reload" type="button" class="btn-ghost">重新读取授权</button>
+                    </div>
+                    <details>
+                      <summary>按平台标识撤销</summary>
+                      <p class="notify-admin-help">填写上方授权范围和账号标识，可撤销对应授权；通常直接使用列表中的「撤销」即可。</p>
+                      <button id="notify-learning-admin-remove" type="button" class="btn-ghost btn-danger compact-btn">撤销填写的账号</button>
+                    </details>
+                    <p id="notify-learning-admin-message" class="settings-help-text" role="status"></p>
+                  </details>
+                </section>
                 </div>
                 <section class="notify-section" id="notify-llm-persona" aria-labelledby="notify-llm-persona-title" data-notify-pages="resources/persona">
                   <h3 class="subsection-title" id="notify-llm-persona-title">
@@ -3584,9 +3631,11 @@
                     <div class="control-group">
                       <label for="notify-llm-memory-filter-kind">类型</label>
                       <select id="notify-llm-memory-filter-kind">
-                        <option value="all">全部</option>
+                        <option value="content">有内容的记忆</option>
                         <option value="episode">群里的事</option>
                         <option value="member">群友备注</option>
+                        <option value="names">仅有称呼</option>
+                        <option value="all">全部记录</option>
                       </select>
                     </div>
                     <div class="control-group notify-llm-memory-search-field">
@@ -3594,8 +3643,14 @@
                       <input type="search" id="notify-llm-memory-search" placeholder="内容、群名或群友昵称" autocomplete="off">
                     </div>
                   </div>
-                  <div class="notify-llm-memory-groups" id="notify-llm-memory-groups"></div>
+                  <p id="notify-llm-memory-summary" class="settings-help-text" role="status"></p>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-memory-empty">还没有长期记忆。</p>
+                  <button id="notify-llm-memory-show-all" type="button" class="btn-secondary compact-btn" hidden>查看全部称呼记录</button>
+                  <div class="notify-llm-memory-browser">
+                    <div class="notify-llm-memory-groups" id="notify-llm-memory-groups" role="group" aria-label="记忆列表"></div>
+                    <div id="notify-llm-memory-detail" class="notify-llm-memory-detail" role="region" aria-label="所选记忆详情" tabindex="-1"></div>
+                  </div>
+                  <div class="notify-llm-memory-pagination"><button id="notify-llm-memory-page-prev" type="button" class="btn-ghost compact-btn">上一页</button><span id="notify-llm-memory-page-label" role="status"></span><button id="notify-llm-memory-page-next" type="button" class="btn-ghost compact-btn">下一页</button></div>
                   <div class="notify-llm-actions">
                     <button type="button" class="btn-ghost compact-btn btn-danger" id="notify-llm-memory-clear">清空全部</button>
                     <span class="notify-save-mode" data-mode="instant" title="删除记忆会立即提交">删除即时生效</span>

@@ -284,7 +284,9 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         )
         .route(
             "/notify/llm/learning/administrators",
-            put(api::notify_learning::administrators),
+            get(api::notify_learning::list_administrators)
+                .put(api::notify_learning::administrators)
+                .delete(api::notify_learning::remove_administrator),
         )
         .route(
             "/notify/llm/learning/characters",

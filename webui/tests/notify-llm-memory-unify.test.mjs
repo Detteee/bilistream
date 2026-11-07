@@ -6,7 +6,7 @@ if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const {
   IDS, LLM_MEMORY_DEFAULTS, llmView, memoryRows, memoryDeletePath, memoryClearPath,
   memoryKnobsPatch, memoryStatusLine, normalizeMemoryKnobs,
-  memoryDeletePrecondition,
+  memoryDeletePrecondition, memoryPage, memoryRowKey,
 } = await import('../src/js/notify-llm-view.js');
 const { bindCards, createCardsState, renderMemoryKnobsInto } = await import('../src/js/notify-llm-cards.js');
 
@@ -26,6 +26,7 @@ const facts = [
   { id: '2222222222222222', local_id: 2, group: '夜聊', text: '下周见', at: 10 },
 ];
 const members = [{ key: 'opaque-key', local_id: 1, group: '茶馆', label: '阿茶', facts: '喜欢喝茶', at: 20 }];
+const memoryEditor = els => els.memoryDetail.children[0].children[0].children[3];
 
 test('old writer keys are ignored and real context values survive a partial patch', () => {
   const raw = { room_lines: 22, room_chars: 3000, short_turns: 8, window_summary: { enabled: true }, extract: { enabled: true } };
@@ -68,12 +69,13 @@ test('filtered rendering keeps the shared list and delegates the correct row kin
   const els = elements();
   cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members, participation: { groups: [{ local_id: 1, label: '茶馆', memory: { outcome: 'ok', episodes: 1, members: 1 } }] } });
   assert.equal(els.memoryGroups.children.length, 1);
-  assert.match(els.memoryGroups.textContent, /群友备注茶馆 · 阿茶删除改称呼保存称呼喜欢喝茶/);
+  assert.match(els.memoryDetail.textContent, /群友备注茶馆 · 阿茶删除改称呼保存称呼喜欢喝茶/);
   assert.ok(!els.memoryGroups.textContent.includes('opaque-key'));
   assert.equal(els.memoryClear.textContent, '清空这个群');
-  assert.equal(els.memoryCount.textContent, '1 / 3 条');
+  assert.equal(els.memoryCount.textContent, '2 条内容');
+  assert.equal(els.memoryPageLabel.textContent, '1 条匹配 · 第 1 / 1 页');
   assert.match(els.memoryStatus.textContent, /已整理 1 条群里的事 · 1 份群友备注/);
-  els.memoryGroups.children[0].children[0].children[2].listeners.get('click')();
+  els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
   assert.deepEqual(deleted, [[1, 'opaque-key', '阿茶']]);
   state.memoryFilters.query = '不存在';
   cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members });
@@ -100,16 +102,16 @@ test('member name drafts keep their own CAS through filtering and later platform
   const els=elements();
   const current={memory:[],memberProfiles:[{...members[0],names:{revision:4,preferred:{value:'已保存称呼'}}}]};
   cards.renderMemoryInto(doc,els,current);
-  const editor=els.memoryGroups.children[0].children[0].children[3];
+  const editor=memoryEditor(els);
   const input=editor.children[1];input.value='未保存称呼';input.listeners.get('input')();
   cards.renderMemoryInto(doc,els,current);
-  const retained=els.memoryGroups.children[0].children[0].children[3];
+  const retained=memoryEditor(els);
   assert.equal(retained.children[1].value,'未保存称呼');
   await retained.children[2].listeners.get('click')();
   assert.deepEqual(submitted,[[1,'opaque-key','未保存称呼',4]]);
   current.memberProfiles[0].names={revision:5,preferred:{value:'后续人工改名'}};
   cards.renderMemoryInto(doc,els,current);
-  const conflicted=els.memoryGroups.children[0].children[0].children[3];
+  const conflicted=memoryEditor(els);
   assert.equal(conflicted.children[1].value,'未保存称呼');
   assert.equal(conflicted.children[2].disabled,true);
   assert.match(conflicted.textContent,/后续人工改名/);
@@ -129,6 +131,7 @@ test('member pending scopes retain distinct identities through filtering without
   assert.equal(memoryDoc.getElementById(input.id),input);assert.equal(memoryDoc.activeElement,input);
   assert.equal(scope('qq-name-1%3Aopaque-key').state,'dirty');
   assert.equal(scope('qq-name-1%3Aopaque-key').target,input.id);
+  els.memoryGroups.children[1].listeners.get('click')();
   const second=memoryDoc.getElementById('notify-llm-member-name-2%3Aopaque-key');
   second.value='private second draft';second.listeners.get('input')();
   assert.equal(scope('qq-name-2%3Aopaque-key').state,'dirty');
@@ -153,7 +156,7 @@ test('member pending scopes retain distinct identities through filtering without
   assert.equal(scope('qq-name-2%3Aopaque-key').state,'dirty');
   const originalConfirm=globalThis.confirm;globalThis.confirm=()=>true;
   try{
-    const editor=els.memoryGroups.children[1].children[0].children[3];
+    const editor=memoryEditor(els);
     editor.children.find(child=>child.textContent==='载入已保存称呼').listeners.get('click')();
     assert.equal(scope('qq-name-2%3Aopaque-key').state,'clean');
   }finally{if(originalConfirm===undefined)delete globalThis.confirm;else globalThis.confirm=originalConfirm;}
@@ -187,5 +190,82 @@ test('learned memory rows preserve typed deletion id and captured revision throu
   assert.equal(new URL(memoryDeletePrecondition(memoryClearPath(null),view.memoryStamp),'http://localhost').searchParams.get('expected_knowledge_receipt'),'c'.repeat(64));
   const cards=bindCards(createCardsState(),{});const els=elements();
   cards.renderMemoryInto(doc,els,{memory:[],memberProfiles:[selected]});
-  assert.ok(!els.memoryGroups.textContent.includes('改称呼'));
+  assert.ok(!els.memoryDetail.textContent.includes('改称呼'));
+});
+
+test('nickname-only identities stay out of the default content list and remain discoverable', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();
+  const profiles=Array.from({length:6},(_,index)=>({...members[0],key:`member-${index}`,label:`示例成员 ${index+1}`,facts:''}));
+  const current={memory:[],memberProfiles:profiles};
+  cards.renderMemoryInto(doc,els,current);
+  assert.equal(els.memoryGroups.children.length,0);
+  assert.equal(els.memorySummary.textContent,'称呼记录 6 份 · 含备注 0 份 · 事件 0 条');
+  assert.equal(els.memoryCount.textContent,'0 条内容');
+  assert.equal(els.memoryShowAll.hidden,false);
+  assert.match(els.memoryEmpty.textContent,/已有称呼记录/);
+  assert.ok(!els.memoryGroups.textContent.includes('暂无备注'));
+  state.memoryFilters.kind='names';
+  cards.renderMemoryInto(doc,els,current);
+  assert.equal(els.memoryGroups.children.length,6);
+  assert.equal(els.memoryDetail.children.length,1);
+  assert.match(els.memoryDetail.textContent,/这里只记录了称呼/);
+  assert.equal(memoryRows([],profiles,{kind:'member'}).length,0);
+});
+
+test('200-member browsing is bounded, searchable and preserves the original selected name draft across pages', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();
+  const profiles=Array.from({length:200},(_,index)=>({...members[0],key:`member-${index}`,label:`示例成员 ${index+1}`,at:200-index,names:{revision:7}}));
+  const current={memory:[],memberProfiles:profiles};
+  cards.renderMemoryInto(doc,els,current);
+  assert.equal(els.memoryGroups.children.length,25);
+  assert.equal(els.memoryDetail.children.length,1);
+  assert.equal(els.memoryPageLabel.textContent,'200 条匹配 · 第 1 / 8 页');
+  const input=memoryEditor(els).children[1];input.value='保留的称呼草稿';input.listeners.get('input')();
+  state.memoryPage=7;cards.renderMemoryInto(doc,els,current);
+  assert.equal(els.memoryGroups.children.length,25);
+  assert.match(els.memoryGroups.textContent,/示例成员 200/);
+  assert.match(els.memoryDetail.textContent,/选择一条记录/);
+  state.memoryPage=0;cards.renderMemoryInto(doc,els,current);
+  assert.equal(memoryEditor(els).children[1].value,'保留的称呼草稿');
+  assert.equal(state.memberNameDrafts.get('1:member-0').revision,7);
+  const page=memoryPage([],profiles,{query:'示例成员 200'},99);
+  assert.equal(page.page,0);assert.equal(page.pages,1);assert.equal(page.rows[0].key,'member-199');
+});
+
+test('same-key source rows stay separate and deletion uses only the selected audience', () => {
+  const first={...members[0],facts:'QQ 来源备注',memory_revision:8,memory_generation:2,name_editable:false,
+    origin:{kind:'qq_group',local_id:1,binding:'first'},selection:{legacy:false,audience:{kind:'member',key:'opaque-key',origin:{kind:'qq_group',local_id:1,binding:'first'}}}};
+  const second={...first,facts:'Bili 来源备注',origin:{kind:'bili_room',room_id:10,binding:'second'},selection:{legacy:false,audience:{kind:'member',key:'opaque-key',origin:{kind:'bili_room',room_id:10,binding:'second'}}}};
+  const state=createCardsState();const deleted=[];const cards=bindCards(state,{deleteMember:(...args)=>deleted.push(args)});const els=elements();
+  const rows=memoryRows([],[first,second]);assert.notEqual(memoryRowKey(rows[0]),memoryRowKey(rows[1]));
+  cards.renderMemoryInto(doc,els,{memory:[],memberProfiles:[first,second]});
+  assert.equal(els.memoryGroups.children.length,2);
+  els.memoryGroups.children[1].listeners.get('click')();
+  assert.match(els.memoryDetail.textContent,/Bili 来源备注/);
+  els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
+  assert.deepEqual(deleted[0][3].selection,second.selection);
+  assert.equal(els.memorySummary.textContent,'称呼记录 0 份 · 含备注 2 份 · 事件 0 条');
+});
+
+test('a saving name locks only its own editor and cannot be changed by a stale input event', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();
+  const current={memory:[],memberProfiles:[{...members[0],names:{revision:4}}]};
+  cards.renderMemoryInto(doc,els,current);
+  const draft=state.memberNameDrafts.get('1:opaque-key');draft.name='正在保存的称呼';draft.dirty=true;draft.saving=true;
+  cards.renderMemoryInto(doc,els,current);
+  const editor=memoryEditor(els);assert.equal(editor.children[1].readOnly,true);assert.equal(editor.children[2].disabled,true);
+  editor.children[1].value='迟到的输入';editor.children[1].listeners.get('input')();
+  assert.equal(draft.name,'正在保存的称呼');
+  assert.equal(els.memorySearch.disabled,false);
+});
+
+test('a disappearing QQ group never silently widens the memory clear scope', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();
+  state.memoryFilters={group:'2',kind:'content',query:''};
+  cards.renderMemoryInto(doc,els,{memory:facts,memberProfiles:members});
+  assert.equal(els.memoryClear.textContent,'清空这个群');assert.equal(els.memoryClear.disabled,false);
+  cards.renderMemoryInto(doc,els,{memory:facts.filter(row=>row.local_id===1),memberProfiles:members});
+  assert.equal(state.memoryFilters.group,'2');assert.equal(els.memoryFilterGroup.value,'2');
+  assert.equal(els.memoryClear.textContent,'清空这个群');assert.equal(els.memoryClear.disabled,true);
+  assert.equal(els.memoryGroups.children.length,0);
 });

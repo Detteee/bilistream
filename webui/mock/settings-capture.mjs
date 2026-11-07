@@ -10,6 +10,7 @@ import { checkStickerInstall } from './sticker-install-checks.mjs';
 import { checkLearning } from './learning-checks.mjs';
 import { checkResourceDetails } from './resource-checks.mjs';
 import { checkNotifyScopes } from './notify-scope-checks.mjs';
+import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -99,6 +100,7 @@ try {
       await command('network.continueRequest', { request });
     } };
   if (process.env.MOCK_CHECKS === 'notify-scopes') await checkNotifyScopes(tools);
+  else if (process.env.MOCK_CHECKS === 'qq-admin') await checkQqMemoryAdministrators(tools);
   else if (process.env.MOCK_CHECKS === 'learning') await checkLearning(tools);
   else if (process.env.MOCK_CHECKS === 'resources') await checkResourceDetails(tools);
   else {
@@ -109,6 +111,7 @@ try {
     await checkLearning(tools);
     await checkNotifyScopes(tools);
     await checkResourceDetails(tools);
+    await checkQqMemoryAdministrators(tools);
   }
   await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, themes: ['dark', 'light'], widths: [375, 1440],
     injectedKnowledgeReadFailures }, null, 2));
