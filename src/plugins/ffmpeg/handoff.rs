@@ -218,19 +218,27 @@ pub(crate) async fn prepare(session: FfmpegSession, deadline_ns: u64) -> io::Res
         .interruptible(async {
             let mut registry = FFMPEG_SUPERVISOR.lock().await;
             let process = matching_process(&mut registry, session).ok_or_else(invalid)?;
-            if process.restart_guardian.is_some()
-                || process.tasks.0.is_empty()
-                || !FFMPEG_PUSH_ACTIVE.load(Ordering::Relaxed)
-                || MANUAL_STOP.load(Ordering::Relaxed)
-                || MANUAL_RESTART.load(Ordering::Relaxed)
+            let refusal = if process.restart_guardian.is_some() {
+                Some("原推流仍在交接，暂不能再次保流重启")
+            } else if process.tasks.0.is_empty() {
+                Some("推流监测任务尚未就绪，暂不能保流重启")
+            } else if MANUAL_STOP.load(Ordering::Relaxed) {
+                Some("存在尚未处理的停止推流请求，暂不能保流重启")
+            } else if MANUAL_RESTART.load(Ordering::Relaxed) {
+                Some("存在尚未处理的重启推流请求，暂不能保流重启")
+            } else if !FFMPEG_PUSH_ACTIVE.load(Ordering::Relaxed)
                 || LAST_PUSH_PROGRESS_TIME.load(Ordering::Relaxed) == 0
-                || get_ffmpeg_speed().is_none_or(|speed| speed <= 0.0)
-                || check_ffmpeg_stuck(STARTUP_NO_STATS_TIMEOUT_SECS).is_some()
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "推流尚未稳定，暂不能保流重启",
-                ));
+                Some("尚未观察到实际推流输出，暂不能保流重启")
+            } else if get_ffmpeg_speed().is_none_or(|speed| speed <= 0.0) {
+                Some("当前推流速度不可用或未前进，暂不能保流重启")
+            } else if check_ffmpeg_stuck(STARTUP_NO_STATS_TIMEOUT_SECS).is_some() {
+                Some("推流进度检查未通过，暂不能保流重启")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
             }
             let warnings = process.log.identity.warnings.prepare_handoff()?;
             let mut children = Vec::new();

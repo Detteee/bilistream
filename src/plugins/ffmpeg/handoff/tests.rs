@@ -15,6 +15,7 @@ const FIXTURE: &str = "plugins::ffmpeg::handoff::tests::media_exec_fixture";
 const DIRECTORY: &str = "BILISTREAM_MEDIA_FIXTURE_DIR";
 const CAPSULE: &str = "BILISTREAM_MEDIA_FIXTURE_FD";
 const SWITCH_OUTPUT: &str = "BILISTREAM_MEDIA_FIXTURE_SWITCH_OUTPUT";
+const LAUNCH_INTENT: &str = "BILISTREAM_MEDIA_FIXTURE_LAUNCH_INTENT";
 
 #[derive(Serialize, Deserialize)]
 struct FixtureReport {
@@ -79,6 +80,70 @@ pub(crate) async fn start_local_media(
         identity: FfmpegStreamIdentity::new("local", "YT", "restart fixture", "restart-fixture")
             .with_history(FfmpegRunHistory::default()),
     };
+    if std::env::var_os(LAUNCH_INTENT).is_some() {
+        let store = crate::storage::global().unwrap();
+        let mut config = crate::test_support::config("local", 0);
+        config.cluster.enabled = false;
+        config.history.enabled = false;
+        store
+            .write("config.json", serde_json::to_value(config).unwrap())
+            .unwrap();
+        crate::cluster::membership::Membership::new(store.clone())
+            .initialize()
+            .unwrap();
+        let directory = PathBuf::from(std::env::var(DIRECTORY).unwrap());
+        std::fs::write(
+            directory.join("launch-store-root"),
+            store
+                .data_dir()
+                .parent()
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        stop_ffmpeg().await;
+        set_manual_restart();
+        let normal_request = || FfmpegRequest {
+            rtmp_url: request.rtmp_url_key.clone(),
+            rtmp_key: String::new(),
+            source: request.source.clone(),
+            proxy: request.proxy.clone(),
+            log_level: request.log_level.clone(),
+            crop: request.crop,
+            cache: FfmpegCacheOptions {
+                enabled: cached,
+                latency_secs: 1,
+            },
+            identity: request.identity.clone(),
+            room_id: request.room_id,
+        };
+        let registry = FFMPEG_SUPERVISOR.lock().await;
+        let waiting = ffmpeg(normal_request());
+        tokio::pin!(waiting);
+        std::future::poll_fn(|context| {
+            assert!(waiting.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        set_manual_restart();
+        drop(registry);
+        assert!(
+            waiting.await.is_none(),
+            "a newer intent must cancel waiting launch"
+        );
+        assert!(current_ffmpeg_session().await.is_none());
+        assert!(was_manual_stop());
+        assert!(was_manual_restart());
+        let generation = stop_restart_generation();
+        let session = ffmpeg(normal_request())
+            .await
+            .expect("normal admitted media launch");
+        assert!(!was_manual_stop());
+        assert!(!was_manual_restart());
+        assert_eq!(stop_restart_generation(), generation);
+        return session;
+    }
     let mut registry = FFMPEG_SUPERVISOR.lock().await;
     if cached {
         spawn_cached_ffmpeg(&mut registry, request, 1).await;
@@ -555,6 +620,7 @@ fn real_media_survives_exec_in_all_input_and_cache_modes() {
                 .env("BILISTREAM_MEDIA_FIXTURE_MODE", mode)
                 .env("BILISTREAM_MEDIA_FIXTURE_OUTPUT", output)
                 .env("BILISTREAM_MEDIA_FIXTURE_PLAYLIST", &media.playlist)
+                .env(LAUNCH_INTENT, "true")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
@@ -582,6 +648,8 @@ fn real_media_survives_exec_in_all_input_and_cache_modes() {
         assert_eq!(before.capture, after.capture);
         assert_eq!(after.capture.room_id, 1);
         assert!(root.join("stopped").exists());
+        let store_root = std::fs::read_to_string(root.join("launch-store-root")).unwrap();
+        std::fs::remove_dir_all(store_root).unwrap();
         for pid in &after.children {
             assert!(
                 linux::process_identity(*pid).is_err(),

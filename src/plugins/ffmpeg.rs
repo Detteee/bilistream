@@ -529,6 +529,20 @@ impl ProcessSupervisor {
         self.process.lock().await
     }
 
+    fn admit_launch(
+        &self,
+        supervisor: &MutexGuard<'_, Option<FfmpegProcess>>,
+        generation: u64,
+    ) -> bool {
+        let fencing = self.fencing.borrow();
+        if *fencing || supervisor.is_some() || stop_restart_generation() != generation {
+            return false;
+        }
+        MANUAL_STOP.store(false, Ordering::SeqCst);
+        MANUAL_RESTART.store(false, Ordering::SeqCst);
+        true
+    }
+
     async fn interruptible<T>(&self, work: impl Future<Output = T>) -> Option<T> {
         let mut fence = self.fencing.subscribe();
         if *fence.borrow_and_update() {
@@ -3023,6 +3037,7 @@ async fn spawn_cached_ffmpeg(
 
 /// Spawns and supervises an ffmpeg process with output monitoring
 pub async fn ffmpeg(request: FfmpegRequest) -> Option<FfmpegSession> {
+    let generation = stop_restart_generation();
     FFMPEG_SUPERVISOR
         .interruptible(async {
             // Serialize the running check, process spawn, and registration with stops.
@@ -3060,6 +3075,9 @@ pub async fn ffmpeg(request: FfmpegRequest) -> Option<FfmpegSession> {
                 return None;
             }
             if identity.warnings.snapshot().holds(&identity.source) {
+                return None;
+            }
+            if !FFMPEG_SUPERVISOR.admit_launch(&supervisor, generation) {
                 return None;
             }
             let latency_secs = cache.latency_secs();

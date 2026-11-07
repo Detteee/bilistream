@@ -945,13 +945,14 @@ fn reader_stats_preserve_meters_and_only_observed_push_reports_publishing() {
 
 #[test]
 fn restart_request_bumps_generation_and_clearing_does_not_rewind_it() {
-    let before = stop_restart_generation();
-    set_manual_restart();
-    let after = stop_restart_generation();
-    assert!(after > before);
-    clear_manual_restart();
-    // Clearing the flag leaves the generation where it was.
-    assert!(stop_restart_generation() >= after);
+    run_supervisor_test(async {
+        let before = stop_restart_generation();
+        set_manual_restart();
+        let after = stop_restart_generation();
+        assert!(after > before);
+        clear_manual_restart();
+        assert!(stop_restart_generation() >= after);
+    });
 }
 
 #[test]
@@ -977,6 +978,60 @@ fn restart_intent_waits_for_final_exec_guard_without_emitting_a_fence() {
         assert!(stop_restart_generation() > before);
         assert!(!fence_events.has_changed().unwrap());
         clear_manual_restart();
+    });
+}
+
+#[test]
+fn admitted_new_session_consumes_prior_intents_without_rewinding_generation() {
+    run_supervisor_test(async {
+        let supervisor = ProcessSupervisor::default();
+        assert!(supervisor.stop_matching(None, true, async {}).await);
+        set_manual_restart();
+        let generation = stop_restart_generation();
+        let registry = supervisor.lock().await;
+        assert!(was_manual_stop());
+        assert!(was_manual_restart());
+        assert!(supervisor.admit_launch(&registry, generation));
+        assert!(!was_manual_stop());
+        assert!(!was_manual_restart());
+        assert_eq!(stop_restart_generation(), generation);
+        set_manual_restart();
+        assert!(was_manual_restart());
+        assert!(stop_restart_generation() > generation);
+        clear_manual_restart();
+    });
+}
+
+#[test]
+fn launch_admission_keeps_newer_intents_and_refuses_occupied_or_fenced_registry() {
+    run_supervisor_test(async {
+        let supervisor = ProcessSupervisor::default();
+        clear_manual_stop();
+        clear_manual_restart();
+        let generation = stop_restart_generation();
+        set_manual_restart();
+        let mut registry = supervisor.lock().await;
+        assert!(!supervisor.admit_launch(&registry, generation));
+        assert!(was_manual_restart());
+        let current = stop_restart_generation();
+        *registry = Some(empty_process(FfmpegSession {
+            run: 72,
+            ordinal: 72,
+        }));
+        assert!(!supervisor.admit_launch(&registry, current));
+        assert!(was_manual_restart());
+        registry.take();
+        supervisor.fencing.send_replace(true);
+        assert!(!supervisor.admit_launch(&registry, current));
+        assert!(was_manual_restart());
+        supervisor.fencing.send_replace(false);
+        clear_manual_restart();
+        drop(registry);
+        assert!(supervisor.stop_matching(None, true, async {}).await);
+        let registry = supervisor.lock().await;
+        assert!(!supervisor.admit_launch(&registry, current));
+        assert!(was_manual_stop());
+        clear_manual_stop();
     });
 }
 
