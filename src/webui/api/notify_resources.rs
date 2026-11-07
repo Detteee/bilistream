@@ -22,6 +22,10 @@ pub(crate) struct ResourcePermit(OwnedSemaphorePermit);
 pub(crate) struct ResourceReadPermit(ResourcePermit);
 
 impl ResourceReadPermit {
+    pub(crate) fn shared() -> Result<Self, ResourceBusy> {
+        ResourcePermit::admit(Arc::clone(&READS)).map(Self)
+    }
+
     pub(crate) async fn run<T: Send + 'static>(
         self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -64,6 +68,10 @@ impl IntoResponse for ResourceBusy {
 }
 
 impl ResourcePermit {
+    pub(crate) fn shared() -> Result<Self, ResourceBusy> {
+        Self::admit(Arc::clone(&OPERATIONS))
+    }
+
     pub(super) fn admit(slots: Arc<Semaphore>) -> Result<Self, ResourceBusy> {
         slots
             .try_acquire_owned()

@@ -31,7 +31,9 @@ const detail = (id='first',kind='knowledge') => {
   const current={id:`entry-${id}`,revision:1,value};
   return {change:{...change(id,kind),after:current,before:null},current,evidence:[],can_revert:true};
 };
-const ok = data => ({success:true,data});
+const binding={writer:'ny',namespace:'a'.repeat(64)};
+const metadata={version:1,writable:true,writer:'ny',binding};
+const ok = (data,shared_edit=metadata) => ({success:true,shared_edit,data:{...data,shared_edit}});
 
 test('learning initial error, confirmed empty and filtered no-match use different states',async()=>{
   let payload=null;
@@ -51,7 +53,7 @@ test('learning initial error, confirmed empty and filtered no-match use differen
 
 test('slow learning detail cannot return after filter, close, or a newer selection',async()=>{
   const pending=[];
-  const env=reviewHarness(path=>{if(path.endsWith('/learning'))return Promise.resolve(ok({changes:[change(),change('second','style')]}));const wait=later();pending.push({path,wait});return wait.promise;});
+  const env=reviewHarness(operation=>{if(operation==='learning_list')return Promise.resolve(ok({changes:[change(),change('second','style')]}));const wait=later();pending.push({operation,wait});return wait.promise;});
   await env.controller.refresh();
   const first=env.controller.open('first');
   env.controller.changeFilter('kind','style');
@@ -68,7 +70,7 @@ test('slow learning detail cannot return after filter, close, or a newer selecti
 
 test('refresh detail is guarded by selection while stale retained content cannot mutate',async()=>{
   let slow=false;let failed=false;const wait=later();
-  const env=reviewHarness(async path=>{if(failed)throw new Error('offline');if(path.endsWith('/learning'))return ok({changes:[change()]});return slow?wait.promise:ok(detail());});
+  const env=reviewHarness(async operation=>{if(failed)throw new Error('offline');if(operation==='learning_list')return ok({changes:[change()]});return slow?wait.promise:ok(detail());});
   await env.controller.refresh();await env.controller.open('first');
   const retained=env.controller.state.detail;
   failed=true;await env.controller.refresh();
@@ -81,7 +83,7 @@ test('refresh detail is guarded by selection while stale retained content cannot
 });
 
 test('unchanged learning refresh keeps detail identity, scroll, and dirty revision',async()=>{
-  const env=reviewHarness(async path=>ok(path.endsWith('/learning')?{changes:[change()]}:detail()));
+  const env=reviewHarness(async operation=>ok(operation==='learning_list'?{changes:[change()]}:detail()));
   await env.controller.refresh();await env.controller.open('first');
   const host=env.get('detail');const heading=host.children[0];host.scrollTop=91;
   const draft=env.controller.state.editDraft(detail().current);draft.text='保留编辑';draft.dirty=true;
@@ -134,8 +136,8 @@ test('candidate state uses the API enum and batch outcomes retain partial failur
 
 test('pending edits require the original target and exact saved content rather than an unrelated newer revision', () => {
   const body={expected_revision:2,text:'我的修订',context:'指定语境',status:'candidate'};
-  const pending={id:'change_a',request:{kind:'edit',body}};
-  const detail={change:{id:'change_a'},current:{revision:3,value:{text:body.text,context:body.context,status:body.status}}};
+  const pending={id:'change_a',binding,request:{kind:'edit',body}};
+  const detail={shared_edit:metadata,change:{id:'change_a'},current:{revision:3,value:{text:body.text,context:body.context,status:body.status}}};
   assert.equal(pendingCompleted(pending,detail,[]),true);
   assert.equal(pendingCompleted(pending,{...detail,change:{id:'change_b'}},[]),false);
   assert.equal(pendingCompleted(pending,{...detail,current:{...detail.current,revision:4}},[]),false);
@@ -205,6 +207,39 @@ test('dirty review text keeps its original CAS through refresh and unrelated cha
   state.drafts.delete(original.id);
   assert.equal(state.editDraft(refreshed).text,'其他管理员的编辑');
   assert.equal(state.editDraft(refreshed).expected_revision,3);
+});
+
+test('equal numbered learning revisions from another writer retain and block the original dirty draft',async()=>{
+  let active=metadata;const writes=[];
+  const env=reviewHarness(async operation=>ok(operation==='learning_list'?{changes:[change()],publication:'current'}:detail(),active),
+    async(...args)=>{writes.push(args);return ok({});});
+  await env.controller.refresh();await env.controller.open('first');
+  const draft=env.controller.state.editDraft(detail().current);
+  draft.text='D'.repeat(65536);draft.dirty=true;
+  active={version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
+  await env.controller.refresh();
+  const save=env.get('detail').querySelectorAll('[data-learning-mutation]').find(button=>button.dataset.learningMutation==='edit');
+  assert.equal(save.disabled,true);
+  await save.listeners.click();
+  assert.equal(writes.length,0);
+  assert.equal(env.controller.state.drafts.get('entry-first'),draft);
+  assert.equal(draft.text.length,65536);
+  assert.deepEqual(draft.binding,binding);
+  assert.equal(draft.expected_revision,1);
+});
+
+test('unknown learning write rereads the same namespace without an automatic second mutation',async()=>{
+  const reads=[];const writes=[];
+  const env=reviewHarness(async(operation,payload,bound)=>{reads.push({operation,payload,binding:bound});return ok(operation==='learning_list'?{changes:[change()],publication:'current'}:detail());},
+    async(operation,payload,bound)=>{writes.push({operation,payload,binding:bound});throw Object.assign(new Error('unknown'),{status:503,body:{data:{outcome:'unknown'}}});});
+  await env.controller.refresh();await env.controller.open('first');
+  const review=env.get('detail').querySelectorAll('[data-learning-mutation]').find(button=>button.dataset.learningMutation==='review');
+  await review.listeners.click();
+  assert.equal(writes.length,1);assert.deepEqual(writes[0].binding,binding);
+  assert.deepEqual(env.controller.state.pending.binding,binding);
+  await env.controller.refresh();
+  assert.equal(writes.length,1);
+  assert.ok(reads.slice(-2).every(call=>call.binding.namespace===binding.namespace));
 });
 
 test('learning settings validate public topics and round trip in existing config patch', () => {

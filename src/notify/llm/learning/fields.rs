@@ -111,7 +111,7 @@ pub(crate) fn revert_fields_guarded(
         return Err(Error::Invalid("revert_fields"));
     }
     let selected = selected.into_iter().collect::<Vec<_>>();
-    knowledge::replication::edit_with(store, |tx| {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
         }

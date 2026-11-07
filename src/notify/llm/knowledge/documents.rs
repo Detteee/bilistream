@@ -138,21 +138,37 @@ pub fn get_document(store: &Store, id: &str) -> Result<Document, Error> {
     read(&super::open(store)?, id)?.ok_or(Error::NotFound)
 }
 
+#[cfg(test)]
 pub fn create_document(store: &Store, draft: DocDraft) -> Result<DocMeta, Error> {
+    create_document_guarded(store, draft, &|| true)
+}
+
+pub(crate) fn create_document_guarded(store: &Store, draft: DocDraft, current: &dyn Fn() -> bool) -> Result<DocMeta, Error> {
     validate(&draft)?;
-    replication::edit(store, |tx| {
+    replication::edit_with_guarded(store, current, |tx| {
         write(tx, &new_id(), None, &draft, &PackMeta::default())
     })
 }
 
+#[cfg(test)]
 pub fn save_document(
     store: &Store,
     id: &str,
     expected_revision: u64,
     draft: DocDraft,
 ) -> Result<DocMeta, Error> {
+    save_document_guarded(store, id, expected_revision, draft, &|| true)
+}
+
+pub(crate) fn save_document_guarded(
+    store: &Store,
+    id: &str,
+    expected_revision: u64,
+    draft: DocDraft,
+    current: &dyn Fn() -> bool,
+) -> Result<DocMeta, Error> {
     validate(&draft)?;
-    replication::edit(store, |tx| {
+    replication::edit_with_guarded(store, current, |tx| {
         let old = read(tx, id)?.ok_or(Error::NotFound)?;
         if old.meta.revision != expected_revision {
             return Err(Error::Conflict(old.meta.revision));
@@ -166,6 +182,7 @@ pub fn save_document(
     })
 }
 
+#[cfg(test)]
 pub(super) fn upload(
     store: &Store,
     filename: &str,
@@ -173,6 +190,18 @@ pub(super) fn upload(
     body: &[u8],
     scope: Scope,
     provenance: PackMeta,
+) -> Result<DocMeta, Error> {
+    upload_guarded(store, filename, title, body, scope, provenance, &|| true)
+}
+
+pub(super) fn upload_guarded(
+    store: &Store,
+    filename: &str,
+    title: &str,
+    body: &[u8],
+    scope: Scope,
+    provenance: PackMeta,
+    current: &dyn Fn() -> bool,
 ) -> Result<DocMeta, Error> {
     if body.len() > MAX_DOC_BYTES {
         return Err(Error::TooLarge);
@@ -189,7 +218,7 @@ pub(super) fn upload(
         kind: DocKind::Document,
     };
     validate(&draft)?;
-    replication::edit(store, |tx| {
+    replication::edit_with_guarded(store, current, |tx| {
         let old_id: Option<String> = if provenance.source_pack.trim().is_empty()
             || provenance.source_path.trim().is_empty()
         {
@@ -445,11 +474,11 @@ fn migrate_glossary(store: &Store, conn: &mut Connection) -> Result<(), Error> {
     tx.commit().map_err(Error::Db)
 }
 
-pub(crate) fn edit_glossary<F>(store: &Store, scope: &Scope, edit: F) -> Result<DocMeta, Error>
+pub(crate) fn edit_glossary_guarded<F>(store: &Store, scope: &Scope, current: &dyn Fn() -> bool, edit: F) -> Result<DocMeta, Error>
 where
     F: FnOnce(&mut String) -> Result<(), Error>,
 {
-    replication::edit(store, |tx| {
+    replication::edit_with_guarded(store, current, |tx| {
         let docs =
             {
                 let mut stmt = tx
@@ -506,12 +535,13 @@ where
     })
 }
 
-pub(crate) fn edit_glossary_entry(
+pub(crate) fn edit_glossary_entry_guarded(
     store: &Store,
     id: &str,
     replacement: Option<&meme::MemeEntry>,
+    current: &dyn Fn() -> bool,
 ) -> Result<Option<DocMeta>, Error> {
-    replication::edit(store, |tx| {
+    replication::edit_with_guarded(store, current, |tx| {
         let row: Option<(String, usize, i64, i64)> = tx
             .query_row(
                 "SELECT doc_id,source_line,hit_count,last_hit_at FROM glossary_entries WHERE id=?1",

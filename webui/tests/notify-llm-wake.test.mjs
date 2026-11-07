@@ -1,6 +1,7 @@
 // 群助手「什么时候能插话」：wake 的默认值、词表解析/校验、脏比对与面板接线。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 // dom.js / dialog.js 在模块加载时就挂 document 监听，所以先给个空壳再动态 import。
@@ -158,6 +159,7 @@ async function withPanel(wake, run, respond = savedData) {
     return result.status ? result : jsonResponse(200, { success: true, data: result });
   };
   const panel = createLlmPanel({ onReload: async () => {} });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(wake));

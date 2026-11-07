@@ -2,6 +2,7 @@
 // 回归：closeModelPicker 会清空 selected，勾选项必须在关窗前钉住。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
@@ -206,6 +207,7 @@ async function withPanel(run) {
     return jsonResponse(200, { success: true, data: notifyData() });
   };
   const panel = createLlmPanel({ onReload: async () => {} });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData());

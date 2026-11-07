@@ -3,6 +3,7 @@
 import { putJson } from './api.js';
 import { botProfileWriteError } from './notify-state.js';
 import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
+import { sharedEdit } from './notify-shared.js';
 
 export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
@@ -1525,6 +1526,7 @@ export function llmView(data) {
   if (!root || !root.config || typeof root.config !== 'object') {
     return {
       ready: false,
+      sharedEdit: null,
       enabled: false,
       groupModes: {},
       learning: normalizeLearning(),
@@ -1582,6 +1584,9 @@ export function llmView(data) {
     .map(normalizeProvider);
   return {
     ready: true,
+    sharedEdit: sharedEdit(root),
+    localProbe: root.local_probe ?? null,
+    localPacks: normalizePacks(root.local_packs).packs,
     enabled: llm.enabled === true,
     groupModes: { ...(llm.group_modes || {}) },
     learning: normalizeLearning(llm.learning),
@@ -1645,7 +1650,7 @@ export function llmView(data) {
     commentGrace: clampCommentGrace(root.llm?.comment_grace_secs ?? llm.comment_grace_secs),
     // Existing bounded follow-up window, edited with the shared settings dock.
     postBotJudgeSecs: clampPostBotJudgeSecs(root.llm?.post_bot_judge_secs ?? llm.post_bot_judge_secs),
-    personas: normalizePersonas(root.llm?.personas ?? llm.personas),
+    personas: normalizePersonas({ ...(root.llm?.personas ?? llm.personas), shared_edit: sharedEdit(root) }),
     revision: intOr(root.revision, 0),
     secretRevision: intOr(root.secret_revision, null),
   };
@@ -1736,6 +1741,7 @@ export function searchFromResponse(result) {
   if (!payload || !payload.search || typeof payload.search !== 'object') return null;
   return {
     search: normalizeSearch(payload.search),
+    ...((sharedEdit(root) ?? sharedEdit(payload)) ? { sharedEdit: sharedEdit(root) ?? sharedEdit(payload) } : {}),
     revision: intOr(payload.revision, null),
     secretRevision: intOr(payload.secret_revision, null),
   };
@@ -2362,6 +2368,7 @@ export function decideFromResponse(result) {
   if (!payload || !payload.decide || typeof payload.decide !== 'object') return null;
   return {
     decide: normalizeDecide(payload.decide),
+    ...((sharedEdit(root) ?? sharedEdit(payload)) ? { sharedEdit: sharedEdit(root) ?? sharedEdit(payload) } : {}),
     revision: intOr(payload.revision, null),
     secretRevision: intOr(payload.secret_revision, null),
   };
@@ -2489,6 +2496,7 @@ export function providerFromResponse(result) {
   if (!payload || !Array.isArray(payload.providers)) return null;
   return {
     providers: payload.providers.map(normalizeProvider),
+    ...((sharedEdit(root) ?? sharedEdit(payload)) ? { sharedEdit: sharedEdit(root) ?? sharedEdit(payload) } : {}),
     revision: intOr(payload.revision, null),
     secretRevision: intOr(payload.secret_revision, null),
   };
@@ -3230,6 +3238,7 @@ export function normalizePersonas(personas) {
   const builtin = raw.builtin && typeof raw.builtin === 'object' ? raw.builtin : {};
   return {
     revision: intOr(raw.revision, 0),
+    ...(sharedEdit(raw) ? { sharedEdit: sharedEdit(raw) } : {}),
     // "" 和 "builtin" 都指向内置卡；空串原样留着，用户没动过下拉就不改它。
     default_id: defaultId === PERSONA_BUILTIN_ID || ids.has(defaultId) ? defaultId : '',
     cards,

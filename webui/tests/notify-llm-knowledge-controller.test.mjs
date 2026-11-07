@@ -32,7 +32,9 @@ class Element {
   }
 }
 
-const reply = (status, data, message = '') => ({ status, ok: status < 300, text: async () => JSON.stringify({ success: status < 300, data, message }) });
+const binding={writer:'ny',namespace:'a'.repeat(64)};
+const metadata={version:1,writable:true,writer:binding.writer,binding};
+const reply = (status, data, message = '', shared_edit=metadata) => ({ status, ok: status < 300, text: async () => JSON.stringify({ success: status < 300, data, message, shared_edit }) });
 const initial = () => ({ id: 'existing', title: '原文档', filename: '说明.md', kind: 'document', revision: 4,
   scope: { all_assistant_groups: true }, body: '原文内容' });
 const change = (element, value) => { element.value = value; return element.dispatch('input'); };
@@ -40,9 +42,10 @@ const change = (element, value) => { element.value = value; return element.dispa
 async function harness(run, options = {}) {
   const original = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
   const nodes = new Map(Object.values(KNOWLEDGE_IDS).map(id => [id, new Element()]));
-  const doc = { createElement: tag => new Element(tag), getElementById: id => nodes.get(id), addEventListener() {} };
+  const descendants=node=>node.children.flatMap(child=>[child,...descendants(child)]);
+  const doc = { createElement: tag => new Element(tag), getElementById: id => nodes.get(id)||[...nodes.values()].flatMap(descendants).find(node=>node.id===id), addEventListener() {} };
   const els = Object.fromEntries(Object.entries(KNOWLEDGE_IDS).map(([key, id]) => [key, nodes.get(id)]));
-  const view = { ready: true, knowledge: [initial()], assistantGroups: [{ local_id: 1, label: '群一' }, { local_id: 2, label: '群二' }],
+  const view = { ready: true, sharedEdit:metadata, knowledge: [initial()], assistantGroups: [{ local_id: 1, label: '群一' }, { local_id: 2, label: '群二' }],
     packs: [{ id: 'pack', title: '资料包', files: [{ path: '说明.md', selectable: true }] }] };
   const state = { busy: false, writer: { writable: options.writable !== false } };
   const calls = [], confirmations = [];
@@ -51,6 +54,13 @@ async function harness(run, options = {}) {
   globalThis.window = { confirm: text => { confirmations.push(text); return options.confirm?.() ?? true; } };
   globalThis.fetch = async (path, request = {}) => {
     const call = { path: String(path), method: request.method || 'GET', body: JSON.parse(request.body || '{}') };
+    if(call.path.startsWith('/api/notify/shared/')){
+      const wire=call.body;call.wire={path:call.path,method:call.method,...wire};
+      const routes={knowledge_document:['GET',`/api/notify/llm/knowledge/documents/${wire.payload.id}`],knowledge_list:['GET','/api/notify/llm/knowledge'],
+        knowledge_create:['POST','/api/notify/llm/knowledge/documents'],knowledge_save:['PUT',`/api/notify/llm/knowledge/documents/${wire.payload.id}`],pack_import:['POST','/api/notify/llm/packs/import']};
+      assert.ok(routes[wire.operation],`unexpected shared operation ${wire.operation}`);
+      [call.method,call.path]=routes[wire.operation];call.body=wire.operation==='knowledge_save'?wire.payload.body:wire.payload;
+    }
     calls.push(call);
     const override = await options.respond?.(call, documentData);
     if (override) return override;
@@ -79,7 +89,8 @@ test('remote knowledge allows open, download, filtering, preview and close while
     assert.equal(els.knowledgeImportSubmit.disabled, true);
     const actions = els.knowledgeList.children.at(-1).children.at(-1).children;
     assert.equal(actions[0].disabled, false);
-    assert.equal(actions[1].href, '/api/notify/llm/knowledge/existing/file');
+    assert.equal(actions[1].textContent, '下载');
+    assert.equal(actions[1].href, undefined);
     assert.equal(actions[2].disabled, true);
     await els.knowledgeEditorSave.click();
     await els.knowledgeNew.click();
@@ -284,7 +295,7 @@ test('pending upload reconciliation preserves another dirty editor and its origi
     change(els.knowledgeEditorBody, '已有文档的草稿');
     const draft = state.knowledgeDraft, baseline = draft.baseline;
     const error = { body: { data: { code: 'text_publication_pending', outcome: 'committed' } } };
-    assert.equal(manager.holdPublication(error, { ...uploaded, id: '', scope: 'all' }), true);
+    assert.equal(manager.holdPublication(error, { ...uploaded, id: '', scope: 'all',binding }), true);
     assert.equal(state.knowledgeDraft, draft);
     await els.knowledgeEditorReload.click();
     assert.equal(state.knowledgePublicationPending, null);
@@ -356,4 +367,91 @@ test('committed pending creation holds repeat writes and Close until explicit fu
     }
     return call.path.endsWith('/knowledge') ? reply(200, { docs: [initial(), submitted] }) : reply(200, { document: submitted, body: submitted.body });
   } });
+});
+
+test('knowledge draft keeps its original writer namespace when equal revisions arrive from a different node', async () => {
+  await harness(async({els,state,view,manager,calls})=>{
+    await manager.handlers.openKnowledgeFile('existing');
+    change(els.knowledgeEditorBody,'A'.repeat(65536));
+    const draft=state.knowledgeDraft;
+    const other={writer:'jp',namespace:'b'.repeat(64)};
+    view.sharedEdit={version:1,writable:true,writer:'jp',binding:other};
+    manager.updated();manager.availabilityChanged();
+    await els.knowledgeEditorSave.click();
+    assert.equal(calls.length,1);
+    assert.equal(state.knowledgeDraft,draft);
+    assert.equal(draft.body.length,65536);
+    assert.equal(draft.revision,4);
+    assert.deepEqual(draft.binding,binding);
+    assert.match(els.knowledgeEditorError.textContent,/保存节点或成员版本已变化/);
+  });
+});
+
+test('unknown knowledge response holds the original binding and does not retry after status updates', async () => {
+  let saved=null;
+  await harness(async({els,state,view,manager,calls})=>{
+    await manager.handlers.openKnowledgeFile('existing');change(els.knowledgeEditorBody,'原节点上的新正文');
+    await els.knowledgeEditorSave.click();
+    assert.ok(state.knowledgePublicationPending);
+    assert.deepEqual(state.knowledgePublicationPending.binding,binding);
+    view.sharedEdit={version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
+    manager.updated();manager.availabilityChanged();await els.knowledgeEditorSave.click();
+    assert.equal(calls.filter(call=>call.method==='PUT').length,1);
+    await els.knowledgeEditorReload.click();
+    assert.deepEqual(calls.at(-1).wire.binding,binding);
+    assert.equal(state.knowledgePublicationPending,null);
+    assert.equal(state.knowledgeDraft.body,'原节点上的新正文');
+    assert.deepEqual(state.knowledgeDraft.binding,binding);
+  },{respond:call=>{
+    if(call.method==='PUT'){
+      saved={...initial(),...call.body,revision:5,scope:{all_assistant_groups:true}};
+      return reply(503,{code:'shared_outcome_unknown',outcome:'unknown'},'结果未知');
+    }
+    return saved?reply(200,{document:saved,body:saved.body}):null;
+  }});
+});
+
+test('unknown import requires bound read and explicit acceptance without replaying its mutation',async()=>{
+  await harness(async({els,state,manager,calls})=>{
+    await els.knowledgeImportSubmit.click();
+    assert.equal(state.knowledgePublicationPending.kind,'import');
+    await els.knowledgeImportSubmit.click();
+    assert.equal(calls.length,1);
+    await manager.handlers.rereadImport();
+    assert.deepEqual(calls.at(-1).wire.binding,binding);
+    assert.equal(state.knowledgePublicationPending.checked,true);
+    manager.handlers.acceptImportResult();
+    assert.equal(state.knowledgePublicationPending,null);
+    assert.equal(calls.filter(call=>call.wire.operation==='pack_import').length,1);
+  },{respond:call=>call.wire?.operation==='pack_import'
+    ?reply(503,{outcome:'unknown'},'导入结果未知')
+    :reply(200,{docs:[{...initial(),source_pack:'pack',source_path:'说明.md'}]})});
+});
+
+test('ending an unresolved new-document creation cannot repeat Save without a distinct acknowledged intent',async()=>{
+  let allowNew=false;
+  await harness(async({els,state,manager,calls})=>{
+    await els.knowledgeNew.click();change(els.knowledgeEditorFilename,'unknown.md');change(els.knowledgeEditorBody,'retained draft');
+    await els.knowledgeEditorSave.click();await els.knowledgeEditorReload.click();
+    assert.ok(state.knowledgePublicationPending.checkedBinding);
+    allowNew=true;manager.handlers.endKnowledgeWait();allowNew=false;
+    assert.equal(state.knowledgePublicationPending,null);assert.ok(state.knowledgeUnresolvedCreation);
+    assert.equal(state.knowledgeDraft.needsBaseline,true);assert.equal(els.knowledgeEditorSave.disabled,true);
+    await els.knowledgeEditorSave.click();assert.equal(calls.filter(call=>call.method==='POST').length,1);
+    manager.handlers.createFromRetainedDraft();assert.equal(state.knowledgeDraft.needsBaseline,true);
+    allowNew=true;manager.handlers.createFromRetainedDraft();
+    assert.equal(state.knowledgeDraft.needsBaseline,false);assert.ok(state.knowledgePreviousOutcome);
+    await els.knowledgeEditorSave.click();assert.equal(calls.filter(call=>call.method==='POST').length,2);
+  },{confirm:()=>allowNew,respond:call=>call.method==='POST'?reply(503,{outcome:'unknown'},'response lost'):reply(200,{docs:[]})});
+});
+
+test('unresolved creation does not block a different upload but requires acknowledgement for the same payload',async()=>{
+  await harness(async({state,manager})=>{
+    const draft={id:'',title:'first',filename:'first.md',kind:'document',body:'first text',scope:'all',binding};
+    state.knowledgeUnresolvedCreation={id:'',payload:{title:'first',filename:'first.md',kind:'document',body:'first text',scope:'all'},binding,checkedBinding:binding,committed:true};
+    assert.deepEqual(manager.prepareNewCreation({...draft,filename:'another.md'}),binding);
+    assert.ok(state.knowledgeUnresolvedCreation);
+    assert.deepEqual(manager.prepareNewCreation(draft),binding);
+    assert.equal(state.knowledgeUnresolvedCreation,null);assert.equal(state.knowledgePreviousOutcome.committed,true);
+  });
 });

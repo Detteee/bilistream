@@ -8,6 +8,7 @@ import { createNotifyState } from './notify-fixtures.mjs';
 import { createBiliState } from './bili-fixtures.mjs';
 import { createBiliEmoteFixture } from './bili-emote-fixtures.mjs';
 import { createLearningFixture } from './learning-fixtures.mjs';
+import { createSharedFixture } from './shared-fixtures.mjs';
 
 const root = resolve(fileURLToPath(new URL('../dist/', import.meta.url)));
 const ok = data => ({ success: true, data });
@@ -56,6 +57,7 @@ export function createMockServer({ publicPage = false } = {}) {
   let favoriteMode = 'ok';
   let historyMode = 'populated';
   const notify = createNotifyState();
+  const shared = createSharedFixture(notify, learning, action => writes.push(action));
   const bili = createBiliState();
   const biliEmotes = createBiliEmoteFixture();
   const favorites = Array.from({ length: 160 }, (_, i) => ({ id: 'UC' + String(i).padStart(22, '0'), name: i === 0 ? '示例收藏频道 001' : i === 1 ? '示例收藏频道 002 / Example Channel 002 / サンプルチャンネル 002' : `示例收藏频道 ${String(i + 1).padStart(3, '0')}` }));
@@ -223,6 +225,16 @@ export function createMockServer({ publicPage = false } = {}) {
       if (path === '/__test/status') {
         for (const event of events) event.write('event: status\ndata: changed\n\n');
         return send({ pushed: events.size });
+      }
+      if (path === '/mock/shared-stats') return send(ok(shared.snapshot()));
+      if (path === '/mock/shared-control' || path === '/api/notify/shared/read' || path === '/api/notify/shared/write') {
+        let text='';for await(const chunk of req)text+=chunk;
+        const body=JSON.parse(text || '{}');
+        if(path==='/mock/shared-control')return send(ok(shared.control(body)));
+        if(req.method!=='POST')return send({success:false},405);
+        const result=shared.route(path.endsWith('/write')?'write':'read',body);
+        if(result?.lost){res.writeHead(200,{'Content-Type':'application/json'});res.end('{"success":');return;}
+        return send(result[1],result[0]);
       }
       if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-') || path.startsWith('/mock/qq-')) {
         let text='';for await(const chunk of req)text+=chunk;
@@ -456,6 +468,7 @@ export function createMockServer({ publicPage = false } = {}) {
       if (history) return send(history[1], history[0]);
       const notifyRes = notify.route(req.method, path);
       if (notifyRes) {
+        if(path==='/api/notify/status'&&notifyRes[1].data)notifyRes[1].data=shared.status(notifyRes[1].data);
         if (notifyRes[2]) { res.writeHead(notifyRes[0], notifyRes[2]); return res.end(notifyRes[1]); }
         return send(notifyRes[1], notifyRes[0]);
       }

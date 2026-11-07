@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { SHARED_METADATA } from './shared-settings-fixture.mjs';
 
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 
@@ -67,7 +68,7 @@ test('filtered rendering keeps the shared list and delegates the correct row kin
   state.memoryFilters = { group: '1', kind: 'member', query: '茶' };
   const cards = bindCards(state, { deleteMember: (...args) => deleted.push(args) });
   const els = elements();
-  cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members, participation: { groups: [{ local_id: 1, label: '茶馆', memory: { outcome: 'ok', episodes: 1, members: 1 } }] } });
+  cards.renderMemoryInto(doc, els, { sharedEdit:SHARED_METADATA, memory: facts, memberProfiles: members, participation: { groups: [{ local_id: 1, label: '茶馆', memory: { outcome: 'ok', episodes: 1, members: 1 } }] } });
   assert.equal(els.memoryGroups.children.length, 1);
   assert.match(els.memoryDetail.textContent, /群友备注茶馆 · 阿茶删除改称呼保存称呼喜欢喝茶/);
   assert.ok(!els.memoryGroups.textContent.includes('opaque-key'));
@@ -76,7 +77,7 @@ test('filtered rendering keeps the shared list and delegates the correct row kin
   assert.equal(els.memoryPageLabel.textContent, '1 条匹配 · 第 1 / 1 页');
   assert.match(els.memoryStatus.textContent, /已整理 1 条群里的事 · 1 份群友备注/);
   els.memoryDetail.children[0].children[0].children[2].listeners.get('click')();
-  assert.deepEqual(deleted, [[1, 'opaque-key', '阿茶']]);
+  assert.deepEqual(deleted, [[1, 'opaque-key', '阿茶', undefined, SHARED_METADATA.binding]]);
   state.memoryFilters.query = '不存在';
   cards.renderMemoryInto(doc, els, { memory: facts, memberProfiles: members });
   assert.equal(els.memoryEmpty.hidden, false);
@@ -100,7 +101,7 @@ test('member name drafts keep their own CAS through filtering and later platform
   const state=createCardsState();const submitted=[];
   const cards=bindCards(state,{editMemberName:async(...args)=>{submitted.push(args);return false;}});
   const els=elements();
-  const current={memory:[],memberProfiles:[{...members[0],names:{revision:4,preferred:{value:'已保存称呼'}}}]};
+  const current={sharedEdit:SHARED_METADATA,memory:[],memberProfiles:[{...members[0],names:{revision:4,preferred:{value:'已保存称呼'}}}]};
   cards.renderMemoryInto(doc,els,current);
   const editor=memoryEditor(els);
   const input=editor.children[1];input.value='未保存称呼';input.listeners.get('input')();
@@ -123,7 +124,7 @@ test('member pending scopes retain distinct identities through filtering without
   for(const [key,element] of Object.entries(els))element.id=IDS[key];
   const find=(element,id)=>element.id===id?element:element.children.map(child=>find(child,id)).find(Boolean);
   const memoryDoc={...doc,dispatchEvent:event=>events.push(event),getElementById:id=>Object.values(els).map(element=>find(element,id)).find(Boolean)};
-  const current={memory:[],memberProfiles:[1,2].map(local_id=>({...members[0],local_id,group:'同名群',names:{revision:4,preferred:{value:'同名成员'}}}))};
+  const current={sharedEdit:SHARED_METADATA,memory:[],memberProfiles:[1,2].map(local_id=>({...members[0],local_id,group:'同名群',names:{revision:4,preferred:{value:'同名成员'}}}))};
   const scope=id=>events.findLast(event=>event.detail.id===id)?.detail;
   cards.renderMemoryInto(memoryDoc,els,current);
   const input=memoryDoc.getElementById('notify-llm-member-name-1%3Aopaque-key');

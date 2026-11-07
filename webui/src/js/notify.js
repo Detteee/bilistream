@@ -7,6 +7,7 @@ import { showNotification, setButtonLoading, reconcileChildren } from './dom.js'
 import { isViewActive } from './state.js';
 import { createNotifyStatusRequest } from './notify-status-request.js';
 import { notifyLlmUpdate, notifyLlmStatus } from './notify-llm.js';
+import { sharedRead } from './notify-shared.js';
 import { revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
@@ -1114,8 +1115,9 @@ export async function loadNotifySettings() {
   loading = true;
   render();
   try {
-    const [config] = await Promise.all([
+    const [config, shared] = await Promise.all([
       getJson('/api/notify'),
+      sharedRead('settings').then(response => ({ response }), error => ({ error })),
       requestStatus(),
     ]);
     // L1: a newer load has started; this response is stale.
@@ -1123,7 +1125,7 @@ export async function loadNotifySettings() {
     applySettings(config.data, { force: !isDirty() });
     // 群助手区块共用这份 view；只有 applySettings 真的接受了它才转交。
     if (settings === config.data) {
-      notifyLlmUpdate(config.data);
+      notifyLlmUpdate(config.data, shared);
       notifyLlmStatus(status);
     }
     loadError = null;
@@ -1546,7 +1548,7 @@ export function initNotifySettings() {
   $('notify-refresh-btn')?.addEventListener('click', async () => {
     const icon = $('notify-refresh-icon');
     icon?.classList.add('is-spinning');
-    await (settings ? refreshNotifyStatus() : loadNotifySettings());
+    await loadNotifySettings();
     icon?.classList.remove('is-spinning');
   });
   // Review B1: the 90 s stale rule needs a clock, not only successful polls.

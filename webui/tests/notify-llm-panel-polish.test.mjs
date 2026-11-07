@@ -1,6 +1,7 @@
 // 接话闸门窄屏 chips + 保存群助手设置 dirty enable（owner polish）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
@@ -247,6 +248,7 @@ async function withPanel(run, options = {}) {
     };
   };
   const panel = createLlmPanel({ onReload: async () => {} });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(options));
@@ -383,13 +385,14 @@ test('S5 llmPatchMatches fail path still reloads; busy cleared', async () => {
       // Mismatched llm so llmPatchMatches fails — path unchanged
       data: {
         revision: 99,
-        secret_revision: 1,
+        secret_revision: 4,
         config: { llm: { enabled: true } },
         llm: { providers: [] },
       },
     }),
   });
   const panel = createLlmPanel({ onReload: async () => { reloads += 1; } });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData());

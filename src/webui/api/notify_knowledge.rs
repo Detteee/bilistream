@@ -12,10 +12,12 @@ use serde_json::json;
 
 use super::notify::{forbidden_origin, mutation_allowed, reply};
 use super::notify_resources::{ResourcePermit, ResourceReadPermit};
+use super::notify_shared::Mutation;
 use crate::notify::llm::knowledge::{self, DocDraft, DocKind, Error, Scope};
 use crate::webui::listen::{AuthGeneration, AuthState};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DocumentBody {
     title: String,
     filename: String,
@@ -33,7 +35,7 @@ pub(crate) fn error_reply(error: Error) -> Response {
     }
     let status = match error {
         Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::Conflict(_) | Error::Revoked => StatusCode::CONFLICT,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::PublicationPending => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
@@ -94,19 +96,20 @@ pub(crate) async fn create_document(
     headers: HeaderMap,
     Json(body): Json<DocumentBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    create_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn create_authorized(permit: ResourcePermit, auth: Mutation, body: DocumentBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let draft = match body.draft() {
         Ok(draft) => draft,
         Err(error) => return error_reply(error),
     };
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
-    };
+    let store = auth.store();
     match permit
-        .run(move || knowledge::create_document(&store, draft))
+        .run(move || knowledge::create_document_guarded(&store, draft, &|| auth.current()))
         .await
     {
         Ok(Ok(meta)) => reply(
@@ -155,7 +158,11 @@ pub(crate) async fn save_document(
     Path(id): Path<String>,
     Json(body): Json<DocumentBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    save_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id, body).await
+}
+
+pub(crate) async fn save_authorized(permit: ResourcePermit, auth: Mutation, id: String, body: DocumentBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let Some(revision) = body.expected_revision else {
@@ -165,12 +172,9 @@ pub(crate) async fn save_document(
         Ok(draft) => draft,
         Err(error) => return error_reply(error),
     };
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(_) => return reply(StatusCode::INTERNAL_SERVER_ERROR, None, "知识库暂不可用"),
-    };
+    let store = auth.store();
     match permit
-        .run(move || knowledge::save_document(&store, &id, revision, draft))
+        .run(move || knowledge::save_document_guarded(&store, &id, revision, draft, &|| auth.current()))
         .await
     {
         Ok(Ok(meta)) => reply(

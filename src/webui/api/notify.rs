@@ -237,6 +237,59 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     Ok(view)
 }
 
+pub(crate) fn shared_settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
+    let full = settings_view(store)?;
+    let mut view = json!({
+        "config":{"llm":full["config"]["llm"]},
+        "revision":full["revision"],
+        "secret_revision":full["secret_revision"],
+        "groups":full["groups"],
+        "llm":{},
+    });
+    for key in [
+        "providers", "memory", "memory_stamp", "memory_cleanup_pending", "memory_knobs",
+        "members", "personas", "search", "tools", "memes", "knowledge", "knowledge_sources",
+        "packs", "decide", "knowledge_prefer_packs", "caption_prefer_packs",
+        "knowledge_prefer_docs", "caption_prefer_docs",
+    ] {
+        if let Some(value) = full["llm"].get(key) {
+            view["llm"][key] = value.clone();
+        }
+    }
+    Ok(view)
+}
+
+pub(crate) fn save_shared_config(
+    auth: super::notify_shared::Mutation,
+    llm: Value,
+    expected_revision: u64,
+) -> Response {
+    if !auth.current() {
+        return forbidden_origin();
+    }
+    let store = auth.store();
+    let update = UpdateNotify {
+        config: Some(json!({"llm":llm})),
+        expected_revision: Some(expected_revision),
+        ..Default::default()
+    };
+    let current = auth.guard();
+    let result = apply_update_with(&store, &update, "panel", &|| Ok(()), None, move |_| {
+        if current() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "共用设置的保存节点已变化"))
+        }
+    });
+    match result {
+        Ok(_) => match shared_settings_view(&store) {
+            Ok(view) => reply(StatusCode::OK, Some(view), ""),
+            Err(_) => reply(StatusCode::SERVICE_UNAVAILABLE, Some(json!({"outcome":"committed"})), "设置已保存，请重新读取核对"),
+        },
+        Err(error) => error.into_response(),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn settings_view_for_tests(store: &crate::storage::Store) -> std::io::Result<Value> {
     settings_view(store)

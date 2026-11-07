@@ -1141,8 +1141,19 @@ pub fn save_providers(
     providers: Vec<LlmProvider>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
+    save_providers_checked(store, cfg, expected_config, providers, expected_secret, std::sync::Arc::new(|| true))
+}
+
+pub(crate) fn save_providers_checked(
+    store: &Store,
+    cfg: &NotifyConfig,
+    expected_config: Option<u64>,
+    providers: Vec<LlmProvider>,
+    expected_secret: Option<u64>,
+    current: super::bot_profile::MutationCheck,
+) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    super::bot_profile::mutate(store, move |tx| {
+    super::bot_profile::mutate_checked(store, current, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1193,9 +1204,20 @@ pub fn save_llm_decide(
     key: Option<&str>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
+    save_llm_decide_checked(store, cfg, expected_config, key, expected_secret, std::sync::Arc::new(|| true))
+}
+
+pub(crate) fn save_llm_decide_checked(
+    store: &Store,
+    cfg: &NotifyConfig,
+    expected_config: Option<u64>,
+    key: Option<&str>,
+    expected_secret: Option<u64>,
+    current: super::bot_profile::MutationCheck,
+) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
     let key = key.map(str::to_string);
-    super::bot_profile::mutate(store, move |tx| {
+    super::bot_profile::mutate_checked(store, current, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1227,8 +1249,19 @@ pub fn save_llm_search(
     search_keys: BTreeMap<String, String>,
     expected_secret: Option<u64>,
 ) -> io::Result<SavedRevisions> {
+    save_llm_search_checked(store, cfg, expected_config, search_keys, expected_secret, std::sync::Arc::new(|| true))
+}
+
+pub(crate) fn save_llm_search_checked(
+    store: &Store,
+    cfg: &NotifyConfig,
+    expected_config: Option<u64>,
+    search_keys: BTreeMap<String, String>,
+    expected_secret: Option<u64>,
+    current: super::bot_profile::MutationCheck,
+) -> io::Result<SavedRevisions> {
     let value = serde_json::to_value(cfg).map_err(|_| io::Error::other("通知设置无法保存"))?;
-    super::bot_profile::mutate(store, move |tx| {
+    super::bot_profile::mutate_checked(store, current, move |tx| {
         let config = match expected_config {
             Some(expected) => cas(tx, "config", CONFIG_RECORD, expected, value.clone())?,
             None => tx.write(CONFIG_RECORD, value.clone())?,
@@ -1697,10 +1730,21 @@ pub fn save_personas(
     writer: &str,
     at: u64,
 ) -> io::Result<u64> {
+    save_personas_checked(store, personas, expected, writer, at, std::sync::Arc::new(|| true))
+}
+
+pub(crate) fn save_personas_checked(
+    store: &Store,
+    personas: &Personas,
+    expected: Option<u64>,
+    writer: &str,
+    at: u64,
+    current: super::bot_profile::MutationCheck,
+) -> io::Result<u64> {
     let mut cards = personas.cards.clone();
     let default_id = personas.default_id.clone().unwrap_or_default();
     let writer = writer.to_string();
-    super::bot_profile::mutate(store, move |tx| {
+    super::bot_profile::mutate_checked(store, current, move |tx| {
         let previous = tx.read(PERSONA_RECORD)?;
         let current = previous.as_ref().map(|doc| doc.revision);
         if let (Some(expected), Some(current)) = (expected, current) {

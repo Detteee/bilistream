@@ -407,7 +407,10 @@ impl Error {
 
 impl From<knowledge::Error> for Error {
     fn from(value: knowledge::Error) -> Self {
-        Self::Knowledge(value)
+        match value {
+            knowledge::Error::Revoked => Self::Revoked,
+            value => Self::Knowledge(value),
+        }
     }
 }
 

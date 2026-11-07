@@ -1,6 +1,7 @@
 // 内置人格卡：可编辑、覆盖、另存、恢复出厂，以及默认下拉的「空串 = 内置卡」语义。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 
 // dom.js / dialog.js 在模块加载时就挂 document 监听，所以先给个空壳再动态 import。
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
@@ -183,6 +184,7 @@ async function withPanel(view, run) {
     return jsonResponse(200, { success: true, data: current });
   };
   const panel = createLlmPanel({ onReload: async () => {} });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(view));

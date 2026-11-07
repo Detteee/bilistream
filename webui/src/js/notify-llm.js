@@ -8,6 +8,7 @@
 import { createLlmPanel } from './notify-llm-forms.js';
 import { initLlmTabs } from './notify-llm-tabs.js';
 import { IDS } from './notify-llm-view.js';
+import { mergeSharedSettings } from './notify-shared.js';
 
 export * from './notify-llm-view.js';
 export * from './notify-llm-cards.js';
@@ -42,7 +43,14 @@ export function notifyLlmStatus(data) {
 }
 
 // 由 notify.js 在每次 GET /api/notify 成功后调用（它已经拿到整份 view）。
-export function notifyLlmUpdate(data) {
+export function notifyLlmUpdate(local, shared) {
+  const data = mergeSharedSettings(local, shared?.response);
+  if (!data) {
+    const error = shared?.error || new Error('共用设置读取未完成，请重新读取。');
+    if (panel) panel.unavailable(error, local);
+    else pending = { ...local, shared_edit: null, shared_error: error.message };
+    return;
+  }
   if (!panel) {
     if (!document.getElementById(IDS.panel)) return;
     pending = data;

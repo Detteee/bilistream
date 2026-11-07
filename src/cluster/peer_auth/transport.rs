@@ -275,10 +275,14 @@ impl PeerClient {
             }
             let status = response.status().as_u16();
             // A restarted receiver rejects the cached boot nonce; refresh once.
-            if status == 401 && attempt == 0 {
-                attempt += 1;
+            if status == 401 {
                 self.forget(endpoint, expected);
-                continue;
+                if attempt == 0
+                    && route.path != crate::cluster::peer_call::routes::NOTIFY_SHARED.path
+                {
+                    attempt += 1;
+                    continue;
+                }
             }
             return Err(unsigned_error(status));
         };

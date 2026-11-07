@@ -571,6 +571,29 @@ where
     mutate_with(store, false, || Ok(()), edit)
 }
 
+pub(crate) type MutationCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+pub(crate) fn mutate_checked<T, F>(
+    store: &Store,
+    current: MutationCheck,
+    edit: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Transaction<'_>) -> io::Result<T> + Send + 'static,
+{
+    mutate(store, move |tx| {
+        if !current() {
+            return Err(write_refused("shared_binding_changed"));
+        }
+        let result = edit(tx)?;
+        if !current() {
+            return Err(write_refused("shared_binding_changed"));
+        }
+        Ok(result)
+    })
+}
+
 pub(crate) fn mutate_with_knowledge_receipt<T, F, V>(
     store: &Store,
     expected_receipt: &str,

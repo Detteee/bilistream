@@ -1,5 +1,6 @@
-use super::notify::{forbidden_origin, mutation_allowed, reply};
+use super::notify::{forbidden_origin, reply};
 use super::notify_resources::{ResourcePermit, ResourceReadPermit};
+use super::notify_shared::Mutation;
 use crate::notify::llm::{
     learning::{self, Audience, Author, Domain, Error, Kind},
     memory, memory_binding,
@@ -164,15 +165,18 @@ pub(crate) async fn review(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    review_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id).await
+}
+
+pub(crate) async fn review_authorized(permit: ResourcePermit, auth: Mutation, id: String) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
             match learning::mark_reviewed_guarded(&store, &id, &|| {
-                auth.browser_mutation_allowed(&headers, auth_generation)
+                auth.current()
             }) {
                 Ok(change) => reply(
                     StatusCode::OK,
@@ -185,7 +189,7 @@ pub(crate) async fn review(
         .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevertBody {
     expected_revision: u64,
@@ -201,14 +205,17 @@ pub(crate) async fn revert(
     Path(id): Path<String>,
     Json(body): Json<RevertBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    revert_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id, body).await
+}
+
+pub(crate) async fn revert_authorized(permit: ResourcePermit, auth: Mutation, id: String, body: RevertBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
-            if !auth.browser_mutation_allowed(&headers, auth_generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
             let result = detail_view(&store, &id).and_then(|preview| {
@@ -239,7 +246,7 @@ pub(crate) async fn revert(
                     };
                     let current_store = Arc::clone(&store);
                     let current = move || {
-                        auth.browser_mutation_allowed(&headers, auth_generation)
+                        auth.current()
                             && holder.as_ref().is_none_or(|holder| holder())
                             && memory_binding::snapshot_for_publication(
                                 &current_store,
@@ -263,7 +270,7 @@ pub(crate) async fn revert(
                         body.expected_revision,
                         &body.operation_id,
                         fields,
-                        &|| auth.browser_mutation_allowed(&headers, auth_generation),
+                        &|| auth.current(),
                     );
                 }
                 learning::revert_guarded(
@@ -271,7 +278,7 @@ pub(crate) async fn revert(
                     &id,
                     body.expected_revision,
                     &body.operation_id,
-                    &|| auth.browser_mutation_allowed(&headers, auth_generation),
+                    &|| auth.current(),
                 )
             });
             match result {
@@ -286,7 +293,7 @@ pub(crate) async fn revert(
         .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EditBody {
     expected_revision: u64,
@@ -296,7 +303,7 @@ pub(crate) struct EditBody {
     status: learning::Status,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdministratorBody {
     expected_revision: u64,
@@ -309,7 +316,7 @@ pub(crate) struct AdministratorBody {
     remove: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveAdministratorBody {
     expected_revision: u64,
@@ -340,18 +347,21 @@ pub(crate) async fn remove_administrator(
     headers: HeaderMap,
     Json(body): Json<RemoveAdministratorBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    remove_administrator_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn remove_administrator_authorized(permit: ResourcePermit, auth: Mutation, body: RemoveAdministratorBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
             match crate::notify::llm::behavior::remove_administrator_guarded(
                 &store,
                 &body.id,
                 body.expected_revision,
-                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+                auth.guard(),
             ) {
                 Ok(revision) => reply(
                     StatusCode::OK,
@@ -374,7 +384,11 @@ pub(crate) async fn administrators(
     headers: HeaderMap,
     Json(body): Json<AdministratorBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    administrators_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn administrators_authorized(permit: ResourcePermit, auth: Mutation, body: AdministratorBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let scope = match (body.platform.as_str(), body.local_id, body.room_id) {
@@ -383,7 +397,6 @@ pub(crate) async fn administrators(
         _ => return reply(StatusCode::BAD_REQUEST, None, "请选择明确的群或直播间"),
     };
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
             match crate::notify::llm::behavior::set_administrator_guarded(
@@ -396,7 +409,7 @@ pub(crate) async fn administrators(
                     binding: body.expected_binding.as_deref(),
                 },
                 body.remove,
-                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+                auth.guard(),
             ) {
                 Ok(revision) => reply(
                     StatusCode::OK,
@@ -452,7 +465,7 @@ pub(crate) async fn characters(
         .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum CharacterBody {
     Persona {
@@ -481,11 +494,14 @@ pub(crate) async fn save_character(
     headers: HeaderMap,
     Json(body): Json<CharacterBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    save_character_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn save_character_authorized(permit: ResourcePermit, auth: Mutation, body: CharacterBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
             use crate::notify::llm::characters::Association;
@@ -545,7 +561,7 @@ pub(crate) async fn save_character(
                 expected,
                 &operation,
                 enabled,
-                &|| auth.browser_mutation_allowed(&headers, auth_generation),
+                &|| auth.current(),
             ) {
                 Ok(entry) => reply(
                     StatusCode::OK,
@@ -566,11 +582,14 @@ pub(crate) async fn edit(
     Path(id): Path<String>,
     Json(body): Json<EditBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    edit_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id, body).await
+}
+
+pub(crate) async fn edit_authorized(permit: ResourcePermit, auth: Mutation, id: String, body: EditBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     permit
         .reply(move || {
             let result = learning::entry(&store, &id).and_then(|current| {
@@ -613,7 +632,7 @@ pub(crate) async fn edit(
                     value,
                     evidence,
                     (Author::Operator, &body.operation_id),
-                    &|| auth.browser_mutation_allowed(&headers, auth_generation),
+                    &|| auth.current(),
                 )
             });
             match result {

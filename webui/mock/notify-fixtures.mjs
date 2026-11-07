@@ -408,6 +408,26 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
         return [200,{success:true,data:{revision:member.names.revision}}];
       }
       if(path.startsWith('/api/notify/llm/stickers'))return stickerFixture.route(method,path,body,query);
+      if(path==='/api/notify/llm/personas'&&method==='PUT'){
+        if(body.expected_revision!==personas.revision)return [409,{success:false,message:'人格卡已变化',data:{code:'revision_conflict'}}];
+        personas.cards=(body.cards||[]).map((card,index)=>({...card,id:card.id||`persona-new-${index+1}`,updated_at:now()}));
+        if(body.builtin)personas.builtin={...personas.builtin,...body.builtin};
+        if(Object.hasOwn(body,'default_id'))personas.default_id=body.default_id;
+        personas.revision++;
+        return [200,{success:true,data:{personas:llmPersonas()}}];
+      }
+      if(path==='/api/notify/llm/packs/import'&&method==='POST'){
+        const pack=knowledgePacks.find(item=>item.id===body.pack_id);
+        if(!pack)return [404,{success:false,message:'保存节点没有这个知识包'}];
+        const imported=[];
+        for(const path of body.paths||[]){
+          if(!pack.files.some(file=>file.path===path))continue;
+          let document=knowledgeDocuments.find(item=>item.source_pack===pack.id&&item.source_path===path);
+          if(!document){document={id:`k-import-${nextKnowledgeId++}`,title:path,filename:path,kind:'document',body:'保存节点知识包的内容',scope:{all_assistant_groups:true},source_pack:pack.id,source_path:path,revision:1};knowledgeDocuments.push(document);}
+          imported.push({path,ok:true,document:knowledgeMetadata(document)});
+        }
+        return [200,{success:true,data:{pack_id:pack.id,imported,skipped:[]}}];
+      }
       if (path === '/api/notify/llm/providers' && method === 'PUT') {
         if (body.expected_revision != null && body.expected_revision !== revision) {
           return [409, { success: false, data: { code: 'revision_conflict', current_revision: revision } }];

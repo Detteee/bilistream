@@ -1,0 +1,533 @@
+use super::*;
+use crate::cluster::membership::{Change, DecisionKind, Membership, SetupRequest};
+use crate::cluster::peer_auth::{random_id, set_response_fault, PeerClient, ResponseFault};
+use crate::notify::store as notify_store;
+use axum::extract::Request as HttpRequest;
+use axum::middleware::{self, Next};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::net::TcpListener;
+
+struct Installation {
+    directory: PathBuf,
+    membership: Membership,
+    address: String,
+    calls: Arc<AtomicUsize>,
+    hide_response: Arc<AtomicBool>,
+    auth: Arc<AuthState>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Installation {
+    async fn new(name: &str, create: bool) -> Self {
+        let directory = std::env::temp_dir().join(format!(
+            "bilistream-shared-editor-http-{}",
+            random_id().unwrap()
+        ));
+        let store = Store::open(directory.join("data"), directory.join("key")).unwrap();
+        let mut config = crate::test_support::config(name, 0);
+        config.cluster.enabled = false;
+        store
+            .write("config.json", serde_json::to_value(config).unwrap())
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let membership = Membership::new(Arc::clone(&store));
+        membership
+            .setup(
+                SetupRequest {
+                    operation_id: random_id().unwrap(),
+                    expected_local_revision: 0,
+                    node_id: name.into(),
+                    name: name.into(),
+                    api_url: address.clone(),
+                    priority: 1,
+                },
+                create,
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let auth = AuthState::open(store, None).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let hide_response = Arc::new(AtomicBool::new(false));
+        let fault = Arc::clone(&hide_response);
+        let fixture = axum::Router::new()
+            .route(
+                "/api/shared-forward-fixture",
+                axum::routing::post(forward_fixture),
+            )
+            .layer(middleware::from_fn(
+                crate::webui::listen::require_webui_auth,
+            ))
+            .layer(Extension(Arc::new(tokio::sync::Semaphore::new(1))))
+            .layer(Extension(Arc::clone(&auth)));
+        let app = crate::webui::server::build_app(crate::AppState::new(), Arc::clone(&auth))
+            .merge(fixture)
+            .layer(middleware::from_fn(
+                move |request: HttpRequest, next: Next| {
+                    let counter = Arc::clone(&counter);
+                    let fault = Arc::clone(&fault);
+                    async move {
+                        let shared = request.uri().path() == peer_call::routes::NOTIFY_SHARED.path;
+                        if shared {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let response = next.run(request).await;
+                        if shared && fault.load(Ordering::SeqCst) {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        } else {
+                            response
+                        }
+                    }
+                },
+            ));
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        Self {
+            directory,
+            membership,
+            address,
+            calls,
+            hide_response,
+            auth,
+            server,
+        }
+    }
+
+    fn store(&self) -> &Arc<Store> {
+        self.membership.store()
+    }
+
+    fn isolated_writer(&self) {
+        let mut value = self.store().read("config.json").unwrap().unwrap().value;
+        value["cluster"]["enabled"] = json!(false);
+        self.store().write("config.json", value).unwrap();
+    }
+
+    async fn call(&self, target: &str, body: Value) -> io::Result<(u16, Value)> {
+        let client = PeerClient::new(Duration::from_secs(5)).unwrap();
+        let response = peer_call::send_ordinary_with(
+            &self.membership,
+            &client,
+            target,
+            peer_call::routes::NOTIFY_SHARED,
+            serde_json::to_vec(&body).unwrap(),
+            Duration::from_secs(5),
+        )
+        .await?;
+        Ok((
+            response.status,
+            serde_json::from_slice(&response.body).unwrap(),
+        ))
+    }
+}
+
+async fn forward_fixture(
+    permit: ResourcePermit,
+    authority: Mutation,
+    Json(request): Json<Request>,
+) -> Response {
+    forward_with(
+        authority,
+        "ny".into(),
+        request,
+        operations::Permit::Write(permit),
+        |_| Ok("ny".into()),
+    )
+    .await
+}
+
+impl Drop for Installation {
+    fn drop(&mut self) {
+        set_response_fault(&self.address, None);
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+async fn paired() -> (Installation, Installation) {
+    crate::install_crypto_provider();
+    let writer = Installation::new("ny", true).await;
+    let source = Installation::new("ca", false).await;
+    let identity = writer.membership.identity().unwrap();
+    let operation = writer
+        .membership
+        .begin(
+            random_id().unwrap(),
+            writer.membership.manifest().unwrap().unwrap().revision,
+            identity.public().member_id.clone(),
+            Change::Add {
+                target_url: source.address.clone(),
+            },
+        )
+        .unwrap();
+    let receipt = source
+        .membership
+        .reserve_pairing(operation.intent.clone(), |_| Ok(()))
+        .unwrap();
+    let proposal = writer
+        .membership
+        .propose(operation.intent.operation_id, Some(receipt))
+        .unwrap();
+    for node in [&writer, &source] {
+        let prepared = node
+            .membership
+            .prepare(proposal.clone(), || async { Ok(()) })
+            .await
+            .unwrap();
+        writer
+            .membership
+            .record_prepare(proposal.intent.operation_id.clone(), prepared)
+            .unwrap();
+    }
+    let decision = writer
+        .membership
+        .decide(proposal.intent.operation_id.clone(), DecisionKind::Commit)
+        .unwrap();
+    for node in [&writer, &source] {
+        let installed = node
+            .membership
+            .apply_decision(decision.clone())
+            .unwrap()
+            .unwrap();
+        writer
+            .membership
+            .record_installed(proposal.intent.operation_id.clone(), installed)
+            .unwrap();
+    }
+    let finished = writer
+        .membership
+        .decide_finish(proposal.intent.operation_id)
+        .unwrap();
+    for node in [&writer, &source] {
+        node.membership.apply_finish(finished.clone()).unwrap();
+        node.isolated_writer();
+    }
+    (writer, source)
+}
+
+#[tokio::test]
+async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_local_transport() {
+    let (writer, source) = paired().await;
+    let saved = crate::notify::NotifyConfig::default();
+    notify_store::save_config(writer.store(), &saved, None).unwrap();
+    let mut local = saved.clone();
+    local.qq.api_base = "http://127.0.0.1:19993".into();
+    notify_store::save_config(source.store(), &local, None).unwrap();
+    for index in 0..4 {
+        source
+            .store()
+            .write("shared-test-padding", json!(index))
+            .unwrap();
+    }
+    let local_revision = notify_store::save_config(source.store(), &local, None).unwrap();
+    let (status, read) = source
+        .call("ny", json!({"operation":"settings","payload":{}}))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(read["success"], true);
+    let writer_revision = read["data"]["revision"].as_u64().unwrap();
+    assert_ne!(local_revision, writer_revision);
+    assert_eq!(read["shared_edit"]["writer"], "ny");
+    assert!(read["data"]["llm"].get("participation").is_none());
+    assert!(read["data"]["llm"].get("stickers").is_none());
+    let binding = read["shared_edit"]["binding"].clone();
+    let command = |revision, enabled| {
+        json!({
+            "binding":binding,"operation":"config",
+            "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled}}}
+        })
+    };
+    let (status, failed) = source
+        .call("ny", command(local_revision, true))
+        .await
+        .unwrap();
+    assert_eq!(status, 409, "{failed}");
+    assert!(
+        !notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let (status, accepted) = source
+        .call("ny", command(writer_revision, true))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["shared_edit"]["binding"], binding);
+    assert!(
+        notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let (status, stale) = source
+        .call("ny", command(writer_revision, false))
+        .await
+        .unwrap();
+    assert_eq!(status, 409, "{stale}");
+    assert!(
+        notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let copy = notify_store::export_copy(writer.store()).unwrap();
+    notify_store::accept_copy_as(source.store(), &copy, None, crate::storage::now()).unwrap();
+    let replicated = notify_store::load_config(source.store()).unwrap().0;
+    assert!(replicated.llm.enabled);
+    assert_eq!(replicated.qq.api_base, local.qq.api_base);
+}
+
+#[tokio::test]
+async fn signed_editor_bad_response_after_commit_never_replays_and_readback_proves_saved_value() {
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (_, read) = source
+        .call("ny", json!({"operation":"settings","payload":{}}))
+        .await
+        .unwrap();
+    let previous = writer.calls.load(Ordering::SeqCst);
+    set_response_fault(&writer.address, Some(ResponseFault::TamperBody));
+    let response = source
+        .call("ny", json!({
+            "binding":read["shared_edit"]["binding"],"operation":"config",
+            "payload":{"expected_revision":read["data"]["revision"],"config":{"llm":{"enabled":true}}}
+        }))
+        .await;
+    set_response_fault(&writer.address, None);
+    assert!(response.is_err());
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 1);
+    assert!(
+        notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let (status, reread) = source
+        .call(
+            "ny",
+            json!({
+                "binding":read["shared_edit"]["binding"],"operation":"settings","payload":{}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{reread}");
+    assert_eq!(reread["data"]["config"]["llm"]["enabled"], true);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 2);
+}
+
+#[tokio::test]
+async fn unsigned_401_after_shared_commit_does_not_replay_the_command() {
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (_, read) = source
+        .call("ny", json!({"operation":"settings","payload":{}}))
+        .await
+        .unwrap();
+    let previous = writer.calls.load(Ordering::SeqCst);
+    writer.hide_response.store(true, Ordering::SeqCst);
+    let response = source
+        .call("ny", json!({
+            "binding":read["shared_edit"]["binding"],"operation":"config",
+            "payload":{"expected_revision":read["data"]["revision"],"config":{"llm":{"enabled":true}}}
+        }))
+        .await;
+    writer.hide_response.store(false, Ordering::SeqCst);
+    assert!(response.is_err());
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 1);
+    assert!(
+        notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn signed_editor_rejects_old_namespace_and_browser_access_to_peer_only_route() {
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (_, read) = source
+        .call("ny", json!({"operation":"settings","payload":{}}))
+        .await
+        .unwrap();
+    let local = writer
+        .store()
+        .read(membership::LOCAL_RECORD)
+        .unwrap()
+        .unwrap();
+    writer
+        .store()
+        .write(membership::LOCAL_RECORD, local.value)
+        .unwrap();
+    let (status, refused) = source
+        .call("ny", json!({
+            "binding":read["shared_edit"]["binding"],"operation":"config",
+            "payload":{"expected_revision":read["data"]["revision"],"config":{"llm":{"enabled":true}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["data"]["code"], "shared_binding_changed");
+    assert_eq!(refused["data"]["outcome"], "not_sent");
+    assert!(
+        !notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}{}",
+            writer.address,
+            peer_call::routes::NOTIFY_SHARED.path
+        ))
+        .header("origin", &writer.address)
+        .json(&json!({"operation":"settings","payload":{}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn browser_source_checks_origin_and_auth_then_reports_one_forward_with_unknown_outcome() {
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/api/shared-forward-fixture", source.address);
+    let response = client
+        .post(&endpoint)
+        .header("origin", &source.address)
+        .json(&json!({"operation":"settings","payload":{}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let read = response.json::<Value>().await.unwrap();
+    assert_eq!(read["shared_edit"]["writer"], "ny");
+    let command = json!({
+        "binding":read["shared_edit"]["binding"],"operation":"config",
+        "payload":{"expected_revision":read["data"]["revision"],"config":{"llm":{"enabled":true}}}
+    });
+    let previous = writer.calls.load(Ordering::SeqCst);
+    let rejected = client
+        .post(&endpoint)
+        .header("origin", "https://unrelated.example")
+        .json(&command)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("origin", source.address.parse().unwrap());
+    headers.insert(
+        "host",
+        source
+            .address
+            .trim_start_matches("http://")
+            .parse()
+            .unwrap(),
+    );
+    let stale = Mutation::browser(
+        Arc::clone(&source.auth),
+        Some(crate::webui::listen::AuthGeneration(Some(u64::MAX))),
+        headers,
+    );
+    let refused = forward_with(
+        stale,
+        "ny".into(),
+        serde_json::from_value(command.clone()).unwrap(),
+        operations::Permit::admit(false).unwrap_or_else(|_| panic!("test write slot")),
+        |_| Ok("ny".into()),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous);
+    assert!(
+        !notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    writer.hide_response.store(true, Ordering::SeqCst);
+    let response = client
+        .post(&endpoint)
+        .header("origin", &source.address)
+        .json(&command)
+        .send()
+        .await
+        .unwrap();
+    writer.hide_response.store(false, Ordering::SeqCst);
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let unknown = response.json::<Value>().await.unwrap();
+    assert_eq!(unknown["data"]["outcome"], "unknown");
+    assert_eq!(unknown["data"]["code"], "shared_outcome_unknown");
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 1);
+    assert!(
+        notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    assert!(
+        !notify_store::load_config(source.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    let response = client
+        .post(&endpoint)
+        .header("origin", &source.address)
+        .json(&json!({
+            "binding":read["shared_edit"]["binding"],"operation":"settings","payload":{}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let reread = response.json::<Value>().await.unwrap();
+    assert_eq!(reread["data"]["config"]["llm"]["enabled"], true);
+    assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 2);
+}

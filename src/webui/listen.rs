@@ -303,6 +303,14 @@ impl AuthState {
         path_and_query: String,
     ) -> Response {
         use crate::cluster::membership::{operation_intent, operation_trust, trust_snapshot};
+        let shared_permit = if route.path == crate::cluster::peer_call::routes::NOTIFY_SHARED.path {
+            match super::api::notify_shared::admit_peer(&request) {
+                Ok(permit) => Some(permit),
+                Err(response) => return *response,
+            }
+        } else {
+            None
+        };
         let (parts, body) = request.into_parts();
         // Byte cap before any parsing; bodies are hashed exactly as received.
         let Ok(bytes) = axum::body::to_bytes(body, route.max_request_bytes).await else {
@@ -315,6 +323,7 @@ impl AuthState {
         // background task or membership guard.
         let auth = Arc::clone(self);
         tokio::spawn(async move {
+            let _shared_permit = shared_permit;
             let operation = class == crate::cluster::peer_call::RouteClass::Operation;
             let _gate = if operation {
                 None

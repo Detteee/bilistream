@@ -1,5 +1,5 @@
 // Render the unified source list and full-text editor from panel-owned state.
-import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty, knowledgeDownloadPath } from './notify-llm-knowledge-view.js';
+import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty } from './notify-llm-knowledge-view.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 
 function el(doc,tag,className,text) {
@@ -56,7 +56,7 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     const actions=el(doc,'div','notify-llm-source-actions');
     if(row.doc) {
       actions.append(button(doc,'打开',disabled,()=>handlers.openKnowledgeFile?.(row.doc.id)));
-      const download=el(doc,'a','btn-ghost compact-btn','下载');download.href=knowledgeDownloadPath(row.doc.id);download.setAttribute('download',row.doc.filename);actions.append(download);
+      actions.append(button(doc,'下载',disabled,()=>handlers.downloadKnowledgeFile?.(row.doc.id)));
       const remove=button(doc,'删除',writeDisabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';remove.dataset.knowledgeWrite='';actions.append(remove);
     } else if(row.pack) {const importButton=button(doc,'导入文档',writeDisabled,()=>handlers.selectKnowledgeImport?.(row.pack.id));importButton.dataset.knowledgeWrite='';actions.append(importButton);}
     else if(row.missing) {const remove=button(doc,'移除来源',writeDisabled,()=>handlers.removeKnowledgeSource?.(row.key));remove.dataset.knowledgeWrite='';actions.append(remove);}
@@ -94,7 +94,7 @@ export function updateKnowledgeAvailability(els,state,disabled=false) {
   for(const container of [els.knowledgeList,els.knowledgeEditorScopeList]) {
     for(const control of container?.querySelectorAll?.('[data-knowledge-write], input') || [])control.disabled=writeDisabled;
   }
-  if(els.knowledgeEditorSave)els.knowledgeEditorSave.disabled=writeDisabled || !knowledgeDraftDirty(state.knowledgeDraft);
+  if(els.knowledgeEditorSave)els.knowledgeEditorSave.disabled=writeDisabled || Boolean(state.knowledgeDraft?.needsBaseline) || !knowledgeDraftDirty(state.knowledgeDraft);
   if(els.knowledgeImportSubmit)els.knowledgeImportSubmit.disabled=writeDisabled || !els.knowledgeImportPack?.value;
   if(els.knowledgeEditorCancel)els.knowledgeEditorCancel.disabled=disabled;
   if(els.knowledgeEditorReload){els.knowledgeEditorReload.hidden=!state.knowledgeDraft;els.knowledgeEditorReload.disabled=disabled;}
@@ -116,6 +116,12 @@ function renderEditor(doc,els,view,state,handlers,disabled) {
   if(els.knowledgeEditorSave) {els.knowledgeEditorSave.disabled=disabled || !knowledgeDraftDirty(draft);els.knowledgeEditorSave.textContent=draft.id ? '保存文档' : '创建文档';}
   if(els.knowledgeEditorCancel) els.knowledgeEditorCancel.disabled=disabled;
   if(els.knowledgeEditorHelp) els.knowledgeEditorHelp.textContent=draft.kind==='glossary' ? '每行记录一个词及含义：词 = 意思 | 可选的接话提示。也支持 Markdown 表格；说明行以 # 开头。' : '在这里编辑完整说明，保存后可立即检索。支持 Markdown 和纯文本。';
+  let resolve=doc.getElementById('notify-llm-knowledge-editor-end-wait');
+  if(!resolve){resolve=button(doc,'结束等待并保留草稿',disabled,()=>handlers.endKnowledgeWait?.());resolve.id='notify-llm-knowledge-editor-end-wait';els.knowledgeEditor.append(resolve);}
+  resolve.hidden=!state.knowledgePublicationPending?.checkedBinding||state.knowledgePublicationPending?.kind==='import';resolve.disabled=disabled;
+  let createNew=doc.getElementById('notify-llm-knowledge-editor-create-new');
+  if(!createNew){createNew=button(doc,'作为新的独立文档创建',disabled,()=>handlers.createFromRetainedDraft?.());createNew.id='notify-llm-knowledge-editor-create-new';els.knowledgeEditor.append(createNew);}
+  createNew.hidden=!draft.needsBaseline||Boolean(draft.id)||!state.knowledgeUnresolvedCreation?.checkedBinding;createNew.disabled=disabled;
 }
 
 function renderImport(doc,els,view,state,handlers,disabled) {
@@ -135,6 +141,18 @@ function renderImport(doc,els,view,state,handlers,disabled) {
   if(els.knowledgeImportScopeGroups) {els.knowledgeImportScopeGroups.checked=scope!=='all';els.knowledgeImportScopeGroups.disabled=disabled;}
   renderKnowledgeGroups(doc,els.knowledgeImportScopeList,view.assistantGroups || [],scope,disabled,()=>handlers.syncKnowledgeImportScope?.(),'notify-llm-import-scope-id');
   if(els.knowledgeImportSubmit) els.knowledgeImportSubmit.disabled=disabled || !selected;
+  let reread=doc.getElementById('notify-llm-knowledge-import-reread');
+  if(!reread&&els.knowledgeImportPanel){
+    reread=button(doc,'重新读取并核对导入',disabled,()=>handlers.rereadImport?.());
+    reread.id='notify-llm-knowledge-import-reread';els.knowledgeImportPanel.append(reread);
+  }
+  if(reread){reread.hidden=state.knowledgePublicationPending?.kind!=='import';reread.disabled=disabled;}
+  let accept=doc.getElementById('notify-llm-knowledge-import-accept');
+  if(!accept&&els.knowledgeImportPanel){
+    accept=button(doc,'确认保留当前导入结果',disabled,()=>handlers.acceptImportResult?.());
+    accept.id='notify-llm-knowledge-import-accept';els.knowledgeImportPanel.append(accept);
+  }
+  if(accept){accept.hidden=state.knowledgePublicationPending?.kind!=='import'||!state.knowledgePublicationPending.checked;accept.disabled=disabled;}
 }
 
 function renderPreview(doc,els,view,state,disabled) {
@@ -155,7 +173,7 @@ export function renderKnowledgePreview(doc,els,state) {
     const request=state.knowledgePreviewRequest;
     const changed=String(els.knowledgePreviewText?.value || '').trim()!==request.text
       || (Number(els.knowledgePreviewGroup?.value)||null)!==request.localId;
-    rows.push(el(doc,'p','settings-help-text',`预览请求：${request.label} · ${request.text}。按已保存规则读取。`));
+    rows.push(el(doc,'p','settings-help-text',`预览请求：本机 · ${request.label} · ${request.text}。按本机已同步的规则读取。`));
     rows.push(el(doc,'p','settings-help-text',request.modelCalled===false?'服务器未调用模型；以下是参考文本，不包含逐条来源回显。':'以下是参考文本；模型调用状态未回传。'));
     if(state.knowledgePreviewFailed)rows.push(el(doc,'p','settings-help-text','重新读取失败，以下保留上次成功预览。'));
     if(changed)rows.push(el(doc,'p','settings-help-text','输入已修改，以下仍是上次请求的结果。'));

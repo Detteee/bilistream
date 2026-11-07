@@ -212,6 +212,24 @@ pub(crate) fn build_app(state: AppState, auth: std::sync::Arc<super::listen::Aut
         )
         .route("/config", get(api::get_config).post(api::update_config))
         .route("/notify", get(api::get_notify).put(api::update_notify))
+        .route(
+            "/notify/shared/read",
+            post(api::notify_shared::read).layer(axum::extract::DefaultBodyLimit::max(
+                api::notify_shared::REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/notify/shared/write",
+            post(api::notify_shared::write).layer(axum::extract::DefaultBodyLimit::max(
+                api::notify_shared::REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/cluster/v1/notify/shared",
+            post(api::notify_shared::peer).layer(axum::extract::DefaultBodyLimit::max(
+                api::notify_shared::REQUEST_BYTES,
+            )),
+        )
         .route("/notify/groups", put(api::update_notify_groups))
         .route("/notify/llm/providers", put(api::update_llm_providers))
         .route(

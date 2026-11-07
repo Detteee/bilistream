@@ -2,6 +2,7 @@
 // 纯 DOM/纯函数测试，不连网；只验证面板契约，不启动浏览器。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { SHARED_METADATA } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 // dom.js -> dialog.js 在模块顶层就会登记 document 监听，必须先给一个桩。
@@ -881,19 +882,19 @@ test('初始化前的 writer 状态会限制写入；切回本机后成员档案
   globalThis.document = doc;
   globalThis.fetch = async (url, options = {}) => {
     calls.push({ url: String(url), options });
-    if (String(url) === '/api/notify' && options.method === 'PUT') {
-      const body = JSON.parse(options.body);
+    if (String(url) === '/api/notify/shared/write' && options.method === 'POST') {
+      const body = JSON.parse(options.body).payload;
       return {
         status: 200,
         ok: true,
-        text: async () => JSON.stringify({ success: true, data: { revision: 12, config: { llm: body.config.llm } } }),
+        text: async () => JSON.stringify({ success: true, data: { revision: 12, config: { llm: body.config.llm } }, shared_edit:SHARED_METADATA }),
       };
     }
     return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: {} }) };
   };
   try {
     notifyLlmStatus({ openid_writer: { node_id: 'remote', is_local: false } });
-    notifyLlmUpdate(notifyData({ profiles: [] }));
+    notifyLlmUpdate(notifyData({ profiles: [] }),{response:{data:notifyData({profiles:[]}),shared_edit:SHARED_METADATA}});
     initNotifyLlm(async () => {});
     const membersSwitch = doc.getElementById('notify-llm-switch-members');
     assert.ok(membersSwitch, '缺少 members 开关');
@@ -904,9 +905,11 @@ test('初始化前的 writer 状态会限制写入；切回本机后成员档案
     assert.equal(membersSwitch.disabled, false, 'members 已接线，不该置灰');
     membersSwitch.checked = false;
     await doc.getElementById('notify-llm-save-config').listeners.get('click')();
-    const put = calls.find(call => call.options.method === 'PUT' && call.url === '/api/notify');
-    assert.ok(put, '没有走 PUT /api/notify');
-    const body = JSON.parse(put.options.body);
+    const put = calls.find(call => call.options.method === 'POST' && call.url === '/api/notify/shared/write');
+    assert.ok(put, '没有走有绑定的共用设置命令');
+    const envelope = JSON.parse(put.options.body);
+    assert.equal(envelope.operation,'config');assert.deepEqual(envelope.binding,SHARED_METADATA.binding);
+    const body = envelope.payload;
     assert.equal(body.expected_revision, 11);
     assert.equal(body.config.llm.members, false);
   } finally {
@@ -915,7 +918,7 @@ test('初始化前的 writer 状态会限制写入；切回本机后成员档案
   }
 });
 
-test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async () => {
+test('删除成员档案使用有绑定的命令，保留 local_id 与 key', async () => {
   const doc = makeDocument();
   doc.body = new FakeElement('body');
   const previousDocument = globalThis.document;
@@ -924,20 +927,22 @@ test('删除成员档案发出 DELETE，查询串带 local_id 与 key', async ()
   globalThis.document = doc;
   globalThis.fetch = async (url, options = {}) => {
     calls.push({ url: String(url), options });
-    return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: { revision: 12 } }) };
+    return { status: 200, ok: true, text: async () => JSON.stringify({ success: true, data: { revision: 12 }, shared_edit:SHARED_METADATA }) };
   };
   try {
     initNotifyLlm(async () => {});
     notifyLlmStatus({ openid_writer: { node_id: 'local', is_local: true } });
-    notifyLlmUpdate(notifyData({ profiles: [member({ local_id: 3, key: 'fedcba9876543210' })] }));
+    const current={...notifyData({profiles:[member({local_id:3,key:'fedcba9876543210'})]}),revision:13};
+    notifyLlmUpdate(current,{response:{data:current,shared_edit:SHARED_METADATA}});
     const rows = findByClass(llmElements(doc).memoryDetail, 'notify-llm-memory-row');
     assert.equal(rows.length, 1);
     const button = findByClass(rows[0], 'notify-llm-memory-delete')[0];
     assert.ok(button, '缺少单条删除按钮');
     await button.listeners.get('click')();
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].options.method, 'DELETE');
-    assert.equal(calls[0].url, '/api/notify/llm/members?local_id=3&key=fedcba9876543210');
+    assert.equal(calls[0].options.method, 'POST');
+    assert.equal(calls[0].url, '/api/notify/shared/write');
+    assert.deepEqual(JSON.parse(calls[0].options.body),{operation:'member_delete',payload:{local_id:3,key:'fedcba9876543210'},binding:SHARED_METADATA.binding});
     assert.equal(memberDeletePath(3, 'fedcba9876543210'), '/api/notify/llm/members?local_id=3&key=fedcba9876543210');
   } finally {
     globalThis.document = previousDocument;

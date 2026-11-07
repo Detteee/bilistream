@@ -166,6 +166,12 @@ pub(crate) mod routes {
         8192,
         crate::notify::llm::knowledge::replication::MAX_BODY_BYTES + 1024,
     );
+    pub(crate) const NOTIFY_SHARED: RoutePolicy = route(
+        "POST",
+        "/api/cluster/v1/notify/shared",
+        crate::webui::api::notify_shared::REQUEST_BYTES,
+        crate::webui::api::notify_shared::RESPONSE_BYTES,
+    );
     pub(crate) const DANMAKU_BOT_HEAD: RoutePolicy =
         route("GET", "/api/cluster/v1/danmaku-bot", 0, 4096);
     pub(crate) const DANMAKU_BOT_PULL: RoutePolicy = route(
@@ -228,6 +234,7 @@ const TABLE: &[(RoutePolicy, RouteClass)] = &[
     (routes::EXPORT_CONFIG, RouteClass::PeerOnly),
     (routes::YT_INDEX, RouteClass::PeerOnly),
     (routes::HISTORY, RouteClass::PeerOnly),
+    (routes::NOTIFY_SHARED, RouteClass::PeerOnly),
     (routes::HISTORY_CLEAN, RouteClass::PeerOnly),
     (routes::APPLY_NODE_MODE, RouteClass::PeerOnly),
     (routes::SYNC_CONFIG, RouteClass::PeerOnly),

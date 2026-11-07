@@ -1,6 +1,7 @@
 // 接话判定：纯函数、渲染、三态密钥、脏标记、错误映射与页面骨架。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 // dom.js / dialog.js 在模块加载时就挂 document 监听，所以先给个空壳再动态 import。
@@ -173,6 +174,7 @@ async function withPanel(decide, run, options = {}) {
     });
   };
   const panel = createLlmPanel({ onReload: async () => { state.reloads += 1; if (options.reloadData) panel.update(options.reloadData); } });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(decide));

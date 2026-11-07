@@ -1,6 +1,7 @@
 // 联网搜索多源、知识库与开播通知：渲染、三态密钥、脏标记、409/400 与客户端校验。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
@@ -216,6 +217,7 @@ async function withPanel(search, run, options = {}) {
     state.reloads += 1;
     await options.onReload?.(panel, state);
   } });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(notifyData(search, options.llm, options.extra || {}));

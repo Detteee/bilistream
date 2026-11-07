@@ -9,6 +9,7 @@ import { checkUsageTrendMapping } from './usage-trend-checks.mjs';
 import { checkUsageNavigation } from './usage-navigation-checks.mjs';
 import { checkLearningUsageLink } from './learning-checks.mjs';
 import { checkUsageHeatmap } from './usage-heatmap-checks.mjs';
+import { checkSharedSettings } from './shared-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -103,7 +104,9 @@ try {
   const navigationOnly = process.env.MOCK_CHECKS === 'usage-navigation';
   const learningUsageOnly = process.env.MOCK_CHECKS === 'learning-usage';
   const heatmapOnly = process.argv.includes('--heatmap') || process.env.MOCK_CHECKS === 'usage-heatmap';
-  if (heatmapOnly) await checkUsageHeatmap(tools);
+  const sharedOnly = process.argv.includes('--shared') || process.env.MOCK_CHECKS === 'shared-settings';
+  if (sharedOnly) await checkSharedSettings(tools);
+  else if (heatmapOnly) await checkUsageHeatmap(tools);
   else if (trendOnly) await checkUsageTrendMapping(tools);
   else if (navigationOnly) await checkUsageNavigation(tools);
   else if (learningUsageOnly) await checkLearningUsageLink(tools);
@@ -111,7 +114,7 @@ try {
     await checkUsageDashboard(tools);
     await checkProviderSettings(tools);
   }
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : ['usage', 'providers'], widths: heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: sharedOnly ? ['shared-settings'] : heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : ['usage', 'providers'], widths: heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
   if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
   console.log(`Compiled browser validation passed: ${captureDir}`);
 } catch (error) {

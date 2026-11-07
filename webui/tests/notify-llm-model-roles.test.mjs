@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture, SHARED_METADATA } from './shared-settings-fixture.mjs';
 
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
@@ -99,6 +100,7 @@ async function withPanel(run, options = {}) {
   const original = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
   const doc = makeDocument(); const calls = [];
   let saved = { ...data(options.llm ?? roleConfig, options.providers ?? providers()), groups: options.groups || [] };
+  if (options.sharedMetadata) saved.shared_edit = options.sharedMetadata;
   globalThis.document = doc;
   globalThis.window = { confirm: () => true };
   globalThis.fetch = async (url, init = {}) => {
@@ -110,7 +112,8 @@ async function withPanel(run, options = {}) {
     return response(200, { success: true, data: saved });
   };
   const panel = createLlmPanel({ onReload: async () => panel.update(options.reloadData?.() || saved) });
-  panel.wire(); panel.status({ openid_writer: { node_id: 'local', is_local: true } }); panel.update(saved);
+  if (!options.sharedWire) installSharedFixture(panel);
+  panel.wire(); panel.status(options.status || { openid_writer: { node_id: 'local', is_local: true } }); panel.update(saved);
   try { await run({ doc, els: llmElements(doc), panel, calls, saved: () => saved }); }
   finally {
     globalThis.document = original.document; globalThis.fetch = original.fetch;
@@ -158,6 +161,140 @@ test('writer refresh preserves draft controls and revisions while blocking each 
   });
 });
 
+const remoteMetadata = (writer, namespace) => ({ version: 1, writable: true, writer, binding: { writer, namespace: namespace.repeat(64) } });
+
+test('remote editor sends its authoritative revision and binding directly without navigation', async () => {
+  const shared = remoteMetadata('ny','b');
+  let saved;
+  await withPanel(async ({ els,panel,calls }) => {
+    assert.equal(panel.state.writer.writable,true);
+    assert.equal(els.managementLink.hidden,true);
+    els.pins.value='远端保存';els.pins.dispatch('input');
+    await els.saveConfig.click();
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].path,'/api/notify/shared/write');
+    assert.equal(calls[0].body.operation,'config');
+    assert.deepEqual(calls[0].body.binding,shared.binding);
+    assert.equal(calls[0].body.payload.expected_revision,11);
+    assert.deepEqual(calls[0].body.payload.config.llm.pins,['远端保存']);
+    assert.equal(panel.state.dirty,false);
+    assert.equal(panel.state.view.revision,12);
+  },{sharedWire:true,sharedMetadata:shared,status:{openid_writer:{node_id:'ny',is_local:false}},
+    reloadData:()=>saved,
+    respond:request=>{saved={...data(request.body.payload.config.llm,providers(),12),shared_edit:shared};return response(200,{success:true,data:saved,shared_edit:shared});}});
+});
+
+test('same numeric versions on a new writer preserve all original dirty namespaces', async () => {
+  const original=remoteMetadata('ny','b');const moved=remoteMetadata('jp','c');
+  await withPanel(async ({doc,els,panel,calls})=>{
+    els.pins.value='原共用草稿';els.pins.dispatch('input');
+    els.searchUses.value='3';els.searchUses.dispatch('input');
+    els.decideModel.value='原判定草稿';els.decideModel.dispatch('input');
+    els.decideKey.value='private-key';els.decideKey.dispatch('input');
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    doc.getElementById('notify-llm-provider-key-p1').value='provider-key';
+    els.personaContent.value='保留人格'.repeat(16384);els.personaContent.dispatch('input');
+    panel.status({openid_writer:{node_id:'jp',is_local:false}});
+    panel.update({...data(),shared_edit:moved});
+    assert.equal(els.pins.value,'原共用草稿');assert.equal(els.decideKey.value,'private-key');
+    assert.equal(els.personaContent.value.length,'保留人格'.length*16384);
+    for(const baseline of [panel.state.commonBinding,panel.state.searchVersions.binding,panel.state.decideVersions.binding,panel.state.providerVersions.binding,panel.state.personaBaseline.sharedEdit.binding])assert.deepEqual(baseline,original.binding);
+    assert.equal(panel.state.commonConflict,true);assert.equal(panel.state.searchConflict,true);assert.equal(panel.state.decideConflict,true);assert.equal(panel.state.providerConflict,true);
+    window.confirm=()=>false;
+    await els.searchSave.click();await els.decideSave.click();await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls.length,0);
+  },{sharedWire:true,sharedMetadata:original,status:{openid_writer:{node_id:'ny',is_local:false}}});
+});
+
+test('late old-writer success cannot advance the new view and enters non-replayable pending', async () => {
+  const original=remoteMetadata('ny','b');const moved=remoteMetadata('jp','c');
+  let release;
+  await withPanel(async ({els,panel,calls})=>{
+    els.pins.value='飞行中草稿';els.pins.dispatch('input');
+    const save=els.saveConfig.click();
+    panel.status({openid_writer:{node_id:'jp',is_local:false}});panel.update({...data({...roleConfig,pins:['新节点内容']}),shared_edit:moved});
+    release();await save;
+    assert.deepEqual(panel.state.view.sharedEdit.binding,moved.binding);
+    assert.deepEqual(panel.state.commonPending.binding,original.binding);
+    assert.equal(panel.state.view.revision,11);assert.equal(els.pins.value,'飞行中草稿');
+    await els.saveConfig.click();assert.equal(calls.length,1);
+  },{sharedWire:true,sharedMetadata:original,status:{openid_writer:{node_id:'ny',is_local:false}},
+    respond:request=>new Promise(resolve=>{release=()=>resolve(response(200,{success:true,data:data(request.body.payload.config.llm,providers(),12),shared_edit:original}));})});
+});
+
+test('search unknown result blocks repeated clicks and preserves write-only draft', async()=>{
+  const shared=remoteMetadata('ny','b');
+  await withPanel(async({els,panel,calls})=>{
+    els.searchUses.value='3';els.searchUses.dispatch('input');
+    await els.searchSave.click();
+    assert.deepEqual(panel.state.searchPending.binding,shared.binding);
+    await els.searchSave.click();assert.equal(calls.length,1);
+    assert.equal(els.searchUses.value,'3');
+    assert.equal(calls[0].body.operation,'search');
+  },{sharedWire:true,sharedMetadata:shared,status:{openid_writer:{node_id:'ny',is_local:false}},respond:()=>response(503,{success:false,data:{outcome:'unknown',code:'shared_outcome_unknown'},message:'保存响应丢失'})});
+});
+
+test('post-commit provider 409 enters pending before conflict and cannot repeat the save',async()=>{
+  const shared=remoteMetadata('ny','b');
+  await withPanel(async({doc,els,panel,calls})=>{
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    doc.getElementById('notify-llm-provider-name-p1').value='提交后的提供商';
+    doc.getElementById('notify-llm-provider-key-p1').value='retained-secret';
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.deepEqual(panel.state.providerPending.binding,shared.binding);
+    assert.equal(panel.state.providerConflict,false);
+    assert.match(els.providerError.textContent,/待核对/);
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(calls.length,1);assert.equal(panel.state.providerKeys.get('p1'),'retained-secret');
+    assert.equal(calls[0].body.operation,'providers');
+    const recovery=doc.getElementById('notify-provider-recovery');
+    assert.ok(recovery);
+  },{sharedWire:true,sharedMetadata:shared,status:{openid_writer:{node_id:'ny',is_local:false}},respond:()=>response(409,{success:false,data:{code:'revision_conflict',outcome:'committed'},message:'已保存，随后目录变化'})});
+});
+
+test('post-commit search and Judge conflicts keep pending wording and do not auto reread or retry',async()=>{
+  const shared=remoteMetadata('ny','b');
+  for(const kind of ['search','decide'])await withPanel(async({els,panel,calls})=>{
+    if(kind==='search'){els.searchUses.value='3';els.searchUses.dispatch('input');await els.searchSave.click();await els.searchSave.click();}
+    else{els.decideModel.value='changed';els.decideModel.dispatch('input');await els.decideSave.click();await els.decideSave.click();}
+    assert.equal(calls.length,1);assert.deepEqual(panel.state[`${kind}Pending`].binding,shared.binding);
+    assert.match(els[`${kind}Error`].textContent,/待核对/);assert.doesNotMatch(els[`${kind}Error`].textContent,/重试/);
+  },{sharedWire:true,sharedMetadata:shared,status:{openid_writer:{node_id:'ny',is_local:false}},respond:()=>response(409,{success:false,data:{code:'revision_conflict',outcome:'committed'},message:'已保存'})});
+});
+
+test('unknown save can be compared with a new authority without replaying or relabelling the old operation', async()=>{
+  const original=remoteMetadata('ny','b');const moved=remoteMetadata('jp','c');
+  await withPanel(async({doc,els,panel,calls})=>{
+    els.searchUses.value='3';els.searchUses.dispatch('input');await els.searchSave.click();
+    panel.status({openid_writer:{node_id:'jp',is_local:false}});panel.update({...data(),shared_edit:moved});
+    const recovery=doc.getElementById('notify-shared-recovery-searchPending');
+    assert.ok(recovery);
+    await recovery.children[0].click();
+    assert.deepEqual(panel.state.searchPending.binding,original.binding);
+    assert.deepEqual(panel.state.searchPending.checkedBinding,moved.binding);
+    assert.match(els.searchError.textContent,/无法据此证明/);
+    assert.equal(els.searchUses.value,'3');
+    await recovery.children[1].click();
+    assert.equal(panel.state.searchPending,null);
+    assert.equal(calls.filter(call=>call.path.endsWith('/write')).length,1);
+    const read=calls.find(call=>call.path.endsWith('/read'));
+    assert.equal(read.body.binding,null);
+  },{sharedWire:true,sharedMetadata:original,status:{openid_writer:{node_id:'ny',is_local:false}},respond:request=>request.path.endsWith('/write')
+    ?response(503,{success:false,data:{outcome:'unknown'}})
+    :response(200,{success:true,data:data(),shared_edit:moved})});
+});
+
+test('a newer read in the same namespace prevents a late saved response from lowering revisions',async()=>{
+  const shared=remoteMetadata('ny','b');let release;
+  await withPanel(async({els,panel})=>{
+    els.pins.value='旧请求';els.pins.dispatch('input');const save=els.saveConfig.click();
+    panel.update({...data({...roleConfig,pins:['后来保存']},providers(),20),shared_edit:shared});
+    release();await save;
+    assert.equal(panel.state.view.revision,20);assert.deepEqual(panel.state.view.pins,['后来保存']);
+    assert.equal(els.pins.value,'旧请求');assert.ok(panel.state.commonPending);
+  },{sharedWire:true,sharedMetadata:shared,status:{openid_writer:{node_id:'ny',is_local:false}},respond:request=>new Promise(resolve=>{release=()=>resolve(response(200,{success:true,data:data(request.body.payload.config.llm,providers(),12),shared_edit:shared}));})});
+});
+
 test('independent provider success retains every ordinary common draft and advances only its acknowledged revision', async () => {
   const catalog = providers();
   await withPanel(async ({ doc, els, panel, calls }) => {
@@ -189,7 +326,7 @@ test('independent provider success retains every ordinary common draft and advan
     assert.equal(panel.state.commonRevision, 12);
   }, {
     groups:[{local_id:1,name:'示例群',assistant:true,enabled:true,present:true,active:true}],
-    reloadData: () => ({...data({ ...roleConfig, pins: ['另一窗口的内容'] }, catalog, 19),groups:[{local_id:1,name:'示例群',assistant:true,enabled:true,present:true,active:true}]}),
+    reloadData: () => ({...data({ ...roleConfig, pins: ['另一窗口的内容'] }, catalog, 19),secret_revision:4,groups:[{local_id:1,name:'示例群',assistant:true,enabled:true,present:true,active:true}]}),
     respond: request => response(200, { success: true, data: { providers: request.body.providers, revision: 12, secret_revision: 4 } }),
   });
 });
@@ -219,8 +356,8 @@ test('provider save preserves independent search and Judge keys with matching ac
     await doc.getElementById('notify-llm-provider-edit-p1').click();
     await doc.getElementById('notify-llm-provider-save-p1').click();
     assert.equal(els.searchUses.value,'3');assert.equal(els.decideModel.value,'待保存判定模型');assert.equal(els.decideKey.value,'staged-judge-key');
-    assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:4});
-    assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:4});
+    assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:4,binding:SHARED_METADATA.binding});
+    assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:4,binding:SHARED_METADATA.binding});
     assert.equal(panel.state.searchConflict,true);assert.equal(panel.state.decideConflict,true);
     globalThis.window.confirm=()=>false;await els.searchSave.click();await els.decideSave.click();
     assert.equal(calls.length,1);
@@ -276,8 +413,8 @@ test('common save preserves existing and newly created independent drafts edited
       assert.equal(els.searchUses.value,'4');
       assert.equal(els.decideModel.value,'请求期间的新判定草稿');
       assert.equal(els.decideKey.value,'later-private-key');
-      assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:3});
-      assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:3});
+      assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:3,binding:SHARED_METADATA.binding});
+      assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:3,binding:SHARED_METADATA.binding});
       assert.equal(panel.state.searchConflict,true);assert.equal(panel.state.decideConflict,true);
       globalThis.window.confirm=()=>false;await els.searchSave.click();await els.decideSave.click();
       assert.equal(calls.length,1);

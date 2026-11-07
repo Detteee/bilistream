@@ -4,6 +4,7 @@
 // 按钮点下去要做什么由调用方放进 `handlers`——两者都用可选调用，所以这一层
 // 可以拿假 document 单独渲染，也可以在测试里不传回调。
 import { formatUtc8 } from './notify-state.js';
+import { sharedBinding, sameSharedBinding } from './notify-shared.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
 import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
 import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
@@ -908,8 +909,8 @@ function renderMemoryInto(doc, els, current, disabled = false) {
   for (const item of all.filter(row => row.kind === 'member' && row.name_editable !== false)) {
     const draftKey = `${item.local_id}:${item.key}`;
     const draft = state.memberNameDrafts.get(draftKey);
-    if (draft?.pending && (item.names?.revision || 0) > draft.revision && (item.names?.preferred?.value || '') === draft.name) {
-      state.memberNameDrafts.set(draftKey, { name: draft.name, revision: item.names.revision, dirty: false, pending: false });
+    if (draft?.pending && sameSharedBinding(draft.binding,current) && (item.names?.revision || 0) > draft.revision && (item.names?.preferred?.value || '') === draft.name) {
+      state.memberNameDrafts.set(draftKey, { name: draft.name, revision: item.names.revision, binding: sharedBinding(current), dirty: false, pending: false });
     }
   }
   const page = memoryPage(current?.memory, current?.memberProfiles, filters, state.memoryPage);
@@ -917,7 +918,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
   const rows = page.rows;
   if (state.memorySelected === null && rows.length) state.memorySelected = memoryRowKey(rows[0]);
   const selected = rows.find(item => memoryRowKey(item) === state.memorySelected);
-  const listSignature = JSON.stringify([rows, state.memorySelected, disabled]);
+  const listSignature = JSON.stringify([rows, state.memorySelected, disabled, sharedBinding(current)]);
   if (els.memoryGroups.dataset.signature !== listSignature) {
     els.memoryGroups.dataset.signature = listSignature;
     els.memoryGroups.replaceChildren(...rows.map(item => {
@@ -944,7 +945,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
   }
   const detail = els.memoryDetail;
   const selectedDraft = selected?.kind === 'member' ? state.memberNameDrafts.get(`${selected.local_id}:${selected.key}`) : null;
-  const detailSignature = JSON.stringify([selected || null, disabled, state.memoryPending, current?.memoryCleanupPending, selectedDraft?.revision, selectedDraft?.pending, selectedDraft?.saving, selectedDraft?.dirty]);
+  const detailSignature = JSON.stringify([selected || null, disabled, state.memoryPending, current?.memoryCleanupPending, sharedBinding(current), selectedDraft?.binding, selectedDraft?.revision, selectedDraft?.pending, selectedDraft?.saving, selectedDraft?.dirty]);
   if (detail && detail.dataset.signature !== detailSignature) {
     const active = doc.activeElement;
     const retainedFocus = active?.id && detail.contains?.(active) ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null;
@@ -968,16 +969,15 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     remove.disabled = disabled || state.memoryPending || current?.memoryCleanupPending || !item.id;
     remove.setAttribute('aria-label', `删除 ${title.textContent} 的这条${kind.textContent}`);
     remove.addEventListener('click', () => item.kind === 'episode'
-      ? handlers.deleteMemory?.(item.local_id, item.id, item.memory_revision==null?undefined:item)
-      : item.memory_revision==null ? handlers.deleteMember?.(item.local_id, item.key, item.title)
-        : handlers.deleteMember?.(item.local_id, item.key, item.title,item));
+      ? handlers.deleteMemory?.(item.local_id, item.id, item.memory_revision==null?undefined:item,sharedBinding(current))
+      : handlers.deleteMember?.(item.local_id, item.key, item.title,item.memory_revision==null?undefined:item,sharedBinding(current)));
     head.append(kind, title, remove);
     if(item.kind==='member'&&item.name_editable!==false){
       const draftKey=`${item.local_id}:${item.key}`;
       let draft=state.memberNameDrafts.get(draftKey);
-      if(!draft || !draft.dirty && !draft.pending && !draft.saving){draft={name:item.names?.preferred?.value || '',revision:item.names?.revision || 0,dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
-      if(draft.pending && (item.names?.revision || 0)>draft.revision && (item.names?.preferred?.value || '')===draft.name){draft={name:draft.name,revision:item.names.revision,dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
-      const conflict=draft.revision!==(item.names?.revision || 0);
+      if(!draft || !draft.dirty && !draft.pending && !draft.saving){draft={name:item.names?.preferred?.value || '',revision:item.names?.revision || 0,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
+      if(draft.pending && sameSharedBinding(draft.binding,current) && (item.names?.revision || 0)>draft.revision && (item.names?.preferred?.value || '')===draft.name){draft={name:draft.name,revision:item.names.revision,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
+      const conflict=draft.revision!==(item.names?.revision || 0)||!sameSharedBinding(draft.binding,current);
       const editor=doc.createElement('details');const summary=doc.createElement('summary');summary.textContent='改称呼';
       editor.open=draft.dirty||draft.pending||draft.saving;
       const input=doc.createElement('input');input.id=`notify-llm-member-name-${encodeURIComponent(draftKey)}`;input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled||draft.saving||draft.pending;
@@ -987,7 +987,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       save.addEventListener('click',async()=>{if(save.disabled)return;save.disabled=true;const saved=await handlers.editMemberName?.(item.local_id,item.key,draft.name,draft.revision);if(!saved){detail.dataset.signature='';renderMemoryInto(doc,els,current,disabled);}});
       editor.append(summary,input,save);head.append(editor);
       if(conflict||draft.pending){const hint=doc.createElement('p');hint.className='settings-help-text';hint.textContent=draft.pending?'保存结果待确认，请重新读取；草稿保留。':`服务器称呼已更新为「${item.names?.preferred?.value || item.title}」，原草稿保留。`;editor.append(hint);}
-      if(draft.dirty&&!draft.pending){const discard=doc.createElement('button');discard.type='button';discard.className='btn-ghost compact-btn';discard.textContent='载入已保存称呼';discard.disabled=Boolean(draft.saving);discard.addEventListener('click',()=>{if(!draft.saving&&globalThis.confirm?.('放弃此成员未保存的称呼并载入已保存值？')){state.memberNameDrafts.delete(draftKey);detail.dataset.signature='';renderMemoryInto(doc,els,current,disabled);}});editor.append(discard);}
+      if(draft.dirty||draft.pending){const discard=doc.createElement('button');discard.type='button';discard.className='btn-ghost compact-btn';discard.textContent=draft.pending?'采用当前已读取称呼':'载入已保存称呼';discard.disabled=Boolean(draft.saving);discard.addEventListener('click',()=>{if(!draft.saving&&globalThis.confirm?.('放弃此成员的称呼草稿并采用当前已读取值？不会重复提交待核对操作。')){state.memberNameDrafts.delete(draftKey);detail.dataset.signature='';renderMemoryInto(doc,els,current,disabled);}});editor.append(discard);}
     }
     const text = doc.createElement('p');
     text.className = 'notify-llm-memory-text';
@@ -1650,11 +1650,10 @@ function renderPersonaInto(doc, els, personas, options = {}) {
   const values = [PERSONA_BUILTIN_ID, ...cards.map(card => card.id)];
   let selected = personaDefaultSelected(current, state.personaDraftDefault);
   if (!values.includes(selected)) {
-    // 选中的卡被别处删了：丢掉草稿，回到服务端的默认值。
-    state.personaDraftDefault = null;
-    selected = personaDefaultSelected(current, null);
+    values.push(selected);
   }
   const labels = { [PERSONA_BUILTIN_ID]: `内置卡：${current.builtin.name}` };
+  if (!cards.some(card=>card.id===selected) && selected!==PERSONA_BUILTIN_ID) labels[selected]='原选择已不在当前目录（草稿保留）';
   for (const card of cards) labels[card.id] = card.name || '未命名';
   els.personaDefault.replaceChildren(...selectOptions(doc, values, labels, selected));
   els.personaDefault.value = selected;
@@ -1668,11 +1667,7 @@ function renderPersonaInto(doc, els, personas, options = {}) {
   // 编辑中的卡被删掉后回到新建态；内置卡与「另存为」不靠 id 定位，不动。
   if (state.personaEditor.mode === 'card' && state.personaEditor.id
     && !cards.some(card => card.id === state.personaEditor.id)) {
-    state.personaEditor = { open: false, mode: 'card', id: '' };
-    if (els.personaName) els.personaName.value = '';
-    if (els.personaContent) els.personaContent.value = '';
-    setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, current));
-    setText(els.personaSave, personaSaveLabel(state.personaEditor));
+    setText(els.personaResult,'原卡片已不在当前目录；编辑内容保留，请重新读取核对。');
   }
   setHidden(els.personaDirty, !personaDraftDirty(current, state.personaEditor, state.personaDraftDefault,
     els.personaName?.value ?? '', els.personaContent?.value ?? ''));

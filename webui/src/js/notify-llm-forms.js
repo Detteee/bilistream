@@ -3,12 +3,13 @@
 // 状态全部活在 `createLlmPanel()` 的闭包里——模块级没有任何变量，面板只有一份
 // 实例，由 `initNotifyLlm` 建。这样「谁改了什么」只有一处可查，也不会出现两个
 // 页签各持一份模块状态的老问题。
-import { deleteJson, fetchWithWebUiAuth, getJson, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
+import { deleteJson, fetchWithWebUiAuth, postJson, postJsonApi, putJson, readJsonApiResponse } from './api.js';
 import { bindDialog, bindListboxKeyboard } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
 import { settingsWriterView } from './notify-management.js';
-import { parseModelTokens, normalizeLearning, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
+import { sharedRead, sharedWrite, sharedBinding, sharedEdit, sameSharedBinding, sharedOutcomeUnknown, sharedBindingError, mergeSharedSettings, sharedQuery } from './notify-shared.js';
+import { parseModelTokens, normalizeLearning, normalizeDecide, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
 import { createLearningReview } from './notify-llm-learning.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
 
@@ -50,7 +51,7 @@ export function personaErrorMessage(error) {
 export function personaViewFromResponse(result) {
   const raw = result && typeof result === 'object' ? result : {};
   const view = raw.data && Array.isArray(raw.data.cards) ? raw.data : (Array.isArray(raw.cards) ? raw : null);
-  return view ? normalizePersonas(view) : null;
+  return view ? normalizePersonas({ ...view, shared_edit: sharedEdit(result) ?? sharedEdit(view) }) : null;
 }
 
 export async function submitPersonaTable(personas, cards, defaultId, extra = {}, send = putJson) {
@@ -84,6 +85,7 @@ export function createLlmPanel({ onReload } = {}) {
     busy: false,
     dirty: false,
     commonRevision: null,
+    commonBinding: null,
     commonConflict: false,
     commonPending: null,
     commonSaving: false,
@@ -96,9 +98,11 @@ export function createLlmPanel({ onReload } = {}) {
     searchBusy: false,
     searchVersions: null,
     searchConflict: false,
+    searchPending: null,
     decideBusy: false,
     decideVersions: null,
     decideConflict: false,
+    decidePending: null,
     decideKeyTouched: false,
     decideThresholdTouched: false,
     modelRoleDraft: null,
@@ -106,6 +110,15 @@ export function createLlmPanel({ onReload } = {}) {
     modelReturnTo: null,
     visionProbe: { busy: false, token: 0 },
     memoryPending: false,
+    personaBaseline: null,
+    personaPending: null,
+    contentPending: null,
+    memeBinding: null,
+    memeBulkBinding: null,
+    packBinding: null,
+    knowledgeUploadBinding: null,
+    sharedAvailable: false,
+    localSettings: null,
     administrators: { view: null, busy: false, writing: false, pending: null, conflict: false, stale: false, message: '' },
     picker: {
       open: false,
@@ -126,7 +139,7 @@ export function createLlmPanel({ onReload } = {}) {
   const groupModeControls = new Map();
   let groupModes = {};
   const learningElement = id => document.getElementById(`notify-llm-learning-${id}`);
-  const learningReview = createLearningReview({canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
+  const learningReview = createLearningReview({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
   const characterEditor = createCharacterEditor({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
 
 function readLearning() {
@@ -179,7 +192,7 @@ function paintAdministrators() {
   if (!administratorElement('panel')) return;
   const admin = state.administrators;
   const loaded = admin.view;
-  const blocked = state.busy || admin.busy || !state.writer.writable || !Number.isSafeInteger(loaded?.revision) || Boolean(admin.pending) || admin.conflict || admin.stale;
+  const blocked = state.busy || admin.busy || !state.writer.writable || !sameSharedBinding(loaded,state.view) || !Number.isSafeInteger(loaded?.revision) || Boolean(admin.pending) || admin.conflict || admin.stale;
   const list = administratorElement('list');
   const grants = loaded?.grants || [];
   const signature = JSON.stringify([grants, blocked]);
@@ -238,12 +251,14 @@ function paintAdministrators() {
 async function readAdministrators({ afterWrite = false } = {}) {
   const admin = state.administrators;
   if (admin.busy) return;
+  const changed = admin.pending && !sameSharedBinding(admin.pending.binding,state.view);
+  if (changed && !window.confirm('保存节点已变化。读取当前节点的权威授权并结束原操作核对？填写内容保留，不会重复提交。')) return;
   admin.busy = true;paintAdministrators();
   try{
-    const result = await getJson('/api/notify/llm/learning/administrators');
+    const result = await sharedRead('administrators', {}, changed ? null : admin.pending?.binding ?? null);
     const view = result?.data;
     if (!view || !Array.isArray(view.scopes) || !Array.isArray(view.grants) || view.revision !== null && !Number.isSafeInteger(view.revision)) throw new Error('授权列表返回不完整，请重新读取。');
-    if (admin.pending && (!Number.isSafeInteger(view.revision) || view.revision < admin.pending.revision)) throw new Error('读取版本尚未覆盖本次操作，请稍后重新读取。');
+    if (admin.pending && !changed && (!sameSharedBinding(view, admin.pending.binding) || !Number.isSafeInteger(view.revision) || view.revision < admin.pending.revision)) throw new Error('读取来源或版本尚未覆盖本次操作，请稍后重新读取。');
     const pending = admin.pending;
     admin.view = view;admin.conflict = false;admin.stale = false;admin.pending = null;
     admin.message = afterWrite ? '授权已保存，列表已更新。' : pending ? '已重新读取当前授权，请核对本次操作结果后再操作。' : '已重新读取授权列表。';
@@ -255,20 +270,19 @@ async function changeAdministrator(method, body) {
   const admin = state.administrators;
   if (state.busy || admin.busy || admin.pending || admin.conflict || admin.stale || !Number.isSafeInteger(admin.view?.revision) || !writerAllows(administratorElement('message'))) return;
   const revision = admin.view.revision;
+  const binding = sharedBinding(admin.view);
   admin.busy=true;admin.writing=true;admin.message='正在保存授权…';paintAdministrators();
   let saved = false;
   try{
-    const result=await fetchWithWebUiAuth('/api/notify/llm/learning/administrators',{
-      method,headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,expected_revision:revision}),replayAfterLogin:false,
-    },readJsonApiResponse);
+    const result=await writeShared(method==='PUT'?'administrator_save':'administrator_delete',{...body,expected_revision:revision},binding);
     const nextRevision=result?.data?.revision;
     if(!Number.isSafeInteger(nextRevision))throw new Error('保存结果未返回版本，请重新读取授权并核对。');
-    acceptIndependentRevision(revision,nextRevision);
-    advanceOtherVersions({revision},{revision:nextRevision},'administrators');
-    admin.pending={revision:nextRevision};saved=true;
+    acceptIndependentRevision(revision,nextRevision,binding);
+    advanceOtherVersions({revision,binding},{revision:nextRevision,binding},'administrators');
+    admin.pending={revision:nextRevision,binding};saved=true;
     if(method==='PUT'){const actor=administratorElement('actor');if(actor)actor.value='';}
   }catch(error){
-    if(error?.body?.data?.outcome==='committed'||!error.status||error.outcomeUncertain||error.status>=500)admin.pending={revision};
+    if(sharedOutcomeUnknown(error))admin.pending={revision,binding};
     else if(error.status===409)admin.conflict=true;
     admin.message=admin.pending?'授权操作结果待确认，请重新读取列表并核对；不会重复提交。':admin.conflict?'授权或范围已变化，填写内容已保留。请重新读取后操作。':errorMessage(error);
   }finally{admin.busy=false;admin.writing=false;paintAdministrators();}
@@ -318,6 +332,12 @@ function releaseWriterControls() {
 function applyWriterControls() {
   const els = elements();
   const writer = state.writer;
+  for (const key of ['visionTest','searchTest','decideTest']) if (els[key]) els[key].title='在当前页面节点执行，使用本机已保存的密钥；不会在保存节点重复测试。';
+  if (state.searchPending && els.searchSave) els.searchSave.disabled = true;
+  if (state.decidePending && els.decideSave) els.decideSave.disabled = true;
+  if (state.personaPending) {
+    for (const key of ['personaSave', 'personaSaveDefault', 'personaNew', 'personaCopy']) if (els[key]) els[key].disabled = true;
+  }
   if(state.memoryPending){
     for(const control of [els.memoryClear,...(document.querySelectorAll?.('.notify-llm-memory-delete') || [])])if(control)control.disabled=true;
   }
@@ -377,7 +397,8 @@ function writerAllows(errorElement) {
 function updateWriterStatus(data) {
   releaseWriterControls();
   state.writerStatus = data;
-  state.writer = settingsWriterView(data, typeof window === 'undefined' ? null : window.configData);
+  state.writer = settingsWriterView(data, typeof window === 'undefined' ? null : window.configData,
+    state.sharedAvailable ? state.view?.sharedEdit ?? null : null);
   knowledgeManager.availabilityChanged();
   presetManager.availabilityChanged?.();
   applyWriterControls();
@@ -426,6 +447,101 @@ async function reloadPanel() {
   if (typeof state.reload === 'function') return state.reload();
 }
 
+function versionsOf(view = state.view) {
+  return { revision: view?.revision, secretRevision: view?.secretRevision, binding: sharedBinding(view) };
+}
+
+async function writeShared(operation, payload, binding) {
+  if (!sameSharedBinding(binding, state.view)) throw sharedBindingError();
+  const result = await sharedWrite(operation, payload, binding);
+  const configWrite=['config','providers','search','decide','administrator_save','administrator_delete'].includes(operation);
+  const outdated = configWrite && (Number.isSafeInteger(result.data?.revision) && result.data.revision < state.view.revision
+    || Number.isSafeInteger(result.data?.secret_revision) && result.data.secret_revision < state.view.secretRevision);
+  if (!sameSharedBinding(binding, state.view) || outdated) {
+    const error = sharedBindingError();
+    error.body.data.outcome = 'committed';
+    throw error;
+  }
+  return result;
+}
+
+function localProbeAllows(kind, selected, suppliedKey, errorElement) {
+  if (suppliedKey || state.writerStatus?.openid_writer?.is_local === true) return true;
+  const local=state.view?.localProbe;
+  const saved=kind==='provider' ? local?.providers?.find(row=>row.id===selected?.id)
+    : kind==='search' ? local?.search?.providers?.find(row=>row.id===selected?.id) : local?.decide;
+  const normalize=kind==='provider'?normalizeProvider:kind==='search'?normalizeSearchProvider:normalizeDecide;
+  if (saved && JSON.stringify(normalize(saved))===JSON.stringify(normalize(selected))) return true;
+  showError(errorElement,'本机尚未读取到相同的已保存配置；请等待同步后重新读取，或在测试输入中提供完整配置与密钥。此操作只在本机执行。');
+  return false;
+}
+
+function showRecovery(key, target, discard) {
+  const pending = state[key];
+  const id = `notify-shared-recovery-${key}`;
+  let container = document.getElementById(id);
+  if (!pending) { if (container) container.hidden = true; return; }
+  if (!container) {
+    container = document.createElement('div');container.id = id;container.className = 'notify-llm-actions';
+    const read = document.createElement('button');read.type = 'button';read.className = 'btn-secondary';read.textContent = '重新读取并核对结果';
+    const accept = document.createElement('button');accept.type = 'button';accept.className = 'btn-ghost';accept.textContent = '采用读取内容，结束核对';
+    read.addEventListener('click', async () => {
+      const original = state[key];
+      if (!original || state.busy) return;
+      const observed = sharedBinding(state.view);
+      const changed = !sameSharedBinding(original.binding,observed) || state.writerStatus?.openid_writer?.node_id !== original.binding?.writer;
+      if (changed && !window.confirm('原保存节点已变化。读取当前权威内容以供核对？原操作不会重新提交，草稿继续保留。')) return;
+      setBusy(true);
+      try {
+        const result = await sharedRead('settings', {}, changed ? null : original.binding);
+        if (!sameSharedBinding(result,state.view) && (!changed || !sameSharedBinding(observed,state.view))) throw sharedBindingError();
+        update(mergeSharedSettings(state.localSettings, result));
+        if (state[key] === original) { original.checked = true;original.checkedBinding=sharedBinding(result); }
+        showError(target, changed ? '已读取当前保存节点；无法据此证明原节点操作结果。请比较草稿与当前内容，再决定是否采用读取内容；不会重复提交。' : '已读取保存节点的当前内容。请核对结果；不会重复提交。');
+      } catch (error) { showError(target, errorMessage(error)); }
+      finally { setBusy(false);showRecovery(key,target,discard); }
+    });
+    accept.addEventListener('click', () => {
+      const original = state[key];
+      if (state.busy || !original?.checked || !sameSharedBinding(original.checkedBinding, state.view)) return;
+      if (!window.confirm('采用刚读取的服务器内容并结束核对？此编辑器草稿将清除，不会再次提交。')) return;
+      state[key] = null;discard();hideError(target);container.hidden = true;
+    });
+    container.append(read,accept);(target?.parentElement || target?.parentNode)?.append(container);
+  }
+  container.hidden = false;
+  const buttons = container.children || [];
+  if (buttons[0]) buttons[0].disabled = state.busy;
+  if (buttons[1]) buttons[1].disabled = state.busy || !pending.checked || !sameSharedBinding(pending.checkedBinding,state.view);
+}
+
+function refreshIndependentRecovery() {
+  const els = elements();
+  showRecovery('searchPending', els.searchError, () => {
+    state.searchVersions=null;state.searchConflict=false;state.searchProviderDraft=null;state.searchProviderKeys=new Map();state.editingSearchProvider=null;state._searchActiveId=null;
+    screen.renderSearchInto(document,els,state.view,{busy:false,dirty:false});refreshSearchDirty();
+  });
+  showRecovery('decidePending', els.decideError, () => {
+    state.decideVersions=null;state.decideConflict=false;state.decideKeyTouched=false;state.decideThresholdTouched=false;
+    screen.renderDecideInto(document,els,state.view,{busy:false,dirty:false});refreshDecideDirty();
+  });
+  showRecovery('personaPending', els.personaError, () => {
+    state.personaDraftDefault=null;clearPersonaEditor();screen.renderPersonaInto(document,els,state.view.personas,{busy:false,ready:true});refreshPersonaDirty();
+  });
+  if (state.memoryPending && typeof state.memoryPending === 'object') showRecovery('memoryPending', els.memoryError, () => {
+    screen.renderMemoryInto(document,els,state.view,!state.writer.writable);
+  });
+  if (state.contentPending) showRecovery('contentPending', document.getElementById(state.contentPending.target), () => {
+    state.memeBinding=null;clearMemeEditor();refreshMemes();
+  });
+}
+
+function holdContent(error, binding, target) {
+  if (!sharedOutcomeUnknown(error)) return;
+  state.contentPending = { binding, target: target?.id || IDS.knowledgeOperationError, checked: false };
+  refreshIndependentRecovery();
+}
+
 function checkedSwitch(key) {
   return document.getElementById(`notify-llm-switch-${key}`)?.checked === true;
 }
@@ -445,6 +561,8 @@ function syncSaveConfigEnabled() {
   setText(document.getElementById('notify-llm-save-reason'), reason);
   const discard=document.getElementById('notify-llm-config-discard');
   if(discard){discard.hidden=!state.dirty&&!state.commonPending;discard.disabled=state.busy;}
+  const reread=document.getElementById('notify-llm-config-reread');
+  if(reread){reread.hidden=!state.commonPending&&!state.commonConflict&&state.sharedAvailable;reread.disabled=state.busy;}
   const marker = document.getElementById(IDS.configDirty);
   if (marker) marker.hidden = state.dirty !== true;
   const scope = marker?.closest?.('.notify-save-scope')
@@ -473,7 +591,10 @@ function syncSaveConfigEnabled() {
 }
 
 function markDirty(event) {
-  if (state.commonRevision === null) state.commonRevision = state.view?.revision ?? null;
+  if (state.commonRevision === null) {
+    state.commonRevision = state.view?.revision ?? null;
+    state.commonBinding = sharedBinding(state.view);
+  }
   if(event?.target?.id)state.commonTarget=event.target.id;
   state.dirty = true;
   syncSaveConfigEnabled();
@@ -636,9 +757,9 @@ function publishProvider() {
   if(!recovery){
     recovery=document.createElement('div');recovery.id='notify-provider-recovery';recovery.className='notify-llm-actions';
     const read=document.createElement('button');read.type='button';read.className='btn-secondary';read.textContent='重新读取提供商核对';
-    read.addEventListener('click',async()=>{if(state.busy)return;const epoch=state.readEpoch;await reloadPanel();if(state.providerPending){state.providerPending.checked=state.readEpoch>epoch;setText(elements().providerResult,state.providerPending.checked?'已重新读取当前目录。密钥不回显；请核对当前配置，或采用服务器目录结束本次编辑。':'读取未完成，保留原操作待核对。');}publishProvider();});
+    read.addEventListener('click',async()=>{if(state.busy)return;const original=state.providerPending;const changed=!sameSharedBinding(original.binding,state.view);if(changed&&!window.confirm('保存节点已变化。读取当前权威目录并核对原操作？草稿保留，不会重新提交。'))return;try{const result=await sharedRead('settings',{},changed?null:original.binding);if(!sameSharedBinding(result,state.view))throw sharedBindingError();update(mergeSharedSettings(state.localSettings,result));original.checked=true;original.checkedBinding=sharedBinding(result);setText(elements().providerResult,'已重新读取当前目录。密钥不回显；请核对当前配置，或采用服务器目录结束本次编辑。');}catch(error){showError(elements().providerError,errorMessage(error));}publishProvider();});
     const discard=document.createElement('button');discard.type='button';discard.className='btn-secondary';discard.textContent='采用服务器目录，结束核对';
-    discard.addEventListener('click',()=>{if(state.busy||!state.providerPending?.checked)return;if(!window.confirm('结束本次提供商核对并采用刚读取的服务器目录？卡片草稿与暂存密钥会清除，不会再次写入。'))return;state.providerPending=false;cancelProviderEdit();setText(elements().providerResult,'已采用当前服务器目录，未重复提交。');});
+    discard.addEventListener('click',()=>{if(state.busy||!state.providerPending?.checked||!sameSharedBinding(state.providerPending.checkedBinding,state.view))return;if(!window.confirm('结束本次提供商核对并采用刚读取的服务器目录？卡片草稿与暂存密钥会清除，不会再次写入。'))return;state.providerPending=false;cancelProviderEdit();setText(elements().providerResult,'已采用当前服务器目录，未重复提交。');});
     recovery.append(read,discard);elements().providerResult?.parentElement?.append(recovery);
   }
   recovery.hidden=!state.providerPending;
@@ -651,7 +772,7 @@ function beginProviderEdit(key) {
   if (!provider) return;
   state.providerDraft = state.view.providers.map(cloneProvider);
   state.providerBaseline = JSON.stringify(providersPayload(state.providerDraft, new Map()));
-  state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+  state.providerVersions = versionsOf();
   state.providerConflict = false;
   state.editingProvider = key;
   state.providerKeys.clear();
@@ -676,7 +797,7 @@ function beginProviderAdd() {
   }));
   state.editingProvider = NEW_PROVIDER_ID;
   state.providerBaseline = null;
-  state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+  state.providerVersions = versionsOf();
   state.providerConflict = false;
   state.providerKeys.clear();
   state.expandedModels.clear();
@@ -838,6 +959,7 @@ function openModelPicker(key) {
   const provider = collectProviderDom(key);
   if (!provider) return;
   const body = providerProbeBody(provider, providerInput(`notify-llm-provider-key-${key}`)?.value.trim() || null);
+  if (!localProbeAllows('provider',state.view.providers.find(row=>row.id===provider.id),body.api_key,elements().providerError)) return;
   if (!body.base_url && !body.id) {
     showError(elements().providerError, '先填 API 地址与密钥，再获取可用模型。');
     return;
@@ -1015,7 +1137,7 @@ function refreshVisionControls() {
   if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
   if (els.visionTest) {
     els.visionTest.disabled = unavailable || state.visionProbe.busy || !configured || Boolean(visionFileProblem(els.visionFile?.files?.[0]));
-    els.visionTest.textContent = state.visionProbe.busy ? '正在看图…' : '测试图片 / 动图';
+    els.visionTest.textContent = state.visionProbe.busy ? '本机正在看图…' : '本机测试图片 / 动图';
   }
   applyWriterControls();
 }
@@ -1038,6 +1160,7 @@ async function testVision() {
     showError(els.visionError, '请选择已保存且可用的 Image View 模型。');
     return;
   }
+  if (!localProbeAllows('provider',state.view.providers.find(provider=>provider.id===pair.providerId),false,els.visionError)) return;
   clearVisionResult();
   const token = state.visionProbe.token;
   state.visionProbe.busy = true;
@@ -1101,6 +1224,7 @@ function commonDraft() {
       ...['topics', 'search', 'batches', 'models', 'searches'].map(key => `notify-llm-learning-${key}`),
     ]),
     groupModes: { ...groupModes }, revision: state.commonRevision ?? state.view.revision,
+    binding: state.commonBinding ?? sharedBinding(state.view),
     roles: state.modelRoleDraft ? { ...state.modelRoleDraft } : null,
     collection: state.stickersUI?.collectionDraft ? { ...state.stickersUI.collectionDraft } : null,
     sources: state.knowledgeSourceDraft ? structuredClone(state.knowledgeSourceDraft) : null,
@@ -1115,7 +1239,8 @@ function restoreCommonDraft(draft) {
   if(state.stickersUI)state.stickersUI.collectionDraft=draft.collection;
   state.knowledgeSourceDraft=draft.sources;
   state.commonRevision = draft.revision;
-  state.commonConflict = state.view.revision !== draft.revision;
+  state.commonBinding = draft.binding;
+  state.commonConflict = state.view.revision !== draft.revision || !sameSharedBinding(state.view, draft.binding);
   state.dirty = true;
   paintLearningSettings();
   refreshTalkControls();
@@ -1123,15 +1248,16 @@ function restoreCommonDraft(draft) {
   screen.updateAliasesCount(elements());
 }
 
-function acceptIndependentRevision(before, saved) {
-  if (state.dirty && state.commonRevision === before && Number.isSafeInteger(saved)) state.commonRevision = saved;
+function acceptIndependentRevision(before, saved, binding) {
+  if (state.dirty && sameSharedBinding(state.commonBinding, binding) && state.commonRevision === before && Number.isSafeInteger(saved)) state.commonRevision = saved;
 }
 
 function advanceOtherVersions(before, after, except) {
+  if (!sameSharedBinding(before, after)) return;
   for (const name of ['provider', 'search', 'decide']) {
     if (name === except) continue;
     const versions=state[`${name}Versions`];
-    if (!versions) continue;
+    if (!versions || !sameSharedBinding(versions, before)) continue;
     if (versions.revision === before.revision && Number.isSafeInteger(after.revision)) versions.revision=after.revision;
     if (versions.secretRevision === before.secretRevision && Number.isSafeInteger(after.secretRevision)) versions.secretRevision=after.secretRevision;
   }
@@ -1142,8 +1268,8 @@ function independentDrafts() {
   const search=readSearchForm();
   const decide=readDecideForm();
   return {
-    search: searchDirty(state.view.search,search) ? {form:search,versions:state.searchVersions || {revision:state.view.revision,secretRevision:state.view.secretRevision},editing:state.editingSearchProvider} : null,
-    decide: decideDirty(state.view.decide,decide,state.decideKeyTouched) ? {controls:controlDraft(['decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey'].map(key=>IDS[key])),versions:state.decideVersions || {revision:state.view.revision,secretRevision:state.view.secretRevision},keyTouched:state.decideKeyTouched,thresholdTouched:state.decideThresholdTouched} : null,
+    search: searchDirty(state.view.search,search) || state.searchPending ? {form:search,versions:state.searchVersions || versionsOf(),editing:state.editingSearchProvider} : null,
+    decide: decideDirty(state.view.decide,decide,state.decideKeyTouched) || state.decidePending ? {controls:controlDraft(['decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey'].map(key=>IDS[key])),versions:state.decideVersions || versionsOf(),keyTouched:state.decideKeyTouched,thresholdTouched:state.decideThresholdTouched} : null,
   };
 }
 
@@ -1151,7 +1277,7 @@ function restoreIndependentDrafts(held) {
   const els=elements();
   if(held.search){
     const {form,versions,editing}=held.search;
-    state.searchVersions=versions;state.searchConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision;
+    state.searchVersions=versions;state.searchConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision||!sameSharedBinding(versions,state.view);
     state.searchProviderDraft=form.providers;state.searchProviderKeys=form.keys;state.editingSearchProvider=editing;state._searchActiveId=form.activeId;
     if(els.searchEnabled)els.searchEnabled.checked=form.enabled;
     if(els.searchMode)els.searchMode.value=form.mode;
@@ -1160,7 +1286,7 @@ function restoreIndependentDrafts(held) {
   }
   if(held.decide){
     const {versions}=held.decide;state.decideVersions=versions;
-    state.decideConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision;
+    state.decideConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision||!sameSharedBinding(versions,state.view);
     restoreControlDraft(held.decide.controls);state.decideKeyTouched=held.decide.keyTouched;state.decideThresholdTouched=held.decide.thresholdTouched;
     refreshDecideDirty();
   }
@@ -1250,7 +1376,7 @@ function refreshSearchDirty() {
   const form = readSearchForm();
   screen.renderSearchControls(els, state.view, { busy: state.searchBusy });
   const dirty=searchDirty(state.view?.search, form);
-  if(dirty&&!state.searchVersions&&state.view)state.searchVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};
+  if(dirty&&!state.searchVersions&&state.view)state.searchVersions=versionsOf();
   screen.renderSearchDirty(els, dirty);
   publishNotifyScope({id:'search',label:'搜索设置',target:IDS.searchEnabled,state:state.searchConflict?'conflict':dirty?'dirty':'clean',detail:state.searchConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
 }
@@ -1359,6 +1485,9 @@ async function testSearch() {
   screen.renderSearchControls(els, state.view, { busy: true });
   const form = readSearchForm();
   const active = form.providers.find(p => searchProviderKey(p) === form.activeId) || form.providers[0];
+  if (!localProbeAllows('search',active,active&&state.searchProviderKeys.get(searchProviderKey(active)),els.searchError)) {
+    state.searchBusy=false;screen.renderSearchControls(els,state.view,{busy:false});return;
+  }
   try {
     const body = {};
     if (active) {
@@ -1392,10 +1521,11 @@ async function testSearch() {
 
 async function saveSearch() {
   if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
+  if (state.searchPending) return;
   if (!writerAllows(elements().searchError)) return;
   if(state.searchConflict){
     if(!window.confirm('搜索设置已有更新，确认保留当前草稿并按已读取的新版本保存？'))return;
-    state.searchVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};state.searchConflict=false;
+    state.searchVersions=versionsOf();state.searchConflict=false;
   }
   const els = elements();
   hideError(els.searchError);
@@ -1412,9 +1542,10 @@ async function saveSearch() {
       return next;
     });
     const payload = { ...form, providers, activeId: form.activeId === NEW_SEARCH_PROVIDER_ID ? '' : form.activeId };
-    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch({...state.view,...versions}, payload)));
+    const saved = searchFromResponse(await writeShared('search', searchPatch({...state.view,...versions}, payload), sharedBinding(versions)));
+    if (!saved?.search) throw new Error('保存结果未返回搜索设置，请重新读取核对。');
     if (saved?.search) {
-      acceptIndependentRevision(versions.revision, saved.revision);
+      acceptIndependentRevision(versions.revision, saved.revision, sharedBinding(versions));
       advanceOtherVersions(versions,saved,'search');
       state.view = {
         ...state.view,
@@ -1435,7 +1566,8 @@ async function saveSearch() {
     setText(next.searchResult, '已保存');
     showNotification('搜索设置已保存', 'success');
   } catch (error) {
-    if (isConflict(error)) {
+    if (sharedOutcomeUnknown(error)) state.searchPending = { binding: sharedBinding(versions), checked: false };
+    if (!state.searchPending && isConflict(error)) {
       state.searchConflict=true;
       await reloadPanel();
       // Reload advances revisions; keep the user's search draft for an explicit retry.
@@ -1450,7 +1582,8 @@ async function saveSearch() {
     state.searchBusy = false;
     const next = elements();
     refreshSearchProviders();
-    showError(next.searchError, searchErrorMessage(error));
+    showError(next.searchError, state.searchPending ? '搜索设置操作结果待核对，请重新读取；不会重复提交。' : searchErrorMessage(error));
+    refreshIndependentRecovery();
   }
 }
 
@@ -1471,6 +1604,7 @@ function readKnowledgeScope() {
 
 async function uploadKnowledge() {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().knowledgeOperationError)) return;
   if (state.knowledgePublicationPending) return;
   const els = elements();
@@ -1483,20 +1617,20 @@ async function uploadKnowledge() {
   }
   const title = String(els.knowledgeTitle?.value ?? '').trim();
   const scope = readKnowledgeScope();
+  let binding = state.knowledgeUploadBinding ?? sharedBinding(state.view);
   let text = '';
+  let sent = false;
   state.busy = true;
   setBusy(true);
   try {
     text = await file.text();
-    const result = await fetchWithWebUiAuth(
-      knowledgeUploadPath(file.name, title, scope),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-        body: file,
-      },
-      readJsonApiResponse,
-    );
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    binding = knowledgeManager.prepareNewCreation({ id:'',title,filename:file.name,kind:'document',body:text.trim(),scope,binding });
+    if (!binding) { setBusy(false); return; }
+    let binary = '';
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    sent = true;
+    const result = await writeShared('knowledge_upload', { query: { filename: file.name, title, scope }, base64: btoa(binary) }, binding);
     const doc = normalizeKnowledgeDoc(result?.data?.doc);
     if (!doc.id) throw new Error('服务器没有返回文档信息。');
     state.view = {
@@ -1505,17 +1639,16 @@ async function uploadKnowledge() {
     };
     if (els.knowledgeTitle) els.knowledgeTitle.value = '';
     if (els.knowledgeFile) els.knowledgeFile.value = '';
+    state.knowledgeUploadBinding = null;
     setText(els.knowledgeResult, '已上传');
     showNotification('知识库文档已上传', 'success');
     setBusy(false);
     screen.renderKnowledgeInto(document, elements(), state.view, { disabled: false });
   } catch (error) {
     setBusy(false);
-    if (error?.body?.data?.code === 'text_publication_pending' && error.body.data.outcome === 'committed') {
-      const draft = { id: '', title, filename: file.name, kind: 'document', body: text.trim(), scope, revision: 0, baseline: null };
+    if (sent && sharedOutcomeUnknown(error)) {
+      const draft = { id: '', title, filename: file.name, kind: 'document', body: text.trim(), scope, revision: 0, baseline: null, binding };
       knowledgeManager.holdPublication(error, draft);
-      if (els.knowledgeTitle) els.knowledgeTitle.value = '';
-      if (els.knowledgeFile) els.knowledgeFile.value = '';
     }
     showError(els.knowledgeError, knowledgeErrorMessage(error));
   }
@@ -1523,6 +1656,7 @@ async function uploadKnowledge() {
 
 async function deleteKnowledge(id, label) {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().knowledgeOperationError)) return;
   if (state.knowledgePublicationPending) return;
   const els = elements();
@@ -1533,8 +1667,9 @@ async function deleteKnowledge(id, label) {
   }
   state.busy = true;
   setBusy(true);
+  const binding = sharedBinding(state.view);
   try {
-    await deleteJson(knowledgeDeletePath(id));
+    await writeShared('knowledge_delete', { id }, binding);
     state.view = {
       ...state.view,
       knowledge: (state.view.knowledge || []).filter(item => item.id !== id),
@@ -1544,6 +1679,7 @@ async function deleteKnowledge(id, label) {
     screen.renderKnowledgeInto(document, elements(), state.view, { disabled: false });
   } catch (error) {
     setBusy(false);
+    holdContent(error,binding,els.knowledgeOperationError);
     showError(els.knowledgeError, knowledgeErrorMessage(error));
   }
 }
@@ -1564,6 +1700,7 @@ function readMemeScope() {
 }
 
 function clearMemeEditor() {
+  state.memeBinding = null;
   const els = elements();
   if (els.memeEditId) els.memeEditId.value = '';
   if (els.memeTerm) els.memeTerm.value = '';
@@ -1588,6 +1725,7 @@ function editMeme(entry) {
   const els = elements();
   hideError(els.memeError);
   const meme = normalizeMeme(entry);
+  state.memeBinding = sharedBinding(state.view);
   if (els.memeEditId) els.memeEditId.value = meme.id;
   if (els.memeTerm) els.memeTerm.value = meme.term;
   if (els.memeMeaning) els.memeMeaning.value = meme.meaning;
@@ -1610,6 +1748,7 @@ function cancelMemeEdit() {
 
 async function saveMeme() {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().memeError)) return;
   const els = elements();
   hideError(els.memeError);
@@ -1627,12 +1766,13 @@ async function saveMeme() {
   }
   const body = memeSaveBody(form);
   const editId = String(els.memeEditId?.value ?? '').trim();
+  const binding = state.memeBinding ?? sharedBinding(state.view);
   state.busy = true;
   setBusy(true);
   try {
     const result = editId
-      ? await putJson(memeDeletePath(editId), body)
-      : await postJson(LLM_MEME_PATH, body);
+      ? await writeShared('meme_save', { id: editId, body }, binding)
+      : await writeShared('meme_create', body, binding);
     const meme = normalizeMeme(result?.data?.meme ?? result?.meme);
     if (!meme.id) throw new Error('服务器没有返回梗词信息。');
     const prev = Array.isArray(state.view.memes) ? state.view.memes : [];
@@ -1652,37 +1792,43 @@ async function saveMeme() {
     refreshMemes({ editingId: '' });
   } catch (error) {
     setBusy(false);
+    holdContent(error,binding,els.memeError);
     showError(els.memeError, memeErrorMessage(error));
   }
 }
 
 async function importMemeBulk() {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().memeBulkError)) return;
   const els = elements();
   hideError(els.memeBulkError);
   const body = memeBulkBody({ text: els.memeBulkText?.value, scope: readMemeScope() });
   const reject = memeBulkProblem(body);
   if (reject) { showError(els.memeBulkError, reject); return; }
+  const binding = state.memeBulkBinding ?? sharedBinding(state.view);
   setBusy(true);
   refreshMemes();
   try {
-    const result = await postJson(LLM_MEME_BULK_PATH, body);
+    const result = await writeShared('meme_bulk', body, binding);
     const report = result?.data ?? result;
     setBusy(false);
     refreshMemes();
     await reloadPanel();
     setText(els.memeBulkResult, memeBulkResultText(report));
     if (!report?.errors?.length && els.memeBulkText) els.memeBulkText.value = '';
+    state.memeBulkBinding = null;
   } catch (error) {
     setBusy(false);
     refreshMemes();
+    holdContent(error,binding,els.memeBulkError);
     showError(els.memeBulkError, memeErrorMessage(error));
   }
 }
 
 async function deleteMeme(id, label) {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().memeError)) return;
   const els = elements();
   hideError(els.memeError);
@@ -1692,8 +1838,9 @@ async function deleteMeme(id, label) {
   }
   state.busy = true;
   setBusy(true);
+  const binding = sharedBinding(state.view);
   try {
-    await deleteJson(memeDeletePath(id));
+    await writeShared('meme_delete', { id }, binding);
     state.view = {
       ...state.view,
       memes: (state.view.memes || []).filter(item => item.id !== id),
@@ -1704,6 +1851,7 @@ async function deleteMeme(id, label) {
     refreshMemes({ editingId: String(els.memeEditId?.value ?? '') });
   } catch (error) {
     setBusy(false);
+    holdContent(error,binding,els.memeError);
     showError(els.memeError, memeErrorMessage(error));
   }
 }
@@ -1810,6 +1958,7 @@ function readCaptionPreferDocs() {
 
 async function importPacks() {
   if (state.busy || !state.view?.ready) return;
+  if (state.contentPending) return;
   if (!writerAllows(elements().knowledgeOperationError)) return;
   const els = elements();
   hideError(els.packsError);
@@ -1820,6 +1969,7 @@ async function importPacks() {
     return;
   }
   const scope = readPacksScope();
+  const binding = state.packBinding ?? sharedBinding(state.view);
   state.busy = true;
   setBusy(true);
   const summaries = [];
@@ -1827,7 +1977,7 @@ async function importPacks() {
   try {
     for (const [packId, paths] of selected) {
       const body = packImportPayload(packId, paths, scope);
-      const result = await postJson(LLM_PACKS_IMPORT_PATH, body);
+      const result = await writeShared('pack_import', body, binding);
       const data = result?.data || result;
       summaries.push(packImportSummary(data));
       if (Array.isArray(data?.imported) && data.imported.some(item => item?.ok !== false)) {
@@ -1844,6 +1994,7 @@ async function importPacks() {
     }
   } catch (error) {
     setBusy(false);
+    holdContent(error,binding,els.packsError);
     showError(els.packsError, packsErrorMessage(error));
   }
 }
@@ -1894,7 +2045,7 @@ function refreshDecideDirty() {
   screen.renderDecideControls(els, state.view, { busy: state.decideBusy });
   refreshTalkControls();
   const dirty=decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched);
-  if(dirty&&!state.decideVersions&&state.view)state.decideVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};
+  if(dirty&&!state.decideVersions&&state.view)state.decideVersions=versionsOf();
   screen.renderDecideDirty(els, dirty);
   publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decideConflict?'conflict':dirty?'dirty':'clean',detail:state.decideConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
   hideError(els.decideError);
@@ -1915,6 +2066,7 @@ async function testDecide() {
     confidence_permille: form.confidencePermille,
   };
   if (state.decideKeyTouched) body.api_key = String(els.decideKey?.value ?? '').trim();
+  if (!localProbeAllows('decide',state.view.decide,body.api_key,els.decideError)) return;
   state.decideBusy = true;
   setText(els.decideTestResult, '正在问判定服务…');
   if (els.decideTestResult) els.decideTestResult.hidden = false;
@@ -1945,10 +2097,11 @@ async function testDecide() {
 
 async function saveDecide() {
   if (state.decideBusy || !state.view?.ready) return;
+  if (state.decidePending) return;
   if (!writerAllows(elements().decideError)) return;
   if(state.decideConflict){
     if(!window.confirm('接话判定设置已有更新，确认保留当前草稿并按已读取的新版本保存？'))return;
-    state.decideVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};state.decideConflict=false;
+    state.decideVersions=versionsOf();state.decideConflict=false;
   }
   const els = elements();
   const draft = controlDraft(['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideHourlyEnabled', 'decideKey'].map(key => IDS[key]));
@@ -1961,9 +2114,9 @@ async function saveDecide() {
   setText(els.decideResult, '正在保存判定设置…');
   publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:'saving'});
   try {
-    const saved = decideFromResponse(await putJson(LLM_DECIDE_PATH, decidePatch({...state.view,...versions}, readDecideForm())));
+    const saved = decideFromResponse(await writeShared('decide', decidePatch({...state.view,...versions}, readDecideForm()), sharedBinding(versions)));
     if (!saved) throw new Error('保存未返回判定设置。');
-    acceptIndependentRevision(versions.revision, saved.revision);
+    acceptIndependentRevision(versions.revision, saved.revision, sharedBinding(versions));
     advanceOtherVersions(versions,saved,'decide');
     state.view = {
       ...state.view,
@@ -1983,9 +2136,10 @@ async function saveDecide() {
     setText(next.decideResult, '已保存');
     showNotification('判定设置已保存', 'success');
   } catch (error) {
+    if (sharedOutcomeUnknown(error)) state.decidePending = { binding: sharedBinding(versions), checked: false };
     // Read the new revision while preserving this independent form, including
     // write-only key draft and its touched state, for an explicit retry.
-    if (isConflict(error)) {
+    if (!state.decidePending && isConflict(error)) {
       state.decideConflict=true;
       await reloadPanel();
       restoreControlDraft(draft);
@@ -1997,8 +2151,10 @@ async function saveDecide() {
     screen.renderDecideControls(next, state.view, { busy: false });
     screen.renderDecideDirty(next, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
     setText(next.decideResult, '');
-    showError(next.decideError, decideErrorMessage(error));
-    publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decideConflict?'conflict':'error',detail:decideErrorMessage(error)});
+    const message=state.decidePending?'判定设置操作结果待核对，请重新读取；不会重复提交。':decideErrorMessage(error);
+    showError(next.decideError, message);
+    publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decidePending?'pending':state.decideConflict?'conflict':'error',detail:message});
+    refreshIndependentRecovery();
   }
 }
 
@@ -2010,6 +2166,7 @@ async function saveConfig() {
   if (state.commonConflict) {
     if (!window.confirm(`共用AI草稿基于版本 ${state.commonRevision}，服务器已到版本 ${state.view.revision}。确认已比较当前服务器内容，并保留本地草稿继续保存？`)) return;
     state.commonRevision = state.view.revision;
+    state.commonBinding = sharedBinding(state.view);
     state.commonConflict = false;
   }
   const els = elements();
@@ -2073,14 +2230,15 @@ async function saveConfig() {
   }
   state.commonSaving = true;
   const submittedRevision = state.commonRevision ?? state.view.revision;
+  const binding = state.commonBinding ?? sharedBinding(state.view);
   state.busy = true;
   setBusy(true);
   setText(els.configResult, '正在保存共用AI设置…');
   try {
-    const result = await putJson('/api/notify', { config: { llm: patch }, expected_revision: submittedRevision });
+    const result = await writeShared('config', { config: { llm: patch }, expected_revision: submittedRevision }, binding);
     const saved = result?.data;
     if (!saved || !llmPatchMatches(patch, saved.config?.llm)) {
-      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision };
+      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision, binding, readEpoch:state.readEpoch };
       setBusy(false);
       setText(els.configResult, '保存未确认生效（可能已被其他节点更新），正在重新读取…');
       showNotification('共用AI设置结果待核对', 'warning');
@@ -2092,14 +2250,15 @@ async function saveConfig() {
     const editedDuringSave = JSON.stringify(latestDraft) !== JSON.stringify(startedDraft);
     if (!editedDuringSave) state.modelRoleDraft = null;
     stickerManager.settingsSaved();
-    state.view = llmView(saved);
-    advanceOtherVersions({revision:state.commonRevision},{revision:state.view.revision},'common');
+    state.view = llmView(mergeSharedSettings(state.localSettings, result));
+    advanceOtherVersions({revision:submittedRevision,binding},{revision:state.view.revision,binding},'common');
     knowledgeManager.saved();
     state.dirty = false;
     state.commonRevision = null;
+    state.commonBinding = null;
     state.commonConflict = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
-    if (editedDuringSave && latestDraft) restoreCommonDraft({ ...latestDraft, revision: state.view.revision });
+    if (editedDuringSave && latestDraft) restoreCommonDraft({ ...latestDraft, revision: state.view.revision, binding });
     restoreIndependentDrafts(heldIndependent);
     setText(els.configResult, editedDuringSave ? '已保存提交时的共用AI设置，后续修改仍为草稿。' : '共用AI设置已保存');
     showNotification('共用AI设置已保存', 'success');
@@ -2107,8 +2266,8 @@ async function saveConfig() {
     await reloadPanel();
   } catch (error) {
     setBusy(false);
-    if (error?.body?.data?.outcome === 'committed' || !error?.status) {
-      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision };
+    if (sharedOutcomeUnknown(error)) {
+      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision, binding, readEpoch:state.readEpoch };
       setText(els.configResult, '');
       showError(els.configError, '操作结果待核对，请重新读取；不会重复提交。');
     } else if (botProfileWriteError(error)) {
@@ -2165,7 +2324,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
   if (state.providerPending) return false;
   if (state.providerConflict) {
     if (!window.confirm('提供商目录已有更新。确认已比较当前目录，并保留本地卡片草稿按当前版本保存？')) return false;
-    state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+    state.providerVersions = versionsOf();
     state.providerConflict = false;
   }
   const els = elements();
@@ -2187,7 +2346,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
   setText(els.providerResult, '正在保存提供商…');
   publishProvider();
   try {
-    const response = await putJson('/api/notify/llm/providers', body);
+    const response = await writeShared('providers', body, sharedBinding(versions));
     const saved = providerFromResponse(response);
     const complete = saved !== null
       && saved.providers.length === providers.length
@@ -2199,7 +2358,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
         return !name || provider.name === name;
       });
     if (!complete || !namesMatch) {
-      state.providerPending = { checked: false };
+      state.providerPending = { checked: false, binding: sharedBinding(versions) };
       setText(els.providerResult, '保存未确认生效（可能与其他页签冲突），正在重新读取…');
       showNotification('提供商保存未确认生效，已重新读取', 'warning');
       state.busy = false;
@@ -2209,8 +2368,8 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     }
     state.view.providers = saved.providers;
     clearVisionResult();
-    acceptIndependentRevision(body.expected_revision, saved.revision);
-    advanceOtherVersions({revision:body.expected_revision,secretRevision:body.expected_secret_revision},saved,'provider');
+    acceptIndependentRevision(body.expected_revision, saved.revision, sharedBinding(versions));
+    advanceOtherVersions(versions,saved,'provider');
     if (saved.revision !== null) state.view.revision = saved.revision;
     if (saved.secretRevision !== null) state.view.secretRevision = saved.secretRevision;
     state.editingProvider = null;
@@ -2233,13 +2392,16 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
   } catch (error) {
     state.busy = false;
     setBusy(false);
-    if (isConflict(error)) {
+    if (sharedOutcomeUnknown(error)) {
+      state.providerPending = { checked: false, binding: sharedBinding(versions) };
+      showError(els.providerError, '提供商操作结果待核对，请重新读取当前目录；不会重复提交。');
+      setText(els.providerResult, '');
+    } else if (isConflict(error)) {
       state.providerConflict = true;
       setText(els.providerResult, providerErrorMessage(error));
       showNotification('提供商列表已在另一个页签更新，已重新读取', 'warning');
       await reloadPanel();
     } else {
-      if (error?.body?.data?.outcome === 'committed' || !error?.status) state.providerPending = { checked: false };
       showError(els.providerError, providerErrorMessage(error));
       setText(els.providerResult, '');
     }
@@ -2268,7 +2430,7 @@ async function unmuteGroup(localId) {
   }
 }
 
-async function deleteMemory(localId, id, row) {
+async function deleteMemory(localId, id, row, sourceBinding) {
   if (state.busy || state.memoryPending || !state.view?.ready) return;
   if (!writerAllows(elements().memoryError)) return;
   const els = elements();
@@ -2277,15 +2439,18 @@ async function deleteMemory(localId, id, row) {
     && !window.confirm(localId == null ? '清空所有群的长期记忆？事件和成员备注都会删除，也会影响关联这些群的 Bili 直播间。独立房间历史保留。' : '清空这个群的长期记忆？事件和成员备注都会删除，也会影响关联此群的 Bili 直播间。独立房间历史保留。')) return;
   state.busy = true;
   setBusy(true);
+  const binding = sourceBinding ?? sharedBinding(state.view);
   try {
-    await deleteJson(id ? memoryDeletePrecondition(memoryDeletePath(localId, id),row) : memoryDeletePrecondition(memoryClearPath(localId),state.view.memoryStamp));
+    const path = id ? memoryDeletePrecondition(memoryDeletePath(localId, id),row) : memoryDeletePrecondition(memoryClearPath(localId),state.view.memoryStamp);
+    await writeShared('memory_delete', sharedQuery(path), binding);
     showNotification(id ? '已删除这条记忆' : '已清空长期记忆', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
-    if(error?.body?.data?.outcome==='committed'||!error.status)state.memoryPending=true;
+    if(sharedOutcomeUnknown(error))state.memoryPending={binding,committed:error?.body?.data?.outcome==='committed'};
     setBusy(false);
     showError(els.memoryError, errorMessage(error));
+    refreshIndependentRecovery();
   }
 }
 
@@ -2299,24 +2464,24 @@ function memberDeleteErrorMessage(error) {
   return errorMessage(error);
 }
 
-async function deleteMember(localId, key, label, row) {
+async function deleteMember(localId, key, label, row, sourceBinding) {
   if (state.busy || state.memoryPending || !state.view?.ready) return;
   if (!writerAllows(elements().memoryError)) return;
   const els = elements();
   hideError(els.memoryError);
   state.busy = true;
   setBusy(true);
+  const binding = sourceBinding ?? sharedBinding(state.view);
   try {
-    const result = await deleteJson(memoryDeletePrecondition(memberDeletePath(localId, key),row));
-    const revision = intOr(result?.data?.revision, null);
-    if (revision !== null) state.view.revision = revision;
+    await writeShared('member_delete', sharedQuery(memoryDeletePrecondition(memberDeletePath(localId, key),row)), binding);
     showNotification(`已删除「${label || '群友'}」的群友备注`, 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
-    if(error?.body?.data?.outcome==='committed'||!error.status)state.memoryPending=true;
+    if(sharedOutcomeUnknown(error))state.memoryPending={binding,committed:error?.body?.data?.outcome==='committed'};
     setBusy(false);
     showError(els.memoryError, memberDeleteErrorMessage(error));
+    refreshIndependentRecovery();
   }
 }
 
@@ -2329,9 +2494,9 @@ async function editMemberName(localId,key,name,revision) {
   draft.saving=true;
   screen.renderMemoryInto(document,elements(),state.view,!state.writer.writable);
   try{
-    await postJsonApi('/api/notify/llm/members/name',{local_id:localId,key,name,expected_revision:revision},{replayAfterLogin:false});
+    await writeShared('member_name',{local_id:localId,key,name,expected_revision:revision},draft.binding);
   }catch(error){
-    if(error?.body?.data?.outcome==='committed'||!error.status)draft.pending=true;
+    if(sharedOutcomeUnknown(error))draft.pending=true;
     screen.publishMemoryScopes(document,state.view);
     showError(elements().memoryError,draft?.pending?'称呼保存结果待确认，请重新读取后核对，草稿已保留。':errorMessage(error));
     return false;
@@ -2468,7 +2633,8 @@ function refreshPersonaDirty() {
   setHidden(els.personaDirty, !personaDirtyNow());
   setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, state.view?.personas));
   setText(els.personaSave, personaSaveLabel(state.personaEditor));
-  publishNotifyScope({id:'persona',label:'人格卡',target:IDS.personaName,state:personaDirtyNow()?'dirty':'clean'});
+  const conflict = state.personaBaseline && (!sameSharedBinding(state.personaBaseline,state.view) || state.personaBaseline.revision !== state.view?.personas?.revision);
+  publishNotifyScope({id:'persona',label:'人格卡',target:IDS.personaName,state:state.personaPending?'pending':conflict?'conflict':personaDirtyNow()?'dirty':'clean',detail:conflict?'原人格草稿和保存节点保留，请重新读取核对。':''});
 }
 
 function personaLocalError(message) {
@@ -2492,6 +2658,7 @@ function confirmPersona(message) {
 
 function clearPersonaEditor() {
   state.personaEditor = { open: false, mode: 'card', id: '' };
+  state.personaBaseline = null;
   const els = elements();
   if (els.personaName) els.personaName.value = '';
   if (els.personaContent) els.personaContent.value = '';
@@ -2503,6 +2670,7 @@ function clearPersonaEditor() {
 // 自己的卡、改内置卡、把内置卡另存出去，都走同一个编辑器；mode 决定提交到哪。
 function beginPersonaEdit({ mode = 'card', id = '', name = '', content = '' } = {}) {
   state.personaEditor = { open: true, mode, id };
+  state.personaBaseline = structuredClone(state.view.personas);
   const els = elements();
   if (els.personaName) els.personaName.value = name;
   if (els.personaContent) els.personaContent.value = content;
@@ -2566,6 +2734,7 @@ function personaRoomForNewCard(els, cards) {
 
 async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin = false }, successText) {
   if (state.busy || !state.view?.ready) return false;
+  if (state.personaPending) return false;
   if (!writerAllows(elements().personaError)) return false;
   const els = elements();
   hideError(els.personaError);
@@ -2580,8 +2749,10 @@ async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin =
   state.busy = true;
   setBusy(true);
   setText(els.personaResult, '正在保存人格卡…');
+  const baseline = state.personaBaseline || state.view.personas;
+  const binding = sharedBinding(baseline);
   try {
-    const saved = await submitPersonaTable(state.view.personas, cards, defaultId, { builtin, clearBuiltin });
+    const saved = await submitPersonaTable(baseline, cards, defaultId, { builtin, clearBuiltin }, (_path,body) => writeShared('personas',body,binding));
     // 直接采用服务端回读的真值：新卡的 id 由这里变成 c2 之类。
     state.view.personas = saved;
     state.personaDraftDefault = null;
@@ -2598,12 +2769,16 @@ async function runPersonaSave({ cards, defaultId, builtin = null, clearBuiltin =
     setBusy(false);
     // 失败路径不改 state.view / revision：409 时 submitPersonaTable 原样抛出。
     showPersonaError(els, error);
-    if (isConflict(error)) {
+    if (sharedOutcomeUnknown(error)) state.personaPending = { binding, checked: false };
+    if (state.personaPending) {
+      setText(els.personaResult,'人格操作结果待核对，请重新读取；不会重复提交。');
+    } else if (isConflict(error)) {
       // 服务端已有更新版本，按约定重新读取；编辑器里的草稿留在输入框里，不回填。
       await reloadPanel();
       setText(els.personaResult, '已重新读取人格卡，请确认后重试。');
       showPersonaError(els, error);
     }
+    refreshIndependentRecovery();refreshPersonaDirty();
     return false;
   }
 }
@@ -2613,7 +2788,7 @@ async function savePersonaEditor() {
   const els = elements();
   const name = els.personaName?.value.trim() || '';
   const content = els.personaContent?.value ?? '';
-  const current = state.view.personas;
+  const current = state.personaBaseline || state.view.personas;
   const cards = (current?.cards || []).map(card => ({ ...card }));
   const defaultId = personaDefaultSubmit(current, state.personaDraftDefault);
   const editor = state.personaEditor;
@@ -2656,8 +2831,9 @@ async function restoreBuiltinPersona() {
 async function saveDefaultPersona() {
   if (state.busy || !state.view?.ready) return;
   if (!confirmPersonaDiscard()) return;
-  const cards = (state.view.personas?.cards || []).map(card => ({ ...card }));
-  const defaultId = personaDefaultSubmit(state.view.personas, state.personaDraftDefault);
+  const current = state.personaBaseline || state.view.personas;
+  const cards = (current?.cards || []).map(card => ({ ...card }));
+  const defaultId = personaDefaultSubmit(current, state.personaDraftDefault);
   await runPersonaSave({ cards, defaultId }, '默认人格卡已保存');
 }
 
@@ -2682,12 +2858,18 @@ async function deletePersona(id) {
 async function reloadPersonas() {
   if (state.busy) return;
   if (!confirmPersonaDiscard({ includeDefault: true })) return;
-  clearPersonaEditor();
-  state.personaDraftDefault = null;
+  const moved = state.personaPending && !sameSharedBinding(state.personaPending.binding,state.view);
+  if (moved && !window.confirm('保存节点已变化，读取当前权威人格目录并结束原操作核对？不会重新提交。')) return;
   const els = elements();
   setText(els.personaResult, '正在重新读取人格卡…');
-  await reloadPanel();
-  setText(els.personaResult, '已重新读取人格卡。');
+  setBusy(true);
+  try {
+    const result = await sharedRead('settings', {}, moved ? null : state.personaPending?.binding ?? null);
+    clearPersonaEditor();state.personaDraftDefault=null;state.personaPending=null;
+    update(mergeSharedSettings(state.localSettings,result));
+    setText(els.personaResult, '已重新读取人格卡，未重复提交。');
+  } catch (error) { showPersonaError(els,error); }
+  finally { setBusy(false);refreshIndependentRecovery(); }
 }
 
 function wire() {
@@ -2702,6 +2884,12 @@ function wire() {
   for(const id of ['actor','label'])administratorElement(id)?.addEventListener('input',()=>{if(!state.administrators.busy&&!state.administrators.pending){state.administrators.message='';setText(administratorElement('message'),'');}});
   const els = elements();
   if (!els.panel) return;
+  for (const [field, keys] of [
+    ['memeBinding',['memeTerm','memeMeaning','memeHowToReply','memeEnabled','memeScopeAll','memeScopeGroups']],
+    ['memeBulkBinding',['memeBulkText']],
+    ['knowledgeUploadBinding',['knowledgeTitle','knowledgeFile','knowledgeScopeAll','knowledgeScopeGroups']],
+    ['packBinding',['packsImport']],
+  ]) for (const key of keys) for (const event of ['input','change']) els[key]?.addEventListener(event,()=>{state[field]??=sharedBinding(state.view);});
   for (const event of ['input', 'change']) els.providerList?.addEventListener(event, publishProvider);
   knowledgeManager.wire();
   stickerManager.wire();
@@ -2859,9 +3047,10 @@ function wire() {
   });
   document.getElementById('notify-llm-config-discard')?.addEventListener('click', () => {
     if(state.busy||!state.view?.ready)return;
+    if(state.commonPending && state.readEpoch<=state.commonPending.readEpoch){showError(elements().configError,'请先重新读取当前权威设置并核对，再采用服务器内容；不会重复提交。');return;}
     if(!window.confirm('放弃全部共用AI草稿，并载入最近读取的服务器设置？独立卡片草稿保留，不会再次提交待核对的写入。'))return;
     const independent=independentDrafts();
-    state.dirty=false;state.commonRevision=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;
+    state.dirty=false;state.commonRevision=null;state.commonBinding=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;
     knowledgeManager.saved();stickerManager.settingsSaved();
     screen.renderLlmInto(document,elements(),state.view,{busy:false,dirty:false});paintLearningSettings(true);restoreIndependentDrafts(independent);
     hideError(elements().configError);hideError(elements().wakeError);syncSaveConfigEnabled();
@@ -2905,14 +3094,17 @@ function wire() {
   });
   els.stickerAdd?.addEventListener('click', uploadSticker);
   els.personaDefault?.addEventListener('change', () => {
+    state.personaBaseline ??= structuredClone(state.view.personas);
     state.personaDraftDefault = els.personaDefault.value || '';
     refreshPersonaDirty();
   });
   els.personaName?.addEventListener('input', () => {
+    state.personaBaseline ??= structuredClone(state.view.personas);
     state.personaEditor.open = true;
     refreshPersonaDirty();
   });
   els.personaContent?.addEventListener('input', () => {
+    state.personaBaseline ??= structuredClone(state.view.personas);
     state.personaEditor.open = true;
     refreshPersonaDirty();
   });
@@ -2945,17 +3137,26 @@ function wire() {
 }
 
   function update(data) {
-    releaseWriterControls();
     if (!document.getElementById(IDS.panel)) return;
+    if (sameSharedBinding(state.view,data) && (data?.revision < state.view.revision
+      || Number.isSafeInteger(data?.secret_revision) && data.secret_revision < state.view.secretRevision)) return;
+    if (state.view?.sharedEdit && !sharedEdit(data)) { unavailable(new Error('共用设置来源未验证，已有草稿保留。')); return; }
+    releaseWriterControls();
     state.readEpoch++;
     let heldCommon = commonDraft();
     const heldIndependent = independentDrafts();
-    if (state.commonPending && data?.revision > state.commonPending.revision && llmPatchMatches(state.commonPending.patch, data?.config?.llm)) {
+    const heldContent = controlDraft([
+      ...(state.memeBinding?['memeEditId','memeTerm','memeMeaning','memeHowToReply','memeEnabled','memeScopeAll','memeScopeGroups']:[]),
+      ...(state.memeBulkBinding?['memeBulkText']:[]),
+      ...(state.knowledgeUploadBinding?['knowledgeTitle','knowledgeScopeAll','knowledgeScopeGroups']:[]),
+    ].map(key=>IDS[key]));
+    if (state.commonPending && sameSharedBinding(state.commonPending.binding,data) && data?.revision > state.commonPending.revision && llmPatchMatches(state.commonPending.patch, data?.config?.llm)) {
       if(JSON.stringify(heldCommon)===JSON.stringify(state.commonPending.draft)){
         heldCommon=null;state.dirty=false;state.modelRoleDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
       }
       state.commonPending = null;
       state.commonRevision = heldCommon ? data.revision : null;
+      state.commonBinding = heldCommon ? sharedBinding(data) : null;
       state.commonConflict = false;
       if (heldCommon) heldCommon.revision = data.revision;
     }
@@ -2970,9 +3171,16 @@ function wire() {
     const previousRoles = currentModelRoles();
     const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision).vision;
     const previousSecretRevision = state.view?.secretRevision;
+    if (state.memoryPending?.committed && sameSharedBinding(state.memoryPending.binding,data)
+      && state.view?.memoryCleanupPending && data?.llm?.memory_cleanup_pending === false) state.memoryPending=false;
+    state.localSettings = data;
     state.view = llmView(data);
-    if (state.providerVersions && (state.providerVersions.revision !== state.view.revision || state.providerVersions.secretRevision !== state.view.secretRevision)) state.providerConflict = true;
-    state.memoryPending = state.view.memoryCleanupPending;
+    state.sharedAvailable = Boolean(state.view.sharedEdit);
+    state.writer = settingsWriterView(state.writerStatus, typeof window === 'undefined' ? null : window.configData, state.view.sharedEdit);
+    if (state.providerVersions && (state.providerVersions.revision !== state.view.revision || state.providerVersions.secretRevision !== state.view.secretRevision || !sameSharedBinding(state.providerVersions,state.view))) state.providerConflict = true;
+    if (state.administrators.view && !sameSharedBinding(state.administrators.view,state.view)) {
+      state.administrators.stale=true;state.administrators.message='保存节点已变化，填写内容保留；请重新读取授权并核对范围。';
+    }
     state.dirty = false;
     state.searchBusy = false;
     state.searchProviderDraft = null;
@@ -2986,6 +3194,7 @@ function wire() {
     paintLearningSettings(true);
     restoreCommonDraft(heldCommon);
     restoreIndependentDrafts(heldIndependent);
+    restoreControlDraft(heldContent);
     knowledgeManager.updated();
     refreshModelRoles();
     const roles = currentModelRoles();
@@ -2997,11 +3206,27 @@ function wire() {
     applyWriterControls();
     publishProvider();
     refreshPersonaDirty();
+    refreshIndependentRecovery();
+    if (data?.shared_error) unavailable(new Error(data.shared_error));
+  }
+
+  function unavailable(error, local) {
+    if (!state.view?.ready && local) update({ ...local, shared_edit: null });
+    if (local && state.view?.ready) {
+      const localView=llmView(local);
+      for (const key of ['stickerItems','stickerGallery','participation','kbStats','memeStats']) state.view[key]=localView[key];
+      screen.renderStickersInto(document,elements(),state.view.stickerItems,state.busy,state.view);
+    }
+    state.sharedAvailable=false;
+    updateWriterStatus(state.writerStatus);
+    state.writer.text=error?.message || '共用设置暂时不可用，已有草稿保留，请重新读取。';
+    applyWriterControls();syncSaveConfigEnabled();
   }
 
   return {
     wire,
     update,
+    unavailable,
     status: updateWriterStatus,
     imageCollectionStatus: data => stickerManager.status(data),
     openModelEditor,

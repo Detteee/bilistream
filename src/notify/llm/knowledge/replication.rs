@@ -241,6 +241,7 @@ pub(crate) fn documents_stamp(store: &Store) -> io::Result<String> {
 /// Every durable document mutation uses this path, including tool and pack writes.
 /// The pending profile commits first. A Store failure after the KB commit is a
 /// saved-but-pending result, never a claim that both databases rolled back.
+#[cfg(test)]
 pub(crate) fn edit<T>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
@@ -252,22 +253,39 @@ pub(crate) fn edit_with<T, Failure: From<Error>>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    edit_internal(store, false, change)
+    edit_internal(store, false, &|| true, change)
+}
+
+pub(crate) fn edit_with_guarded<T, Failure: From<Error>>(
+    store: &Store,
+    current: &dyn Fn() -> bool,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    edit_internal(store, false, current, change)
 }
 
 pub(crate) fn edit_accounting_with<T, Failure: From<Error>>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    edit_internal(store, true, change)
+    edit_internal(store, true, &|| true, change)
 }
 
 fn edit_internal<T, Failure: From<Error>>(
     store: &Store,
     accounting: bool,
+    current: &dyn Fn() -> bool,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let _guard = publication(store).map_err(Error::Sync)?;
+    let check = || {
+        if current() {
+            Ok(())
+        } else {
+            Err(Error::Revoked)
+        }
+    };
+    check()?;
     let mut conn = super::open(store)?;
     let old = held_receipt(&conn)
         .map_err(Error::Sync)?
@@ -286,6 +304,7 @@ fn edit_internal<T, Failure: From<Error>>(
             .then(|| query_digest(&tx, semantic_query))
             .transpose()
             .map_err(Error::Sync)?;
+        check()?;
         let value = change(&tx)?;
         if before
             .is_some_and(|before| query_digest(&tx, semantic_query).ok().as_ref() != Some(&before))
@@ -295,6 +314,7 @@ fn edit_internal<T, Failure: From<Error>>(
             ))));
         }
         let next = refresh_receipt(&tx)?;
+        check()?;
         tx.commit().map_err(Error::Db)?;
         Ok((value, next))
     })();

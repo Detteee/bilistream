@@ -34,6 +34,7 @@ use crate::notify::{
     Refusal,
 };
 use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
+use crate::webui::api::notify_shared::Mutation;
 use crate::webui::listen::{AuthGeneration, AuthState};
 use axum::{
     extract::{Path, Query},
@@ -434,7 +435,8 @@ pub(crate) async fn delete_llm_sticker(
 ///
 /// `id` is empty for a card the panel just created; the store hands those out
 /// so an id is never reused and a key is never inherited by a new row.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ProviderUpdate {
     #[serde(default)]
     id: String,
@@ -458,7 +460,8 @@ pub(crate) struct ProviderUpdate {
     models: Vec<ModelUpdate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ProvidersUpdate {
     /// The `notify-config` revision the panel read. Stale is a 409.
     #[serde(default)]
@@ -486,7 +489,8 @@ impl ProvidersUpdate {
 
 /// One model as the panel submits it. `efforts` is flattened — the panel never
 /// sees serde's tag-inside-a-field shape.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ModelUpdate {
     #[serde(default)]
     id: String,
@@ -504,7 +508,8 @@ pub(crate) struct ModelUpdate {
     efforts: Vec<EffortUpdate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EffortUpdate {
     #[serde(default)]
     id: String,
@@ -711,7 +716,8 @@ pub(super) fn member_view(
 }
 
 /// What the panel sends when it drops one profile row.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemberQuery {
     local_id: u32,
     key: String,
@@ -721,7 +727,7 @@ pub(crate) struct MemberQuery {
     selection: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MemberNameUpdate {
     local_id: u32,
@@ -736,11 +742,14 @@ pub(crate) async fn update_llm_member_name(
     headers: HeaderMap,
     Json(update): Json<MemberNameUpdate>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    member_name_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), update).await
+}
+
+pub(crate) async fn member_name_authorized(auth: Mutation, update: MemberNameUpdate) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     match tokio::task::spawn_blocking(move || {
         memory::set_member_name_guarded(
             &store,
@@ -748,7 +757,7 @@ pub(crate) async fn update_llm_member_name(
             &update.key,
             update.expected_revision,
             &update.name,
-            Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+            auth.guard(),
         )
     })
     .await
@@ -765,7 +774,11 @@ pub(crate) async fn delete_llm_member(
     headers: HeaderMap,
     Query(query): Query<MemberQuery>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    member_delete_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), query).await
+}
+
+pub(crate) async fn member_delete_authorized(auth: Mutation, query: MemberQuery) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     if query.expected_revision.is_some() != query.expected_generation.is_some() {
@@ -799,7 +812,6 @@ pub(crate) async fn delete_llm_member(
         },
     };
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     match tokio::task::spawn_blocking(move || {
         memory::delete_member_checked(
             &store,
@@ -808,7 +820,7 @@ pub(crate) async fn delete_llm_member(
             query.expected_revision.zip(query.expected_generation),
             query.expected_knowledge_receipt,
             selection,
-            Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+            auth.guard(),
         )
     })
     .await
@@ -823,27 +835,20 @@ pub(crate) async fn update_llm_providers(
     Extension(auth): Extension<Arc<AuthState>>,
     generation: Option<Extension<AuthGeneration>>,
     headers: HeaderMap,
-    Json(mut update): Json<ProvidersUpdate>,
+    Json(update): Json<ProvidersUpdate>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    providers_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), update).await
+}
+
+pub(crate) async fn providers_authorized(auth: Mutation, mut update: ProvidersUpdate) -> Response {
+    if !auth.current() {
+        update.wipe();
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => {
-            update.wipe();
-            return super::store_error_reply(error);
-        }
-    };
-    match apply_providers(&store, &mut update) {
+    let store = auth.store();
+    match apply_providers_checked(&store, &mut update, auth.guard()) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
-        Err(RelayError::Refused(refusal)) => super::refused(refusal),
-        Err(RelayError::Status(status, message)) => reply(status, None, message),
-        Err(RelayError::Invalid(field, message)) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({ "code": "invalid_field", "field": field })),
-            message,
-        ),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -888,15 +893,7 @@ pub(crate) async fn list_llm_provider_models(
     };
     let target = match probe_target(&mut probe, &saved) {
         Ok(target) => target,
-        Err(RelayError::Invalid(field, message)) => {
-            return reply(
-                StatusCode::BAD_REQUEST,
-                Some(json!({ "code": "invalid_field", "field": field })),
-                message,
-            )
-        }
-        Err(RelayError::Refused(refusal)) => return super::refused(refusal),
-        Err(RelayError::Status(status, message)) => return reply(status, None, message),
+        Err(error) => return error.into_response(),
     };
     let http = crate::notify::llm::complete::client();
     let ProbeTarget {
@@ -983,9 +980,18 @@ fn probe_target(
 
 /// The handler's body, minus the HTTP envelope: everything here takes the store
 /// so a test can drive it without the process-global database.
+#[cfg(test)]
 fn apply_providers(
     store: &crate::storage::Store,
     update: &mut ProvidersUpdate,
+) -> Result<Value, RelayError> {
+    apply_providers_checked(store, update, Arc::new(|| true))
+}
+
+fn apply_providers_checked(
+    store: &crate::storage::Store,
+    update: &mut ProvidersUpdate,
+    current: crate::notify::bot_profile::MutationCheck,
 ) -> Result<Value, RelayError> {
     let mut cfg = load_config(store)?;
     let (secrets, _) = store::load_llm_providers(store)
@@ -1000,12 +1006,13 @@ fn apply_providers(
     }
     // Nothing below needs the request body again, so it is scrubbed first.
     update.wipe();
-    let saved = store::save_providers(
+    let saved = store::save_providers_checked(
         store,
         &cfg,
         update.expected_revision,
         next_secrets.clone(),
         update.expected_secret_revision,
+        current,
     );
     let saved = match saved {
         Ok(saved) => saved,
@@ -1015,23 +1022,24 @@ fn apply_providers(
     };
     // Read back instead of trusting the write: "已保存" in the panel has to
     // mean the records say so, not that a call came back `Ok`.
-    let landed_cfg = load_config(store)?;
-    let (landed_secrets, _) = store::load_llm_providers(store)
-        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
-    if !landed(&next_secrets, &landed_secrets) || landed_cfg.llm.providers != cfg.llm.providers {
+    let snapshot = saved_settings(store, &saved)?;
+    if !landed(&next_secrets, &snapshot.llm_providers)
+        || snapshot.config.0.llm.providers != cfg.llm.providers
+    {
         return Err(RelayError::Refused(Refusal::revision_conflict(
             saved.config.unwrap_or(0),
-        )));
+        )).committed());
     }
     Ok(json!({
         "revision": saved.config.unwrap_or(0),
         "secret_revision": saved.secret.unwrap_or(0),
-        "providers": providers_view(&landed_cfg.llm, &landed_secrets),
+        "providers": providers_view(&snapshot.config.0.llm, &snapshot.llm_providers),
     }))
 }
 
 /// One search provider row from the panel.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SearchProviderUpdate {
     #[serde(default)]
     pub(crate) id: String,
@@ -1049,7 +1057,8 @@ pub(crate) struct SearchProviderUpdate {
 }
 
 /// What the panel sends for the multi-provider search tool.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SearchUpdate {
     #[serde(default)]
     pub(crate) expected_revision: Option<u64>,
@@ -1132,7 +1141,8 @@ pub(crate) struct DecideProbe {
     pub(crate) style: Option<crate::notify::config::DecideStyle>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DecideUpdate {
     #[serde(default)]
     pub(crate) expected_revision: Option<u64>,
@@ -1437,7 +1447,7 @@ pub(crate) async fn update_llm_decide(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let mut update: DecideUpdate = match serde_json::from_slice(&body) {
+    let update: DecideUpdate = match serde_json::from_slice(&body) {
         Ok(update) => update,
         Err(_) => {
             return reply(
@@ -1447,32 +1457,33 @@ pub(crate) async fn update_llm_decide(
             )
         }
     };
-    if !mutation_allowed(&auth, &headers, generation) {
+    decide_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), update).await
+}
+
+pub(crate) async fn decide_authorized(auth: Mutation, mut update: DecideUpdate) -> Response {
+    if !auth.current() {
         update.wipe();
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => {
-            update.wipe();
-            return super::store_error_reply(error);
-        }
-    };
-    match apply_decide(&store, &mut update) {
+    let store = auth.store();
+    match apply_decide_checked(&store, &mut update, auth.guard()) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
-        Err(RelayError::Refused(refusal)) => super::refused(refusal),
-        Err(RelayError::Status(status, message)) => reply(status, None, message),
-        Err(RelayError::Invalid(field, message)) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({ "code": "invalid_field", "field": field })),
-            message,
-        ),
+        Err(error) => error.into_response(),
     }
 }
 
+#[cfg(test)]
 fn apply_decide(
     store: &crate::storage::Store,
     update: &mut DecideUpdate,
+) -> Result<Value, RelayError> {
+    apply_decide_checked(store, update, Arc::new(|| true))
+}
+
+fn apply_decide_checked(
+    store: &crate::storage::Store,
+    update: &mut DecideUpdate,
+    current: crate::notify::bot_profile::MutationCheck,
 ) -> Result<Value, RelayError> {
     let mut cfg = load_config(store)?;
     cfg.llm.decide = LlmDecide {
@@ -1490,12 +1501,13 @@ fn apply_decide(
     }
     let key = update.api_key.take();
     update.wipe();
-    let saved = store::save_llm_decide(
+    let saved = store::save_llm_decide_checked(
         store,
         &cfg,
         update.expected_revision,
         key.as_deref(),
         update.expected_secret_revision,
+        current,
     );
     drop(key);
     let saved = match saved {
@@ -1504,18 +1516,16 @@ fn apply_decide(
             return Err(relay_store_error(error))
         }
     };
-    let landed = load_config(store)?;
-    let (landed_key, _) = store::load_llm_decide_key(store)
-        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
-    if landed.llm.decide != cfg.llm.decide {
+    let snapshot = saved_settings(store, &saved)?;
+    if snapshot.config.0.llm.decide != cfg.llm.decide {
         return Err(RelayError::Refused(Refusal::revision_conflict(
             saved.config.unwrap_or(0),
-        )));
+        )).committed());
     }
     Ok(json!({
         "revision": saved.config.unwrap_or(0),
         "secret_revision": saved.secret.unwrap_or(0),
-        "decide": decide_view(&landed.llm.decide, &landed_key),
+        "decide": decide_view(&snapshot.config.0.llm.decide, &snapshot.llm_decide_key),
     }))
 }
 
@@ -1530,7 +1540,7 @@ pub(crate) async fn update_llm_search(
     // "unknown variant" text, which the panel would show verbatim. A panel bug
     // (it once sent `duckduckgo` for `duck_duck_go`) should read like a field
     // problem, not like a deserializer.
-    let mut update: SearchUpdate = match serde_json::from_slice(&body) {
+    let update: SearchUpdate = match serde_json::from_slice(&body) {
         Ok(update) => update,
         Err(_) => {
             return reply(
@@ -1540,32 +1550,33 @@ pub(crate) async fn update_llm_search(
             )
         }
     };
-    if !mutation_allowed(&auth, &headers, generation) {
+    search_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), update).await
+}
+
+pub(crate) async fn search_authorized(auth: Mutation, mut update: SearchUpdate) -> Response {
+    if !auth.current() {
         update.wipe();
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => {
-            update.wipe();
-            return super::store_error_reply(error);
-        }
-    };
-    match apply_search(&store, &mut update) {
+    let store = auth.store();
+    match apply_search_checked(&store, &mut update, auth.guard()) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
-        Err(RelayError::Refused(refusal)) => super::refused(refusal),
-        Err(RelayError::Status(status, message)) => reply(status, None, message),
-        Err(RelayError::Invalid(field, message)) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({ "code": "invalid_field", "field": field })),
-            message,
-        ),
+        Err(error) => error.into_response(),
     }
 }
 
+#[cfg(test)]
 fn apply_search(
     store: &crate::storage::Store,
     update: &mut SearchUpdate,
+) -> Result<Value, RelayError> {
+    apply_search_checked(store, update, Arc::new(|| true))
+}
+
+fn apply_search_checked(
+    store: &crate::storage::Store,
+    update: &mut SearchUpdate,
+    current: crate::notify::bot_profile::MutationCheck,
 ) -> Result<Value, RelayError> {
     let mut cfg = load_config(store)?;
     let existing = store::load_llm_search_keys(store)
@@ -1585,12 +1596,13 @@ fn apply_search(
         return Err(RelayError::Invalid("llm.search", message));
     }
     update.wipe();
-    let saved = store::save_llm_search(
+    let saved = store::save_llm_search_checked(
         store,
         &cfg,
         update.expected_revision,
         keys,
         update.expected_secret_revision,
+        current,
     );
     let saved = match saved {
         Ok(saved) => saved,
@@ -1598,18 +1610,16 @@ fn apply_search(
             return Err(relay_store_error(error))
         }
     };
-    let landed = load_config(store)?;
-    let (landed_keys, _) = store::load_llm_search_keys(store)
-        .map_err(|error| RelayError::Status(io_status(&error), error.to_string()))?;
-    if landed.llm.search != cfg.llm.search {
+    let snapshot = saved_settings(store, &saved)?;
+    if snapshot.config.0.llm.search != cfg.llm.search {
         return Err(RelayError::Refused(Refusal::revision_conflict(
             saved.config.unwrap_or(0),
-        )));
+        )).committed());
     }
     Ok(json!({
         "revision": saved.config.unwrap_or(0),
         "secret_revision": saved.secret.unwrap_or(0),
-        "search": search_view(&landed.llm.search, &landed_keys),
+        "search": search_view(&snapshot.config.0.llm.search, &snapshot.llm_search_keys),
     }))
 }
 
@@ -1698,7 +1708,8 @@ fn next_search_id(used: &mut Vec<String>) -> String {
 
 // ── Knowledge upload (FTS) ───────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct KnowledgeQuery {
     #[serde(default)]
     filename: String,
@@ -1718,22 +1729,25 @@ pub(crate) async fn upload_llm_knowledge(
     Query(query): Query<KnowledgeQuery>,
     body: axum::body::Bytes,
 ) -> Response {
+    knowledge_upload_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), query, body).await
+}
+
+pub(crate) async fn knowledge_upload_authorized(permit: ResourcePermit, auth: Mutation, query: KnowledgeQuery, body: axum::body::Bytes) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
+            let store = auth.store();
             let scope = parse_knowledge_scope(&query.scope);
-            match crate::notify::llm::knowledge::upload(
+            match crate::notify::llm::knowledge::upload_guarded(
                 &store,
                 &query.filename,
                 &query.title,
                 &body,
                 scope,
+                Default::default(),
+                &|| auth.current(),
             ) {
                 Ok(doc) => reply(
                     StatusCode::OK,
@@ -1790,16 +1804,17 @@ pub(crate) async fn delete_llm_knowledge(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    knowledge_delete_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id).await
+}
+
+pub(crate) async fn knowledge_delete_authorized(permit: ResourcePermit, auth: Mutation, id: String) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
-            match crate::notify::llm::knowledge::delete(&store, &id) {
+            let store = auth.store();
+            match crate::notify::llm::knowledge::delete_guarded(&store, &id, &|| auth.current()) {
                 Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
                 Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这份知识"),
                 Err(error) => crate::webui::api::notify_knowledge::error_reply(error),
@@ -1810,7 +1825,8 @@ pub(crate) async fn delete_llm_knowledge(
 
 // ── MemeGlossary (independent plane ≠ knowledge / packs) ─────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemeBody {
     pub term: String,
     pub meaning: String,
@@ -1844,15 +1860,30 @@ fn parse_meme_scope(raw: &str) -> crate::notify::llm::knowledge::Scope {
 }
 
 fn meme_error_reply(error: crate::notify::llm::meme::Error) -> Response {
-    if let crate::notify::llm::meme::Error::Knowledge(error) = error {
-        return crate::webui::api::notify_knowledge::error_reply(error);
+    use crate::notify::llm::meme::Error;
+    let (error, committed) = match error {
+        Error::Committed(error) => (*error, true),
+        error => (error, false),
+    };
+    if !committed {
+        if let Error::Knowledge(error) = error {
+            return crate::webui::api::notify_knowledge::error_reply(error);
+        }
     }
     let status = match &error {
-        crate::notify::llm::meme::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        crate::notify::llm::meme::Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Db(_) | Error::Knowledge(crate::notify::llm::knowledge::Error::Db(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Knowledge(crate::notify::llm::knowledge::Error::Sync(error)) => io_status(error),
         _ => StatusCode::BAD_REQUEST,
     };
     let code = error.code();
+    if committed {
+        return reply(
+            status,
+            Some(json!({"code":code,"field":"meme","outcome":"committed"})),
+            "黑话已保存，但回读未能确认原内容，请重新读取核对",
+        );
+    }
     if status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND {
         reply(
             status,
@@ -1892,23 +1923,25 @@ pub(crate) async fn create_llm_meme(
     headers: HeaderMap,
     Json(body): Json<MemeBody>,
 ) -> Response {
+    meme_create_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn meme_create_authorized(permit: ResourcePermit, auth: Mutation, body: MemeBody) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
+            let store = auth.store();
             let scope = parse_meme_scope(&body.scope);
-            match crate::notify::llm::meme::create(
+            match crate::notify::llm::meme::create_guarded(
                 &store,
                 &body.term,
                 &body.meaning,
                 &body.how_to_reply,
                 scope,
                 body.enabled,
+                &|| auth.current(),
             ) {
                 Ok(entry) => reply(
                     StatusCode::OK,
@@ -1922,7 +1955,8 @@ pub(crate) async fn create_llm_meme(
 }
 
 /// `POST /api/notify/llm/meme/bulk` — paste local glossary rows.
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemeBulkBody {
     text: String,
     #[serde(default)]
@@ -1936,7 +1970,11 @@ pub(crate) async fn bulk_llm_meme(
     headers: HeaderMap,
     Json(body): Json<MemeBulkBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    meme_bulk_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn meme_bulk_authorized(permit: ResourcePermit, auth: Mutation, body: MemeBulkBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     let raw = body.scope.trim();
@@ -1954,12 +1992,9 @@ pub(crate) async fn bulk_llm_meme(
             _ => return meme_error_reply(crate::notify::llm::meme::Error::BadScope),
         }
     };
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
+    let store = auth.store();
     match permit
-        .run(move || crate::notify::llm::meme::bulk_import(&store, &body.text, scope))
+        .run(move || crate::notify::llm::meme::bulk_import_guarded(&store, &body.text, scope, &|| auth.current()))
         .await
     {
         Ok(Ok(report)) => reply(StatusCode::OK, Some(json!(report)), ""),
@@ -1977,17 +2012,18 @@ pub(crate) async fn update_llm_meme(
     Path(id): Path<String>,
     Json(body): Json<MemeBody>,
 ) -> Response {
+    meme_save_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id, body).await
+}
+
+pub(crate) async fn meme_save_authorized(permit: ResourcePermit, auth: Mutation, id: String, body: MemeBody) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
+            let store = auth.store();
             let scope = parse_meme_scope(&body.scope);
-            match crate::notify::llm::meme::update(
+            match crate::notify::llm::meme::update_guarded(
                 &store,
                 &id,
                 &body.term,
@@ -1995,6 +2031,7 @@ pub(crate) async fn update_llm_meme(
                 &body.how_to_reply,
                 scope,
                 body.enabled,
+                &|| auth.current(),
             ) {
                 Ok(entry) => reply(
                     StatusCode::OK,
@@ -2015,16 +2052,17 @@ pub(crate) async fn delete_llm_meme(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
+    meme_delete_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), id).await
+}
+
+pub(crate) async fn meme_delete_authorized(permit: ResourcePermit, auth: Mutation, id: String) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
-            match crate::notify::llm::meme::delete(&store, &id) {
+            let store = auth.store();
+            match crate::notify::llm::meme::delete_guarded(&store, &id, &|| auth.current()) {
                 Ok(true) => reply(StatusCode::OK, Some(json!({ "deleted": id })), ""),
                 Ok(false) => reply(StatusCode::NOT_FOUND, None, "没有这条梗"),
                 Err(error) => meme_error_reply(error),
@@ -2049,7 +2087,8 @@ pub(crate) async fn list_llm_packs(
         .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ImportPackBody {
     pub pack_id: String,
     #[serde(default)]
@@ -2067,28 +2106,35 @@ pub(crate) async fn import_llm_pack(
     headers: HeaderMap,
     Json(body): Json<ImportPackBody>,
 ) -> Response {
+    pack_import_authorized(permit, Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn pack_import_authorized(permit: ResourcePermit, auth: Mutation, body: ImportPackBody) -> Response {
     permit
         .reply(move || {
-            if !mutation_allowed(&auth, &headers, generation) {
+            if !auth.current() {
                 return forbidden_origin();
             }
-            let store = match crate::storage::global() {
-                Ok(store) => store,
-                Err(error) => return super::store_error_reply(error),
-            };
+            let store = auth.store();
             let scope = parse_knowledge_scope(&body.scope);
-            match crate::notify::llm::packs::import_paths(&store, &body.pack_id, &body.paths, scope)
+            match crate::notify::llm::packs::import_paths_guarded(&store, &body.pack_id, &body.paths, scope, &|| auth.current())
             {
-                Ok(result) => reply(
-                    StatusCode::OK,
-                    Some(json!({
+                Ok(result) => {
+                    let mut data = json!({
                         "pack_id": result.pack_id,
                         "pack_version": result.pack_version,
                         "imported": result.imported,
                         "skipped": result.skipped,
-                    })),
-                    "",
-                ),
+                    });
+                    if let Some(path) = result.publication_pending {
+                        data["code"] = json!("text_publication_pending");
+                        data["outcome"] = json!("committed");
+                        data["pending_paths"] = json!([path]);
+                        reply(StatusCode::SERVICE_UNAVAILABLE, Some(data), "知识文件已保存，发布尚未完成，请重新读取核对")
+                    } else {
+                        reply(StatusCode::OK, Some(data), "")
+                    }
+                },
                 Err(error) => {
                     let status = match &error {
                         crate::notify::llm::packs::Error::MissingPack => StatusCode::NOT_FOUND,
@@ -2235,7 +2281,8 @@ pub(crate) async fn list_persona_presets() -> Response {
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PresetPreviewBody {
     /// Index `name` key (preferred).
     #[serde(default)]
@@ -2264,24 +2311,12 @@ pub(crate) async fn preview_persona_preset(Json(body): Json<PresetPreviewBody>) 
             Some(crate::notify::llm::persona_presets::converted_json(&converted)),
             "",
         ),
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
-                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
-                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            };
-            reply(
-                status,
-                Some(json!({"code": error.code(), "field": "personas.presets"})),
-                error.to_string(),
-            )
-        }
+        Err(error) => persona_preset_error_reply(error),
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PresetInstallBody {
     #[serde(default)]
     pub name: Option<String>,
@@ -2296,13 +2331,14 @@ pub(crate) async fn install_persona_preset(
     headers: HeaderMap,
     Json(body): Json<PresetInstallBody>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    persona_install_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), body).await
+}
+
+pub(crate) async fn persona_install_authorized(auth: Mutation, body: PresetInstallBody) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
+    let store = auth.store();
     let converted = match (body.name.as_deref(), body.raw_url.as_deref()) {
         (Some(name), _) if !name.trim().is_empty() => {
             crate::notify::llm::persona_presets::preview_from_index_name(name.trim()).await
@@ -2316,23 +2352,10 @@ pub(crate) async fn install_persona_preset(
     };
     let converted = match converted {
         Ok(c) => c,
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::persona_presets::Error::DeadRaw(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
-                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
-                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            };
-            return reply(
-                status,
-                Some(json!({"code": error.code(), "field": "personas.presets"})),
-                error.to_string(),
-            );
-        }
+        Err(error) => return persona_preset_error_reply(error),
     };
-    match crate::notify::llm::persona_presets::install_converted(&store, &converted) {
-        Ok((card, _, _)) => reply(
+    match crate::notify::llm::persona_presets::install_converted_checked(&store, &converted, auth.guard()) {
+        Ok((card, personas, revision)) => reply(
             StatusCode::OK,
             Some(json!({
                 "installed": {
@@ -2342,31 +2365,34 @@ pub(crate) async fn install_persona_preset(
                     "updated_at": card.updated_at,
                 },
                 "conversion_report": converted.conversion_report,
-                "personas": personas_view(&store),
+                "personas": persona_table_view(&personas, revision),
                 "default_unchanged": true,
                 "enabled": false,
                 "note_zh": "已安装为可编辑卡 · 尚未设为默认",
             })),
             "",
         ),
-        Err(error) => {
-            let status = match &error {
-                crate::notify::llm::persona_presets::Error::Full => StatusCode::CONFLICT,
-                crate::notify::llm::persona_presets::Error::Refused(refusal) => return super::refused(refusal.clone()),
-                crate::notify::llm::persona_presets::Error::DeadRaw(_)
-                | crate::notify::llm::persona_presets::Error::Network(_) => StatusCode::BAD_GATEWAY,
-                crate::notify::llm::persona_presets::Error::Invalid(_) => StatusCode::BAD_REQUEST,
-            };
-            reply(
-                status,
-                Some(json!({"code": error.code(), "field": "personas.presets"})),
-                error.to_string(),
-            )
-        }
+        Err(error) => persona_preset_error_reply(error),
     }
 }
 
-#[derive(Deserialize)]
+fn persona_preset_error_reply(error: crate::notify::llm::persona_presets::Error) -> Response {
+    use crate::notify::llm::persona_presets::Error;
+    let status = match &error {
+        Error::Full => StatusCode::CONFLICT,
+        Error::Refused(refusal) => return super::refused(refusal.clone()),
+        Error::DeadRaw(_) | Error::Network(_) => StatusCode::BAD_GATEWAY,
+        Error::Invalid(_) | Error::Committed(_) => StatusCode::BAD_REQUEST,
+    };
+    let mut data = json!({"code":error.code(),"field":"personas.presets"});
+    if matches!(error, Error::Committed(_)) {
+        data["outcome"] = json!("committed");
+    }
+    reply(status, Some(data), error.to_string())
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct MemoryQuery {
     /// Which group's episodes to drop. Absent clears every group.
     #[serde(default)]
@@ -2394,6 +2420,58 @@ enum RelayError {
     Status(StatusCode, String),
     /// A 400 the panel can point at: `field` is the dotted path it must mark.
     Invalid(&'static str, String),
+    Committed(Box<RelayError>),
+}
+
+impl RelayError {
+    fn committed(self) -> Self {
+        Self::Committed(Box::new(self))
+    }
+
+    fn parts(self) -> (StatusCode, Option<Value>, String) {
+        match self {
+            Self::Refused(refusal) => (
+                if refusal.code() == "profile_too_large" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::CONFLICT
+                },
+                Some(refusal.data),
+                refusal.message,
+            ),
+            Self::Status(status, message) => (status, None, message),
+            Self::Invalid(field, message) => (
+                StatusCode::BAD_REQUEST,
+                Some(json!({"code":"invalid_field","field":field})),
+                message,
+            ),
+            Self::Committed(error) => {
+                let (status, data, _) = error.parts();
+                let mut data = data.unwrap_or_else(|| json!({}));
+                data["outcome"] = json!("committed");
+                (status, Some(data), "设置已保存，但回读未能确认原版本，请重新读取核对".into())
+            }
+        }
+    }
+
+    fn into_response(self) -> Response {
+        let (status, data, message) = self.parts();
+        reply(status, data, message)
+    }
+}
+
+fn saved_settings(
+    store: &crate::storage::Store,
+    saved: &store::SavedRevisions,
+) -> Result<store::SettingsSnapshot, RelayError> {
+    let snapshot = store::load_settings(store)
+        .map_err(|error| relay_store_error(error).committed())?;
+    if snapshot.config.1 != saved.config || snapshot.secret.1 != saved.secret {
+        return Err(RelayError::Refused(Refusal::revision_conflict(
+            snapshot.config.1.unwrap_or(0),
+        )).committed());
+    }
+    Ok(snapshot)
 }
 
 fn relay_store_error(error: std::io::Error) -> RelayError {
@@ -2427,7 +2505,11 @@ pub(crate) async fn delete_llm_memory(
     headers: HeaderMap,
     Query(query): Query<MemoryQuery>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    memory_delete_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), query).await
+}
+
+pub(crate) async fn memory_delete_authorized(auth: Mutation, query: MemoryQuery) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
     if query.all
@@ -2466,7 +2548,6 @@ pub(crate) async fn delete_llm_memory(
         return reply(StatusCode::BAD_REQUEST, None, "记忆版本参数不完整");
     }
     let store = Arc::clone(auth.runtime().membership.store());
-    let auth_generation = generation.as_ref().map(|Extension(generation)| *generation);
     let result = tokio::task::spawn_blocking(move || {
         if query.all {
             memory::clear_long_memory_with_knowledge_receipt(
@@ -2474,7 +2555,7 @@ pub(crate) async fn delete_llm_memory(
                 query.local_id,
                 query.expected_revision,
                 query.expected_knowledge_receipt.as_deref(),
-                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+                auth.guard(),
             )
         } else if let (Some(local_id), Some(id)) = (query.local_id, query.id) {
             memory::delete_episode_checked(
@@ -2483,7 +2564,7 @@ pub(crate) async fn delete_llm_memory(
                 &id,
                 query.expected_revision.zip(query.expected_generation),
                 query.expected_knowledge_receipt,
-                Arc::new(move || auth.browser_mutation_allowed(&headers, auth_generation)),
+                auth.guard(),
             )
         } else {
             Err(std::io::Error::new(
@@ -2671,6 +2752,10 @@ pub(super) fn personas_view(store: &crate::storage::Store) -> Value {
             (store::Personas::default(), None)
         }
     };
+    persona_table_view(&personas, revision)
+}
+
+fn persona_table_view(personas: &store::Personas, revision: Option<u64>) -> Value {
     let override_card = personas.card(BUILTIN_ID);
     json!({
         "revision": revision.unwrap_or(0),
@@ -2706,7 +2791,8 @@ pub(crate) const BUILTIN_ID: &str = store::BUILTIN_CARD_ID;
 
 /// One card as submitted. `id` is empty for a card that does not exist yet;
 /// the store assigns those, see [`store::save_personas`].
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CardUpdate {
     #[serde(default)]
     id: String,
@@ -2716,7 +2802,8 @@ pub(crate) struct CardUpdate {
     content: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PersonasUpdate {
     #[serde(default)]
     expected_revision: Option<u64>,
@@ -2739,29 +2826,33 @@ pub(crate) async fn update_llm_personas(
     headers: HeaderMap,
     Json(update): Json<PersonasUpdate>,
 ) -> Response {
-    if !mutation_allowed(&auth, &headers, generation) {
+    personas_authorized(Mutation::browser(auth, generation.map(|Extension(value)| value), headers), update).await
+}
+
+pub(crate) async fn personas_authorized(auth: Mutation, update: PersonasUpdate) -> Response {
+    if !auth.current() {
         return forbidden_origin();
     }
-    let store = match crate::storage::global() {
-        Ok(store) => store,
-        Err(error) => return super::store_error_reply(error),
-    };
-    match apply_personas(&store, update) {
+    let store = auth.store();
+    match apply_personas_checked(&store, update, auth.guard()) {
         Ok(view) => reply(StatusCode::OK, Some(view), ""),
-        Err(RelayError::Refused(refusal)) => super::refused(refusal),
-        Err(RelayError::Status(status, message)) => reply(status, None, message),
-        Err(RelayError::Invalid(field, message)) => reply(
-            StatusCode::BAD_REQUEST,
-            Some(json!({ "code": "invalid_field", "field": field })),
-            message,
-        ),
+        Err(error) => error.into_response(),
     }
 }
 
 /// The handler's body, minus the HTTP envelope.
+#[cfg(test)]
 fn apply_personas(
     store: &crate::storage::Store,
     update: PersonasUpdate,
+) -> Result<Value, RelayError> {
+    apply_personas_checked(store, update, Arc::new(|| true))
+}
+
+fn apply_personas_checked(
+    store: &crate::storage::Store,
+    update: PersonasUpdate,
+    current: crate::notify::bot_profile::MutationCheck,
 ) -> Result<Value, RelayError> {
     use crate::notify::config::{LLM_CARD_CONTENT_MAX, LLM_CARD_NAME_MAX, LLM_MAX_CARDS};
 
@@ -2861,22 +2952,137 @@ fn apply_personas(
         default_id: (!default_id.is_empty()).then_some(default_id),
         cards,
     };
-    if let Err(error) = store::save_personas(
+    let revision = store::save_personas_checked(
         store,
         &personas,
         update.expected_revision,
         "panel",
         crate::storage::now(),
-    ) {
-        return Err(relay_store_error(error));
-    }
+        current,
+    ).map_err(relay_store_error)?;
     // Read back rather than trusting the write: the panel adopts this view, and
     // the ids the store just assigned are only knowable from here.
-    Ok(personas_view(store))
+    saved_personas(store, revision)
+}
+
+fn saved_personas(store: &crate::storage::Store, saved: u64) -> Result<Value, RelayError> {
+    let (personas, revision) = store::load_personas(store)
+        .map_err(|error| relay_store_error(error).committed())?;
+    if revision != Some(saved) {
+        return Err(RelayError::Refused(Refusal::revision_conflict(
+            revision.unwrap_or(0),
+        )).committed());
+    }
+    Ok(persona_table_view(&personas, revision))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persona_successor_readback_is_committed_and_never_an_empty_success() {
+        let temp = TestStore::new("llm-api-persona-readback");
+        let first = store::Personas {
+            default_id: None,
+            cards: vec![store::PersonaCard {
+                id: "c1".into(), name: "first".into(), content: "first content".into(), updated_at: 0,
+            }],
+        };
+        let saved = store::save_personas(&temp.1, &first, None, "panel", 1).unwrap();
+        assert_eq!(saved_personas(&temp.1, saved).unwrap()["cards"][0]["name"], "first");
+        store::save_personas(&temp.1, &store::Personas::default(), Some(saved), "panel", 2).unwrap();
+        let (status, data, _) = saved_personas(&temp.1, saved).unwrap_err().parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(data.unwrap()["outcome"], "committed");
+    }
+
+    #[tokio::test]
+    async fn content_readback_failures_keep_original_status_and_committed_outcome() {
+        for (response, expected) in [
+            (persona_preset_error_reply(crate::notify::llm::persona_presets::Error::Committed("saved".into())), StatusCode::BAD_REQUEST),
+            (meme_error_reply(crate::notify::llm::meme::Error::Committed(Box::new(crate::notify::llm::meme::Error::NotFound))), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(response.status(), expected);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["success"], false);
+            assert_eq!(body["data"]["outcome"], "committed");
+        }
+    }
+
+    #[test]
+    fn successful_settings_save_followed_by_successor_is_a_committed_readback_conflict() {
+        for kind in ["providers", "search", "decide"] {
+            let temp = TestStore::new(&format!("llm-api-readback-{kind}"));
+            let config = crate::notify::NotifyConfig::default();
+            let saved = match kind {
+                "providers" => store::save_providers(&temp.1, &config, None, Vec::new(), None),
+                "search" => store::save_llm_search(&temp.1, &config, None, Default::default(), None),
+                "decide" => store::save_llm_decide(&temp.1, &config, None, Some("first-key"), None),
+                _ => unreachable!(),
+            }
+            .unwrap();
+            assert!(saved_settings(&temp.1, &saved).is_ok());
+            let mut successor = config;
+            successor.llm.enabled = true;
+            let revision = store::save_config(&temp.1, &successor, saved.config).unwrap();
+            let error = match saved_settings(&temp.1, &saved) {
+                Ok(_) => panic!("successor must not be acknowledged as the original save"),
+                Err(error) => error,
+            };
+            let (status, data, _) = error.parts();
+            assert_eq!(status, StatusCode::CONFLICT);
+            let data = data.unwrap();
+            assert_eq!(data["code"], "revision_conflict");
+            assert_eq!(data["outcome"], "committed");
+            assert_eq!(store::load_config(&temp.1).unwrap().1, Some(revision));
+            assert!(store::load_config(&temp.1).unwrap().0.llm.enabled);
+        }
+    }
+
+    #[test]
+    fn secret_only_successor_cannot_pass_readback_using_equal_public_flags() {
+        let temp = TestStore::new("llm-api-secret-readback");
+        let config = crate::notify::NotifyConfig::default();
+        let saved = store::save_providers(
+            &temp.1,
+            &config,
+            None,
+            vec![LlmProvider::new("p1", "https://fixture.example", "first-key")],
+            None,
+        )
+        .unwrap();
+        store::save_llm_providers(
+            &temp.1,
+            vec![LlmProvider::new("p1", "https://fixture.example", "later-key")],
+            saved.secret,
+        )
+        .unwrap();
+        let error = match saved_settings(&temp.1, &saved) {
+            Ok(_) => panic!("later sealed revision must not be mixed with old acknowledgement"),
+            Err(error) => error,
+        };
+        let (status, data, _) = error.parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(data.unwrap()["outcome"], "committed");
+        assert_eq!(store::load_config(&temp.1).unwrap().1, saved.config);
+        assert_eq!(store::load_llm_providers(&temp.1).unwrap().0[0].api_key.as_str(), "later-key");
+    }
+
+    #[test]
+    fn settings_rejected_before_commit_has_no_committed_outcome() {
+        let temp = TestStore::new("llm-api-precommit-conflict");
+        store::save_config(&temp.1, &crate::notify::NotifyConfig::default(), None).unwrap();
+        let mut update: DecideUpdate = serde_json::from_value(json!({
+            "expected_revision":0,"expected_secret_revision":0,"model":"fixture"
+        }))
+        .unwrap();
+        let (status, data, _) = apply_decide(&temp.1, &mut update).unwrap_err().parts();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(data.as_ref().unwrap()["code"], "revision_conflict");
+        assert!(data.unwrap().get("outcome").is_none());
+        assert!(store::load_llm_decide_key(&temp.1).unwrap().0.is_empty());
+    }
+
     #[test]
     fn judge_hourly_limit_switch_round_trips_without_reinterpreting_legacy_zero() {
         let store = TestStore::new("llm-api-judge-hourly-switch");
@@ -3503,7 +3709,7 @@ mod tests {
         let error = apply_providers(&store.1, &mut stale).unwrap_err();
         match error {
             RelayError::Refused(refusal) => assert_eq!(refusal.code(), "revision_conflict"),
-            RelayError::Status(..) | RelayError::Invalid(..) => {
+            RelayError::Status(..) | RelayError::Invalid(..) | RelayError::Committed(_) => {
                 panic!("应当拒绝，而不是状态错误")
             }
         }
@@ -3554,7 +3760,7 @@ mod tests {
                 assert_eq!(field, "llm.providers");
                 assert!(message.contains("https"), "{message}");
             }
-            RelayError::Refused(_) | RelayError::Status(..) => panic!("地址不合法应当是 400"),
+            RelayError::Refused(_) | RelayError::Status(..) | RelayError::Committed(_) => panic!("地址不合法应当是 400"),
         }
         assert!(store::load_llm_providers(&store.1).unwrap().0.is_empty());
         assert!(store::load_config(&store.1)

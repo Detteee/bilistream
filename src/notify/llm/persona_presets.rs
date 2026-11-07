@@ -29,12 +29,13 @@ pub enum Error {
     DeadRaw(String),
     Full,
     Refused(crate::notify::Refusal),
+    Committed(String),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Network(m) | Self::Invalid(m) | Self::DeadRaw(m) => f.write_str(m),
+            Self::Network(m) | Self::Invalid(m) | Self::DeadRaw(m) | Self::Committed(m) => f.write_str(m),
             Self::Full => write!(f, "人格卡最多 {LLM_MAX_CARDS} 张，请先删掉不用的再安装"),
             Self::Refused(refusal) => f.write_str(&refusal.message),
         }
@@ -45,7 +46,7 @@ impl Error {
     pub fn code(&self) -> &str {
         match self {
             Self::Network(_) => "persona_preset_network",
-            Self::Invalid(_) => "persona_preset_invalid",
+            Self::Invalid(_) | Self::Committed(_) => "persona_preset_invalid",
             Self::DeadRaw(_) => "persona_preset_dead",
             Self::Full => "persona_preset_full",
             Self::Refused(refusal) => refusal.code(),
@@ -541,9 +542,18 @@ fn unique_card_name(desired: &str, existing: &[PersonaCard]) -> String {
 }
 
 /// Install converted preset as a **new** editable card. Does **not** set default_id.
+#[cfg(test)]
 pub fn install_converted(
     store: &Store,
     converted: &ConvertedPreset,
+) -> Result<(PersonaCard, Personas, Option<u64>), Error> {
+    install_converted_checked(store, converted, std::sync::Arc::new(|| true))
+}
+
+pub(crate) fn install_converted_checked(
+    store: &Store,
+    converted: &ConvertedPreset,
+    current: crate::notify::bot_profile::MutationCheck,
 ) -> Result<(PersonaCard, Personas, Option<u64>), Error> {
     let (mut personas, revision) =
         store::load_personas(store).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -564,28 +574,42 @@ pub fn install_converted(
     });
     // Preserve default_id unchanged (安装 ≠ 启用).
     let default_before = personas.default_id.clone();
-    let revision = store::save_personas(
+    let revision = store::save_personas_checked(
         store,
         &personas,
         revision,
         "preset-install",
         crate::storage::now(),
+        current,
     )
     .map_err(|error| match crate::notify::bot_profile::refusal(&error) {
         Some(refusal) => Error::Refused(refusal),
         None => Error::Invalid(error.to_string()),
     })?;
-    let (after, _) =
-        store::load_personas(store).map_err(|e| Error::Invalid(e.to_string()))?;
-    if after.default_id != default_before {
-        return Err(Error::Invalid("安装不应改动默认人格".into()));
+    installed_readback(store, converted, &name, &default_before, revision)
+}
+
+fn installed_readback(
+    store: &Store,
+    converted: &ConvertedPreset,
+    name: &str,
+    default_before: &Option<String>,
+    revision: u64,
+) -> Result<(PersonaCard, Personas, Option<u64>), Error> {
+    let (after, observed) =
+        store::load_personas(store).map_err(|_| Error::Committed("人格已安装，但回读失败，请重新读取核对".into()))?;
+    if observed != Some(revision) {
+        return Err(Error::Committed("人格已安装，之后又有更改，请重新读取核对".into()));
+    }
+    if &after.default_id != default_before {
+        return Err(Error::Committed("安装不应改动默认人格".into()));
     }
     let installed = after
         .cards
         .iter()
         .find(|c| c.name == name && c.content == converted.content)
         .cloned()
-        .ok_or_else(|| Error::Invalid("安装后读回失败".into()))?;
+        .ok_or_else(|| Error::Committed("人格已安装，但回读未找到原卡片，请重新读取核对".into()))?;
     Ok((installed, after, Some(revision)))
 }
 
@@ -604,6 +628,23 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn installed_card_removed_before_readback_is_still_a_committed_installation() {
+        let temp = TempStore::new("preset-install-readback");
+        let converted = ConvertedPreset {
+            name: "fixture".into(),
+            content: "fixture content".into(),
+            conversion_report: Vec::new(),
+            raw_url: String::new(),
+            source_name: String::new(),
+        };
+        let (card, after, revision) = install_converted(&temp.1, &converted).unwrap();
+        store::save_personas(&temp.1, &Personas::default(), revision, "panel", 2).unwrap();
+        let result = installed_readback(&temp.1, &converted, &card.name, &after.default_id, revision.unwrap());
+        assert!(matches!(result, Err(Error::Committed(_))));
+        assert!(store::load_personas(&temp.1).unwrap().0.cards.is_empty());
+    }
 
     struct TempStore(PathBuf, Arc<Store>);
     impl TempStore {

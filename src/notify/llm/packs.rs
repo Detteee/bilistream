@@ -153,6 +153,7 @@ pub struct ImportResult {
     pub pack_version: String,
     pub imported: Vec<ImportItem>,
     pub skipped: Vec<ImportItem>,
+    pub publication_pending: Option<String>,
 }
 
 #[derive(Debug)]
@@ -322,11 +323,22 @@ fn safe_rel_path(raw: &str) -> Result<PathBuf, Error> {
 }
 
 /// Import selected uploadable files from a local pack into knowledge FTS.
+#[cfg(test)]
 pub fn import_paths(
     store: &Store,
     pack_id: &str,
     paths: &[String],
     scope: Scope,
+) -> Result<ImportResult, Error> {
+    import_paths_guarded(store, pack_id, paths, scope, &|| true)
+}
+
+pub(crate) fn import_paths_guarded(
+    store: &Store,
+    pack_id: &str,
+    paths: &[String],
+    scope: Scope,
+    current: &dyn Fn() -> bool,
 ) -> Result<ImportResult, Error> {
     let _publication = archive::read_guard(store)?;
     let pack_id = pack_id.trim();
@@ -356,14 +368,14 @@ pub fn import_paths(
         let Some((dir, manifest)) = found else {
             return Err(Error::MissingPack);
         };
-        return import_from_dir(store, &dir, &manifest, paths, scope);
+        return import_from_dir(store, &dir, &manifest, paths, scope, current);
     }
     let dir_name = dir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| pack_id.to_string());
     let manifest = load_manifest(&dir, &dir_name)?;
-    import_from_dir(store, &dir, &manifest, paths, scope)
+    import_from_dir(store, &dir, &manifest, paths, scope, current)
 }
 
 fn import_from_dir(
@@ -372,6 +384,7 @@ fn import_from_dir(
     manifest: &PackManifest,
     paths: &[String],
     scope: Scope,
+    current: &dyn Fn() -> bool,
 ) -> Result<ImportResult, Error> {
     let by_path: std::collections::HashMap<&str, &PackFile> = manifest
         .files
@@ -467,7 +480,7 @@ fn import_from_dir(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("pack.md");
-        match knowledge::upload_with_meta(
+        match knowledge::upload_guarded(
             store,
             filename,
             title,
@@ -478,6 +491,7 @@ fn import_from_dir(
                 source_path: rel_str.clone(),
                 pack_version: manifest.version.clone(),
             },
+            current,
         ) {
             Ok(doc) => {
                 tracing::info!(
@@ -497,6 +511,15 @@ fn import_from_dir(
                 });
             }
             Err(error) => {
+                if matches!(error, knowledge::Error::PublicationPending) {
+                    return Ok(ImportResult {
+                        pack_id: manifest.id.clone(),
+                        pack_version: manifest.version.clone(),
+                        imported,
+                        skipped,
+                        publication_pending: Some(rel_str),
+                    });
+                }
                 let item = ImportItem {
                     path: rel_str.clone(),
                     ok: false,
@@ -519,6 +542,7 @@ fn import_from_dir(
         pack_version: manifest.version.clone(),
         imported,
         skipped,
+        publication_pending: None,
     })
 }
 
@@ -730,6 +754,7 @@ mod tests {
       "uploadable": true,
       "priority": 4
     }
+
   ]
 }"#;
         fs::write(pack.join("manifest.json"), manifest).unwrap();
@@ -757,6 +782,34 @@ mod tests {
             "priority": 9
         }));
         fs::write(pack.join("manifest.json"), parsed.to_string()).unwrap();
+    }
+
+    #[test]
+    fn committed_pack_import_with_failed_publication_is_not_reported_as_skipped() {
+        let temp = TempStore::new();
+        write_vspo_like(temp.1.data_dir());
+        knowledge::upload(&temp.1, "baseline.md", "baseline", b"baseline context", Scope::all()).unwrap();
+        let fault = rusqlite::Connection::open(temp.1.data_dir().join("bilistream.db")).unwrap();
+        fault.execute_batch("CREATE TABLE pack_publication_fault (writes INTEGER NOT NULL);
+            INSERT INTO pack_publication_fault VALUES (0);
+            CREATE TRIGGER fail_pack_publication BEFORE UPDATE ON documents
+            WHEN NEW.name='notify-bot-profile' BEGIN
+              UPDATE pack_publication_fault SET writes=writes+1;
+              SELECT CASE WHEN (SELECT writes FROM pack_publication_fault)>1 THEN RAISE(ABORT,'synthetic publication failure') END;
+            END;").unwrap();
+        let result = import_paths(
+            &temp.1,
+            "vspo-custom-knowledge",
+            &["vspo-relationships.md".into(), "members/Aizawa_Ema.md".into()],
+            Scope::all(),
+        ).unwrap();
+        assert_eq!(result.publication_pending.as_deref(), Some("vspo-relationships.md"));
+        assert!(result.skipped.is_empty());
+        let docs = knowledge::list(&temp.1).unwrap();
+        assert!(docs.iter().any(|doc| doc.source_path == "vspo-relationships.md"));
+        assert!(!docs.iter().any(|doc| doc.source_path == "members/Aizawa_Ema.md"));
+        assert!(crate::notify::bot_profile::load(&temp.1).unwrap().unwrap().text_pending);
+        fault.execute_batch("DROP TRIGGER fail_pack_publication; DROP TABLE pack_publication_fault;").unwrap();
     }
 
     #[test]

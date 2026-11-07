@@ -8,8 +8,10 @@
 mod documents;
 pub(crate) mod replication;
 mod sources;
-pub use documents::{create_document, get_document, save_document, DocDraft, DocKind};
-pub(crate) use documents::{edit_glossary, edit_glossary_entry};
+pub use documents::{get_document, DocDraft, DocKind};
+#[cfg(test)]
+pub use documents::{create_document, save_document};
+pub(crate) use documents::{create_document_guarded, save_document_guarded, edit_glossary_guarded, edit_glossary_entry_guarded};
 pub(crate) use sources::SourcePlan;
 
 use std::path::PathBuf;
@@ -125,6 +127,7 @@ pub enum Error {
     BadScope,
     NotFound,
     Conflict(u64),
+    Revoked,
     Glossary(Vec<super::meme::LineIssue>),
     Sync(std::io::Error),
     PublicationPending,
@@ -141,6 +144,7 @@ impl std::fmt::Display for Error {
             Self::BadScope => write!(f, "范围不认识"),
             Self::NotFound => write!(f, "没有这份知识文档"),
             Self::Conflict(_) => write!(f, "文档已被其他操作修改，请重新打开后再保存"),
+            Self::Revoked => write!(f, "保存授权已改变，请重新读取并核对后操作"),
             Self::Glossary(issues) => match issues.first() {
                 Some(issue) => write!(f, "第 {} 行：{}", issue.line, issue.message),
                 None => write!(f, "梗词文档格式不正确"),
@@ -162,6 +166,7 @@ impl Error {
             Self::BadScope => "knowledge_bad_scope",
             Self::NotFound => "knowledge_not_found",
             Self::Conflict(_) => "revision_conflict",
+            Self::Revoked => "knowledge_revoked",
             Self::Glossary(_) => "knowledge_glossary_format",
             Self::Sync(_) => "knowledge_sync_unavailable",
             Self::PublicationPending => "knowledge_publication_pending",
@@ -328,6 +333,7 @@ fn push_term(out: &mut Vec<String>, run: &mut String) {
     run.clear();
 }
 
+#[cfg(test)]
 pub fn upload(
     store: &Store,
     filename: &str,
@@ -340,6 +346,7 @@ pub fn upload(
 
 /// Same as [`upload`], with optional pack provenance. Same `(source_pack,
 /// source_path)` replaces the previous document (chunks rebuilt).
+#[cfg(test)]
 pub fn upload_with_meta(
     store: &Store,
     filename: &str,
@@ -349,6 +356,18 @@ pub fn upload_with_meta(
     meta: PackMeta,
 ) -> Result<DocMeta, Error> {
     documents::upload(store, filename, title, body, scope, meta)
+}
+
+pub(crate) fn upload_guarded(
+    store: &Store,
+    filename: &str,
+    title: &str,
+    body: &[u8],
+    scope: Scope,
+    meta: PackMeta,
+    current: &dyn Fn() -> bool,
+) -> Result<DocMeta, Error> {
+    documents::upload_guarded(store, filename, title, body, scope, meta, current)
 }
 
 pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
@@ -389,8 +408,13 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
-    replication::edit(store, |tx| {
+    delete_guarded(store, id, &|| true)
+}
+
+pub(crate) fn delete_guarded(store: &Store, id: &str, current: &dyn Fn() -> bool) -> Result<bool, Error> {
+    replication::edit_with_guarded(store, current, |tx| {
         // FTS has no FK; the remaining derived rows cascade with the document.
         tx.execute("DELETE FROM chunks_fts WHERE doc_id = ?1", params![id])
             .map_err(Error::Db)?;

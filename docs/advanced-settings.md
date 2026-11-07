@@ -10,6 +10,20 @@ The YouTube and Twitch cards let you configure title, area, quality, crop and HL
 
 The priority monitor and multi-server mode are off by default. Display preferences do not change monitor state. Existing configuration keys remain compatible.
 
+## Shared assistant settings in a cluster
+
+Open **通知 → 共用资源** on any node to edit shared AI configuration, model
+providers, personas, knowledge, memory and trusted administrators. The page shows
+the current saving node; it reads that node's saved version and sends changes
+there, then the existing cluster synchronization distributes them. You do not
+need to open a different node's management page.
+
+If another page saves first or the saving node changes, your draft remains for
+comparison. Use **重新读取核对** before saving again. An uncertain response never
+automatically repeats a save. Local galleries, installed resource files and
+explicit model tests remain on the node whose page you opened. Upgrade the entry
+node and saving node to a version supporting this feature.
+
 ## Command-line options
 
 Launch the console Web UI or system tray, or change an individual setting:

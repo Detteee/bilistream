@@ -73,6 +73,7 @@ pub enum Error {
     BulkTooLarge,
     Db(rusqlite::Error),
     Knowledge(knowledge::Error),
+    Committed(Box<Error>),
 }
 
 impl std::fmt::Display for Error {
@@ -85,6 +86,7 @@ impl std::fmt::Display for Error {
             Self::BulkTooLarge => write!(f, "一次最多粘贴 100 行、16 KiB"),
             Self::Db(error) => write!(f, "{error}"),
             Self::Knowledge(error) => write!(f, "{error}"),
+            Self::Committed(error) => write!(f, "{error}"),
         }
     }
 }
@@ -99,6 +101,7 @@ impl Error {
             Self::BulkTooLarge => "meme_bulk_too_large",
             Self::Db(_) => "meme_io",
             Self::Knowledge(error) => error.code(),
+            Self::Committed(error) => error.code(),
         }
     }
 }
@@ -190,7 +193,12 @@ fn by_id(store: &Store, id: &str) -> Result<MemeEntry, Error> {
         })
 }
 
+fn saved_entry(store: &Store, id: &str) -> Result<MemeEntry, Error> {
+    by_id(store, id).map_err(|error| Error::Committed(Box::new(error)))
+}
+
 /// Compatibility CRUD edits the authoritative knowledge file, never a second DB.
+#[cfg(test)]
 pub fn create(
     store: &Store,
     term: &str,
@@ -199,20 +207,33 @@ pub fn create(
     scope: Scope,
     enabled: bool,
 ) -> Result<MemeEntry, Error> {
+    create_guarded(store, term, meaning, how, scope, enabled, &|| true)
+}
+
+pub(crate) fn create_guarded(
+    store: &Store,
+    term: &str,
+    meaning: &str,
+    how: &str,
+    scope: Scope,
+    enabled: bool,
+    current: &dyn Fn() -> bool,
+) -> Result<MemeEntry, Error> {
     if normalize_term(term).is_empty() {
         return Err(Error::EmptyTerm);
     }
     if meaning.trim().is_empty() {
         return Err(Error::EmptyMeaning);
     }
-    let meta = knowledge::edit_glossary(store, &scope, |body| {
+    let meta = knowledge::edit_glossary_guarded(store, &scope, current, |body| {
         upsert(body, term.trim(), meaning.trim(), how.trim(), enabled)?;
         Ok(())
     })
     .map_err(Error::Knowledge)?;
-    by_id(store, &entry_id(&meta.id, &normalize_term(term)))
+    saved_entry(store, &entry_id(&meta.id, &normalize_term(term)))
 }
 
+#[cfg(test)]
 pub fn update(
     store: &Store,
     id: &str,
@@ -221,6 +242,20 @@ pub fn update(
     how: &str,
     scope: Scope,
     enabled: bool,
+) -> Result<MemeEntry, Error> {
+    update_guarded(store, id, term, meaning, how, scope, enabled, &|| true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_guarded(
+    store: &Store,
+    id: &str,
+    term: &str,
+    meaning: &str,
+    how: &str,
+    scope: Scope,
+    enabled: bool,
+    current: &dyn Fn() -> bool,
 ) -> Result<MemeEntry, Error> {
     if normalize_term(term).is_empty() {
         return Err(Error::EmptyTerm);
@@ -234,10 +269,10 @@ pub fn update(
     entry.how_to_reply = how.trim().into();
     entry.scope = scope;
     entry.enabled = enabled;
-    let meta = knowledge::edit_glossary_entry(store, id, Some(&entry))
+    let meta = knowledge::edit_glossary_entry_guarded(store, id, Some(&entry), current)
         .map_err(Error::Knowledge)?
         .ok_or(Error::NotFound)?;
-    by_id(store, &entry_id(&meta.id, &normalize_term(term)))
+    saved_entry(store, &entry_id(&meta.id, &normalize_term(term)))
 }
 
 #[derive(Debug, Serialize)]
@@ -252,7 +287,12 @@ pub(crate) struct BulkReport {
     pub(crate) errors: Vec<BulkLineError>,
 }
 
+#[cfg(test)]
 pub(crate) fn bulk_import(store: &Store, text: &str, scope: Scope) -> Result<BulkReport, Error> {
+    bulk_import_guarded(store, text, scope, &|| true)
+}
+
+pub(crate) fn bulk_import_guarded(store: &Store, text: &str, scope: Scope, current: &dyn Fn() -> bool) -> Result<BulkReport, Error> {
     if text.len() > BULK_MAX_BYTES
         || text.lines().filter(|line| !line.trim().is_empty()).count() > BULK_MAX_LINES
     {
@@ -280,7 +320,7 @@ pub(crate) fn bulk_import(store: &Store, text: &str, scope: Scope) -> Result<Bul
     if valid.is_empty() {
         return Ok(report);
     }
-    knowledge::edit_glossary(store, &scope, |body| {
+    knowledge::edit_glossary_guarded(store, &scope, current, |body| {
         for entry in valid {
             if upsert(
                 body,
@@ -310,8 +350,13 @@ pub(crate) fn same_scope(left: &Scope, right: &Scope) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
-    knowledge::edit_glossary_entry(store, id, None)
+    delete_guarded(store, id, &|| true)
+}
+
+pub(crate) fn delete_guarded(store: &Store, id: &str, current: &dyn Fn() -> bool) -> Result<bool, Error> {
+    knowledge::edit_glossary_entry_guarded(store, id, None, current)
         .map(|meta| meta.is_some())
         .map_err(Error::Knowledge)
 }
@@ -734,6 +779,15 @@ pub fn default_cnmeme_base() -> &'static str {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn successor_delete_after_glossary_save_does_not_claim_the_save_never_landed() {
+        let temp = TempStore::new();
+        let entry = create(&temp.1, "fixture", "first meaning", "", Scope::all(), true).unwrap();
+        assert!(delete(&temp.1, &entry.id).unwrap());
+        let result = saved_entry(&temp.1, &entry.id);
+        assert!(matches!(result, Err(Error::Committed(error)) if matches!(*error, Error::NotFound)));
+    }
 
     struct TempStore(PathBuf, Arc<Store>);
     impl TempStore {

@@ -645,7 +645,7 @@ pub(crate) fn apply_deletion(
     valid: &dyn Fn() -> bool,
 ) -> Result<(), Error> {
     validate_deletion(deletion)?;
-    knowledge::replication::edit_with(store, |tx| {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
         }
@@ -1394,7 +1394,7 @@ pub(crate) fn update_guarded(
     for evidence in &evidence {
         validate_evidence(evidence)?;
     }
-    knowledge::replication::edit_with(store, |tx| {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
         }
@@ -1555,7 +1555,7 @@ pub(crate) fn revert_guarded(
     if !valid_id(operation_id) {
         return Err(Error::Invalid("operation_id"));
     }
-    knowledge::replication::edit_with(store, |tx| {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
         }
@@ -1629,7 +1629,7 @@ pub(crate) fn mark_reviewed_guarded(
     id: &str,
     valid: &dyn Fn() -> bool,
 ) -> Result<Change, Error> {
-    knowledge::replication::edit_with(store, |tx| {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
         }

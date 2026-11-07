@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFile } from 'node:fs/promises';
 if (!globalThis.document) globalThis.document = { addEventListener() {} };
 const { createLlmPanel } = await import('../src/js/notify-llm-forms.js');
@@ -126,6 +127,7 @@ async function withPanel(run, options = {}) {
     return response(200, { success: true, data: persisted });
   };
   const panel = createLlmPanel({ onReload: async () => panel.update(persisted) });
+  installSharedFixture(panel);
   panel.wire();
   panel.status({ openid_writer: { node_id: 'local', is_local: true } });
   panel.update(persisted);

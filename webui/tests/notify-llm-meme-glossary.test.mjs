@@ -1,6 +1,7 @@
 // 梗词表 / meme_lookup：tools view + toggles + plane help + CRUD helpers (P1-c light).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { installSharedFixture } from './shared-settings-fixture.mjs';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -131,6 +132,7 @@ test('single-entry and bulk buttons send their own JSON bodies to the correct en
   };
   try {
     const panel = createLlmPanel();
+    installSharedFixture(panel);
     panel.wire();
     panel.status({ openid_writer: { node_id: 'local', is_local: true } });
     panel.update({ config: { llm: { enabled: true } }, llm: { memes: [] } });

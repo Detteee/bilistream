@@ -151,7 +151,8 @@ test('preset preview lists the report and keeps install off the failed index', (
     'notify-llm-persona-presets-install',
     'notify-llm-persona-presets-error',
   ]) nodes.set(id, new FakeElement(id.includes('list') || id.includes('report') ? 'div' : 'p'));
-  const state = { busy: false, view: { ready: true } };
+  const binding={writer:'ny',namespace:'a'.repeat(64)};
+  const state = { busy: false, view: { ready: true, sharedEdit:{version:1,writable:true,writer:'ny',binding} } };
   const bound = bindPersonaPresets({ doc, state, getView: () => state.view, setBusy() {}, reload() {}, notify() {}, openCard() {} });
   state.personaPresets = {
     loaded: true,
@@ -163,6 +164,7 @@ test('preset preview lists the report and keeps install off the failed index', (
       conversion_report: [{ action: 'dropped', note_zh: '模板变量仅 ChatLuna 可用，已跳过' }],
     },
     previewName: '文文',
+    previewBinding: binding,
   };
   bound.paint();
   assert.match(doc.getElementById('notify-llm-persona-presets-health').textContent, /已加载 1 个 · 来源 ChatLuna 公开预设/);
