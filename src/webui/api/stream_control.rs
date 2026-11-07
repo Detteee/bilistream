@@ -400,29 +400,61 @@ pub struct SendDanmakuRequest {
 
 pub async fn send_danmaku(
     Json(payload): Json<SendDanmakuRequest>,
-) -> Result<ApiResponse<()>, (StatusCode, String)> {
-    let cfg = load_config()
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+) -> Result<ApiResponse<serde_json::Value>, (StatusCode, String)> {
+    #[cfg(test)]
+    let fixture = crate::danmaku_bot::transport::TEST_REQUEST
+        .try_with(|request| request.cfg.clone())
+        .ok();
+    #[cfg(not(test))]
+    let fixture = None;
+    let cfg = match fixture {
+        Some(cfg) => cfg,
+        None => load_config()
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?,
+    };
 
-    match send_danmaku_to_bili(&cfg, &payload.message).await {
-        Ok(_) => Ok(ApiResponse {
+    let report = crate::danmaku_bot::transport::send_mechanical_report(&cfg, &payload.message)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    manual_danmaku_response(report)
+}
+
+fn manual_danmaku_response(
+    report: crate::danmaku_bot::transport::SendReport,
+) -> Result<ApiResponse<serde_json::Value>, (StatusCode, String)> {
+    if report.failure.is_none() {
+        Ok(ApiResponse {
             success: true,
-            data: None,
-            message: Some("弹幕已发送".to_string()),
-        }),
-        Err(e) => {
-            let error_msg = e.to_string();
-            // Check if it's a rate limit error
-            if error_msg.contains("频率过快") {
-                Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "发送频率过快，请稍后再试".to_string(),
-                ))
-            } else {
-                Err((StatusCode::INTERNAL_SERVER_ERROR, error_msg))
-            }
-        }
+            data: Some(
+                json!({"http_attempts":report.http_attempts,"accepted":report.accepted.len(),"observed":report.observed}),
+            ),
+            message: Some("弹幕接口已接受，回显待确认".to_string()),
+        })
+    } else {
+        let diagnostic = report.diagnostic;
+        let status = if diagnostic.is_some_and(|diagnostic| {
+            diagnostic.cause == crate::plugins::bilibili::delivery::DeliveryCause::RateLimited
+        }) {
+            StatusCode::TOO_MANY_REQUESTS
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        let cause = diagnostic
+            .map(|value| value.cause.label())
+            .unwrap_or("发送结果未确认");
+        let prefix = if report.accepted.is_empty() {
+            String::new()
+        } else {
+            format!("已接受 {} 条；后续", report.accepted.len())
+        };
+        Err((
+            status,
+            format!(
+                "{prefix}{cause}；请求 {} 次；已观察 {} 条",
+                report.http_attempts, report.observed
+            ),
+        ))
     }
 }
 
@@ -682,7 +714,7 @@ pub async fn update_channel(
     }
 
     let sync_message = if old_monitored_config_version != monitored_config_version(&cfg) {
-        sync_monitored_config_after_change(&cfg).await
+        sync_monitored_config_after_change().await
     } else {
         String::new()
     };

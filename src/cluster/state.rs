@@ -62,6 +62,7 @@ pub(crate) struct ClusterState {
     pub(crate) local_fault_reason: Option<String>,
     pub(crate) forced_owner: Option<String>,
     pub(crate) active_owner: Option<String>,
+    pub(crate) execution_epoch: u64,
     pub(crate) lease_until: u64,
     pub(crate) local_stream: Option<ClusterStreamIdentity>,
     pub(crate) local_failed_restarts: u32,
@@ -88,6 +89,19 @@ pub(crate) struct ClusterState {
     /// A source taken over without its confirmation (it was unreachable):
     /// the all-off demotion is still owed to it.
     pub(crate) unconfirmed_demotion: Option<String>,
+}
+
+impl ClusterState {
+    pub(crate) fn set_active_owner(&mut self, owner: Option<String>) {
+        if self.active_owner != owner {
+            self.execution_epoch = self.execution_epoch.wrapping_add(1);
+            self.active_owner = owner;
+        }
+    }
+}
+
+pub(crate) fn execution_epoch() -> u64 {
+    cluster_state_read().execution_epoch
 }
 
 #[derive(Clone, Debug)]

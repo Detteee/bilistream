@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {createMockServer} from './server.mjs';
 import {checkBiliEmotes} from './bili-emote-checks.mjs';
 import {checkBiliMemoryBrowser} from './bili-memory-checks.mjs';
+import {checkBiliDelivery} from './bili-delivery-checks.mjs';
 
 const server=createMockServer();
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -256,6 +257,8 @@ try {
   await control({cleanup_pending:false});
   await evaluate(`${el('memory-refresh')}.click()`);
   await waitFor(`!${el('memory-clear-origin')}.disabled`);
+  const delivery=await checkBiliDelivery({context,command,evaluate,waitFor,control,statsNow,refresh,input,out});
+  await writeFile(join(out,'delivery-result.json'),JSON.stringify(delivery,null,2));
   const memoryBrowser=await checkBiliMemoryBrowser({context,command,evaluate,waitFor,control,statsNow,refresh,input,out});
   await checkBiliEmotes({base,context,command,evaluate,waitFor,captureDir:out,capture:async path=>{
     await new Promise(resolve=>setTimeout(resolve,300));

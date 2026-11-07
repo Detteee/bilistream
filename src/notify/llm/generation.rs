@@ -235,8 +235,17 @@ pub(crate) async fn run(
             } else {
                 Vec::new()
             };
-            let selected = job.sources
-                .reply_measured(job.store, &asked.knowledge_query(), local_id, static_hits);
+            let store = Arc::clone(job.store);
+            let sources = job.sources.clone();
+            let query = asked.knowledge_query();
+            let selected = tokio::task::spawn_blocking(move || {
+                sources.reply_measured(&store, &query, local_id, static_hits)
+            })
+            .await
+            .map_err(|_| Error::Revoked)?;
+            if !current() {
+                return Err(Error::Revoked);
+            }
             omissions.extend(selected.omissions);
             selected.lines
         };

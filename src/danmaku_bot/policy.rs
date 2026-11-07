@@ -234,6 +234,7 @@ pub(crate) fn migrate(store: &Store, guard: super::account::WriterGuard) -> io::
         parse(document)?;
         return Ok(false);
     }
+    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
     store.transaction(move |transaction| {
         guard.check(transaction)?;
         let document = transaction.read(RECORD)?;
@@ -265,6 +266,7 @@ pub(crate) fn save(
 ) -> io::Result<u64> {
     let policy = policy.canonicalized();
     policy.validate()?;
+    let _publication = crate::notify::llm::knowledge::replication::publication(store)?;
     store.transaction(move |tx| {
         guard.check(tx)?;
         if (policy.learning_enabled() || policy.live_view || policy.memory_link.is_some())

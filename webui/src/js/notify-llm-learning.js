@@ -8,6 +8,22 @@ export const LEARNING_KINDS = { knowledge:'知识', glossary:'术语与梗', epi
 const AUTHORS = { learning:'AI 整理', operator:'人工编辑', administrator:'管理员纠正' };
 export const LEARNING_STATUS = { observed:'有来源的观察', user_confirmed:'用户已确认', public_source:'公开来源支持', candidate:'待核对', retracted:'已撤销', disabled:'已停用' };
 const REVERT_FIELDS = {text:'内容',context:'适用语境',status:'内容状态',valid_from:'开始时间',expires_at:'到期时间'};
+const LEARNING_REASONS = {
+  covered:'已有资料覆盖，省略重复提案', pending_repeated:'待核条目暂无独立新证据',
+  ignored_input:'命令或非聊天输入不参与学习', metadata_insufficient:'仅有标题或运行资料，证据不足',
+  comparison_limited:'本轮资料覆盖有限', comparison_unavailable:'比较资料暂不可读',
+  conflict_pending:'有冲突或证据不足，保留待核', context_changed:'资料或授权已变化，旧结果未采用',
+  legacy_comparison_missing:'原批次缺少资料比较保证，剩余步骤已结束',
+  comparison_context_changed:'资料或授权已变化，剩余步骤已结束', external_gap_mismatch:'外部补充不对应本轮缺口，已省略',
+  authorization_changed:'提交时授权已变化', source_rejected:'来源已失效', batch_expired:'批次已过期',
+};
+
+export function learningDiagnosticLine(diagnostic) {
+  const reason=LEARNING_REASONS[diagnostic?.reason];
+  if(!reason || !Number.isSafeInteger(diagnostic.count) || diagnostic.count<1)return null;
+  const scope=String(diagnostic.scope || '').replace(/^qq_group:/,'QQ 群 ').replace(/^bili_room:/,'Bili 直播间 ');
+  return `${formatUtc8(diagnostic.at)} · ${scope || '限定会话'} · ${reason}：${diagnostic.count}`;
+}
 
 export function audienceLabel(audience) {
   if (audience?.kind === 'global') return '相关公共话题';
@@ -76,7 +92,7 @@ export function batchLine(batch) {
   const applied=results.filter(result=>['applied','unchanged'].includes(result.status)).length;
   const conflicts=results.filter(result=>result.status==='conflict').length;
   const rejected=results.filter(result=>result.status==='rejected').length;
-  const outcome=batch.usage_complete&&usage.model_attempts>0&&usage.processed===0&&!results.length?'整理未完成，没有有效结果':batch.finished_at?'处理结束':'处理中';
+  const outcome=batch.usage_complete&&usage.model_attempts>0&&usage.processed===0&&!results.length?'整理未完成，没有有效结果':batch.usage_complete&&usage.processed>0&&!results.length?'本次无新增':batch.finished_at?'处理结束':'处理中';
   return `${formatUtc8(batch.at)} · ${outcome} · 已完成 ${applied} / 冲突 ${conflicts} / 作废 ${rejected} · 收到 ${count('received')} / 保留 ${count('retained')} / 处理 ${count('processed')} / 丢失 ${count('lost')} · 模型 ${count('model_attempts')} 次 / 搜索 ${count('search_requests')} 次 / 读页 ${count('page_requests')} 次 / 缓存 ${count('cache_hits')} 次${batch.usage_complete!==true?' · 用量尚未完成核对':''}`;
 }
 
@@ -99,9 +115,9 @@ export function pendingCompleted(pending, detail, changes) {
 
 export function createReviewState() {
   return {
-    changes:[], batches:[], corrections:[], publication:'unknown', selected:null, detail:null, filter:{}, busy:false, pending:null, drafts:new Map(), revertSelections:new Map(),
+    changes:[], batches:[], corrections:[], diagnostics:[], diagnosticsScope:null, publication:'unknown', selected:null, detail:null, filter:{}, busy:false, pending:null, drafts:new Map(), revertSelections:new Map(),
     loaded:false, stale:false, error:'', detailLoading:false, selectionVersion:0, updatedAt:null, binding:null,
-    receive(data) { this.binding=sharedBinding(data); this.changes=data.changes || []; this.batches=data.batches || []; this.corrections=data.corrections || []; this.publication=data.publication || 'unknown'; this.loaded=true; this.stale=false; this.error=''; this.updatedAt=Math.floor(Date.now()/1000); },
+    receive(data) { this.binding=sharedBinding(data); this.changes=data.changes || []; this.batches=data.batches || []; this.corrections=data.corrections || []; this.diagnosticsScope=data.diagnostics_scope; this.diagnostics=data.diagnostics_scope==='current_process'&&Array.isArray(data.diagnostics)?data.diagnostics.slice(0,32):[]; this.publication=data.publication || 'unknown'; this.loaded=true; this.stale=false; this.error=''; this.updatedAt=Math.floor(Date.now()/1000); },
     select(id, detail) { this.selectionVersion++; this.selected=id; this.detail=detail; this.detailLoading=false; },
     mutationAllowed(writable) { return writable && this.loaded && !this.stale && !this.detailLoading && !this.busy && !this.pending; },
     markPending(id, operation, request, committed=false) { this.pending={id,operation,request,binding:request?.binding || this.binding,committed,checked:false}; },
@@ -175,6 +191,8 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     element('batches')?.replaceChildren(...batches.map(batch=>{
       const row=node('div');
       row.append(node('p',batchLine(batch),'settings-help-text'));
+      const reasons=[...new Set((batch.results || []).filter(result=>result.status==='rejected').map(result=>LEARNING_REASONS[result.reason] || '该步骤未采用'))];
+      if(reasons.length)row.append(node('p',`已保存的步骤结果：${reasons.join('；')}`,'settings-help-text'));
       const target=batchUsageTarget(batch);
       if(target){
         const action=node('button','查看 Token 用量','btn-secondary compact-btn');action.type='button';
@@ -190,6 +208,15 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
       return row;
     }));
     if(batches.some(batch=>batchUsageTarget(batch)))element('batches')?.append(node('p','本批次各阶段共用一份 Token 统计，多个入口不会重复计数；查询包含点击时已记录的后续复核。','settings-help-text'));
+    if(state.loaded){
+      const diagnostics=node('div');diagnostics.dataset.learningDiagnostics='';
+      diagnostics.append(node('p',`省略与比较说明仅记录来源节点${state.binding?.writer?` ${state.binding.writer}`:''}本次运行；重启前或其他节点的原因未知。`,'settings-help-text'));
+      const lines=state.diagnostics.map(learningDiagnosticLine).filter(Boolean);
+      if(lines.length){
+        for(const text of lines)diagnostics.append(node('p',text,'settings-help-text'));
+      }else diagnostics.append(node('p','本次原因未记录，不能据此认定没有省略或已覆盖全部资料。','settings-help-text'));
+      element('batches')?.append(diagnostics);
+    }
     for(const correction of state.corrections.slice(0,8)){
       const scope=correction.scope==='direct'?'管理员私聊':String(correction.scope).replace(/^qq_group:/,'QQ 群 ').replace(/^bili_room:/,'Bili 直播间 ');
       element('batches')?.append(node('p',`${formatUtc8(correction.at)} · ${scope} · 管理纠正：${{saved:'已保存',pending:'已保存，待发布',failed:'保存未完成'}[correction.status] || '结果未知'}（本节点本次运行）`,'settings-help-text'));

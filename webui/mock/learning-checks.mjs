@@ -69,6 +69,9 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await waitFor("Array.from(document.querySelectorAll('.notify-learning-diff-removed')).some(row=>row.textContent.includes('旧解释'))");
   assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('模型 2 次')"));
   assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('冲突 1')"));
+  assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('本次无新增')"));
+  assert.ok(await evaluate("document.querySelector('[data-learning-diagnostics]').textContent.includes('已有资料覆盖')&&document.querySelector('[data-learning-diagnostics]').textContent.includes('本轮资料覆盖有限')"));
+  assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('已保存的步骤结果：资料或授权已变化')"));
   assert.equal(await evaluate("Array.from(document.querySelector('[aria-label=内容状态]').options).map(option=>option.value).sort().join(',')"),'candidate,disabled,observed,retracted,user_confirmed');
   assert.equal(await evaluate("document.querySelectorAll('#notify-workspace-nav [data-notify-workspace]').length"),4);
   assert.equal(await evaluate("document.querySelectorAll('#notify-learning-panel').length"),1);
@@ -130,6 +133,12 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await waitFor("document.querySelector('[data-learning-mutation=edit]')&&!document.querySelector('[data-learning-mutation=edit]').disabled");
   await evaluate("document.querySelector('[aria-label=当前学习内容]').closest('details').open=true");
   await evaluate("const input=document.querySelector('[aria-label=当前学习内容]');input.value='仍需保存的本地草稿';input.dispatchEvent(new Event('input'))");
+  await fetch(`${base}/mock/learning-control`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({diagnostics_reset:true})});
+  await evaluate("document.getElementById('notify-learning-refresh').click()");
+  await waitFor("document.querySelector('[data-learning-diagnostics]').textContent.includes('本次原因未记录')");
+  assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'仍需保存的本地草稿');
+  assert.equal(await evaluate("document.querySelector('[data-learning-diagnostics]').textContent.includes('已有资料覆盖，省略重复提案')"),false);
+  assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('已保存的步骤结果：资料或授权已变化')"));
   await evaluate("window.learningFocusedInput=document.querySelector('[aria-label=当前学习内容]');window.learningFocusedInput.focus()");
   await fetch(`${base}/mock/notify-mode?mode=bot-not-owner`);
   await evaluate("document.getElementById('notify-refresh-btn').click()");
@@ -144,10 +153,10 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await waitFor("document.getElementById('notify-learning-message').textContent.includes('后续修改')");
   assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'仍需保存的本地草稿');
   await evaluate("document.getElementById('notify-learning-refresh').click()");
-  await waitFor("document.getElementById('notify-learning-detail').textContent.includes('服务器已有修订')");
+  await waitFor("document.getElementById('notify-learning-detail').textContent.includes('草稿的保存节点或修订已变化')");
   assert.equal(await evaluate("document.querySelector('[data-learning-mutation=edit]').disabled"),true);
   assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'仍需保存的本地草稿','explicit reread preserves original draft and CAS');
-  assert.ok(await evaluate("document.getElementById('notify-learning-detail').textContent.includes('服务器已有修订')"));
+  assert.ok(await evaluate("document.getElementById('notify-learning-detail').textContent.includes('草稿的保存节点或修订已变化')"));
   await evaluate("Array.from(document.querySelectorAll('#notify-learning-detail button')).find(button=>button.textContent==='放弃草稿并载入当前内容').click()");
   assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'后续人工编辑保留');
   assert.equal((await calls()).filter(call=>call.method==='PUT'&&call.path.includes('/entries/')).length,1,'conflict and reread never retry the write');

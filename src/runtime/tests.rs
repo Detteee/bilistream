@@ -1,5 +1,78 @@
 use super::*;
 
+#[test]
+fn end_notice_survives_unrelated_config_change() {
+    crate::plugins::danmaku::command_tests::subprocess("end-unrelated");
+}
+
+#[test]
+fn end_notice_retires_after_identity_or_source_change() {
+    for mode in ["end-room", "end-account", "end-source"] {
+        crate::plugins::danmaku::command_tests::subprocess(mode);
+    }
+}
+
+pub(crate) async fn end_notice_fixture(
+    mode: &str,
+    cfg: &bilistream::config::Config,
+    seen: std::sync::Arc<Mutex<Vec<String>>>,
+) {
+    let mut current = bilistream::config::load_config().await.unwrap();
+    current.interval += 1;
+    bilistream::config::save_config(&mut current).await.unwrap();
+    assert!(!bilistream::config::config_is_current(cfg));
+    let session_generation = stop_restart_generation();
+    let mut state = PassState::default();
+    state
+        .stream_end
+        .start_session("YT:UC-runa".into(), Some("episode-1"));
+    let end_announce = state
+        .stream_end
+        .mark_ended(current_end_signals(session_generation, true))
+        .unwrap();
+    let send = announce_stream_end(
+        cfg,
+        &mut state,
+        EndAnnouncement {
+            exit_reason: FfmpegLoopExitReason::SourceEnded,
+            session_generation,
+            channel_name: "紫宮るな",
+            session_log: "test source end",
+            bili_live: false,
+            bili_live_start_ts: None,
+            end_announce,
+        },
+    );
+    let edit = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match mode {
+            "end-room" => {
+                current.bililive.room += 1;
+                bilistream::config::save_config(&mut current).await.unwrap();
+            }
+            "end-account" => {
+                let store = crate::storage::global().unwrap();
+                let mut cookies = store.read("cookies.json").unwrap().unwrap().value;
+                cookies["cookie_info"]["cookies"][0]["value"] =
+                    serde_json::json!("replacement-session");
+                store.write("cookies.json", cookies).unwrap();
+            }
+            "end-source" => crate::plugins::set_manual_restart(),
+            _ => {}
+        }
+    };
+    tokio::join!(Box::pin(send), edit);
+    let records = seen.lock().unwrap();
+    if mode == "end-unrelated" {
+        assert_eq!(records.len(), 1);
+        let form: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(&records[0]).unwrap();
+        assert_eq!(form["msg"], "紫宮るな 直播结束，可使用弹幕指令进行换台");
+    } else {
+        assert!(records.is_empty(), "{mode}: old source notice sent");
+    }
+}
+
 #[derive(Clone, Default)]
 struct LogBytes(std::sync::Arc<Mutex<Vec<u8>>>);
 

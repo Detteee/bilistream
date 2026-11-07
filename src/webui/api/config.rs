@@ -613,14 +613,12 @@ pub(crate) fn monitor_reload_needed(previous: &Config, current: &Config) -> bool
         || niconico_monitor_reload_needed(previous, current)
 }
 
-pub(crate) static SETTINGS_PEER_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn schedule_settings_sync(monitored: bool, settings: bool) -> String {
     if !monitored && !settings {
         return String::new();
     }
     tokio::spawn(async move {
-        let _guard = SETTINGS_PEER_SYNC.lock().await;
+        let _guard = crate::cluster::SETTINGS_PEER_SYNC.lock().await;
         // Read after queueing so a delayed job never republishes an obsolete
         // local snapshot over a more recent edit from another browser tab.
         let Ok(cfg) = load_config().await else {

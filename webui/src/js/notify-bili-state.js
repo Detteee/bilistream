@@ -217,9 +217,47 @@ export function sourceRows(documents, selected = {}) {
 }
 
 export function deliveryLine(send) {
-  if (!send) return '尚无发送结果';
-  const state = { api_accepted:'接口已接受，回显待确认', room_observed:'已观察到房间回显', rejected:'发送被拒绝', unconfirmed:'发送结果未确认', failed:'发送失败', partial:'部分发送', retired:'已因账号或节点变化取消', busy:'发送繁忙，未排队重放' }[send.state] || '发送结果待确认';
-  return state;
+  if (!send) return '本节点暂无发送结果';
+  const state = { api_accepted:'接口已接受，回显待确认', room_observed:'已观察到房间回显', rejected:'发送被拒绝', unconfirmed:'发送结果未确认', failed:'发送失败', partial:'部分发送', retired:'发送条件已变化，后续发送取消', busy:'发送繁忙，未排队重放' }[send.state] || '发送结果待确认';
+  const reasons = {
+    rate_limited:'平台限制发送频率', too_long:'超过平台弹幕长度限制', account_not_logged_in:'发送账号未登录',
+    csrf_rejected:'发送校验失败，请检查账号状态', invalid_request:'平台拒绝了发送请求',
+    content_filtered:'平台提示内容被过滤', duplicate:'平台提示重复弹幕', other_refusal:'平台拒绝消息，具体原因未识别',
+    http_error:'HTTP 响应未确认发送结果', transport_error:'连接异常，发送结果未确认', timeout:'请求超时，发送结果未确认',
+    invalid_response:'接口响应无法识别，发送结果未确认', local_payload:'未发送：内容为空、过长或无法完整发送',
+    busy:'发送繁忙，未发送', context_changed:'发送条件已变化，后续发送取消', deadline_expired:'发送时限已过，后续发送取消',
+    cancelled_in_flight:'发送等待已取消，在途请求结果未确认', echo_unconfirmed:'接口已接受，回显未确认',
+  };
+  const diagnostic = send.diagnostic;
+  let result = diagnostic ? reasons[diagnostic.cause] || `${state}，原因未识别` : state;
+  if (deliveryCount(send.accepted) > 0 && !['api_accepted', 'room_observed'].includes(send.state)
+      && diagnostic?.cause !== 'echo_unconfirmed') result = `已接受 ${send.accepted} 条；后续${result.startsWith('未发送') ? result : `：${result}`}`;
+  if (send.cancelled === true && !['context_changed', 'deadline_expired', 'cancelled_in_flight'].includes(diagnostic?.cause)) result += '；后续发送已取消';
+  const binding = { previous_room:`此前房间${deliveryCount(send.room_id) ? ` ${send.room_id}` : ''}的发送结果`, previous_account:'此前账号的发送结果', unavailable:'原发送账号当前不可用' }[send.current_binding];
+  return binding ? `${binding}：${result}` : result;
+}
+
+const deliveryCount = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+
+export function deliveryDetails(send) {
+  if (!send) return '';
+  const values = [];
+  for (const [field, label] of [['http_attempts', '实际请求'], ['accepted', '接口接受'], ['observed', '房间回显']]) {
+    const value = deliveryCount(send[field]);
+    if (value !== null) values.push(`${label} ${value} ${field === 'http_attempts' ? '次' : '条'}`);
+  }
+  const diagnostic = send.diagnostic;
+  const basis = { api_code:'接口错误码', api_message:'接口 message', api_msg:'接口 msg', api_fields:'接口响应字段',
+    http_status:'HTTP 状态', transport:'请求连接', local_guard:'本地发送条件', local_validation:'本地内容校验', echo_observation:'房间回显' }[diagnostic?.basis];
+  if (basis) values.push(`依据：${basis}`);
+  if (Number.isSafeInteger(diagnostic?.api_code)) values.push(`API ${diagnostic.api_code}`);
+  if (Number.isInteger(diagnostic?.http_status) && diagnostic.http_status >= 100 && diagnostic.http_status <= 599) values.push(`HTTP ${diagnostic.http_status}`);
+  return values.join(' · ');
+}
+
+export function deliveryScope(transport = {}) {
+  const node = typeof transport.node_id === 'string' && transport.node_id ? `本节点 ${transport.node_id}` : '本节点';
+  return `${node}最近一次发送；其他节点的结果请到相应节点查看。`;
 }
 
 export function assistantLine(assistant, policy, account = {}) {

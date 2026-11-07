@@ -24,6 +24,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub(crate) static SETTINGS_PEER_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 static HANDOFF_MEMBERSHIP_STORE: Mutex<Option<Arc<crate::storage::Store>>> = Mutex::new(None);
 
@@ -211,17 +213,27 @@ pub(crate) async fn apply_danmaku_command_runtime_state(enabled: bool) {
     }
 }
 
-pub async fn sync_monitored_config_after_change(cfg: &Config) -> String {
+pub async fn sync_monitored_config_after_change() -> String {
+    sync_current_monitored_config(Arc::new(|| true)).await
+}
+
+pub(crate) async fn sync_current_monitored_config(
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> String {
+    let _serial = SETTINGS_PEER_SYNC.lock().await;
+    if !current() {
+        return "；后续同步已取消".into();
+    }
+    let cfg = match load_config().await {
+        Ok(cfg) => cfg,
+        Err(_) => return "；同步未完成：配置不可用".into(),
+    };
     if !cfg.cluster.enabled || !cfg.cluster.sync_monitored_channels {
         return String::new();
     }
-
-    match push_monitored_config_to_peers(cfg).await {
-        Ok(count) => format!("；已同步到 {} 个节点", count),
-        Err(e) => {
-            tracing::warn!("监听目标未能同步到集群：{}", safe_diagnostic(&e));
-            format!("；集群同步失败：{}", e)
-        }
+    match push_monitored_config_guarded(&cfg, current.as_ref()).await {
+        Ok(count) => format!("；已同步到 {count} 个节点"),
+        Err(error) => format!("；集群同步未完成：{}", safe_diagnostic(&error)),
     }
 }
 
@@ -313,6 +325,13 @@ pub(crate) fn apply_monitored_config_to_config(cfg: &mut Config, payload: Monito
 }
 
 pub async fn push_monitored_config_to_peers(cfg: &Config) -> Result<usize, String> {
+    push_monitored_config_guarded(cfg, &|| true).await
+}
+
+async fn push_monitored_config_guarded(
+    cfg: &Config,
+    current: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<usize, String> {
     if !cfg.cluster.enabled || !cfg.cluster.sync_monitored_channels {
         return Err("集群配置同步未启用".to_string());
     }
@@ -325,17 +344,24 @@ pub async fn push_monitored_config_to_peers(cfg: &Config) -> Result<usize, Strin
         .peers
         .iter()
         .filter(|peer| peer.node_id != cfg.cluster.node_id)
-        .map(|peer| push_monitored_config_to_peer(cfg, peer, &request, timeout));
+        .map(|peer| push_monitored_config_to_peer_guarded(cfg, peer, &request, timeout, current));
     summarize_peer_push_results(join_all(tasks).await, "部分节点监控频道配置同步失败")
 }
 
-pub(crate) async fn push_monitored_config_to_peer(
+async fn push_monitored_config_to_peer_guarded(
     cfg: &Config,
     peer: &crate::config::ClusterPeer,
     request: &ClusterSyncConfigRequest,
     timeout: Duration,
+    current: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
+    if !current() {
+        return Err(format!("{} 同步权限已变化", peer.node_id));
+    }
     require_storage_sync_capability(cfg, peer, timeout).await?;
+    if !current() {
+        return Err(format!("{} 同步权限已变化", peer.node_id));
+    }
     let mut request = request.clone();
     super::version::sanitize_local_source_settings(&mut request.monitored_config);
     request.config_version =
@@ -1191,7 +1217,11 @@ async fn apply_cluster_node_mode_inner(
     if !active {
         // Hold execution before the first write/await so a monitor cannot restart
         // between demotion's config commit and process shutdown.
-        cluster_state_write().local_execution_held = true;
+        {
+            let mut state = cluster_state_write();
+            state.execution_epoch = state.execution_epoch.wrapping_add(1);
+            state.local_execution_held = true;
+        }
         set_manual_restart();
         clear_local_stream();
         stop_ffmpeg().await;

@@ -10,6 +10,7 @@ export function createLearningFixture() {
   let current={...structuredClone(before),revision:2,change_id:'lc_change',updated_at:200,value:{...value,text:'示例术语的修订解释',context:'示例游戏术语讨论'}};
   const original={id:'lc_change',target_id:current.id,batch_id:'lb_example',at:200,author:'learning',before,after:structuredClone(current),reverts:null,reviewed_at:null};
   let changes=[original];let pending=false;let publication='current';let conflict=false;let characterConflict=false;const calls=[];
+  let diagnostics=[{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'covered',count:2},{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'comparison_limited',count:1}];
   const characters={cards:[
     {id:'deepseek.whale',name:'DeepSeek 鲸鱼',aliases:['鲸鱼'],description:'示例审核资料中的角色形象',source:'示例来源',version:'1'},
     {id:'vspo.noah',name:'胡桃のあ',aliases:['胡桃诺娅'],description:'示例第三方角色',source:'示例人物资料',version:'1'},
@@ -21,6 +22,7 @@ export function createLearningFixture() {
       pending=body.pending===true;conflict=body.conflict===true;characterConflict=body.character_conflict===true;
       if(body.publication)publication=body.publication;
       if(body.deleted)current=null;
+      if(body.diagnostics_reset)diagnostics=[];
       if(body.expression){
         current={id:'le_expression',revision:1,change_id:'lc_expression',batch_id:'',created_at:500,updated_at:500,value:{kind:'style',topic:'示例回应方式',predicate:'expression_sample',text:JSON.stringify({cue:'今天有点累',response:'先歇一会儿吧'}),context:'当人说累时',audience:{kind:'conversation',origin:{kind:'qq_group',local_id:1,binding:'a'.repeat(64)}},status:'candidate',evidence_ids:['ev_expression'],valid_from:null,expires_at:null}};
         changes=[{id:'lc_expression',target_id:current.id,batch_id:'',at:500,author:'learning',before:null,after:structuredClone(current),reverts:null,reviewed_at:null}];
@@ -41,10 +43,12 @@ export function createLearningFixture() {
         return ok({entry:saved.entry});
       }
     }
-    if(method==='GET'&&path==='/api/notify/llm/learning')return ok({changes:changes.map(change=>({...change,...change.after.value,revision:change.after.revision,before:undefined,after:undefined})),publication,batches:[
+    if(method==='GET'&&path==='/api/notify/llm/learning')return ok({changes:changes.map(change=>({...change,...change.after.value,revision:change.after.revision,before:undefined,after:undefined})),publication,diagnostics_scope:'current_process',diagnostics,batches:[
       {id:'lb_public_review_record',usage_batch_id:LEARNING_USAGE_FIXTURE_ID,at:LEARNING_USAGE_FIXTURE_AT,finished_at:LEARNING_USAGE_FIXTURE_AT+5400,usage:{received:20,retained:20,processed:20,lost:0,model_attempts:2,search_requests:1,page_requests:0,cache_hits:0},usage_complete:true,results:[{status:'applied',revision:2}]},
       {id:'lb_example',usage_batch_id:LEARNING_USAGE_FIXTURE_ID,at:LEARNING_USAGE_FIXTURE_AT,finished_at:LEARNING_USAGE_FIXTURE_AT+60,usage:{received:20,retained:20,processed:20,lost:0,model_attempts:2,search_requests:1,page_requests:0,cache_hits:0},usage_complete:true,results:[{status:'applied',revision:2},{status:'conflict',current_revision:3}]},
       {id:'lb_legacy_record',usage_batch_id:null,at:LEARNING_USAGE_FIXTURE_AT-60,finished_at:LEARNING_USAGE_FIXTURE_AT-30,usage:{},usage_complete:false,results:[]},
+      {id:'lb_no_increment',usage_batch_id:null,at:LEARNING_USAGE_FIXTURE_AT-20,finished_at:LEARNING_USAGE_FIXTURE_AT-10,usage:{model_attempts:1,processed:2},usage_complete:true,results:[]},
+      {id:'lb_changed_context',usage_batch_id:null,at:LEARNING_USAGE_FIXTURE_AT-20,finished_at:LEARNING_USAGE_FIXTURE_AT-10,usage:{model_attempts:1,processed:2},usage_complete:true,results:[{status:'rejected',reason:'comparison_context_changed'}]},
     ]});
     if(method==='GET'&&path.includes('/changes/')){
       const id=path.split('/').pop();const change=changes.find(change=>change.id===id);

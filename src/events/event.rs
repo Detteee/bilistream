@@ -309,6 +309,15 @@ pub enum EventKind {
     BiliStartRestricted {
         detail: String,
     },
+    BiliDanmakuFailed {
+        origin: &'static str,
+        state: &'static str,
+        diagnostic: crate::plugins::bilibili::delivery::DeliveryDiagnostic,
+        http_attempts: u8,
+        accepted: u8,
+        observed: u8,
+        cancelled: bool,
+    },
     /// `msg` is Bilibili's reason (cleaned, capped) or the fixed fallback;
     /// `rank` orders how detailed it is (see [`EndDetail::rank`]) so the
     /// writer keeps one row per warning or cut.
@@ -399,6 +408,7 @@ impl std::fmt::Debug for EventKind {
             Self::BiliLiveSkipped { .. } => "BiliLiveSkipped",
             Self::BiliStartFailed { .. } => "BiliStartFailed",
             Self::BiliStartRestricted { .. } => "BiliStartRestricted",
+            Self::BiliDanmakuFailed { .. } => "BiliDanmakuFailed",
             Self::BiliWarning { .. } => "BiliWarning",
             Self::BiliCutOff { .. } => "BiliCutOff",
             Self::RoomLocked { .. } => "RoomLocked",

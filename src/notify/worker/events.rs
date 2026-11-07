@@ -409,6 +409,7 @@ impl Worker {
             is_sticker(&content, attachment),
             msg_id,
         )
+        .with_operation(super::super::routing::is_query(&content))
         .with_name(observed_name.cloned())
         .quoting(self.quoted(openid, quote))
         .with_rich(rich.map(|rich| rich.summary(200)));
@@ -1390,6 +1391,7 @@ impl Worker {
             let line = super::super::llm::room::LogLine::member(
                 now, author, &content, addressed, sticker, msg_id,
             )
+            .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
@@ -1420,6 +1422,7 @@ impl Worker {
                 sticker,
                 msg_id,
             )
+            .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
@@ -1455,6 +1458,7 @@ impl Worker {
                 sticker,
                 msg_id,
             )
+            .with_operation(super::super::routing::is_query(&content))
             .with_name(observed_name.cloned())
             .quoting(quoted)
             .with_rich(rich.map(|rich| rich.summary(200)));
@@ -1527,6 +1531,7 @@ impl Worker {
             sticker,
             msg_id,
         )
+        .with_operation(super::super::routing::is_query(&content))
         .with_name(observed_name.cloned())
         .quoting(quoted)
         .with_rich(rich.map(|rich| rich.summary(200)));

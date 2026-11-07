@@ -198,6 +198,11 @@ pub(crate) fn accept(
     {
         return Err(account::conflict());
     }
+    let _publication = incoming
+        .policy
+        .as_ref()
+        .map(|_| crate::notify::llm::knowledge::replication::publication(store))
+        .transpose()?;
     // A stamp records historical provenance, not current authority. A current
     // active may serve its predecessor's accepted copy even after removal;
     // another current member may relay it only to the reconciling successor.

@@ -87,7 +87,6 @@ pub(crate) fn managed_json_error(message: String) -> Json<ApiResponse<()>> {
 pub(crate) fn schedule_managed_document_sync_after_change(file_name: &str) -> String {
     let file_name = file_name.to_string();
     tokio::spawn(async move {
-        let _guard = super::config::SETTINGS_PEER_SYNC.lock().await;
         let cfg = match load_config().await {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -101,7 +100,7 @@ pub(crate) fn schedule_managed_document_sync_after_change(file_name: &str) -> St
         };
 
         refresh_status_cache_config_from(&cfg);
-        let sync_message = sync_monitored_config_after_change(&cfg).await;
+        let sync_message = sync_monitored_config_after_change().await;
         if !sync_message.is_empty() {
             tracing::info!("{} 变更{}", file_name, sync_message);
         }

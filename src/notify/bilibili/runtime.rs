@@ -201,7 +201,17 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
     let policy_revision = ctx.store.revision(policy::RECORD).ok().flatten();
     let saved = ctx.clone();
     let expected = account.clone();
+    let live = Arc::clone(alive);
+    let accounting_current: llm::learner::Current = Arc::new(move || {
+        live.load(Ordering::Acquire)
+            && saved.permit.publication_current()
+            && crate::danmaku_bot::sync::ready(&saved.cfg)
+            && expected.is_current_in(&saved.store, &saved.cfg)
+    });
+    let saved = ctx.clone();
+    let expected = account.clone();
     let expected_learning = settings.config.0.llm.learning.clone();
+    let expected_knowledge = llm::knowledge::SourcePlan::of(&settings.config.0.llm).fingerprint();
     let live = Arc::clone(alive);
     let publication_current: llm::learner::Current = Arc::new(move || {
         live.load(Ordering::Acquire)
@@ -213,9 +223,13 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
                 settings.config.0.enabled
                     && settings.config.0.llm.enabled
                     && settings.config.0.llm.learning == expected_learning
+                    && llm::knowledge::SourcePlan::of(&settings.config.0.llm).fingerprint()
+                        == expected_knowledge
             })
     });
     let config = settings.config.0.llm.clone();
+    let knowledge =
+        llm::knowledge::SourcePlan::for_bilibili(&config, policy.knowledge_docs.clone());
     let search = llm::search::Search::new(&config.search, &settings.llm_search_keys);
     let task = tokio::spawn(async move {
         let _admission = admission;
@@ -229,10 +243,12 @@ async fn maintenance(room: &Arc<Mutex<Room>>, alive: &Arc<AtomicBool>) {
             routes: &routes,
             search,
             config: &config,
+            knowledge,
             binding: memory_binding,
             writer: ctx.cfg.cluster.node_id.clone(),
             current: Arc::clone(&guard),
             publication_current,
+            accounting_current,
             window,
             options: &options,
             related: Vec::new(),

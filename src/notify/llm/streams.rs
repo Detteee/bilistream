@@ -141,8 +141,15 @@ fn stream_evidence(
     row: &crate::webui::public::streams::CachedLearningStream,
     observed_at: u64,
 ) -> super::learning::Evidence {
-    let title_revision =
-        super::learning::hash_json(&(&row.title, &row.channel_id, &row.channel_name, "live"));
+    use unicode_normalization::UnicodeNormalization;
+    let title = row
+        .title
+        .nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title_revision = super::learning::hash_json(&(&title, &row.channel_id, "live"));
     super::learning::Evidence {
         id: format!("stream_{}", super::learning::hash_json(&(&row.platform, &row.id, &title_revision))),
         source: super::learning::Source::Stream {

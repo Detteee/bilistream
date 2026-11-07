@@ -974,6 +974,12 @@ pub struct BilibiliDanmakuClient {
     safety: bool,
     selected: Option<crate::danmaku_bot::account::AccountSnapshot>,
     conversation: Option<crate::danmaku_bot::transport::Guard>,
+    commands: Option<crate::plugins::danmaku::commands::Sender>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SOCKET_URL: String;
 }
 
 impl BilibiliDanmakuClient {
@@ -994,13 +1000,12 @@ impl BilibiliDanmakuClient {
             safety: true,
             selected: None,
             conversation: crate::notify::bilibili::holder_guard(),
+            commands: None,
         }
     }
 
     async fn open_connection(&mut self) -> Result<DanmakuConnection> {
-        // An empty-token guest fallback loses stable user identity.
-        self.get_danmaku_info().await?;
-        let ws_url = format!("wss://{}/sub", self.host_list[0]);
+        let ws_url = self.socket_url().await?;
         let config=tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .read_buffer_size(16 * 1024).write_buffer_size(4 * 1024)
             .max_write_buffer_size(64 * 1024)
@@ -1012,6 +1017,15 @@ impl BilibiliDanmakuClient {
             sender, receiver, heartbeat: interval(Duration::from_secs(30)),
             heartbeat_packet: Self::create_heartbeat_packet()?.into(), last_activity: Instant::now(),
         })
+    }
+
+    async fn socket_url(&mut self) -> Result<String> {
+        #[cfg(test)]
+        if let Ok(url) = TEST_SOCKET_URL.try_with(Clone::clone) {
+            return Ok(url);
+        }
+        self.get_danmaku_info().await?;
+        Ok(format!("wss://{}/sub", self.host_list[0]))
     }
 
     pub async fn connect(&mut self) -> Result<()> {
@@ -1290,9 +1304,16 @@ impl BilibiliDanmakuClient {
                 let text = event.text.replace('％', "%");
                 let sender = safe_text(&event.name, 64);
                 if is_owner || self.enable_commands.load(Ordering::Relaxed) || text.contains("%查询") {
-                    crate::plugins::danmaku::process_danmaku_with_owner(
-                        &format!(" :{text}"), is_owner, &sender,
-                    ).await;
+                    if let (Some(queue), Some(account)) = (&self.commands, &self.selected) {
+                        crate::plugins::danmaku::commands::enqueue(
+                            queue,
+                            &self.app_config,
+                            account.clone(),
+                            format!(" :{text}"),
+                            is_owner,
+                            sender,
+                        );
+                    }
                 } else {
                     crate::plugins::danmaku::reject_disabled_danmaku_target(
                         &self.app_config.cluster.node_id, &text, &sender,
@@ -1651,6 +1672,18 @@ async fn until_receiver_changes(
 /// Active receiver reconnects from a fresh committed account. Until viewer-account
 /// safety coverage is proven, the main account has a narrow safety-only socket.
 pub(crate) async fn run_active_danmaku_client(enable_commands:Arc<AtomicBool>) -> Result<()> {
+    let (commands, queue) = crate::plugins::danmaku::commands::channel();
+    let (result, ()) = tokio::join!(
+        Box::pin(run_active_connections(enable_commands, commands)),
+        Box::pin(crate::plugins::danmaku::commands::run(queue)),
+    );
+    result
+}
+
+async fn run_active_connections(
+    enable_commands: Arc<AtomicBool>,
+    commands: crate::plugins::danmaku::commands::Sender,
+) -> Result<()> {
     loop {
         if crate::plugins::danmaku::should_stop_danmaku() { return Ok(()); }
         let cfg=crate::config::load_config().await.map_err(|_|anyhow!("弹幕配置不可用"))?;
@@ -1659,17 +1692,32 @@ pub(crate) async fn run_active_danmaku_client(enable_commands:Arc<AtomicBool>) -
         let cfg=Arc::new(cfg);
         if let Some(snapshot)=snapshot {
             let capability=async {
-                crate::danmaku_bot::transport::refresh_length(&snapshot).await;
+                #[cfg(test)]
+                let refresh = TEST_SOCKET_URL.try_with(|_| ()).is_err();
+                #[cfg(not(test))]
+                let refresh = true;
+                if refresh {
+                    crate::danmaku_bot::transport::refresh_length(&snapshot).await;
+                }
                 std::future::pending::<()>().await;
             };
             tokio::pin!(capability);
-            let mut chat=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&snapshot.credentials),cfg.clone(),enable_commands.clone());
-            chat.selected=Some(snapshot.clone());
-            let holder=chat.conversation.clone();
-            let result=if snapshot.dedicated {
-                chat.safety=false;
-                let mut safety=BilibiliDanmakuClient::new(connection_config(snapshot.room_id,&cfg.bililive.credentials),cfg.clone(),enable_commands.clone());
-                safety.chat=false;
+            let mut chat = BilibiliDanmakuClient::new(
+                connection_config(snapshot.room_id, &snapshot.credentials),
+                cfg.clone(),
+                enable_commands.clone(),
+            );
+            chat.selected = Some(snapshot.clone());
+            chat.commands = Some(commands.clone());
+            let holder = chat.conversation.clone();
+            let result = if snapshot.dedicated {
+                chat.safety = false;
+                let mut safety = BilibiliDanmakuClient::new(
+                    connection_config(snapshot.room_id, &cfg.bililive.credentials),
+                    cfg.clone(),
+                    enable_commands.clone(),
+                );
+                safety.chat = false;
                 tokio::select! {
                     result=async {tokio::try_join!(chat.reconnect(),safety.reconnect()).map(|_|())}=>result,
                     _=&mut capability=>Ok(()),
@@ -1687,21 +1735,17 @@ pub(crate) async fn run_active_danmaku_client(enable_commands:Arc<AtomicBool>) -
             // Account synchronization cannot suspend broadcaster safety events.
             let mut safety=BilibiliDanmakuClient::new(connection_config(cfg.bililive.room.max(0) as u64,&cfg.bililive.credentials),cfg.clone(),enable_commands.clone());
             safety.chat=false;
-            tokio::select! { _=safety.connect()=>{}, _=tokio::time::sleep(Duration::from_secs(10))=>{} }
+            tokio::select! {
+                _=crate::plugins::danmaku::wait_danmaku_stop_signal()=>return Ok(()),
+                _=safety.connect()=>{},
+                _=tokio::time::sleep(Duration::from_secs(10))=>{},
+            }
         }
         tokio::select! {
             _=crate::plugins::danmaku::wait_danmaku_stop_signal()=>return Ok(()),
             _=tokio::time::sleep(Duration::from_secs(2))=>{},
         }
     }
-}
-
-pub async fn run_native_danmaku_client(
-    config: DanmakuConfig,
-    app_config: Arc<Config>,
-    enable_commands: Arc<AtomicBool>,
-) -> Result<()> {
-    BilibiliDanmakuClient::new(config, app_config, enable_commands).reconnect().await
 }
 
 #[cfg(test)]

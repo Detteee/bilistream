@@ -325,13 +325,23 @@ fn decode_forward_response(
 pub(crate) async fn peer(
     Extension(auth): Extension<Arc<AuthState>>,
     Extension(caller): Extension<peer_call::AuthenticatedNode>,
+    #[cfg(test)] test_slots: Option<Extension<super::notify_resources::SharedSlots>>,
     Json(request): Json<Request>,
 ) -> Response {
     let store = auth.runtime().membership.store();
     if crate::notify::openid_sync::MemberGuard::capture(store, &caller.node_id, None).is_err() {
         return forbidden_origin();
     }
-    let permit = match operations::Permit::admit(request.operation.is_read()) {
+    let admit = || operations::Permit::admit(request.operation.is_read());
+    #[cfg(test)]
+    let admitted = if let Some(Extension(slots)) = test_slots {
+        super::notify_resources::with_test_shared_slots(slots.0, slots.1, admit)
+    } else {
+        admit()
+    };
+    #[cfg(not(test))]
+    let admitted = admit();
+    let permit = match admitted {
         Ok(permit) => permit,
         Err(response) => return *response,
     };

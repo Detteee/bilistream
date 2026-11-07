@@ -229,16 +229,13 @@ pub(super) struct Completion {
 
 impl Dispatch {
     pub(super) async fn send(self) -> Completion {
-        let (report, attempted) = transport::send_watch_notice(
+        let (_, attempted) = transport::send_watch_notice(
             &self.cfg,
             self.account.clone(),
             &self.pending.info,
             self.guard,
         )
         .await;
-        if attempted && report.failure.is_some() {
-            tracing::warn!("直播间关注开播通知未确认：请查看弹幕发送状态");
-        }
         Completion {
             room_id: self.account.room_id,
             at: self.pending.at,

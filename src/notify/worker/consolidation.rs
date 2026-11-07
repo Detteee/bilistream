@@ -102,6 +102,8 @@ impl Worker {
                     match binding {
                         Ok(binding) => {
                             let expected = config.clone();
+                            let expected_knowledge =
+                                super::super::llm::knowledge::SourcePlan::of(&config).fingerprint();
                             let reader = Arc::clone(&settings_reader);
                             let captured = permit.clone();
                             let current: super::super::llm::learner::Current =
@@ -116,10 +118,20 @@ impl Worker {
                                                 && settings.config.0.llm.episodic
                                                     == expected.episodic
                                                 && settings.config.0.llm.members == expected.members
+                                                && super::super::llm::knowledge::SourcePlan::of(
+                                                    &settings.config.0.llm,
+                                                )
+                                                .fingerprint()
+                                                    == expected_knowledge
                                         })
                                 });
                             let expected = config.clone();
+                            let expected_knowledge =
+                                super::super::llm::knowledge::SourcePlan::of(&config).fingerprint();
                             let reader = Arc::clone(&settings_reader);
+                            let accounting_permit = permit.clone();
+                            let accounting_current: super::super::llm::learner::Current =
+                                Arc::new(move || accounting_permit.publication_current());
                             let publication_current: super::super::llm::learner::Current =
                                 Arc::new(move || {
                                     permit.publication_current()
@@ -132,6 +144,11 @@ impl Worker {
                                                 && settings.config.0.llm.episodic
                                                     == expected.episodic
                                                 && settings.config.0.llm.members == expected.members
+                                                && super::super::llm::knowledge::SourcePlan::of(
+                                                    &settings.config.0.llm,
+                                                )
+                                                .fingerprint()
+                                                    == expected_knowledge
                                         })
                                 });
                             super::super::llm::learner::run(super::super::llm::learner::Request {
@@ -141,10 +158,12 @@ impl Worker {
                                 routes: &routes,
                                 search,
                                 config: &config,
+                                knowledge: super::super::llm::knowledge::SourcePlan::of(&config),
                                 binding,
                                 writer,
                                 current,
                                 publication_current,
+                                accounting_current,
                                 window,
                                 options: &options,
                                 related: Vec::new(),

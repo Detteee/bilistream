@@ -824,6 +824,7 @@ pub(crate) async fn cluster_cache_active_monitor_state(
 }
 
 pub async fn cluster_push_config() -> Result<Json<ApiResponse<ClusterStatus>>, StatusCode> {
+    let _serial = crate::cluster::SETTINGS_PEER_SYNC.lock().await;
     let cfg = load_config()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

@@ -5,6 +5,7 @@
 //! Lists/SSE contain metadata; an authenticated editor request reads the body.
 //! Group identity on the wire is always `local_id`.
 
+mod comparison;
 mod documents;
 pub(crate) mod replication;
 mod sources;
@@ -13,6 +14,7 @@ pub use documents::{get_document, DocDraft, DocKind};
 pub use documents::{create_document, save_document};
 pub(crate) use documents::{create_document_guarded, save_document_guarded, edit_glossary_guarded, edit_glossary_entry_guarded};
 pub(crate) use sources::SourcePlan;
+pub(crate) use comparison::{Comparison, KnownFragment};
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -274,24 +276,38 @@ fn extension_ok(filename: &str) -> bool {
 /// (「oreapo是啥」) matches nothing. Each term is quoted on its own so hyphens
 /// and FTS keywords stay literal.
 pub(crate) fn fts_query(raw: &str) -> String {
+    bounded_match_terms(raw)
+        .0
+        .iter()
+        .map(|term| format!("\"{term}\""))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+fn bounded_match_terms(raw: &str) -> (Vec<String>, bool) {
     let mut terms: Vec<String> = Vec::new();
     let mut chars = 0usize;
+    let mut limited = false;
     for term in match_terms(raw) {
         if terms.len() >= QUERY_TERMS {
+            limited = true;
             break;
         }
         let len = term.chars().count();
-        if chars + len > QUERY_CHARS || terms.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
+        if chars + len > QUERY_CHARS {
+            limited = true;
+            continue;
+        }
+        if terms
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&term))
+        {
             continue;
         }
         chars += len;
         terms.push(term);
     }
-    terms
-        .iter()
-        .map(|t| format!("\"{t}\""))
-        .collect::<Vec<_>>()
-        .join(" OR ")
+    (terms, limited)
 }
 
 /// Terms a trigram index can match, in line order.

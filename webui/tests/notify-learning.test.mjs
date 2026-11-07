@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { addEventListener() {} };
-const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, pendingCompleted, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
+const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, pendingCompleted, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
 
@@ -132,6 +132,33 @@ test('candidate state uses the API enum and batch outcomes retain partial failur
   assert.match(line,/收到 未知/);
   assert.match(line,/用量尚未完成核对/);
   assert.match(batchLine({at:200,finished_at:201,usage_complete:true,usage:{model_attempts:1,processed:0,received:20,retained:20},results:[]}),/整理未完成，没有有效结果/);
+  assert.match(batchLine({at:200,finished_at:201,usage_complete:true,usage:{model_attempts:1,processed:2,received:20,retained:20},results:[]}),/本次无新增/);
+});
+
+test('bounded runtime learning explanations remain separate from durable results and drafts',async()=>{
+  const held={at:200,scope:'bili_room:370627',batch_id:'lb_shared',reason:'covered',count:2};
+  assert.match(learningDiagnosticLine(held),/Bili 直播间 370627.*已有资料覆盖.*2/);
+  assert.equal(learningDiagnosticLine({...held,reason:'arbitrary-prompt'}),null);
+  assert.equal(learningDiagnosticLine({...held,count:-1}),null);
+  let payload={changes:[],diagnostics_scope:'current_process',diagnostics:[held,{...held,reason:'comparison_limited',count:1}],batches:[{id:'lb_shared',at:200,finished_at:201,usage_complete:true,usage:{model_attempts:1,processed:2},results:[{status:'rejected',reason:'comparison_context_changed'}]}]};
+  const env=reviewHarness(async()=>ok(payload));
+  env.controller.state.drafts.set('old',{dirty:true,text:'未提交内容',expected_revision:7});
+  await env.controller.refresh();
+  const flatten=element=>[element.textContent,...element.children.map(flatten)].join(' ');
+  const initial=flatten(env.get('batches'));
+  assert.match(initial,/已保存的步骤结果：资料或授权已变化/);
+  assert.match(initial,/来源节点 ny本次运行/);
+  assert.match(initial,/本轮资料覆盖有限/);
+  payload={...payload,diagnostics:[]};
+  await env.controller.refresh();
+  const restarted=flatten(env.get('batches'));
+  assert.match(restarted,/本次原因未记录/);
+  assert.match(restarted,/已保存的步骤结果：资料或授权已变化/);
+  assert.ok(!restarted.includes('已有资料覆盖，省略重复提案'));
+  assert.equal(env.controller.state.drafts.get('old').text,'未提交内容');
+  assert.equal(env.controller.state.drafts.get('old').expected_revision,7);
+  env.controller.state.receive({...payload,diagnostics_scope:'persistent',diagnostics:[held]});
+  assert.deepEqual(env.controller.state.diagnostics,[]);
 });
 
 test('pending edits require the original target and exact saved content rather than an unrelated newer revision', () => {

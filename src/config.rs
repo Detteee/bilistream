@@ -996,6 +996,10 @@ async fn load_credentials<P: AsRef<Path>>(_path: P) -> Result<Credentials, Box<d
 
 /// Loads the configuration along with credentials from cookies.json.
 pub async fn load_config() -> Result<Config, Box<dyn Error>> {
+    load_config_snapshot()
+}
+
+pub(crate) fn load_config_snapshot() -> Result<Config, Box<dyn Error>> {
     let revision = CONFIG_REVISION.load(Ordering::Acquire);
     // The keys are captured before reading: a file swapped mid-load produces a
     // key mismatch on the next call, which forces a fresh parse.
@@ -1004,7 +1008,7 @@ pub async fn load_config() -> Result<Config, Box<dyn Error>> {
         return Ok(config);
     }
 
-    let mut config = read_config(&CONFIG_PATH, &COOKIES_PATH).await?;
+    let mut config = read_config()?;
     config.snapshot = Some(Arc::new(ConfigSnapshot {
         json: serde_json::to_value(&config)?,
         revision,
@@ -1019,7 +1023,7 @@ pub async fn load_config() -> Result<Config, Box<dyn Error>> {
     Ok(config)
 }
 
-async fn read_config(_config_path: &Path, _cookies_path: &Path) -> Result<Config, Box<dyn Error>> {
+fn read_config() -> Result<Config, Box<dyn Error>> {
     let snapshot = crate::storage::global()?.read_many(&["config.json", "cookies.json"])?;
     let config = snapshot
         .get("config.json")
@@ -1055,6 +1059,11 @@ pub async fn save_config_if_current(config: &mut Config) -> Result<(), Box<dyn E
 type DocumentEdit =
     Box<dyn FnOnce(&mut crate::storage::Transaction<'_>) -> std::io::Result<()> + Send>;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SAVE_PUBLISHED: Arc<dyn Fn() + Send + Sync>;
+}
+
 pub(crate) async fn save_config_with_transaction<F>(
     config: &mut Config,
     edit: F,
@@ -1076,6 +1085,8 @@ async fn save_config_inner(
     let edited = serde_json::to_value(&config)?;
     let snapshot = config.snapshot.clone();
     let credentials = config.bililive.credentials.clone();
+    #[cfg(test)]
+    let published = TEST_SAVE_PUBLISHED.try_with(Arc::clone).ok();
     // A blocking transaction owns its lock through read/merge/fsync/rename even
     // if its HTTP caller disconnects. Unrelated edits merge; conflicting edits
     // fail explicitly instead of silently overwriting newer settings.
@@ -1114,6 +1125,11 @@ async fn save_config_inner(
         crate::webui::events::publish(crate::webui::events::CONFIG);
         crate::webui::stream_list::wake();
         crate::webui::state::request_status_refresh();
+        #[cfg(test)]
+        if let Some(published) = published {
+            drop(_publication);
+            published();
+        }
         Ok(saved)
     })
     .await

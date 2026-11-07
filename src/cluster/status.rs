@@ -216,7 +216,7 @@ pub(crate) fn build_status_from_state(
 
     let chosen = choose_owner_with_configured(state, cfg, now, &configured);
     hold_new_local_owner(state, &chosen, cfg);
-    state.active_owner = chosen.clone();
+    state.set_active_owner(chosen.clone());
     cache_current_owner_monitor_state(state);
     state.lease_until = if chosen.is_some() {
         now + cfg.cluster.lease_ttl_secs.max(1)
@@ -593,12 +593,12 @@ pub(crate) fn merge_cluster_status_into(
         cfg.map(|cfg| cfg.cluster.auto_failover).unwrap_or(true),
         direct_peer_id,
     );
+    let chosen = state.active_owner.clone();
+    state.active_owner = previous_owner;
     if let Some(cfg) = cfg {
-        let chosen = state.active_owner.clone();
-        state.active_owner = previous_owner;
         hold_new_local_owner(state, &chosen, cfg);
-        state.active_owner = chosen;
     }
+    state.set_active_owner(chosen);
     cache_current_owner_monitor_state(state);
 }
 

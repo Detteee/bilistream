@@ -1,10 +1,12 @@
+pub(crate) mod commands;
 pub(crate) mod warning;
+#[cfg(test)]
+pub(crate) mod command_tests;
 
 use self::warning::{warning_tracker, BroadcastSource, WarningReleaseReason};
 use super::twitch::get_twitch_status;
 use super::youtube::{get_youtube_area_topic, get_youtube_status};
-use crate::cluster::{monitored_config_version, sync_monitored_config_after_change};
-use crate::config::{load_config, save_config, Config};
+use crate::config::{load_config, Config};
 use crate::logging::{safe_diagnostic, safe_text};
 use crate::plugins::banned_keywords::{
     banned_keyword_hit, danmaku_banned_keywords, danmaku_haystack,
@@ -23,6 +25,33 @@ use tokio::sync::Notify;
 static DANMAKU_RUNNING: AtomicBool = AtomicBool::new(false);
 static DANMAKU_STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 static DANMAKU_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_SOURCE_STATUS: SourceStatus;
+}
+
+async fn command_source_status(
+    platform: &str,
+    channel_id: &str,
+) -> Result<SourceStatus, Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    if let Ok(status) = TEST_SOURCE_STATUS.try_with(Clone::clone) {
+        return Ok(status);
+    }
+    if platform == "YT" {
+        get_youtube_status(channel_id).await
+    } else {
+        let (is_live, topic, title, m3u8_url) = get_twitch_status(channel_id).await?;
+        Ok(SourceStatus {
+            is_live,
+            topic,
+            title,
+            m3u8_url,
+            ..Default::default()
+        })
+    }
+}
 
 lazy_static! {
     static ref DANMAKU_COMMANDS_ENABLED: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
@@ -247,7 +276,6 @@ pub fn get_all_channels(
 /// Updates the configuration JSON file with new channel values.
 struct TargetUpdate {
     changed: bool,
-    previous_version: String,
     config: Config,
 }
 
@@ -264,7 +292,15 @@ async fn update_config(
         channel_id,
         area_id,
         |mut config| async move {
-            save_config(&mut config).await?;
+            let permit = commands::current();
+            let _saving = permit.as_ref().map(|permit| permit.saving());
+            crate::config::save_config_with_transaction(&mut config, move |tx| {
+                if let Some(permit) = permit {
+                    permit.check(tx)?;
+                }
+                Ok(())
+            })
+            .await?;
             Ok(config)
         },
     )
@@ -283,16 +319,14 @@ where
     Save: FnOnce(Config) -> Saved,
     Saved: Future<Output = Result<Config, Box<dyn std::error::Error>>>,
 {
-    let old_monitored_config_version = monitored_config_version(&config);
+    if commands::current().is_some_and(|permit| !permit.current()) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "弹幕命令已撤销").into());
+    }
     let changed = apply_danmaku_target(&mut config, platform, channel_name, channel_id, area_id)?;
     if changed {
         config = save(config).await?;
     }
-    Ok(TargetUpdate {
-        changed,
-        previous_version: old_monitored_config_version,
-        config,
-    })
+    Ok(TargetUpdate { changed, config })
 }
 
 #[cfg(test)]
@@ -340,7 +374,7 @@ pub(crate) mod warning_test_support {
             update,
             outcome,
             viewer_reply_override,
-            move |_, _, _| async move {
+            move |_, _| async move {
                 accept_target_request(&request);
                 String::new()
             },
@@ -778,7 +812,7 @@ async fn finish_target_update<AfterUpdate, AfterFuture, Reply, ReplyFuture>(
     after_update: AfterUpdate,
     reply: Reply,
 ) where
-    AfterUpdate: FnOnce(String, Config, bool) -> AfterFuture,
+    AfterUpdate: FnOnce(Config, bool) -> AfterFuture,
     AfterFuture: Future<Output = String>,
     Reply: FnOnce(String) -> ReplyFuture,
     ReplyFuture: Future<Output = ()>,
@@ -798,7 +832,7 @@ async fn finish_target_update<AfterUpdate, AfterFuture, Reply, ReplyFuture>(
                 DanmakuTargetOutcome::Unchanged
             });
             let changed = update.changed;
-            let sync_message = after_update(update.previous_version, update.config, changed).await;
+            let sync_message = after_update(update.config, changed).await;
             if !sync_message.is_empty() {
                 tracing::info!(
                     "{} [弹幕 转播] 目标同步结果{}",
@@ -875,22 +909,32 @@ pub(crate) async fn send_banned_keyword_notice(
         if index > 0 {
             tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
         }
-        if let Err(error) = bilibili::send_danmaku(cfg, message).await {
+        if let Err(error) = send_command_reply(cfg, message).await {
             last_error = Some(error.to_string());
         }
     }
     last_error.map_or(Ok(()), Err)
 }
 
-/// Processes a single danmaku command.
-pub async fn process_danmaku(command: &str) {
-    process_danmaku_with_owner(command, false, "").await;
+async fn send_command_reply(
+    cfg: &Config,
+    text: &str,
+) -> Result<serde_json::Value, bilibili::DanmakuError> {
+    let result =
+        crate::danmaku_bot::transport::send_mechanical_guarded(cfg, text, commands::guard()).await;
+    if let Err(error) = &result {
+        if bilibili::danmaku_diagnostic(error.as_ref()).is_none() {
+            tracing::warn!(
+                "弹幕操作反馈未完成：{}",
+                safe_diagnostic(&error.to_string())
+            );
+        }
+    }
+    result
 }
 
-/// Processes a single danmaku command with owner flag and sender identity
-/// (`uid=… uname`, used only for the log line).
-pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &str) {
-    if !command.starts_with(" :") {
+pub(crate) async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &str) {
+    if !command.starts_with(" :") || !commands::current().is_some_and(|permit| permit.current()) {
         return;
     }
     // tracing::info!("弹幕：{}", &command[2..]);
@@ -912,14 +956,12 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
         // tracing::info!("查询命令收到");
         let channel_name = cfg.youtube.channel_name.clone();
         let area_name = area_name_or_unknown(cfg.youtube.area_v2);
-        let _ =
-            bilibili::send_danmaku(&cfg, &format!("YT: {} - {}", channel_name, area_name)).await;
+        let _ = send_command_reply(&cfg, &format!("YT: {} - {}", channel_name, area_name)).await;
         let channel_name = cfg.twitch.channel_name.clone();
         let area_name = area_name_or_unknown(cfg.twitch.area_v2);
         // bilibili 发送弹幕cooldown > 1秒
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        let _ =
-            bilibili::send_danmaku(&cfg, &format!("TW: {} - {}", channel_name, area_name)).await;
+        let _ = send_command_reply(&cfg, &format!("TW: {} - {}", channel_name, area_name)).await;
 
         // Advertising the status page rides on %查询 only: error replies and
         // switch confirmations already spend the cooldown, and repeating a link
@@ -929,9 +971,18 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
         // the node serving the page — the two are usually different, and this
         // is the one in the live chat.
         match query_advert(&cfg) {
-            QueryAdvert::Send(advert) => {
+            QueryAdvert::Send(_) => {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                let _ = bilibili::send_danmaku(&cfg, &advert).await;
+                if let Err(error) = crate::danmaku_bot::transport::send_public_status_guarded(
+                    &cfg,
+                    commands::guard(),
+                )
+                .await
+                {
+                    if bilibili::danmaku_diagnostic(error.as_ref()).is_none() {
+                        tracing::warn!("状态页弹幕未发送：{}", safe_diagnostic(&error.to_string()));
+                    }
+                }
             }
             QueryAdvert::TooLong(url) => {
                 // send_danmaku does not check length: Bilibili rejects an
@@ -965,7 +1016,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
     // tracing::info!("弹幕：{:?}", parts);
     if parts.len() < 5 {
         outcome.reject("弹幕命令格式错误");
-        let _ = bilibili::send_danmaku(&cfg, "错误：弹幕命令格式错误").await;
+        let _ = send_command_reply(&cfg, "错误：弹幕命令格式错误").await;
         return;
     }
 
@@ -974,7 +1025,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
     outcome.channel = parts[3].to_string();
     if platform.to_uppercase() != "YT" && platform.to_uppercase() != "TW" {
         outcome.reject("不支持的平台");
-        let _ = bilibili::send_danmaku(&cfg, "错误：弹幕命令格式错误").await;
+        let _ = send_command_reply(&cfg, "错误：弹幕命令格式错误").await;
         return;
     }
     let channel_name = parts[3];
@@ -982,7 +1033,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
 
     if area_alias.is_empty() {
         outcome.reject("分区不能为空");
-        let _ = bilibili::send_danmaku(&cfg, "错误：分区不能为空").await;
+        let _ = send_command_reply(&cfg, "错误：分区不能为空").await;
         return;
     }
 
@@ -994,7 +1045,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
         Ok(id) => id,
         Err(e) => {
             outcome.reject(&e.to_string());
-            let _ = bilibili::send_danmaku(&cfg, &format!("错误：{}", e)).await;
+            let _ = send_command_reply(&cfg, &format!("错误：{}", e)).await;
             return;
         }
     };
@@ -1007,14 +1058,14 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
             Ok(id) => id,
             Err(e) => {
                 outcome.reject(&format!("检查频道时出错：{e}"));
-                let _ = bilibili::send_danmaku(&cfg, &format!("错误：检查频道时出错 {}", e)).await;
+                let _ = send_command_reply(&cfg, &format!("错误：检查频道时出错 {}", e)).await;
                 return;
             }
         };
 
         if channel_id.is_none() {
             outcome.reject("频道未在当前平台列表中");
-            let _ = bilibili::send_danmaku(
+            let _ = send_command_reply(
                 &cfg,
                 &format!("错误：频道 {} 未在{}列表中", channel_name, platform),
             )
@@ -1024,7 +1075,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
 
         let Some(channel_id_str) = channel_id.as_deref() else {
             outcome.reject("频道未在当前平台列表中");
-            let _ = bilibili::send_danmaku(
+            let _ = send_command_reply(
                 &cfg,
                 &format!("错误：频道 {} 未在{}列表中", channel_name, platform),
             )
@@ -1035,7 +1086,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
             Ok(Some(name)) => name,
             Ok(None) => {
                 outcome.reject(&format!("频道 ID {} 未在当前平台列表中", channel_id_str));
-                let _ = bilibili::send_danmaku(
+                let _ = send_command_reply(
                     &cfg,
                     &format!("错误：频道 ID {} 未在{}列表中", channel_id_str, platform),
                 )
@@ -1052,7 +1103,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
 
         let (live_title, live_topic, youtube_video_id) = if platform.eq_ignore_ascii_case("YT") {
             // get youtube live status
-            match get_youtube_status(channel_id_str).await {
+            match command_source_status("YT", channel_id_str).await {
                 Ok(SourceStatus {
                     topic,
                     title,
@@ -1069,11 +1120,9 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
                                 "无标题直播".to_string()
                             } else {
                                 outcome.reject("获取 YT 直播标题失败");
-                                let _ =
-                                    bilibili::send_danmaku(&cfg, "错误：获取YT直播标题失败").await;
+                                let _ = send_command_reply(&cfg, "错误：获取YT直播标题失败").await;
                                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                                let _ =
-                                    bilibili::send_danmaku(&cfg, "请确认是否已开（预告）窗").await;
+                                let _ = send_command_reply(&cfg, "请确认是否已开（预告）窗").await;
                                 return;
                             }
                         }
@@ -1082,19 +1131,23 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
                 }
                 Err(e) => {
                     outcome.reject(&format!("获取 YT 直播标题时出错：{e}"));
-                    let _ =
-                        bilibili::send_danmaku(&cfg, &format!("错误：获取YT直播标题时出错 {}", e))
-                            .await;
+                    let _ = send_command_reply(&cfg, &format!("错误：获取YT直播标题时出错 {}", e))
+                        .await;
                     return;
                 }
             }
         } else {
             // TW
-            match get_twitch_status(channel_id_str).await {
-                Ok((is_live, topic, title, _)) => {
+            match command_source_status("TW", channel_id_str).await {
+                Ok(SourceStatus {
+                    is_live,
+                    topic,
+                    title,
+                    ..
+                }) => {
                     if !is_live {
                         outcome.reject("TW 频道未在直播");
-                        let _ = bilibili::send_danmaku(
+                        let _ = send_command_reply(
                             &cfg,
                             &format!("错误：{} 未在直播", resolved_channel_name),
                         )
@@ -1112,8 +1165,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
                                 "无标题直播".to_string()
                             } else {
                                 outcome.reject("获取 TW 直播标题失败");
-                                let _ =
-                                    bilibili::send_danmaku(&cfg, "错误：获取TW直播标题失败").await;
+                                let _ = send_command_reply(&cfg, "错误：获取TW直播标题失败").await;
                                 return;
                             }
                         }
@@ -1122,9 +1174,8 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
                 }
                 Err(e) => {
                     outcome.reject(&format!("获取 TW 状态时出错：{e}"));
-                    let _ =
-                        bilibili::send_danmaku(&cfg, &format!("错误：获取TW直播标题时出错 {}", e))
-                            .await;
+                    let _ = send_command_reply(&cfg, &format!("错误：获取TW直播标题时出错 {}", e))
+                        .await;
                     return;
                 }
             }
@@ -1158,7 +1209,7 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
                 outcome.reject(&format!(
                     "无法获取修正后的分区名称（ID: {updated_area_id}）"
                 ));
-                let _ = bilibili::send_danmaku(&cfg, "错误：无法获取更新后的分区名称").await;
+                let _ = send_command_reply(&cfg, "错误：无法获取更新后的分区名称").await;
                 return;
             }
         };
@@ -1195,28 +1246,29 @@ pub async fn process_danmaku_with_owner(command: &str, is_owner: bool, sender: &
             config_update,
             outcome,
             viewer_reply_override,
-            |old_monitored_config_version, updated_config, changed| async move {
+            |updated_config, changed| async move {
+                if !commands::guard()() {
+                    return "；后续处理已取消".into();
+                }
                 crate::config::with_current_config(&updated_config, || {
                     // Wake ranking for a validated command, including an
                     // unchanged target. A matching warning hold stays.
                     accept_target_request(&request)
                 });
-                if changed
-                    && old_monitored_config_version != monitored_config_version(&updated_config)
-                {
-                    sync_monitored_config_after_change(&updated_config).await
+                if changed || held_channel_switch_notice(&warnings, &request.source).is_none() {
+                    crate::cluster::sync_current_monitored_config(commands::guard()).await
                 } else {
                     String::new()
                 }
             },
             |message| async move {
-                let _ = bilibili::send_danmaku(&cfg, &message).await;
+                let _ = send_command_reply(&cfg, &message).await;
             },
         )
         .await;
     } else {
         outcome.reject("不支持的平台");
-        let _ = bilibili::send_danmaku(&cfg, &format!("错误：不支持的平台 {}", platform)).await;
+        let _ = send_command_reply(&cfg, &format!("错误：不支持的平台 {}", platform)).await;
     }
 }
 
@@ -1237,14 +1289,13 @@ pub fn run_danmaku() {
 
     if let Err(error) = spawn_danmaku_thread(|| async {
         tracing::info!("启动弹幕客户端");
-        until_danmaku_stopped(async {
-            if let Err(e) = crate::plugins::danmaku_client::run_active_danmaku_client(
-                DANMAKU_COMMANDS_ENABLED.clone(),
-            ).await {
-                tracing::error!("弹幕客户端错误：{}", e);
-            }
-        })
-        .await;
+        if let Err(error) = crate::plugins::danmaku_client::run_active_danmaku_client(
+            DANMAKU_COMMANDS_ENABLED.clone(),
+        )
+        .await
+        {
+            tracing::error!("弹幕客户端错误：{}", error);
+        }
     }) {
         tracing::error!("创建弹幕客户端线程失败：{}", error);
     }
@@ -1677,7 +1728,6 @@ mod tests {
             (
                 Ok(TargetUpdate {
                     changed: true,
-                    previous_version: "previous-version".into(),
                     config: updated.clone(),
                 }),
                 "监听目标已更新",
@@ -1686,7 +1736,6 @@ mod tests {
             (
                 Ok(TargetUpdate {
                     changed: false,
-                    previous_version: "previous-version".into(),
                     config: updated,
                 }),
                 "监听目标未变",
@@ -1717,8 +1766,7 @@ mod tests {
                 result,
                 context,
                 None,
-                move |old_version, config, changed| {
-                    assert_eq!(old_version, "previous-version");
+                move |config, changed| {
                     assert_eq!(config.youtube.channel_id, "example_channel_001");
                     assert_eq!(config.youtube.area_v2, 235);
                     assert!(updated_logs.text().contains(expected));
@@ -1892,7 +1940,7 @@ mod tests {
             result,
             DanmakuTargetLog::default(),
             None,
-            |_, _, _| async {
+            |_, _| async {
                 panic!("a failed write must not run accepted-command effects");
             },
             |_| std::future::ready(()),

@@ -1684,11 +1684,7 @@ impl ParticipationBook {
             .as_ref()
             .and_then(|id| lines.iter().position(|line| &line.msg_id == id))
             .map_or(0, |index| index + 1);
-        let log: Vec<_> = lines
-            .into_iter()
-            .skip(start)
-            .filter(|line| !line.sticker)
-            .collect();
+        let log: Vec<_> = lines.into_iter().skip(start).collect();
         if log
             .iter()
             .filter(|line| matches!(line.speaker, Speaker::Member(_)))
@@ -1772,7 +1768,7 @@ impl ParticipationBook {
         state
             .log
             .lines()
-            .filter(|line| ids.iter().take(8).any(|id| id == &line.msg_id))
+            .filter(|line| line.learnable() && ids.iter().take(8).any(|id| id == &line.msg_id))
             .take(8)
             .cloned()
             .collect()

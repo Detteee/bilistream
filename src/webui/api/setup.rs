@@ -474,7 +474,7 @@ pub(crate) async fn save_setup_config(
     let toggle_sync_message = schedule_active_monitor_state_sync_after_toggle_change(&cfg);
     let target_sync_message =
         if monitored_config_version(&previous_cfg) != monitored_config_version(&cfg) {
-            sync_monitored_config_after_change(&cfg).await
+            sync_monitored_config_after_change().await
         } else {
             String::new()
         };

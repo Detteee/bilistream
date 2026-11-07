@@ -1,7 +1,7 @@
 //! One per-turn policy snapshot shared by reply, glossary, tools and captions.
 use std::collections::{BTreeMap, HashSet};
 
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::json;
 
 use super::{DocKind, DocMeta, Error, Selection, Store};
@@ -28,6 +28,108 @@ impl Default for SourcePlan {
 }
 
 impl SourcePlan {
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut grants = self
+            .bili_grants
+            .as_ref()
+            .map(|grants| grants.iter().map(String::as_str).collect::<Vec<_>>());
+        if let Some(grants) = &mut grants {
+            grants.sort_unstable();
+        }
+        let sources = self.sources.as_ref().map(|sources| {
+            sources
+                .iter()
+                .map(|(id, usage)| (id, usage.reply))
+                .collect::<Vec<_>>()
+        });
+        super::super::learning::hash_json(&(
+            self.enabled,
+            sources,
+            &self.reply_packs,
+            &self.reply_docs,
+            self.glossary_enabled,
+            grants,
+        ))
+    }
+
+    pub(crate) fn comparison(
+        &self,
+        store: &Store,
+        query: &str,
+        local_id: Option<u32>,
+    ) -> Result<super::Comparison, Error> {
+        super::comparison::select(store, self, query, local_id)
+    }
+
+    pub(super) fn comparison_documents(
+        &self,
+        conn: &Connection,
+        local_id: Option<u32>,
+    ) -> Result<(Vec<DocMeta>, bool), Error> {
+        let encode =
+            |value: &serde_json::Value| serde_json::to_string(value).map_err(|_| Error::BadScope);
+        let grants = self
+            .bili_grants
+            .as_ref()
+            .map(|grants| encode(&json!(grants)))
+            .transpose()?;
+        let sources = self
+            .sources
+            .as_ref()
+            .map(|sources| encode(&json!(sources)))
+            .transpose()?;
+        let local_id = if self.bili_grants.is_some() {
+            None
+        } else {
+            local_id
+        };
+        let mut statement = conn.prepare(
+            "WITH eligible AS (
+               SELECT docs.id,knowledge_digests.meta_json,
+                 CASE WHEN ?3 IS NOT NULL THEN COALESCE(
+                   (SELECT json_extract(value,'$.reply') FROM json_each(?3) WHERE key=docs.id),
+                   (SELECT json_extract(value,'$.reply') FROM json_each(?3) WHERE key='pack:'||docs.source_pack),
+                   'search')
+                 WHEN docs.kind='glossary' THEN CASE WHEN ?6 THEN 'search' ELSE 'off' END
+                 WHEN json_array_length(?4)=0 AND json_array_length(?5)=0 THEN 'search'
+                 WHEN docs.id IN (SELECT value FROM json_each(?4))
+                   OR docs.source_pack IN (SELECT value FROM json_each(?5)) THEN 'always'
+                 ELSE 'off' END AS reply_usage
+               FROM docs JOIN knowledge_digests ON knowledge_digests.doc_id=docs.id
+               WHERE docs.kind IN ('document','glossary')
+                 AND (json_extract(docs.scope_json,'$.all_assistant_groups')=1
+                   OR (?1 IS NOT NULL AND ?1 IN
+                     (SELECT value FROM json_each(docs.scope_json,'$.local_ids'))))
+                 AND (?2 IS NULL OR docs.id IN (SELECT value FROM json_each(?2)))
+             ) SELECT meta_json FROM eligible WHERE reply_usage!='off'
+               ORDER BY reply_usage='always' DESC,id LIMIT 257"
+        ).map_err(Error::Db)?;
+        let mut rows = statement
+            .query(params![
+                local_id,
+                grants,
+                sources,
+                encode(&json!(self.reply_docs))?,
+                encode(&json!(self.reply_packs))?,
+                self.glossary_enabled,
+            ])
+            .map_err(Error::Db)?;
+        let mut docs = Vec::new();
+        while let Some(row) = rows.next().map_err(Error::Db)? {
+            if docs.len() == 256 {
+                return Ok((docs, true));
+            }
+            let raw: String = row.get(0).map_err(Error::Db)?;
+            let doc: DocMeta = serde_json::from_str(&raw).map_err(|_| Error::BadScope)?;
+            if self.visible_to(&doc.id, &doc.scope, local_id)
+                && self.usage(&doc.id, &doc.source_pack, doc.kind).reply != KnowledgeReply::Off
+            {
+                docs.push(doc);
+            }
+        }
+        Ok((docs, false))
+    }
+
     pub fn of(cfg: &LlmConfig) -> Self {
         Self {
             enabled: cfg.knowledge,
@@ -159,25 +261,15 @@ impl SourcePlan {
         if !self.enabled {
             return Selection::default();
         }
-        let docs = self
-            .eligible(store, local_id, false, false)
-            .unwrap_or_default();
-        let mut out = search(store, query, &docs).unwrap_or_default();
+        let structured =
+            super::comparison::structured_reply(store, self, query, local_id).unwrap_or_default();
+        let mut out = structured
+            .fragments
+            .into_iter()
+            .map(|fragment| fragment.text)
+            .collect::<Vec<_>>();
         if out.is_empty() {
-            let always = docs
-                .iter()
-                .filter(|doc| {
-                    self.usage(&doc.id, &doc.source_pack, doc.kind).reply == KnowledgeReply::Always
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            out = super::pin_from_docs(
-                store,
-                &pin_ids(&always, query, self),
-                local_id,
-                super::PIN_LIMIT,
-                super::FTS_CHARS,
-            );
+            out = self.reply_documents(store, query, local_id);
         }
         out.extend(learned(store, query));
         let mut selected = bounded_measured(out, super::FTS_LIMIT, super::FTS_CHARS);
@@ -215,6 +307,43 @@ impl SourcePlan {
             });
         }
         selected
+    }
+
+    fn reply_documents(&self, store: &Store, query: &str, local_id: Option<u32>) -> Vec<String> {
+        let docs = self
+            .eligible(store, local_id, false, false)
+            .unwrap_or_default();
+        let hits = search(store, query, &docs).unwrap_or_default();
+        if !hits.is_empty() {
+            return hits;
+        }
+        let always = docs
+            .into_iter()
+            .filter(|doc| {
+                self.usage(&doc.id, &doc.source_pack, doc.kind).reply == KnowledgeReply::Always
+            })
+            .collect::<Vec<_>>();
+        super::pin_from_docs(
+            store,
+            &pin_ids(&always, query, self),
+            local_id,
+            super::PIN_LIMIT,
+            super::FTS_CHARS,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn comparison_baseline(
+        &self,
+        store: &Store,
+        query: &str,
+        local_id: Option<u32>,
+    ) -> Vec<String> {
+        bounded(
+            self.reply_documents(store, query, local_id),
+            super::FTS_LIMIT,
+            super::FTS_CHARS,
+        )
     }
 
     #[cfg(test)]

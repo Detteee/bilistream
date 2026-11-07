@@ -16,6 +16,7 @@ export function createBiliState() {
     if(path==='/mock/bili-control'){
       if(body.account)Object.assign(data.account,body.account);
       if(body.assistant)Object.assign(data.assistant,body.assistant);
+      if(body.transport)Object.assign(data.transport,structuredClone(body.transport));
       if(Object.hasOwn(body,'mechanical_node'))data.mechanical_node=body.mechanical_node;
       if(Object.hasOwn(body,'source_failure'))sourceFailure=body.source_failure;
       if(body.documents)documents=structuredClone(body.documents);

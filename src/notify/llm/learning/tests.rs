@@ -5,6 +5,9 @@ use std::sync::Arc;
 
 use crate::storage::Store;
 
+mod quality;
+mod policy;
+
 struct Temp(PathBuf);
 
 impl Temp {

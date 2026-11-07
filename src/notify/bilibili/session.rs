@@ -283,6 +283,7 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
             crate::notify::format::emoji_only(&event.text),
             &id,
         )
+        .with_operation(event.command)
         .with_name(observed_name)
         .quoting(event.reply_message_id.as_ref().map(|_| llm::room::Quoted {
             text: String::new(),
@@ -336,7 +337,11 @@ pub(super) async fn handle(room: &Arc<Mutex<Room>>, mut event: ChatEvent, alive:
                 origin,
                 message_id: id.clone(),
                 at: event.at,
-                topics: llm::learner::related::topics(&event.text),
+                topics: if event.command {
+                    Vec::new()
+                } else {
+                    llm::learner::related::topics(&event.text)
+                },
             },
             reader,
         );

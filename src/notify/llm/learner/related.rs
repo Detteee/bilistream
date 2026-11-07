@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::{learning, memory, memory_binding};
-use crate::notify::llm::room::{LogLine, Speaker};
+use crate::notify::llm::room::LogLine;
 use crate::storage::Store;
 
 const MAX_REFERENCES: usize = 512;
@@ -236,8 +236,7 @@ pub(crate) fn select(
         let Some(line) = lines.into_iter().find(|line| {
             line.msg_id == reference.value.message_id
                 && line.at == reference.value.at
-                && matches!(line.speaker, Speaker::Member(_))
-                && !line.notice
+                && line.learnable()
                 && !line.addressed
                 && line.quote.is_none()
                 && line.rich_summary.is_empty()

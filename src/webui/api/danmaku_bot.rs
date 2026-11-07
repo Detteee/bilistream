@@ -42,12 +42,19 @@ fn admission(
 }
 
 async fn context() -> io::Result<(Arc<crate::storage::Store>, crate::config::Config)> {
+    #[cfg(test)]
+    if let Ok(request) = transport::TEST_REQUEST.try_with(Clone::clone) {
+        return Ok((request.store, request.cfg));
+    }
     let store = crate::storage::global()?;
     let cfg = crate::config::load_config()
         .await
         .map_err(|_| io::Error::other("请先完成主账号和直播间设置"))?;
     Ok((store, cfg))
 }
+
+#[cfg(test)]
+mod delivery_tests;
 
 pub(crate) async fn get() -> Response {
     let (store, cfg) = match context().await {
@@ -74,8 +81,13 @@ pub(crate) async fn get() -> Response {
         } else {
             assistant["view"]["enabled"] = policy.live_view.into();
         }
-        let mut transport = transport::status();
-        if let Some(snapshot) = account::snapshot_from(&store, &cfg).ok().flatten() {
+        let snapshot = account::snapshot_from(&store, &cfg)?;
+        let mut transport = transport::status(
+            snapshot.as_ref(),
+            u64::try_from(cfg.bililive.room).unwrap_or(0),
+            &cfg.cluster.node_id,
+        );
+        if let Some(snapshot) = snapshot {
             transport["length"] =
                 serde_json::to_value(crate::danmaku_bot::transport::length(&snapshot))
                     .map_err(io::Error::other)?;

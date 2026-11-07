@@ -144,6 +144,7 @@ pub(crate) struct LogLine {
     /// in conversation. It belongs in the transcript (memory recall reads it),
     /// but it must not count as the bot's previous turn for Continue.
     pub(crate) notice: bool,
+    pub(crate) operational: bool,
     /// The QQ message id, used to merge the `@` event and the ordinary group
     /// event for the same message.
     pub(crate) msg_id: String,
@@ -171,6 +172,7 @@ impl LogLine {
             stop: false,
             sticker,
             notice: false,
+            operational: false,
             msg_id: msg_id.into(),
             quote: None,
         }
@@ -181,6 +183,19 @@ impl LogLine {
             self.observed_name = name;
         }
         self
+    }
+
+    pub(crate) fn with_operation(mut self, operational: bool) -> Self {
+        self.operational = operational;
+        self
+    }
+
+    pub(crate) fn learnable(&self) -> bool {
+        matches!(self.speaker, Speaker::Member(_))
+            && !self.notice
+            && !self.operational
+            && !self.sticker
+            && !self.text.trim().is_empty()
     }
 
     pub(crate) fn speaker_label(&self) -> String {
@@ -225,6 +240,7 @@ impl LogLine {
             stop: false,
             sticker: false,
             notice: false,
+            operational: false,
             msg_id: msg_id.into(),
             quote: None,
         }
@@ -244,6 +260,7 @@ impl LogLine {
             stop: false,
             sticker: false,
             notice: true,
+            operational: false,
             msg_id: msg_id.into(),
             quote: None,
         }
@@ -260,6 +277,7 @@ impl LogLine {
             stop: false,
             sticker: false,
             notice: false,
+            operational: false,
             msg_id: msg_id.into(),
             quote: None,
         }
@@ -284,6 +302,7 @@ impl RoomLog {
                     old.addressed |= line.addressed;
                     old.stop |= line.stop;
                     old.notice |= line.notice;
+                    old.operational |= line.operational;
                     // A positively associated Bili echo may arrive after the
                     // initial unconfirmed sighting with the same platform ID.
                     if line.speaker == Speaker::Bot { old.speaker = Speaker::Bot; }
@@ -772,6 +791,23 @@ mod tests {
 
     fn member(at: u64, who: &str, text: &str, id: &str) -> LogLine {
         LogLine::member(at, Some(who), text, false, false, id)
+    }
+
+    #[test]
+    fn duplicate_delivery_preserves_operational_eligibility_without_hiding_transcript() {
+        let mut log = RoomLog::default();
+        assert!(log.push(member(10, "viewer", "%查询", "command").with_operation(true)));
+        assert!(!log.push(member(10, "viewer", "%查询", "command")));
+        assert!(!log.lines[0].learnable());
+        assert_eq!(log.lines.len(), 1);
+        assert!(log.push(member(11, "viewer", "这场比赛很好看", "chat")));
+        assert!(log.lines[1].learnable());
+        assert_eq!(
+            log.transcript("new", 12, TranscriptBudget::default())
+                .said
+                .len(),
+            2
+        );
     }
 
     fn texts(transcript: &Transcript) -> Vec<String> {

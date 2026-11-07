@@ -337,6 +337,60 @@ pub(crate) fn batches(store: &Store, limit: usize) -> Result<Vec<Batch>, Error> 
         .collect())
 }
 
+pub(crate) fn retained_batches(store: &Store) -> Result<Vec<Batch>, Error> {
+    Ok(
+        records(&knowledge::open(store)?, "batch", MAX_STORED_BATCHES)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Batch(batch) => Some(batch),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn close_workflow(
+    store: &Store,
+    id: &str,
+    current: &Guard,
+    valid: &dyn Fn() -> bool,
+) -> Result<Batch, Error> {
+    knowledge::replication::edit_accounting_with(store, |tx| {
+        if !valid() {
+            return Err(Error::Revoked);
+        }
+        let mut batch = read_batch(tx, id)?;
+        if batch.draft.guard.source != current.source {
+            return Err(Error::Revoked);
+        }
+        if batch.usage_complete && batch.complete() {
+            return Ok(batch);
+        }
+        let reason = if batch
+            .draft
+            .guard
+            .permission_generation
+            .starts_with("comparison1:")
+        {
+            "comparison_context_changed"
+        } else {
+            "legacy_comparison_missing"
+        };
+        for result in &mut batch.results {
+            if matches!(result, StepResult::Pending) {
+                *result = StepResult::Rejected {
+                    reason: reason.into(),
+                };
+            }
+        }
+        batch.finished_at.get_or_insert_with(now);
+        batch.usage_complete = true;
+        batch.revision += 1;
+        write(tx, Record::Batch(batch.clone()))?;
+        Ok(batch)
+    })
+}
+
 pub(crate) fn export_public(store: &Store) -> Result<String, Error> {
     let at = now();
     let mut text = String::new();
@@ -479,6 +533,32 @@ fn workflow_count(batches: &[Batch]) -> Result<usize, Error> {
     Ok(roots.len())
 }
 
+fn workflow_parents(batches: &[Batch]) -> Result<BTreeSet<&str>, Error> {
+    let mut needed = BTreeSet::new();
+    for batch in batches.iter().filter(|batch| batch.unfinished()) {
+        if let Some(parent) = review_parent(&batch.draft, batches)? {
+            needed.insert(parent.draft.id.as_str());
+        }
+    }
+    Ok(needed)
+}
+
+fn completed_overflow<'a>(
+    batches: &'a [Batch],
+    keep: Option<&str>,
+) -> Result<Vec<&'a Batch>, Error> {
+    let parents = workflow_parents(batches)?;
+    Ok(batches
+        .iter()
+        .filter(|batch| {
+            !batch.unfinished()
+                && !parents.contains(batch.draft.id.as_str())
+                && Some(batch.draft.id.as_str()) != keep
+        })
+        .skip(MAX_FINISHED_BATCHES - usize::from(keep.is_some()))
+        .collect())
+}
+
 fn read_generation(conn: &Connection, domain: &Domain) -> Result<u64, Error> {
     match load(conn, &format!("lf_{}", hash_json(domain)))? {
         Some(Record::Fence { generation, .. }) => Ok(generation),
@@ -491,13 +571,32 @@ pub(crate) fn generation(store: &Store, domain: &Domain) -> Result<u64, Error> {
     read_generation(&knowledge::open(store)?, domain)
 }
 
-fn check_guard(conn: &Connection, guard: &Guard) -> Result<(), Error> {
+fn check_source_guard(conn: &Connection, guard: &Guard) -> Result<(), Error> {
     if !valid_domain(&guard.domain)
         || !valid_origin(&guard.source)
         || guard.permission_generation.is_empty()
         || guard.permission_generation.len() > 256
         || read_generation(conn, &guard.domain)? != guard.deletion_generation
     {
+        return Err(Error::Revoked);
+    }
+    Ok(())
+}
+
+fn check_guard(conn: &Connection, guard: &Guard) -> Result<(), Error> {
+    check_source_guard(conn, guard)?;
+    if let Some(comparison) = guard.permission_generation.strip_prefix("comparison1:") {
+        let (policy, documents) = comparison.split_once(':').ok_or(Error::Revoked)?;
+        if [policy, documents]
+            .iter()
+            .any(|value| value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || knowledge::replication::documents_stamp_in(conn)
+                .map_err(|error| Error::Knowledge(knowledge::Error::Sync(error)))?
+                != documents
+        {
+            return Err(Error::Revoked);
+        }
+    } else if guard.permission_generation.starts_with("comparison") {
         return Err(Error::Revoked);
     }
     Ok(())
@@ -1084,6 +1183,56 @@ pub(crate) fn finish_usage(
     })
 }
 
+pub(crate) fn finish_unapplied(
+    store: &Store,
+    mut draft: BatchDraft,
+    valid: &dyn Fn() -> bool,
+) -> Result<Batch, Error> {
+    if draft.usage.model_attempts == 0 || !draft.candidates.is_empty() {
+        return Err(Error::Invalid("unapplied_usage"));
+    }
+    draft.evidence.retain(|source| {
+        matches!(&source.source, Source::Message { origin, .. } if origin == &draft.guard.source)
+    });
+    validate_batch(&draft)?;
+    knowledge::replication::edit_accounting_with(store, |tx| {
+        if !valid() {
+            return Err(Error::Revoked);
+        }
+        check_source_guard(tx, &draft.guard)?;
+        if denied(tx, &draft.id, now())? {
+            return Err(Error::Revoked);
+        }
+        if load(tx, &draft.id)?.is_some() {
+            return Err(Error::Invalid("batch_exists"));
+        }
+        for evidence in &draft.evidence {
+            check_source(tx, evidence, now())?;
+        }
+        let batch = Batch {
+            usage: draft.usage.clone(),
+            usage_complete: true,
+            results: Vec::new(),
+            finished_at: Some(now()),
+            revision: 1,
+            draft,
+        };
+        write(tx, Record::Batch(batch.clone()))?;
+        let held = records(tx, "batch", MAX_STORED_BATCHES + 1)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Batch(batch) => Some(batch),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for finished in completed_overflow(&held, Some(&batch.draft.id))? {
+            remove(tx, &finished.draft.id)?;
+        }
+        enforce_caps(tx)?;
+        Ok(batch)
+    })
+}
+
 pub(crate) fn record_usage(
     store: &Store,
     id: &str,
@@ -1234,6 +1383,11 @@ pub(crate) fn commit(store: &Store, id: &str, current: &Guard) -> Result<Batch, 
     commit_guarded(store, id, current, &|| true)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AFTER_STEP_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn commit_guarded(
     store: &Store,
     id: &str,
@@ -1290,6 +1444,10 @@ pub(crate) fn commit_guarded(
             enforce_caps(tx)?;
             Ok(())
         })?;
+        #[cfg(test)]
+        if let Some(callback) = AFTER_STEP_TEST.with_borrow_mut(Option::take) {
+            callback();
+        }
     }
     batch(store, id)
 }
@@ -1659,6 +1817,59 @@ pub(crate) fn filter_current_sources(
     Ok(())
 }
 
+pub(crate) fn source_leaves(store: &Store, sources: &[Evidence]) -> Result<Vec<Evidence>, Error> {
+    let conn = knowledge::open(store)?;
+    let pending = super::super::memory::cleanup::pending(store)
+        .map_err(|error| Error::Knowledge(knowledge::Error::Sync(error)))?;
+    let mut heads = ReadHeads::new(store, &conn);
+    for source in sources {
+        check_source(&conn, source, now())?;
+        if source_pending(&conn, source, &pending, &mut BTreeSet::new(), &mut heads) {
+            return Err(Error::Revoked);
+        }
+    }
+    let mut held = sources.to_vec();
+    let mut visited = BTreeSet::new();
+    let mut leaves = Vec::new();
+    while let Some(source) = held.pop() {
+        if !visited.insert(source.source_id()) {
+            continue;
+        }
+        if visited.len() > 64 {
+            return Err(Error::Capacity("source_graph"));
+        }
+        let dependencies = match &source.source {
+            Source::Projection { sources, .. } => sources.clone(),
+            Source::Knowledge { entry_id, .. } => {
+                read_supported_entry(&conn, entry_id)?
+                    .ok_or(Error::Revoked)?
+                    .value
+                    .evidence_ids
+            }
+            _ => {
+                leaves.push(source);
+                if leaves.len() > MAX_REFERENCES {
+                    return Err(Error::Capacity("source_leaves"));
+                }
+                continue;
+            }
+        };
+        for id in dependencies {
+            if !visited.contains(&id) {
+                let Some(Record::Evidence(dependency)) = load(&conn, &id)? else {
+                    return Err(Error::Invalid("evidence_dependency"));
+                };
+                held.push(dependency);
+            }
+        }
+    }
+    if !heads.unchanged() {
+        return Err(Error::Revoked);
+    }
+    leaves.sort_by_key(Evidence::source_id);
+    Ok(leaves)
+}
+
 pub(crate) fn context_stamp(store: &Store, audience: &Audience) -> Result<String, Error> {
     if !valid_audience(audience) {
         return Err(Error::Invalid("audience"));
@@ -1781,6 +1992,50 @@ pub(crate) fn recall(
             entries.push(entry);
         }
         if entries.len() >= limit.min(8) {
+            break;
+        }
+    }
+    if !heads.unchanged() {
+        return Err(Error::Revoked);
+    }
+    Ok(entries)
+}
+
+pub(crate) fn comparison_candidates(
+    store: &Store,
+    query: &str,
+    audiences: &[Audience],
+    at: u64,
+) -> Result<Vec<Entry>, Error> {
+    if query.trim().is_empty() || audiences.is_empty() || audiences.len() > 8 {
+        return Ok(Vec::new());
+    }
+    let conn = knowledge::open(store)?;
+    let pending = super::super::memory::cleanup::pending(store)
+        .map_err(|error| Error::Knowledge(knowledge::Error::Sync(error)))?;
+    let mut heads = ReadHeads::new(store, &conn);
+    let allowed = audiences.iter().map(json).collect::<Result<Vec<_>, _>>()?;
+    let mut statement = conn.prepare(
+        "SELECT body FROM learning_records WHERE kind='entry'
+         AND audience IN (SELECT value FROM json_each(?1))
+         AND json_extract(body,'$.value.data.value.status')='candidate'
+         AND (json_extract(body,'$.value.data.value.valid_from') IS NULL OR json_extract(body,'$.value.data.value.valid_from')<=?2)
+         AND (json_extract(body,'$.value.data.value.expires_at') IS NULL OR json_extract(body,'$.value.data.value.expires_at')>?2)
+         ORDER BY updated_at DESC,id DESC LIMIT 32",
+    )?;
+    let rows = statement.query_map(params![json(&allowed)?, at], |row| row.get::<_, String>(0))?;
+    let query = query.to_lowercase();
+    let mut entries = Vec::new();
+    for row in rows {
+        let Record::Entry(entry) = decode(&row?)? else {
+            return Err(Error::Invalid("entry_index"));
+        };
+        if query.contains(&entry.value.topic.to_lowercase())
+            && entry_sources_current(&conn, &entry, &pending, at, &mut heads)
+        {
+            entries.push(entry);
+        }
+        if entries.len() == 2 {
             break;
         }
     }
@@ -2371,22 +2626,15 @@ fn needs_compaction(conn: &Connection, at: u64) -> Result<bool, Error> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut needed_parents = BTreeSet::new();
+    let needed_parents = workflow_parents(&held)?;
     let mut pending_sources = BTreeSet::new();
     for batch in held.iter().filter(|batch| batch.unfinished()) {
-        if let Some(parent) = review_parent(&batch.draft, &held)? {
-            needed_parents.insert(parent.draft.id.clone());
-        }
         pending_sources.extend(batch.draft.evidence.iter().map(Evidence::source_id));
     }
     if held.iter().any(|batch| {
         at.saturating_sub(batch.draft.captured_at) >= BATCH_LIFETIME
-            && (batch.unfinished() || !needed_parents.contains(&batch.draft.id))
-    }) || held
-        .iter()
-        .filter(|batch| !batch.unfinished() && !needed_parents.contains(&batch.draft.id))
-        .count()
-        > MAX_FINISHED_BATCHES
+            && (batch.unfinished() || !needed_parents.contains(batch.draft.id.as_str()))
+    }) || !completed_overflow(&held, None)?.is_empty()
     {
         return Ok(true);
     }
@@ -2426,12 +2674,7 @@ fn compact(tx: &Transaction<'_>, at: u64) -> Result<(), Error> {
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut needed_parents = BTreeSet::new();
-    for batch in held.iter().filter(|batch| batch.unfinished()) {
-        if let Some(parent) = review_parent(&batch.draft, &held)? {
-            needed_parents.insert(parent.draft.id.clone());
-        }
-    }
+    let needed_parents = workflow_parents(&held)?;
     for record in records(tx, "batch", MAX_CHANGES + MAX_BATCHES + 1)? {
         let Record::Batch(mut batch) = record else {
             continue;
@@ -2441,7 +2684,7 @@ fn compact(tx: &Transaction<'_>, at: u64) -> Result<(), Error> {
                 finish_pending(&mut batch, at, "batch_expired");
                 batch.usage_complete = true;
                 write(tx, Record::Batch(batch))?;
-            } else if !needed_parents.contains(&batch.draft.id) {
+            } else if !needed_parents.contains(batch.draft.id.as_str()) {
                 remove(tx, &batch.draft.id)?;
             }
         }
@@ -2465,19 +2708,16 @@ fn compact(tx: &Transaction<'_>, at: u64) -> Result<(), Error> {
          )",
         params![MAX_CHANGES as i64, MAX_CHANGE_BYTES as i64],
     )?;
-    let mut retained = 0;
-    for record in records(tx, "batch", MAX_CHANGES + MAX_BATCHES + 1)? {
-        let Record::Batch(batch) = record else {
-            continue;
-        };
-        if batch.unfinished() || needed_parents.contains(&batch.draft.id) {
-            continue;
-        }
-        retained += 1;
-        if retained > MAX_FINISHED_BATCHES {
-            deny(tx, &batch.draft.id, at)?;
-            remove(tx, &batch.draft.id)?;
-        }
+    let held = records(tx, "batch", MAX_CHANGES + MAX_BATCHES + 1)?
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Batch(batch) => Some(batch),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for batch in completed_overflow(&held, None)? {
+        deny(tx, &batch.draft.id, at)?;
+        remove(tx, &batch.draft.id)?;
     }
     let pending_sources = records(tx, "batch", MAX_STORED_BATCHES)?
         .into_iter()

@@ -7,13 +7,14 @@ use super::{
 };
 use crate::config::Config;
 use crate::plugins::bilibili::{self, DanmakuError};
+use bilibili::delivery::{DeliveryBasis, DeliveryCause, DeliveryDiagnostic};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
     },
     time::Duration,
 };
@@ -21,6 +22,12 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore},
     time::Instant,
 };
+
+mod receipt;
+use receipt::SendReceipt;
+
+#[cfg(test)]
+mod delivery_tests;
 
 pub(crate) type Guard = Arc<dyn Fn() -> bool + Send + Sync>;
 const CADENCE: Duration = Duration::from_secs(2);
@@ -73,6 +80,10 @@ static CAPABILITY: Mutex<Option<Capability>> = Mutex::new(None);
 static CAPABILITY_FETCH: Semaphore = Semaphore::const_new(1);
 
 pub(crate) fn length(snapshot: &AccountSnapshot) -> LengthCapability {
+    #[cfg(test)]
+    if let Ok(length) = TEST_LENGTH.try_with(|length| *length) {
+        return length;
+    }
     CAPABILITY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -189,7 +200,7 @@ fn pace(uid: u64) -> Pace {
     pace
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeliveryState {
     ApiAccepted,
@@ -198,6 +209,19 @@ pub(crate) enum DeliveryState {
     Unconfirmed,
     Retired,
     Busy,
+}
+
+impl DeliveryState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ApiAccepted => "api_accepted",
+            Self::RoomObserved => "room_observed",
+            Self::Rejected => "rejected",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Retired => "retired",
+            Self::Busy => "busy",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -209,6 +233,10 @@ pub(crate) struct Fragment {
 pub(crate) struct SendReport {
     pub accepted: Vec<Fragment>,
     pub failure: Option<DeliveryState>,
+    pub diagnostic: Option<DeliveryDiagnostic>,
+    pub http_attempts: u8,
+    pub observed: u8,
+    pub cancelled: bool,
 }
 #[derive(Clone, Serialize)]
 struct LastSend {
@@ -217,57 +245,122 @@ struct LastSend {
     state: DeliveryState,
     accepted: usize,
     accepted_units: usize,
+    http_attempts: u8,
+    observed: u8,
+    diagnostic: Option<DeliveryDiagnostic>,
+    cancelled: bool,
+    room_id: u64,
     #[serde(skip)]
-    room: u64,
+    binding: Key,
     #[serde(skip)]
-    uid: u64,
+    sequence: u64,
     #[serde(skip)]
     ids: Vec<String>,
 }
-static LAST_SEND: Mutex<Option<LastSend>> = Mutex::new(None);
+type SendStatus = Arc<Mutex<Option<LastSend>>>;
+static LAST_SEND: LazyLock<SendStatus> = LazyLock::new(|| Arc::new(Mutex::new(None)));
 
-pub(crate) fn status() -> Value {
-    let mut last = LAST_SEND.lock().unwrap_or_else(|e| e.into_inner()).clone();
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_STATUS: SendStatus;
+    static TEST_LENGTH: LengthCapability;
+    static TEST_ADMISSION: Arc<Semaphore>;
+}
+
+fn last_send() -> SendStatus {
+    #[cfg(test)]
+    if let Ok(status) = TEST_STATUS.try_with(Arc::clone) {
+        return status;
+    }
+    Arc::clone(&LAST_SEND)
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_status<F: std::future::Future>(future: F) -> F::Output {
+    TEST_ADMISSION
+        .scope(
+            Arc::new(Semaphore::new(8)),
+            TEST_STATUS.scope(Arc::default(), future),
+        )
+        .await
+}
+
+pub(crate) fn status(snapshot: Option<&AccountSnapshot>, room: u64, node: &str) -> Value {
+    let mut last = last_send()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Some(value) = last.as_mut() {
         if value.state == DeliveryState::ApiAccepted
             && crate::storage::now().saturating_sub(value.at) > 90
         {
             value.state = DeliveryState::Unconfirmed;
+            value.diagnostic = Some(DeliveryDiagnostic::new(
+                DeliveryCause::EchoUnconfirmed,
+                DeliveryBasis::EchoObservation,
+            ));
         }
     }
-    serde_json::json!({"last_send":last,"cadence_seconds":2,"max_fragments":text::MAX_FRAGMENTS})
+    let binding = last.as_ref().map(|last| {
+        if last.room_id != room {
+            "previous_room"
+        } else if let Some(snapshot) = snapshot {
+            if last.binding == Key::of(snapshot) {
+                "current"
+            } else {
+                "previous_account"
+            }
+        } else {
+            "unavailable"
+        }
+    });
+    let mut value = serde_json::json!({"node_id":node,"last_send":last,"cadence_seconds":2,"max_fragments":text::MAX_FRAGMENTS});
+    if let Some(binding) = binding {
+        value["last_send"]["current_binding"] = binding.into();
+    }
+    value
 }
 
 pub(crate) fn note_observed(room: u64, uid: u64, id: &str) {
-    let mut last = LAST_SEND.lock().unwrap_or_else(|e| e.into_inner());
+    let status = last_send();
+    let mut last = status.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(last) = last.as_mut() {
-        if last.room == room
-            && last.uid == uid
+        if last.binding.room == room
+            && last.binding.uid == uid
             && last.ids.iter().any(|key| key == id)
-            && last.ids.len() == last.accepted
-            && last
+        {
+            last.observed = last
                 .ids
                 .iter()
-                .all(|key| events::was_observed(room, uid, key))
-            && last.state == DeliveryState::ApiAccepted
-        {
-            last.state = DeliveryState::RoomObserved;
+                .filter(|key| events::was_observed(room, uid, key))
+                .count() as u8;
+            if usize::from(last.observed) == last.accepted
+                && last.state == DeliveryState::ApiAccepted
+            {
+                last.state = DeliveryState::RoomObserved;
+            }
         }
     }
 }
 
-fn note(snapshot: &AccountSnapshot, origin: Origin, report: &SendReport) {
-    *LAST_SEND.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastSend {
+fn note(status: &SendStatus, key: &Key, origin: Origin, sequence: u64, report: &mut SendReport) {
+    let mut last = status.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ids = report
+        .accepted
+        .iter()
+        .filter_map(|fragment| fragment.message_id.clone())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    report.observed = ids
+        .iter()
+        .filter(|id| events::was_observed(key.room, key.uid, id))
+        .count() as u8;
+    let value = LastSend {
         at: crate::storage::now(),
         origin,
-        state: report.failure.clone().unwrap_or_else(|| {
-            if !report.accepted.is_empty()
-                && report.accepted.iter().all(|fragment| {
-                    fragment
-                        .message_id
-                        .as_deref()
-                        .is_some_and(|id| events::was_observed(snapshot.room_id, snapshot.uid, id))
-                })
+        state: report.failure.unwrap_or_else(|| {
+            if !report.accepted.is_empty() && usize::from(report.observed) == report.accepted.len()
             {
                 DeliveryState::RoomObserved
             } else {
@@ -280,26 +373,35 @@ fn note(snapshot: &AccountSnapshot, origin: Origin, report: &SendReport) {
             .iter()
             .map(|fragment| text::units(&fragment.text))
             .sum(),
-        room: snapshot.room_id,
-        uid: snapshot.uid,
-        ids: report
-            .accepted
-            .iter()
-            .filter_map(|fragment| fragment.message_id.clone())
-            .collect(),
-    });
-}
-
-#[derive(Debug)]
-struct Retired;
-impl std::fmt::Display for Retired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("弹幕发送已取消：账号、节点或时限已变化")
+        http_attempts: report.http_attempts,
+        observed: report.observed,
+        diagnostic: report.diagnostic,
+        cancelled: report.cancelled,
+        room_id: key.room,
+        binding: key.clone(),
+        sequence,
+        ids,
+    };
+    if last
+        .as_ref()
+        .is_none_or(|previous| previous.sequence < sequence)
+    {
+        *last = Some(value);
     }
 }
-impl std::error::Error for Retired {}
+
 fn retired() -> DanmakuError {
-    Box::new(Retired)
+    Box::new(DeliveryDiagnostic::new(
+        DeliveryCause::ContextChanged,
+        DeliveryBasis::LocalGuard,
+    ))
+}
+
+fn expired() -> DanmakuError {
+    Box::new(DeliveryDiagnostic::new(
+        DeliveryCause::DeadlineExpired,
+        DeliveryBasis::LocalGuard,
+    ))
 }
 
 async fn paced_attempt<F, Fut>(
@@ -314,41 +416,60 @@ where
 {
     let mut next = tokio::time::timeout_at(deadline, pace.lock())
         .await
-        .map_err(|_| retired())?;
+        .map_err(|_| expired())?;
     if *next > Instant::now() {
         tokio::time::timeout_at(deadline, tokio::time::sleep_until(*next))
             .await
-            .map_err(|_| retired())?;
+            .map_err(|_| expired())?;
     }
-    if !guard() || Instant::now() >= deadline {
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    if !guard() {
         return Err(retired());
     }
     *next = Instant::now() + CADENCE;
     drop(next);
     tokio::time::timeout_at(deadline, operation())
         .await
-        .map_err(|_| -> DanmakuError { "弹幕发送结果未确认：请求超时".into() })?
+        .map_err(|_| -> DanmakuError {
+            Box::new(DeliveryDiagnostic::new(
+                DeliveryCause::Timeout,
+                DeliveryBasis::Transport,
+            ))
+        })?
 }
 
 async fn attempt(
     snapshot: &AccountSnapshot,
-    text: &str,
+    fragment: &WireFragment,
     deadline: Instant,
-    guard: &Guard,
     pace: &Pace,
-    native: bool,
     attempted: &AtomicBool,
+    receipt: &SendReceipt,
 ) -> Result<Value, DanmakuError> {
+    let WireFragment {
+        text,
+        native,
+        guard,
+    } = fragment;
     paced_attempt(pace, deadline, guard, || async {
         if !attempt_account_current(snapshot).await || !guard() {
             return Err(retired());
         }
         let room = i32::try_from(snapshot.room_id).map_err(|_| retired())?;
-        attempted.store(true, Ordering::Release);
+        let client = bilibili::danmaku_http_client()
+            .map_err(|error| DeliveryDiagnostic::transport(&error))?;
+        if *native && (text.is_empty() || text.len() > 256 || text.chars().any(char::is_control)) {
+            return Err(Box::new(DeliveryDiagnostic::new(
+                DeliveryCause::LocalPayload,
+                DeliveryBasis::LocalValidation,
+            )) as DanmakuError);
+        }
+        receipt.dispatch(attempted);
         #[cfg(test)]
         if let Ok(request) = TEST_REQUEST.try_with(Clone::clone) {
-            let client = bilibili::danmaku_http_client()?;
-            return if native {
+            return if *native {
                 bilibili::send_emoticon_at(&client, &request.url, &snapshot.credentials, room, text)
                     .await
             } else {
@@ -356,10 +477,24 @@ async fn attempt(
                     .await
             };
         }
-        if native {
-            bilibili::send_emoticon_once(&snapshot.credentials, room, text).await
+        if *native {
+            bilibili::send_emoticon_at(
+                &client,
+                "https://api.live.bilibili.com/msg/send",
+                &snapshot.credentials,
+                room,
+                text,
+            )
+            .await
         } else {
-            bilibili::send_danmaku_once(&snapshot.credentials, room, text).await
+            bilibili::send_danmaku_at(
+                &client,
+                "https://api.live.bilibili.com/msg/send",
+                &snapshot.credentials,
+                room,
+                text,
+            )
+            .await
         }
     })
     .await
@@ -468,11 +603,10 @@ async fn send(
     origin: Origin,
     options: AiOptions,
 ) -> (SendReport, Option<Value>, Option<DanmakuError>) {
-    let mut report = SendReport::default();
     if text.len() > 16 * 1024 {
-        report.failure = Some(DeliveryState::Rejected);
-        note(&snapshot, origin, &report);
-        return (report, None, Some("弹幕内容过长".into()));
+        let receipt = SendReceipt::new(&snapshot, origin);
+        let error = receipt.reject_local(DeliveryCause::LocalPayload);
+        return (receipt.finish(), None, Some(error));
     }
     let fragments = fragments(&snapshot, text, &options, &guard);
     send_prepared(
@@ -496,37 +630,40 @@ async fn send_prepared(
     accepted: Option<AcceptedCallback>,
     attempted: &AtomicBool,
 ) -> (SendReport, Option<Value>, Option<DanmakuError>) {
-    let mut report = SendReport::default();
-    let Ok(_admission) = ADMISSION.try_acquire() else {
-        report.failure = Some(DeliveryState::Busy);
-        note(&snapshot, origin, &report);
-        return (report, None, Some("弹幕发送忙，请稍后再试".into()));
+    let receipt = SendReceipt::new(&snapshot, origin);
+    #[cfg(test)]
+    let scoped_admission = TEST_ADMISSION.try_with(Arc::clone).ok();
+    #[cfg(test)]
+    let admission = scoped_admission.as_deref().unwrap_or(&ADMISSION);
+    #[cfg(not(test))]
+    let admission = &ADMISSION;
+    let Ok(_admission) = admission.try_acquire() else {
+        let error = receipt.reject_local(DeliveryCause::Busy);
+        return (receipt.finish(), None, Some(error));
     };
     if fragments.is_empty() {
-        report.failure = Some(DeliveryState::Rejected);
-        note(&snapshot, origin, &report);
-        return (report, None, Some("弹幕没有可发送的文字".into()));
+        let error = receipt.reject_local(DeliveryCause::LocalPayload);
+        return (receipt.finish(), None, Some(error));
     }
     let pace = pace(snapshot.uid);
     let mut last = None;
     for fragment in fragments {
         if !(fragment.guard)() || Instant::now() >= deadline {
-            report.failure = Some(DeliveryState::Retired);
-            note(&snapshot, origin, &report);
-            return (report, last, Some(retired()));
+            let cause = if Instant::now() >= deadline {
+                DeliveryCause::DeadlineExpired
+            } else {
+                DeliveryCause::ContextChanged
+            };
+            let error = receipt.reject_local(cause);
+            return (receipt.finish(), last, Some(error));
         }
-        let key = events::begin(snapshot.room_id, snapshot.uid, &fragment.text);
+        receipt.begin(&fragment.text);
         let result = bilibili::send_with_one_retry(
-            || {
-                attempt(
-                    &snapshot,
-                    &fragment.text,
-                    deadline,
-                    &fragment.guard,
-                    &pace,
-                    fragment.native,
-                    attempted,
-                )
+            || async {
+                let result =
+                    attempt(&snapshot, &fragment, deadline, &pace, attempted, &receipt).await;
+                receipt.settle(&result);
+                result
             },
             bilibili::DANMAKU_RATE_LIMIT_BACKOFF,
         )
@@ -541,45 +678,34 @@ async fn send_prepared(
                         callback(id);
                     }
                 }
-                events::finish(
-                    key,
-                    id.as_ref().map(|id| Accepted {
-                        room_id: snapshot.room_id,
-                        uid: snapshot.uid,
-                        generation: snapshot.generation,
-                        credential_revision: snapshot.credential_revision,
-                        message_id: id.clone(),
-                        text: fragment.text.clone(),
-                        at: crate::storage::now(),
-                        origin,
-                    }),
-                );
-                report.accepted.push(Fragment {
-                    text: fragment.text,
-                    message_id: id,
+                receipt.accepted(Fragment {
+                    text: fragment.text.clone(),
+                    message_id: id.clone(),
                 });
+                receipt.finish_fragment(id.as_ref().map(|id| Accepted {
+                    room_id: snapshot.room_id,
+                    uid: snapshot.uid,
+                    generation: snapshot.generation,
+                    credential_revision: snapshot.credential_revision,
+                    message_id: id.clone(),
+                    text: fragment.text.clone(),
+                    at: crate::storage::now(),
+                    origin,
+                }));
                 last = Some(value);
             }
             Err(error) => {
-                events::finish(key, None);
+                receipt.finish_fragment(None);
                 let code = bilibili::danmaku_rejection_code(error.as_ref());
-                report.failure = Some(if code.is_some() {
-                    DeliveryState::Rejected
-                } else if error.downcast_ref::<Retired>().is_some() || !guard() {
-                    DeliveryState::Retired
-                } else {
-                    DeliveryState::Unconfirmed
-                });
+                let report = receipt.finish();
                 if code == Some(-101) {
                     let _ = account::mark_invalid(&snapshot).await;
                 }
-                note(&snapshot, origin, &report);
                 return (report, last, Some(error));
             }
         }
     }
-    note(&snapshot, origin, &report);
-    (report, last, None)
+    (receipt.finish(), last, None)
 }
 
 pub(crate) async fn send_ai(
@@ -590,10 +716,9 @@ pub(crate) async fn send_ai(
     options: AiOptions,
 ) -> SendReport {
     if !snapshot.dedicated {
-        return SendReport {
-            accepted: Vec::new(),
-            failure: Some(DeliveryState::Retired),
-        };
+        let receipt = SendReceipt::new(&snapshot, Origin::Ai);
+        let _ = receipt.reject_local(DeliveryCause::ContextChanged);
+        return receipt.finish();
     }
     send(snapshot, text, deadline, guard, Origin::Ai, options)
         .await
@@ -601,25 +726,145 @@ pub(crate) async fn send_ai(
 }
 
 pub(crate) async fn send_mechanical(cfg: &Config, text: &str) -> Result<Value, DanmakuError> {
-    let snapshot = account::snapshot(cfg)?.ok_or("弹幕账号尚未就绪")?;
-    let captured = cfg.clone();
-    let guard: Guard = Arc::new(move || {
-        crate::config::config_is_current(&captured)
-            && crate::cluster::local_monitoring_allowed(&captured)
-    });
-    let (_, value, error) = send(
-        snapshot,
-        text,
-        Instant::now() + SEND_DEADLINE,
-        guard,
-        Origin::Mechanical,
-        AiOptions::default(),
-    )
-    .await;
+    send_mechanical_guarded(cfg, text, Arc::new(|| true)).await
+}
+
+fn mechanical_config() -> Result<Config, DanmakuError> {
+    #[cfg(test)]
+    if let Ok(request) = TEST_REQUEST.try_with(Clone::clone) {
+        let mut cfg: Config = serde_json::from_value(
+            request
+                .store
+                .read("config.json")?
+                .ok_or("弹幕配置不可用")?
+                .value,
+        )?;
+        cfg.bililive.credentials = request.cfg.bililive.credentials;
+        return Ok(cfg);
+    }
+    crate::config::load_config_snapshot().map_err(|error| error.to_string().into())
+}
+
+fn mechanical_identity_matches(captured: &Config, current: &Config) -> bool {
+    captured.bililive.room == current.bililive.room
+        && captured.bililive.credentials.dede_user_id == current.bililive.credentials.dede_user_id
+        && captured.cluster.node_id == current.cluster.node_id
+        && captured.cluster.enabled == current.cluster.enabled
+}
+
+pub(crate) async fn send_mechanical_guarded(
+    cfg: &Config,
+    text: &str,
+    current: Guard,
+) -> Result<Value, DanmakuError> {
+    let (_, value, error) = mechanical_send(cfg, MechanicalMessage::Text(text), current).await?;
     if let Some(error) = error {
         return Err(error);
     }
     value.ok_or_else(|| "弹幕没有可发送的文字".into())
+}
+
+pub(crate) async fn send_mechanical_report(
+    cfg: &Config,
+    text: &str,
+) -> Result<SendReport, DanmakuError> {
+    mechanical_send(cfg, MechanicalMessage::Text(text), Arc::new(|| true))
+        .await
+        .map(|(report, _, _)| report)
+}
+
+pub(crate) async fn send_public_status_guarded(
+    cfg: &Config,
+    current: Guard,
+) -> Result<Value, DanmakuError> {
+    let (_, value, error) = mechanical_send(cfg, MechanicalMessage::PublicStatus, current).await?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    value.ok_or_else(|| "状态页地址无法在弹幕长度内完整发送".into())
+}
+
+enum MechanicalMessage<'text> {
+    Text(&'text str),
+    PublicStatus,
+}
+
+async fn mechanical_send(
+    cfg: &Config,
+    message: MechanicalMessage<'_>,
+    current: Guard,
+) -> Result<(SendReport, Option<Value>, Option<DanmakuError>), DanmakuError> {
+    let captured = mechanical_config()?;
+    let public_status = matches!(message, MechanicalMessage::PublicStatus);
+    if !current()
+        || !mechanical_identity_matches(cfg, &captured)
+        || public_status
+            && cfg.cluster.public_status.danmaku_advert()
+                != captured.cluster.public_status.danmaku_advert()
+    {
+        let error = retired();
+        tracing::warn!("通知与指令弹幕未发送：{error}");
+        return Err(error);
+    }
+    #[cfg(test)]
+    let store = TEST_REQUEST
+        .try_with(|request| Arc::clone(&request.store))
+        .or_else(|_| crate::storage::global())?;
+    #[cfg(not(test))]
+    let store = crate::storage::global()?;
+    let snapshot = account::snapshot_from(&store, &captured)?.ok_or("弹幕账号尚未就绪")?;
+    let selected = snapshot.clone();
+    let advert = public_status
+        .then(|| text::status_advert(&captured.cluster.public_status, length(&snapshot).units))
+        .flatten();
+    let captured_advert = advert.clone();
+    let epoch = crate::cluster::execution_epoch();
+    let guard: Guard = Arc::new(move || {
+        current()
+            && crate::cluster::execution_epoch() == epoch
+            && mechanical_config().is_ok_and(|cfg| {
+                mechanical_identity_matches(&captured, &cfg)
+                    && selected.is_current_in(&store, &cfg)
+                    && crate::cluster::local_monitoring_allowed(&cfg)
+                    && (!public_status
+                        || text::status_advert(&cfg.cluster.public_status, length(&selected).units)
+                            == captured_advert)
+            })
+    });
+    let deadline = Instant::now() + SEND_DEADLINE;
+    Ok(match message {
+        MechanicalMessage::Text(text) => {
+            send(
+                snapshot,
+                text,
+                deadline,
+                guard,
+                Origin::Mechanical,
+                AiOptions::default(),
+            )
+            .await
+        }
+        MechanicalMessage::PublicStatus => {
+            let fragments = advert
+                .into_iter()
+                .map(|text| WireFragment {
+                    text,
+                    native: false,
+                    guard: Arc::clone(&guard),
+                })
+                .collect();
+            send_prepared(
+                snapshot,
+                fragments,
+                deadline,
+                guard,
+                Origin::Mechanical,
+                None,
+                &AtomicBool::new(false),
+            )
+            .await
+        }
+    })
 }
 
 fn watch_fragment(
@@ -898,7 +1143,7 @@ mod tests {
         }).collect()).await
     }
 
-    async fn mock_sender_bodies(
+    pub(super) async fn mock_sender_bodies(
         bodies: Vec<String>,
     ) -> (
         String,
@@ -937,7 +1182,7 @@ mod tests {
         (url, seen, task)
     }
 
-    fn watch_fixture() -> (
+    pub(super) fn watch_fixture() -> (
         crate::notify::test_support::TestStore,
         Config,
         AccountSnapshot,
@@ -1155,7 +1400,12 @@ mod tests {
                     live.store(false, Ordering::Release);
                     Err(Box::new(bilibili::DanmakuRejected {
                         code: 10030,
-                        message: String::new(),
+                        diagnostic: bilibili::delivery::DeliveryDiagnostic {
+                            cause: bilibili::delivery::DeliveryCause::RateLimited,
+                            basis: bilibili::delivery::DeliveryBasis::ApiCode,
+                            api_code: Some(10030),
+                            http_status: Some(200),
+                        },
                     }) as DanmakuError)
                 })
             },

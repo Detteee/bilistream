@@ -12,13 +12,14 @@ use super::knowledge;
 pub(crate) use storage::record_usage;
 pub(crate) use storage::{
     apply_deletion, clear_head, compact_guarded, context_stamp, domain_entries, evidence,
-    filter_current_sources, memory_entries, revert_fields_guarded, validate_clear_heads,
-    validate_deletion, RevertField,
+    filter_current_sources, memory_entries, revert_fields_guarded, source_leaves,
+    validate_clear_heads, validate_deletion, RevertField,
 };
 pub(crate) use storage::{
-    batch, batches, behavior_index, changes, commit_guarded, entry, export_public, finish_usage,
-    freeze_guarded, generation, kind_entries, mark_reviewed_guarded, pending, recall,
-    reserve_attempt_guarded, revert_guarded, revert_preview, rules, update_guarded, AttemptKind,
+    batch, batches, behavior_index, changes, close_workflow, commit_guarded, comparison_candidates,
+    entry, export_public, finish_unapplied, finish_usage, retained_batches, freeze_guarded,
+    generation, kind_entries, mark_reviewed_guarded, pending, recall, reserve_attempt_guarded,
+    revert_guarded, revert_preview, rules, update_guarded, AttemptKind,
 };
 #[cfg(test)]
 pub(crate) use storage::{

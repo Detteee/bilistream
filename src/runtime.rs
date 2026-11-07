@@ -2263,21 +2263,48 @@ async fn announce_stream_end(
         enable_danmaku_commands(true);
     }
     let send_result = if node_active && end_announce {
+        let execution_epoch = crate::cluster::execution_epoch();
+        let account = crate::config::load_config_snapshot()
+            .ok()
+            .and_then(|current| {
+                crate::danmaku_bot::account::snapshot(&current)
+                    .ok()
+                    .flatten()
+            });
         if gate {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let text = end_danmaku_text(channel_name, cfg.bililive.enable_danmaku_command);
-        send_danmaku(cfg, &text).await.map(|_| ())
+        crate::danmaku_bot::transport::send_mechanical_guarded(
+            cfg,
+            &text,
+            std::sync::Arc::new(move || {
+                crate::cluster::execution_epoch() == execution_epoch
+                    && end_recheck_cancel(current_end_signals(session_generation, true)).is_none()
+                    && crate::config::load_config_snapshot().is_ok_and(|current| {
+                        account
+                            .as_ref()
+                            .is_some_and(|account| account.is_current(&current))
+                    })
+            }),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| -> Box<dyn std::error::Error> { error })
     } else {
         tracing::debug!("{session_log} 本节点非活动或本场已发送结束弹幕，不再发送");
         Ok(())
     };
     if let Err(e) = send_result {
-        if bili_live {
-            tracing::error!("下播弹幕发送失败：{}", safe_diagnostic(&e.to_string()));
-        } else {
-            // Best effort: the room is already offline.
-            tracing::info!("{session_log} B站房间已停播，结束弹幕未发送：{}", e);
+        if crate::plugins::bilibili::danmaku_diagnostic(e.as_ref()).is_none() {
+            if bili_live {
+                tracing::error!("下播弹幕发送失败：{}", safe_diagnostic(&e.to_string()));
+            } else {
+                tracing::info!(
+                    "{session_log} B站房间已停播，结束弹幕未发送：{}",
+                    safe_diagnostic(&e.to_string())
+                );
+            }
         }
     }
 
@@ -4248,4 +4275,4 @@ async fn handle_collisions(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

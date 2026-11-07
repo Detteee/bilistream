@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, biliManagementView, liveViewLine, policyAccountError, biliMemoryRows, biliMemoryPage } from '../src/js/notify-bili-state.js';
+import { createBiliDraft, accountLine, lengthLine, sourceRows, assistantLine, deliveryLine, deliveryDetails, deliveryScope, biliManagementView, liveViewLine, policyAccountError, biliMemoryRows, biliMemoryPage } from '../src/js/notify-bili-state.js';
 import { createBiliState } from '../mock/bili-fixtures.mjs';
 
 const policy = () => ({ enabled:false, live_view:false, talk:50, task_limit:null, judge_limit:60, episodic:true, members:true, knowledge_docs:{} });
@@ -111,6 +111,33 @@ test('restricted QQ sources stay disabled and readiness does not infer visibilit
   assert.match(assistantLine({wait_until:123},{enabled:true}),/恢复/);
 });
 
+test('delivery explains only typed evidence and preserves known refusal after cancellation', () => {
+  const cases = { rate_limited:'限制发送频率', too_long:'弹幕长度', account_not_logged_in:'未登录', csrf_rejected:'发送校验失败',
+    invalid_request:'拒绝了发送请求', content_filtered:'提示内容被过滤', duplicate:'提示重复弹幕', other_refusal:'具体原因未识别',
+    http_error:'未确认', transport_error:'未确认', timeout:'未确认', invalid_response:'未确认', local_payload:'未发送',
+    busy:'未发送', context_changed:'条件已变化', deadline_expired:'时限已过', cancelled_in_flight:'在途请求结果未确认', echo_unconfirmed:'回显未确认' };
+  for (const [cause, text] of Object.entries(cases)) {
+    assert.ok(deliveryLine({ state:'rejected', diagnostic:{ cause } }).includes(text), cause);
+  }
+  const partial = { state:'rejected', accepted:1, observed:1, http_attempts:2, cancelled:true,
+    diagnostic:{ cause:'rate_limited', basis:'api_code', api_code:10031 } };
+  assert.match(deliveryLine(partial), /已接受 1 条.*限制发送频率.*后续发送已取消/);
+  assert.doesNotMatch(deliveryLine(partial), /结果未确认|重试后|过滤/);
+  assert.match(deliveryDetails(partial), /实际请求 2 次.*接口接受 1 条.*房间回显 1 条.*API 10031/);
+  assert.doesNotMatch(deliveryLine({ state:'unconfirmed' }), /过滤|屏蔽|未发送/);
+  assert.match(deliveryLine({ state:'rejected', diagnostic:{ cause:'new_unknown_value', message:'SENSITIVE_BODY' } }), /原因未识别/);
+  assert.doesNotMatch(deliveryLine({ state:'rejected', diagnostic:{ cause:'new_unknown_value', message:'SENSITIVE_BODY' } }), /SENSITIVE_BODY/);
+  assert.equal(deliveryDetails({ http_attempts:'2', accepted:-1, diagnostic:{ api_code:'bad', http_status:999 } }), '');
+});
+
+test('delivery belongs to the original node room and binding without implying a current send', () => {
+  assert.match(deliveryScope({node_id:'jp'}), /本节点 jp.*其他节点/);
+  assert.match(deliveryLine({state:'api_accepted',room_id:777,current_binding:'previous_room'}), /此前房间 777/);
+  assert.match(deliveryLine({state:'room_observed',current_binding:'previous_account'}), /此前账号/);
+  assert.match(deliveryLine({state:'retired',current_binding:'unavailable'}), /原发送账号当前不可用/);
+  assert.match(deliveryLine(null), /本节点暂无/);
+});
+
 test('raw numeric drafts stay invalid through polling and disabled caps retain their local value', () => {
   const state = createBiliDraft();
   state.receive({ policy: policy(), policy_revision: 1 });
@@ -211,6 +238,7 @@ function fixture(options = {}) {
     createElement: tag => new Element(tag, doc), getElementById: id => nodes.get(id),
   };
   const ids = ['panel', 'message', 'policy-error', 'management', 'management-text', 'management-link', 'sources', 'save', 'reload', 'policy-retry', 'draft', 'enabled', 'mode', 'live-view', 'view-status', 'talk', 'talk-value', 'episodic', 'members', 'task-limit-enabled', 'task-limit', 'judge-limit-enabled', 'judge-limit', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'memory-access', 'refresh', 'identity', 'health', 'effective', 'room', 'nodes', 'length', 'delivery', 'sync', 'assistant', 'login', 'login-state', 'qr', 'memory-panel', 'memory-refresh', 'memory-summary', 'memory-list', 'memory-query', 'memory-kind', 'memory-detail', 'memory-empty', 'memory-hint', 'memory-show-all', 'memory-prev', 'memory-next', 'memory-page', 'preview-input', 'preview-output', 'preview'];
+  ids.push('delivery-scope', 'delivery-details', 'delivery-detail');
   const buttons = new Set(['save', 'reload', 'policy-retry', 'bind', 'check', 'unbind', 'commit', 'cancel', 'memory-clear', 'refresh', 'memory-refresh', 'memory-show-all', 'memory-prev', 'memory-next', 'preview']);
   for (const id of ids) {
     const node = doc.createElement(buttons.has(id) ? 'button' : 'div');
@@ -251,6 +279,31 @@ function fixture(options = {}) {
     async toggle(id, value) { get(id).checked = value; await get(id).dispatch('change'); },
   };
 }
+
+test('delivery status refresh retains drafts and a failed read keeps the last result', async () => {
+  let fail = false;
+  const view = fixture({ respond(method, path) {
+    if (fail && method === 'GET' && path === '/api/danmaku-bot') return [503, { message:'状态读取失败' }];
+  } });
+  await view.controller.refresh();
+  await view.input('talk-value', '91');
+  view.control({transport:{node_id:'jp',last_send:{state:'rejected',accepted:1,observed:0,http_attempts:2,current_binding:'previous_account',
+    diagnostic:{cause:'content_filtered',basis:'api_msg',api_code:0}}}});
+  await view.controller.refresh();
+  assert.match(view.get('delivery').textContent, /此前账号.*已接受 1 条.*平台提示内容被过滤/);
+  assert.match(view.get('delivery-detail').textContent, /实际请求 2 次.*依据：接口 msg.*API 0/);
+  assert.match(view.get('delivery-scope').textContent, /本节点 jp/);
+  assert.equal(view.get('delivery-details').hidden, false);
+  assert.equal(view.get('talk-value').value, '91');
+  const previous = view.get('delivery').textContent;
+  fail = true;
+  await view.controller.refresh();
+  assert.equal(view.get('delivery').textContent, previous);
+  assert.match(view.get('message').textContent, /状态读取失败/);
+  assert.equal(view.requests.filter(row => row.method !== 'GET').length, 0);
+  assert.equal(view.get('talk-value').value, '91');
+  view.controller.destroy();
+});
 
 test('controller starts readonly, preserves invalid numeric input and submits original limit after off/on', async () => {
   const view = fixture();

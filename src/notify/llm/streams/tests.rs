@@ -3,6 +3,36 @@ use crate::notify::test_support::TestStore;
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn stream_source_identity_ignores_display_name_but_keeps_real_title_and_episode_versions() {
+    let row = crate::webui::stream_list::CachedLearningStream {
+        id: "episode-one".into(),
+        title: "新シーズン w/紫宮るな".into(),
+        channel_id: "UCkamito".into(),
+        channel_name: "Kamito".into(),
+        platform: "YT".into(),
+    };
+    let first = stream_evidence(&row, 100);
+    let mut renamed = row.clone();
+    renamed.channel_name = "かみと / Kamito".into();
+    renamed.title = "新シーズン  w/紫宮るな\n".into();
+    assert_eq!(
+        first.source_id(),
+        stream_evidence(&renamed, 120).source_id()
+    );
+    renamed.title = "新シーズン w/橘ひなの".into();
+    assert_ne!(
+        first.source_id(),
+        stream_evidence(&renamed, 120).source_id()
+    );
+    renamed = row;
+    renamed.id = "episode-two".into();
+    assert_ne!(
+        first.source_id(),
+        stream_evidence(&renamed, 120).source_id()
+    );
+}
+
+#[test]
 fn standalone_relay_title_requires_exact_platform_channel_and_episode() {
     let mut source = crate::plugins::danmaku::warning::BroadcastSource::new(
         "YT",

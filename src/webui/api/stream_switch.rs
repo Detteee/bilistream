@@ -284,7 +284,7 @@ pub async fn switch_stream(
         refresh_status_cache_config_from(&cfg);
 
         let sync_message = if old_monitored_config_version != monitored_config_version(&cfg) {
-            sync_monitored_config_after_change(&cfg).await
+            sync_monitored_config_after_change().await
         } else {
             String::new()
         };
@@ -385,7 +385,7 @@ pub async fn switch_stream(
         refresh_status_cache_config_from(&cfg);
 
         let sync_message = if old_monitored_config_version != monitored_config_version(&cfg) {
-            sync_monitored_config_after_change(&cfg).await
+            sync_monitored_config_after_change().await
         } else {
             String::new()
         };
@@ -467,7 +467,7 @@ pub async fn switch_stream(
     refresh_status_cache_config_from(&cfg);
 
     let sync_message = if old_monitored_config_version != monitored_config_version(&cfg) {
-        sync_monitored_config_after_change(&cfg).await
+        sync_monitored_config_after_change().await
     } else {
         String::new()
     };

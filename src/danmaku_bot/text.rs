@@ -43,6 +43,42 @@ pub(crate) fn normalize(text: &str) -> String {
         .collect()
 }
 
+pub(crate) fn status_advert(
+    public: &crate::config::PublicStatusConfig,
+    limit: usize,
+) -> Option<String> {
+    let url = public.public_url.trim();
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    })
+    .ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let advert = public.danmaku_advert()?;
+    let limit = limit.min(1000);
+    if units(&advert) <= limit {
+        Some(advert)
+    } else if units(url) <= limit {
+        Some(url.to_owned())
+    } else {
+        None
+    }
+}
+
 /// A watched opening is one mechanical message. Reserve the identity and
 /// event before spending any remaining allowance on a title.
 pub(crate) fn watch_notice(info: &crate::notify::event::LiveInfo, limit: usize) -> Option<String> {
@@ -148,6 +184,37 @@ mod tests {
             normalize("https youtube TWITCH\nwww.example.invalid"),
             "YT TW"
         );
+    }
+
+    #[test]
+    fn configured_status_address_stays_whole_with_optional_prefix() {
+        let mut public = crate::config::PublicStatusConfig {
+            public_url: "status.detteee.xyz".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            status_advert(&public, 60).as_deref(),
+            Some("网页详情：status.detteee.xyz")
+        );
+        assert_eq!(
+            status_advert(&public, UNKNOWN_LENGTH).as_deref(),
+            Some("status.detteee.xyz")
+        );
+        assert_eq!(status_advert(&public, 16), None);
+        assert_eq!(
+            normalize("网页详情：status.detteee.xyz other.example.org"),
+            "网页详情："
+        );
+        for invalid in [
+            "",
+            "javascript:alert(1)",
+            "https://user:pass@example.org",
+            "status.example.org\nother.example.org",
+            "ftp://example.org",
+        ] {
+            public.public_url = invalid.into();
+            assert_eq!(status_advert(&public, 1000), None, "{invalid}");
+        }
     }
 
     #[test]

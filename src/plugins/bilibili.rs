@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
+pub mod delivery;
+use delivery::{DeliveryBasis, DeliveryCause, DeliveryDiagnostic};
+
 lazy_static! {
     static ref BILI_PLAIN_CLIENT: reqwest::Client = reqwest::Client::new();
 }
@@ -928,15 +931,15 @@ pub(crate) const DANMAKU_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DanmakuRejected {
     pub code: i64,
-    pub message: String,
+    pub diagnostic: DeliveryDiagnostic,
 }
 
 impl std::fmt::Display for DanmakuRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Failed to send danmaku: code {}: {}",
-            self.code, self.message
+            "弹幕发送被拒绝：{}（接口码 {}）",
+            self.diagnostic, self.code
         )
     }
 }
@@ -946,6 +949,13 @@ impl Error for DanmakuRejected {}
 /// The Bilibili rejection code inside a `send_danmaku` error, if it was one.
 pub fn danmaku_rejection_code(error: &(dyn Error + 'static)) -> Option<i64> {
     error.downcast_ref::<DanmakuRejected>().map(|r| r.code)
+}
+
+pub(crate) fn danmaku_diagnostic(error: &(dyn Error + 'static)) -> Option<DeliveryDiagnostic> {
+    error
+        .downcast_ref::<DanmakuRejected>()
+        .map(|error| error.diagnostic)
+        .or_else(|| error.downcast_ref::<DeliveryDiagnostic>().copied())
 }
 
 /// Only a rate-limit rejection is worth one more try; e.g. 1003212 (too long)
@@ -978,9 +988,7 @@ pub(crate) type DanmakuError = Box<dyn Error + Send + Sync>;
 /// API acknowledgement is weaker than a room observation. Both platform fields
 /// carry filter/repeat refusals even when `code` is zero.
 pub(crate) fn danmaku_response_accepted(response: &Value) -> bool {
-    response["code"].as_i64() == Some(0) && ["message", "msg"].iter().all(|key| {
-        response[*key].as_str().is_none_or(|message| message.trim().is_empty())
-    })
+    delivery::response(response).is_ok()
 }
 
 static DANMAKU_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -991,12 +999,6 @@ pub(crate) fn danmaku_http_client() -> Result<reqwest::Client, reqwest::Error> {
     Ok(DANMAKU_CLIENT.get_or_init(|| client).clone())
 }
 
-pub(crate) async fn send_danmaku_once(
-    credentials: &Credentials, room: i32, message: &str,
-) -> Result<Value, DanmakuError> {
-    send_danmaku_at(&danmaku_http_client()?, "https://api.live.bilibili.com/msg/send", credentials, room, message).await
-}
-
 pub(crate) async fn send_danmaku_at(
     client: &reqwest::Client, url: &str, credentials: &Credentials, room: i32, message: &str,
 ) -> Result<Value, DanmakuError> {
@@ -1004,17 +1006,14 @@ pub(crate) async fn send_danmaku_at(
     send_danmaku_body(client, url, credentials, body).await
 }
 
-pub(crate) async fn send_emoticon_once(
-    credentials: &Credentials, room: i32, unique: &str,
-) -> Result<Value, DanmakuError> {
-    send_emoticon_at(&danmaku_http_client()?, "https://api.live.bilibili.com/msg/send", credentials, room, unique).await
-}
-
 pub(crate) async fn send_emoticon_at(
     client: &reqwest::Client, url: &str, credentials: &Credentials, room: i32, unique: &str,
 ) -> Result<Value, DanmakuError> {
     if unique.is_empty() || unique.len() > 256 || unique.chars().any(char::is_control) {
-        return Err("房间表情标识无效".into());
+        return Err(Box::new(DeliveryDiagnostic::new(
+            DeliveryCause::LocalPayload,
+            DeliveryBasis::LocalValidation,
+        )));
     }
     let mut body = danmaku_form_body(unique, room, &credentials.bili_jct, chrono::Local::now().timestamp());
     body.push_str("&dm_type=1&emoticon_options=%7B%7D");
@@ -1028,15 +1027,50 @@ async fn send_danmaku_body(
         .header("Cookie", bili_credential_cookie(credentials))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
-        .send().await.map_err(|error| error.without_url())?
-        .error_for_status().map_err(|error| error.without_url())?;
-    let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024).await?;
-    let response: Value = serde_json::from_slice(&bytes)?;
-    if danmaku_response_accepted(&response) { return Ok(response); }
-    Err(Box::new(DanmakuRejected {
-        code: response["code"].as_i64().unwrap_or(-1),
-        message: "弹幕接口未接受消息".to_string(),
-    }))
+        .send()
+        .await
+        .map_err(|error| DeliveryDiagnostic::transport(&error))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Box::new(DeliveryDiagnostic {
+            http_status: Some(status.as_u16()),
+            ..DeliveryDiagnostic::new(DeliveryCause::HttpError, DeliveryBasis::HttpStatus)
+        }));
+    }
+    let bytes = crate::plugins::http::response_bytes_limited(response, 64 * 1024)
+        .await
+        .map_err(|error| {
+            let mut diagnostic = error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                .map(DeliveryDiagnostic::transport)
+                .unwrap_or_else(|| {
+                    DeliveryDiagnostic::new(
+                        DeliveryCause::InvalidResponse,
+                        DeliveryBasis::ApiFields,
+                    )
+                });
+            diagnostic.http_status = Some(status.as_u16());
+            diagnostic
+        })?;
+    let response: Value = serde_json::from_slice(&bytes).map_err(|_| DeliveryDiagnostic {
+        http_status: Some(status.as_u16()),
+        ..DeliveryDiagnostic::new(DeliveryCause::InvalidResponse, DeliveryBasis::ApiFields)
+    })?;
+    match delivery::response(&response) {
+        Ok(()) => Ok(response),
+        Err(mut diagnostic) => {
+            diagnostic.http_status = Some(status.as_u16());
+            if diagnostic.cause == DeliveryCause::InvalidResponse {
+                Err(Box::new(diagnostic))
+            } else {
+                Err(Box::new(DanmakuRejected {
+                    code: diagnostic.api_code.unwrap_or_default(),
+                    diagnostic,
+                }))
+            }
+        }
+    }
 }
 
 /// Runs `send`, and once more after `backoff` only when the first attempt was
@@ -2262,7 +2296,7 @@ mod tests {
                 } else {
                     Box::new(DanmakuRejected {
                         code,
-                        message: "x".to_string(),
+                        diagnostic: delivery::response(&json!({"code":code})).unwrap_err(),
                     }) as DanmakuError
                 }
             }))
@@ -2294,7 +2328,7 @@ mod tests {
         let (calls, send) = scripted_sender(vec![Err(1003212), Ok(json!({}))]);
         let error = send_with_one_retry(send, Duration::ZERO).await.unwrap_err();
         assert_eq!(danmaku_rejection_code(error.as_ref()), Some(1003212));
-        assert!(error.to_string().contains("Failed to send danmaku"));
+        assert!(error.to_string().contains("弹幕发送被拒绝"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!danmaku_should_retry(1003212));
     }

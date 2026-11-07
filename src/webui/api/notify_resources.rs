@@ -15,6 +15,24 @@ static OPERATIONS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphor
 // Four workers cover the panel's parallel resource reads without a job backlog.
 static READS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(4)));
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_SHARED_SLOTS: (Arc<Semaphore>, Arc<Semaphore>);
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct SharedSlots(pub Arc<Semaphore>, pub Arc<Semaphore>);
+
+#[cfg(test)]
+pub(super) fn with_test_shared_slots<T>(
+    operations: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    work: impl FnOnce() -> T,
+) -> T {
+    TEST_SHARED_SLOTS.sync_scope((operations, reads), work)
+}
+
 /// Put this parts extractor before `Json`/`Bytes`: busy uploads are refused
 /// before their payload is buffered. There is no queue of retained bodies.
 pub(crate) struct ResourcePermit(OwnedSemaphorePermit);
@@ -23,7 +41,12 @@ pub(crate) struct ResourceReadPermit(ResourcePermit);
 
 impl ResourceReadPermit {
     pub(crate) fn shared() -> Result<Self, ResourceBusy> {
-        ResourcePermit::admit(Arc::clone(&READS)).map(Self)
+        let slots = Arc::clone(&READS);
+        #[cfg(test)]
+        let slots = TEST_SHARED_SLOTS
+            .try_with(|(_, reads)| Arc::clone(reads))
+            .unwrap_or(slots);
+        ResourcePermit::admit(slots).map(Self)
     }
 
     pub(crate) async fn run<T: Send + 'static>(
@@ -69,7 +92,12 @@ impl IntoResponse for ResourceBusy {
 
 impl ResourcePermit {
     pub(crate) fn shared() -> Result<Self, ResourceBusy> {
-        Self::admit(Arc::clone(&OPERATIONS))
+        let slots = Arc::clone(&OPERATIONS);
+        #[cfg(test)]
+        let slots = TEST_SHARED_SLOTS
+            .try_with(|(operations, _)| Arc::clone(operations))
+            .unwrap_or(slots);
+        Self::admit(slots)
     }
 
     pub(super) fn admit(slots: Arc<Semaphore>) -> Result<Self, ResourceBusy> {

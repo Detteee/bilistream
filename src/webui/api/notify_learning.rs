@@ -57,6 +57,8 @@ fn list_view(store: &Arc<crate::storage::Store>) -> Result<Value, Error> {
         })).collect::<Vec<_>>(),
         "publication":if profile.as_ref().is_some_and(|profile| profile.text_pending) {"pending"} else {"current"},
         "corrections":crate::notify::llm::behavior::correction_status(store),
+        "diagnostics_scope":"current_process",
+        "diagnostics":crate::notify::llm::learner::diagnostics::status(store),
         "limit":100,
     }))
 }
@@ -1064,6 +1066,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let listing = payload(response).await;
+        assert_eq!(listing["data"]["diagnostics_scope"], "current_process");
+        assert_eq!(listing["data"]["diagnostics"], json!([]));
         let batches = listing["data"]["batches"].as_array().unwrap();
         assert_eq!(batches.len(), 3);
         for id in [&canonical, &review] {

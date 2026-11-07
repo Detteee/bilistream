@@ -1,4 +1,5 @@
 use super::*;
+use super::super::notify_resources::{ReadSlots, SharedSlots};
 use crate::cluster::membership::{Change, DecisionKind, Membership, SetupRequest};
 use crate::cluster::peer_auth::{random_id, set_response_fault, PeerClient, ResponseFault};
 use crate::notify::store as notify_store;
@@ -14,6 +15,7 @@ struct Installation {
     address: String,
     calls: Arc<AtomicUsize>,
     hide_response: Arc<AtomicBool>,
+    operations: Arc<tokio::sync::Semaphore>,
     auth: Arc<AuthState>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -53,6 +55,8 @@ impl Installation {
         let counter = Arc::clone(&calls);
         let hide_response = Arc::new(AtomicBool::new(false));
         let fault = Arc::clone(&hide_response);
+        let operations = Arc::new(tokio::sync::Semaphore::new(1));
+        let reads = Arc::new(tokio::sync::Semaphore::new(4));
         let fixture = axum::Router::new()
             .route(
                 "/api/shared-forward-fixture",
@@ -61,10 +65,18 @@ impl Installation {
             .layer(middleware::from_fn(
                 crate::webui::listen::require_webui_auth,
             ))
-            .layer(Extension(Arc::new(tokio::sync::Semaphore::new(1))))
             .layer(Extension(Arc::clone(&auth)));
         let app = crate::webui::server::build_app(crate::AppState::new(), Arc::clone(&auth))
             .merge(fixture)
+            .layer(Extension(Arc::clone(&operations)))
+            .layer(Extension(SharedSlots(
+                Arc::clone(&operations),
+                Arc::clone(&reads),
+            )))
+            .layer(Extension(ReadSlots(reads)))
+            .layer(Extension(PeerSlots(Arc::new(tokio::sync::Semaphore::new(
+                4,
+            )))))
             .layer(middleware::from_fn(
                 move |request: HttpRequest, next: Next| {
                     let counter = Arc::clone(&counter);
@@ -97,6 +109,7 @@ impl Installation {
             address,
             calls,
             hide_response,
+            operations,
             auth,
             server,
         }
@@ -247,6 +260,21 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
             "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled}}}
         })
     };
+    let held = Arc::clone(&writer.operations).try_acquire_owned().unwrap();
+    let (status, busy) = source
+        .call("ny", command(writer_revision, true))
+        .await
+        .unwrap();
+    assert_eq!(status, 503, "{busy}");
+    assert_eq!(busy["data"]["code"], "resource_busy");
+    assert!(
+        !notify_store::load_config(writer.store())
+            .unwrap()
+            .0
+            .llm
+            .enabled
+    );
+    drop(held);
     let (status, failed) = source
         .call("ny", command(local_revision, true))
         .await

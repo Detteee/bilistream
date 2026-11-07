@@ -1,3 +1,4 @@
+pub(crate) mod diagnostics;
 mod extract;
 pub(crate) mod related;
 mod review;
@@ -10,7 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::{complete, learning, memory, memory_binding, search, Message, Route};
+use super::{complete, knowledge, learning, memory, memory_binding, search, Message, Route};
 use crate::notify::config::LlmConfig;
 use crate::storage::Store;
 
@@ -23,10 +24,12 @@ pub(crate) struct Request<'a> {
     pub routes: &'a [Route],
     pub search: Option<search::Search>,
     pub config: &'a LlmConfig,
+    pub knowledge: knowledge::SourcePlan,
     pub binding: memory_binding::MemoryBinding,
     pub writer: String,
     pub current: Current,
     pub publication_current: Current,
+    pub accounting_current: Current,
     pub window: &'a memory::ConsolidationWindow,
     pub options: &'a memory::ConsolidationOptions,
     pub related: Vec<learning::Evidence>,
@@ -40,6 +43,7 @@ struct Session {
     writer: String,
     current: Current,
     publication_current: Current,
+    accounting_current: Current,
     limits: crate::notify::config::LlmLearning,
     attempts: Arc<AtomicU32>,
     searches: Arc<AtomicU32>,
@@ -84,6 +88,18 @@ impl Session {
                 .is_none_or(|current| current())
     }
 
+    fn accounting_allowed(&self) -> bool {
+        (self.accounting_current)()
+            && memory::learning::generation(&self.store, &self.guard.domain)
+                .is_ok_and(|generation| generation == self.guard.memory_generation)
+            && memory_binding::snapshot_for_publication(
+                &self.store,
+                self.binding.source_scope,
+                self.binding.source_binding,
+            )
+            .is_ok_and(|binding| binding == self.binding)
+    }
+
     fn usage(&self, received: u32, retained: u32, processed: u32) -> learning::Usage {
         learning::Usage {
             model_attempts: self.attempts.load(Ordering::Relaxed),
@@ -95,6 +111,26 @@ impl Session {
             processed,
             lost: received.saturating_sub(retained),
         }
+    }
+
+    fn note(&self, reason: diagnostics::Reason, count: usize) {
+        diagnostics::record(
+            &self.store,
+            self.binding.source_scope,
+            self.usage.batch_id.as_deref(),
+            reason,
+            count,
+        );
+    }
+
+    fn documents_current(&self) -> bool {
+        self.guard
+            .permission_generation
+            .rsplit_once(':')
+            .is_some_and(|(_, expected)| {
+                knowledge::replication::documents_stamp(&self.store)
+                    .is_ok_and(|current| current == expected)
+            })
     }
 
     fn admission(&self, kind: learning::AttemptKind) -> complete::AttemptAdmission {
@@ -206,20 +242,26 @@ async fn session(
     let config = request.config.learning.clone();
     let episodes = request.options.episodes;
     let members = request.options.members;
+    let knowledge = request.knowledge.fingerprint();
     let guard = tokio::task::spawn_blocking(move || {
+        let documents = knowledge::replication::documents_stamp(&store).map_err(|_| "store")?;
+        let origin = memory_binding::origin_for_scope(&store, binding.source_scope)
+            .map_err(|_| "binding")?;
+        let permissions = learning::hash_json(&(
+            config,
+            episodes,
+            members,
+            binding.source_binding,
+            &origin,
+            knowledge,
+        ));
         Ok::<_, &'static str>(learning::Guard {
             deletion_generation: learning::generation(&store, &binding.domain)
                 .map_err(|_| "store")?,
             memory_generation: memory::learning::generation(&store, &binding.domain)
                 .map_err(|_| "store")?,
-            source: memory_binding::origin_for_scope(&store, binding.source_scope)
-                .map_err(|_| "binding")?,
-            permission_generation: learning::hash_json(&(
-                config,
-                episodes,
-                members,
-                binding.source_binding,
-            )),
+            source: origin,
+            permission_generation: format!("comparison1:{permissions}:{documents}"),
             domain: binding.domain,
             link_generation: binding.link_generation,
         })
@@ -233,6 +275,7 @@ async fn session(
         writer: request.writer.clone(),
         current: Arc::clone(&request.current),
         publication_current: Arc::clone(&request.publication_current),
+        accounting_current: Arc::clone(&request.accounting_current),
         limits: request.config.learning.clone(),
         attempts: Arc::new(AtomicU32::new(0)),
         searches: Arc::new(AtomicU32::new(0)),
@@ -266,22 +309,81 @@ async fn execute(
         return Err("cancelled");
     }
     let pending_session = session.clone();
-    let recovered = tokio::task::spawn_blocking(move || {
+    let retained = tokio::task::spawn_blocking(move || {
         crate::notify::bot_profile::repair_publication(&pending_session.store)
             .map_err(|_| "store")?;
-        learning::pending(&pending_session.store).map_err(|_| "store")
+        learning::retained_batches(&pending_session.store).map_err(|_| "store")
     })
     .await
     .map_err(|_| "store")??;
     let current_batch = batch_id(&request, &session.guard);
+    let previous_window = retained
+        .iter()
+        .find(|batch| {
+            batch.draft.guard.source == session.guard.source
+                && batch.draft.guard.domain == session.guard.domain
+                && batch.draft.cursor == request.window.captured
+                && batch.draft.id == batch_id(&request, &batch.draft.guard)
+        })
+        .cloned();
+    let already_finished = previous_window
+        .as_ref()
+        .is_some_and(|batch| batch.draft.guard != session.guard || !batch.unfinished());
     let mut recovered_previous = false;
-    for frozen in recovered
+    for frozen in retained
         .into_iter()
-        .filter(|batch| batch.draft.guard.source == session.guard.source)
+        .filter(|batch| batch.unfinished() && batch.draft.guard.source == session.guard.source)
     {
+        if frozen.draft.guard != session.guard {
+            let saved = session.clone();
+            let id = frozen.draft.id.clone();
+            tokio::task::spawn_blocking(move || {
+                learning::close_workflow(&saved.store, &id, &saved.guard, &|| {
+                    (saved.publication_current)()
+                })
+            })
+            .await
+            .map_err(|_| "store")?
+            .map_err(|_| "store")?;
+            session.note(
+                if frozen
+                    .draft
+                    .guard
+                    .permission_generation
+                    .starts_with("comparison1:")
+                {
+                    diagnostics::Reason::ContextChanged
+                } else {
+                    diagnostics::Reason::LegacyComparisonMissing
+                },
+                1,
+            );
+            continue;
+        }
         apply(&session, &frozen.draft.id).await?;
         recovered_previous |=
             frozen.draft.id != current_batch && frozen.draft.id != review::id(&current_batch);
+    }
+    if already_finished {
+        let failed = previous_window
+            .as_ref()
+            .is_some_and(|batch| batch.usage.model_attempts > 0 && batch.usage.processed == 0);
+        if let Some(batch) = previous_window.filter(|batch| !batch.usage_complete) {
+            let saved = session.clone();
+            tokio::task::spawn_blocking(move || {
+                learning::close_workflow(&saved.store, &batch.draft.id, &saved.guard, &|| {
+                    saved.accounting_allowed()
+                })
+            })
+            .await
+            .map_err(|_| "store")?
+            .map_err(|_| "store")?;
+        }
+        return if failed {
+            Err("failed")
+        } else {
+            Ok(memory::ConsolidationCounts::default())
+        };
     }
     let mut routes = request.routes.to_vec();
     for route in &mut routes {
@@ -343,7 +445,16 @@ async fn execute(
         )
         .ok_or("topic_busy")?;
         if batch.usage.model_attempts == 1 {
-            reconcile(&request, &session, &routes, &batch, claims, Vec::new(), &[]).await?;
+            reconcile(
+                &request,
+                &session,
+                &routes,
+                &batch,
+                claims,
+                Vec::new(),
+                (&[], None),
+            )
+            .await?;
         }
         if batch.draft.id != batch_id(&request, &session.guard) {
             return Err("recovered_previous");
@@ -353,13 +464,28 @@ async fn execute(
     if recovered_previous {
         return Err("recovered_previous");
     }
+    let ignored = request
+        .window
+        .log
+        .iter()
+        .filter(|line| matches!(line.speaker, super::room::Speaker::Member(_)) && !line.learnable())
+        .count();
+    session.note(diagnostics::Reason::IgnoredInput, ignored);
+    if !request
+        .window
+        .log
+        .iter()
+        .any(super::room::LogLine::learnable)
+    {
+        return Ok(memory::ConsolidationCounts::default());
+    }
     if let Some(runtime) = super::runtime::Runtime::from_store(&request.store) {
         let query = request
             .window
             .log
             .iter()
             .rev()
-            .filter(|line| matches!(line.speaker, super::room::Speaker::Member(_)) && !line.notice)
+            .filter(|line| line.learnable())
             .map(|line| line.text.chars().take(128).collect::<String>())
             .find(|query| runtime.relevant(query));
         if let Some(query) = query {
@@ -388,7 +514,7 @@ async fn execute(
             .log
             .iter()
             .rev()
-            .filter(|line| matches!(line.speaker, super::room::Speaker::Member(_)) && !line.notice)
+            .filter(|line| line.learnable())
             .take(8)
             .map(|line| line.text.chars().take(128).collect::<String>())
             .collect::<Vec<_>>()
@@ -510,6 +636,9 @@ async fn execute(
             return Err("cancelled");
         }
         let result = extract::parse(&raw, &prepared, request.options, &id)?;
+        for (reason, count) in &result.diagnostics {
+            session.note(*reason, *count);
+        }
         local.evidence = result.evidence;
         local.candidates = result.candidates;
         local.usage = session.usage(local.usage.received, retained, processed);
@@ -591,7 +720,7 @@ async fn execute(
         &batch,
         claims,
         web,
-        &prepared.blocked,
+        (&prepared.blocked, query.as_ref()),
     )
     .await?;
     Ok(counts)
@@ -615,14 +744,15 @@ async fn reconcile(
     batch: &learning::Batch,
     mut claims: Vec<review::Claim>,
     mut web: Vec<learning::Evidence>,
-    blocked: &[String],
+    comparison: (&[String], Option<&extract::Query>),
 ) -> Result<(), &'static str> {
+    let (blocked, gap) = comparison;
     let remaining = 4000u32.saturating_sub(session.input_chars.load(Ordering::Relaxed)) as usize;
-    review::fit(&mut claims, &mut web, remaining);
+    review::fit(&mut claims, &mut web, remaining, gap);
     if claims.is_empty() && web.is_empty() {
         return Ok(());
     }
-    let messages = review::messages(&claims, &web);
+    let messages = review::messages(&claims, &web, gap);
     if let Ok(raw) = model(
         session,
         request.http,
@@ -634,7 +764,8 @@ async fn reconcile(
     .await
     {
         if session.current() {
-            if let Ok(second) = review::draft(&raw, batch, &claims, &web, blocked) {
+            if let Ok((second, skipped)) = review::draft(&raw, batch, &claims, &web, blocked, gap) {
+                session.note(diagnostics::Reason::ExternalGapMismatch, skipped);
                 freeze(session, second.clone()).await?;
                 apply(session, &second.id).await?;
                 let saved = session.clone();
@@ -672,14 +803,24 @@ async fn finish_usage(session: &Session) -> Result<(), &'static str> {
     let saved = session.clone();
     tokio::task::spawn_blocking(move || {
         if learning::batch(&saved.store, &draft.id).is_err() {
-            if !saved.writing_current() {
+            if !saved.accounting_allowed() || draft.usage.model_attempts == 0 {
                 return Ok(());
             }
-            learning::freeze_guarded(&saved.store, draft.clone(), &|| saved.writing_current())
-                .map_err(|_| "store")?;
+            if !(saved.publication_current)() || !saved.documents_current() {
+                diagnostics::record(
+                    &saved.store,
+                    saved.binding.source_scope,
+                    draft.usage_batch_id.as_deref(),
+                    diagnostics::Reason::ContextChanged,
+                    1,
+                );
+            }
+            return learning::finish_unapplied(&saved.store, draft, &|| saved.accounting_allowed())
+                .map(|_| ())
+                .map_err(|_| "store");
         }
         learning::finish_usage(&saved.store, &draft.id, draft.usage, &|| {
-            (saved.publication_current)()
+            (saved.accounting_current)()
         })
         .map(|_| ())
         .map_err(|_| "store")

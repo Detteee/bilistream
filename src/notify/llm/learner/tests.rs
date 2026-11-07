@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
+mod quality;
+
 #[derive(Clone)]
 struct RelayState {
     replies: Arc<Mutex<VecDeque<String>>>,
@@ -225,10 +227,12 @@ async fn original_messages_become_durable_revisable_global_knowledge_and_replay_
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window,
         options: &options,
         related: Vec::new(),
@@ -381,10 +385,12 @@ async fn clearing_memory_during_model_request_rejects_late_episode_and_global_kn
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding,
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -431,10 +437,12 @@ async fn member_or_private_text_is_never_promoted_or_submitted_as_search_query()
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -470,7 +478,7 @@ async fn two_stage_search_counts_provider_fallback_and_failed_second_stage_keeps
     config.learning.search_enabled = true;
     let mut local = response("testgame 本地可靠陈述", None, "testgame 武器数值因版本而异");
     local["changes"] = json!([change("testgame 本地可靠陈述", None)]);
-    local["search"] = json!({"topic":"testgame","purpose":"version","page":true});
+    local["search"] = json!({"topic":"testgame","purpose":"version","page":true,"predicate":"weapon_damage","context":"赛季未定位","novelty":"new","compared":[]});
     let relay = Relay::start(vec![local, json!({"invalid":"second stage"})]).await;
     let routes = relay.routes();
     let http = complete::client();
@@ -488,10 +496,12 @@ async fn two_stage_search_counts_provider_fallback_and_failed_second_stage_keeps
         routes: &routes,
         search: Some(relay.search()),
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding,
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -564,7 +574,7 @@ async fn configured_single_web_use_prevents_page_after_successful_search() {
     let (temp, mut config, binding) = setup();
     config.learning.search_enabled = true;
     let mut local = response("testgame 本地陈述", None, "testgame 武器按版本变化");
-    local["search"] = json!({"topic":"testgame","purpose":"version","page":true});
+    local["search"] = json!({"topic":"testgame","purpose":"version","page":true,"predicate":"weapon_damage","context":"赛季未定位","novelty":"new","compared":[]});
     let relay = Relay::start(vec![local, reviewed("accept")]).await;
     let routes = relay.routes();
     let http = complete::client();
@@ -585,10 +595,12 @@ async fn configured_single_web_use_prevents_page_after_successful_search() {
         routes: &routes,
         search: Some(search),
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding,
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -641,10 +653,12 @@ async fn sql_episode_is_canonical_with_audited_reversal() {
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -848,10 +862,12 @@ async fn mixed_window_learns_novel_public_term_and_private_nickname_with_minimal
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &window,
         options: &options,
         related: Vec::new(),
@@ -908,10 +924,12 @@ async fn learn_fixture(
         routes: &relay.routes(),
         search,
         config,
+        knowledge: knowledge::SourcePlan::of(config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window,
         options: &options,
         related: Vec::new(),
@@ -1036,7 +1054,7 @@ async fn received_counts_use_window_delta_and_cached_search_records_zero_http() 
     let (temp, mut config, binding) = setup();
     config.learning.search_enabled = true;
     let mut local = response("testgame 版本相关", None, "testgame 版本讨论");
-    local["search"] = json!({"topic":"testgame","purpose":"version","page":false});
+    local["search"] = json!({"topic":"testgame","purpose":"version","page":false,"predicate":"weapon_damage","context":"赛季未定位","novelty":"new","compared":[]});
     let relay = Relay::start(vec![
         local.clone(),
         reviewed("accept"),
@@ -1225,10 +1243,12 @@ async fn frozen_public_proposal_recovers_review_without_extracting_again() {
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &captured,
         options: &options,
         related: Vec::new(),
@@ -1325,10 +1345,12 @@ async fn frozen_sql_episode_recovers_after_reopen_without_model_or_usage_charge(
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &captured,
         options: &options,
         related: Vec::new(),
@@ -1379,10 +1401,12 @@ async fn frozen_sql_episode_recovers_after_reopen_without_model_or_usage_charge(
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window,
         options: &options,
         related: Vec::new(),
@@ -1400,7 +1424,7 @@ async fn frozen_sql_episode_recovers_after_reopen_without_model_or_usage_charge(
     let stored = learning::list(&reopened, 100).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].value.kind, learning::Kind::Episode);
-    assert_eq!(run(request(&captured)).await.unwrap().episodes, 1);
+    assert_eq!(run(request(&captured)).await.unwrap().episodes, 0);
     assert_eq!(learning::list(&reopened, 100).unwrap(), stored);
     assert!(learning::pending(&reopened).unwrap().is_empty());
     assert_eq!(
@@ -1419,7 +1443,7 @@ async fn frozen_sql_episode_recovers_after_reopen_without_model_or_usage_charge(
 async fn actual_search_evidence_adds_external_definition_without_rewriting_local_claim() {
     let (temp, mut config, binding) = setup();
     config.learning.search_enabled = true;
-    let first = json!({"changes":[],"public_claims":[],"search":{"topic":"testgame","purpose":"version","page":false}});
+    let first = json!({"changes":[],"public_claims":[],"search":{"topic":"testgame","purpose":"version","page":false,"predicate":"published_version","context":"公开版本资料","novelty":"new","compared":[]}});
     let second = json!({"reviews":[],"external_claims":[{"topic":"testgame","kind":"knowledge","predicate":"published_version","text":"testgame公开武器数值依赖版本。","context":"公开版本资料","support":[{"evidence_id":"web0","span":"Published testgame weapon values are version-dependent."}],"uncertain":false}]});
     let relay = Relay::start(vec![first, second]).await;
     let mut search = relay.search();
@@ -1487,10 +1511,12 @@ async fn member_style_proposal_is_rejected_before_widening_to_conversation() {
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window: &captured,
         options: &options,
         related: Vec::new(),
@@ -1550,10 +1576,12 @@ async fn member_note_revision_preserves_name_identity_and_old_evidence() {
         routes: &routes,
         search: None,
         config: &config,
+        knowledge: knowledge::SourcePlan::of(&config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window,
         options: &options,
         related: Vec::new(),
@@ -1656,10 +1684,12 @@ async fn prepare_fixture(
         routes: &[],
         search: None,
         config,
+        knowledge: knowledge::SourcePlan::of(config),
         binding: binding.clone(),
         writer: "learning-test".into(),
         current: Arc::new(|| true),
         publication_current: Arc::new(|| true),
+        accounting_current: Arc::new(|| true),
         window,
         options: &options,
         related: Vec::new(),
@@ -1758,7 +1788,7 @@ async fn expression_pairs_exclude_rejected_rows_and_cannot_be_forged_or_promoted
         policy: config.memory.clone(),
     };
     let valid = expression_window();
-    for rejected in 0..17 {
+    for rejected in 0..18 {
         let mut captured = expression_window();
         match rejected {
             0 => captured.log[19].speaker = super::super::room::Speaker::Bot,
@@ -1784,6 +1814,7 @@ async fn expression_pairs_exclude_rejected_rows_and_cannot_be_forged_or_promoted
             13 => captured.log[19].text = "长".repeat(121),
             14 => captured.log[19].at = captured.log[18].at.saturating_sub(1),
             15 => captured.log[19].text = "参考 https://example.org".into(),
+            16 => captured.log[19].operational = true,
             _ => captured.log[19].text = "先等一下\n再来".into(),
         }
         let prepared = prepare_fixture(&temp, &config, &binding, &captured).await;

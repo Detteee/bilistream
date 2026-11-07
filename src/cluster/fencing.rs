@@ -318,6 +318,9 @@ pub(crate) fn latch_local_fault(reason: impl Into<String>) -> bool {
     let reason = reason.into();
     let changed =
         !state.local_fault_latched || state.local_fault_reason.as_deref() != Some(&reason);
+    if !state.local_fault_latched {
+        state.execution_epoch = state.execution_epoch.wrapping_add(1);
+    }
     state.local_fault_latched = true;
     state.local_fault_reason = Some(reason);
     changed
@@ -353,6 +356,9 @@ pub(crate) fn set_drain_state_inner(
     let mut state = cluster_state_write();
     let mut local_fault_latched = state.local_fault_latched;
     if target == cfg.cluster.node_id {
+        if draining && !state.local_draining {
+            state.execution_epoch = state.execution_epoch.wrapping_add(1);
+        }
         state.local_draining = draining;
         if clear_faults_when_enabled && !draining {
             clear_local_fault_latch(&mut state);

@@ -3,7 +3,7 @@ import { isViewActive } from './state.js';
 import { nodeManagementUrl } from './notify-management.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import {
-  createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine,
+  createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine, deliveryDetails, deliveryScope,
   assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, policyAccountError, memoryLinkLine, biliMemoryRows, biliMemoryPage, biliMemoryScope,
 } from './notify-bili-state.js';
 
@@ -283,6 +283,10 @@ export function createBiliController({
       text('nodes', `通知与指令：${nodeLine(status.mechanical_node)} · 聊天：${nodeLine(status.ai_owner)}`);
       text('length', lengthLine(status.transport?.length));
       text('delivery', deliveryLine(status.transport?.last_send));
+      text('delivery-scope', deliveryScope(status.transport));
+      const deliveryDetail = deliveryDetails(status.transport?.last_send);
+      text('delivery-detail', deliveryDetail);
+      if ($('delivery-details')) $('delivery-details').hidden = !deliveryDetail;
       text('sync', account.sync_ready ? '账号与设置同步就绪' : '等待账号与设置同步完成');
       text('assistant', assistantLine(status.assistant, status.policy, account));
       text('view-status', liveViewLine(status.assistant?.view, status.policy));

@@ -426,6 +426,16 @@ pub(crate) fn finish(key: Option<u64>, accepted: Option<Accepted>) {
     deliver(released);
 }
 
+pub(crate) fn cancel(key: Option<u64>) {
+    if let Some(key) = key {
+        TRACKER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .flights
+            .retain(|flight| flight.key != key);
+    }
+}
+
 pub(crate) fn tick() {
     let expired = TRACKER
         .lock()

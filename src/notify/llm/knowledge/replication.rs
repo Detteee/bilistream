@@ -232,8 +232,12 @@ pub(crate) fn receipt(store: &Store) -> io::Result<String> {
 }
 
 pub(crate) fn documents_stamp(store: &Store) -> io::Result<String> {
+    documents_stamp_in(&super::open(store).map_err(domain)?)
+}
+
+pub(crate) fn documents_stamp_in(conn: &Connection) -> io::Result<String> {
     query_digest(
-        &super::open(store).map_err(domain)?,
+        conn,
         "SELECT doc_id,digest FROM knowledge_digests ORDER BY doc_id",
     )
 }

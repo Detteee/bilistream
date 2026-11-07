@@ -221,6 +221,32 @@ impl Writer {
                     self.scrub(text)
                 })?;
             }
+            EventKind::BiliDanmakuFailed {
+                origin,
+                state,
+                diagnostic,
+                http_attempts,
+                accepted,
+                observed,
+                cancelled,
+            } => {
+                let detail = format!(
+                    "{origin} / {state}；{}；依据 {}；请求 {http_attempts} 次；已接受 {accepted} 条；已观察 {observed} 条{}{}{}",
+                    diagnostic, diagnostic.basis.label(),
+                    diagnostic.api_code.map(|code| format!("；接口码 {code}")).unwrap_or_default(),
+                    diagnostic.http_status.map(|status| format!("；HTTP {status}")).unwrap_or_default(),
+                    if *cancelled { "；后续发送已取消" } else { "" },
+                );
+                self.record_event(EventRecord {
+                    at,
+                    kind: "bili.danmaku_failed",
+                    subject: None,
+                    severity: Severity::Warn,
+                    title: "弹幕发送未完成",
+                    detail: &detail,
+                    sid: None,
+                })?;
+            }
             EventKind::SessionStarted {
                 seq,
                 platform,
