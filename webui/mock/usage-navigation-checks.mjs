@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkUsageNavigation({ context, command, evaluate, waitFor, capture, captureDir }) {
   const element = id => `document.getElementById(${JSON.stringify(id)})`;
@@ -18,7 +19,7 @@ export async function checkUsageNavigation({ context, command, evaluate, waitFor
   const target = JSON.parse(requestTarget);
   await click('tab-notify');
   await waitFor(`Boolean(${element('notify-llm-provider-edit-p1')})`);
-  await click('notify-llm-tab-channels');
+  await openNotifyPage({evaluate,waitFor},'resources/models');
   await click('notify-llm-provider-edit-p1');
   await waitFor(`Boolean(${element('notify-llm-model-ctx-p1-0')})`);
   await evaluate(`${element('notify-llm-model-ctx-p1-0')}.value='64k';${element('notify-llm-model-ctx-p1-0')}.dispatchEvent(new Event('input',{bubbles:true}))`);

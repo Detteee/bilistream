@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkStickerInstall({ base, context, command, evaluate, waitFor, capture, captureDir,
   holdNextStickerInstall, stickerInstallHeld, resumeStickerInstall }) {
@@ -12,7 +13,8 @@ export async function checkStickerInstall({ base, context, command, evaluate, wa
   await waitFor("document.documentElement.classList.contains('app-ready')");
   await evaluate(`${element('tab-notify')}.click()`);
   await waitFor(`!${element('notify-llm-model')}.disabled`);
-  await evaluate(`${element('notify-llm-tab-persona')}.click();document.querySelector('[data-sticker-tab="market"]').click()`);
+  await openNotifyPage({ evaluate, waitFor }, 'resources/stickers');
+  await evaluate("document.querySelector('[data-sticker-tab=\"market\"]').click()");
   await evaluate(`${element('notify-sticker-community-refresh')}.click()`);
   await waitFor(`${element('notify-sticker-community-list')}.querySelector('button') !== null`);
   const before = await gallery();

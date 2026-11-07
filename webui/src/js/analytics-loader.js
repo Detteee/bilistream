@@ -58,6 +58,7 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
   let failed = false;
   let mounting = null;
   let queuedUsage = null;
+  let queuedWorkspace = null;
 
   function load() {
     if (!pending) {
@@ -78,8 +79,10 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
       if (!isActive()) return null;
       mounted = module;
       const target = queuedUsage;
+      const workspace = queuedWorkspace;
       queuedUsage = null;
-      module.mountAnalytics(view, deps, target);
+      queuedWorkspace = null;
+      module.mountAnalytics(view, deps, target, workspace);
       return module;
     }).catch(() => {
       failed = true;
@@ -96,10 +99,17 @@ export function createAnalyticsLoader({ importer, getView, deps, reload, isActiv
       const target = usageNavigationTarget(detail);
       if (!target || failed) return false;
       queuedUsage = target;
+      queuedWorkspace = 'usage';
+      return true;
+    },
+    queueWorkspace(workspace) {
+      if (workspace !== 'usage' || failed) return false;
+      queuedUsage = null;
+      queuedWorkspace = workspace;
       return true;
     },
     mount,
-    unmount() { queuedUsage = null; mounted?.unmountAnalytics(); },
+    unmount() { queuedUsage = null; queuedWorkspace = null; mounted?.unmountAnalytics(); },
     refreshIfVisible: () => mounted?.refreshIfVisible(),
     // A history push marks the view stale instead of refetching it: the
     // 自动刷新 setting owns the cadence (see noteHistory in analytics.js).

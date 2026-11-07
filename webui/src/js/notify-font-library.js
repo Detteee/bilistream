@@ -4,6 +4,7 @@
 import { getJson, postJson, putJson, jsonRequest, fetchWithWebUiAuth } from './api.js';
 import { showNotification, setButtonLoading, reconcileChildren } from './dom.js';
 import { cardFontApplyError } from './notify-state.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import {
   installStateLabel,
   fontBytesLabel,
@@ -51,6 +52,8 @@ export function createFontLibraryController(opts) {
   };
   let draftDirty = false;
   let emojiDraft = null; // null = follow server; bool = dirty
+  let selectionSaving = false;
+  let addSaving = false;
   /** id → checked (draft). Missing id follows server active. */
   const checkDraft = new Map();
   let previewUrl = '';
@@ -147,6 +150,16 @@ export function createFontLibraryController(opts) {
     const saved = [...lib.active].map(String).sort();
     if (JSON.stringify(checked) !== JSON.stringify(saved)) return true;
     return emojiChecked(lib) !== Boolean(lib.emoji?.active);
+  }
+
+  function publishScopes(lib = library()) {
+    const adding = Boolean(draft.label.trim() || draft.url.trim() || draft.file);
+    publishNotifyScope({ id: 'fonts-selection', label: '查询图字体选择', target: 'notify-card-font',
+      state: selectionSaving ? 'saving' : pendingSelection(lib) ? 'dirty' : lib ? 'clean' : 'unloaded',
+      detail: '当前节点；展开管理字体后，点击「应用选择」。' });
+    publishNotifyScope({ id: 'fonts-add', label: '添加查询图字体', target: 'notify-card-font',
+      state: addSaving ? 'saving' : adding ? 'dirty' : 'clean',
+      detail: '当前节点；展开管理字体后，点击「添加并安装」。' });
   }
 
   function syncAddForm() {
@@ -321,6 +334,7 @@ export function createFontLibraryController(opts) {
   }
 
   function syncApplyButton(lib) {
+    publishScopes(lib);
     const apply = $('notify-card-font-apply');
     if (!apply) return;
     const pending = pendingSelection(lib);
@@ -448,6 +462,8 @@ export function createFontLibraryController(opts) {
     const button = $('notify-card-font-apply');
     setButtonLoading(button, null, true);
     onBusy(true);
+    selectionSaving = true;
+    publishScopes();
     try {
       const result = await putJson('/api/notify/fonts/selection', {
         expected_revision: revision(),
@@ -465,6 +481,7 @@ export function createFontLibraryController(opts) {
         await refreshLibrary();
       }
     } finally {
+      selectionSaving = false;
       setButtonLoading(button, null, false);
       onBusy(false);
       render();
@@ -499,6 +516,8 @@ export function createFontLibraryController(opts) {
     const button = $('notify-card-font-add');
     setButtonLoading(button, null, true);
     onBusy(true);
+    addSaving = true;
+    publishScopes();
     try {
       let body;
       if (draft.source === SOURCE_UPLOAD) {
@@ -570,6 +589,7 @@ export function createFontLibraryController(opts) {
         error.hidden = false;
       }
     } finally {
+      addSaving = false;
       setButtonLoading(button, null, false);
       onBusy(false);
       render();
@@ -734,10 +754,12 @@ export function createFontLibraryController(opts) {
     $('notify-card-font-add-label')?.addEventListener('input', event => {
       draft.label = event.target.value;
       draftDirty = true;
+      publishScopes();
     });
     $('notify-card-font-add-url')?.addEventListener('input', event => {
       draft.url = event.target.value;
       draftDirty = true;
+      publishScopes();
     });
     $('notify-card-font-add-file')?.addEventListener('change', event => {
       const file = event.target.files?.[0] || null;
@@ -745,6 +767,7 @@ export function createFontLibraryController(opts) {
       draft.fileName = file?.name || '';
       draftDirty = true;
       syncAddForm();
+      publishScopes();
     });
     $('notify-card-font-preview-close')?.addEventListener('click', () => {
       previewUrl = '';

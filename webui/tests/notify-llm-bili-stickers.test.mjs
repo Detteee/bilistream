@@ -27,7 +27,8 @@ function documentFixture(){
 const change=(el,value,event='input')=>{el.value=value;el.dispatch(event);};
 async function harness(run,respond){
   const old={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch};
-  const {doc,els}=documentFixture(),fixture=createBiliEmoteFixture(),state={busy:false,stickersUI:{tab:'bilibili'}},calls=[],notices=[],confirms=[];
+  const {doc,els}=documentFixture(),fixture=createBiliEmoteFixture(),state={busy:false,stickersUI:{tab:'bilibili'}},calls=[],notices=[],confirms=[],scopes=new Map();
+  doc.addEventListener('bilistream:notify-scope-change',event=>scopes.set(event.detail.id,event.detail));
   globalThis.document=doc;globalThis.window={confirm:text=>{confirms.push(text);return true;}};
   const route=req=>fixture.route(req.method,req.path,req.body);
   globalThis.fetch=async(path,options={})=>{
@@ -38,10 +39,56 @@ async function harness(run,respond){
   let manager;const render=()=>renderBiliStickers(doc,state,manager.handlers,state.busy);
   manager=bindBiliStickers({doc,state,getView:()=>({ready:true}),render,setBusy:value=>state.busy=value,notify:message=>notices.push(message)});
   manager.wire();render();
-  try{await run({doc,els,fixture,state,calls,notices,confirms,manager,render});}
+  try{await run({doc,els,fixture,state,calls,notices,confirms,manager,render,scopes});}
   finally{Object.assign(globalThis,old);}
 }
 const select=(env,index=0)=>env.els.grid.children[index].click();
+
+test('native emote scope distinguishes pristine reads and actual edits without extra requests',async()=>{
+  await harness(async env=>{
+    const {manager,els,scopes,calls,state}=env;
+    const scope=()=>scopes.get('bili-emotes');
+    assert.equal(scope().state,'unloaded');
+    await manager.open();select(env);
+    assert.equal(scope().state,'clean');
+    assert.equal(scope().target,BILI_EMOTE_IDS.panel);
+    const original=els.usage.value;
+    change(els.usage,'本地用途草稿');
+    assert.equal(scope().state,'dirty');
+    assert.equal(JSON.stringify(scope()).includes('本地用途草稿'),false);
+    change(els.usage,original);
+    assert.equal(scope().state,'clean');
+    els.enabled.checked=!state.biliEmotes.draft.item.enabled;els.enabled.dispatch('change');
+    assert.equal(scope().state,'dirty');
+    await els.save.click();
+    assert.equal(scope().state,'clean');
+    assert.deepEqual(calls.map(call=>call.method),['GET','PUT']);
+  });
+});
+
+test('native emote pending scope survives edits and failed reread until existing readback succeeds',async()=>{
+  let release,started,failRead=false;
+  const seen=new Promise(resolve=>started=resolve);
+  await harness(async env=>{
+    const {manager,els,scopes,calls}=env;const scope=()=>scopes.get('bili-emotes');
+    await manager.open();select(env);change(els.usage,'等待中的用途');
+    const saving=els.save.click();await seen;
+    assert.equal(scope().state,'saving');
+    release();await saving;
+    assert.equal(scope().state,'pending');
+    change(els.usage,'继续编辑但仍需核对');
+    assert.equal(scope().state,'pending');
+    failRead=true;await els.read.click();
+    assert.equal(scope().state,'pending');
+    failRead=false;await els.read.click();
+    assert.equal(scope().state,'dirty');
+    assert.equal(els.usage.value,'继续编辑但仍需核对');
+    assert.equal(calls.filter(call=>call.method==='PUT').length,1);
+  },req=>{
+    if(req.method==='PUT')return new Promise((resolve,reject)=>{release=()=>reject(new TypeError('network failed'));started();});
+    if(failRead)throw new TypeError('read failed');
+  });
+});
 
 test('open reads saved metadata only; page/filter/preview require no paid call',async()=>{
   await harness(async env=>{
@@ -63,10 +110,12 @@ test('edit exact CAS payload, adopts sanitized meaning and can manually understa
 });
 test('409 keeps edits and blocks mutations until explicit read; selecting the same item cannot clear conflict',async()=>{
   await harness(async env=>{
-    const {manager,els,calls,fixture}=env;await manager.open();select(env);change(els.usage,'保留的草稿');fixture.change();
+    const {manager,els,calls,fixture,scopes}=env;await manager.open();select(env);change(els.usage,'保留的草稿');fixture.change();
     await els.save.click();assert.equal(els.save.disabled,true);assert.equal(els.usage.value,'保留的草稿');assert.match(els.error.textContent,/草稿已保留/);
+    assert.equal(scopes.get('bili-emotes').state,'conflict');
     select(env);await els.save.click();assert.equal(calls.filter(call=>call.method==='PUT').length,1);
     await els.read.click();assert.equal(els.usage.value,'保留的草稿');assert.equal(els.save.disabled,false);
+    assert.equal(scopes.get('bili-emotes').state,'dirty');
     await els.save.click();assert.equal(calls.at(-1).body.expected_revision,5);
   });
 });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 // Compiled UI: preference/current owner, incomplete sync, and a refused editor
 // save. Synthetic data only; mock status carries no identities or credentials.
@@ -11,6 +12,7 @@ export async function checkNotifyBot({ base, context, command, evaluate, waitFor
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${el('tab-notify')}.click()`);
     await waitFor(`${el('notify-status')}.textContent.includes('版本 14')`);
+    await openNotifyPage({ evaluate, waitFor }, 'notifications/account');
   };
   try {
     for (const mode of ['bot-takeover', 'bot-pending']) {
@@ -47,11 +49,11 @@ export async function checkNotifyBot({ base, context, command, evaluate, waitFor
       }
     }
     await open('bot-not-owner');
-    await evaluate(`${el('notify-llm-tab-gate')}.click()`);
+    await openNotifyPage({ evaluate, waitFor }, 'resources/models');
     await waitFor(`${el('notify-llm-management-text')}.textContent.includes('example-primary')`);
     assert.equal(await evaluate(`${el('notify-llm-decide-save')}.disabled`), true);
     await open('bot-takeover');
-    await evaluate(`${el('notify-llm-tab-gate')}.click()`);
+    await openNotifyPage({ evaluate, waitFor }, 'resources/models');
     await waitFor(`!${el('notify-llm-decide-key')}.disabled`);
     await evaluate(`${el('notify-llm-decide-key')}.value='fixture-judge-draft';
       ${el('notify-llm-decide-key')}.dispatchEvent(new Event('input',{bubbles:true}));

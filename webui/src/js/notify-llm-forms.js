@@ -8,7 +8,7 @@ import { bindDialog, bindListboxKeyboard } from './dialog.js';
 import { showNotification } from './dom.js';
 import { botProfileWriteError, formatUtc8 } from './notify-state.js';
 import { settingsWriterView } from './notify-management.js';
-import { parseModelTokens, normalizeLearning, learningProblem, memoryDeletePrecondition } from './notify-llm-view.js';
+import { parseModelTokens, normalizeLearning, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
 import { createLearningReview } from './notify-llm-learning.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
 
@@ -18,6 +18,8 @@ import { modelPair, modelRoleValues, modelRolePlan, LLM_PRESETS, LLM_VISION_TEST
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
+import { revealNotifyTarget } from './notify-navigation.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
 import { bindPersonaPresets } from './notify-llm-preset-forms.js';
 import { bindStickerManager } from './notify-llm-sticker-forms.js';
@@ -81,8 +83,22 @@ export function createLlmPanel({ onReload } = {}) {
     reload: null,
     busy: false,
     dirty: false,
+    commonRevision: null,
+    commonConflict: false,
+    commonPending: null,
+    commonSaving: false,
+    readEpoch: 0,
+    commonTarget: null,
+    providerVersions: null,
+    providerConflict: false,
+    providerPending: false,
+    providerSaving: false,
     searchBusy: false,
+    searchVersions: null,
+    searchConflict: false,
     decideBusy: false,
+    decideVersions: null,
+    decideConflict: false,
     decideKeyTouched: false,
     decideThresholdTouched: false,
     modelRoleDraft: null,
@@ -284,7 +300,7 @@ function setStickerControls(disabled) {
 }
 
 async function reloadPanel() {
-  if (typeof state.reload === 'function') await state.reload();
+  if (typeof state.reload === 'function') return state.reload();
 }
 
 function checkedSwitch(key) {
@@ -298,8 +314,14 @@ function syncSaveConfigEnabled() {
     && state.busy !== true
     && state.view?.ready === true
     && state.writer.writable
+    && !state.commonPending
     && !editing;
   if (els.saveConfig) els.saveConfig.disabled = !canSave;
+  if (els.saveConfig) els.saveConfig.textContent = state.commonSaving ? '正在保存…' : '保存共用AI设置';
+  const reason = !state.view?.ready ? '尚未读取共用AI设置。' : state.commonPending ? '保存结果待核对，请重新读取后确认；不会重复提交。' : state.busy ? '正在完成当前操作。' : !state.writer.writable ? state.writer.text : editing ? '请先完成或取消提供商、搜索源编辑。' : state.commonConflict ? `草稿基于版本 ${state.commonRevision}，当前服务器版本 ${state.view.revision}；保存前需确认。` : state.dirty ? '一起保存全部共用AI草稿，独立卡片仍各自保存。' : '没有未保存的共用AI设置。';
+  setText(document.getElementById('notify-llm-save-reason'), reason);
+  const discard=document.getElementById('notify-llm-config-discard');
+  if(discard){discard.hidden=!state.dirty&&!state.commonPending;discard.disabled=state.busy;}
   const marker = document.getElementById(IDS.configDirty);
   if (marker) marker.hidden = state.dirty !== true;
   const scope = marker?.closest?.('.notify-save-scope')
@@ -312,9 +334,24 @@ function syncSaveConfigEnabled() {
     if (state.dirty) next.push('is-dirty');
     saveState.className = next.join(' ');
   }
+  publishNotifyScope({ id: 'ai', label: '共用AI设置', target: state.commonTarget || IDS.enabled, state: !state.view?.ready ? 'unloaded' : state.commonPending ? 'pending' : state.commonSaving ? 'saving' : state.commonConflict ? 'conflict' : state.dirty ? 'dirty' : 'clean', detail: reason });
+  let comparison=document.getElementById('notify-llm-conflict-current');
+  if(!comparison&&state.commonConflict){comparison=document.createElement('details');comparison.id='notify-llm-conflict-current';els.configError?.parentElement?.append(comparison);}
+  if(comparison){
+    comparison.hidden=!state.commonConflict;
+    if(state.commonConflict&&comparison.dataset.revision!==String(state.view.revision)){
+      comparison.dataset.revision=String(state.view.revision);
+      const title=document.createElement('summary');title.textContent=`比较服务器当前设置（版本 ${state.view.revision}）`;
+      const text=document.createElement('pre');
+      text.textContent=JSON.stringify({'助手开关':state.view.enabled,'开播附句':state.view.commentLive,'置顶内容':state.view.pins,'名字线索':state.view.aliases,'插话意愿':state.view.talk,'回话模型':state.view.model,'Image View 模型':state.view.visionModel,'群模式':state.view.groupModes,'关注主题':state.view.learning?.public_topics,'后续关注秒数':state.view.postBotJudgeSecs},null,2);
+      comparison.replaceChildren(title,text);
+    }
+  }
 }
 
-function markDirty() {
+function markDirty(event) {
+  if (state.commonRevision === null) state.commonRevision = state.view?.revision ?? null;
+  if(event?.target?.id)state.commonTarget=event.target.id;
   state.dirty = true;
   syncSaveConfigEnabled();
 }
@@ -464,6 +501,25 @@ function refreshProviderSection() {
   screen.renderProviders(document, els, state.view, { disabled: state.busy, editing: state.editingProvider !== null });
   refreshModelRoles();
   syncSaveConfigEnabled();
+  publishProvider();
+}
+
+function publishProvider() {
+  const dirty = providerEditDirty();
+  publishNotifyScope({ id: 'providers', label: '提供商设置', target: IDS.providerList,
+    state: state.providerPending ? 'pending' : state.providerSaving ? 'saving' : state.providerConflict ? 'conflict' : dirty ? 'dirty' : 'clean',
+    detail: state.providerPending ? '结果未确认，请重新读取提供商核对。' : state.providerConflict ? '目录已变化，保留原卡片草稿与版本；再次保存需要确认。' : '' });
+  let recovery=document.getElementById('notify-provider-recovery');
+  if(!recovery){
+    recovery=document.createElement('div');recovery.id='notify-provider-recovery';recovery.className='notify-llm-actions';
+    const read=document.createElement('button');read.type='button';read.className='btn-secondary';read.textContent='重新读取提供商核对';
+    read.addEventListener('click',async()=>{if(state.busy)return;const epoch=state.readEpoch;await reloadPanel();if(state.providerPending){state.providerPending.checked=state.readEpoch>epoch;setText(elements().providerResult,state.providerPending.checked?'已重新读取当前目录。密钥不回显；请核对当前配置，或采用服务器目录结束本次编辑。':'读取未完成，保留原操作待核对。');}publishProvider();});
+    const discard=document.createElement('button');discard.type='button';discard.className='btn-secondary';discard.textContent='采用服务器目录，结束核对';
+    discard.addEventListener('click',()=>{if(state.busy||!state.providerPending?.checked)return;if(!window.confirm('结束本次提供商核对并采用刚读取的服务器目录？卡片草稿与暂存密钥会清除，不会再次写入。'))return;state.providerPending=false;cancelProviderEdit();setText(elements().providerResult,'已采用当前服务器目录，未重复提交。');});
+    recovery.append(read,discard);elements().providerResult?.parentElement?.append(recovery);
+  }
+  recovery.hidden=!state.providerPending;
+  for(const button of recovery.querySelectorAll?.('button') || [])button.disabled=state.busy;
 }
 
 function beginProviderEdit(key) {
@@ -472,6 +528,8 @@ function beginProviderEdit(key) {
   if (!provider) return;
   state.providerDraft = state.view.providers.map(cloneProvider);
   state.providerBaseline = JSON.stringify(providersPayload(state.providerDraft, new Map()));
+  state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+  state.providerConflict = false;
   state.editingProvider = key;
   state.providerKeys.clear();
   state.expandedModels.clear();
@@ -495,6 +553,8 @@ function beginProviderAdd() {
   }));
   state.editingProvider = NEW_PROVIDER_ID;
   state.providerBaseline = null;
+  state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+  state.providerConflict = false;
   state.providerKeys.clear();
   state.expandedModels.clear();
   state.openProviderModel = null;
@@ -514,11 +574,14 @@ function providerEditDirty() {
 
 function cancelProviderEdit() {
   if (state.busy || state.editingProvider === null) return false;
+  if (state.providerPending) return false;
   if (providerEditDirty() && typeof window !== 'undefined' && typeof window.confirm === 'function'
     && !window.confirm('放弃这张提供商卡片的未保存修改？角色设置草稿会保留。')) return false;
   state.editingProvider = null;
   state.providerDraft = null;
   state.providerBaseline = null;
+  state.providerVersions = null;
+  state.providerConflict = false;
   state.providerKeys.clear();
   state.expandedModels.clear();
   state.openProviderModel = null;
@@ -566,7 +629,6 @@ function restoreProviderModels(key) {
   state.expandedModels.clear();
   state.openProviderModel = provider.models.length ? `${key}:0` : null;
   refreshProviderSection();
-  markDirty();
 }
 
 function addProviderModel(key) {
@@ -578,7 +640,6 @@ function addProviderModel(key) {
   state.openProviderModel = `${key}:${provider.models.length - 1}`;
   refreshProviderSection();
   providerInput(`notify-llm-model-id-${key}-${provider.models.length - 1}`)?.focus();
-  markDirty();
 }
 
 function removeProviderModel(key, modelIndex) {
@@ -590,7 +651,6 @@ function removeProviderModel(key, modelIndex) {
   state.expandedModels.clear();
   state.openProviderModel = provider.models.length ? `${key}:${Math.min(modelIndex, provider.models.length - 1)}` : null;
   refreshProviderSection();
-  markDirty();
 }
 
 function toggleProviderEfforts(key, modelIndex) {
@@ -613,7 +673,6 @@ function addProviderEffort(key, modelIndex) {
   provider.models[modelIndex] = result.model;
   state.expandedModels.add(`${key}:${modelIndex}`);
   refreshProviderSection();
-  markDirty();
 }
 
 function removeProviderEffort(key, modelIndex, effortIndex) {
@@ -627,7 +686,6 @@ function removeProviderEffort(key, modelIndex, effortIndex) {
   provider.models[modelIndex] = result.model;
   state.expandedModels.add(`${key}:${modelIndex}`);
   refreshProviderSection();
-  markDirty();
 }
 
 // Only declared model capabilities can be selected; additions live in advanced editing.
@@ -644,7 +702,6 @@ function changeProviderReasoning(key, modelIndex, reasoning) {
     showError(elements().providerError, '该型号没有声明这个思考档，请先在「思考档」中配置。');
   }
   refreshProviderSection();
-  markDirty();
 }
 
 // ---------- 获取可用模型 ----------
@@ -744,7 +801,6 @@ function addPickedModels() {
   }
   provider.models = result.models;
   refreshProviderSection();
-  markDirty();
   const parts = [`已添加 ${result.added} 个模型。`];
   if (result.limited) parts.push(`最多 ${LLM_MAX_MODELS} 个模型，还有 ${result.limited} 个没有添加。`);
   if (result.skipped) parts.push(`${result.skipped} 个已在目录里，已跳过。`);
@@ -766,6 +822,7 @@ function setBusy(next) {
   refreshTalkControls();
   applyWriterControls();
   paintLearningSettings();
+  screen.publishMemoryScopes(document,state.view);
 }
 
 function currentModelRoles() {
@@ -908,6 +965,94 @@ function restoreControlDraft(draft) {
   }
 }
 
+function commonDraft() {
+  if (!state.dirty || !state.view?.ready) return null;
+  return {
+    controls: controlDraft([
+      ...['enabled', 'commentLive', 'commentGrace', 'pins', 'aliases', 'talkRange', 'talkValue', 'postBotSeconds',
+        'replyLimitEnabled', 'replyLimit', 'wakeName', 'wakeTopic', 'wakeChance', 'wakeKeywords',
+        'memoryRoomLines', 'memoryRoomChars', 'memoryIdleSecs', 'memoryShortTurns', 'memoryShortChars',
+        'memoryImportance', 'memoryFreshHalfDays', 'memoryEpisodesPerGroup', 'memoryEpisodesTotal',
+        'kbSearchEnabled', 'memeGlossaryEnabled', 'memeLookupEnabled'].map(key => IDS[key]),
+      ...LLM_SWITCHES.map(item => `notify-llm-switch-${item.key}`),
+      ...['topics', 'search', 'batches', 'models', 'searches'].map(key => `notify-llm-learning-${key}`),
+    ]),
+    groupModes: { ...groupModes }, revision: state.commonRevision ?? state.view.revision,
+    roles: state.modelRoleDraft ? { ...state.modelRoleDraft } : null,
+    collection: state.stickersUI?.collectionDraft ? { ...state.stickersUI.collectionDraft } : null,
+    sources: state.knowledgeSourceDraft ? structuredClone(state.knowledgeSourceDraft) : null,
+  };
+}
+
+function restoreCommonDraft(draft) {
+  if (!draft) return;
+  restoreControlDraft(draft.controls);
+  groupModes = draft.groupModes;
+  state.modelRoleDraft = draft.roles;
+  if(state.stickersUI)state.stickersUI.collectionDraft=draft.collection;
+  state.knowledgeSourceDraft=draft.sources;
+  state.commonRevision = draft.revision;
+  state.commonConflict = state.view.revision !== draft.revision;
+  state.dirty = true;
+  paintLearningSettings();
+  refreshTalkControls();
+  screen.updatePinsCount(elements());
+  screen.updateAliasesCount(elements());
+}
+
+function acceptIndependentRevision(before, saved) {
+  if (state.dirty && state.commonRevision === before && Number.isSafeInteger(saved)) state.commonRevision = saved;
+}
+
+function advanceOtherVersions(before, after, except) {
+  for (const name of ['provider', 'search', 'decide']) {
+    if (name === except) continue;
+    const versions=state[`${name}Versions`];
+    if (!versions) continue;
+    if (versions.revision === before.revision && Number.isSafeInteger(after.revision)) versions.revision=after.revision;
+    if (versions.secretRevision === before.secretRevision && Number.isSafeInteger(after.secretRevision)) versions.secretRevision=after.secretRevision;
+  }
+}
+
+function independentDrafts() {
+  if (!state.view?.ready) return {};
+  const search=readSearchForm();
+  const decide=readDecideForm();
+  return {
+    search: searchDirty(state.view.search,search) ? {form:search,versions:state.searchVersions || {revision:state.view.revision,secretRevision:state.view.secretRevision},editing:state.editingSearchProvider} : null,
+    decide: decideDirty(state.view.decide,decide,state.decideKeyTouched) ? {controls:controlDraft(['decideEnabled','decideStyle','decideEndpoint','decideModel','decideThreshold','decidePerHour','decideHourlyEnabled','decideKey'].map(key=>IDS[key])),versions:state.decideVersions || {revision:state.view.revision,secretRevision:state.view.secretRevision},keyTouched:state.decideKeyTouched,thresholdTouched:state.decideThresholdTouched} : null,
+  };
+}
+
+function restoreIndependentDrafts(held) {
+  const els=elements();
+  if(held.search){
+    const {form,versions,editing}=held.search;
+    state.searchVersions=versions;state.searchConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision;
+    state.searchProviderDraft=form.providers;state.searchProviderKeys=form.keys;state.editingSearchProvider=editing;state._searchActiveId=form.activeId;
+    if(els.searchEnabled)els.searchEnabled.checked=form.enabled;
+    if(els.searchMode)els.searchMode.value=form.mode;
+    if(els.searchUses)els.searchUses.value=form.maxUses;
+    refreshSearchProviders();
+  }
+  if(held.decide){
+    const {versions}=held.decide;state.decideVersions=versions;
+    state.decideConflict=versions.revision!==state.view.revision||versions.secretRevision!==state.view.secretRevision;
+    restoreControlDraft(held.decide.controls);state.decideKeyTouched=held.decide.keyTouched;state.decideThresholdTouched=held.decide.thresholdTouched;
+    refreshDecideDirty();
+  }
+}
+
+function revealIssue(issue, errorElement = elements().configError) {
+  showError(errorElement, issue.message);
+  const id = llmIssueTarget(issue.field);
+  if (!id) return;
+  const control = document.getElementById(id);
+  control?.setAttribute('aria-invalid', 'true');
+  if (errorElement?.id) control?.setAttribute('aria-describedby', errorElement.id);
+  if (!revealNotifyTarget(id, { focus: true })) control?.focus?.();
+}
+
 function readTalkForm() {
   const value = elements().talkValue?.value;
   return value === undefined ? normalizeTalk(state.view?.talk) : value.trim() === '' ? NaN : Number(value);
@@ -981,7 +1126,10 @@ function refreshSearchDirty() {
   const els = elements();
   const form = readSearchForm();
   screen.renderSearchControls(els, state.view, { busy: state.searchBusy });
-  screen.renderSearchDirty(els, searchDirty(state.view?.search, form));
+  const dirty=searchDirty(state.view?.search, form);
+  if(dirty&&!state.searchVersions&&state.view)state.searchVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};
+  screen.renderSearchDirty(els, dirty);
+  publishNotifyScope({id:'search',label:'搜索设置',target:IDS.searchEnabled,state:state.searchConflict?'conflict':dirty?'dirty':'clean',detail:state.searchConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
 }
 
 function beginSearchProviderAdd() {
@@ -1122,11 +1270,17 @@ async function testSearch() {
 async function saveSearch() {
   if (state.searchBusy || !state.view?.ready || state.editingSearchProvider !== null) return;
   if (!writerAllows(elements().searchError)) return;
+  if(state.searchConflict){
+    if(!window.confirm('搜索设置已有更新，确认保留当前草稿并按已读取的新版本保存？'))return;
+    state.searchVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};state.searchConflict=false;
+  }
   const els = elements();
   hideError(els.searchError);
   state.searchBusy = true;
   screen.renderSearchControls(els, state.view, { busy: true });
   const form = readSearchForm();
+  const versions=state.searchVersions || state.view;
+  publishNotifyScope({id:'search',label:'搜索设置',target:IDS.searchEnabled,state:'saving'});
   try {
     // 新行 id 为空，让服务端发号；searchProviderKey('') === NEW_SEARCH_PROVIDER_ID，与 keys Map 对齐。
     const providers = form.providers.map(provider => {
@@ -1135,8 +1289,10 @@ async function saveSearch() {
       return next;
     });
     const payload = { ...form, providers, activeId: form.activeId === NEW_SEARCH_PROVIDER_ID ? '' : form.activeId };
-    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch(state.view, payload)));
+    const saved = searchFromResponse(await putJson(LLM_SEARCH_PATH, searchPatch({...state.view,...versions}, payload)));
     if (saved?.search) {
+      acceptIndependentRevision(versions.revision, saved.revision);
+      advanceOtherVersions(versions,saved,'search');
       state.view = {
         ...state.view,
         search: saved.search,
@@ -1148,13 +1304,16 @@ async function saveSearch() {
     state.searchProviderKeys = new Map();
     state.editingSearchProvider = null;
     state._searchActiveId = null;
+    state.searchVersions=null;state.searchConflict=false;
     state.searchBusy = false;
     const next = elements();
     screen.renderSearchInto(document, next, state.view, { busy: false, dirty: false });
+    refreshSearchDirty();
     setText(next.searchResult, '已保存');
     showNotification('搜索设置已保存', 'success');
   } catch (error) {
     if (isConflict(error)) {
+      state.searchConflict=true;
       await reloadPanel();
       // Reload advances revisions; keep the user's search draft for an explicit retry.
       state.searchProviderDraft = form.providers;
@@ -1611,7 +1770,10 @@ function refreshDecideDirty() {
   screen.renderDecideThreshold(els);
   screen.renderDecideControls(els, state.view, { busy: state.decideBusy });
   refreshTalkControls();
-  screen.renderDecideDirty(els, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
+  const dirty=decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched);
+  if(dirty&&!state.decideVersions&&state.view)state.decideVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};
+  screen.renderDecideDirty(els, dirty);
+  publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decideConflict?'conflict':dirty?'dirty':'clean',detail:state.decideConflict?'保留原草稿版本，保存前需核对服务器更改。':''});
   hideError(els.decideError);
 }
 
@@ -1661,17 +1823,25 @@ async function testDecide() {
 async function saveDecide() {
   if (state.decideBusy || !state.view?.ready) return;
   if (!writerAllows(elements().decideError)) return;
+  if(state.decideConflict){
+    if(!window.confirm('接话判定设置已有更新，确认保留当前草稿并按已读取的新版本保存？'))return;
+    state.decideVersions={revision:state.view.revision,secretRevision:state.view.secretRevision};state.decideConflict=false;
+  }
   const els = elements();
   const draft = controlDraft(['decideEnabled', 'decideStyle', 'decideEndpoint', 'decideModel', 'decideThreshold', 'decidePerHour', 'decideHourlyEnabled', 'decideKey'].map(key => IDS[key]));
   const keyTouched = state.decideKeyTouched;
   const thresholdTouched = state.decideThresholdTouched;
+  const versions=state.decideVersions || state.view;
   hideError(els.decideError);
   state.decideBusy = true;
   screen.renderDecideControls(els, state.view, { busy: true });
   setText(els.decideResult, '正在保存判定设置…');
+  publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:'saving'});
   try {
-    const saved = decideFromResponse(await putJson(LLM_DECIDE_PATH, decidePatch(state.view, readDecideForm())));
+    const saved = decideFromResponse(await putJson(LLM_DECIDE_PATH, decidePatch({...state.view,...versions}, readDecideForm())));
     if (!saved) throw new Error('保存未返回判定设置。');
+    acceptIndependentRevision(versions.revision, saved.revision);
+    advanceOtherVersions(versions,saved,'decide');
     state.view = {
       ...state.view,
       decide: saved.decide,
@@ -1681,9 +1851,11 @@ async function saveDecide() {
     state.decideBusy = false;
     state.decideKeyTouched = false;
     state.decideThresholdTouched = false;
+    state.decideVersions=null;state.decideConflict=false;
     const next = elements();
     screen.renderDecideInto(document, next, state.view, { busy: false, dirty: false });
     refreshTalkControls();
+    refreshDecideDirty();
     // renderDecideInto 会清空 result，先重画再写「已保存」。
     setText(next.decideResult, '已保存');
     showNotification('判定设置已保存', 'success');
@@ -1691,6 +1863,7 @@ async function saveDecide() {
     // Read the new revision while preserving this independent form, including
     // write-only key draft and its touched state, for an explicit retry.
     if (isConflict(error)) {
+      state.decideConflict=true;
       await reloadPanel();
       restoreControlDraft(draft);
       state.decideKeyTouched = keyTouched;
@@ -1702,21 +1875,22 @@ async function saveDecide() {
     screen.renderDecideDirty(next, decideDirty(state.view?.decide, readDecideForm(), state.decideKeyTouched));
     setText(next.decideResult, '');
     showError(next.decideError, decideErrorMessage(error));
+    publishNotifyScope({id:'judge',label:'接话判定设置',target:'notify-llm-decide-title',state:state.decideConflict?'conflict':'error',detail:decideErrorMessage(error)});
   }
 }
 
 async function saveConfig() {
   if (state.busy || !state.view?.ready) return;
+  if (state.editingProvider !== null || state.editingSearchProvider !== null) return;
   if (!writerAllows(elements().configError)) return;
+  if (state.commonPending) return;
+  if (state.commonConflict) {
+    if (!window.confirm(`共用AI草稿基于版本 ${state.commonRevision}，服务器已到版本 ${state.view.revision}。确认已比较当前服务器内容，并保留本地草稿继续保存？`)) return;
+    state.commonRevision = state.view.revision;
+    state.commonConflict = false;
+  }
   const els = elements();
-  const draft = controlDraft([
-    ...['enabled', 'commentLive', 'commentGrace', 'pins', 'aliases', 'talkRange', 'talkValue',
-      'postBotSeconds', 'replyLimitEnabled', 'replyLimit', 'wakeName', 'wakeTopic', 'wakeChance', 'wakeKeywords',
-      'memoryRoomLines', 'memoryRoomChars', 'memoryIdleSecs', 'memoryShortTurns', 'memoryShortChars',
-      'memoryImportance', 'memoryFreshHalfDays', 'memoryEpisodesPerGroup', 'memoryEpisodesTotal',
-      'kbSearchEnabled', 'memeGlossaryEnabled', 'memeLookupEnabled'].map(key => IDS[key]),
-    ...LLM_SWITCHES.map(item => `notify-llm-switch-${item.key}`),
-  ]);
+  const startedDraft = commonDraft();
   hideError(els.configError);
   hideError(els.wakeError);
   const wake = wakePatch(readWakeForm(), state.view.wake);
@@ -1725,9 +1899,8 @@ async function saveConfig() {
   const vision = modelPair(roles.vision);
   const collection = stickerManager.settings();
   const learning = readLearning();
-  const capturedGroupModes = { ...groupModes };
-  const learningIssue = learningProblem(learning);
-  if(learningIssue){showError(els.configError,learningIssue);return;}
+  const learningError = learningIssue(learning);
+  if(learningError){revealIssue(learningError);return;}
   const patch = llmPatch({
     groupModes,
     learning,
@@ -1767,63 +1940,74 @@ async function saveConfig() {
   });
   const wakeIssue = validateWake(wake);
   if (wakeIssue) {
-    activateLlmTab('gate');
-    showError(els.wakeError, wakeIssue);
+    revealIssue({ field: 'wake.keywords', message: wakeIssue }, els.wakeError);
     return;
   }
-  const problems = validateLlmPatch(patch);
+  const problems = llmPatchIssues(patch);
   if (problems.length) {
-    if (patch.image_extra_hourly !== undefined && (patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30 || !Number.isInteger(patch.image_extra_hourly))) activateLlmTab('persona');
-    showError(els.configError, problems[0]);
+    revealIssue(problems[0]);
     return;
   }
+  state.commonSaving = true;
+  const submittedRevision = state.commonRevision ?? state.view.revision;
   state.busy = true;
   setBusy(true);
-  setText(els.configResult, '正在保存群助手设置…');
+  setText(els.configResult, '正在保存共用AI设置…');
   try {
-    const result = await putJson('/api/notify', { config: { llm: patch }, expected_revision: state.view.revision });
+    const result = await putJson('/api/notify', { config: { llm: patch }, expected_revision: submittedRevision });
     const saved = result?.data;
     if (!saved || !llmPatchMatches(patch, saved.config?.llm)) {
+      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision };
       setBusy(false);
       setText(els.configResult, '保存未确认生效（可能已被其他节点更新），正在重新读取…');
-      showNotification('群助手设置未确认生效，已重新读取', 'warning');
+      showNotification('共用AI设置结果待核对', 'warning');
       await reloadPanel();
       return;
     }
-    state.modelRoleDraft = null;
+    const latestDraft = commonDraft();
+    const heldIndependent = independentDrafts();
+    const editedDuringSave = JSON.stringify(latestDraft) !== JSON.stringify(startedDraft);
+    if (!editedDuringSave) state.modelRoleDraft = null;
     stickerManager.settingsSaved();
     state.view = llmView(saved);
+    advanceOtherVersions({revision:state.commonRevision},{revision:state.view.revision},'common');
     knowledgeManager.saved();
     state.dirty = false;
+    state.commonRevision = null;
+    state.commonConflict = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
-    setText(els.configResult, '群助手设置已保存');
-    showNotification('群助手设置已保存', 'success');
+    if (editedDuringSave && latestDraft) restoreCommonDraft({ ...latestDraft, revision: state.view.revision });
+    restoreIndependentDrafts(heldIndependent);
+    setText(els.configResult, editedDuringSave ? '已保存提交时的共用AI设置，后续修改仍为草稿。' : '共用AI设置已保存');
+    showNotification('共用AI设置已保存', 'success');
     setBusy(false);
     await reloadPanel();
   } catch (error) {
     setBusy(false);
-    if (botProfileWriteError(error)) {
+    if (error?.body?.data?.outcome === 'committed' || !error?.status) {
+      state.commonPending = { patch, draft: startedDraft, revision: submittedRevision };
+      setText(els.configResult, '');
+      showError(els.configError, '操作结果待核对，请重新读取；不会重复提交。');
+    } else if (botProfileWriteError(error)) {
       setText(els.configResult, '');
       showError(els.configError, botProfileWriteError(error));
     } else if (isConflict(error)) {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
-      showNotification('群助手设置冲突，已重新读取', 'warning');
+      state.commonConflict = true;
+      showNotification('共用AI设置冲突，草稿已保留', 'warning');
       await reloadPanel();
-      restoreControlDraft(draft);
-      groupModes = capturedGroupModes;
-      if(learningElement('topics'))learningElement('topics').value=learning.public_topics.join('\n');
-      if(learningElement('search'))learningElement('search').checked=learning.search_enabled;
-      for(const [id,key] of [['batches','batches_per_scope_hour'],['models','model_attempts_per_hour'],['searches','searches_per_hour']])if(learningElement(id))learningElement(id).value=String(learning[key]);
-      paintLearningSettings();
       refreshModelRoles();
       refreshTalkControls();
       markDirty();
       showError(elements().configError, '设置已被其他窗口改动，当前设置草稿已保留，请核对后重试。');
-    } else if (String(error?.body?.data?.field || '').includes('wake')) {
-      showError(els.wakeError, errorMessage(error));
     } else {
-      showError(els.configError, errorMessage(error));
+      const field = error?.body?.data?.field;
+      const target = llmIssueTarget(field);
+      revealIssue({ field, message: state.commonPending ? '操作结果待核对，请重新读取；不会重复提交。' : errorMessage(error) }, target === IDS.wakeKeywords ? els.wakeError : els.configError);
     }
+  } finally {
+    state.commonSaving = false;
+    setBusy(false);
   }
 }
 
@@ -1855,6 +2039,12 @@ async function saveProviderEditor(key) {
 async function submitProviderTable(providers, keys, successText, options = {}) {
   if (state.busy || !state.view?.ready) return false;
   if (!writerAllows(elements().providerError)) return false;
+  if (state.providerPending) return false;
+  if (state.providerConflict) {
+    if (!window.confirm('提供商目录已有更新。确认已比较当前目录，并保留本地卡片草稿按当前版本保存？')) return false;
+    state.providerVersions = { revision: state.view.revision, secretRevision: state.view.secretRevision };
+    state.providerConflict = false;
+  }
   const els = elements();
   hideError(els.providerError);
   if (options.validate !== false) {
@@ -1865,11 +2055,14 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     }
   }
   const body = { providers: providersPayload(providers, keys) };
-  if (Number.isSafeInteger(state.view.revision)) body.expected_revision = state.view.revision;
-  if (Number.isSafeInteger(state.view.secretRevision)) body.expected_secret_revision = state.view.secretRevision;
+  const versions = state.providerVersions || state.view;
+  if (Number.isSafeInteger(versions.revision)) body.expected_revision = versions.revision;
+  if (Number.isSafeInteger(versions.secretRevision)) body.expected_secret_revision = versions.secretRevision;
+  state.providerSaving = true;
   state.busy = true;
   setBusy(true);
   setText(els.providerResult, '正在保存提供商…');
+  publishProvider();
   try {
     const response = await putJson('/api/notify/llm/providers', body);
     const saved = providerFromResponse(response);
@@ -1883,6 +2076,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
         return !name || provider.name === name;
       });
     if (!complete || !namesMatch) {
+      state.providerPending = { checked: false };
       setText(els.providerResult, '保存未确认生效（可能与其他页签冲突），正在重新读取…');
       showNotification('提供商保存未确认生效，已重新读取', 'warning');
       state.busy = false;
@@ -1892,16 +2086,19 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     }
     state.view.providers = saved.providers;
     clearVisionResult();
+    acceptIndependentRevision(body.expected_revision, saved.revision);
+    advanceOtherVersions({revision:body.expected_revision,secretRevision:body.expected_secret_revision},saved,'provider');
     if (saved.revision !== null) state.view.revision = saved.revision;
     if (saved.secretRevision !== null) state.view.secretRevision = saved.secretRevision;
     state.editingProvider = null;
     state.providerDraft = null;
     state.providerBaseline = null;
+    state.providerVersions = null;
+    state.providerConflict = false;
     state.providerKeys.clear();
     state.expandedModels.clear();
     state.openProviderModel = null;
-    state.dirty = false;
-    screen.renderLlmInto(document, elements(), state.view, { busy: false, dirty: false });
+    screen.renderProviders(document, elements(), state.view, { disabled: false, editing: false });
     refreshModelRoles();
     if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     setText(els.providerResult, successText);
@@ -1914,14 +2111,19 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     state.busy = false;
     setBusy(false);
     if (isConflict(error)) {
+      state.providerConflict = true;
       setText(els.providerResult, providerErrorMessage(error));
       showNotification('提供商列表已在另一个页签更新，已重新读取', 'warning');
       await reloadPanel();
     } else {
+      if (error?.body?.data?.outcome === 'committed' || !error?.status) state.providerPending = { checked: false };
       showError(els.providerError, providerErrorMessage(error));
       setText(els.providerResult, '');
     }
     return false;
+  } finally {
+    state.providerSaving = false;
+    publishProvider();
   }
 }
 
@@ -2004,10 +2206,12 @@ async function editMemberName(localId,key,name,revision) {
   try{
     await postJsonApi('/api/notify/llm/members/name',{local_id:localId,key,name,expected_revision:revision},{replayAfterLogin:false});
     state.memberNameDrafts.delete(draftKey);
+    screen.publishMemoryScopes(document,state.view);
     await reloadPanel();
     return true;
   }catch(error){
     if(draft&&(error?.body?.data?.outcome==='committed'||!error.status))draft.pending=true;
+    screen.publishMemoryScopes(document,state.view);
     showError(elements().memoryError,draft?.pending?'称呼保存结果待确认，请重新读取后核对，草稿已保留。':errorMessage(error));
     return false;
   }
@@ -2137,6 +2341,7 @@ function refreshPersonaDirty() {
   setHidden(els.personaDirty, !personaDirtyNow());
   setText(els.personaEditorTitle, personaEditorHeading(state.personaEditor, state.view?.personas));
   setText(els.personaSave, personaSaveLabel(state.personaEditor));
+  publishNotifyScope({id:'persona',label:'人格卡',target:IDS.personaName,state:personaDirtyNow()?'dirty':'clean'});
 }
 
 function personaLocalError(message) {
@@ -2366,6 +2571,7 @@ function wire() {
   document.getElementById('notify-learning-admin-remove')?.addEventListener('click',()=>saveAdministrator(true));
   const els = elements();
   if (!els.panel) return;
+  for (const event of ['input', 'change']) els.providerList?.addEventListener(event, publishProvider);
   knowledgeManager.wire();
   stickerManager.wire();
   presetManager.wire();
@@ -2514,6 +2720,21 @@ function wire() {
   els.decideSave?.addEventListener('click', saveDecide);
   els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
+  document.getElementById('notify-llm-config-reread')?.addEventListener('click', async () => {
+    if (state.busy) return;
+    await reloadPanel();
+    if (state.commonPending) showError(elements().configError, '已重新读取，保存结果仍待核对；不会重复提交。');
+    syncSaveConfigEnabled();
+  });
+  document.getElementById('notify-llm-config-discard')?.addEventListener('click', () => {
+    if(state.busy||!state.view?.ready)return;
+    if(!window.confirm('放弃全部共用AI草稿，并载入最近读取的服务器设置？独立卡片草稿保留，不会再次提交待核对的写入。'))return;
+    const independent=independentDrafts();
+    state.dirty=false;state.commonRevision=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;
+    knowledgeManager.saved();stickerManager.settingsSaved();
+    screen.renderLlmInto(document,elements(),state.view,{busy:false,dirty:false});paintLearningSettings(true);restoreIndependentDrafts(independent);
+    hideError(elements().configError);hideError(elements().wakeError);syncSaveConfigEnabled();
+  });
   els.providerAdd?.addEventListener('click', () => providerBrowser.openPresets(els.providerAdd));
   providerBrowser.wire();
   els.modelReturn?.addEventListener('click', () => {
@@ -2582,6 +2803,18 @@ function wire() {
   function update(data) {
     releaseWriterControls();
     if (!document.getElementById(IDS.panel)) return;
+    state.readEpoch++;
+    let heldCommon = commonDraft();
+    const heldIndependent = independentDrafts();
+    if (state.commonPending && data?.revision > state.commonPending.revision && llmPatchMatches(state.commonPending.patch, data?.config?.llm)) {
+      if(JSON.stringify(heldCommon)===JSON.stringify(state.commonPending.draft)){
+        heldCommon=null;state.dirty=false;state.modelRoleDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
+      }
+      state.commonPending = null;
+      state.commonRevision = heldCommon ? data.revision : null;
+      state.commonConflict = false;
+      if (heldCommon) heldCommon.revision = data.revision;
+    }
     if (state.editingProvider !== null) collectProviderDom(state.editingProvider);
     providerBrowser.close();
     if (state.picker.open) {
@@ -2594,6 +2827,7 @@ function wire() {
     const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision).vision;
     const previousSecretRevision = state.view?.secretRevision;
     state.view = llmView(data);
+    if (state.providerVersions && (state.providerVersions.revision !== state.view.revision || state.providerVersions.secretRevision !== state.view.secretRevision)) state.providerConflict = true;
     state.memoryPending = state.view.memoryCleanupPending;
     state.dirty = false;
     state.searchBusy = false;
@@ -2606,6 +2840,8 @@ function wire() {
     state.decideThresholdTouched = false;
     screen.renderLlmInto(document, elements(), state.view, { busy: state.busy, dirty: false });
     paintLearningSettings(true);
+    restoreCommonDraft(heldCommon);
+    restoreIndependentDrafts(heldIndependent);
     knowledgeManager.updated();
     refreshModelRoles();
     const roles = currentModelRoles();
@@ -2615,6 +2851,8 @@ function wire() {
     if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
     applyWriterControls();
+    publishProvider();
+    refreshPersonaDirty();
   }
 
   return {

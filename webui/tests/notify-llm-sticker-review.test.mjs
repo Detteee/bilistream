@@ -54,6 +54,56 @@ async function harness(run,options={}){
 }
 const selectFirst=({els})=>els['review-grid'].children[0].click();
 
+test('library detail opens the complete image without selecting it or inventing per-image provenance',async()=>{
+  await harness(async({els,state,current,calls})=>{
+    const tile=els.grid.children[0];
+    assert.equal(tile.tagName,'ARTICLE');
+    const open=tile.children.find(node=>node.className.includes('notify-sticker-image-button'));
+    const details=tile.children.find(node=>node.tagName==='DETAILS');
+    const item=current.stickerGallery.items.find(item=>item.id===tile.dataset.itemId);
+    assert.equal(details.open,false);
+    await open.click();
+    assert.equal(details.open,true);
+    assert.equal(state.stickersUI.selected.size,0);
+    const body=details.children[1];
+    assert.equal(body.children[0].src,`${STICKER_PATH}/${encodeURIComponent(item.file)}`);
+    assert.match(body.textContent,/所属包来源/);
+    if(!item.understanding)assert.match(body.textContent,/群内用途未记录/);
+    details.listeners.get('keydown')({key:'Escape',preventDefault(){},stopPropagation(){}});
+    assert.equal(details.open,false);
+    assert.equal(calls.length,0);
+  });
+});
+
+test('bulk movement confirms exact selected scope and displays only the API changed count',async()=>{
+  await harness(async({els,state,current,calls,confirmations,render})=>{
+    const ui=state.stickersUI;
+    const items=current.stickerGallery.items.filter(item=>item.pack_id===ui.pack).slice(0,2);
+    for(const item of items)ui.selected.add(item.id);
+    ui.targetPack=ui.pack;ui.targetCategory=items[0].category;
+    render();
+    await els.move.click();
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].path,`${STICKER_PATH}/items/bulk`);
+    assert.deepEqual(calls[0].body.ids,items.map(item=>item.id));
+    assert.match(confirmations[0],new RegExp(`已选 ${items.length} 张`));
+    assert.match(confirmations[0],/移到/);
+    assert.equal(els.result.textContent,`已移动 ${items.length} 张图片。`);
+    assert.equal(ui.selected.size,0);
+  });
+});
+
+test('cancelling bulk deletion preserves selection and produces no write',async()=>{
+  await harness(async({els,state,current,calls,confirmations,render})=>{
+    const item=current.stickerGallery.items.find(item=>item.pack_id===state.stickersUI.pack);
+    state.stickersUI.selected.add(item.id);render();
+    await els.delete.click();
+    assert.equal(calls.length,0);
+    assert.equal(state.stickersUI.selected.has(item.id),true);
+    assert.match(confirmations[0],/删除.*已选 1 张/);
+  },{confirm:false});
+});
+
 test('community and GitHub installs use the longer deadline, show progress and block duplicates without changing rules',async context=>{
   const timeouts=[],schedule=globalThis.setTimeout;
   context.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{timeouts.push(delay);return schedule(callback,delay,...args);});

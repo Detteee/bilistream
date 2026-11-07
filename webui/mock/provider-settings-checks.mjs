@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkProviderSettings({ base, context, command, evaluate, waitFor, capture, captureDir }) {
   const element = id => `document.getElementById(${JSON.stringify(id)})`;
@@ -40,7 +41,7 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${element('tab-notify')}.click()`);
     await waitFor(`Boolean(${element('notify-llm-provider-edit-p2')}) && !${element('notify-llm-model-choose')}.disabled`);
-    await evaluate(`${element('notify-llm-tab-channels')}.click()`);
+    await openNotifyPage({evaluate,waitFor},'resources/models');
     assert.equal(await evaluate(`${element('notify-llm-model')}.hidden && ${element('notify-llm-vision-model')}.hidden`), true);
     assert.equal(await evaluate(`${element('notify-llm-provider-list')}.textContent.includes('relay.example') && !${element('notify-llm-provider-list')}.textContent.includes('https://')`), true);
 
@@ -82,6 +83,10 @@ export async function checkProviderSettings({ base, context, command, evaluate, 
     await waitFor(`${element('notify-llm-provider-result')}.textContent.includes('另一个页签')`);
     assert.equal(await evaluate(`${element('notify-llm-model-ctx-p1-1')}.value`), '64k');
     assert.equal(await evaluate(`${element('notify-llm-provider-name-p1')}.value`), '直接提供商 · 保存后的目录');
+    const beforeRetry=(await writes()).length;
+    await evaluate(`window.confirm=()=>false;${element('notify-llm-provider-save-p1')}.click()`);
+    assert.equal((await writes()).length,beforeRetry,'conflict confirmation cancellation never writes');
+    await evaluate('window.confirm=()=>true');
     await evaluate(`${element('notify-llm-provider-save-p1')}.click()`);
     await waitFor(`${element('notify-llm-provider-result')}.textContent.includes('已保存')`);
     assert.equal(await evaluate(`${element('notify-llm-model')}.value`), pair('p1', 'same-model'));

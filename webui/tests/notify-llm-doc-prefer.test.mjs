@@ -276,6 +276,7 @@ test('renderKnowledgeInto: dual doc prefer and removable missing sources; classe
   const docs = normalizeKnowledgeDocs(SAMPLE_DOCS);
   const doc = {
     createElement(tag) { return new FakeElement(tag); },
+    getElementById(id) { return Object.values(els).find(node=>node.id===id) || null; },
   };
   renderKnowledgeInto(doc, els, {
     ready: true,

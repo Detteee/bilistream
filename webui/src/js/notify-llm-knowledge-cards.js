@@ -1,5 +1,6 @@
 // Render the unified source list and full-text editor from panel-owned state.
 import { knowledgeSourceRows, knowledgeSourceRules, knowledgeDraftDirty, knowledgeDownloadPath } from './notify-llm-knowledge-view.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 
 function el(doc,tag,className,text) {
   const node=doc.createElement(tag); if(className) node.className=className;
@@ -27,6 +28,9 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
   const allRows=knowledgeSourceRows(view,rules);
   const filter=state.knowledgeFilter || 'all';
   const rows=allRows.filter(row=>filter==='all' || (filter==='glossary' ? row.doc?.kind==='glossary' : filter==='packs' ? Boolean(row.pack) : Boolean(row.doc)));
+  const focused=doc.activeElement?.dataset;
+  const previousIndex=Array.from(els.knowledgeList?.children || []).findIndex(row=>row.dataset.sourceKey===focused?.sourceKey);
+  const focusTargets=new Map();
   if(els.knowledgeCount) els.knowledgeCount.textContent=`${view?.knowledge?.length || 0} 份文档`;
   if(els.knowledgeEmpty) {els.knowledgeEmpty.hidden=rows.length>0;els.knowledgeEmpty.textContent=filter==='all'?'还没有文档。新建一份梗词或说明文档，也可以上传已有文件。':'没有符合筛选的来源。';}
   if(els.knowledgeFilter) {els.knowledgeFilter.value=filter;els.knowledgeFilter.disabled=disabled;}
@@ -43,9 +47,11 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
     if(row.doc?.source_pack) {const opt=el(doc,'option','','跟随知识包');opt.value='inherit';select.append(opt);}
     for(const [value,label] of [['off','关'],['search','按需'],['always','常驻']]) {const opt=el(doc,'option','',label);opt.value=value;select.append(opt);}
     select.value=row.inherited ? 'inherit' : row.usage.reply;
+    select.setAttribute('aria-label',`回话用法 · ${row.title}`);
     select.addEventListener('change',()=>handlers.changeKnowledgeSource?.(row.key,select.value,row.usage));modeLabel.append(select);
     const caption=el(doc,'label','notify-llm-check-row notify-llm-source-caption');
     const input=el(doc,'input','notify-llm-source-caption-input');input.type='checkbox';input.dataset.sourceKey=row.key;input.checked=row.usage.caption;input.disabled=writeDisabled;input.dataset.knowledgeWrite='';
+    input.setAttribute('aria-label',`开播附句 · ${row.title}`);
     input.addEventListener('change',()=>handlers.changeKnowledgeCaption?.(row.key,input.checked,row.usage));caption.append(input,el(doc,'span','','开播附句'));
     const actions=el(doc,'div','notify-llm-source-actions');
     if(row.doc) {
@@ -54,12 +60,26 @@ export function renderKnowledgeManager(doc,els,view,state,handlers,disabled=fals
       const remove=button(doc,'删除',writeDisabled,()=>handlers.deleteKnowledge?.(row.doc.id,row.title));remove.className+=' btn-danger';remove.dataset.knowledgeWrite='';actions.append(remove);
     } else if(row.pack) {const importButton=button(doc,'导入文档',writeDisabled,()=>handlers.selectKnowledgeImport?.(row.pack.id));importButton.dataset.knowledgeWrite='';actions.append(importButton);}
     else if(row.missing) {const remove=button(doc,'移除来源',writeDisabled,()=>handlers.removeKnowledgeSource?.(row.key));remove.dataset.knowledgeWrite='';actions.append(remove);}
+    const controls=[select,input,...actions.children];
+    for(const [index,control] of controls.entries()) {
+      control.dataset.sourceKey=row.key;control.dataset.knowledgeSourceFocus=String(index);
+      if(index>1)control.setAttribute('aria-label',`${control.textContent} · ${row.title}`);
+    }
+    focusTargets.set(row.key,controls);
     node.append(info,modeLabel,caption,actions);return node;
   }));
   renderEditor(doc,els,view,state,handlers,disabled);
   renderImport(doc,els,view,state,handlers,disabled);
   renderPreview(doc,els,view,state,disabled);
   updateKnowledgeAvailability(els,state,disabled);
+  publishNotifyScope({id:'knowledge-document',label:state.knowledgeDraft?.title?`文档「${state.knowledgeDraft.title}」`:'知识文档',
+    target:'notify-llm-knowledge-editor',state:state.knowledgePublicationPending?'pending':knowledgeDraftDirty(state.knowledgeDraft)?'dirty':'clean'},doc);
+  if(focused?.knowledgeSourceFocus!==undefined && previousIndex>=0) {
+    const retained=focusTargets.get(focused.sourceKey);
+    const fallback=focusTargets.get(rows[Math.min(previousIndex,rows.length-1)]?.key);
+    const target=retained?.[Number(focused.knowledgeSourceFocus)] || fallback?.[0] || els.knowledgeFilter;
+    if(target && !target.disabled)target.focus?.({preventScroll:true});
+  }
 }
 
 export function updateKnowledgeAvailability(els,state,disabled=false) {
@@ -120,16 +140,32 @@ function renderImport(doc,els,view,state,handlers,disabled) {
 function renderPreview(doc,els,view,state,disabled) {
   if(els.knowledgePreviewGroup) {
     const value=els.knowledgePreviewGroup.value || '';
-    const all=el(doc,'option','','全部群共用');all.value='';
+    const all=el(doc,'option','','未指定群（私聊上下文）');all.value='';
     els.knowledgePreviewGroup.replaceChildren(all,...(view.assistantGroups || []).map(group=>{const option=el(doc,'option','',group.label);option.value=String(group.local_id);return option;}));
     els.knowledgePreviewGroup.value=value;els.knowledgePreviewGroup.disabled=disabled;
   }
   if(els.knowledgePreviewRun) els.knowledgePreviewRun.disabled=disabled;
-  if(els.knowledgePreviewResult) els.knowledgePreviewResult.replaceChildren(...(state.knowledgePreview || []).map(section=>{
+  renderKnowledgePreview(doc,els,state);
+}
+
+export function renderKnowledgePreview(doc,els,state) {
+  if(!els.knowledgePreviewResult)return;
+  const rows=[];
+  if(state.knowledgePreview && state.knowledgePreviewRequest) {
+    const request=state.knowledgePreviewRequest;
+    const changed=String(els.knowledgePreviewText?.value || '').trim()!==request.text
+      || (Number(els.knowledgePreviewGroup?.value)||null)!==request.localId;
+    rows.push(el(doc,'p','settings-help-text',`预览请求：${request.label} · ${request.text}。按已保存规则读取。`));
+    rows.push(el(doc,'p','settings-help-text',request.modelCalled===false?'服务器未调用模型；以下是参考文本，不包含逐条来源回显。':'以下是参考文本；模型调用状态未回传。'));
+    if(state.knowledgePreviewFailed)rows.push(el(doc,'p','settings-help-text','重新读取失败，以下保留上次成功预览。'));
+    if(changed)rows.push(el(doc,'p','settings-help-text','输入已修改，以下仍是上次请求的结果。'));
+  }
+  rows.push(...(state.knowledgePreview || []).map(section=>{
     const node=el(doc,'div','notify-llm-reference-preview');
-    node.append(el(doc,'strong','',`${section.label} · ${section.items} 条`));
+    node.append(el(doc,'strong','',`${section.label} · ${section.items} 条${Number.isSafeInteger(section.chars)?` · ${section.chars} 字符`:''}`));
     for(const line of section.lines || []) node.append(el(doc,'p','',line));
     if(!section.items) node.append(el(doc,'p','settings-help-text','这次没有命中。'));
     return node;
   }));
+  els.knowledgePreviewResult.replaceChildren(...rows);
 }

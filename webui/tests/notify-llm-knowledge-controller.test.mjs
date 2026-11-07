@@ -132,6 +132,56 @@ test('missing source removal edits only the source draft and survives the settin
   });
 });
 
+test('source changes retain keyboard focus and removing a missing source focuses the next usable row', async () => {
+  await harness(async ({ els, view, render, calls }) => {
+    view.knowledgeSources={existing:{reply:'search',caption:false},missing:{reply:'off',caption:false}};
+    render();
+    const select=els.knowledgeList.children.find(row=>row.dataset.sourceKey==='existing').children[1].children[1];
+    select.focus();select.value='always';select.dispatch('change');
+    const focused=document.activeElement;
+    assert.notEqual(focused,select);
+    assert.equal(focused.dataset.sourceKey,'existing');
+    assert.equal(focused.value,'always');
+    assert.match(focused['aria-label'],/回话用法.*原文档/);
+    const caption=els.knowledgeList.children.find(row=>row.dataset.sourceKey==='existing').children[2].children[0];
+    caption.focus();caption.checked=true;caption.dispatch('change');
+    assert.equal(document.activeElement.dataset.knowledgeSourceFocus,'1');
+    assert.equal(document.activeElement.checked,true);
+    const remove=els.knowledgeList.children.find(row=>row.dataset.sourceKey==='missing').children[3].children[0];
+    remove.focus();await remove.click();
+    assert.notEqual(document.activeElement,remove);
+    assert.ok(els.knowledgeList.children.some(row=>row.dataset.sourceKey===document.activeElement.dataset.sourceKey));
+    assert.equal(calls.length,0);
+  });
+});
+
+test('knowledge preview retains its request scope through late response, input edits and failed refresh', async () => {
+  let resolvePreview;
+  let previews=0;
+  await harness(async ({ els, state, calls }) => {
+    els.knowledgePreviewGroup.value='1';
+    els.knowledgePreviewText.value='原先的问题';
+    const pending=els.knowledgePreviewRun.click();
+    await new Promise(resolve=>setImmediate(resolve));
+    els.knowledgePreviewText.value='后来的问题';els.knowledgePreviewText.dispatch('input');
+    resolvePreview(reply(200,{sections:[{label:'知识',items:1,chars:4,lines:['旧查询结果']}],model_called:false}));
+    await pending;
+    assert.deepEqual(calls[0].body,{text:'原先的问题',local_id:1});
+    assert.equal(state.knowledgePreviewRequest.label,'群一');
+    assert.match(els.knowledgePreviewResult.textContent,/群一.*原先的问题/);
+    assert.match(els.knowledgePreviewResult.textContent,/输入已修改/);
+    assert.match(els.knowledgePreviewResult.textContent,/4 字符/);
+    els.knowledgePreviewGroup.value='2';els.knowledgePreviewGroup.dispatch('change');
+    assert.doesNotMatch(els.knowledgePreviewResult.textContent,/预览请求：群二/);
+    await els.knowledgePreviewRun.click();
+    assert.match(els.knowledgePreviewResult.textContent,/重新读取失败.*上次成功预览/);
+    assert.match(els.knowledgePreviewResult.textContent,/旧查询结果/);
+    assert.equal(state.knowledgePreviewRequest.localId,1);
+    assert.equal(calls.length,2);
+  },{respond:call=>call.path.endsWith('/preview') ? ++previews===1
+    ? new Promise(resolve=>{resolvePreview=resolve;}) : reply(503,{},'暂时不能预览') : null});
+});
+
 test('missing source removal controls and direct handler obey writer, busy and pending publication guards', async () => {
   await harness(async ({ els, state, view, manager, calls, dirtyMarks, render }) => {
     view.knowledgeSources={removed:{reply:'off',caption:false}};

@@ -91,6 +91,9 @@ document.addEventListener('bilistream:open-judge-settings', () => {
 document.addEventListener('bilistream:open-ai-usage', event => {
   if (analytics.queueUsageTarget(event.detail)) activateView('analytics');
 });
+document.addEventListener('bilistream:show-ai-usage', () => {
+  if (analytics.queueWorkspace('usage')) activateView('analytics');
+});
 
 function loadViewData(name) {
   switch (name) {

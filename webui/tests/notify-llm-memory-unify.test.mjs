@@ -116,6 +116,49 @@ test('member name drafts keep their own CAS through filtering and later platform
   assert.equal(state.memberNameDrafts.get('1:opaque-key').revision,4);
 });
 
+test('member pending scopes retain distinct identities through filtering without repainting input', () => {
+  const state=createCardsState();const cards=bindCards(state);const els=elements();const events=[];
+  for(const [key,element] of Object.entries(els))element.id=IDS[key];
+  const find=(element,id)=>element.id===id?element:element.children.map(child=>find(child,id)).find(Boolean);
+  const memoryDoc={...doc,dispatchEvent:event=>events.push(event),getElementById:id=>Object.values(els).map(element=>find(element,id)).find(Boolean)};
+  const current={memory:[],memberProfiles:[1,2].map(local_id=>({...members[0],local_id,group:'同名群',names:{revision:4,preferred:{value:'同名成员'}}}))};
+  const scope=id=>events.findLast(event=>event.detail.id===id)?.detail;
+  cards.renderMemoryInto(memoryDoc,els,current);
+  const input=memoryDoc.getElementById('notify-llm-member-name-1%3Aopaque-key');
+  memoryDoc.activeElement=input;input.value='private first draft';input.listeners.get('input')();
+  assert.equal(memoryDoc.getElementById(input.id),input);assert.equal(memoryDoc.activeElement,input);
+  assert.equal(scope('qq-name-1%3Aopaque-key').state,'dirty');
+  assert.equal(scope('qq-name-1%3Aopaque-key').target,input.id);
+  const second=memoryDoc.getElementById('notify-llm-member-name-2%3Aopaque-key');
+  second.value='private second draft';second.listeners.get('input')();
+  assert.equal(scope('qq-name-2%3Aopaque-key').state,'dirty');
+  assert.ok(!JSON.stringify(events).includes('private first draft'));
+  assert.ok(!JSON.stringify(events).includes('private second draft'));
+  state.memoryFilters.query='no match';cards.renderMemoryInto(memoryDoc,els,current);
+  assert.equal(els.memoryGroups.children.length,0);
+  assert.equal(scope('qq-name-1%3Aopaque-key').state,'dirty');
+  assert.equal(scope('qq-name-1%3Aopaque-key').target,IDS.memoryFilterGroup);
+  assert.match(scope('qq-name-1%3Aopaque-key').detail,/筛选/);
+  state.memberNameDrafts.get('1:opaque-key').pending=true;
+  cards.publishMemoryScopes(memoryDoc,current);
+  assert.equal(scope('qq-name-1%3Aopaque-key').state,'pending');
+  state.memoryFilters.query='';
+  current.memberProfiles[0].names={revision:5,preferred:{value:'different server name'}};
+  cards.renderMemoryInto(memoryDoc,els,current);
+  assert.equal(scope('qq-name-1%3Aopaque-key').state,'pending');
+  assert.equal(state.memberNameDrafts.get('1:opaque-key').revision,4);
+  current.memberProfiles[0].names.preferred.value='private first draft';
+  cards.renderMemoryInto(memoryDoc,els,current);
+  assert.equal(scope('qq-name-1%3Aopaque-key').state,'clean');
+  assert.equal(scope('qq-name-2%3Aopaque-key').state,'dirty');
+  const originalConfirm=globalThis.confirm;globalThis.confirm=()=>true;
+  try{
+    const editor=els.memoryGroups.children[1].children[0].children[3];
+    editor.children.find(child=>child.textContent==='载入已保存称呼').listeners.get('click')();
+    assert.equal(scope('qq-name-2%3Aopaque-key').state,'clean');
+  }finally{if(originalConfirm===undefined)delete globalThis.confirm;else globalThis.confirm=originalConfirm;}
+});
+
 test('pending memory cleanup remains visible after settings readback without inventing a completed clear', () => {
   const state=createCardsState();const cards=bindCards(state);const els=elements();
   const view=llmView({config:{llm:{}},llm:{memory:[],members:[],memory_cleanup_pending:true}});

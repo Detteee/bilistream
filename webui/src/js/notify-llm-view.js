@@ -1502,15 +1502,17 @@ export function normalizeLearning(raw = {}) {
   };
 }
 
-export function learningProblem(value) {
+export function learningIssue(value) {
   if (value.public_topics.length > 32 || new Set(value.public_topics).size !== value.public_topics.length
     || value.public_topics.some(topic => !topic.trim() || topic !== topic.trim() || Array.from(topic).length > 64
-      || new TextEncoder().encode(topic).length > 192 || /[\u0000-\u001f\u007f]|:\/\/|^www\./u.test(topic))) return '关注主题最多 32 个，每行 1–64 字，不重复且不含网址。';
+      || new TextEncoder().encode(topic).length > 192 || /[\u0000-\u001f\u007f]|:\/\/|^www\./u.test(topic))) return { field: 'learning.public_topics', message: '关注主题最多 32 个，每行 1–64 字，不重复且不含网址。' };
   for (const [key, max, label] of [['batches_per_scope_hour',6,'每群整理批数'],['model_attempts_per_hour',1200,'模型调用上限'],['searches_per_hour',120,'搜索调用上限']]) {
-    if (!Number.isInteger(value[key]) || value[key] < 1 || value[key] > max) return `${label}请填写 1–${max} 的整数。`;
+    if (!Number.isInteger(value[key]) || value[key] < 1 || value[key] > max) return { field: `learning.${key}`, message: `${label}请填写 1–${max} 的整数。` };
   }
-  return '';
+  return null;
 }
+
+export const learningProblem = value => learningIssue(value)?.message || '';
 
 export function llmView(data) {
   const root = data && typeof data === 'object' ? data : null;
@@ -2859,20 +2861,34 @@ function charLength(value) {
 }
 
 // 配置补丁现在只管开关/接话模型/置顶；提供商走独立保存路径。
-export function validateLlmPatch(patch) {
+export function llmPatchIssues(patch) {
   const problems = [];
-  if (patch?.talk !== undefined && (!Number.isInteger(patch.talk) || patch.talk < 0 || patch.talk > 100)) problems.push('插话意愿请填写 0–100 的整数。');
-  if (patch?.reply_tasks_per_hour !== undefined && patch.reply_tasks_per_hour !== null && (!Number.isInteger(patch.reply_tasks_per_hour) || patch.reply_tasks_per_hour < 1 || patch.reply_tasks_per_hour > 600)) problems.push('回话任务启动上限请填写每群每小时 1–600 次，或关闭限制。');
-  if (patch?.post_bot_judge_secs !== undefined && (!Number.isInteger(patch.post_bot_judge_secs) || patch.post_bot_judge_secs < 60 || patch.post_bot_judge_secs > 300)) problems.push('留意后续请填写 60–300 秒的整数。');
-  if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) problems.push('Image View 模型需要同时选择提供商和型号。');
-  if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) problems.push('额外 Image View 调用上限需为每小时 1–30 次。');
+  const add = (field, message) => problems.push({ field, message });
+  if (patch?.talk !== undefined && (!Number.isInteger(patch.talk) || patch.talk < 0 || patch.talk > 100)) add('talk', '插话意愿请填写 0–100 的整数。');
+  if (patch?.reply_tasks_per_hour !== undefined && patch.reply_tasks_per_hour !== null && (!Number.isInteger(patch.reply_tasks_per_hour) || patch.reply_tasks_per_hour < 1 || patch.reply_tasks_per_hour > 600)) add('reply_tasks_per_hour', '回话任务启动上限请填写每群每小时 1–600 次，或关闭限制。');
+  if (patch?.post_bot_judge_secs !== undefined && (!Number.isInteger(patch.post_bot_judge_secs) || patch.post_bot_judge_secs < 60 || patch.post_bot_judge_secs > 300)) add('post_bot_judge_secs', '留意后续请填写 60–300 秒的整数。');
+  if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) add('vision_model', 'Image View 模型需要同时选择提供商和型号。');
+  if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) add('image_extra_hourly', '额外 Image View 调用上限需为每小时 1–30 次。');
   const pinIssue = pinsProblem(patch?.pins);
-  if (pinIssue) problems.push(pinIssue);
+  if (pinIssue) add('pins', pinIssue);
   const aliasIssue = aliasesProblem(patch?.aliases);
-  if (aliasIssue) problems.push(aliasIssue);
+  if (aliasIssue) add('aliases', aliasIssue);
   const wakeIssue = validateWake(patch?.wake);
-  if (wakeIssue) problems.push(wakeIssue);
+  if (wakeIssue) add('wake.keywords', wakeIssue);
   return problems;
+}
+
+export const validateLlmPatch = patch => llmPatchIssues(patch).map(issue => issue.message);
+
+export function llmIssueTarget(field) {
+  const targets = {
+    talk: IDS.talkValue, reply_tasks_per_hour: IDS.replyLimit, post_bot_judge_secs: IDS.postBotSeconds,
+    vision_model: IDS.visionChoose, vision_provider: IDS.visionChoose, image_extra_hourly: 'notify-sticker-collect-budget',
+    pins: IDS.pins, aliases: IDS.aliases, wake: IDS.wakeKeywords, 'wake.keywords': IDS.wakeKeywords,
+    'learning.public_topics': 'notify-llm-learning-topics', 'learning.batches_per_scope_hour': 'notify-llm-learning-batches',
+    'learning.model_attempts_per_hour': 'notify-llm-learning-models', 'learning.searches_per_hour': 'notify-llm-learning-searches',
+  };
+  return targets[String(field || '').replace(/^(?:config\.)?llm\./, '')] || null;
 }
 
 export function baseUrlProblem(value) {

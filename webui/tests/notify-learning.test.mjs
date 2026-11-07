@@ -5,6 +5,92 @@ const { changeDiff, filterChanges, createReviewState, createLearningReview, audi
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
 
+function reviewHarness(read, write = async () => ({ success: true })) {
+  const nodes=new Map();
+  const created=[];
+  class Element {
+    constructor(tag){this.tagName=tag.toUpperCase();this.children=[];this.dataset={};this.listeners={};this.classList={toggle(){}};this.textContent='';this.value='';this.scrollTop=0;}
+    append(...children){for(const child of children){if(child&&typeof child==='object')child.parentElement=this;this.children.push(child);}}
+    replaceChildren(...children){this.children=[];this.append(...children);}
+    setAttribute(key,value){this[key]=value;}
+    addEventListener(name,handler){this.listeners[name]=handler;}
+    querySelector(selector){return this.querySelectorAll(selector)[0] || null;}
+    querySelectorAll(selector){return this.children.filter(child=>typeof child==='object').flatMap(child=>[(selector==='h4'&&child.tagName==='H4'||selector==='details'&&child.tagName==='DETAILS'||selector==='details[open]'&&child.tagName==='DETAILS'&&child.open||selector==='[data-learning-mutation]'&&child.dataset.learningMutation||selector==='[data-learning-access]'&&Object.hasOwn(child.dataset,'learningAccess')||selector==='[data-learning-resume]'&&Object.hasOwn(child.dataset,'learningResume'))?child:null,...child.querySelectorAll(selector)]).filter(Boolean);}
+    focus(){doc.activeElement=this;}
+    contains(other){return other===this||this.children.some(child=>child?.contains?.(other));}
+  }
+  const doc={activeElement:null,getElementById:id=>nodes.get(id)||created.find(item=>item.id===id),createElement:tag=>{const item=new Element(tag);created.push(item);return item;},querySelectorAll:()=>[],addEventListener(){},dispatchEvent(){}};
+  for(const id of ['list','empty','summary','overview','batches','detail','message','kind','state','query','refresh','panel'])nodes.set(`notify-learning-${id}`,new Element('div'));
+  const controller=createLearningReview({doc,read,write,canWrite:()=>true,confirm:()=>true});
+  return {controller,doc,get:id=>nodes.get(`notify-learning-${id}`)};
+}
+const later=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
+const change = (id='first',kind='knowledge') => ({id,kind,author:'learning',topic:id,predicate:'meaning',context:'context',status:'observed',at:1});
+const detail = (id='first',kind='knowledge') => {
+  const value={...change(id,kind),text:'原始内容',audience:{kind:'global'}};
+  const current={id:`entry-${id}`,revision:1,value};
+  return {change:{...change(id,kind),after:current,before:null},current,evidence:[],can_revert:true};
+};
+const ok = data => ({success:true,data});
+
+test('learning initial error, confirmed empty and filtered no-match use different states',async()=>{
+  let payload=null;
+  const env=reviewHarness(async()=>{if(!payload)throw new Error('offline');return ok(payload);});
+  env.controller.wire();
+  assert.match(env.get('empty').textContent,/尚未读取/);
+  await env.controller.refresh();
+  assert.match(env.get('empty').textContent,/读取失败/);
+  assert.equal(env.controller.state.loaded,false);
+  payload={changes:[],publication:'current'};
+  await env.controller.refresh();
+  assert.match(env.get('empty').textContent,/没有学习变化/);
+  payload={changes:[change()]};
+  await env.controller.refresh();env.controller.changeFilter('query','不会匹配');
+  assert.match(env.get('empty').textContent,/没有匹配项/);
+});
+
+test('slow learning detail cannot return after filter, close, or a newer selection',async()=>{
+  const pending=[];
+  const env=reviewHarness(path=>{if(path.endsWith('/learning'))return Promise.resolve(ok({changes:[change(),change('second','style')]}));const wait=later();pending.push({path,wait});return wait.promise;});
+  await env.controller.refresh();
+  const first=env.controller.open('first');
+  env.controller.changeFilter('kind','style');
+  pending[0].wait.resolve(ok(detail()));await first;
+  assert.equal(env.controller.state.selected,null);assert.equal(env.controller.state.detail,null);assert.equal(env.get('detail').hidden,true);
+  const closed=env.controller.open('second');env.controller.close();pending[1].wait.resolve(ok(detail('second','style')));await closed;
+  assert.equal(env.controller.state.detail,null);
+  env.controller.changeFilter('kind','');
+  const older=env.controller.open('first');const newer=env.controller.open('second');
+  pending[3].wait.resolve(ok(detail('second','style')));await newer;
+  pending[2].wait.resolve(ok(detail()));await older;
+  assert.equal(env.controller.state.selected,'second');assert.equal(env.controller.state.detail.change.id,'second');
+});
+
+test('refresh detail is guarded by selection while stale retained content cannot mutate',async()=>{
+  let slow=false;let failed=false;const wait=later();
+  const env=reviewHarness(async path=>{if(failed)throw new Error('offline');if(path.endsWith('/learning'))return ok({changes:[change()]});return slow?wait.promise:ok(detail());});
+  await env.controller.refresh();await env.controller.open('first');
+  const retained=env.controller.state.detail;
+  failed=true;await env.controller.refresh();
+  assert.equal(env.controller.state.detail,retained);assert.equal(env.controller.state.stale,true);assert.equal(env.controller.state.mutationAllowed(true),false);
+  assert.match(env.get('summary').textContent,/上次读取.*内容陈旧/);
+  failed=false;slow=true;
+  const refresh=env.controller.refresh();await Promise.resolve();await Promise.resolve();
+  env.controller.close();wait.resolve(ok(detail()));await refresh;
+  assert.equal(env.controller.state.selected,null);assert.equal(env.controller.state.detail,null);
+});
+
+test('unchanged learning refresh keeps detail identity, scroll, and dirty revision',async()=>{
+  const env=reviewHarness(async path=>ok(path.endsWith('/learning')?{changes:[change()]}:detail()));
+  await env.controller.refresh();await env.controller.open('first');
+  const host=env.get('detail');const heading=host.children[0];host.scrollTop=91;
+  const draft=env.controller.state.editDraft(detail().current);draft.text='保留编辑';draft.dirty=true;
+  await env.controller.refresh();
+  assert.equal(host.children[0],heading);assert.equal(host.scrollTop,91);
+  assert.equal(env.controller.state.drafts.get('entry-first').text,'保留编辑');
+  assert.equal(env.controller.state.drafts.get('entry-first').expected_revision,1);
+});
+
 test('diff keeps context and shows exact removed and added lines independently', () => {
   assert.deepEqual(changeDiff('主题\n45\n结束','主题\n50\n结束'),[
     {kind:'same',text:'主题'},{kind:'removed',text:'45'},{kind:'added',text:'50'},{kind:'same',text:'结束'},
@@ -98,8 +184,10 @@ test('read-only learning review can open canonical usage without writes or losin
   assert.equal(buttons.length,2);
   assert.equal(buttons[0].disabled,undefined);
   buttons[0].click();buttons[1].click();
-  assert.ok(events.every(event=>event.type==='bilistream:open-ai-usage'&&event.detail.batchId==='canonical_001'));
-  assert.deepEqual(events[0].detail,events[1].detail);
+  const usageEvents=events.filter(event=>event.type==='bilistream:open-ai-usage');
+  assert.equal(usageEvents.length,2);
+  assert.ok(usageEvents.every(event=>event.detail.batchId==='canonical_001'));
+  assert.deepEqual(usageEvents[0].detail,usageEvents[1].detail);
   assert.equal(review.state.drafts.get('entry').text,'未保存草稿');
   assert.equal(rows[2].children.some(child=>child.tagName==='button'),false);
   assert.match(rows[3].textContent,/多个入口不会重复计数/);

@@ -1,5 +1,7 @@
 import { getJson, jsonRequest } from './api.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
+import { revealNotifyTarget } from './notify-navigation.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import { formatUtc8 } from './notify-state.js';
 
 const PATH = '/api/notify/llm/learning';
@@ -99,9 +101,10 @@ export function pendingCompleted(pending, detail, changes) {
 export function createReviewState() {
   return {
     changes:[], batches:[], corrections:[], publication:'unknown', selected:null, detail:null, filter:{}, busy:false, pending:null, drafts:new Map(), revertSelections:new Map(),
-    receive(data) { this.changes=data.changes || []; this.batches=data.batches || []; this.corrections=data.corrections || []; this.publication=data.publication || 'unknown'; },
-    select(id, detail) { this.selected=id; this.detail=detail; },
-    mutationAllowed(writable) { return writable && !this.busy && !this.pending; },
+    loaded:false, stale:false, error:'', detailLoading:false, selectionVersion:0, updatedAt:null,
+    receive(data) { this.changes=data.changes || []; this.batches=data.batches || []; this.corrections=data.corrections || []; this.publication=data.publication || 'unknown'; this.loaded=true; this.stale=false; this.error=''; this.updatedAt=Math.floor(Date.now()/1000); },
+    select(id, detail) { this.selectionVersion++; this.selected=id; this.detail=detail; this.detailLoading=false; },
+    mutationAllowed(writable) { return writable && this.loaded && !this.stale && !this.detailLoading && !this.busy && !this.pending; },
     markPending(id, operation, request, committed=false) { this.pending={id,operation,request,committed,checked:false}; },
     editDraft(entry) {
       const held=this.drafts.get(entry.id);
@@ -114,26 +117,61 @@ export function createReviewState() {
 
 export function createLearningReview({ doc=document, read=getJson, write=jsonRequest, canWrite=()=>false, writeHint=()=>'', confirm=text=>window.confirm(text) }={}) {
   const state=createReviewState();
+  const rowNodes=new Map();
+  let detailSignature='';
   const element=id=>doc.getElementById(`notify-learning-${id}`);
   const node=(tag,text,className)=>{ const value=doc.createElement(tag); if(text!=null)value.textContent=text; if(className)value.className=className; return value; };
   const message=(text,failed=false)=>{ if(element('message')) { element('message').textContent=text; element('message').classList.toggle('is-invalid',failed); } };
   const result=async promise=>{ const response=await promise; if(!response?.success)throw new Error(response?.message || '操作未完成'); return response.data; };
+  function publish() {
+    const drafts=[...state.drafts.values()].filter(draft=>draft.dirty);
+    publishNotifyScope({id:'learning',label:'学习内容',target:'notify-learning-panel',state:state.pending?'pending':drafts.length?'dirty':'clean',detail:state.pending?'保留原操作，重新读取核对；不会自动重放。':drafts.length?`${drafts.length} 项编辑草稿` : ''},doc);
+  }
+  function closeDetail() {
+    const selected=state.selected;
+    state.select(null,null);
+    paintList();paintDetail();
+    rowNodes.get(selected)?.focus?.({preventScroll:true});
+  }
+  function changeFilter(field,value) {
+    state.filter[field]=value;
+    state.selectionVersion++;
+    state.detailLoading=false;
+    paintList();paintDetail();
+  }
   function paintList() {
+    const list=element('list');const focused=list?.contains?.(doc.activeElement)?doc.activeElement?.id:null;const scrollTop=list?.scrollTop;
     const rows=filterChanges(state.changes,state.filter);
-    if(state.selected && !rows.some(row=>row.id===state.selected))state.select(null,null);
-    element('list')?.replaceChildren(...rows.map(change=>{
-      const button=node('button',null,'notify-learning-row'); button.type='button';
+    if(state.selected && !rows.some(row=>row.id===state.selected)){
+      state.select(null,null);
+      message('原选中变化已不在当前结果中；编辑草稿仍保留。');
+    }
+    const buttons=rows.map(change=>{
+      let button=rowNodes.get(change.id);
+      if(!button){button=node('button',null,'notify-learning-row');button.type='button';button.id=`notify-learning-change-${change.id}`;button.addEventListener('click',()=>open(change.id));rowNodes.set(change.id,button);}
       button.setAttribute('aria-pressed',String(change.id===state.selected));
-      button.append(node('strong',change.topic || '学习变化'),node('span',`${change.kind==='style'&&change.predicate==='expression_sample'?'表达样本':LEARNING_KINDS[change.kind] || change.kind} · ${AUTHORS[change.author] || change.author}`),
+      const signature=JSON.stringify(change);
+      if(button.dataset.signature!==signature)button.replaceChildren(node('strong',change.topic || '学习变化'),node('span',`${change.kind==='style'&&change.predicate==='expression_sample'?'表达样本':LEARNING_KINDS[change.kind] || change.kind} · ${AUTHORS[change.author] || change.author}`),
         node('small',`${formatUtc8(change.at)} · ${change.reviewed_at ? '已看' : '未看'} · 当次：${LEARNING_STATUS[change.status] || change.status}${change.reverts ? change.revert_fields?.length ? ' · 部分撤销' : ' · 撤销修订' : ''}`));
-      button.addEventListener('click',()=>open(change.id)); return button;
-    }));
-    if(element('empty'))element('empty').hidden=rows.length>0;
+      button.dataset.signature=signature;
+      return button;
+    });
+    if(list){const old=[...list.children];if(old.length!==buttons.length||old.some((button,index)=>button!==buttons[index]))list.replaceChildren(...buttons);list.scrollTop=scrollTop;}
+    if(focused)doc.getElementById(focused)?.focus?.({preventScroll:true});
+    for(const id of rowNodes.keys())if(!state.changes.some(change=>change.id===id))rowNodes.delete(id);
+    if(element('empty')){
+      element('empty').hidden=rows.length>0;
+      element('empty').textContent=!state.loaded?state.busy?'正在读取最近学习变化…':state.error?'学习记录读取失败，请重新读取。':'尚未读取学习记录。':!state.changes.length?'本次读取的最近记录中没有学习变化。':'最近 100 条变化中没有匹配项，可清除筛选。';
+    }
     const unread=state.changes.filter(change=>!change.reviewed_at).length;
-    const summary=`最近 ${state.changes.length} 项变更 · 发布：${state.publication==='current'?'本机已发布':state.publication==='pending'?'已保存，待发布':'待核对'} · 阅读：${unread} 项未看`;
+    const summary=state.loaded?`${state.stale?'上次读取：':''}最近 ${state.changes.length} 项变更 · 发布：${state.publication==='current'?'本机已发布':state.publication==='pending'?'已保存，待发布':'待核对'} · 阅读：${unread} 项未看${state.updatedAt?` · ${formatUtc8(state.updatedAt)}`:''}${state.stale?' · 内容陈旧，重新读取成功前不能修改':''}`:state.busy?'正在读取最近学习…':state.error?'读取失败，学习状态未知':'尚未读取学习记录';
     if(element('summary'))element('summary').textContent=summary;
     if(element('overview'))element('overview').textContent=summary;
-    const batches=state.batches.slice(0,5);
+    const overview=doc.getElementById('notify-overview-learning-state');if(overview)overview.textContent=summary;
+    const filters=[state.filter.kind?`类型：${LEARNING_KINDS[state.filter.kind] || state.filter.kind}`:'',state.filter.state?`状态：${{read:'已看',unread:'未看'}[state.filter.state] || LEARNING_STATUS[state.filter.state] || state.filter.state}`:'',state.filter.query?`关键词：${state.filter.query}`:''].filter(Boolean);
+    if(element('filter-summary'))element('filter-summary').textContent=`最近 100 条变化 / 20 个批次 · 已读摘要本地筛选${state.loaded?` · 匹配 ${rows.length} 条`:''}${filters.length?` · ${filters.join('；')}`:''}`;
+    if(element('filter-clear'))element('filter-clear').hidden=!filters.length;
+    const batches=state.batches.slice(0,20);
     element('batches')?.replaceChildren(...batches.map(batch=>{
       const row=node('div');
       row.append(node('p',batchLine(batch),'settings-help-text'));
@@ -156,10 +194,17 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
       const scope=correction.scope==='direct'?'管理员私聊':String(correction.scope).replace(/^qq_group:/,'QQ 群 ').replace(/^bili_room:/,'Bili 直播间 ');
       element('batches')?.append(node('p',`${formatUtc8(correction.at)} · ${scope} · 管理纠正：${{saved:'已保存',pending:'已保存，待发布',failed:'保存未完成'}[correction.status] || '结果未知'}（本节点本次运行）`,'settings-help-text'));
     }
+    publish();
   }
   function paintDetail() {
     const container=element('detail'); if(!container)return;
     const detail=state.detail;
+    const signature=JSON.stringify([detail,state.selected,state.busy,state.detailLoading,state.stale,state.pending,canWrite()]);
+    if(detailSignature===signature){availabilityChanged();return;}
+    detailSignature=signature;
+    const focused=container.contains?.(doc.activeElement)?doc.activeElement?.id:null;
+    const scrollTop=container.scrollTop;
+    const opened=[...(container.querySelectorAll?.('details[open]') || [])].map(section=>section.dataset.learningSection);
     container.hidden=!detail;
     if(!detail){ container.replaceChildren(); return; }
     const change=detail.change;
@@ -181,6 +226,7 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
       sources.append(row);
     }
     const actions=node('div',null,'notify-llm-actions');
+    const close=node('button','关闭详情','btn-ghost');close.type='button';close.addEventListener('click',closeDetail);
     const review=node('button',change.reviewed_at?'已看过':'标为已看','btn-secondary');review.type='button';
     review.dataset.learningMutation='review';
     review.disabled=!state.mutationAllowed(canWrite())||Boolean(change.reviewed_at);
@@ -189,9 +235,10 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
     revert.dataset.learningMutation='revert';
     revert.disabled=!state.mutationAllowed(canWrite())||!detail.can_revert;
     revert.addEventListener('click',()=>mutate('revert'));
-    actions.append(review,revert);
+    actions.append(review,revert,close);
     const hint=node('p',canWrite() ? '' : writeHint(),'settings-help-text');hint.dataset.learningAccess='';
     container.replaceChildren(heading,metadata,currentStatus,diff,sources,actions,hint);
+    sources.dataset.learningSection='evidence';
     if(change.reverts)container.append(node('p',change.revert_fields?.length ? `部分撤销：${change.revert_fields.map(field=>REVERT_FIELDS[field] || field).join('、')}` : '此修订撤销了一次先前变化','settings-help-text'));
     if(!detail.can_revert){
       const current=node('details'); current.open=true; current.append(node('summary',detail.current ? '当前对象已变化，保留后续修改' : '对象已删除或历史不可恢复'),node('pre',changeText(detail.current),'notify-learning-current'));
@@ -232,13 +279,13 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
     }
     if(!sampleType&&!['episode','member_note','admin_rule','character_association'].includes(change.after.value.kind)&&detail.current){
       const draft=state.editDraft(detail.current);const conflict=draft.expected_revision!==detail.current.revision;
-      const edit=node('details');edit.append(node('summary','编辑当前内容 / 停用'));
+      const edit=node('details');edit.dataset.learningSection='edit';edit.append(node('summary','编辑当前内容 / 停用'));
       edit.open=draft.dirty;
       const text=node('textarea');text.rows=5;text.value=draft.text;text.setAttribute('aria-label','当前学习内容');
       const context=node('textarea');context.rows=2;context.value=draft.context;context.setAttribute('aria-label','适用语境');
       const status=node('select');status.setAttribute('aria-label','内容状态');
       for(const [value,label] of Object.entries(LEARNING_STATUS)){if(value==='public_source'&&draft.status!=='public_source')continue;const option=node('option',label);option.value=value;status.append(option);}status.value=draft.status;
-      for(const [field,input,event] of [['text',text,'input'],['context',context,'input'],['status',status,'change']])input.addEventListener(event,()=>{draft[field]=input.value;draft.dirty=true;});
+      for(const [field,input,event] of [['text',text,'input'],['context',context,'input'],['status',status,'change']]){input.id=`notify-learning-edit-${field}`;input.addEventListener(event,()=>{draft[field]=input.value;draft.dirty=true;draftNotice.hidden=false;discard.hidden=false;publish();});}
       const save=node('button','保存当前修订','btn-primary');save.type='button';save.disabled=!state.mutationAllowed(canWrite())||conflict;
       save.dataset.learningMutation='edit';
       save.dataset.learningConflict=String(conflict);
@@ -247,38 +294,52 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
         mutate('edit',{expected_revision:draft.expected_revision,text:draft.text,context:draft.context,status:draft.status});
       });
       edit.append(text,context,status,save);container.append(edit);
-      if(draft.dirty){
-        edit.append(node('p',conflict?`草稿基于修订 ${draft.expected_revision}，服务器已有修订 ${detail.current.revision}。当前草稿保留，可先比较再重新编辑。`:`未保存草稿 · 基于修订 ${draft.expected_revision}`,'settings-help-text'));
-        const discard=node('button','放弃草稿并载入当前内容','btn-secondary');discard.type='button';discard.disabled=state.busy;
-        discard.addEventListener('click',()=>{if(confirm('放弃此项未保存的内容，并载入刚读取的服务器修订？')){state.drafts.delete(detail.current.id);paintDetail();}});edit.append(discard);
-      }
+      const draftNotice=node('p',conflict?`草稿基于修订 ${draft.expected_revision}，服务器已有修订 ${detail.current.revision}。当前草稿保留，可先比较再重新编辑。`:`未保存草稿 · 基于修订 ${draft.expected_revision}`,'settings-help-text');
+      draftNotice.hidden=!draft.dirty;
+      const discard=node('button','放弃草稿并载入当前内容','btn-secondary');discard.type='button';discard.disabled=state.busy;discard.hidden=!draft.dirty;
+      discard.addEventListener('click',()=>{if(confirm('放弃此项未保存的内容，并载入刚读取的服务器修订？')){state.drafts.delete(detail.current.id);detailSignature='';paintDetail();publish();}});edit.append(draftNotice,discard);
     }
     if(state.pending?.checked && !state.pending.committed && state.pending.request){
       const resume=node('button','重试原操作','btn-secondary');resume.type='button';resume.disabled=!canWrite()||state.busy;
       resume.dataset.learningResume='';
       resume.addEventListener('click',resumePending);container.append(resume);
     }
+    for(const section of container.querySelectorAll?.('details') || [])if(opened.includes(section.dataset.learningSection))section.open=true;
+    if(focused)doc.getElementById(focused)?.focus?.({preventScroll:true});
+    container.scrollTop=scrollTop;
   }
   async function refresh() {
-    if(state.busy)return; state.busy=true; message('');
-    try { state.receive(await result(read(PATH))); if(state.selected)state.detail=await result(read(`${PATH}/changes/${encodeURIComponent(state.selected)}`));
+    if(state.busy)return; state.busy=true; message('');paintList();availabilityChanged();
+    if(state.pending)state.pending.checked=false;
+    const selectionVersion=state.selectionVersion;
+    const selected=state.selected;
+    try { state.receive(await result(read(PATH)));paintList();
+      if(selected&&state.selected===selected&&state.selectionVersion===selectionVersion){
+        const detail=await result(read(`${PATH}/changes/${encodeURIComponent(selected)}`));
+        if(state.selected===selected&&state.selectionVersion===selectionVersion)state.detail=detail;
+      }
       if(state.pending){
         const pendingDetail=state.selected===state.pending.id ? state.detail : await result(read(`${PATH}/changes/${encodeURIComponent(state.pending.id)}`));
         const completed=pendingCompleted(state.pending,pendingDetail,state.changes);
         if(completed&&state.publication==='current'){state.pending=null;message('已核对当前修订，操作已完成。');}
         else {state.pending.checked=true;message(state.pending.committed ? '操作已保存，发布或当前内容仍待核对。请稍后重新读取；不会重复提交。' : '已重新读取，原操作结果尚未确认。可核对后使用同一操作标识重试。');}
       }
-    } catch(error){message(error.message,true);} finally{state.busy=false;paintList();paintDetail();}
+    } catch(error){state.error=error.message;state.stale=state.loaded;message(`${error.message}${state.loaded?' · 显示上次读取的内容，请重新读取后再修改。':''}`,true);} finally{state.busy=false;paintList();paintDetail();}
   }
   async function open(id) {
-    if(state.busy)return; state.busy=true;message('');
-    try{const detail=await result(read(`${PATH}/changes/${encodeURIComponent(id)}`));state.select(id,detail);}
-    catch(error){message(error.message,true);}finally{state.busy=false;paintList();paintDetail();element('detail')?.querySelector('h4')?.focus();}
+    if(state.busy||!filterChanges(state.changes,state.filter).some(change=>change.id===id))return;
+    state.select(id,null);state.detailLoading=true;message('正在读取变化详情…');paintList();paintDetail();
+    const version=state.selectionVersion;
+    const current=()=>state.selected===id&&state.selectionVersion===version;
+    try{const detail=await result(read(`${PATH}/changes/${encodeURIComponent(id)}`));if(current()){state.detail=detail;message('');}}
+    catch(error){if(current()){state.error=error.message;state.stale=true;message(error.message,true);}}
+    finally{if(current()){state.detailLoading=false;paintList();paintDetail();element('detail')?.querySelector('h4')?.focus?.();}}
   }
   async function mutate(kind, values={}) {
     if(!state.mutationAllowed(canWrite())||!state.detail)return;
     if(kind==='revert'&&!confirm(values.fields ? '仅撤销所选未冲突字段并保存新修订？后续修改会保留。' : '撤销这一项变化，并保存新的修订？后续修改会保留，版本冲突时不会覆盖。'))return;
     const id=state.selected;const operation=globalThis.crypto?.randomUUID?.() || `op_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const selectionVersion=state.selectionVersion;
     const current=state.detail.current;
     const body=kind==='review'?undefined:{expected_revision:current.revision,operation_id:operation,...values};
     const method=kind==='edit'?'PUT':'POST';
@@ -289,15 +350,18 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
       await result(write(method,path,body,{replayAfterLogin:false}));
       committed=true;
       if(kind==='edit')state.drafts.delete(current.id);
-      state.receive(await result(read(PATH)));state.detail=await result(read(`${PATH}/changes/${encodeURIComponent(id)}`));message(kind==='review'?'已标为看过，内容状态保持不变':'已保存新的修订');
+      state.receive(await result(read(PATH)));const detail=await result(read(`${PATH}/changes/${encodeURIComponent(id)}`));
+      if(state.selected===id&&state.selectionVersion===selectionVersion)state.detail=detail;
+      message(kind==='review'?'已标为看过，内容状态保持不变':'已保存新的修订');
     }catch(error){
+      state.stale=true;
       if(committed||error?.body?.data?.outcome==='committed'||!error.status)state.markPending(id,operation,{kind,method,path,body},committed||error?.body?.data?.outcome==='committed');
       message(error.status===409?'对象已被后续修改，当前内容保留。请重新读取比较。':state.pending?'操作结果待核对，请重新读取；不会重复提交。':error.message,true);
     }finally{state.busy=false;paintList();paintDetail();}
   }
   async function resumePending() {
     const pending=state.pending;
-    if(!pending?.checked || pending.committed || !pending.request || !canWrite() || state.busy)return;
+    if(!pending?.checked || pending.committed || !pending.request || !canWrite() || state.busy || state.stale)return;
     state.busy=true;message('');
     try{const {method,path,body}=pending.request;await result(write(method,path,body,{replayAfterLogin:false}));state.pending=null;}
     catch(error){if(error?.body?.data?.outcome==='committed')pending.committed=true;message(error.message,true);}finally{state.busy=false;await refresh();}
@@ -316,9 +380,25 @@ export function createLearningReview({ doc=document, read=getJson, write=jsonReq
   }
   function wire() {
     element('refresh')?.addEventListener('click',refresh);
-    for(const field of ['kind','state','query'])element(field)?.addEventListener(field==='query'?'input':'change',()=>{state.filter[field]=element(field).value;paintList();paintDetail();});
-    for(const button of doc.querySelectorAll?.('[data-learning-review]') || [])button.addEventListener('click',()=>{activateLlmTab('memory');element('panel')?.scrollIntoView({block:'start'});refresh();});
-    element('panel')?.addEventListener('toggle',()=>{if(element('panel').open)refresh();});
+    if(element('panel')&&!element('filter-summary')){
+      const summary=node('p',null,'settings-help-text');summary.id='notify-learning-filter-summary';
+      const clear=node('button','清除筛选','btn-secondary compact-btn');clear.id='notify-learning-filter-clear';clear.type='button';
+      const host=element('query')?.parentElement || element('panel');host.append(summary,clear);
+    }
+    element('filter-clear')?.addEventListener('click',()=>{state.filter={};state.selectionVersion++;state.detailLoading=false;for(const field of ['kind','state','query'])if(element(field))element(field).value='';paintList();paintDetail();});
+    for(const field of ['kind','state','query'])element(field)?.addEventListener(field==='query'?'input':'change',()=>changeFilter(field,element(field).value));
+    for(const button of doc.querySelectorAll?.('[data-learning-review]') || [])button.addEventListener('click',()=>{
+      const kind=button.dataset.learningReview;
+      if(kind&&Object.hasOwn(LEARNING_KINDS,kind)){changeFilter('kind',kind);if(element('kind'))element('kind').value=kind;}
+      if(!revealNotifyTarget('notify-learning-panel',{focus:true,doc}))activateLlmTab('memory');
+      if(!state.loaded)refresh();
+    });
+    doc.addEventListener?.('bilistream:notify-page-change',event=>{
+      if(event.detail?.page==='assistants/learning'){if(!state.loaded)refresh();}
+      else {state.selectionVersion++;state.detailLoading=false;}
+    });
+    element('panel')?.addEventListener('toggle',()=>{if(element('panel').open){if(!state.loaded)refresh();}else{state.selectionVersion++;state.detailLoading=false;}});
+    paintList();paintDetail();
   }
-  return {wire,refresh,state,availabilityChanged};
+  return {wire,refresh,open,close:closeDetail,changeFilter,state,availabilityChanged};
 }

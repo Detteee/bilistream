@@ -143,7 +143,7 @@ class Element {
   click() { if (!this.disabled) return this.dispatch('click'); }
 }
 
-function fixture() {
+function fixture(options = {}) {
   const mock = createBiliState();
   const nodes = new Map();
   const doc = {
@@ -165,7 +165,7 @@ function fixture() {
   const requests = [];
   const call = async (method, path, body) => {
     requests.push({ method, path, body: structuredClone(body) });
-    const [status, response] = mock.route(method, path, body);
+    const [status, response] = await options.respond?.(method, path, body) || mock.route(method, path, body);
     if (status >= 400) throw Object.assign(new Error(response.message), { status, data: response.data });
     return response;
   };
@@ -351,6 +351,61 @@ test('QR role loss disables commit and retires the attempt while cancellation st
   assert.equal(view.get('login').hidden, true);
   assert.equal(view.stats().cancel, 1);
   assert.equal(view.stats().commit, 0);
+  view.controller.destroy();
+});
+
+test('dedicated account unbind requires named confirmation and uses one original account revision', async () => {
+  const view=fixture();
+  view.control({account:{configured:true,revision:7,identity:{name:'专用测试账号',uid:222},effective_sender:'bot',ai_account_ready:true}});
+  await view.controller.refresh();
+  await view.get('unbind').click();
+  assert.match(view.confirmations[0],/专用测试账号.*主账号继续.*只学习.*回复将暂停/);
+  assert.equal(view.requests.filter(row=>row.method==='DELETE').length,0);
+  view.confirm(true);
+  await view.get('unbind').click();
+  const writes=view.requests.filter(row=>row.method==='DELETE');
+  assert.equal(writes.length,1);
+  assert.deepEqual(writes[0].body,{expected_revision:7});
+  assert.equal(view.get('unbind').disabled,true);
+  view.controller.destroy();
+});
+
+test('an expanded Bili panel in a hidden workspace does not read or poll', async () => {
+  const view=fixture();
+  await view.controller.refresh();
+  const before=view.requests.length;
+  view.get('panel').closest=()=>view.get('panel');
+  await view.controller.refresh();
+  for(const callback of view.callbacks.values())await callback();
+  assert.equal(view.requests.length,before);
+  view.get('panel').closest=()=>null;
+  await view.controller.refresh();
+  assert.ok(view.requests.length>before);
+  view.controller.destroy();
+});
+
+test('Bili preview labels captured input and returned room without inventing source hits', async () => {
+  let release;
+  let previews=0;
+  const view=fixture({respond:(method,path)=>method==='POST'&&path.endsWith('/preview')
+    ? ++previews===1 ? new Promise(resolve=>{release=resolve;}) : [503,{success:false,message:'预览读取失败'}] : null});
+  await view.controller.refresh();
+  await view.input('preview-input','之前的问题');
+  const pending=view.get('preview').click();
+  await new Promise(resolve=>setImmediate(resolve));
+  await view.input('preview-input','更新的问题');
+  release([200,{success:true,data:{room_id:777,hits:['参考正文'],sources:[{title:'目录资料',eligible:false}],memory:[]}}]);
+  await pending;
+  assert.equal(view.requests.find(row=>row.path.endsWith('/preview')).body.text,'之前的问题');
+  const output=view.get('preview-output').textContent;
+  assert.match(output,/预览请求：之前的问题/);
+  assert.match(output,/返回房间：777/);
+  assert.match(output,/输入已修改/);
+  assert.match(output,/资料目录.*不代表本次命中/);
+  assert.match(output,/目录资料 · 不适用于本房间/);
+  await view.get('preview').click();
+  assert.match(view.get('preview-output').textContent,/上次成功预览/);
+  assert.match(view.get('preview-output').textContent,/参考正文/);
   view.controller.destroy();
 });
 

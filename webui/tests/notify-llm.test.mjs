@@ -1059,7 +1059,7 @@ test('面板有配名字的输入框，说明指向人格卡', async () => {
   assert.match(html, /关闭后只回应 @ 和引用/);
 });
 
-test('群助手六页签与底部保存条：按任务分页，保存入口常驻', async () => {
+test('notification workspaces retain original fields and separate save scopes', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="notify-llm-tabs"[^>]*role="tablist"/);
 
@@ -1103,8 +1103,12 @@ test('群助手六页签与底部保存条：按任务分页，保存入口常�
   const dock = html.indexOf('id="notify-save-dock"');
   assert.ok(dock > panels.at(-1), '保存条应在页签内容之后');
   assert.ok(html.indexOf('id="notify-save-btn"') > dock);
-  assert.ok(html.indexOf('id="notify-test-btn"') > dock);
+  assert.ok(html.indexOf('id="notify-test-btn"') > html.indexOf('id="notify-channel"'));
+  assert.ok(html.indexOf('id="notify-test-btn"') < html.indexOf('id="notify-rules"'), 'actual send test stays with QQ account');
   assert.ok(html.indexOf('id="notify-llm-save-config"') > dock);
+  for (const workspace of ['overview', 'notifications', 'assistants', 'resources']) assert.equal(html.split(`data-notify-workspace="${workspace}"`).length - 1, 1);
+  assert.match(html, /id="notify-learning-panel"[^>]*data-notify-pages="assistants\/learning"/);
+  assert.match(html, /id="notify-llm-save-config">保存共用AI设置/);
   assert.match(html, /「即时生效」直接提交/);
 });
 

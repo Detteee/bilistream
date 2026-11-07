@@ -55,7 +55,8 @@ try {
   await evaluate("document.getElementById('tab-notify').click()");
   await waitFor("!document.getElementById('view-notify').inert");
   await control({source_failure:true});
-  await evaluate("document.getElementById('notify-bili-panel').open=true");
+  await waitFor("document.getElementById('notify-settings')?.dataset.navigationBound==='true' && !document.getElementById('notify-llm-model').disabled");
+  await evaluate("document.querySelector('[data-notify-workspace=assistants]').click();document.querySelector('[data-notify-page-link=\"assistants/bili\"]').click();document.getElementById('notify-bili-panel').open=true");
   await waitFor("document.getElementById('notify-bili-room').textContent.includes('777')");
   await waitFor(`${el('sources')}.textContent.includes('知识来源读取失败')`);
   await control({source_failure:false});
@@ -96,6 +97,11 @@ try {
   await waitFor("!document.getElementById('notify-bili-commit').disabled");
   await evaluate("document.getElementById('notify-bili-commit').click()");
   await waitFor("document.getElementById('notify-bili-identity').textContent.includes('222')");
+  await evaluate("window.biliUnbindPrompt='';window.confirm=text=>{window.biliUnbindPrompt=text;return false};document.getElementById('notify-bili-unbind').click()");
+  await waitFor("window.biliUnbindPrompt.includes('解绑专用账号')");
+  assert.match(await evaluate('window.biliUnbindPrompt'),/主账号继续.*只学习.*回复将暂停/);
+  assert.equal((await(await fetch(`${base}/api/danmaku-bot`)).json()).data.account.configured,true);
+  await evaluate('window.confirm=()=>true');
   await evaluate("document.getElementById('notify-bili-mode').value='participate';document.getElementById('notify-bili-mode').dispatchEvent(new Event('change',{bubbles:true}));document.getElementById('notify-bili-live-view').click();document.getElementById('notify-bili-refresh').click()");
   await new Promise(resolve=>setTimeout(resolve,250));
   assert.equal(await evaluate("document.getElementById('notify-bili-live-view').checked"),true,'dirty view option survives status poll');

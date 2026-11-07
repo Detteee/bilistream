@@ -92,6 +92,26 @@ async function main() {
       const { data } = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
       await writeFile(path, Buffer.from(data, 'base64'));
     };
+    if (process.env.MOCK_CHECKS === 'passwords') {
+      await evaluate("document.getElementById('tab-settings').click()");
+      await waitFor("document.getElementById('system-config-feedback').dataset.state==='ready'");
+      await checkPanelPasswords({ base, context, command, evaluate, waitFor, capture, captureDir });
+      await command('session.end', {});
+      return;
+    }
+    if (['notify', 'notify-watch', 'notify-talk'].includes(process.env.MOCK_CHECKS)) {
+      if (process.env.MOCK_CHECKS !== 'notify-talk') await checkNotifyWatch({ base, context, command, evaluate, waitFor, capture, captureDir });
+      if (process.env.MOCK_CHECKS === 'notify') await checkNotifyBot({ base, context, command, evaluate, waitFor, capture, captureDir });
+      if (process.env.MOCK_CHECKS !== 'notify-watch') await checkNotifyTalk({ base, context, command, evaluate, waitFor, capture, captureDir });
+      await command('session.end', {});
+      return;
+    }
+    if (process.env.MOCK_CHECKS === 'membership') {
+      await checkClusterMembership({ base, context, command, evaluate, waitFor, capture, captureDir });
+      await command('session.end', {});
+      return;
+    }
+    if (process.env.MOCK_CHECKS !== 'analytics') {
     await checkStreamActions({ base, context, command, evaluate, waitFor });
     await checkPlatformEditors({ base, evaluate, waitFor });
     assert.equal(await evaluate("document.querySelector('.card[data-platform=\"cluster\"]').classList.contains('hidden')"), true);
@@ -310,7 +330,7 @@ async function main() {
     assert.equal(await evaluate("document.getElementById('config-holodex-key').value"), 'unsaved-key-draft');
     assert.equal(await evaluate("document.getElementById('config-interval').value"), '77');
     assert.equal((await (await fetch(`${base}/api/config`)).json()).holodex_api_key_configured, true);
-    await evaluate("document.getElementById('reload-system-config-btn').click()");
+    await evaluate("{const originalConfirm=window.confirm;window.confirm=()=>true;document.getElementById('reload-system-config-btn').click();window.confirm=originalConfirm;}");
     await waitFor("document.getElementById('config-holodex-key').value===''");
     await evaluate("document.getElementById('config-clear-holodex-key').click()");
     await waitFor("!document.getElementById('save-system-config-btn').disabled && document.getElementById('config-clear-holodex-key').hidden");
@@ -320,7 +340,7 @@ async function main() {
     assert.equal(await evaluate("document.getElementById('config-holodex-key').placeholder"), '•'.repeat('synthetic-replacement'.length));
     assert.equal(await evaluate("document.getElementById('config-yt-proxy').value"), 'http://127.0.0.1:7890');
     assert.equal(await evaluate("document.getElementById('config-yt-proxy').type"), 'text');
-    await evaluate("document.getElementById('config-yt-proxy').value=''; document.getElementById('reload-system-config-btn').click()");
+    await evaluate("{const originalConfirm=window.confirm;window.confirm=()=>true;document.getElementById('config-yt-proxy').value='';document.getElementById('reload-system-config-btn').click();window.confirm=originalConfirm;}");
     await waitFor("document.getElementById('config-yt-proxy').value==='http://127.0.0.1:7890'");
     await evaluate("document.getElementById('config-yt-proxy').value='http://127.0.0.1:8080'; document.getElementById('save-system-config-btn').click()");
     await waitFor("!document.getElementById('save-system-config-btn').disabled && window.configData.youtube.proxy==='http://127.0.0.1:8080'");
@@ -360,11 +380,20 @@ async function main() {
     assert.equal((await (await fetch(`${base}/mock/writes`)).json()).filter(row => row.path === '/api/niconico/session/check').length, checksBefore);
     writes = await (await fetch(`${base}/mock/writes`)).json();
     assert.ok(writes.filter(row => row.path === '/api/config').every(row => !JSON.stringify(row.patch).includes('•')));
+    const { verifySettingsManagement } = await import('./settings-manage-checks.mjs');
+    const settingsManagement = await verifySettingsManagement(evaluate);
     const performanceChecks = JSON.parse(await evaluate(`(async () => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const until = async (check, timeout = 2000) => { const deadline = performance.now() + timeout; while (performance.now() < deadline) { if (check()) return; await pause(20); } throw new Error('Log UI did not settle'); };
       let logRequests = 0;
+      let notifyLogRequests = 0;
+      let logsFail = false;
+      let holdLogs = false;
+      let releaseLogs;
       const fetchOriginal = window.fetch;
+      const clipboardOriginal = navigator.clipboard.writeText;
+      const copied = [];
+      navigator.clipboard.writeText = async text => { copied.push(text); };
       // Mock records in the shapes the app actually emits; every value is invented.
       // One clock second per record keeps each row addressable without a synthetic
       // marker inside the message, so the fixture reads like a real tail.
@@ -380,7 +409,14 @@ async function main() {
       lines[599] = '2026-10-10 ' + clock(599) + '+0800 WARN [cluster] [jp] 集群心跳编码失败，本次跳过：failed to encode';
       let networkRequests = 0;
       window.fetch = (path, options) => {
-        if (path === '/api/logs') { logRequests++; return Promise.resolve(new Response(JSON.stringify({success:true,logs:lines.join(String.fromCharCode(10))}), {headers:{'Content-Type':'application/json'}})); }
+        const url = new URL(typeof path === 'string' ? path : path.url, location.href);
+        if (url.pathname === '/api/logs' && url.searchParams.get('scope') === 'system') {
+          logRequests++;
+          const response = () => new Response(JSON.stringify(logsFail ? {success:false,message:'fixture offline'} : {success:true,logs:lines.join(String.fromCharCode(10))}), {headers:{'Content-Type':'application/json'}});
+          if (holdLogs) { holdLogs = false; return new Promise(resolve => { releaseLogs = () => resolve(response()); }); }
+          return Promise.resolve(response());
+        }
+        if (url.pathname === '/api/logs' && url.searchParams.get('scope') === 'notify') { notifyLogRequests++; return Promise.resolve(new Response(JSON.stringify({success:true,logs:'2026-10-10 18:00:00+0800 INFO [notify] QQ 通知已送达：示例频道001'}), {headers:{'Content-Type':'application/json'}})); }
         if (path === '/api/network-status') { networkRequests++; return Promise.resolve(new Response(JSON.stringify({success:true,data:{ffmpeg_running:true}}), {headers:{'Content-Type':'application/json'}})); }
         return fetchOriginal(path, options);
       };
@@ -393,6 +429,7 @@ async function main() {
           await pause(40);
         };
         await until(() => document.getElementById('log-output').children.length === 500);
+        await until(() => notifyLogRequests > 0 && document.getElementById('notify-log-output').textContent.includes('QQ 通知已送达'));
         const output = document.getElementById('log-output');
         const first = output.firstElementChild;
         const next = first.nextElementSibling;
@@ -421,28 +458,60 @@ async function main() {
         await refresh();
         const appended = output.children.length === 500 && output.firstElementChild === next && output.lastElementChild.classList.contains('error');
         const platformChip = [...output.querySelectorAll('.log-cell--message .log-tag')].some(tag => tag.textContent === 'YT');
+        const scroll = document.getElementById('log-scroll');
+        scroll.scrollTop = 80;
+        await refresh();
+        const readingPosition = scroll.scrollTop === 80;
+        const selection = window.getSelection();
+        const selectedRow = output.firstElementChild;
+        const range = document.createRange();
+        range.selectNodeContents(selectedRow.querySelector('.log-cell--message'));
+        selection.removeAllRanges();
+        selection.addRange(range);
+        selectedRow.click();
+        await refresh();
+        const selectedTextProtected = copied.length === 0 && scroll.scrollTop === 80 && selection.toString().length > 0;
+        selection.removeAllRanges();
+        selectedRow.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true,clientX:10,clientY:10}));
+        selectedRow.dispatchEvent(new PointerEvent('pointerup', {bubbles:true,clientX:60,clientY:10}));
+        selectedRow.dispatchEvent(new MouseEvent('click', {bubbles:true,clientX:60,clientY:10}));
+        const dragCopyProtected = copied.length === 0;
+        selectedRow.click();
+        const rawRowCopy = copied.at(-1) === lines[lines.length - 500];
+        logsFail = true;
+        await refresh();
+        const failedLogKeepsRows = output.firstElementChild === selectedRow && document.getElementById('log-status').dataset.state === 'error';
+        logsFail = false;
+        holdLogs = true;
+        document.getElementById('refresh-logs-btn').click();
+        await until(() => Boolean(releaseLogs));
         document.getElementById('clear-logs-btn').click();
+        releaseLogs();
+        await pause(40);
         const cleared = output.textContent === '日志已清空';
+        const independentScopes = document.getElementById('notify-log-output').textContent.includes('QQ 通知已送达');
         document.getElementById('setup-page').classList.add('hidden');
         document.getElementById('main-page').classList.remove('hidden');
         document.getElementById('tab-settings').click();
         networkRequests = 0;
         const logsBeforeHidden = logRequests;
+        const notifyLogsBeforeHidden = notifyLogRequests;
         // Wait through a complete 5-second log poll period. Network-status's
         // separate counter cannot prove that /api/logs stops while hidden.
         await pause(5200);
         const hiddenSkipped = networkRequests === 0;
-        const hiddenLogsSkipped = logRequests === logsBeforeHidden;
+        const hiddenLogsSkipped = logRequests === logsBeforeHidden && notifyLogRequests === notifyLogsBeforeHidden;
         document.getElementById('tab-logs').click();
         // Returning to an already-loaded log view uses the existing 5-second poll.
         await until(() => logRequests > logsBeforeHidden, 5500);
         const visibleLogsFetched = logRequests > logsBeforeHidden;
         document.getElementById('tab-overview').click();
         await until(() => networkRequests > 0);
-        return JSON.stringify({bounded,severity,filtered,filteredEmpty,retained,appended,platformChip,cleared,hiddenSkipped,hiddenLogsSkipped,visibleLogsFetched,visibleFetched:networkRequests>0});
-      } finally { window.fetch = fetchOriginal; }
+        return JSON.stringify({bounded,severity,filtered,filteredEmpty,retained,appended,platformChip,readingPosition,selectedTextProtected,dragCopyProtected,rawRowCopy,failedLogKeepsRows,cleared,independentScopes,hiddenSkipped,hiddenLogsSkipped,visibleLogsFetched,visibleFetched:networkRequests>0});
+      } finally { window.fetch = fetchOriginal; navigator.clipboard.writeText = clipboardOriginal; window.getSelection().removeAllRanges(); }
     })()`));
-    assert.deepEqual(performanceChecks, {bounded:true,severity:true,filtered:true,filteredEmpty:true,retained:true,appended:true,platformChip:true,cleared:true,hiddenSkipped:true,hiddenLogsSkipped:true,visibleLogsFetched:true,visibleFetched:true});
+    assert.deepEqual(performanceChecks, {bounded:true,severity:true,filtered:true,filteredEmpty:true,retained:true,appended:true,platformChip:true,readingPosition:true,selectedTextProtected:true,dragCopyProtected:true,rawRowCopy:true,failedLogKeepsRows:true,cleared:true,independentScopes:true,hiddenSkipped:true,hiddenLogsSkipped:true,visibleLogsFetched:true,visibleFetched:true});
+    await writeFile(join(captureDir, 'settings-manage-log-validation.json'), JSON.stringify({ settingsManagement, logs: performanceChecks }, null, 2) + '\n');
     // Narrow screens drop the table header and stack one record per card; the
     // message must own a full line instead of widening the identity cells.
     await command('browsingContext.setViewport', { context, viewport: { width: 320, height: 900 }, devicePixelRatio: 1 });
@@ -471,44 +540,57 @@ async function main() {
       await evaluate("document.documentElement.classList.add('light-theme')");
       await evaluate("document.getElementById('tab-overview').click()");
     }
+    }
     // 场/段: one Bilibili live carried two channels (history-fixtures
     // splitSwitchedLive). 本场详情 shows that live as one 场 — one stitched
     // chart pair with a yellow 中断 mark at the switch, no per-段 paging.
     await evaluate("document.getElementById('tab-analytics').click()");
     await waitFor("document.querySelectorAll('#analytics-aud-session option').length > 3");
+    await waitFor("document.querySelector('#analytics-audience-chart canvas') !== null");
     // R6: the 本场 band must sit under the selected 场次. plotX asks uPlot for
     // canvas pixels (`valToPos(t, 'x', true)`), so CSS valToPos + bbox.left
     // cannot drag the band left on HiDPI the way the dpr=1-only mix used to.
     const bandChecks = JSON.parse(await evaluate(`(async () => {
       const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
       const select = document.getElementById('analytics-aud-session');
-      const host = document.getElementById('analytics-audience-chart');
+      const referenceCanvas = [...document.getElementById('analytics-audience-chart').querySelectorAll('canvas')].sort((left, right) => right.height - left.height)[0];
+      const reference = referenceCanvas.getContext('2d').getImageData(0, 0, referenceCanvas.width, referenceCanvas.height).data;
       const read = () => {
+        const host = document.getElementById('analytics-audience-chart');
         const canvas = [...host.querySelectorAll('canvas')].sort((a, b) => b.height - a.height)[0];
         const dpr = canvas.width / canvas.clientWidth;
         const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-        const half = canvas.height * 0.5;
+        const over = host.querySelector('.u-over');
+        const top = Math.round(over.offsetTop * dpr);
+        const bottom = Math.round((over.offsetTop + over.offsetHeight) * dpr);
         let first = null;
         let last = null;
         for (let x = 0; x < canvas.width; x++) {
           let n = 0;
-          for (let y = 0; y < canvas.height; y++) {
-            const alpha = data[(y * canvas.width + x) * 4 + 3];
-            if (alpha > 4 && alpha < 70) n++;
+          for (let y = top; y < bottom; y++) {
+            const offset = (y * canvas.width + x) * 4;
+            if (Math.abs(data[offset + 3] - reference[offset + 3]) > 4) n++;
           }
-          if (n > half) { if (first === null) first = x / dpr; last = x / dpr; }
+          if (n > 4) { if (first === null) first = x / dpr; last = x / dpr; }
         }
-        const over = host.querySelector('.u-over');
         const spec = host._spec;
         const ts = spec?.stats?.ts || [];
+        const cursorAt = key => {
+          for (let index = 0; index <= ts.length; index++) host.dispatchEvent(new KeyboardEvent('keydown', {key,bubbles:true}));
+          return host.querySelector('.u-cursor-x').getBoundingClientRect().left - canvas.getBoundingClientRect().left;
+        };
+        const firstSample = cursorAt('ArrowLeft');
+        const lastSample = cursorAt('ArrowRight');
         const clamp = value => Math.min(over.offsetLeft + over.offsetWidth, Math.max(over.offsetLeft, value));
-        const at = value => over.offsetLeft + (value - ts[0]) / (ts[ts.length - 1] - ts[0]) * over.offsetWidth;
+        const at = value => firstSample + (value - ts[0]) / (ts[ts.length - 1] - ts[0]) * (lastSample - firstSample);
         const band = spec?.broadcastBand && ts.length > 1 ? { from: spec.broadcastBand.from, to: spec.broadcastBand.to } : null;
-        return JSON.stringify({
+        return {
           drawn: first === null ? null : { left: first, right: last },
           expected: band ? { left: clamp(at(band.from)), right: clamp(at(band.to)) } : null,
           plot: { left: over.offsetLeft, width: over.offsetWidth },
-        });
+          canvas: { width: canvas.width, css: canvas.clientWidth, height: canvas.height, top, bottom },
+          source: { band, from: ts[0], to: ts.at(-1), firstSample, lastSample },
+        };
       };
       const out = [];
       for (const index of [1, 2]) {
@@ -582,11 +664,14 @@ async function main() {
         const seen = state();
         close();
         const chain = seen.rows.find(row => row.startsWith('频道')) || '';
-        if (!chain.includes('示例频道 002') && chain.includes('次中断')) alone = seen;
+        if (!chain.includes('→') && !/\\d+ 段/.test(chain) && chain.includes('次中断')) alone = seen;
       }
       if (!alone) throw new Error('no 003 场 with a restart gap');
       // A 场 that switched channel stays one page: one chart pair, marked once.
-      pick('示例频道 003 示例频道 002');
+      const switched = options().find(option => (option.textContent.match(/示例频道 \\d+/g) || []).length === 2);
+      if (!switched) throw new Error('no fixture broadcast with two channels');
+      const expectedChannels = switched.textContent.match(/示例频道 \\d+/g);
+      pick(switched.textContent);
       open();
       await until(() => dialog.open && rows().length > 0, 'broadcast open');
       await until(() => body.querySelectorAll('.analytics-uplot').length === 2, 'broadcast charts');
@@ -595,7 +680,7 @@ async function main() {
       const stats = performance.getEntriesByType('resource')
         .map(entry => decodeURIComponent(entry.name))
         .filter(url => url.includes('/api/history/stats'));
-      return JSON.stringify({ alone, both, stats });
+      return JSON.stringify({ alone, both, stats, expectedChannels });
     })()`));
     assert.equal(broadcastChecks.alone.open, true);
     assert.equal(broadcastChecks.alone.charts, 2, 'both charts mount for a single-段 场');
@@ -606,10 +691,16 @@ async function main() {
     assert.ok(!/\d+ 段/.test(aloneRow), `one channel means no 段 count: ${aloneRow}`);
     assert.ok(broadcastChecks.alone.marks > 20, 'the 中断 mark draws even without a channel switch');
     assert.equal(broadcastChecks.both.charts, 2, 'a switched 场 still renders one chart pair');
-    assert.ok(broadcastChecks.both.rows.some(row => row.includes('示例频道 003 → 示例频道 002')), `the 频道 row chains every 段: ${broadcastChecks.both.rows[0]}`);
+    assert.ok(broadcastChecks.both.rows.some(row => row.includes(broadcastChecks.expectedChannels.join(' → '))), `the 频道 row chains every 段: ${broadcastChecks.both.rows[0]}`);
     assert.ok(broadcastChecks.both.rows.some(row => row.includes('2 段 · 1 次中断')), `the 段 count rides on the 频道 row: ${broadcastChecks.both.rows[0]}`);
     assert.ok(broadcastChecks.both.marks > 20, `the 中断 mark draws on the canvas: ${broadcastChecks.both.marks} px`);
     assert.ok(broadcastChecks.stats.some(url => url.includes('session=') && url.includes(',')), 'both 段 arrive from one stitched stats query');
+    if (process.env.MOCK_CHECKS === 'analytics') {
+      await writeFile(join(captureDir, 'relay-chart-validation.json'), JSON.stringify({ bandChecks, broadcastChecks }, null, 2) + '\n');
+      console.log('Compiled relay chart checks passed: selected broadcast bands and stitched session interruption charts.');
+      await command('session.end', {});
+      return;
+    }
     if (process.argv[2]) {
       await capture(join(captureDir, 'analytics-detail.png'));
       await command('browsingContext.setViewport', { context, viewport: { width: 390, height: 844 }, devicePixelRatio: 1 });

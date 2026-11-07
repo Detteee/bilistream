@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkMediaSettings({ base, context, command, evaluate, waitFor, capture, captureDir }) {
   const element = id => `document.getElementById(${JSON.stringify(id)})`;
@@ -37,7 +38,7 @@ export async function checkMediaSettings({ base, context, command, evaluate, wai
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${element('tab-notify')}.click()`);
     await waitFor(`!${element('notify-llm-model')}.disabled`);
-    await evaluate(`${element('notify-llm-tab-channels')}.click()`);
+    await openNotifyPage({ evaluate, waitFor }, 'resources/models');
     const before = (await writes()).length;
     const help = () => evaluate(`${element('notify-llm-model-roles-help')}.textContent`);
     assert.match(await help(), /视频抽帧先由 Image View 模型理解/);

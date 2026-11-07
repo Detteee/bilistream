@@ -81,8 +81,8 @@ code {
 }
 
 :focus-visible {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 3px;
 }
 
 ::selection {
@@ -125,26 +125,36 @@ code {
   color-scheme: dark;
 
   /* Surfaces: 0 is the page, higher numbers sit closer to the viewer. */
-  --bg: #0e0e16;
-  --bg-glow-1: color-mix(in srgb, #89b4fa 12%, transparent);
-  --bg-glow-2: color-mix(in srgb, #cba6f7 10%, transparent);
-  --surface-1: #14141f;
-  --surface-2: #1a1a27;
-  --surface-3: #21212f;
-  --surface-4: #2a2a3b;
-  --line: #2b2b3c;
-  --line-strong: #3c3c52;
+  --bg: #18191e;
+  --bg-glow-1: color-mix(in srgb, #bac6f3 4%, transparent);
+  --bg-glow-2: color-mix(in srgb, #b8a5f5 3%, transparent);
+  --surface-1: #222329;
+  --surface-2: #222329;
+  --surface-3: #292a32;
+  --surface-4: #31333d;
+  --line: #3a3c48;
+  --line-strong: #606577;
+  --control-border: #70778b;
+  --selected: #303545;
 
   /* Text */
-  --text: #d9e0f5;
-  --text-dim: #a9b1cd;
-  --text-mute: #8b95b1;
-  --text-on-accent: #0e0e16;
+  --text: #e8eaf0;
+  --text-dim: #c0c4d2;
+  --text-mute: #a5aaba;
+  --text-on-accent: #1b2234;
 
   /* Brand + semantic accents */
-  --brand: #89b4fa;
-  --brand-hi: #a9c8ff;
-  --brand-2: #cba6f7;
+  --accent-1: #d4a5e3;
+  --accent-2: #7ec8c8;
+  --accent-3: #f5a5b8;
+  --accent-4: #b8a5f5;
+  --brand: #bac6f3;
+  --brand-hi: #d2dbf8;
+  --brand-2: var(--accent-4);
+  --primary-fill: #9caedc;
+  --primary-fill-hover: #aebee8;
+  --primary-ink: #1b2234;
+  --focus-ring: var(--accent-4);
   --ok: #a6e3a1;
   --warn: #f9e2af;
   --danger: #f38ba8;
@@ -176,7 +186,7 @@ code {
   --r-xs: 6px;
   --r-sm: 8px;
   --r-md: 12px;
-  --r-lg: 16px;
+  --r-lg: 14px;
   --r-xl: 20px;
   --r-pill: 999px;
 
@@ -205,9 +215,9 @@ code {
   --fs-2xl: 27px;
 
   /* Elevation */
-  --sh-1: 0 1px 2px rgba(0, 0, 0, 0.32);
-  --sh-2: 0 4px 16px rgba(0, 0, 0, 0.34);
-  --sh-3: 0 18px 48px rgba(0, 0, 0, 0.46);
+  --sh-1: 0 1px 2px rgba(0, 0, 0, 0.16);
+  --sh-2: 0 6px 20px rgba(0, 0, 0, 0.2);
+  --sh-3: 0 20px 56px rgba(0, 0, 0, 0.36);
 
   /* Motion */
   --dur: 0.16s;
@@ -225,23 +235,29 @@ html.light-theme {
 
   /* Cool gray canvas, blue-gray surfaces and high-contrast navy text. */
   --bg: #f4f6f9;
-  --bg-glow-1: color-mix(in srgb, #698aaf 5%, transparent);
-  --bg-glow-2: color-mix(in srgb, #85a7b5 4%, transparent);
+  --bg-glow-1: color-mix(in srgb, #55668f 3%, transparent);
+  --bg-glow-2: color-mix(in srgb, #87799f 2%, transparent);
   --surface-1: #ffffff;
-  --surface-2: #eaf0f7;
-  --surface-3: #f9fbfd;
-  --surface-4: #ffffff;
-  --line: #ccd7e5;
-  --line-strong: #a5b7cc;
+  --surface-2: #ffffff;
+  --surface-3: #edf0f5;
+  --surface-4: #e6eaf1;
+  --line: #d9dee8;
+  --line-strong: #a4afc2;
+  --control-border: #7e899e;
+  --selected: #e9edf6;
 
-  --text: #17294b;
-  --text-dim: #354e70;
-  --text-mute: #536984;
+  --text: #25314a;
+  --text-dim: #4b5c77;
+  --text-mute: #59687c;
   --text-on-accent: #ffffff;
 
-  --brand: #315e9f;
-  --brand-hi: #244b84;
-  --brand-2: #396c83;
+  --brand: #4e5d8a;
+  --brand-hi: #414f78;
+  --brand-2: #64508e;
+  --primary-fill: #4e5d8a;
+  --primary-fill-hover: #414f78;
+  --primary-ink: #ffffff;
+  --focus-ring: #64508e;
   --ok: #246b50;
   --warn: #85601e;
   --danger: #b83f57;
@@ -276,10 +292,6 @@ html.light-theme .holodex-login-modal,
 html.light-theme .face-auth-modal,
 html.light-theme .crop-modal {
   background: rgba(23, 41, 75, 0.34);
-}
-
-html.light-theme .btn-fill:hover:not(:disabled) {
-  filter: brightness(1.04);
 }
 
 /* Ambient background wash — cheap, fixed, non-repainting. */
@@ -773,14 +785,14 @@ button:disabled {
 /* Variants --------------------------------------------------------------- */
 
 .btn-primary {
-  border-color: color-mix(in srgb, var(--brand) 40%, transparent);
-  background: color-mix(in srgb, var(--brand) 16%, transparent);
-  color: var(--brand-hi);
+  border-color: var(--primary-fill);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
 }
 
 .btn-primary:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--brand) 66%, transparent);
-  background: color-mix(in srgb, var(--brand) 26%, transparent);
+  border-color: var(--primary-fill-hover);
+  background: var(--primary-fill-hover);
 }
 
 .btn-secondary {
@@ -828,13 +840,14 @@ button:disabled {
 }
 
 .btn-fill {
-  border-color: transparent;
-  background: linear-gradient(135deg, var(--brand), var(--brand-2));
-  color: var(--text-on-accent);
+  border-color: var(--primary-fill);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
 }
 
 .btn-fill:hover:not(:disabled) {
-  filter: brightness(1.08);
+  border-color: var(--primary-fill-hover);
+  background: var(--primary-fill-hover);
 }
 
 .btn-block {
@@ -982,7 +995,7 @@ textarea {
   width: 100%;
   min-height: 38px;
   padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: var(--r-sm);
   background: var(--surface-3);
   color: var(--text);
@@ -1007,15 +1020,22 @@ textarea::placeholder {
 input:hover:not(:disabled),
 select:hover:not(:disabled),
 textarea:hover:not(:disabled) {
-  border-color: var(--line-strong);
+  border-color: var(--brand);
 }
 
 input:focus,
 select:focus,
 textarea:focus {
   outline: none;
-  border-color: var(--brand);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 22%, transparent);
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 22%, transparent);
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 3px;
 }
 
 input:disabled,
@@ -1082,7 +1102,7 @@ input[type="checkbox"] {
   inset: 0;
   border-radius: var(--r-pill);
   background: var(--surface-4);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: inset 0 0 0 1px var(--control-border);
   transition: background var(--dur) var(--ease);
   pointer-events: none;
 }
@@ -1103,18 +1123,18 @@ input[type="checkbox"] {
 }
 
 .toggle-switch input:checked + .toggle-slider {
-  background: linear-gradient(135deg, var(--brand), var(--brand-2));
+  background: var(--primary-fill);
   box-shadow: none;
 }
 
 .toggle-switch input:checked + .toggle-slider::before {
-  background: #fff;
+  background: var(--primary-ink);
   transform: translateX(18px);
 }
 
 .toggle-switch input:focus-visible + .toggle-slider {
-  outline: 2px solid var(--brand);
-  outline-offset: 2px;
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 3px;
 }
 
 /* A toggle the current node is not allowed to flip reads as unavailable
@@ -3326,9 +3346,14 @@ a.cluster-node-name-link {
 }
 
 .area-modal-confirm-btn {
-  border-color: transparent;
-  background: linear-gradient(135deg, var(--brand), var(--brand-2));
-  color: var(--text-on-accent);
+  border-color: var(--primary-fill);
+  background: var(--primary-fill);
+  color: var(--primary-ink);
+}
+
+.area-modal-confirm-btn:hover:not(:disabled) {
+  border-color: var(--primary-fill-hover);
+  background: var(--primary-fill-hover);
 }
 
 .area-modal-cancel-btn {

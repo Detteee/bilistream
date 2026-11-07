@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 // Real compiled controls over the existing local HTTP fixture. No model calls.
 export async function checkNotifyTalk({ base, context, command, evaluate, waitFor, capture, captureDir }) {
@@ -12,8 +13,13 @@ export async function checkNotifyTalk({ base, context, command, evaluate, waitFo
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${el('tab-notify')}.click()`);
     await waitFor(`${el('notify-llm-talk-value')}.value === '50' || ${el('notify-llm-talk-value')}.value === '73'`);
-    await evaluate(`${el('notify-llm-tab-gate')}.click()`);
-    await waitFor(`!${el('notify-llm-talk-range')}.disabled`);
+    await openNotifyPage({ evaluate, waitFor }, 'assistants/qq');
+    if (mode === 'bot-not-owner') {
+      await waitFor(`${el('notify-llm-management-text')}.textContent.includes('example-primary')`);
+      await waitFor(`${el('notify-llm-talk-range')}.disabled`);
+    } else {
+      await waitFor(`!${el('notify-llm-talk-range')}.disabled`);
+    }
   };
   try {
     await open('ok');
@@ -43,7 +49,7 @@ export async function checkNotifyTalk({ base, context, command, evaluate, waitFo
     assert.equal(await evaluate(`${el('notify-llm-reply-limit')}.value`), '123');
     await evaluate(`${el('notify-llm-reply-limit-enabled')}.click()`);
     await evaluate(`${el('notify-llm-save-config')}.click()`);
-    await waitFor(`${el('notify-llm-config-result')}.textContent==='群助手设置已保存' && ${el('notify-llm-talk-value')}.value==='73'`);
+    await waitFor(`${el('notify-llm-config-result')}.textContent==='共用AI设置已保存' && ${el('notify-llm-talk-value')}.value==='73'`);
     const saved = await (await fetch(`${base}/api/notify`)).json();
     assert.equal(saved.data.config.llm.talk, 73);
     assert.equal(saved.data.config.llm.post_bot_judge_secs, 180);
@@ -52,17 +58,21 @@ export async function checkNotifyTalk({ base, context, command, evaluate, waitFo
       await evaluate(`document.documentElement.classList.toggle('light-theme', ${theme === 'light'})`);
       for (const width of [375, 1440]) {
         await command('browsingContext.setViewport', { context, viewport: { width, height: 1050 }, devicePixelRatio: 1 });
+        await openNotifyPage({ evaluate, waitFor }, 'assistants/qq');
         await evaluate(`${el('notify-llm-gate-title')}.scrollIntoView({block:'start'}); window.scrollBy(0,-120)`);
         assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, `talk layout ${theme}/${width}`);
         assert.equal(await evaluate(`(()=>{const range=${el('notify-llm-talk-range')}.getBoundingClientRect(),number=${el('notify-llm-talk-value')}.getBoundingClientRect();return range.width>90&&range.right<number.left&&number.right<=innerWidth})()`), true);
         await capture(join(captureDir, `talk-${theme}-${width}.png`));
+        await openNotifyPage({ evaluate, waitFor }, 'resources/models');
         await evaluate(`${el('notify-llm-decide-title')}.scrollIntoView({block:'start'}); window.scrollBy(0,-120)`);
         assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true, `judge layout ${theme}/${width}`);
         await capture(join(captureDir, `talk-judge-${theme}-${width}.png`));
       }
     }
+    await openNotifyPage({ evaluate, waitFor }, 'assistants/qq');
     await evaluate(`${el('notify-llm-talk-migration-dismiss')}.click()`);
     assert.equal(await evaluate(`${el('notify-llm-talk-migration')}.hidden`), true);
+    await openNotifyPage({ evaluate, waitFor }, 'resources/models');
     await evaluate(`${el('notify-llm-decide-hourly-enabled')}.click()`);
     assert.equal(await evaluate(`${el('notify-llm-decide-per-hour')}.disabled`), true);
     assert.equal(await evaluate(`${el('notify-llm-decide-per-hour')}.value`), '60');
@@ -75,10 +85,24 @@ export async function checkNotifyTalk({ base, context, command, evaluate, waitFo
     assert.equal(await evaluate(`${el('notify-llm-decide-per-hour')}.value`), '60');
     await open('bot-not-owner');
     assert.equal(await evaluate(`${el('notify-llm-talk-migration')}.hidden`), true, 'acknowledged version notice stays hidden');
+    assert.equal(await evaluate(`${el('notify-llm-talk-value')}.readOnly`), true);
+    assert.equal(await evaluate(`${el('notify-llm-save-config')}.disabled`), true);
+    const readonlyWrites = (await (await fetch(`${base}/mock/writes`)).json()).length;
+    await evaluate(`${el('notify-llm-save-config')}.click()`);
+    assert.equal((await (await fetch(`${base}/mock/writes`)).json()).length, readonlyWrites, 'readonly click sends no write');
+    await open('bot-takeover');
+    await evaluate(`${el('notify-llm-talk-advanced')}.querySelector('summary').click()`);
     await edit('notify-llm-talk-value', 86);
     await edit('notify-llm-post-bot-seconds', 240);
+    assert.ok((await fetch(`${base}/mock/notify-mode?mode=bot-not-owner`)).ok);
+    const beforeRefusal = (await (await fetch(`${base}/mock/writes`)).json()).length;
     await evaluate(`${el('notify-llm-save-config')}.click()`);
     await waitFor(`!${el('notify-llm-config-error')}.hidden && !${el('notify-llm-save-config')}.disabled`);
+    const refusedWrites = (await (await fetch(`${base}/mock/writes`)).json()).slice(beforeRefusal);
+    assert.equal(refusedWrites.length, 1);
+    assert.equal(refusedWrites[0].path, '/api/notify');
+    assert.equal(refusedWrites[0].patch.config.llm.talk, 86);
+    assert.equal(refusedWrites[0].patch.config.llm.post_bot_judge_secs, 240);
     assert.equal(await evaluate(`${el('notify-llm-talk-value')}.value`), '86');
     assert.equal(await evaluate(`${el('notify-llm-post-bot-seconds')}.value`), '240');
     assert.match(await evaluate(`${el('notify-llm-config-error')}.textContent`), /草稿已保留/);

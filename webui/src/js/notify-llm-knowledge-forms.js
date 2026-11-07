@@ -5,7 +5,7 @@ import { KNOWLEDGE_IDS, KNOWLEDGE_DOCUMENT_PATH, KNOWLEDGE_PREVIEW_PATH, knowled
   knowledgeSourceRules, knowledgeSourceRows, normalizeSourceMap } from './notify-llm-knowledge-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { botProfileWriteError } from './notify-state.js';
-import { updateKnowledgeAvailability } from './notify-llm-knowledge-cards.js';
+import { updateKnowledgeAvailability, renderKnowledgePreview } from './notify-llm-knowledge-cards.js';
 import { normalizeKnowledgeDoc, packImportSummary } from './notify-llm-view.js';
 
 export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onDirty, reload, notify, canWrite = () => true, writeHint = () => '请在当前可写节点保存。' }) {
@@ -266,12 +266,18 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     const text=String(els.knowledgePreviewText?.value || '').trim();
     if(!text){showError('knowledgePreviewError',new Error('输入想试的问题。'));return;}
     const localId=Number(els.knowledgePreviewGroup?.value);
+    const group=(getView()?.assistantGroups || []).find(row=>row.local_id===localId);
+    const captured={text,localId:localId>0?localId:null,label:localId>0?group?.label || `群 ${localId}`:'未指定群（私聊上下文）'};
     setBusy(true);render();
     try {
       const response=await postJson(KNOWLEDGE_PREVIEW_PATH,{text,...(localId>0?{local_id:localId}:{})});
-      state.knowledgePreview=response?.data?.sections || response?.sections || [];
+      const data=response?.data || response;
+      if(!Array.isArray(data?.sections))throw new Error('预览结果未读取完整。');
+      state.knowledgePreview=data.sections;
+      state.knowledgePreviewRequest={...captured,modelCalled:data.model_called};
+      state.knowledgePreviewFailed=false;
       setBusy(false);render();
-    } catch(error){setBusy(false);render();showError('knowledgePreviewError',error);}
+    } catch(error){state.knowledgePreviewFailed=true;setBusy(false);render();showError('knowledgePreviewError',error);}
   }
 
   function wire() {
@@ -293,6 +299,8 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
     for(const key of ['knowledgeImportScopeAll','knowledgeImportScopeGroups'])els[key]?.addEventListener('change',syncKnowledgeImportScope);
     els.knowledgeImportSubmit?.addEventListener('click',importKnowledgePack);
     els.knowledgePreviewRun?.addEventListener('click',previewKnowledge);
+    els.knowledgePreviewText?.addEventListener('input',()=>renderKnowledgePreview(doc,elements(),state));
+    els.knowledgePreviewGroup?.addEventListener('change',()=>renderKnowledgePreview(doc,elements(),state));
     els.packsInstallPanel?.addEventListener('toggle', () => {
       if (els.packsInstallPanel.open && !state.packIndex) loadPackIndex();
     });

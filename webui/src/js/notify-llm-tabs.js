@@ -3,6 +3,7 @@
 // 群助手字段多、保存路径多，一屏铺开会把保存按钮推到很远。这里只做
 // 「显示哪一组卡片」这一件事，不碰表单值，也不产生新的保存路径。
 import { LLM_TABS } from './notify-llm-view.js';
+import { activateNotifyPage, initNotifyNavigation, revealNotifyTarget } from './notify-navigation.js';
 
 const TAB_NAMES = LLM_TABS.map(tab => tab.name);
 
@@ -11,6 +12,8 @@ function tabButtons() {
 }
 
 export function activateLlmTab(name, { focus = false } = {}) {
+  const pages = { overview: 'overview', gate: 'assistants/qq', persona: 'resources/persona', memory: 'assistants/common', knowledge: 'resources/knowledge', channels: 'resources/models' };
+  if (activateNotifyPage(pages[name] || 'overview', { focus })) return;
   if (typeof document === 'undefined' || typeof document.getElementById !== 'function'
     || typeof document.querySelectorAll !== 'function') return;
   const list = document.getElementById('notify-llm-tabs');
@@ -30,6 +33,7 @@ export function activateLlmTab(name, { focus = false } = {}) {
 
 function revealSection(target) {
   if (!target) return;
+  if (revealNotifyTarget(target)) return;
   if (target.tagName === 'DETAILS') target.open = true;
   const heading = target.querySelector?.('[role="tab"][aria-selected="true"], summary, h2, h3') || target;
   if (!heading.hasAttribute?.('tabindex')) heading.setAttribute('tabindex', '-1');
@@ -40,6 +44,7 @@ function revealSection(target) {
 
 export function initLlmTabs() {
   if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+  initNotifyNavigation();
   const list = document.getElementById('notify-llm-tabs');
   if (!list || list.dataset.bound === 'true') return;
   list.dataset.bound = 'true';
@@ -60,12 +65,13 @@ export function initLlmTabs() {
     }
     const goto = event.target?.closest?.('[data-llm-goto]');
     if (!goto) return;
-    activateLlmTab(goto.dataset.llmGoto, { focus: true });
+    if (!goto.dataset.llmTarget || !revealNotifyTarget(goto.dataset.llmTarget)) activateLlmTab(goto.dataset.llmGoto, { focus: true });
     if (goto.dataset.stickerGoto) {
       const stickerTab = [...document.querySelectorAll('[data-sticker-tab]')]
         .find(button => button.dataset.stickerTab === goto.dataset.stickerGoto);
       stickerTab?.click();
     }
+    if (document.getElementById('notify-workspace-nav')) return;
     if (!goto.closest?.('#notify-llm')) {
       revealSection(document.getElementById(goto.dataset.llmTarget || 'notify-llm-tabs'));
     }
@@ -85,5 +91,5 @@ export function initLlmTabs() {
   });
 
   const initial = buttons.find(button => button.getAttribute('aria-selected') === 'true') || buttons[0];
-  activateLlmTab(initial.dataset.llmTab || TAB_NAMES[0]);
+  if (!document.getElementById('notify-workspace-nav')) activateLlmTab(initial.dataset.llmTab || TAB_NAMES[0]);
 }

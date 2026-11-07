@@ -1,11 +1,7 @@
 /* Public status additions to the shared foundations and status components. */
 
 html {
-  background: #0e0e16;
-}
-
-html.light-theme {
-  background: #f4f6f9;
+  background: var(--bg);
 }
 
 /* Flex rather than grid: a stretched one-column grid grows the last status

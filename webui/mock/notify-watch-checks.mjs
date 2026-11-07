@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { openNotifyPage, refreshNotifyFromEvent } from './notify-navigation-tools.mjs';
 
 // Real compiled-page controls and requests, including keyboard defaults. No
 // imports of the state helpers: this checks their connection to the live DOM.
@@ -18,6 +19,7 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${el('tab-notify')}.click()`);
     await waitFor(`!${el('notify-watch-search')}.disabled && !${el('notify-app-secret')}.disabled`);
+    await openNotifyPage({ evaluate, waitFor }, 'notifications/rules');
   };
   const open = async mode => {
     assert.ok((await fetch(`${base}/mock/notify-mode?mode=${mode}`)).ok);
@@ -42,8 +44,7 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     await waitFor(`${el('notify-save-btn')}.getAttribute('aria-busy')!=='true' && !${el('notify-app-secret')}.disabled`);
   };
   const refresh = async () => {
-    await evaluate(`${el('notify-refresh-btn')}.click()`);
-    await waitFor(`!${el('notify-refresh-icon')}.classList.contains('is-spinning')`);
+    await refreshNotifyFromEvent({ base, evaluate, waitFor });
   };
   const shot = async name => {
     await evaluate(`${el('notify-watch')}.scrollIntoView({block:'start'})`);
@@ -138,8 +139,32 @@ export async function checkNotifyWatch({ base, context, command, evaluate, waitF
     assert.match(await evaluate(`${el('notify-alert')}.textContent`), /频道管理/);
     assert.equal(await evaluate('window.watchRefused'), 1);
     assert.equal(await evaluate('document.activeElement.id'), 'notify-alert');
+    assert.equal(await evaluate(`${el('notify-alert')}.checkVisibility()`), true, 'refusal banner is visible outside the account page');
+    assert.equal(await evaluate(`${el('notify-settings')}.dataset.notifyPage`), 'notifications/rules', 'a refusal without a recovery field preserves the current page');
     await evaluate('window.fetch=window.watchOriginalFetch; delete window.watchOriginalFetch');
 
+    await open('watch');
+    await expand();
+    await evaluate(`${options}[1].click(); ${el('notify-watch-disclosure')}.click(); window.watchOriginalFetch=window.fetch; window.fetch=(url,init)=>url==='/api/notify' && init?.method==='PUT' ? Promise.resolve(new Response(JSON.stringify({success:false,message:'too many channels',data:{code:'watch_too_many'}}),{status:400,headers:{'Content-Type':'application/json'}})) : window.watchOriginalFetch(url,init)`);
+    await openNotifyPage({ evaluate, waitFor }, 'notifications/account');
+    await save();
+    assert.equal(await evaluate(`${el('notify-settings')}.dataset.notifyPage`), 'notifications/rules', 'recovery reveals the page containing the watch item');
+    assert.equal(await evaluate(`${el('notify-watch-body')}.hidden`), false, 'recovery expands the collapsed watch list');
+    assert.equal(await evaluate(`document.activeElement===${el('notify-watch-held')}.querySelector('.notify-watch-remove') && document.activeElement.checkVisibility()`), true, 'the real recovery button receives visible focus');
+    assert.equal(await evaluate(`${el('notify-alert')}.checkVisibility()`), true, 'the banner remains visible alongside the recovery page');
+    await evaluate('window.fetch=window.watchOriginalFetch; delete window.watchOriginalFetch');
+
+    await open('watch');
+    await expand();
+    await evaluate(`${options}[1].click(); window.watchOriginalFetch=window.fetch; window.fetch=(url,init)=>url==='/api/notify' && init?.method==='PUT' ? Promise.resolve(new Response(JSON.stringify({success:false,message:'credentials missing',data:{code:'credentials_missing'}}),{status:400,headers:{'Content-Type':'application/json'}})) : window.watchOriginalFetch(url,init)`);
+    await save();
+    await waitFor(`${el('notify-alert')}.querySelector('button')?.textContent==='去填写'`);
+    await evaluate('window.fetch=window.watchOriginalFetch; delete window.watchOriginalFetch');
+    const beforeRecovery = (await writes()).length;
+    await evaluate(`${el('notify-alert')}.querySelector('button').click()`);
+    assert.equal(await evaluate(`${el('notify-settings')}.dataset.notifyPage`), 'notifications/account', 'the recovery action reveals the credentials page');
+    assert.equal(await evaluate(`document.activeElement.id==='notify-app-id' && document.activeElement.checkVisibility()`), true, 'the recovery action focuses the actual credential input');
+    assert.equal((await writes()).length, beforeRecovery, 'recovery navigation does not submit a write');
     await open('watch-empty');
     await expand();
     assert.equal(await evaluate(`${options}.length`), 0);

@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import { LEARNING_USAGE_FIXTURE_ID, LEARNING_USAGE_FIXTURE_AT } from './learning-fixtures.mjs';
+import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkLearningUsageLink({base,context,command,evaluate,waitFor,capture,captureDir}) {
   await evaluate("document.getElementById('tab-notify').click()");
   await waitFor("Boolean(document.getElementById('notify-llm-provider-edit-p1')) && !document.getElementById('view-notify').inert");
-  await evaluate("document.getElementById('notify-llm-tab-memory').click();document.getElementById('notify-learning-panel').open=true;document.getElementById('notify-learning-refresh').click()");
+  await openNotifyPage({evaluate,waitFor},'assistants/learning');
   await waitFor("document.querySelectorAll('[data-learning-usage]').length===2 && document.querySelectorAll('.notify-learning-row').length===1");
-  await evaluate("document.querySelector('.notify-learning-row').click()");
+  await evaluate("document.getElementById('notify-learning-change-lc_change').click()");
   await waitFor("Boolean(document.querySelector('[aria-label=当前学习内容]'))");
+  await evaluate("document.querySelector('[aria-label=当前学习内容]').closest('details').open=true;document.querySelector('.notify-learning-batch-details > summary').click()");
   await evaluate("const draft=document.querySelector('[aria-label=当前学习内容]');draft.value='批次跳转前未保存草稿';draft.dispatchEvent(new Event('input'))");
   assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('此记录未关联 Token 统计')"));
   assert.equal(await evaluate("Boolean(document.querySelector('[data-learning-batch=lb_legacy_record]'))"),false);
@@ -17,6 +19,7 @@ export async function checkLearningUsageLink({base,context,command,evaluate,wait
   const beforeWrites=(await(await fetch(`${base}/mock/learning-stats`)).json()).data.filter(row=>row.method!=='GET').length;
   const evidence=[];
   for(const record of ['lb_example','lb_public_review_record']){
+    assert.equal(await evaluate(`document.querySelector('[data-learning-batch=${record}]').checkVisibility()`),true);
     await evaluate(`document.querySelector('[data-learning-batch=${record}]').click()`);
     await waitFor("document.getElementById('view-analytics').classList.contains('is-active') && document.getElementById('analytics-usage').getAttribute('aria-busy')==='false' && !document.getElementById('usage-refresh').disabled");
     const response=JSON.parse(await evaluate(`(async()=>{
@@ -60,14 +63,15 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await waitFor("document.documentElement.classList.contains('app-ready')");
   await evaluate("document.getElementById('tab-notify').click()");
   await waitFor("!document.getElementById('view-notify').inert");
-  await evaluate("document.getElementById('notify-llm-tab-memory').click();document.getElementById('notify-learning-refresh').click()");
+  await openNotifyPage({evaluate,waitFor},'assistants/learning');
   await waitFor("document.querySelectorAll('.notify-learning-row').length===1");
-  await evaluate("document.querySelector('.notify-learning-row').click()");
+  await evaluate("document.getElementById('notify-learning-change-lc_change').click()");
   await waitFor("Array.from(document.querySelectorAll('.notify-learning-diff-removed')).some(row=>row.textContent.includes('旧解释'))");
   assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('模型 2 次')"));
   assert.ok(await evaluate("document.getElementById('notify-learning-batches').textContent.includes('冲突 1')"));
   assert.equal(await evaluate("Array.from(document.querySelector('[aria-label=内容状态]').options).map(option=>option.value).sort().join(',')"),'candidate,disabled,observed,retracted,user_confirmed');
-  assert.equal(await evaluate("document.querySelectorAll('[role=tab][data-llm-tab]').length"),6);
+  assert.equal(await evaluate("document.querySelectorAll('#notify-workspace-nav [data-notify-workspace]').length"),4);
+  assert.equal(await evaluate("document.querySelectorAll('#notify-learning-panel').length"),1);
   assert.ok(await evaluate("document.querySelector('.notify-learning-diff-added').textContent.startsWith('+ 新增')"));
   await waitFor("!document.querySelector('[data-learning-mutation=review]').disabled");
   await evaluate("document.querySelector('[data-learning-mutation=review]').click()");
@@ -92,7 +96,8 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await evaluate("document.getElementById('notify-learning-refresh').click()");
   await waitFor("document.getElementById('notify-learning-message').textContent.includes('已完成')");
   assert.equal((await calls()).filter(call=>call.path.endsWith('/revert')).length,1,'committed pending does not repeat mutation');
-  await evaluate("document.getElementById('notify-llm-tab-persona').click();document.getElementById('notify-character-panel').open=true");
+  await openNotifyPage({evaluate,waitFor},'resources/persona');
+  await evaluate("if(!document.getElementById('notify-character-panel').open)document.querySelector('#notify-character-panel > summary').click()");
   await waitFor("document.getElementById('notify-character-character').options.length===2");
   await evaluate("document.getElementById('notify-character-character').value='vspo.noah';document.getElementById('notify-character-character').dispatchEvent(new Event('change'));document.getElementById('notify-character-save').click()");
   await waitFor("document.getElementById('notify-character-message').textContent.includes('已保存')");
@@ -120,8 +125,10 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
     assert.ok(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'));
     await capture(join(captureDir,`characters-${theme}-${width}.png`));
   }
-  await evaluate("document.getElementById('notify-llm-tab-memory').click();document.querySelector('.notify-learning-row').click()");
+  await openNotifyPage({evaluate,waitFor},'assistants/learning');
+  await evaluate("document.querySelector('.notify-learning-row').click()");
   await waitFor("document.querySelector('[data-learning-mutation=edit]')&&!document.querySelector('[data-learning-mutation=edit]').disabled");
+  await evaluate("document.querySelector('[aria-label=当前学习内容]').closest('details').open=true");
   await evaluate("const input=document.querySelector('[aria-label=当前学习内容]');input.value='仍需保存的本地草稿';input.dispatchEvent(new Event('input'))");
   await evaluate("window.learningFocusedInput=document.querySelector('[aria-label=当前学习内容]');window.learningFocusedInput.focus()");
   await fetch(`${base}/mock/notify-mode?mode=bot-not-owner`);
@@ -137,7 +144,8 @@ export async function checkLearning({base,context,command,evaluate,waitFor,captu
   await waitFor("document.getElementById('notify-learning-message').textContent.includes('后续修改')");
   assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'仍需保存的本地草稿');
   await evaluate("document.getElementById('notify-learning-refresh').click()");
-  await waitFor("document.querySelector('[data-learning-mutation=edit]').disabled");
+  await waitFor("document.getElementById('notify-learning-detail').textContent.includes('服务器已有修订')");
+  assert.equal(await evaluate("document.querySelector('[data-learning-mutation=edit]').disabled"),true);
   assert.equal(await evaluate("document.querySelector('[aria-label=当前学习内容]').value"),'仍需保存的本地草稿','explicit reread preserves original draft and CAS');
   assert.ok(await evaluate("document.getElementById('notify-learning-detail').textContent.includes('服务器已有修订')"));
   await evaluate("Array.from(document.querySelectorAll('#notify-learning-detail button')).find(button=>button.textContent==='放弃草稿并载入当前内容').click()");

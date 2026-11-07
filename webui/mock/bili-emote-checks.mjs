@@ -5,7 +5,7 @@ export async function checkBiliEmotes({base,context,command,evaluate,waitFor,cap
   const stats=async()=> (await (await fetch(`${base}/mock/bili-emotes/stats`)).json()).data;
   const el=id=>`document.getElementById('notify-bili-emote-${id}')`;
   assert.deepEqual(await stats(),{read:0,refresh:0,edit:0,recognize:0});
-  await evaluate("document.getElementById('notify-llm-tab-persona').click()");
+  await evaluate("document.querySelector('[data-notify-workspace=resources]').click();document.querySelector('[data-notify-page-link=\"resources/stickers\"]').click()");
   await waitFor("!document.querySelector('[data-sticker-tab=bilibili]').disabled");
   await evaluate("document.querySelector('[data-sticker-tab=bilibili]').click()");
   await waitFor(`${el('grid')}.children.length===24`);

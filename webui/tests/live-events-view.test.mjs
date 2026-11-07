@@ -109,7 +109,7 @@ test('the 通知类型 group renders the meters', () => {
 
 test('markup ships hidden and no capability gate remains', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="notify-types" hidden>/);
+  assert.match(html, /<section\b[^>]*\bid="notify-types"[^>]*\bhidden>/);
 });
 
 test('no live-event capability check remains in the source', async () => {
@@ -129,5 +129,5 @@ test('the 通知类型 group, hidden in the markup, is shown after a render', as
   renderLiveEventsInto(doc, e, { status, settings, statusAt: 1_000_000, now: 1_000_000 });
   assert.equal(e.group.hidden, false);
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
-  assert.match(html, /id="notify-types" hidden/, 'markup still starts hidden, so this render is what reveals it');
+  assert.match(html, /<section\b[^>]*\bid="notify-types"[^>]*\bhidden>/, 'markup still starts hidden, so this render is what reveals it');
 });

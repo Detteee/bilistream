@@ -1,9 +1,10 @@
 import { STICKER_IDS, STICKER_PATH, STICKER_PAGE_SIZE, stickerUiState, stickerBrowseItems,
-  stickerRuleSelection, normalizeStickerRules, filterStickerCommunity, STICKER_PERSPECTIVES, STICKER_SOURCE_LABELS } from './notify-llm-sticker-view.js';
+  stickerRuleSelection, normalizeStickerRules, filterStickerCommunity, stickerReviewDraft, STICKER_PERSPECTIVES, STICKER_SOURCE_LABELS } from './notify-llm-sticker-view.js';
 import { indexHealthLine } from './notify-llm-resource.js';
 import { modelRoleValues, modelRolePlan } from './notify-llm-view.js';
 import { formatUtc8 } from './notify-state.js';
 import { renderBiliStickers } from './notify-llm-bili-stickers.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 
 export function renderStickerCollectionStatus(doc,state,current) {
   const ui=stickerUiState(state),el=doc.getElementById(STICKER_IDS['collect-state']);if(!el)return;
@@ -13,6 +14,27 @@ export function renderStickerCollectionStatus(doc,state,current) {
   const counter=usage&&!ui.collectionDraft&&usage.extra_limit===Number(collection.budget)?(usage.extra_remaining===0?'额外调用额度已用完，正常接话仍继续。':`本小时额外调用已用 ${usage.extra_used} / ${usage.extra_limit} 次。`):`额外调用每小时最多 ${collection.budget} 次。`;
   const text=!collection.enabled?'图片收集已关闭。':!vision?'尚无可用的 Image View 模型，请到「模型与通道」设置；当前无法收集。':`${counter}${ui.collectionDraft?'设置尚未保存。':''}`;
   if(el.textContent!==text)el.textContent=text;
+}
+
+export function publishStickerScopes(doc,state,current) {
+  const ui=stickerUiState(state),gallery=current?.stickerGallery || {packs:[],rules:normalizeStickerRules()};
+  const pack=gallery.packs.find(pack=>pack.id===ui.pack);
+  const dirty=ui.rulesDraft!==null && JSON.stringify(ui.rulesDraft)!==JSON.stringify(gallery.rules);
+  const packDirty=ui.packDraft && (!ui.packDraft.edit||ui.packDraft.name!==pack?.name||ui.packDraft.enabled!==pack?.enabled);
+  const categoryDirty=ui.categoryDraft && (!ui.categoryDraft.old||ui.categoryDraft.name!==ui.categoryDraft.old
+    ||ui.categoryDraft.description!==(pack?.categories[ui.categoryDraft.old]?.description || ''));
+  const reviewBaseline=ui.review.draft?stickerReviewDraft(ui.review.draft.item,gallery):null;
+  const reviewDirty=reviewBaseline && ['pack_id','category','name','tags','usage','perspective'].some(key=>reviewBaseline[key]!==ui.review.draft[key]);
+  for(const [id,label,target,changed] of [
+    ['stickers-rules','图库使用规则','rule-save',dirty],
+    ['stickers-pack','表情包设置','pack-editor',packDirty],
+    ['stickers-category','图库分类','category-editor',categoryDirty],
+  ])publishNotifyScope({id,label,target:STICKER_IDS[target],state:changed?'dirty':'clean'},doc);
+  publishNotifyScope({id:'stickers-review',label:'图片审核',target:STICKER_IDS['review-editor'],
+    state:ui.review.stale?'error':reviewDirty?'dirty':'clean',detail:ui.review.stale?'请重新读取并核对所选图片，原审核草稿保留。':''},doc);
+  publishNotifyScope({id:'stickers-meaning',label:'图片群内理解',target:STICKER_IDS['meaning-editor'],
+    state:ui.meaningDraft?.stale?'error':ui.meaningDraft && (ui.meaningDraft.usage!==ui.meaningDraft.item.understanding?.usage
+      ||ui.meaningDraft.perspective!==ui.meaningDraft.item.understanding?.perspective)?'dirty':'clean'},doc);
 }
 
 export function renderStickerManager(doc,state,current,handlers,disabled = false) {
@@ -71,13 +93,39 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     els['select-page'].indeterminate=shown.some(item=>ui.selected.has(item.id)) && !els['select-page'].checked;
   };
   els.grid.replaceChildren(...shown.map(item=>{
-    const tile=node('label','','notify-sticker-tile');tile.dataset.itemId=item.id;
+    const tile=node('article','','notify-sticker-tile');tile.dataset.itemId=item.id;
     const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=item.name;image.loading='lazy';image.decoding='async';
     image.addEventListener('error',()=>tile.classList.add('image-missing'),{once:true});
     const check=node('input');check.type='checkbox';check.checked=ui.selected.has(item.id);check.disabled=disabled;check.setAttribute('aria-label',`选择 ${item.name}`);
     check.addEventListener('change',()=>{if(check.checked)ui.selected.add(item.id);else ui.selected.delete(item.id);selectionStatus();});
     const title=node('span',item.name,'notify-sticker-image-name');title.title=item.name;
-    tile.append(image,check,title);if(ui.category==='*')tile.append(node('small',item.category,'settings-help-text'));
+    const detail=node('details','','notify-sticker-detail');
+    const summary=node('summary','图片详情');summary.setAttribute('aria-label',`${item.name} 的图片详情`);
+    const content=node('div','','notify-sticker-detail-body');
+    const close=button('收起详情',()=>{detail.open=false;tile.classList.remove('is-expanded');ui.itemDetail=null;summary.focus();});
+    function showDetail() {
+      if(!detail.open) {tile.classList.remove('is-expanded');if(ui.itemDetail===item.id)ui.itemDetail=null;return;}
+      ui.itemDetail=item.id;tile.classList.add('is-expanded');
+      if(content.children.length)return;
+      const original=node('img');original.src=image.src;original.alt=item.name;original.decoding='async';
+      const metadata=node('dl');
+      const group=gallery.groups.find(group=>group.local_id===item.understanding?.local_id);
+      const values=[['所属包',pack?.name || '未记录'],['分类',item.category],['标签',item.tags.join('、') || '无'],
+        ['所属包来源',pack?.source ? [pack.source.repo,pack.source.ref].filter(Boolean).join(' · ') || '未记录' : '未记录'],
+        ['群内用途',item.understanding?.usage || '未记录'],
+        ['使用范围',item.understanding ? `仅供 ${group?.label || `群 ${item.understanding.local_id}`} 使用` : '按使用规则选用'],
+        ...(item.understanding ? [['画面',item.understanding.facts?.visual || '未记录'],['视角',STICKER_PERSPECTIVES[item.understanding.perspective] || '不确定']] : [])];
+      for(const [label,value] of values)metadata.append(node('dt',label),node('dd',value));
+      content.append(original,metadata,close);
+    }
+    detail.append(summary,content);detail.open=ui.itemDetail===item.id;
+    detail.addEventListener('toggle',showDetail);
+    detail.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&detail.open){event.preventDefault();event.stopPropagation();close.click();}
+    });
+    const open=button('',()=>{detail.open=true;showDetail();summary.focus();},'notify-sticker-image-button');
+    open.setAttribute('aria-label',`查看 ${item.name} 的完整图片与用途`);open.append(image);
+    tile.append(open,check,title);if(ui.category==='*')tile.append(node('small',item.category,'settings-help-text'));
     if(item.tags.length)tile.append(node('small',item.tags.join(' · '),'settings-help-text'));
     const edit=button('改标签',event=>{event.preventDefault();event.stopPropagation();handlers.stickerEditTags?.(item);});
     edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);tile.append(edit);
@@ -87,6 +135,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       const meaning=button('编辑理解',event=>{event.preventDefault();event.stopPropagation();handlers.stickerMeaningEdit?.(item);});
       meaning.setAttribute('aria-label',`编辑 ${item.name} 的群内理解`);tile.append(meaning);
     }
+    tile.append(detail);showDetail();
     return tile;
   }));
   if(!shown.length)els.grid.append(node('p','这个分类还没有图片。','settings-help-text'));
@@ -142,7 +191,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=meaning?item.name:item.suggested_name||'待审图片';image.loading='lazy';
     const text=node('div'),list=node('dl');
     text.append(node('strong',`${group}${!meaning&&!item.group_bound?'（已解绑，只能丢弃）':''}`));
-    for(const [label,value] of [['图中文字',fact?.visible_text||'未识别到文字'],['画面',fact?.visual||'未提供'],['初步用途',fact?.suggested_usage||'不确定'],['图片视角',STICKER_PERSPECTIVES[fact?.perspective]||'不确定'],
+    for(const [label,value] of [['图中文字',fact?.visible_text||'未识别到文字'],['画面',fact?.visual||'未提供'],[meaning?'原始用途建议':'初步用途（待核对）',fact?.suggested_usage||'不确定'],['图片视角',STICKER_PERSPECTIVES[fact?.perspective]||'不确定'],
       ...(!meaning?[['来源',STICKER_SOURCE_LABELS[item.source?.kind]||'图片'],['来源文字',item.source?.text||'无文字'],['收到时间',formatUtc8(item.first_seen_at)],['待审到期',formatUtc8(item.expires_at)]]:[])])list.append(node('dt',label),node('dd',value));
     text.append(list);container.replaceChildren(image,text);
   };
@@ -193,5 +242,6 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       error('meaning-error',draft.error);set('meaning-result',draft.result||'');
     }
   }
+  publishStickerScopes(doc,state,current);
   renderBiliStickers(doc,state,handlers,disabled);
 }

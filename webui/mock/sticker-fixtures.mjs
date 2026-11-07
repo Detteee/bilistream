@@ -130,7 +130,7 @@ export function createStickerFixture(now) {
         if(!gallery.packs.some(pack=>pack.id===body.target_pack&&pack.categories[body.category]))return failure('目标分类不存在');
         for(const item of items){item.pack_id=body.target_pack;item.category=body.category;}
       }else gallery.items=gallery.items.filter(item=>!selected.includes(item.id));
-      return ok(view());
+      return ok({...view(),changed:items.length});
     }
     const match=path.slice(PREFIX.length).match(/^\/packs\/([^/]+)(?:\/categories(?:\/([^/]+))?|\/(export))?$/);
     if(match) {

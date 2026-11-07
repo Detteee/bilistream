@@ -111,6 +111,6 @@ export async function checkStreamActions({ base, context, command, evaluate, wai
     await mode('reset');
     await evaluate('delete window.streamActionCards');
     await reload();
-    await waitFor("document.documentElement.classList.contains('app-ready') && document.querySelectorAll('#streams-list .stream-card').length === 2");
+    await waitFor("document.documentElement.classList.contains('app-ready') && document.querySelectorAll('#streams-list .stream-card').length === 3");
   }
 }

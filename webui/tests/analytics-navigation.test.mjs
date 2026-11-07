@@ -76,6 +76,23 @@ test('leaving during lazy loading discards queued navigation without painting a 
   assert.equal(calls[0][2], null);
 });
 
+test('generic usage entry selects the lazy workspace without inventing a batch query', async () => {
+  const calls=[];
+  let imports=0;
+  const loader=createAnalyticsLoader({importer:async()=>{imports++;return {mountAnalytics:(...args)=>calls.push(args)};},getView:()=>({}),deps:{},reload(){}});
+  assert.equal(loader.queueUsageTarget({ ...target, from: 1, to: 100 }),true);
+  assert.equal(loader.queueWorkspace('unknown'),false);
+  assert.equal(loader.queueWorkspace('usage'),true);
+  assert.equal(imports,0);
+  await loader.mount();
+  assert.equal(imports,1);
+  assert.equal(calls[0][2],null);
+  assert.equal(calls[0][3],'usage');
+  await loader.mount();
+  assert.equal(calls[1][3],null);
+  assert.equal(usageNavigationTarget({}),null);
+});
+
 test('invalid navigation does not import the analytics module or replace queued valid state', async () => {
   let imports = 0;
   let mountedTarget;

@@ -8,6 +8,31 @@ import { state, invalidateManagedData } from './state.js';
 
 let editingAreaId = null;
 let editingChannelName = null;
+const areaFields = ['area-id', 'area-name', 'area-keywords', 'area-aliases'];
+const channelFields = ['channel-name', 'channel-aliases', 'channel-youtube', 'channel-twitch', 'channel-niconico', 'channel-niconico-name', 'channel-riot'];
+let areaBaseline = areaFields.map(() => '');
+let channelBaseline = channelFields.map(() => '');
+let areaEditorGeneration = 0;
+let channelEditorGeneration = 0;
+let areaListGeneration = 0;
+let channelListGeneration = 0;
+
+function fieldValues(fields) {
+  return fields.map(id => document.getElementById(id)?.value || '');
+}
+function sameValues(values, other) {
+  return values.every((value, index) => value === other[index]);
+}
+function canDiscard(fields, baseline, label) {
+  return sameValues(fieldValues(fields), baseline) || confirm(`放弃当前${label}的未保存修改？`);
+}
+function listStatus(kind, message, status) {
+  const target = document.getElementById(`${kind}-status`);
+  if (target) {
+    target.textContent = message;
+    target.dataset.state = status;
+  }
+}
 function submitAreaForm() {
   if (editingAreaId !== null) {
     return updateArea(editingAreaId);
@@ -102,15 +127,19 @@ function loadManagementListsOnce() {
 // Area management functions
 async function loadAreas() {
   const generation = state.managedDataGeneration;
+  const request = ++areaListGeneration;
+  listStatus('areas', '正在读取分区…', 'loading');
   try {
     const result = await managementRequest('/api/manage/areas');
+    if (request !== areaListGeneration) return false;
     if (generation !== state.managedDataGeneration) return loadAreas();
 
     if (result.success) {
       state.areasData = result.data;
       const areasContent = document.getElementById('areas-content');
-      if (!areasContent) return;
+      if (!areasContent) return false;
       areasContent.dataset.loaded = 'true';
+      areasContent.dataset.hasSnapshot = 'true';
 
       if (result.data.areas.length === 0) {
         areasContent.replaceChildren(
@@ -137,8 +166,8 @@ async function loadAreas() {
           const actions = document.createElement('div');
           actions.className = 'management-item-actions';
           actions.append(
-            createManagementActionButton('编辑分区', () => editArea(area.id), appendEditIcon),
-            createManagementActionButton('删除分区', () => deleteArea(area.id), appendAntiCollisionRemoveIcon)
+            createManagementActionButton(`编辑分区 ${area.name}（${area.id}）`, () => editArea(area.id), appendEditIcon),
+            createManagementActionButton(`删除分区 ${area.name}（${area.id}）`, () => deleteArea(area.id), appendAntiCollisionRemoveIcon)
           );
 
           const divider = document.createElement('hr');
@@ -156,26 +185,28 @@ async function loadAreas() {
 
         areasContent.replaceChildren(grid);
       }
+      listStatus('areas', `已读取 ${result.data.areas.length} 个分区`, 'ready');
+      return true;
     } else {
-      const areasContent = document.getElementById('areas-content');
-      if (areasContent) {
-        areasContent.replaceChildren(
-          createManagementMessage(`加载失败：${result.message}`, 'management-error-message')
-        );
-      }
+      throw new Error(result.message || '分区列表不可用');
     }
   } catch (error) {
+    if (request !== areaListGeneration) return false;
     console.error('Load areas error:', error);
     const areasContent = document.getElementById('areas-content');
-    if (areasContent) {
+    listStatus('areas', `读取失败：${error.message}${areasContent?.dataset.hasSnapshot === 'true' ? '；保留上次读取的列表' : ''}`, 'error');
+    if (areasContent && areasContent.dataset.hasSnapshot !== 'true') {
       areasContent.replaceChildren(
         createManagementMessage(`加载失败：${error.message}`, 'management-error-message')
       );
     }
+    return false;
   }
 }
 async function addArea() {
   const area = readAreaForm();
+  const fields = fieldValues(areaFields);
+  const generation = areaEditorGeneration;
 
   if (!area.id || !area.name) {
     showNotification('请填写分区ID和名称', 'error');
@@ -186,7 +217,16 @@ async function addArea() {
     const result = await managementJsonRequest('/api/manage/areas', 'POST', area);
     if (result.success) {
       showManagementSuccess(result, '分区添加成功');
-      clearAreaForm();
+      if (generation === areaEditorGeneration) {
+        if (sameValues(fieldValues(areaFields), fields)) clearAreaForm(true);
+        else if (readAreaForm().id === area.id) {
+          areaBaseline = fields;
+          editingAreaId = area.id;
+          document.getElementById('area-id').readOnly = true;
+          setElementText('area-form-title', '编辑分区');
+          setElementText('area-submit-btn', '更新分区');
+        }
+      }
       loadAreas();
     } else {
       showNotification(`添加失败：${result.message}`, 'error');
@@ -211,15 +251,19 @@ function readAreaForm() {
 // Channel management functions
 async function loadChannels() {
   const generation = state.managedDataGeneration;
+  const request = ++channelListGeneration;
+  listStatus('channels', '正在读取频道…', 'loading');
   try {
     const result = await managementRequest('/api/manage/channels');
+    if (request !== channelListGeneration) return false;
     if (generation !== state.managedDataGeneration) return loadChannels();
 
     if (result.success) {
       state.channelsData = result.data;
       const channelsContent = document.getElementById('channels-content');
-      if (!channelsContent) return;
+      if (!channelsContent) return false;
       channelsContent.dataset.loaded = 'true';
+      channelsContent.dataset.hasSnapshot = 'true';
 
       if (result.data.channels.length === 0) {
         channelsContent.replaceChildren(
@@ -246,8 +290,8 @@ async function loadChannels() {
           const actions = document.createElement('div');
           actions.className = 'management-item-actions';
           actions.append(
-            createManagementActionButton('编辑频道', () => editChannel(channel.name), appendEditIcon),
-            createManagementActionButton('删除频道', () => deleteChannel(channel.name), appendAntiCollisionRemoveIcon)
+            createManagementActionButton(`编辑频道 ${channel.name}`, () => editChannel(channel.name), appendEditIcon),
+            createManagementActionButton(`删除频道 ${channel.name}`, () => deleteChannel(channel.name), appendAntiCollisionRemoveIcon)
           );
 
           const divider = document.createElement('hr');
@@ -276,26 +320,28 @@ async function loadChannels() {
 
         channelsContent.replaceChildren(grid);
       }
+      listStatus('channels', `已读取 ${result.data.channels.length} 个频道`, 'ready');
+      return true;
     } else {
-      const channelsContent = document.getElementById('channels-content');
-      if (channelsContent) {
-        channelsContent.replaceChildren(
-          createManagementMessage(`加载失败：${result.message}`, 'management-error-message')
-        );
-      }
+      throw new Error(result.message || '频道列表不可用');
     }
   } catch (error) {
+    if (request !== channelListGeneration) return false;
     console.error('Load channels error:', error);
     const channelsContent = document.getElementById('channels-content');
-    if (channelsContent) {
+    listStatus('channels', `读取失败：${error.message}${channelsContent?.dataset.hasSnapshot === 'true' ? '；保留上次读取的列表' : ''}`, 'error');
+    if (channelsContent && channelsContent.dataset.hasSnapshot !== 'true') {
       channelsContent.replaceChildren(
         createManagementMessage(`加载失败：${error.message}`, 'management-error-message')
       );
     }
+    return false;
   }
 }
 async function addChannel() {
   const payload = readChannelForm();
+  const fields = fieldValues(channelFields);
+  const generation = channelEditorGeneration;
 
   if (!payload.name) {
     showNotification('请填写频道名称', 'error');
@@ -311,7 +357,16 @@ async function addChannel() {
     const result = await managementJsonRequest('/api/manage/channels', 'POST', payload);
     if (result.success) {
       showManagementSuccess(result, '频道添加成功');
-      clearChannelForm();
+      if (generation === channelEditorGeneration) {
+        if (sameValues(fieldValues(channelFields), fields)) clearChannelForm(true);
+        else if (readChannelForm().name === payload.name) {
+          channelBaseline = fields;
+          editingChannelName = payload.name;
+          document.getElementById('channel-name').readOnly = true;
+          setElementText('channel-form-title', '编辑频道');
+          setElementText('channel-submit-btn', '更新频道');
+        }
+      }
       loadChannels();
     } else {
       showNotification(`添加失败：${result.message}`, 'error');
@@ -323,6 +378,8 @@ async function addChannel() {
 }
 async function updateChannel() {
   const payload = readChannelForm();
+  const fields = fieldValues(channelFields);
+  const generation = channelEditorGeneration;
 
   if (payload.name !== editingChannelName) {
     showNotification('频道名称是配置标识，编辑时不能更改；请另行添加频道', 'error');
@@ -343,7 +400,10 @@ async function updateChannel() {
     const result = await managementJsonRequest('/api/manage/channels', 'PUT', payload);
     if (result.success) {
       showManagementSuccess(result, '频道更新成功');
-      clearChannelForm();
+      if (generation === channelEditorGeneration) {
+        channelBaseline = fields;
+        if (sameValues(fieldValues(channelFields), fields)) clearChannelForm(true);
+      }
       loadChannels();
     } else {
       showNotification(`更新失败：${result.message}`, 'error');
@@ -370,8 +430,12 @@ function readChannelForm() {
   };
 }
 async function editChannel(channelName) {
+  if (!canDiscard(channelFields, channelBaseline, '频道')) return false;
+  const generation = ++channelEditorGeneration;
+  const fields = fieldValues(channelFields);
   try {
     const result = await managementRequest('/api/manage/channels');
+    if (generation !== channelEditorGeneration || !sameValues(fields, fieldValues(channelFields))) return false;
     if (!result.success) {
       showNotification(`加载失败：${result.message}`, 'error');
       return;
@@ -393,15 +457,21 @@ async function editChannel(channelName) {
     setInputValue('channel-riot', channel.riot_puuid || '');
 
     editingChannelName = channel.name;
+    channelBaseline = fieldValues(channelFields);
     document.getElementById('channel-name').readOnly = true;
     setElementText('channel-form-title', '编辑频道');
     setElementText('channel-submit-btn', '更新频道');
     document.getElementById('channel-name').scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('channel-aliases')?.focus({ preventScroll: true });
+    return true;
   } catch (error) {
-    showNotification(`加载失败：${error.message}`, 'error');
+    if (generation === channelEditorGeneration) showNotification(`加载失败：${error.message}`, 'error');
+    return false;
   }
 }
-function clearChannelForm() {
+function clearChannelForm(force = false) {
+  if (force !== true && !canDiscard(channelFields, channelBaseline, '频道')) return false;
+  ++channelEditorGeneration;
   setInputValue('channel-name', '');
   setInputValue('channel-aliases', '');
   setInputValue('channel-youtube', '');
@@ -414,10 +484,16 @@ function clearChannelForm() {
   document.getElementById('channel-name').readOnly = false;
   setElementText('channel-form-title', '添加频道');
   setElementText('channel-submit-btn', '添加频道');
+  channelBaseline = fieldValues(channelFields);
+  return true;
 }
 async function editArea(areaId) {
+  if (!canDiscard(areaFields, areaBaseline, '分区')) return false;
+  const generation = ++areaEditorGeneration;
+  const fields = fieldValues(areaFields);
   try {
     const result = await managementRequest('/api/manage/areas');
+    if (generation !== areaEditorGeneration || !sameValues(fields, fieldValues(areaFields))) return false;
     if (!result.success) {
       showNotification(`加载失败：${result.message}`, 'error');
       return;
@@ -435,15 +511,21 @@ async function editArea(areaId) {
     setInputValue('area-aliases', (area.aliases || []).join(', '));
 
     editingAreaId = areaId;
+    areaBaseline = fieldValues(areaFields);
     document.getElementById('area-id').readOnly = true;
     setElementText('area-form-title', '编辑分区');
     setElementText('area-submit-btn', '更新分区');
     document.getElementById('area-id').scrollIntoView({ behavior: 'smooth' });
+    document.getElementById('area-name')?.focus({ preventScroll: true });
+    return true;
   } catch (error) {
-    showNotification(`加载失败：${error.message}`, 'error');
+    if (generation === areaEditorGeneration) showNotification(`加载失败：${error.message}`, 'error');
+    return false;
   }
 }
-function clearAreaForm() {
+function clearAreaForm(force = false) {
+  if (force !== true && !canDiscard(areaFields, areaBaseline, '分区')) return false;
+  ++areaEditorGeneration;
   setInputValue('area-id', '');
   setInputValue('area-name', '');
   setInputValue('area-keywords', '');
@@ -453,9 +535,13 @@ function clearAreaForm() {
   document.getElementById('area-id').readOnly = false;
   setElementText('area-form-title', '添加新分区');
   setElementText('area-submit-btn', '添加分区');
+  areaBaseline = fieldValues(areaFields);
+  return true;
 }
 async function updateArea(originalId) {
   const area = readAreaForm();
+  const fields = fieldValues(areaFields);
+  const generation = areaEditorGeneration;
 
   if (area.id !== originalId) {
     showNotification('分区 ID 是配置标识，编辑时不能更改；请另行添加分区', 'error');
@@ -471,7 +557,10 @@ async function updateArea(originalId) {
     const result = await managementJsonRequest('/api/manage/areas', 'PUT', area);
     if (result.success) {
       showManagementSuccess(result, '分区更新成功');
-      clearAreaForm();
+      if (generation === areaEditorGeneration) {
+        areaBaseline = fields;
+        if (sameValues(fieldValues(areaFields), fields)) clearAreaForm(true);
+      }
       loadAreas();
     } else {
       showNotification(`更新失败：${result.message}`, 'error');
@@ -525,8 +614,8 @@ async function refreshAreas() {
   setButtonLoading(btn, icon, true);
 
   try {
-    await loadAreas();
-    showNotification('分区列表已刷新', 'success');
+    const loaded = await loadAreas();
+    showNotification(loaded ? '分区列表已刷新' : '刷新分区列表失败', loaded ? 'success' : 'error');
   } catch (error) {
     console.error('Error refreshing areas:', error);
     showNotification('刷新分区列表失败', 'error');
@@ -543,8 +632,8 @@ async function refreshChannels() {
   setButtonLoading(btn, icon, true);
 
   try {
-    await loadChannels();
-    showNotification('频道列表已刷新', 'success');
+    const loaded = await loadChannels();
+    showNotification(loaded ? '频道列表已刷新' : '刷新频道列表失败', loaded ? 'success' : 'error');
   } catch (error) {
     console.error('Error refreshing channels:', error);
     showNotification('刷新频道列表失败', 'error');

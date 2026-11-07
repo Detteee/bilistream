@@ -43,7 +43,8 @@ function streamActionFixtures(legacy) {
   };
 }
 
-export function createMockServer() {
+export function createMockServer({ publicPage = false } = {}) {
+  const staticRoot = publicPage ? resolve(fileURLToPath(new URL('../public-dist/', import.meta.url))) : root;
   const learning = createLearningFixture();
   let needsSetup = false;
   let panelPassword = null, panelGeneration = 1, remoteListener = false, setupResponseLoss = false;
@@ -217,6 +218,10 @@ export function createMockServer() {
       // 统计 view's push handling can be exercised without a real writer.
       if (path === '/__test/history') {
         for (const event of events) event.write('event: history\ndata: changed\n\n');
+        return send({ pushed: events.size });
+      }
+      if (path === '/__test/status') {
+        for (const event of events) event.write('event: status\ndata: changed\n\n');
         return send({ pushed: events.size });
       }
       if (path.startsWith('/api/notify/llm/learning') || path.startsWith('/mock/learning-')) {
@@ -479,6 +484,19 @@ export function createMockServer() {
           head_img: null,
         },
       };
+      if (publicPage && path === '/api/public/status') return send({ in_sync:true,
+        bilibili:{...network,room:config.bilibili.room,is_live:true,title:'示例频道 001 | 示例直播',area_id:235,area_name:'其他单机',enable_danmaku_command:true},
+        youtube:channel('youtube',true),twitch:channel('twitch',false),niconico:null,priority_channel:null,
+        nodes:[{node_id:'synthetic-active',name:'示例转播节点',role:'active',healthy:true,ffmpeg_running:true,network,
+          stream:{platform:'YT',channel_name:'示例频道 001',title:'示例直播'}},
+          {node_id:'synthetic-standby',name:'示例备用节点',role:'standby',healthy:true,ffmpeg_running:false}] });
+      if (publicPage && path === '/api/public/areas') return send([{id:235,name:'其他单机',command_name:'其他单机'}]);
+      if (publicPage && path === '/api/public/streams') return send([
+        {id:'demoLive',title:'示例直播',channel_name:'示例频道 001',status:'live',start_actual:new Date(Date.now()-2470000).toISOString(),
+          thumbnail:'/mock-thumbnail.svg',channel_photo:'/icon-blue.png',live_viewers:1280,is_premiere:true,command_platform:'YT',command_target:'示例频道 001',eligible:false,reason:'restreaming'},
+        {id:'demoNext',title:'示例直播预告',channel_name:'示例频道 003',status:'upcoming',start_scheduled:new Date(Date.now()+3600000).toISOString(),
+          thumbnail:'/mock-thumbnail.svg',channel_photo:'/icon-blue.png',is_premiere:true,eligible:false,reason:'restreaming'},
+      ]);
       if (path === '/api/status') return send(ok({ bilibili: { ...network, ...account, room: config.bilibili.room, is_live: true, title: '示例频道 001 | 示例直播', area_id: 235, area_name: '其他单机', stream_quality: '1080p60', enable_danmaku_command: true, live_start_ts: Math.floor(Date.now() / 1000) - 2470 }, youtube: channel('youtube', true), twitch: channel('twitch', false), niconico: null, priority_channel: { ...config.priority_channel, default_area_name: "其他单机", is_live: false, platform: null, title: null } }));
       if (path.startsWith('/api/refresh/')) return send(ok(null));
       if (path === '/api/network-status') return send(ok(network));
@@ -514,8 +532,15 @@ export function createMockServer() {
         return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g"><stop stop-color="#82afa5"/><stop offset="1" stop-color="#d9c7ad"/></linearGradient></defs><rect width="640" height="360" fill="url(#g)"/><circle cx="480" cy="60" r="140" fill="#ffffff" opacity=".16"/><text x="50" y="170" font-size="48" font-family="sans-serif" fill="#fff">EXAMPLE CHANNEL</text><text x="52" y="216" font-size="20" font-family="sans-serif" fill="#fff">BILISTREAM · LIVE PREVIEW</text></svg>');
       }
       if (path.startsWith('/api/')) return send({ success: false, message: `Unknown mock route: ${path}` }, 404);
-      const file = resolve(root, path === '/' ? 'index.html' : `.${path}`);
-      if (!file.startsWith(root + sep) && file !== resolve(root, 'index.html')) return send({}, 403);
+      if(publicPage&&path.startsWith('/shared/')) {
+        const shared=path.slice('/shared/'.length);
+        if(!['shared.css','responsive.css','js/theme.js'].includes(shared))return send({},404);
+        const body=await readFile(resolve(root,shared));
+        res.writeHead(200,{'Content-Type':shared.endsWith('.css')?'text/css':'text/javascript','Cache-Control':'no-store'});
+        return res.end(body);
+      }
+      const file = resolve(staticRoot, path === '/' ? 'index.html' : `.${path}`);
+      if (!file.startsWith(staticRoot + sep) && file !== resolve(staticRoot, 'index.html')) return send({}, 403);
       const body = await readFile(file);
       const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png' }[extname(file)] || 'application/octet-stream';
       res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'no-store' }); res.end(body);

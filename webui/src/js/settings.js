@@ -31,6 +31,57 @@ let exemptServerEntries = [];
 let exemptReasons = [];
 let exemptAllLowRisk = false;
 let exemptWired = false;
+let loadedNumericInputs = {};
+let initialSettingsSnapshot = null;
+let keywordDraftBaseline = null;
+
+function settingsInputs() {
+  return [...document.querySelectorAll('#view-settings input[id^="config-"], #view-settings select[id^="config-"], #view-settings textarea[id^="config-"], #streaming-banned-keywords, #danmaku-banned-keywords')]
+    .filter(input => input.id !== 'config-player-filter');
+}
+function settingsReadSnapshot() {
+  return JSON.stringify({
+    inputs: settingsInputs().map(input => [input.id, input.value, input.checked]),
+    config: getCurrentConfig(),
+    keywords: readBannedKeywords(),
+  });
+}
+function setSettingsFeedback(message, status) {
+  const target = document.getElementById('system-config-feedback');
+  if (target) {
+    target.textContent = message;
+    target.dataset.state = status;
+  }
+}
+function hasSettingsDraft() {
+  if (!configBaseline && initialSettingsSnapshot !== null && initialSettingsSnapshot !== settingsReadSnapshot()) return true;
+  if (configBaseline) {
+    const baseline = { ...configBaseline, cluster: rebaseClusterDraft(configBaseline.cluster) };
+    if (createConfigPatch(getCurrentConfig(), baseline)) return true;
+  }
+  if (keywordDraftBaseline && createConfigPatch(readBannedKeywords(), keywordDraftBaseline)) return true;
+  const publicStatus = getClusterConfigBaseline().public_status || {};
+  const publicFields = [
+    ['node', publicStatus.node_id || ''], ['bind', publicStatus.bind || '127.0.0.1'],
+    ['port', String(publicStatus.port || 23234)], ['url', publicStatus.public_url || ''],
+  ];
+  if (configBaseline && publicFields.some(([field, value]) => document.getElementById(`config-public-status-${field}`)?.value !== value)) return true;
+  return settingsInputs().some(input => input.type === 'number'
+    && (input.validity?.badInput || (input.value === '' && loadedNumericInputs[input.id])));
+}
+async function reloadSystemConfig() {
+  if (settingsSaving) return false;
+  if (hasSettingsDraft() && !confirm('重新读取会放弃系统配置、禁用关键词与公开页表单中的未保存修改。继续吗？')) return false;
+  return loadSystemConfig();
+}
+function focusSettingsField(id) {
+  const target = document.getElementById(id);
+  for (let parent = target?.parentElement; parent; parent = parent.parentElement) {
+    if (parent.tagName === 'DETAILS') parent.open = true;
+  }
+  target?.focus();
+  target?.scrollIntoView?.({ block: 'center' });
+}
 const secretControls = [
   { field: 'holodex_api_key', input: 'config-holodex-key', button: 'config-clear-holodex-key', label: 'Holodex API Key', configured: c => c.holodex_api_key_configured },
   { field: 'youtube_api_key', input: 'config-youtube-api-key', button: 'config-clear-youtube-key', label: 'YouTube Data API Key', configured: c => c.youtube_api_key_configured },
@@ -127,7 +178,7 @@ function initSystemSettingsActions() {
     ?.addEventListener('click', saveSystemConfig);
   document
     .getElementById('reload-system-config-btn')
-    ?.addEventListener('click', loadSystemConfig);
+    ?.addEventListener('click', reloadSystemConfig);
   document
     .getElementById('config-lol-monitor-checkbox')
     ?.addEventListener('change', toggleConfigRiotApiKey);
@@ -281,13 +332,24 @@ function renderWarningHoldExempt(config) {
   renderExemptPicker();
 }
 async function loadSystemConfig() {
-  void loadManagedStorage();
-  if (settingsSaving) return;
+  if (settingsSaving) return false;
   const generation = ++settingsLoadGeneration;
-  configBaseline = null;
+  const snapshot = settingsReadSnapshot();
+  if (initialSettingsSnapshot === null) initialSettingsSnapshot = snapshot;
+  if (keywordDraftBaseline === null) keywordDraftBaseline = readBannedKeywords();
+  setSettingsFeedback('正在读取系统配置和禁用关键词…', 'loading');
   try {
-    const config = await getJson('/api/config');
-    if (generation !== settingsLoadGeneration) return;
+    const [configResult, keywordsResult] = await Promise.allSettled([
+      getJson('/api/config'), getJson('/api/banned-keywords'),
+    ]);
+    if (generation !== settingsLoadGeneration) return false;
+    if (configResult.status === 'rejected') throw configResult.reason;
+    const config = configResult.value;
+    if (config?.success === false) throw new Error(config.message || '配置不可用');
+    if (snapshot !== settingsReadSnapshot()) {
+      setSettingsFeedback('读取期间有新的编辑，已保留当前草稿；需要替换时请再次重新读取', 'retained');
+      return false;
+    }
     mergeConfigData(config);
 
     // Load basic settings
@@ -350,16 +412,30 @@ async function loadSystemConfig() {
     configBaseline = structuredClone(getCurrentConfig());
     loadYoutubeKeyStatus();
 
-    // Load banned keywords
-    await loadBannedKeywords(generation);
-    if (generation !== settingsLoadGeneration) return;
+    if (keywordsResult.status === 'fulfilled' && keywordsResult.value?.success !== false) {
+      const keywords = keywordsResult.value;
+      setInputValue('streaming-banned-keywords', (keywords.streaming_banned_keywords || []).join('\n'));
+      setInputValue('danmaku-banned-keywords', (keywords.danmaku_banned_keywords || []).join('\n'));
+      keywordsBaseline = readBannedKeywords();
+      keywordDraftBaseline = keywordsBaseline;
+      setSettingsFeedback('已读取系统配置和禁用关键词', 'ready');
+    } else {
+      keywordsBaseline = null;
+      setSettingsFeedback('系统配置已读取；禁用关键词读取失败，保留输入且暂不提交关键词', 'partial');
+    }
+    loadedNumericInputs = Object.fromEntries(settingsInputs().filter(input => input.type === 'number').map(input => [input.id, input.value]));
+    void loadManagedStorage();
 
     // Load monitor toggle states from the config payload already fetched above.
     updateMonitorToggleStates(config);
+    return true;
 
   } catch (error) {
+    if (generation !== settingsLoadGeneration) return false;
     console.error('Failed to load system config:', error);
-    showNotification('加载配置失败', 'error');
+    setSettingsFeedback(`读取失败：${error.message}；当前表单已保留`, 'error');
+    showNotification('加载配置失败；当前表单已保留', 'error');
+    return false;
   }
 }
 function renderNicoSessionStatus(status) {
@@ -593,15 +669,18 @@ async function loadMonitorToggleStates(config = window.configData) {
   }
 }
 async function loadBannedKeywords(generation = settingsLoadGeneration) {
-  keywordsBaseline = null;
+  const snapshot = JSON.stringify(readBannedKeywords());
   try {
     const data = await getJson('/api/banned-keywords');
-    if (generation !== settingsLoadGeneration) return;
+    if (generation !== settingsLoadGeneration || snapshot !== JSON.stringify(readBannedKeywords())) return;
+    if (data?.success === false) throw new Error(data.message || '关键词不可用');
 
     setInputValue('streaming-banned-keywords', (data.streaming_banned_keywords || []).join('\n'));
     setInputValue('danmaku-banned-keywords', (data.danmaku_banned_keywords || []).join('\n'));
     keywordsBaseline = readBannedKeywords();
+    keywordDraftBaseline = keywordsBaseline;
   } catch (error) {
+    if (generation !== settingsLoadGeneration) return;
     console.error('Failed to load banned keywords:', error);
     showNotification('禁用关键词加载失败；本次不会保存关键词，请重新加载后编辑', 'error');
   }
@@ -781,12 +860,25 @@ function getCurrentConfig() {
 async function saveSystemConfig() {
   if (settingsSaving) return;
   settingsSaving = true;
+  ++settingsLoadGeneration;
   renderSecretControls();
   const button = document.getElementById('save-system-config-btn');
   if (button) button.disabled = true;
+  setSettingsFeedback('正在保存系统配置，随后保存禁用关键词…', 'saving');
   try {
+    if (!configBaseline) throw new Error('请先成功加载配置后再保存');
+    const invalid = settingsInputs().find(input => !input.disabled && !input.id.startsWith('config-public-status-')
+      && input.validity?.valid === false);
+    if (invalid) {
+      focusSettingsField(invalid.id);
+      invalid.reportValidity?.();
+      throw new Error('请检查已定位的字段，当前修改尚未保存');
+    }
     const config = structuredClone(getCurrentConfig());
+    const keywords = readBannedKeywords();
+    const numericInputs = Object.fromEntries(settingsInputs().filter(input => input.type === 'number').map(input => [input.id, input.value]));
     if (config.cluster.enabled && (!config.cluster.node_id || !config.cluster.public_api_url)) {
+      focusSettingsField(!config.cluster.node_id ? 'config-cluster-node-id' : 'config-cluster-api-url');
       throw new Error('启用多节点时必须填写本节点 ID 和 API 地址');
     }
     // Membership operations commit topology outside this form.
@@ -820,6 +912,7 @@ async function saveSystemConfig() {
       if (patch.cluster) acceptClusterConfigBaseline(config.cluster);
       // Preserve edits made during the save: advance only to what was sent.
       configBaseline = structuredClone(config);
+      loadedNumericInputs = numericInputs;
       exemptServerEntries = normalizeEntries(config.warning_hold_exempt);
       for (const control of secretControls) {
         const input = document.getElementById(control.input);
@@ -849,13 +942,18 @@ async function saveSystemConfig() {
       }
     }
     try {
-      await saveBannedKeywords();
-      showNotification(keywordsBaseline ? '配置已保存' : '系统配置已保存；关键词未加载，未保存关键词', 'success');
+      await saveBannedKeywords(keywords);
+      const message = keywordsBaseline ? '系统配置和禁用关键词已保存' : '系统配置已保存；关键词未加载，未保存关键词';
+      setSettingsFeedback(message, keywordsBaseline ? 'saved' : 'partial');
+      showNotification(message, 'success');
     } catch (keywordError) {
-      showNotification(`系统配置已保存，但禁用关键词保存失败：${keywordError.message}`, 'error');
+      const message = `系统配置已保存，但禁用关键词保存失败：${keywordError.message}`;
+      setSettingsFeedback(message, 'partial');
+      showNotification(message, 'error');
     }
   } catch (error) {
     console.error('Failed to save system config:', error);
+    setSettingsFeedback(`配置保存失败：${error.message}；未继续保存关键词`, 'error');
     showNotification(`配置保存失败：${error.message}`, 'error');
   } finally {
     settingsSaving = false;
@@ -863,9 +961,8 @@ async function saveSystemConfig() {
     if (button) button.disabled = false;
   }
 }
-async function saveBannedKeywords() {
+async function saveBannedKeywords(keywords = readBannedKeywords()) {
   if (!keywordsBaseline) return;
-  const keywords = readBannedKeywords();
   const patch = createConfigPatch(keywords, keywordsBaseline);
   if (!patch) return;
   const result = await postJsonApi('/api/banned-keywords', patch);
@@ -873,6 +970,7 @@ async function saveBannedKeywords() {
     throw new Error(result.message || '未知错误');
   }
   keywordsBaseline = keywords;
+  keywordDraftBaseline = keywords;
 }
 function readBannedKeywords() {
   return {
@@ -1126,6 +1224,8 @@ export {
   toggleConfigRiotApiKey,
   toggleAntiCollisionList,
   loadSystemConfig,
+  reloadSystemConfig,
+  hasSettingsDraft,
   loadYoutubeKeyStatus,
   loadMonitorToggleStates,
   loadBannedKeywords,

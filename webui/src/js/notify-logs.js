@@ -18,6 +18,7 @@ const notifyView = createLogView({
     clear: 'notify-log-clear-btn',
     refresh: 'notify-log-refresh-btn',
     autoScroll: 'notify-log-auto-scroll',
+    status: 'notify-log-status',
   },
 });
 

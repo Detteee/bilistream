@@ -8,12 +8,13 @@ import { checkProviderSettings } from './provider-settings-checks.mjs';
 import { checkUsageTrendMapping } from './usage-trend-checks.mjs';
 import { checkUsageNavigation } from './usage-navigation-checks.mjs';
 import { checkLearningUsageLink } from './learning-checks.mjs';
+import { checkUsageHeatmap } from './usage-heatmap-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
 const profile = await mkdtemp(join(tmpdir(), 'bilistream-usage-check-'));
-const captureDir = process.argv[2] || '/tmp/bilistream-ai-usage-product';
+const captureDir = process.argv.slice(2).find(value => !value.startsWith('--')) || '/tmp/bilistream-ai-usage-product';
 await mkdir(captureDir, { recursive: true });
 await writeFile(join(profile, 'user.js'), 'user_pref("ui.prefersReducedMotion", 1);\n');
 const browser = spawn(process.env.FIREFOX || 'firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0']);
@@ -101,14 +102,16 @@ try {
   const trendOnly = process.env.MOCK_CHECKS === 'usage-trend';
   const navigationOnly = process.env.MOCK_CHECKS === 'usage-navigation';
   const learningUsageOnly = process.env.MOCK_CHECKS === 'learning-usage';
-  if (trendOnly) await checkUsageTrendMapping(tools);
+  const heatmapOnly = process.argv.includes('--heatmap') || process.env.MOCK_CHECKS === 'usage-heatmap';
+  if (heatmapOnly) await checkUsageHeatmap(tools);
+  else if (trendOnly) await checkUsageTrendMapping(tools);
   else if (navigationOnly) await checkUsageNavigation(tools);
   else if (learningUsageOnly) await checkLearningUsageLink(tools);
   else {
     await checkUsageDashboard(tools);
     await checkProviderSettings(tools);
   }
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : ['usage', 'providers'], widths: [375, 1440], themes: ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : ['usage', 'providers'], widths: heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
   if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
   console.log(`Compiled browser validation passed: ${captureDir}`);
 } catch (error) {

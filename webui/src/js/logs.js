@@ -18,6 +18,7 @@ const systemView = createLogView({
     clear: 'clear-logs-btn',
     refresh: 'refresh-logs-btn',
     autoScroll: 'auto-scroll-checkbox',
+    status: 'log-status',
   },
 });
 

@@ -36,6 +36,24 @@ export function createLogView({
   let generation = 0;
   let inFlight = false;
   let intervalId = null;
+  let loaded = false;
+  let readError = '';
+  let lastRead = '';
+  let pointerActive = false;
+  let bound = false;
+
+  function status(message, state) {
+    const target = el(ids.status);
+    if (!target) return;
+    target.textContent = message;
+    target.dataset.state = state;
+  }
+
+  function followsTail() {
+    const scroll = el(ids.scroll);
+    return Boolean(el(ids.autoScroll)?.checked && scroll && !pointerActive && !hasSelection()
+      && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24);
+  }
 
   function visibleLines() {
     if (!filter) return lines;
@@ -67,7 +85,8 @@ export function createLogView({
       empty.className = 'log-row log-row--empty';
       const cell = document.createElement('td');
       cell.colSpan = 5;
-      cell.textContent = cleared ? '日志已清空' : filter ? '没有匹配的日志' : '等待日志…';
+      cell.textContent = cleared ? '日志已清空' : readError && !loaded ? '日志读取失败，请重试'
+        : filter ? '没有匹配的日志' : loaded ? '暂无日志记录' : '尚未读取日志';
       empty.append(cell);
       nodes.push(empty);
     }
@@ -77,18 +96,24 @@ export function createLogView({
   function clear() {
     generation += 1;
     lines = [];
+    loaded = false;
+    readError = '';
+    lastRead = '';
     renderedRows.clear();
     render(true);
+    status('已清空本页显示；下次读取可恢复服务器记录', 'cleared');
   }
 
   async function refresh() {
     if (inFlight) return;
     inFlight = true;
     const started = generation;
+    status(loaded ? '正在刷新，保留上次读取的记录…' : '正在读取日志…', 'loading');
     try {
       const data = await getJson(`/api/logs?scope=${encodeURIComponent(scope)}`);
       if (started !== generation) return;
       if (data.success && typeof data.logs === 'string') {
+        const follow = followsTail();
         // The API returns the complete rolling snapshot, not a delta.
         // Re-appending lines trimmed on the previous refresh would rotate old
         // entries to the end.
@@ -98,15 +123,22 @@ export function createLogView({
           if (!visible.has(line)) renderedRows.delete(line);
         }
 
+        loaded = true;
+        readError = '';
+        lastRead = new Date().toLocaleTimeString();
         render();
+        status(`已读取 ${lines.length} 条 · ${lastRead}`, 'ready');
 
         const scroll = el(ids.scroll);
-        if (el(ids.autoScroll)?.checked && scroll) {
+        if (follow && scroll) {
           scroll.scrollTop = scroll.scrollHeight;
         }
-      }
+      } else throw new Error(data.message || '服务器未返回日志记录');
     } catch (error) {
-      // Silently fail - logs are optional
+      if (started !== generation) return;
+      readError = error.message || '日志暂不可用';
+      status(`读取失败：${readError}${loaded ? `；保留 ${lastRead} 读取的记录` : ''}`, 'error');
+      if (!loaded) render();
       console.debug('Failed to fetch logs:', error);
     } finally {
       inFlight = false;
@@ -118,12 +150,23 @@ export function createLogView({
   }
 
   function bind() {
+    if (bound) return;
+    bound = true;
     el(ids.clear)?.addEventListener('click', clear);
     el(ids.refresh)?.addEventListener('click', refresh);
     el(ids.copy)?.addEventListener('click', copy);
     el(ids.filter)?.addEventListener('input', event => {
       filter = event.target.value.trim();
       render();
+    });
+    el(ids.scroll)?.addEventListener('pointerdown', () => { pointerActive = true; });
+    document.addEventListener('pointerup', () => { pointerActive = false; });
+    document.addEventListener('pointercancel', () => { pointerActive = false; });
+    el(ids.autoScroll)?.addEventListener('change', () => {
+      const scroll = el(ids.scroll);
+      if (el(ids.autoScroll)?.checked && scroll && !pointerActive && !hasSelection()) {
+        scroll.scrollTop = scroll.scrollHeight;
+      }
     });
   }
 
@@ -137,12 +180,26 @@ export function createLogView({
   return { bind, start, refresh, clear, render, copy, lines: () => lines };
 }
 
+function hasSelection() {
+  const selection = document.getSelection?.();
+  return Boolean(selection && !selection.isCollapsed && String(selection));
+}
+
 function buildLogRow(line) {
   const parsed = parseLogLine(line);
   const row = document.createElement('tr');
   row.className = `log-row ${parsed.level}`.trim();
   row.title = `${parsed.fullTime || '未标注时间'} · 点击复制整行`;
-  row.addEventListener('click', () => copyText(line, row));
+  let pointerStart = null;
+  row.addEventListener('pointerdown', event => {
+    pointerStart = { x: event.clientX, y: event.clientY };
+  });
+  row.addEventListener('pointercancel', () => { pointerStart = null; });
+  row.addEventListener('click', event => {
+    const dragged = pointerStart && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 4;
+    pointerStart = null;
+    if (!dragged && !hasSelection()) copyText(line, row);
+  });
 
   const cells = [
     ['log-cell log-cell--time', parsed.time, parsed.fullTime],

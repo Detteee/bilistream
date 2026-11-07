@@ -8,6 +8,7 @@ import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participation
 import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
 import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
 import { providerSummary } from './notify-llm-provider-browser.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -45,6 +46,7 @@ export function createCardsState() {
 /// 把渲染函数绑到一份状态与一组回调上。
 export function bindCards(state = createCardsState(), handlers = {}, availability = {}) {
   const elements = () => llmElements();
+  const memberNameScopes = new Map();
 
 
 
@@ -844,6 +846,31 @@ function renderWakeInto(doc, els, wake, disabled = false) {
   }
 }
 
+function publishMemoryScopes(doc, current) {
+  const members = new Map(memoryRows([], current?.memberProfiles).filter(item => item.name_editable !== false).map(item => [`${item.local_id}:${item.key}`, item]));
+  const active = new Set();
+  for (const [key, draft] of state.memberNameDrafts) {
+    if (!draft.dirty && !draft.pending) continue;
+    active.add(key);
+    const item = members.get(key);
+    const id = `qq-name-${encodeURIComponent(key)}`;
+    const inputId = `notify-llm-member-name-${encodeURIComponent(key)}`;
+    const input = doc.getElementById?.(inputId);
+    const visible = input && input.isConnected !== false;
+    const label = item ? `${item.group || `群 ${item.local_id}`} · ${item.title}的称呼` : memberNameScopes.get(key)?.label || 'QQ 成员称呼';
+    const value = {id,label,target:visible?inputId:IDS.memoryFilterGroup,state:draft.pending?'pending':item&&draft.revision!==(item.names?.revision||0)?'conflict':'dirty',detail:draft.pending?'请重新读取并核对这位成员的称呼。':!item?'当前读取未包含该成员，请重新读取并核对原草稿。':!visible?'当前筛选未显示此成员，调整筛选后可继续编辑。':''};
+    memberNameScopes.set(key, value);
+    publishNotifyScope(value, doc);
+  }
+  for (const [key, value] of memberNameScopes) {
+    if (active.has(key)) continue;
+    publishNotifyScope({...value,state:'clean',detail:''}, doc);
+    memberNameScopes.delete(key);
+  }
+  const pending = state.memoryPending ?? current?.memoryCleanupPending;
+  publishNotifyScope({id:'qq-memory-cleanup',label:'QQ 记忆清理',target:IDS.memoryFilterGroup,state:pending?'pending':'clean',detail:pending?'清理结果待核对，请重新读取；不会重复清理。':''}, doc);
+}
+
 function renderMemoryInto(doc, els, current, disabled = false) {
   if (!els?.memoryGroups) return;
   const all = memoryRows(current?.memory, current?.memberProfiles);
@@ -906,9 +933,9 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       const conflict=draft.revision!==(item.names?.revision || 0);
       const editor=doc.createElement('details');const summary=doc.createElement('summary');summary.textContent='改称呼';
       editor.open=draft.dirty||draft.pending;
-      const input=doc.createElement('input');input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled;
+      const input=doc.createElement('input');input.id=`notify-llm-member-name-${encodeURIComponent(draftKey)}`;input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled;
       input.placeholder=item.title;input.setAttribute('aria-label',`${item.title} 的偏好称呼`);
-      input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;});
+      input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;publishMemoryScopes(doc,current);});
       const save=doc.createElement('button');save.type='button';save.className='btn-secondary compact-btn notify-llm-member-name-save';save.textContent=draft.pending?'等待重读核对':'保存称呼';save.disabled=disabled||draft.pending||conflict;
       save.addEventListener('click',async()=>{save.disabled=true;const saved=await handlers.editMemberName?.(item.local_id,item.key,draft.name,draft.revision);if(!saved)save.disabled=disabled||draft.pending||conflict;});
       editor.append(summary,input,save);head.append(editor);
@@ -957,6 +984,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     if(current?.memoryCleanupPending){const pending=doc.createElement('p');pending.className='settings-help-text';pending.textContent='记忆已清除，关联知识清理待完成，请稍后重新读取。';els.memoryStatus.append(pending);}
     setHidden(els.memoryStatus, groups.length === 0&&!current?.memoryCleanupPending);
   }
+  publishMemoryScopes(doc,current);
 }
 
 const PARTICIPATION_TRIGGERS = {
@@ -2472,11 +2500,11 @@ function renderLlmInto(doc, els, current, options = {}) {
     renderSearchDirty,
     setText,
   };
-  return Object.fromEntries(Object.entries(renderers).map(([name, render]) => [name, (...args) => {
+  return {publishMemoryScopes,...Object.fromEntries(Object.entries(renderers).map(([name, render]) => [name, (...args) => {
     availability.before?.();
     try { return render(...args); }
     finally { availability.after?.(); }
-  }]));
+  }]))};
 }
 
 /// 小工具：写一段文字（`null` 元素时什么都不做）。

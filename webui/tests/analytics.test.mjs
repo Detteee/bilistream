@@ -153,20 +153,20 @@ test('calendar heat is a 0–24 hour spectrum, not a relative more/less step', (
   assert.equal(streamHeat(12 * 3600), 0.5);
   assert.equal(streamHeat(24 * 3600), 1);
   assert.equal(streamHeat(30 * 3600), 1);
-  assert.equal(spectrumColor(0), 'rgb(61 25 108)');
-  assert.equal(spectrumColor(0.5), 'rgb(213 109 119)');
-  assert.equal(spectrumColor(1), 'rgb(255 191 122)');
+  assert.equal(spectrumColor(0), 'var(--heat-0)');
+  assert.equal(spectrumColor(0.5), 'color-mix(in srgb, var(--heat-2) 50%, var(--heat-3) 50%)');
+  assert.equal(spectrumColor(1), 'color-mix(in srgb, var(--heat-3) 0%, var(--heat-4) 100%)');
   assert.notEqual(spectrumColor(0.25), spectrumColor(0.75));
 });
 
-test('calendar failures wear a blue frame flush with the cell (R5)', async () => {
+test('calendar failure cell and legend share the theme danger frame (R5)', async () => {
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
   // The old outer box-shadow spread began outside the rounded border box, so its
   // corners left dark notches against the 14px heat square. The frame now sits
   // inside the cell and inherits its radius; the 3px grid gap is untouched.
   assert.match(css, /\.analytics \.analytics-heat\[data-fail\] \{ position: relative; \}/);
-  assert.match(css, /\.analytics \.analytics-heat\[data-fail\]::after \{\n  content: '';\n  position: absolute;\n  inset: 0;\n  box-sizing: border-box;\n  border: 2px solid #82abee;\n  border-radius: inherit;\n  pointer-events: none;\n\}/);
+  assert.match(css, /\.analytics \.analytics-heat\[data-fail\]::after \{\n  content: '';\n  position: absolute;\n  inset: 0;\n  box-sizing: border-box;\n  border: 2px solid var\(--danger\);\n  border-radius: inherit;\n  pointer-events: none;\n\}/);
   assert.doesNotMatch(css, /analytics-heat\[data-fail\][^\n]*\{[^}]*box-shadow/, 'no outward shadow in the grid gap');
   // The legend swatch is the same element + attribute, so key and map cannot drift.
   assert.match(view, /const sw = el\('span', 'analytics-heat'\);\n    Object\.assign\(sw\.dataset, attrs\);/, 'the 有异常 key reuses the cell marker');
@@ -770,7 +770,8 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(css, /\.analytics \.analytics-rank-fill \{[\s\S]*?linear-gradient\(/);
   assert.doesNotMatch(css, /analytics-rank-bar::after/, 'the 50% threshold tick is deleted: a bar only encodes its own value');
   assert.doesNotMatch(css, /data-estimated/, 'no hatched fill: an apportioned row keeps the same gradient');
-  assert.doesNotMatch(css, /repeating-linear-gradient\(\s*135deg/, 'no hatch texture remains on the rank bars');
+  const rankRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(match => /analytics-(?:rank|podium)/.test(match[1])).map(match => match[2]).join('\n');
+  assert.doesNotMatch(rankRules, /repeating-linear-gradient/, 'no hatch texture remains on the rank bars');
   // Equal bar lengths (R4b): one fixed figure column, right-aligned figures, so
   // a longer percentage can never shorten its bar.
   assert.match(css, /\.analytics \.analytics-rank-item \{[\s\S]*?--rank-figure: 5\.5rem;\n  grid-template-columns: auto minmax\(0, 1fr\) var\(--rank-figure\);/);

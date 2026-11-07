@@ -386,19 +386,12 @@ export function streamHeat(secs) {
   return Math.min(1, secs / 86400);
 }
 
-// 每日推流时长 ramp, shared by the calendar cells and the legend gradient in
-// styles.css (.analytics-heat-scale): hsla(266,63%,26%) → hsla(354,55%,63%) →
-// hsla(31,100%,74%). t is 0 at the first stop and 1 at the last.
-const SPECTRUM_STOPS = [[0x3d, 0x19, 0x6c], [0xd5, 0x6d, 0x77], [0xff, 0xbf, 0x7a]];
-export function spectrumColor(t) {
-  if (!isNum(t) || t <= 0) return 'rgb(61 25 108)';
-  const x = Math.min(1, t) * (SPECTRUM_STOPS.length - 1);
-  const i = Math.min(SPECTRUM_STOPS.length - 2, Math.floor(x));
-  const f = x - i;
-  const a = SPECTRUM_STOPS[i];
-  const b = SPECTRUM_STOPS[i + 1];
-  const channel = n => Math.round(a[n] + (b[n] - a[n]) * f);
-  return `rgb(${channel(0)} ${channel(1)} ${channel(2)})`;
+export function spectrumColor(value) {
+  if (!isNum(value) || value <= 0) return 'var(--heat-0)';
+  const position = Math.min(1, value) * 3;
+  const lower = Math.min(2, Math.floor(position));
+  const weight = Math.round((position - lower) * 10000) / 100;
+  return `color-mix(in srgb, var(--heat-${lower + 1}) ${100 - weight}%, var(--heat-${lower + 2}) ${weight}%)`;
 }
 
 // One 场 per Bilibili live (`live:…`) or, when that id was never stored, per

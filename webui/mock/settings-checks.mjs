@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { openNotifyPage, refreshNotifyFromEvent } from './notify-navigation-tools.mjs';
 
 export async function checkSettingsEditors({ base, context, command, evaluate, waitFor, capture, captureDir, failNextKnowledgeRead }) {
   const element = id => `document.getElementById(${JSON.stringify(id)})`;
@@ -11,7 +12,7 @@ export async function checkSettingsEditors({ base, context, command, evaluate, w
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await evaluate(`${element('tab-notify')}.click()`);
     await waitFor(`${element('notify-llm-management-text')}.textContent.includes(${JSON.stringify(value === 'bot-no-writer' ? '等待' : value === 'bot-not-owner' ? 'example-primary' : '本节点')})`);
-    await evaluate(`${element('notify-llm-tab-knowledge')}.click()`);
+    await openNotifyPage({ evaluate, waitFor }, 'resources/knowledge');
   };
   const writes = async () => (await (await fetch(`${base}/mock/writes`)).json());
   const knowledgeWrites = async () => (await writes()).filter(item => item.path?.startsWith('/api/notify/llm/knowledge'));
@@ -21,8 +22,7 @@ export async function checkSettingsEditors({ base, context, command, evaluate, w
     await waitFor(`!${element('notify-llm-knowledge-editor')}.hidden && ${element('notify-llm-knowledge-editor-body')}.value.length>0`);
   };
   const refreshStatus = async () => {
-    await evaluate(`${element('notify-refresh-btn')}.click()`);
-    await waitFor(`!${element('notify-refresh-btn')}.disabled`);
+    await refreshNotifyFromEvent({ base, evaluate, waitFor });
   };
   try {
     await open('bot-takeover');

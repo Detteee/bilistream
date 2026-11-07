@@ -2459,7 +2459,7 @@ function selectAnalyticsSection(section, usageTarget = null) {
   }
 }
 
-export function mountAnalytics(container, injected, usageTarget = null) {
+export function mountAnalytics(container, injected, usageTarget = null, workspace = null) {
   if (!root) {
     deps = injected;
     historyClient = createHistoryClient((path, options) => deps.getJson(path, options));
@@ -2473,7 +2473,7 @@ export function mountAnalytics(container, injected, usageTarget = null) {
   themeObserver?.disconnect();
   themeObserver = new MutationObserver(rebuildCharts);
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-  selectAnalyticsSection(usageTarget ? 'usage' : analyticsSection, usageTarget);
+  selectAnalyticsSection(usageTarget || workspace === 'usage' ? 'usage' : analyticsSection, usageTarget);
 }
 
 export function unmountAnalytics() {

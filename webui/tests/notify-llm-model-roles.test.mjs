@@ -37,7 +37,7 @@ class Element {
   removeEventListener(type) { this.listeners.delete(type); }
   dispatch(type) { return this.listeners.get(type)?.({ target: this }); }
   click() { return this.dispatch('click'); }
-  focus() {}
+  focus() { globalThis.document.activeElement = this; }
   select() {}
   querySelector(selector) {
     for (const child of this.children) {
@@ -56,6 +56,7 @@ class Element {
 function makeDocument() {
   const nodes = new Map(); const created = [];
   const doc = {
+    events: [], dispatchEvent(event) { this.events.push(event); },
     body: new Element('body'), createElement(tag) { const el = new Element(tag); created.push(el); return el; },
     createTextNode: text => Object.assign(new Element('#text'), { _text: String(text) }),
     getElementById: id => created.findLast(el => el.id === id) || nodes.get(id) || null,
@@ -68,6 +69,10 @@ function makeDocument() {
   for (const [id, type] of [['notify-sticker-collect-enabled', 'checkbox'], ['notify-sticker-collect-budget', 'number']]) {
     const element = new Element('input'); element.id = id; element.type = type; nodes.set(id, element);
   }
+  for (const suffix of ['topics', 'search', 'batches', 'models', 'searches']) {
+    const element = new Element('input'); element.id = `notify-llm-learning-${suffix}`; nodes.set(element.id, element);
+  }
+  const modes=new Element('div');modes.id='notify-llm-group-modes';nodes.set(modes.id,modes);
   return doc;
 }
 
@@ -89,7 +94,7 @@ const choose = (el, value) => { el.value = value; el.dispatch('change'); };
 async function withPanel(run, options = {}) {
   const original = { document: globalThis.document, window: globalThis.window, fetch: globalThis.fetch };
   const doc = makeDocument(); const calls = [];
-  let saved = data(options.llm ?? roleConfig, options.providers ?? providers());
+  let saved = { ...data(options.llm ?? roleConfig, options.providers ?? providers()), groups: options.groups || [] };
   globalThis.document = doc;
   globalThis.window = { confirm: () => true };
   globalThis.fetch = async (url, init = {}) => {
@@ -146,6 +151,175 @@ test('writer refresh preserves draft controls and revisions while blocking each 
     await els.saveConfig.click();
     assert.equal(calls[0].body.expected_revision, revision);
     assert.equal(calls[0].body.config.llm.model_provider, 'p2');
+  });
+});
+
+test('independent provider success retains every ordinary common draft and advances only its acknowledged revision', async () => {
+  const catalog = providers();
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    const values = { pins: '保留置顶', aliases: '别名', talkValue: '77', memoryRoomLines: '53', memoryShortTurns: '5', wakeKeywords: '主题词' };
+    for (const [key, value] of Object.entries(values)) { els[key].value = value; els[key].dispatch('input'); }
+    doc.getElementById('notify-llm-learning-topics').value = '待保存话题';
+    doc.getElementById('notify-llm-learning-topics').dispatch('input');
+    choose(els.model, pair('p2', 'same'));
+    const groupMode=doc.getElementById('notify-llm-group-modes').querySelector('select');
+    choose(groupMode,'learn');
+    panel.state.knowledgeSourceDraft={'doc:retained':{reply:'off',caption:true}};
+    panel.state.stickersUI.collectionDraft={enabled:true,budget:'9'};
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    doc.getElementById('notify-llm-provider-name-p1').value = '已保存提供商';
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    for (const [key, value] of Object.entries(values)) assert.equal(els[key].value, value, key);
+    assert.equal(doc.getElementById('notify-llm-learning-topics').value, '待保存话题');
+    assert.equal(els.model.value, pair('p2', 'same'));
+    assert.equal(groupMode.value,'learn');
+    assert.deepEqual(panel.state.knowledgeSourceDraft,{'doc:retained':{reply:'off',caption:true}});
+    assert.equal(panel.state.stickersUI.collectionDraft.budget,'9');
+    assert.equal(panel.state.dirty, true);
+    assert.equal(panel.state.commonRevision, 12);
+    assert.equal(panel.state.commonConflict, true, 'later unrelated GET is not an implicit rebase');
+    assert.equal(calls.length, 1);
+    globalThis.window.confirm = () => false;
+    await els.saveConfig.click();
+    assert.equal(calls.length, 1, 'conflicting draft requires explicit reconciliation');
+    assert.equal(panel.state.commonRevision, 12);
+  }, {
+    groups:[{local_id:1,name:'示例群',assistant:true,enabled:true,present:true,active:true}],
+    reloadData: () => ({...data({ ...roleConfig, pins: ['另一窗口的内容'] }, catalog, 19),groups:[{local_id:1,name:'示例群',assistant:true,enabled:true,present:true,active:true}]}),
+    respond: request => response(200, { success: true, data: { providers: request.body.providers, revision: 12, secret_revision: 4 } }),
+  });
+});
+
+test('provider conflict retains ordinary common draft baseline through a newer GET', async () => {
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    els.pins.value = '保留冲突草稿'; els.pins.dispatch('input');
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    doc.getElementById('notify-llm-provider-name-p1').value = '保留提供商草稿';
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(els.pins.value, '保留冲突草稿');
+    assert.equal(panel.state.commonRevision, 11);
+    assert.equal(panel.state.commonConflict, true);
+    assert.equal(doc.getElementById('notify-llm-provider-name-p1').value, '保留提供商草稿');
+    assert.equal(calls.length, 1);
+  }, {
+    reloadData: () => data(roleConfig, providers(), 19),
+    respond: () => response(409, { success: false, data: { code: 'revision_conflict', current_revision: 19 } }),
+  });
+});
+
+test('provider save preserves independent search and Judge keys with matching acknowledged baselines', async () => {
+  await withPanel(async ({ doc, els, panel, calls }) => {
+    els.searchUses.value='3';els.searchUses.dispatch('input');
+    els.decideModel.value='待保存判定模型';els.decideModel.dispatch('input');
+    els.decideKey.value='staged-judge-key';els.decideKey.dispatch('input');
+    await doc.getElementById('notify-llm-provider-edit-p1').click();
+    await doc.getElementById('notify-llm-provider-save-p1').click();
+    assert.equal(els.searchUses.value,'3');assert.equal(els.decideModel.value,'待保存判定模型');assert.equal(els.decideKey.value,'staged-judge-key');
+    assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:4});
+    assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:4});
+    assert.equal(panel.state.searchConflict,true);assert.equal(panel.state.decideConflict,true);
+    globalThis.window.confirm=()=>false;await els.searchSave.click();await els.decideSave.click();
+    assert.equal(calls.length,1);
+  },{
+    reloadData:()=>({...data(roleConfig,providers(),19),secret_revision:7}),
+    respond:request=>response(200,{success:true,data:{providers:request.body.providers,revision:12,secret_revision:4}}),
+  });
+});
+
+test('common save retains later input and requires exact readback before releasing committed pending',async()=>{
+  let release;
+  let submitted;
+  await withPanel(async({els,panel,calls})=>{
+    els.pins.value='提交时内容';els.pins.dispatch('input');
+    const save=els.saveConfig.click();
+    els.pins.value='请求期间新输入';els.pins.dispatch('input');
+    release();await save;
+    assert.equal(els.pins.value,'请求期间新输入');assert.equal(panel.state.dirty,true);assert.equal(panel.state.commonRevision,12);
+    assert.equal(calls.length,1);
+  },{
+    reloadData:()=>data(submitted,providers(),12),
+    respond:request=>{submitted=request.body.config.llm;return new Promise(resolve=>{release=()=>resolve(response(200,{success:true,data:data(submitted,providers(),12)}));});},
+  });
+  await withPanel(async({els,panel,calls})=>{
+    els.pins.value='待核对内容';els.pins.dispatch('input');
+    await els.saveConfig.click();
+    assert.ok(panel.state.commonPending);assert.equal(els.saveConfig.disabled,true);
+    await els.saveConfig.click();assert.equal(calls.length,1);
+    panel.update(data({...submitted,pins:['其他内容']},providers(),12));
+    assert.ok(panel.state.commonPending);assert.equal(els.pins.value,'待核对内容');
+    panel.update(data(submitted,providers(),12));
+    assert.equal(panel.state.commonPending,null);assert.equal(panel.state.dirty,false);assert.equal(els.pins.value,'待核对内容');
+  },{
+    respond:request=>{submitted=request.body.config.llm;return response(503,{success:false,data:{code:'text_publication_pending',outcome:'committed'}});},
+  });
+});
+
+test('common save preserves existing and newly created independent drafts edited while its response is pending',async()=>{
+  for(const existing of [false,true]){
+    let release;let submitted;
+    await withPanel(async({els,panel,calls})=>{
+      if(existing){
+        els.searchUses.value='3';els.searchUses.dispatch('input');
+        els.decideModel.value='提交前的独立草稿';els.decideModel.dispatch('input');
+      }
+      els.pins.value='提交共用设置';els.pins.dispatch('input');
+      const save=els.saveConfig.click();
+      assert.equal(els.searchUses.disabled,false);assert.equal(els.decideModel.disabled,false);
+      els.searchUses.value='4';els.searchUses.dispatch('input');
+      els.decideModel.value='请求期间的新判定草稿';els.decideModel.dispatch('input');
+      els.decideKey.value='later-private-key';els.decideKey.dispatch('input');
+      release();await save;
+      assert.equal(els.searchUses.value,'4');
+      assert.equal(els.decideModel.value,'请求期间的新判定草稿');
+      assert.equal(els.decideKey.value,'later-private-key');
+      assert.deepEqual(panel.state.searchVersions,{revision:12,secretRevision:3});
+      assert.deepEqual(panel.state.decideVersions,{revision:12,secretRevision:3});
+      assert.equal(panel.state.searchConflict,true);assert.equal(panel.state.decideConflict,true);
+      globalThis.window.confirm=()=>false;await els.searchSave.click();await els.decideSave.click();
+      assert.equal(calls.length,1);
+      assert.equal(submitted.search,undefined);assert.equal(submitted.decide,undefined);
+    },{
+      reloadData:()=>data(submitted,providers(),19),
+      respond:request=>{submitted=request.body.config.llm;return new Promise(resolve=>{release=()=>resolve(response(200,{success:true,data:data(submitted,providers(),12)}));});},
+    });
+  }
+});
+
+test('QQ cleanup and member-name uncertainty publish independent pending scopes until accepted readback',async()=>{
+  await withPanel(async({doc,els,panel,calls})=>{
+    const member={key:'member-key',local_id:1,group:'示例群',label:'已保存名字',facts:'备注',names:{revision:4,preferred:{value:'已保存名字'}}};
+    const memoryData=pending=>({...data(),llm:{providers:providers(),members:[member],memory_cleanup_pending:pending}});
+    panel.update(memoryData(false));
+    const scope=id=>doc.events.findLast(event=>event.type==='bilistream:notify-scope-change'&&event.detail.id===id)?.detail;
+    const input=doc.getElementById('notify-llm-member-name-1%3Amember-key');
+    input.value='private-name-draft';input.dispatch('input');
+    const save=input.parentNode.children.find(child=>child.className.includes('notify-llm-member-name-save'));
+    await save.click();
+    assert.equal(scope('qq-name-1%3Amember-key').state,'pending');
+    assert.ok(!JSON.stringify(doc.events).includes('private-name-draft'));
+    await save.click();assert.equal(calls.length,1);
+    await els.memoryClear.click();
+    assert.equal(scope('qq-memory-cleanup').state,'pending');
+    await els.memoryClear.click();assert.equal(calls.length,2);
+    panel.update(memoryData(true));
+    assert.equal(scope('qq-name-1%3Amember-key').state,'pending');
+    assert.equal(scope('qq-memory-cleanup').state,'pending');
+    member.names={revision:5,preferred:{value:'private-name-draft'}};
+    panel.update(memoryData(false));
+    assert.equal(scope('qq-name-1%3Amember-key').state,'clean');
+    assert.equal(scope('qq-memory-cleanup').state,'clean');
+    assert.equal(calls.length,2);
+  },{respond:()=>response(503,{success:false,data:{outcome:'committed',code:'memory_cleanup_pending'}})});
+});
+
+test('common local validation focuses its stable control without making a write', async () => {
+  await withPanel(async ({ doc, els, calls }) => {
+    els.aliases.value = '字'.repeat(13); els.aliases.dispatch('input');
+    await els.saveConfig.click();
+    assert.equal(calls.length, 0);
+    assert.equal(doc.activeElement, els.aliases);
+    assert.match(els.configError.textContent, /名字最多/);
+    assert.equal(els.aliases.value, '字'.repeat(13));
   });
 });
 

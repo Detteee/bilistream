@@ -1,6 +1,7 @@
 import { getJson, jsonRequest } from './api.js';
 import { isViewActive } from './state.js';
 import { nodeManagementUrl } from './notify-management.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import {
   createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine,
   assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, policyAccountError, memoryLinkLine, biliMemoryRows,
@@ -34,8 +35,10 @@ export function createBiliController({
   let interval = null;
   let initialized = false;
   let policyError = '';
+  let preview = null;
 
-  const visible = () => active() && !doc.hidden && Boolean($('panel')?.open);
+  const visible = () => active() && !doc.hidden && Boolean($('panel')?.open)
+    && !$('panel')?.closest?.('[data-notify-hidden="true"]');
   const management = () => biliManagementView(status, config());
   const text = (id, value) => { if ($(id)) $(id).textContent = value; };
   function message(value, failed = false) {
@@ -46,6 +49,25 @@ export function createBiliController({
     policyError = value;
     text('policy-error', value);
     if ($('policy-error')) $('policy-error').hidden = !value;
+  }
+  function paintPreview() {
+    if (!preview) return;
+    const { request, data } = preview;
+    const changed = $('preview-input')?.value !== request.text;
+    const lines = [
+      `预览请求：${request.text || '未填写问题'}`,
+      `请求时房间：${request.room || '未读取'} · 返回房间：${data.room_id || '未回传'}`,
+      '按已保存的直播间设置读取；没有调用模型或发送弹幕。',
+      ...(preview.failed ? ['重新读取失败，以下保留上次成功预览。'] : []),
+      ...(changed ? ['输入已修改，以下仍是上次请求的结果。'] : []),
+      '知识参考', ...(data.hits || []), '相关记忆', ...(data.memory || []),
+    ];
+    if (Array.isArray(data.sources)) {
+      lines.push(`资料目录（${data.sources.length} 项保存规则，不代表本次命中）`);
+      for (const source of data.sources) lines.push(`${source.title || '未命名文档'}${source.eligible === false ? ' · 不适用于本房间' : ''}`);
+    }
+    if (data.rendered?.length) lines.push('弹幕输出预览', ...data.rendered);
+    text('preview-output', lines.join('\n'));
   }
   function admission(kind = 'policy') {
     const view = management();
@@ -206,6 +228,9 @@ export function createBiliController({
       || (view.writable ? '' : view.text + (draft.dirty ? '当前草稿已保留在本页。' : ''));
     text('policy-error', feedback);
     if ($('policy-error')) $('policy-error').hidden = !feedback;
+    publishNotifyScope({id:'bili',label:'直播间设置',target:'notify-bili-save',
+      state:draft.conflict?'conflict':draft.dirty?'dirty':policy?'clean':'unloaded',
+      detail:draft.dirty||draft.conflict?feedback:''},doc);
     paintSources();
   }
   function paintLogin() {
@@ -227,6 +252,11 @@ export function createBiliController({
   function paint() {
     const account = status?.account || {};
     const view = management();
+    const names=[...nameDrafts.values()];
+    publishNotifyScope({id:'bili-memory',label:'直播间记忆与称呼',target:'notify-bili-memory-panel',
+      state:memoryPending||memory?.cleanup_pending||names.some(value=>value.pending)?'pending':names.some(value=>value.dirty)?'dirty':'clean'},doc);
+    const overview = doc.getElementById('notify-overview-bili-state');
+    if (overview) overview.textContent = status ? assistantLine(status.assistant, status.policy, account) : '尚未读取直播间状态，进入 B站助手后查看。';
     for (const button of $('panel').querySelectorAll('button[data-bili-action]')) button.disabled = busy;
     $('refresh').disabled = busy || Boolean(refreshing);
     text('management-text', view.text);
@@ -345,7 +375,9 @@ export function createBiliController({
         const editor=doc.createElement('details');editor.open=draft.dirty||blocked;
         const summary=doc.createElement('summary');summary.textContent='改称呼';
         const input=doc.createElement('input');input.type='text';input.maxLength=64;input.value=draft.name;input.setAttribute('aria-label',`${member.display_name || member.label || '成员'} 的偏好称呼`);
-        input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;});
+        input.addEventListener('input',()=>{draft.name=input.value;draft.dirty=true;
+          publishNotifyScope({id:'bili-memory',label:'直播间记忆与称呼',target:'notify-bili-memory-panel',
+            state:memoryPending||memory?.cleanup_pending||[...nameDrafts.values()].some(value=>value.pending)?'pending':'dirty'},doc);});
         const save=doc.createElement('button');save.type='button';save.className='btn-secondary compact-btn';save.textContent='保存称呼';save.dataset.biliNameSave='';save.dataset.blocked=String(blocked);save.disabled=busy||!management().memoryWritable||blocked;
         const expected={key:member.key,expected_revision:draft.revision,expected_domain:memory.domain,expected_link_generation:memory.link_generation};
         save.addEventListener('click',()=>action(async()=>{
@@ -367,6 +399,7 @@ export function createBiliController({
     initialized = true;
     $('panel').addEventListener('toggle', onVisibility);
     doc.addEventListener('visibilitychange', onVisibility);
+    doc.addEventListener('bilistream:notify-page-change', onVisibility);
     interval = timers.setInterval(() => { if (visible()) refresh(); }, 15000);
     $('memory-panel').addEventListener('toggle', () => { if ($('memory-panel').open && visible()) return action(loadMemory); });
     $('memory-refresh').addEventListener('click', () => action(loadMemory));
@@ -472,22 +505,32 @@ export function createBiliController({
     }));
     $('unbind').addEventListener('click', () => action(async () => {
       admission();
+      if (!status?.account?.configured) return;
+      if (!confirm(`解绑专用账号「${accountLine(status.account).name}」？主账号继续发送通知与指令，可继续只学习；AI 聊天回复将暂停。`)) return;
+      admission();
       const data = await request('DELETE', '/account', { expected_revision: status.account.revision });
       await cancelAttempt(); status = data; draft.receive(data); message('已解绑，主账号继续发送通知与指令，聊天回复暂停');
     }));
     $('preview').addEventListener('click', () => action(async () => {
-      const data = await request('POST', '/preview', { text: $('preview-input').value });
-      const lines = ['知识参考', ...(data.hits || []), '相关记忆', ...(data.memory || [])];
-      if (data.rendered?.length) lines.push('弹幕输出预览', ...data.rendered);
-      text('preview-output', lines.join('\n'));
-      message('已按保存的直播间设置预览；没有调用模型或发送弹幕');
+      const captured = { text: $('preview-input').value, room: status?.account?.room_id };
+      try {
+        const data = await request('POST', '/preview', { text: captured.text });
+        preview = { request: captured, data, failed: false };
+        paintPreview();
+        message('已按保存的直播间设置预览；没有调用模型或发送弹幕');
+      } catch (error) {
+        if (preview) { preview.failed = true; paintPreview(); }
+        throw error;
+      }
     }));
+    $('preview-input')?.addEventListener('input', paintPreview);
     paint();
   }
   function destroy() {
     stopPoll();
     if (interval) timers.clearInterval(interval);
     doc.removeEventListener('visibilitychange', onVisibility);
+    doc.removeEventListener('bilistream:notify-page-change', onVisibility);
     $('panel')?.removeEventListener('toggle', onVisibility);
   }
   return { init, refresh, destroy };

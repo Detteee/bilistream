@@ -1,14 +1,25 @@
 import { getJson, jsonRequest } from './api.js';
 import { STICKER_PERSPECTIVES } from './notify-llm-sticker-view.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import { BILI_EMOTE_PATH, BILI_EMOTE_IDS, BILI_EMOTE_PAGE_SIZE, biliEmoteState, normalizeBiliEmotes,
   biliEmoteDraft, acceptBiliEmotes, biliEmoteProblem, biliEmotePayload, biliEmoteError,
   biliEmoteStatus, biliEmotePermission, biliEmoteRows, biliEmoteImage } from './notify-llm-bili-sticker-state.js';
 
 const elements=doc=>Object.fromEntries(Object.entries(BILI_EMOTE_IDS).map(([key,id])=>[key,doc.getElementById(id)]));
 
+function publishBiliEmoteScope(doc,state) {
+  const ui=biliEmoteState(state),draft=ui.draft;
+  const dirty=Boolean(draft && (draft.usage!==draft.item.usage || draft.perspective!==draft.item.perspective
+    || draft.enabled!==(draft.item.enabled!==false)));
+  publishNotifyScope({id:'bili-emotes',label:'B站房间表情',target:BILI_EMOTE_IDS.panel,
+    state:ui.scopeFailure==='pending'?'pending':ui.scopeSaving?'saving':ui.scopeFailure || (ui.stale?'error':dirty?'dirty':ui.data?'clean':'unloaded'),
+    detail:ui.scopeFailure||ui.stale?ui.error:'用途、视角与开关独立保存到当前房间。'},doc);
+}
+
 export function renderBiliStickers(doc,state,handlers,disabled=false) {
   const els=elements(doc);if(!els.panel)return;
   const ui=biliEmoteState(state),data=ui.data,draft=ui.draft;
+  publishBiliEmoteScope(doc,state);
   els.panel.hidden=state.stickersUI?.tab!=='bilibili';
   const node=(tag,text='',className='')=>{const el=doc.createElement(tag);el.textContent=text;el.className=className;return el;};
   const image=item=>{
@@ -73,19 +84,21 @@ export function bindBiliStickers({doc,state,getView,render,setBusy,notify}) {
     if(result?.success!==true)throw new Error('unconfirmed emote operation');
     return result.data;
   };
-  async function run(action) {
+  async function run(action,mutation=false) {
     if(!ready())return;
-    const token=++epoch;ui.error='';ui.result='';ownsBusy=true;setBusy(true);render();
-    try {const apply=await action();if(token===epoch)apply();}
-    catch(error){if(token===epoch){ui.error=biliEmoteError(error);if(error?.status!==400)ui.stale=true;}}
-    finally{if(token===epoch){ownsBusy=false;setBusy(false);render();}}
+    const token=++epoch;ui.error='';ui.result='';ownsBusy=true;ui.scopeSaving=mutation;setBusy(true);render();
+    try {const apply=await action();if(token===epoch){apply();ui.scopeFailure=null;}}
+    catch(error){if(token===epoch){ui.error=biliEmoteError(error);if(error?.status!==400)ui.stale=true;
+      if(mutation)ui.scopeFailure=error?.status===409?'conflict':!error?.status||error.status>=500?'pending':'error';
+      else ui.scopeFailure ||= 'error';}}
+    finally{if(token===epoch){ownsBusy=false;ui.scopeSaving=false;setBusy(false);render();}}
   }
   const read=()=>run(async()=>{const raw=await request('GET');return()=>{
     acceptBiliEmotes(ui,raw);if(!ui.error)ui.result=ui.draft?'已重新读取，编辑草稿已保留。确认后可保存。':'已读取保存的目录与理解。';
   };});
   const refresh=()=>{if(ui.stale)return;return run(async()=>{const raw=await request('POST','/refresh',{});return()=>{
     acceptBiliEmotes(ui,raw);if(!ui.error)ui.result='房间目录已刷新；已有理解和编辑草稿已保留。';
-  };});};
+  };},true);};
   function select(item) {
     if(!ready()||!ui.data)return;
     if(ui.draft?.item.emoticon_unique===item.emoticon_unique&&ui.draft.room_id===ui.data.room_id){els.usage.focus();return;}
@@ -104,7 +117,7 @@ export function bindBiliStickers({doc,state,getView,render,setBusy,notify}) {
         ||item.enabled!==payload.enabled||item.perspective!==payload.perspective
         ||biliEmoteProblem({enabled:item.enabled,usage:item.usage,perspective:item.perspective}))throw new Error('unconfirmed emote edit');
       return()=>{acceptBiliEmotes(ui,data,{saved:true});ui.result='房间表情的用途与开关已保存。';notify?.(ui.result,'success');};
-    });
+    },true);
   };
   function recognize(selected) {
     if(!ready()||!ui.data||ui.stale||!ui.data.available||!ui.data.image_view_ready||ui.data.working)return;
@@ -113,7 +126,7 @@ export function bindBiliStickers({doc,state,getView,render,setBusy,notify}) {
     const payload={expected_revision:ui.data.revision,emoticon_unique:selected?ui.draft.item.emoticon_unique:null};
     return run(async()=>{const raw=await request('POST','/recognize',payload);return()=>{
       acceptBiliEmotes(ui,raw);if(!ui.error)ui.result='已提交理解任务；可稍后重新读取结果。';
-    };});
+    };},true);
   }
   function wire() {
     if(!els.panel)return;
@@ -121,12 +134,18 @@ export function bindBiliStickers({doc,state,getView,render,setBusy,notify}) {
     on('read','click',read);on('refresh','click',refresh);on('recognize','click',()=>recognize(false));
     on('save','click',save);on('reanalyze','click',()=>recognize(true));
     on('cancel','click',()=>{if(ready()&&(!ui.draft||confirm('关闭编辑并放弃未保存的改动？'))){ui.draft=null;render();}});
-    for(const key of ['usage','perspective','enabled'])on(key,key==='usage'?'input':'change',()=>{if(ui.draft)ui.draft[key]=key==='enabled'?els[key].checked:els[key].value;});
+    for(const key of ['usage','perspective','enabled'])on(key,key==='usage'?'input':'change',()=>{if(ui.draft){
+      ui.draft[key]=key==='enabled'?els[key].checked:els[key].value;
+      if(!ui.stale)ui.scopeFailure=null;
+      publishBiliEmoteScope(doc,state);
+    }});
     on('filter','input',()=>{ui.filter=els.filter.value;ui.page=0;render();});
     on('prev','click',()=>{if(ready()){ui.page=Math.max(0,ui.page-1);render();}});
     on('next','click',()=>{if(ready()){ui.page++;render();}});
     doc.addEventListener('webui-auth-changed',()=>{
       epoch++;ui.stale=true;ui.error='登录状态已变化，草稿已保留，请重新读取。';
+      if(ui.scopeSaving)ui.scopeFailure='pending';
+      ui.scopeSaving=false;
       if(ownsBusy){ownsBusy=false;setBusy(false);}render();
     });
   }

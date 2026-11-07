@@ -7,6 +7,8 @@ import { showNotification, setButtonLoading, reconcileChildren } from './dom.js'
 import { isViewActive } from './state.js';
 import { createNotifyStatusRequest } from './notify-status-request.js';
 import { notifyLlmUpdate, notifyLlmStatus } from './notify-llm.js';
+import { revealNotifyTarget } from './notify-navigation.js';
+import { publishNotifyScope } from './notify-scope-status.js';
 import { renderNotifyNode, notifyNodeSignature } from './notify-node.js';
 import { LIVE_EVENTS_TICK_MS, STATUS_STALE_MS, activePushValueInto, renderLiveEventsInto } from './live-events-view.js';
 import {
@@ -49,6 +51,7 @@ const settingsReq = createSeq(); // L1: GET /api/notify requests
 let loading = false;
 let loadError = null;
 let busy = false;
+let savingSettings = false;
 let lastAlert = '';
 let lastBindState = 'idle';
 let bindTimer = null;
@@ -908,6 +911,7 @@ function render() {
   if (unbindText) summary = unbindText;
   const summaryEl = $('notify-summary');
   if (summaryEl.textContent !== (summary || '')) summaryEl.textContent = summary || '';
+  if ($('notify-overview-qq-state')) $('notify-overview-qq-state').textContent = summary || '尚未读取 QQ 状态。';
 
   let alert = null;   // { lead, text, tone, action }
   if (st.key === 'incomplete') alert = { lead: '本节点无法发送通知。', text: '填写缺少的项目并保存。', tone: 'warn' };
@@ -938,6 +942,9 @@ function render() {
   }
   if (refusal) alert = refusal.banner;
   renderAlert(alert);
+  publishNotifyScope({ id: 'notify', label: '通知设置', target: 'notify-app-id',
+    state: !settings ? 'unloaded' : settings.local_settings_pending ? 'pending' : savingSettings ? 'saving' : refusal?.kind === 'revision' ? 'conflict' : isDirty() ? 'dirty' : 'clean',
+    detail: settings?.local_settings_pending ? LOCAL_SETTINGS_PENDING_TEXT : refusal?.banner?.lead || '' });
 
   const secretSet = appSecretSet(settings);
   // §16.y: a synced value on its way is a neutral 待同步 badge, never 未设置.
@@ -1060,8 +1067,7 @@ function renderAlert(alert) {
       // §16.y 刷新: reload settings (typed fields are kept), never re-save.
       if (action.target === 'refresh') { clearRefusal(); loadNotifySettings(); return; }
       const input = actionTarget(action.target);
-      input?.scrollIntoView({ block: 'center' });
-      input?.focus();
+      revealRecoveryTarget(input);
     });
     parts.push(btn);
   }
@@ -1074,6 +1080,20 @@ function actionTarget(target) {
     return $('notify-watch-held')?.querySelector('.notify-watch-remove') || $('notify-watch-search');
   }
   return $(target);
+}
+
+function revealRecoveryTarget(target, { focus = true } = {}) {
+  if (!target || target.disabled) return;
+  for (const view of [PRIVATE_WATCH, GROUP_WATCH]) {
+    if (target.closest(`#${view.prefix}-body`)) {
+      view.bodyOpen = true;
+      syncWatchBody(view);
+    }
+  }
+  if (!revealNotifyTarget(target, { focus }) && focus) {
+    target.scrollIntoView({ block: 'center' });
+    target.focus();
+  }
 }
 
 // B1 recovery focus after a refusal: no fallback to another control (the
@@ -1193,7 +1213,8 @@ async function save() {
   showFieldErrors(errors, warnings);
   if (Object.keys(errors).length) {
     const first = Object.keys(errors)[0];
-    (first === 'admin_openid' ? $('notify-admin-openid') : $(FIELDS[first] || FIELDS.token_url))?.focus();
+    const target = first === 'admin_openid' ? 'notify-admin-openid' : FIELDS[first] || FIELDS.token_url;
+    if (!revealNotifyTarget(target, { focus: true })) $(target)?.focus();
     showNotification('通知设置保存失败：请检查标红的项目', 'error');
     return;
   }
@@ -1206,7 +1227,7 @@ async function save() {
     const encoded = watchForSave(watchDraft, settings);
     if (encoded.error) {
       setWatchError(PRIVATE_WATCH, encoded.error);
-      $('notify-watch-search')?.focus();
+      if (!revealNotifyTarget('notify-watch-search', { focus: true })) $('notify-watch-search')?.focus();
       return;
     }
     patch.watch.channels = encoded.list;
@@ -1215,12 +1236,13 @@ async function save() {
     const encoded = watchForSave(groupWatchDraft, settings, 'group_watch');
     if (encoded.error) {
       setWatchError(GROUP_WATCH, encoded.error);
-      $('notify-group-watch-search')?.focus();
+      if (!revealNotifyTarget('notify-group-watch-search', { focus: true })) $('notify-group-watch-search')?.focus();
       return;
     }
     patch.group_watch.channels = encoded.list;
   }
   const body = saveBody(settings, patch, { secret, openid });
+  savingSettings = true;
   busy = true;
   render();
   const btn = $('notify-save-btn');
@@ -1245,7 +1267,7 @@ async function save() {
     // the dedicated bind route maps an uncoded 503 to 通知服务未启动 (§16.11).
     handleRefusal(error, 'config', { credentialsSent: bodyCarriesCredentials(body) });
     liveEventsError = liveEventsFieldError(error);
-    if (liveEventsError) $('notify-live-events')?.focus();
+    if (liveEventsError && !revealNotifyTarget('notify-live-events', { focus: true })) $('notify-live-events')?.focus();
     showNotification(`通知设置保存失败：${refusal ? refusal.banner.lead : error.message}`, 'error');
   } finally {
     // §16.4: the typed openid never outlives the request, success or not.
@@ -1253,6 +1275,7 @@ async function save() {
     // §16.y: nor the typed AppSecret (cleared after every request).
     $('notify-app-secret').value = '';
     busy = false;
+    savingSettings = false;
     btn.textContent = '保存通知设置';
     btn.removeAttribute('aria-busy');
     setButtonLoading(btn, null, false);
@@ -1305,6 +1328,7 @@ function handleRefusal(error, route = 'openid', { credentialsSent = true } = {})
   const src = refusalSrc;
   queueMicrotask(() => {
     if (refusalSrc !== src || !refusal) return;
+    revealRecoveryTarget(refusalFocusTarget(refusal.focus), { focus: false });
     revealRefusal(refusal, {
       banner: $('notify-alert'),
       resolve: refusalFocusTarget,

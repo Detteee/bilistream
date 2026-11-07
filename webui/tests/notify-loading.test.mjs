@@ -103,6 +103,15 @@ function loaderFixture() {
     setActive(value) { active = value; }, reload: () => errorOptions.reload() };
 }
 
+test('Judge deep link prefers the full navigation reveal hook over an old tab', async () => {
+  const fixture=loaderFixture();const calls=[];
+  fixture.panel.revealNotifyTarget=(...args)=>{calls.push(args);return true;};
+  fixture.panel.activateLlmTab=()=>{throw new Error('legacy gate must not override the actual destination');};
+  fixture.imported.resolve(fixture.panel);fixture.initial.resolve(true);
+  assert.equal(await fixture.loader.openJudgeSettings(),true);
+  assert.deepEqual(calls,[['notify-llm-decide-title',{focus:true}]]);
+});
+
 test('SSE never imports notification settings; saved-view activation initializes and loads once', async () => {
   const f = loaderFixture();
   f.setActive(false);

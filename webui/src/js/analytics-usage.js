@@ -7,6 +7,7 @@ import {
   omissionRows, cacheInfo,
 } from './analytics-usage-format.js';
 import { createUsageData } from './analytics-usage-data.js';
+import { dailyUsage, dailyUsageText, dailyUsageDescription } from './analytics-usage-heatmap.js';
 
 const STAGES = {
   initial: '首次请求', tool_continuation: '工具续轮', fallback: '回退重试', image_facts: '图片识别',
@@ -109,6 +110,9 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   let themeObserver = null;
   let trend = [];
   let trendIndex = 0;
+  let daily = null;
+  let dayRange = '';
+  const dayCells = new Map();
   const signatures = new Map();
   const modelOptions = new Map();
   const nodeOptions = new Set();
@@ -136,6 +140,51 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   const trendTable = element('div', 'usage-table-wrap');
   trendData.append(trendTable);
   summary.body.append(trendHost, readout, trendData);
+  const heatmap = panel('每日已知 Token', '当前筛选内按请求开始时间分日，未返回的用量不补为零。');
+  heatmap.box.classList.add('usage-heatmap');
+  heatmap.box.id = 'usage-heatmap';
+  const heatmapStatus = note('正在读取计量记录…');
+  heatmapStatus.id = 'usage-heatmap-status';
+  heatmapStatus.setAttribute('role', 'status');
+  const heatmapInfo = note('');
+  heatmapInfo.id = 'usage-heatmap-info';
+  const heatmapFigure = element('figure', 'usage-heatmap-figure');
+  const heatmapScroll = element('div', 'usage-heatmap-scroll');
+  const heatmapMonths = element('div', 'usage-heatmap-months');
+  const heatmapGrid = element('div', 'usage-heatmap-grid');
+  heatmapScroll.setAttribute('aria-hidden', 'true');
+  heatmapScroll.append(heatmapMonths, heatmapGrid);
+  const heatmapLegend = element('figcaption', 'usage-heatmap-legend');
+  const heatmapScale = element('span', 'usage-heatmap-scale');
+  heatmapLegend.append(heatmapScale);
+  for (const [state, label] of [['empty', '未记录请求'], ['zero', '已知零值'], ['unknown', '总量未知']]) {
+    const key = element('span', 'usage-heatmap-key');
+    const swatch = element('span', 'usage-heatmap-swatch');
+    swatch.dataset.state = state;
+    swatch.setAttribute('aria-hidden', 'true');
+    key.append(swatch, document.createTextNode(label));
+    heatmapLegend.append(key);
+  }
+  for (const [attribute, label] of [['partial', '部分日'], ['unknown', '含未知回执']]) {
+    const key = element('span', 'usage-heatmap-key');
+    const swatch = element('span', 'usage-heatmap-swatch');
+    swatch.dataset.state = 'zero';
+    swatch.dataset[attribute] = '';
+    swatch.setAttribute('aria-hidden', 'true');
+    key.append(swatch, document.createTextNode(label));
+    heatmapLegend.append(key);
+  }
+  heatmapFigure.append(heatmapScroll, heatmapLegend);
+  const heatmapData = element('details', 'usage-data');
+  heatmapData.id = 'usage-heatmap-data';
+  heatmapData.append(element('summary', '', '查看每日数据表'));
+  const heatmapTable = element('div', 'usage-table-wrap');
+  heatmapTable.id = 'usage-heatmap-table';
+  heatmapTable.tabIndex = 0;
+  heatmapTable.setAttribute('role', 'region');
+  heatmapTable.setAttribute('aria-label', '每日已知 Token 与请求记录');
+  heatmapData.append(heatmapTable);
+  heatmap.body.append(heatmapStatus, heatmapInfo, heatmapFigure, heatmapData);
   const purposes = panel('按用途', '当前筛选内的用量分布');
   purposes.box.id = 'usage-purposes';
   const models = panel('提供商与模型', '按实际请求模型统计');
@@ -156,7 +205,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   const requestFooter = element('div', 'usage-footer');
   requestFooter.append(requestError, more);
   requestPanel.body.append(requestRows, requestFooter);
-  get('overview').append(summary.box, breakdown, requestPanel.box);
+  get('overview').append(summary.box, heatmap.box, breakdown, requestPanel.box);
   options(get('purpose'), [['', '全部用途'], ...PURPOSES]);
   options(get('scene'), [['', '全部场景'], ...SCENES]);
 
@@ -312,9 +361,13 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     if (changed('summary', state.summary)) {
       trend = trendRows(state.summary);
       paintTrend();
+      paintHeatmap(state.summary);
       paintBreakdown(state.summary);
       paintCoverage(state.summary);
     }
+    heatmapStatus.textContent = state.errors.summary ? state.summary ? '刷新失败，保留上次读取的每日记录。' : '每日记录读取失败，请刷新重试。' : state.loading ? state.summary ? '正在刷新，当前显示上次读取的每日记录。' : '正在读取计量记录…' : daily?.reason || '';
+    heatmapStatus.hidden = !heatmapStatus.textContent;
+    heatmapStatus.dataset.tone = state.errors.summary ? 'warn' : '';
     if (changed('requests', [state.requests?.items, !state.requests && state.loading])) paintRequests(state.requests?.items || []);
     requestCount.textContent = state.requests ? `已加载 ${formatCount(state.requests.items.length)} 次` : state.loading ? '正在加载…' : '尚未读取';
     requestError.textContent = state.errors.requests ? `${state.errors.requests}${state.requests ? ' 显示上次读取的明细。' : ''}` : state.requests?.pagination_blocked ? '部分节点未返回，暂不能继续翻页。请刷新后重试。' : state.requests?.partial ? '明细覆盖不完整，当前仅列出已返回的请求。' : '';
@@ -390,6 +443,69 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     if (chart) chart.setData(chartData());
     else drawChart();
     trendReadout();
+  }
+  function paintHeatmap(payload) {
+    daily = dailyUsage(payload);
+    heatmapFigure.hidden = heatmapData.hidden = heatmapInfo.hidden = !daily.available;
+    if (!daily.available) return;
+    const { days, timezone, maxTokens, overflow } = daily;
+    heatmapInfo.textContent = `按查询时区 ${timezone} 分日 · ${days[0].date} 至 ${days.at(-1).date} · ${days.length} 个自然日${days.some(day => day.partial) ? '，边界日仅含查询区间' : ''}。仅显示已记录的已知量；节点与记录覆盖见来源覆盖。`;
+    const key = `${days[0].at}:${days.at(-1).at}:${timezone}`;
+    if (dayRange !== key) {
+      dayRange = key;
+      dayCells.clear();
+      const pad = days[0].weekday;
+      const weeks = Math.ceil((days.length + pad) / 7);
+      heatmapScroll.style.setProperty('--weeks', String(weeks));
+      const cells = ['一', '二', '三', '四', '五', '六', '日'].map(label => element('span', 'usage-heatmap-weekday', label));
+      for (let index = 0; index < pad; index++) cells.push(element('span', 'usage-heatmap-padding'));
+      const months = [element('span')];
+      let previousMonth = '';
+      for (let week = 0; week < weeks; week++) {
+        const day = days[Math.max(0, week * 7 - pad)];
+        const month = day.date.slice(0, 7);
+        months.push(element('span', 'usage-heatmap-month', month !== previousMonth ? `${Number(day.date.slice(5, 7))}月` : ''));
+        previousMonth = month;
+      }
+      for (const day of days) {
+        const cell = element('span', 'usage-heatmap-day');
+        cell.dataset.day = day.date;
+        dayCells.set(day.at, cell);
+        cells.push(cell);
+      }
+      for (let index = days.length + pad; index < weeks * 7; index++) cells.push(element('span', 'usage-heatmap-padding'));
+      heatmapMonths.replaceChildren(...months);
+      heatmapGrid.replaceChildren(...cells);
+    }
+    for (const day of days) {
+      const cell = dayCells.get(day.at);
+      cell.dataset.state = day.state;
+      cell.dataset.level = day.level || '';
+      cell.toggleAttribute('data-partial', day.partial);
+      cell.toggleAttribute('data-unknown', day.state !== 'unknown' && day.totals.unknown_total_attempts > 0);
+      cell.title = dailyUsageDescription(day);
+    }
+    const scale = [];
+    if (maxTokens > 0) {
+      scale.push(element('span', '', '少'));
+      for (let level = 1; level <= 4; level++) {
+        const swatch = element('span', 'usage-heatmap-swatch');
+        Object.assign(swatch.dataset, { state: 'known', level: String(level) });
+        swatch.setAttribute('aria-hidden', 'true');
+        scale.push(swatch);
+      }
+      scale.push(element('span', '', `多 · 当前范围内相对量级，单日最高 ${exactTokens(maxTokens)} Token`));
+    } else scale.push(element('span', '', overflow ? '计数超出可靠显示范围，暂不划分量级。' : '当前范围没有已知正值，暂不划分量级。'));
+    heatmapScale.replaceChildren(...scale);
+    const rows = days.map(day => [
+      `${day.date} · 周${'一二三四五六日'[day.weekday]}`,
+      `${day.interval}${day.partial ? ' · 部分日' : ''}`,
+      dailyUsageText(day),
+      ...['attempts', 'unknown_total_attempts', 'pending_attempts', 'failed_attempts'].map(field => day.state === 'overflow' ? '无法可靠合计' : exactTokens(day.totals[field])),
+    ]);
+    const scrollTop = heatmapTable.scrollTop;
+    heatmapTable.replaceChildren(table(['日期', '查询交集（左含右不含）', '已知用量', '请求数', '总量未知', '进行中', '未成功'], rows));
+    heatmapTable.scrollTop = scrollTop;
   }
   function chartData() {
     return [trend.map(row => row.at), ...['total', 'output', 'input'].map(key => trend.map(row => !row.known ? null : key === 'output' ? row.input + row.output : row[key]))];

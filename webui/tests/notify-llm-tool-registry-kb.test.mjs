@@ -207,8 +207,8 @@ test('knowledge lookup stays in the shared knowledge tab with file controls', ()
 });
 
 test('renderKnowledgeInto still paints docs and kb tools together', () => {
-  const doc = { createElement: (tag) => new FakeElement(tag) };
   const els = makeKbEls();
+  const doc = { createElement: (tag) => new FakeElement(tag), getElementById: id=>Object.values(els).find(node=>node.id===id) || null };
   renderKnowledgeInto(doc, els, {
     ready: true,
     tools: { kb_search_enabled: false, kb_max_uses: 1 },
