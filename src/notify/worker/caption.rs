@@ -99,7 +99,7 @@ impl Caption {
         } else {
             self.sources.caption_measured(&self.store, &q)
         };
-        comment::live(
+        comment::live_guarded(
             &self.http,
             &self.card,
             &self.plan,
@@ -107,6 +107,7 @@ impl Caption {
             &brief,
             &knowledge,
             deadline,
+            &|| self.sources.tracker().current(&self.store),
         )
         .await
     }
@@ -174,7 +175,7 @@ impl Caption {
 
 /// One line's shared state: `None` while the model is thinking, the answer or
 /// the reason once it is done.
-type Value = Option<Result<String, Miss>>;
+type Value = Option<Result<(String, llm::live::Guard), Miss>>;
 
 /// The shared captions of one worker, keyed by episode.
 ///
@@ -228,7 +229,10 @@ impl Captions {
                     miss.what()
                 ),
             }
-            let _ = tx.send(Some(result));
+            let store = Arc::clone(&caption.store);
+            let tracker = caption.sources.tracker();
+            let guard: llm::live::Guard = Arc::new(move || tracker.current(&store));
+            let _ = tx.send(Some(result.map(|line| (line, guard))));
         });
         Pending { episode, name, rx }
     }
@@ -252,7 +256,21 @@ impl Pending {
 
     /// The answer if the model is done, `None` while it is still thinking.
     pub(super) fn settled(&self) -> Option<Result<String, Miss>> {
-        self.rx.borrow().clone()
+        self.rx.borrow().as_ref().map(|result| match result {
+            Ok((line, current)) if current() => Ok(line.clone()),
+            Ok(_) => Err(Miss::Unusable),
+            Err(miss) => Err(*miss),
+        })
+    }
+
+    pub(super) fn current_guard(&self) -> llm::live::Guard {
+        let receiver = self.rx.clone();
+        Arc::new(move || {
+            receiver
+                .borrow()
+                .as_ref()
+                .is_some_and(|result| result.as_ref().is_ok_and(|(_, current)| current()))
+        })
     }
 
     /// Wait for the model. Bounded by the render task's own deadline, so this

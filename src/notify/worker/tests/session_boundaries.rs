@@ -718,6 +718,7 @@ fn learned_preference(
                 source: origin.clone(),
                 link_generation: 0,
                 permission_generation: "trusted_fixture".into(),
+                retirement_epoch: 0,
             },
             cursor: 1,
             evidence: vec![learning::Evidence {

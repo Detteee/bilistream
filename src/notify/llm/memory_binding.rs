@@ -93,7 +93,7 @@ fn profile_ready(records: &HashMap<String, Document>, publishing: bool) -> io::R
     let credentials =
         credentials::parse_meta(records.get(credentials::CREDENTIALS_RECORD).cloned())?;
     let openid = store::parse_openid(records.get(store::OPENID_RECORD).cloned())?;
-    if meta.schema != bot_profile::SCHEMA
+    if !bot_profile::supported_schema(meta.schema)
         || (meta.text_pending && !publishing)
         || bot_profile::pending_stamp(records.get(bot_profile::PENDING_META_RECORD).cloned())?
             .is_some()

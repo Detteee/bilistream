@@ -2049,21 +2049,6 @@ fn parse_record(mut value: serde_json::Value) -> std::io::Result<MemoryRecord> {
     Ok(record)
 }
 
-pub(crate) fn canonicalize_tx(tx: &mut crate::storage::Transaction<'_>) -> std::io::Result<bool> {
-    let Some(document) = tx.read(MEMORY_RECORD)? else {
-        return Ok(false);
-    };
-    let legacy = document.value.get("schema").is_none();
-    let record = parse_record(document.value)?;
-    if legacy {
-        tx.write(
-            MEMORY_RECORD,
-            serde_json::to_value(record).map_err(std::io::Error::other)?,
-        )?;
-    }
-    Ok(legacy)
-}
-
 /// An explicit empty copy is a deletion, not a missing synchronization payload.
 pub(crate) fn empty_copy() -> serde_json::Value {
     serde_json::json!({"schema":3,"revision":0,"updated_at":0,"episodes":[],"salt":"","members":[],"names_limited":false,"generation":0,"clear_heads":[],"cleanup":[]})

@@ -58,6 +58,7 @@ pub struct Rendered {
     pub minimal: String,
     /// Markdown body, when the style asks for it.
     pub markdown: Option<String>,
+    pub(crate) caption: Option<GuardedCaption>,
     /// JPEG/PNG cover for a single `stream.live` notice. The sink uploads it
     /// and sends `msg_type=7` with the text as caption; missing cover stays text.
     pub cover: Option<Vec<u8>>,
@@ -66,6 +67,33 @@ pub struct Rendered {
     /// Every body carries the 「另有 N 条通知未送达」 count; on delivery the
     /// count is marked reported.
     pub undelivered_included: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct GuardedCaption {
+    pub text: String,
+    pub current: super::llm::live::Guard,
+}
+
+impl std::fmt::Debug for GuardedCaption {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GuardedCaption")
+    }
+}
+
+impl Rendered {
+    pub(crate) fn body(&self, markdown: bool) -> String {
+        let mut body = if markdown {
+            self.markdown.as_deref().unwrap_or(&self.text).to_owned()
+        } else {
+            self.text.clone()
+        };
+        if let Some(caption) = self.caption.as_ref().filter(|caption| (caption.current)()) {
+            body.push_str("\n\n");
+            body.push_str(&caption.text);
+        }
+        body
+    }
 }
 
 /// The admin's latest message seen by this node's gateway session.

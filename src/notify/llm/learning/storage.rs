@@ -9,11 +9,23 @@ use crate::storage::Store;
 #[path = "fields.rs"]
 mod fields;
 pub(crate) use fields::{revert_fields_guarded, RevertField};
+#[path = "catalogue.rs"]
+pub(crate) mod catalogue;
+#[path = "history.rs"]
+pub(crate) mod history;
+#[path = "lifecycle.rs"]
+pub(crate) mod lifecycle;
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;
 #[cfg(test)]
 #[path = "retention_tests.rs"]
 mod retention_tests;
+#[path = "retirement.rs"]
+pub(crate) mod retirement;
 
-const SCHEMA: u8 = 2;
+const SCHEMA: u8 = 3;
+const BRIDGE_SCHEMA: u8 = 2;
 const MAX_DENIALS: usize = MAX_CHANGES;
 const MAX_FENCES: usize = 4096;
 const MAX_BUDGET_EVENTS: usize = 2400;
@@ -45,6 +57,10 @@ enum Record {
     Budget(Vec<Attempt>),
     Deletion(Deletion),
     ClearHead(ClearHead),
+    Lifecycle(LifecycleState),
+    Retired(RetiredEntry),
+    Operation(OperationReceipt),
+    DocumentPublication(Box<super::super::knowledge::lineage::DocumentPublication>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +99,14 @@ impl Record {
             Self::Budget(_) => "budget".into(),
             Self::Deletion(deletion) => deletion.id.clone(),
             Self::ClearHead(head) => format!("lh_{}", hash_json(&head.domain)),
+            Self::Lifecycle(_) => "lifecycle".into(),
+            Self::Retired(retired) => format!("lr_{}", hash_json(&retired.entry_id)),
+            Self::Operation(receipt) => {
+                format!("lo_{}", hash_json(&(receipt.epoch, &receipt.operation_id)))
+            }
+            Self::DocumentPublication(publication) => {
+                format!("lp_{}", hash_json(&publication.document_id))
+            }
         }
     }
 
@@ -97,6 +121,10 @@ impl Record {
             Self::Budget(_) => "budget",
             Self::Deletion(_) => "deletion",
             Self::ClearHead(_) => "clear_head",
+            Self::Lifecycle(_) => "lifecycle",
+            Self::Retired(_) => "retired",
+            Self::Operation(_) => "operation",
+            Self::DocumentPublication(_) => "document_publication",
         }
     }
 
@@ -107,6 +135,9 @@ impl Record {
             Self::Batch(batch) => batch.revision,
             Self::Fence { generation, .. } => *generation,
             Self::ClearHead(head) => head.memory_generation,
+            Self::Lifecycle(state) => state.revision,
+            Self::Retired(retired) => retired.retired_revision,
+            Self::DocumentPublication(publication) => publication.metadata_revision,
             _ => 1,
         }
     }
@@ -122,6 +153,10 @@ impl Record {
             Self::Budget(attempts) => attempts.last().map_or(0, |attempt| attempt.at),
             Self::Deletion(deletion) => deletion.at,
             Self::ClearHead(head) => head.memory_generation,
+            Self::Lifecycle(state) => state.revision,
+            Self::Retired(retired) => retired.retired_at,
+            Self::Operation(receipt) => receipt.at,
+            Self::DocumentPublication(publication) => publication.metadata_revision,
         }
     }
 
@@ -129,6 +164,8 @@ impl Record {
         match self {
             Self::Entry(entry) => &entry.id,
             Self::Change(change) => &change.target_id,
+            Self::Retired(retired) => &retired.entry_id,
+            Self::DocumentPublication(publication) => &publication.document_id,
             _ => "",
         }
     }
@@ -157,8 +194,38 @@ fn json(value: &impl Serialize) -> Result<String, Error> {
 
 fn decode(body: &str) -> Result<Record, Error> {
     let envelope: Envelope = serde_json::from_str(body).map_err(|_| Error::Invalid("record"))?;
-    if envelope.schema != SCHEMA {
+    if !matches!(envelope.schema, BRIDGE_SCHEMA | SCHEMA) {
         return Err(Error::Invalid("schema"));
+    }
+    let modern = matches!(
+        envelope.value,
+        Record::Lifecycle(_)
+            | Record::Retired(_)
+            | Record::Operation(_)
+            | Record::DocumentPublication(_)
+    );
+    let bridge_has_new_fields = if envelope.schema == BRIDGE_SCHEMA
+        && matches!(envelope.value, Record::Change(_) | Record::Batch(_))
+    {
+        let raw: serde_json::Value =
+            serde_json::from_str(body).map_err(|_| Error::Invalid("record"))?;
+        raw.pointer("/value/data/sequence").is_some()
+            || raw
+                .pointer("/value/data/draft/guard/retirement_epoch")
+                .is_some()
+    } else {
+        false
+    };
+    if envelope.schema == BRIDGE_SCHEMA
+        && (modern
+            || bridge_has_new_fields
+            || matches!(&envelope.value, Record::Change(change) if change.sequence != 0)
+            || matches!(&envelope.value, Record::Batch(batch) if batch.draft.guard.retirement_epoch != 0))
+        || envelope.schema == SCHEMA
+            && (matches!(&envelope.value, Record::Change(change) if change.sequence == 0)
+                || matches!(&envelope.value, Record::Batch(batch) if batch.draft.guard.retirement_epoch == 0))
+    {
+        return Err(Error::Invalid("record_schema"));
     }
     Ok(envelope.value)
 }
@@ -187,7 +254,11 @@ fn write(tx: &Transaction<'_>, record: Record) -> Result<(), Error> {
     let at = record.at();
     let revision = record.revision();
     let body = json(&Envelope {
-        schema: SCHEMA,
+        schema: if matches!(&record, Record::Lifecycle(_)) || lifecycle_state_in(tx)?.is_some() {
+            SCHEMA
+        } else {
+            BRIDGE_SCHEMA
+        },
         value: record.clone(),
     })?;
     if body.len() > knowledge::MAX_DOC_BYTES {
@@ -205,6 +276,7 @@ fn write(tx: &Transaction<'_>, record: Record) -> Result<(), Error> {
         source_path: String::new(),
         pack_version: String::new(),
         kind: knowledge::DocKind::Learning,
+        publication: None,
         revision,
         updated_at: at,
     };
@@ -585,6 +657,10 @@ fn check_source_guard(conn: &Connection, guard: &Guard) -> Result<(), Error> {
 
 fn check_guard(conn: &Connection, guard: &Guard) -> Result<(), Error> {
     check_source_guard(conn, guard)?;
+    if lifecycle_state_in(conn)?.map_or(0, |state| state.retirement_epoch) != guard.retirement_epoch
+    {
+        return Err(Error::Revoked);
+    }
     if let Some(comparison) = guard.permission_generation.strip_prefix("comparison1:") {
         let (policy, documents) = comparison.split_once(':').ok_or(Error::Revoked)?;
         if [policy, documents]
@@ -652,6 +728,7 @@ fn check_source_inner(
         };
         if entry.revision != *revision
             || !entry.value.status.usable()
+            || !lifecycle::retired_allows(conn, &entry)?
             || !entry.value.audience.permits(&evidence.audience)
             || entry.value.valid_from.is_some_and(|start| start > at)
             || entry.value.expires_at.is_some_and(|end| end <= at)
@@ -1279,11 +1356,21 @@ fn resolve_value(
     Ok(resolved)
 }
 
-fn save_change(tx: &Transaction<'_>, change: Change) -> Result<(), Error> {
-    write(tx, Record::Entry(change.after.clone()))?;
-    write(tx, Record::Change(Box::new(change)))?;
+fn save_change(tx: &Transaction<'_>, mut change: Change) -> Result<(), Error> {
+    save_change_unpruned(tx, &mut change)?;
     compact(tx, now())?;
     enforce_caps(tx)
+}
+
+fn save_change_unpruned(tx: &Transaction<'_>, change: &mut Change) -> Result<(), Error> {
+    if let Some(mut state) = lifecycle_state_in(tx)? {
+        state.last_change_sequence = lifecycle::advance(state.last_change_sequence)?;
+        state.revision = lifecycle::advance(state.revision)?;
+        change.sequence = state.last_change_sequence;
+        write(tx, Record::Lifecycle(state))?;
+    }
+    write(tx, Record::Entry(change.after.clone()))?;
+    write(tx, Record::Change(Box::new(change.clone())))
 }
 
 fn apply_candidate(
@@ -1322,8 +1409,17 @@ fn apply_candidate(
             revision: before.as_ref().map_or(0, |entry| entry.revision),
         });
     }
-    let revision = before.as_ref().map_or(0, |entry| entry.revision);
-    if revision != candidate.expected_revision {
+    let mut revision = before.as_ref().map_or(0, |entry| entry.revision);
+    let retired = lifecycle::retired_in(tx, &id)?;
+    let reintroducing = retired
+        .as_ref()
+        .is_some_and(|retired| retired.reopened_revision.is_none())
+        && before
+            .as_ref()
+            .is_none_or(|entry| entry.value.status == Status::Retracted)
+        && candidate.expected_revision == 0
+        && candidate.target_id.is_none();
+    if revision != candidate.expected_revision && !reintroducing {
         return Ok(StepResult::Conflict {
             current_revision: revision,
         });
@@ -1333,7 +1429,17 @@ fn apply_candidate(
             reason: "target_deleted".into(),
         });
     }
-    let value = resolve_value(tx, &candidate.value, &batch.draft.evidence)?;
+    let mut value = resolve_value(tx, &candidate.value, &batch.draft.evidence)?;
+    match retirement::candidate_value(tx, &id, &mut value) {
+        Ok(Some(retired_revision)) => revision = revision.max(retired_revision),
+        Ok(None) => {}
+        Err(Error::Revoked) => {
+            return Ok(StepResult::Rejected {
+                reason: "retired_source".into(),
+            })
+        }
+        Err(error) => return Err(error),
+    }
     if let Some(before) = &before {
         if before.value == value {
             return Ok(StepResult::Unchanged { revision });
@@ -1343,7 +1449,7 @@ fn apply_candidate(
                 reason: "target_identity_changed".into(),
             });
         }
-        if matches!(before.value.status, Status::Retracted | Status::Disabled) {
+        if matches!(before.value.status, Status::Retracted | Status::Disabled) && !reintroducing {
             return Ok(StepResult::Rejected {
                 reason: "target_inactive".into(),
             });
@@ -1371,6 +1477,7 @@ fn apply_candidate(
             reverts: None,
             reviewed_at: None,
             revert_fields: Vec::new(),
+            sequence: 0,
         },
     )?;
     Ok(StepResult::Applied {
@@ -1536,7 +1643,114 @@ pub(crate) fn update_guarded(
     operation: (Author, &str),
     valid: &dyn Fn() -> bool,
 ) -> Result<Entry, Error> {
-    let (author, operation_id) = operation;
+    let request = Update {
+        id,
+        expected_revision,
+        value,
+        evidence,
+        author: operation.0,
+    };
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
+        if lifecycle_state_in(tx)?.is_some() {
+            return Err(Error::Invalid("operation_epoch_required"));
+        }
+        let change_id = format!("lc_{}", hash_json(&(id, operation.1)));
+        if let Some(Record::Change(change)) = load(tx, &change_id)? {
+            return if change.target_id == id {
+                Ok(change.after)
+            } else {
+                Err(Error::Invalid("operation_replay"))
+            };
+        }
+        update_in(tx, request, operation.1, change_id)
+    })
+}
+
+#[derive(Serialize)]
+struct Update<'request> {
+    id: &'request str,
+    expected_revision: u64,
+    value: Value,
+    evidence: Vec<Evidence>,
+    author: Author,
+}
+
+pub(crate) fn update_managed_guarded(
+    store: &Store,
+    id: &str,
+    expected_revision: u64,
+    value: Value,
+    evidence: Vec<Evidence>,
+    operation: (Author, &OperationKey),
+    valid: &dyn Fn() -> bool,
+) -> Result<OperationReceipt, Error> {
+    let request = Update {
+        id,
+        expected_revision,
+        value,
+        evidence,
+        author: operation.0,
+    };
+    let key = operation.1;
+    ensure_operation_capacity(store, key, valid)?;
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
+        let sources = request
+            .evidence
+            .iter()
+            .map(|source| {
+                (
+                    &source.id,
+                    &source.source,
+                    &source.audience,
+                    source.public_topic,
+                    &source.excerpt,
+                )
+            })
+            .collect::<Vec<_>>();
+        let payload = serde_json::to_value((
+            request.id,
+            request.expected_revision,
+            &request.value,
+            sources,
+            request.author,
+        ))
+        .map_err(|_| Error::Invalid("operator_update"))?;
+        if let Some(receipt) = operation_begin_in(tx, key, "entry_update", &payload)? {
+            return Ok(receipt);
+        }
+        let change_id = format!("lc_{}", hash_json(&(id, key)));
+        let after = update_in(tx, request, &key.id, change_id)?;
+        if after.value.status.usable() && !entry_eligible_in(store, tx, &after, now())? {
+            return Err(Error::Revoked);
+        }
+        operation_finish_in(
+            tx,
+            key,
+            "entry_update",
+            &payload,
+            OperationResult::Entries {
+                entries: vec![lifecycle::EntryVersion {
+                    id: after.id,
+                    revision: after.revision,
+                }],
+            },
+        )
+    })
+}
+
+fn update_in(
+    tx: &Transaction<'_>,
+    request: Update<'_>,
+    operation_id: &str,
+    change_id: String,
+) -> Result<Entry, Error> {
+    let Update {
+        id,
+        expected_revision,
+        value,
+        evidence,
+        author,
+    } = request;
     validate_value(&value)?;
     if value.kind == Kind::AdminRule && (value.valid_from.is_some() || value.expires_at.is_some()) {
         return Err(Error::Invalid("timed_admin_rule"));
@@ -1545,100 +1759,122 @@ pub(crate) fn update_guarded(
         || !valid_id(id)
         || !id.starts_with("le_")
         || !valid_id(operation_id)
-        || matches!(value.kind, Kind::Episode | Kind::MemberNote)
     {
         return Err(Error::Invalid("operator_update"));
     }
     for evidence in &evidence {
         validate_evidence(evidence)?;
     }
-    knowledge::replication::edit_with_guarded(store, valid, |tx| {
-        if !valid() {
-            return Err(Error::Revoked);
-        }
-        let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
-        if let Some(Record::Change(change)) = load(tx, &change_id)? {
-            return if change.target_id == id {
-                Ok(change.after)
-            } else {
-                Err(Error::Invalid("operation_replay"))
-            };
-        }
-        let before = read_entry(tx, id)?;
-        let admin_sources = evidence
-            .iter()
-            .filter(|evidence| matches!(evidence.source, Source::Administrator { .. }))
-            .map(Evidence::source_id)
-            .collect::<BTreeSet<_>>();
-        if !admin_sources.is_empty()
-            && records(tx, "change", MAX_CHANGES)?.iter().any(|record| {
-                matches!(record, Record::Change(change) if change.target_id != id
+    let before = read_entry(tx, id)?;
+    let admin_sources = evidence
+        .iter()
+        .filter(|evidence| matches!(evidence.source, Source::Administrator { .. }))
+        .map(Evidence::source_id)
+        .collect::<BTreeSet<_>>();
+    if lifecycle_state_in(tx)?.is_none()
+        && !admin_sources.is_empty()
+        && records(tx, "change", MAX_CHANGES)?.iter().any(|record| {
+            matches!(record, Record::Change(change) if change.target_id != id
                 && change.after.value.evidence_ids.iter().any(|id| admin_sources.contains(id)))
-            })
-        {
-            return Err(Error::Invalid("operation_target_changed"));
-        }
-        let current = before.as_ref().map_or(0, |entry| entry.revision);
-        if current != expected_revision {
-            return Err(Error::Conflict(current));
-        }
-        if current == 0 && expected_revision > 0 {
-            return Err(Error::NotFound);
-        }
-        if before
+        })
+    {
+        return Err(Error::Invalid("operation_target_changed"));
+    }
+    let current = before.as_ref().map_or(0, |entry| entry.revision);
+    if current != expected_revision {
+        return Err(Error::Conflict(current));
+    }
+    if current == 0 && expected_revision > 0 {
+        return Err(Error::NotFound);
+    }
+    if before.as_ref().is_some_and(|entry| {
+        entry.value.kind != value.kind
+            || entry.value.audience != value.audience
+            || entry.value.topic != value.topic
+            || entry.value.predicate != value.predicate
+    }) {
+        return Err(Error::Invalid("target_kind_changed"));
+    }
+    if value.kind == Kind::AdminRule
+        && !evidence
+            .iter()
+            .any(|evidence| matches!(evidence.source, Source::Administrator { .. }))
+    {
+        return Err(Error::Invalid("admin_evidence_required"));
+    }
+    let at = now();
+    let retaining_inactive = !value.status.usable()
+        && before
             .as_ref()
-            .is_some_and(|entry| entry.value.kind != value.kind)
-        {
-            return Err(Error::Invalid("target_kind_changed"));
-        }
-        if value.kind == Kind::AdminRule
-            && !evidence
-                .iter()
-                .any(|evidence| matches!(evidence.source, Source::Administrator { .. }))
-        {
-            return Err(Error::Invalid("admin_evidence_required"));
-        }
-        let at = now();
-        let value = resolve_value(tx, &value, &evidence)?;
-        if value
+            .is_some_and(|before| before.value.evidence_ids == value.evidence_ids);
+    let value = if retaining_inactive {
+        value
+    } else {
+        resolve_value(tx, &value, &evidence)?
+    };
+    if !retaining_inactive
+        && value
             .evidence_ids
             .iter()
             .any(|id| denied(tx, id, at).unwrap_or(true))
+    {
+        return Err(Error::Revoked);
+    }
+    let after = Entry {
+        id: id.into(),
+        revision: lifecycle::advance(current)?,
+        change_id: change_id.clone(),
+        batch_id: String::new(),
+        created_at: before.as_ref().map_or(at, |entry| entry.created_at),
+        updated_at: at,
+        value,
+    };
+    if let Some(mut retired) =
+        lifecycle::retired_in(tx, id)?.filter(|_| after.value.status.usable())
+    {
+        if !retired.source_cut_complete || after.revision <= retired.retired_revision {
+            return Err(Error::Revoked);
+        }
+        let support = retirement::support(tx, &after)?;
+        if !support.complete
+            || support
+                .leaves
+                .iter()
+                .any(|leaf| retired.blocked_leaves.contains(leaf))
         {
             return Err(Error::Revoked);
         }
-        let after = Entry {
-            id: id.into(),
-            revision: current + 1,
-            change_id: change_id.clone(),
+        if retired.reopened_revision.is_none() && after.value.status.usable() {
+            if after.value.status != Status::UserConfirmed {
+                return Err(Error::Invalid("retired_requires_review"));
+            }
+            retired.reopened_revision = Some(after.revision);
+            write(tx, Record::Retired(retired))?;
+        }
+    }
+    save_change(
+        tx,
+        Change {
+            id: change_id,
+            target_id: id.into(),
             batch_id: String::new(),
-            created_at: before.as_ref().map_or(at, |entry| entry.created_at),
-            updated_at: at,
-            value,
-        };
-        save_change(
-            tx,
-            Change {
-                id: change_id,
-                target_id: id.into(),
-                batch_id: String::new(),
-                at,
-                author,
-                before,
-                after: after.clone(),
-                reverts: None,
-                reviewed_at: None,
-                revert_fields: Vec::new(),
-            },
-        )?;
-        Ok(after)
-    })
+            at,
+            author,
+            before,
+            after: after.clone(),
+            reverts: None,
+            reviewed_at: None,
+            revert_fields: Vec::new(),
+            sequence: 0,
+        },
+    )?;
+    Ok(after)
 }
 
 fn read_change(conn: &Connection, id: &str) -> Result<Change, Error> {
     match load(conn, id)? {
         Some(Record::Change(change)) => Ok(*change),
-        _ => Err(Error::NotFound),
+        _ => Err(Error::HistoryPruned),
     }
 }
 
@@ -1710,76 +1946,89 @@ pub(crate) fn revert_guarded(
     operation_id: &str,
     valid: &dyn Fn() -> bool,
 ) -> Result<Entry, Error> {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
+        if lifecycle_state_in(tx)?.is_some() {
+            return Err(Error::Invalid("operation_epoch_required"));
+        }
+        revert_in(tx, id, expected_revision, operation_id)
+    })
+}
+
+fn revert_in(
+    tx: &Transaction<'_>,
+    id: &str,
+    expected_revision: u64,
+    operation_id: &str,
+) -> Result<Entry, Error> {
     if !valid_id(operation_id) {
         return Err(Error::Invalid("operation_id"));
     }
-    knowledge::replication::edit_with_guarded(store, valid, |tx| {
-        if !valid() {
-            return Err(Error::Revoked);
-        }
-        let original = read_change(tx, id)?;
-        let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
-        if let Some(Record::Change(change)) = load(tx, &change_id)? {
-            return if change.reverts.as_deref() == Some(id) && change.revert_fields.is_empty() {
-                Ok(change.after)
-            } else {
-                Err(Error::Invalid("operation_replay"))
-            };
-        }
-        let before = read_entry(tx, &original.target_id)?.ok_or(Error::NotFound)?;
-        if before.revision != expected_revision || before != original.after {
-            return Err(Error::Conflict(before.revision));
-        }
-        if before.value.status == Status::Retracted || denied(tx, id, now())? {
-            return Err(Error::Revoked);
-        }
-        let value = match &original.before {
-            Some(previous) => {
-                if !before.value.audience.permits(&previous.value.audience) {
-                    return Err(Error::Invalid("revert_audience_expansion"));
-                }
-                previous.value.clone()
-            }
-            None => {
-                let mut value = before.value.clone();
-                value.status = Status::Retracted;
-                value
-            }
+    let original = read_change(tx, id)?;
+    let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
+    if let Some(Record::Change(change)) = load(tx, &change_id)? {
+        return if change.reverts.as_deref() == Some(id) && change.revert_fields.is_empty() {
+            Ok(change.after)
+        } else {
+            Err(Error::Invalid("operation_replay"))
         };
-        if value
-            .evidence_ids
-            .iter()
-            .any(|id| denied(tx, id, now()).unwrap_or(true))
-        {
-            return Err(Error::Revoked);
+    }
+    let before = read_entry(tx, &original.target_id)?.ok_or(Error::NotFound)?;
+    if before.revision != expected_revision || before != original.after {
+        return Err(Error::Conflict(before.revision));
+    }
+    if before.value.status == Status::Retracted || denied(tx, id, now())? {
+        return Err(Error::Revoked);
+    }
+    let value = match &original.before {
+        Some(previous) => {
+            if !before.value.audience.permits(&previous.value.audience) {
+                return Err(Error::Invalid("revert_audience_expansion"));
+            }
+            previous.value.clone()
         }
-        let at = now();
-        let after = Entry {
-            revision: before.revision + 1,
-            change_id: change_id.clone(),
+        None => {
+            let mut value = before.value.clone();
+            value.status = Status::Retracted;
+            value
+        }
+    };
+    if value
+        .evidence_ids
+        .iter()
+        .any(|id| denied(tx, id, now()).unwrap_or(true))
+    {
+        return Err(Error::Revoked);
+    }
+    let at = now();
+    let after = Entry {
+        revision: lifecycle::advance(before.revision)?,
+        change_id: change_id.clone(),
+        batch_id: String::new(),
+        updated_at: at,
+        value,
+        ..before.clone()
+    };
+    if after.value.status.usable() && !lifecycle::retired_allows(tx, &after)? {
+        return Err(Error::Revoked);
+    }
+    deny(tx, id, at)?;
+    save_change(
+        tx,
+        Change {
+            id: change_id,
+            target_id: original.target_id,
             batch_id: String::new(),
-            updated_at: at,
-            value,
-            ..before.clone()
-        };
-        deny(tx, id, at)?;
-        save_change(
-            tx,
-            Change {
-                id: change_id,
-                target_id: original.target_id,
-                batch_id: String::new(),
-                at,
-                author: Author::Operator,
-                before: Some(before),
-                after: after.clone(),
-                reverts: Some(id.into()),
-                reviewed_at: None,
-                revert_fields: Vec::new(),
-            },
-        )?;
-        Ok(after)
-    })
+            at,
+            author: Author::Operator,
+            before: Some(before),
+            after: after.clone(),
+            reverts: Some(id.into()),
+            reviewed_at: None,
+            revert_fields: Vec::new(),
+            sequence: 0,
+        },
+    )?;
+    Ok(after)
 }
 
 pub(crate) fn mark_reviewed_guarded(
@@ -1787,9 +2036,12 @@ pub(crate) fn mark_reviewed_guarded(
     id: &str,
     valid: &dyn Fn() -> bool,
 ) -> Result<Change, Error> {
-    knowledge::replication::edit_with_guarded(store, valid, |tx| {
+    knowledge::replication::edit_audit_with_guarded(store, valid, |tx| {
         if !valid() {
             return Err(Error::Revoked);
+        }
+        if lifecycle_state_in(tx)?.is_some() {
+            return Err(Error::Invalid("operation_epoch_required"));
         }
         let mut change = read_change(tx, id)?;
         if change.reviewed_at.is_none() {
@@ -2145,6 +2397,9 @@ fn entry_sources_current(
     at: u64,
     heads: &mut ReadHeads<'_>,
 ) -> bool {
+    if !lifecycle::retired_allows(conn, entry).unwrap_or(false) {
+        return false;
+    }
     if entry
         .value
         .audience
@@ -2425,10 +2680,9 @@ fn retract_sources(
             after.value.evidence_ids = remaining;
             after.value.status = Status::Candidate;
         }
-        write(tx, Record::Entry(after.clone()))?;
-        write(
+        save_change(
             tx,
-            Record::Change(Box::new(Change {
+            Change {
                 id: after.change_id.clone(),
                 target_id: before.id.clone(),
                 batch_id: String::new(),
@@ -2439,7 +2693,8 @@ fn retract_sources(
                 reverts: None,
                 reviewed_at: None,
                 revert_fields: Vec::new(),
-            })),
+                sequence: 0,
+            },
         )?;
         changed += 1;
     }
@@ -2746,6 +3001,10 @@ fn compact(tx: &Transaction<'_>, at: u64) -> Result<(), Error> {
 }
 
 fn enforce_caps(conn: &Connection) -> Result<(), Error> {
+    let blocks: u64 = conn.query_row("SELECT COALESCE(SUM(json_array_length(body,'$.value.data.blocks')),0) FROM learning_records WHERE kind='document_publication'", [], |row| row.get(0))?;
+    if blocks > 8192 {
+        return Err(Error::Capacity("publication_blocks"));
+    }
     let rules: u64 = conn.query_row("SELECT COUNT(*) FROM learning_records WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')='admin_rule'", [], |row|row.get(0))?;
     if rules > 256 {
         return Err(Error::Capacity("behavior_rules"));
@@ -2760,6 +3019,10 @@ fn enforce_caps(conn: &Connection) -> Result<(), Error> {
         ("clear_head", MAX_FENCES, 128 * 1024),
         ("budget", 1, knowledge::MAX_DOC_BYTES),
         ("batch", MAX_STORED_BATCHES, MAX_STORED_BATCH_BYTES),
+        ("lifecycle", 1, 4096),
+        ("retired", 4096, 16 * 1024 * 1024),
+        ("operation", 128, 1024 * 1024),
+        ("document_publication", 1024, 8 * 1024 * 1024),
     ] {
         let (count, bytes): (u64, u64) = conn.query_row(
             "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM learning_records WHERE kind=?1",
@@ -2900,12 +3163,18 @@ fn validate_record(record: &Record) -> Result<(), Error> {
         }
         Record::Deletion(deletion) => validate_deletion(deletion)?,
         Record::ClearHead(head) => validate_clear_head(head)?,
+        Record::Lifecycle(state) => lifecycle::validate_state(state)?,
+        Record::Retired(retired) => lifecycle::validate_retired(retired)?,
+        Record::Operation(receipt) => lifecycle::validate_receipt(receipt)?,
+        Record::DocumentPublication(publication) => publication.validate().map_err(Error::from)?,
     }
     Ok(())
 }
 
 pub(crate) fn validate_replica(conn: &Connection) -> Result<(), Error> {
     enforce_caps(conn)?;
+    lifecycle::validate_inventory(conn)?;
+    knowledge::lineage::validate_corpus(conn)?;
     let mut statement = conn.prepare("SELECT body FROM learning_records")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut batches = Vec::new();
@@ -2940,7 +3209,11 @@ pub(crate) fn validate_replica(conn: &Connection) -> Result<(), Error> {
         };
         for entry in entries {
             for id in &entry.value.evidence_ids {
-                if !matches!(load(conn, id)?, Some(Record::Evidence(_))) {
+                if !matches!(load(conn, id)?, Some(Record::Evidence(_)))
+                    && !lifecycle::retired_in(conn, &entry.id)?.is_some_and(|retired| {
+                        !retired.source_cut_complete && entry.revision <= retired.retired_revision
+                    })
+                {
                     return Err(Error::Invalid("evidence_dependency"));
                 }
             }

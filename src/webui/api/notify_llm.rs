@@ -655,6 +655,7 @@ pub(super) fn long_memory_view(
         };
         if entry.value.kind == Kind::Episode {
             episodes.push(json!({"local_id":local_id,"id":entry.id,"group":names.get(&local_id).cloned().unwrap_or_default(),
+                "entry_id":entry.id,"entry_revision":entry.revision,"topic":entry.value.topic,"audience":entry.value.audience,
                 "text":entry.value.text,"at":entry.updated_at,"importance":3,"expires_at":entry.value.expires_at.unwrap_or(0),
                 "status":entry.value.status,"memory_revision":snapshot.revision,"memory_generation":snapshot.generation,"knowledge_receipt":snapshot.knowledge_receipt}));
         } else if let Audience::Member { key, origin, .. } = &entry.value.audience {
@@ -3923,6 +3924,9 @@ mod tests {
         assert_eq!(rows[0]["group"], "某某群");
         assert_eq!(rows[1]["group"], "", "名册里没有的群留空，但行还在");
         assert_eq!(rows[1]["local_id"], 11);
+        assert!(rows
+            .iter()
+            .all(|row| row.get("entry_id").is_none() && row.get("entry_revision").is_none()));
     }
 
     #[test]
@@ -4167,6 +4171,7 @@ mod tests {
                     memory_generation: 0,
                     link_generation: 0,
                     permission_generation: "test_permissions".into(),
+                    retirement_epoch: 0,
                 },
                 cursor: 1,
                 evidence: vec![evidence, member_evidence],
@@ -4208,6 +4213,11 @@ mod tests {
             "同名"
         );
         let row = &episodes[0];
+        let projected_entry = learning::entry(&temporary.1, &values[0].identity()).unwrap();
+        assert_eq!(row["entry_id"], projected_entry.id);
+        assert_eq!(row["entry_revision"], projected_entry.revision);
+        assert_eq!(row["topic"], projected_entry.value.topic);
+        assert_eq!(row["audience"], json!(projected_entry.value.audience));
         let path=format!("/?local_id=1&id={}&expected_revision={}&expected_generation={}&expected_knowledge_receipt={}",row["id"].as_str().unwrap(),row["memory_revision"],row["memory_generation"],row["knowledge_receipt"].as_str().unwrap());
         let auth = AuthState::open(Arc::clone(&temporary.1), None).unwrap();
         let app = Router::new()

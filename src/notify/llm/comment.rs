@@ -100,6 +100,7 @@ pub(crate) struct Brief<'a> {
 ///
 /// The caller's absolute deadline covers enrichment, images and all relay
 /// calls. It is never restarted for the next model/tool hop.
+#[cfg(test)]
 pub(crate) async fn live(
     http: &reqwest::Client,
     card: &str,
@@ -108,6 +109,30 @@ pub(crate) async fn live(
     brief: &Brief<'_>,
     knowledge: &super::knowledge::Selection,
     deadline: tokio::time::Instant,
+) -> Result<String, Miss> {
+    live_guarded(
+        http,
+        card,
+        plan,
+        search,
+        brief,
+        knowledge,
+        deadline,
+        &|| true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn live_guarded(
+    http: &reqwest::Client,
+    card: &str,
+    plan: &ReplyPlan,
+    search: Option<&Search>,
+    brief: &Brief<'_>,
+    knowledge: &super::knowledge::Selection,
+    deadline: tokio::time::Instant,
+    current: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, Miss> {
     let context = crate::ai_usage::UsageContext::new(
         crate::ai_usage::Purpose::Caption,
@@ -118,11 +143,21 @@ pub(crate) async fn live(
         context,
         Vec::new(),
         knowledge.omissions.clone(),
-        live_inner(http, card, plan, search, brief, &knowledge.lines, deadline),
+        live_inner(
+            http,
+            card,
+            plan,
+            search,
+            brief,
+            &knowledge.lines,
+            deadline,
+            current,
+        ),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn live_inner(
     http: &reqwest::Client,
     card: &str,
@@ -131,7 +166,11 @@ async fn live_inner(
     brief: &Brief<'_>,
     knowledge: &[String],
     deadline: tokio::time::Instant,
+    current: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, Miss> {
+    if !current() {
+        return Err(Miss::Unusable);
+    }
     if plan.reply.is_empty() || brief.name.trim().is_empty() {
         return Err(Miss::NoRoute);
     }
@@ -156,11 +195,14 @@ async fn live_inner(
         search.map(|s| super::tools::TurnTools::web_only(std::sync::Arc::new(s.clone())));
     let reply = tokio::time::timeout_at(
         deadline,
-        complete::chat(http, &plan.reply, &messages, turn_tools.as_ref()),
+        complete::chat_guarded(http, &plan.reply, &messages, turn_tools.as_ref(), current),
     )
     .await
     .map_err(|_| Miss::Late)?
     .map_err(Miss::Relay)?;
+    if !current() {
+        return Err(Miss::Unusable);
+    }
     clean(&reply)
 }
 

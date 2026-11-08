@@ -239,6 +239,7 @@ fn no_secret_material_in_the_readiness_json() {
     ];
     nodes[1].reason = format!("{OPENID} {SECRET} {APPID}");
     nodes[1].bot_profile = Some(crate::notify::bot_profile::Status {
+        schema: None,
         revision: 7,
         writer: "tk".into(),
         send_revision: 6,

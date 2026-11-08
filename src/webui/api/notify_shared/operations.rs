@@ -6,9 +6,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Binding, Mutation};
+use crate::notify::llm::{knowledge::publication, learning, packs};
 use crate::webui::api::notify::llm_api as llm;
 use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
-use crate::webui::api::{notify, notify_knowledge, notify_learning};
+use crate::webui::api::{
+    notify, notify_knowledge, notify_learning, notify_learning_manage, notify_publication,
+};
 
 #[derive(Serialize)]
 pub(crate) struct Request {
@@ -67,6 +70,16 @@ pub(crate) enum Operation {
     LearningList(Empty),
     LearningDetail(Identifier),
     LearningExport(Empty),
+    LearningCatalogue(learning::CatalogueQuery),
+    LearningEntry(notify_learning_manage::EntryRead),
+    LearningHistory(learning::HistoryQuery),
+    #[serde(rename = "learning_operation")]
+    LearningReceipt(learning::OperationKey),
+    LearningHistoryPreview(Empty),
+    LearningDeletePreview(notify_learning_manage::Targets),
+    LearningLifecycle(Empty),
+    PublicationPrepare(publication::PrepareRequest),
+    PublicationPreview(publication::PreviewRequest),
     Administrators(Empty),
     Characters(Empty),
     PersonaPresets(Empty),
@@ -93,6 +106,15 @@ pub(crate) enum Operation {
     LearningReview(Identifier),
     LearningRevert(Revert),
     LearningEdit(EntryEdit),
+    LearningHistoryClear(learning::ClearRequest),
+    LearningEntryDelete(notify_learning_manage::EntryDelete),
+    LearningEntryEdit(notify_learning_manage::EntryEdit),
+    LearningEntryMerge(notify_learning_manage::EntryMerge),
+    LearningChangeRevert(notify_learning_manage::ChangeRevert),
+    LearningChangeReview(learning::ReviewRequest),
+    LearningActivate(Empty),
+    PublicationCommit(publication::CommitRequest),
+    PublicationExport(packs::export::Request),
     AdministratorSave(notify_learning::AdministratorBody),
     AdministratorDelete(notify_learning::RemoveAdministratorBody),
     CharacterSave(Box<notify_learning::CharacterBody>),
@@ -110,6 +132,15 @@ impl Operation {
                 | Self::LearningList(_)
                 | Self::LearningDetail(_)
                 | Self::LearningExport(_)
+                | Self::LearningCatalogue(_)
+                | Self::LearningEntry(_)
+                | Self::LearningHistory(_)
+                | Self::LearningReceipt(_)
+                | Self::LearningHistoryPreview(_)
+                | Self::LearningDeletePreview(_)
+                | Self::LearningLifecycle(_)
+                | Self::PublicationPrepare(_)
+                | Self::PublicationPreview(_)
                 | Self::Administrators(_)
                 | Self::Characters(_)
                 | Self::PersonaPresets(_)
@@ -218,6 +249,15 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::Packs(_), Permit::Read(permit)) => llm::list_llm_packs(permit, read_auth).await,
         (Operation::LearningList(_), Permit::Read(permit)) => notify_learning::list(permit, read_auth).await,
         (Operation::LearningDetail(body), Permit::Read(permit)) => notify_learning::detail(permit, read_auth, Path(body.id)).await,
+        (Operation::LearningCatalogue(body), Permit::Read(permit)) => notify_learning_manage::catalogue(permit, auth, body).await,
+        (Operation::LearningEntry(body), Permit::Read(permit)) => notify_learning_manage::entry(permit, auth, body).await,
+        (Operation::LearningHistory(body), Permit::Read(permit)) => notify_learning_manage::history(permit, auth, body).await,
+        (Operation::LearningReceipt(body), Permit::Read(permit)) => notify_learning_manage::operation(permit, auth, body).await,
+        (Operation::LearningHistoryPreview(_), Permit::Read(permit)) => notify_learning_manage::clear_preview(permit, auth).await,
+        (Operation::LearningDeletePreview(body), Permit::Read(permit)) => notify_learning_manage::delete_preview(permit, auth, body).await,
+        (Operation::LearningLifecycle(_), Permit::Read(permit)) => notify_learning_manage::lifecycle(permit, auth).await,
+        (Operation::PublicationPrepare(body), Permit::Read(permit)) => notify_publication::prepare(permit, read_auth, Json(body)).await,
+        (Operation::PublicationPreview(body), Permit::Read(permit)) => notify_publication::preview(permit, read_auth, Json(body)).await,
         (Operation::LearningExport(_), Permit::Read(permit)) => permit.reply(move || {
             match crate::notify::llm::learning::export_public(&store) {
                 Ok(text) => notify::reply(StatusCode::OK, Some(json!({"text":text})), ""),
@@ -277,6 +317,15 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::LearningReview(body), Permit::Write(permit)) => notify_learning::review_authorized(permit, auth, body.id).await,
         (Operation::LearningRevert(body), Permit::Write(permit)) => notify_learning::revert_authorized(permit, auth, body.id, body.body).await,
         (Operation::LearningEdit(body), Permit::Write(permit)) => notify_learning::edit_authorized(permit, auth, body.id, body.body).await,
+        (Operation::LearningHistoryClear(body), Permit::Write(permit)) => notify_learning_manage::clear(permit, auth, body).await,
+        (Operation::LearningEntryDelete(body), Permit::Write(permit)) => notify_learning_manage::delete(permit, auth, body).await,
+        (Operation::LearningEntryEdit(body), Permit::Write(permit)) => notify_learning_manage::edit(permit, auth, body).await,
+        (Operation::LearningEntryMerge(body), Permit::Write(permit)) => notify_learning_manage::merge(permit, auth, body).await,
+        (Operation::LearningChangeRevert(body), Permit::Write(permit)) => notify_learning_manage::revert(permit, auth, body).await,
+        (Operation::LearningChangeReview(body), Permit::Write(permit)) => notify_learning_manage::review(permit, auth, body).await,
+        (Operation::LearningActivate(_), Permit::Write(permit)) => notify_learning_manage::activate(permit, auth).await,
+        (Operation::PublicationCommit(body), Permit::Write(permit)) => notify_publication::commit_authorized(permit, auth, body).await,
+        (Operation::PublicationExport(body), Permit::Write(permit)) => notify_publication::export_shared_authorized(permit, auth, body).await,
         (Operation::AdministratorSave(body), Permit::Write(permit)) => notify_learning::administrators_authorized(permit, auth, body).await,
         (Operation::AdministratorDelete(body), Permit::Write(permit)) => notify_learning::remove_administrator_authorized(permit, auth, body).await,
         (Operation::CharacterSave(body), Permit::Write(permit)) => notify_learning::save_character_authorized(permit, auth, *body).await,

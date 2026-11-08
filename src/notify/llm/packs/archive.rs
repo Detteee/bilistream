@@ -516,6 +516,7 @@ pub(super) fn install(
         }
     }
     sync_dir(&stage)?;
+    super::export::validate_directory(&stage, &manifest)?;
     let target = root.join(&id);
     let mut journal = File::create(workspace.path.join("target")).map_err(io)?;
     journal.write_all(id.as_bytes()).map_err(io)?;

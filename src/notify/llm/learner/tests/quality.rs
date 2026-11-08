@@ -522,6 +522,7 @@ async fn stored_knowledge_wrapper_does_not_turn_title_metadata_into_chat_evidenc
         source: prepared.origin.clone(),
         link_generation: binding.link_generation,
         permission_generation: "deployed-title-context".into(),
+        retirement_epoch: learning::retirement_epoch(&temp.1).unwrap(),
     };
     let draft = learning::BatchDraft {
         id: "lb_deployed_title_context".into(),
@@ -750,7 +751,18 @@ async fn deployed_same_window_survives_reopen_and_completed_history_beyond_twent
         .await
         .unwrap();
         let prepared = extract::prepare(&request, &held).await.unwrap();
-        held.guard.permission_generation = learning::hash_json(&"deployed_learning_permissions");
+        let permissions = learning::hash_json(&(
+            &config.learning,
+            options.episodes,
+            options.members,
+            binding.source_binding,
+            &held.guard.source,
+            request.knowledge.fingerprint(),
+        ));
+        held.guard.permission_generation = format!(
+            "comparison1:{permissions}:{}",
+            knowledge::replication::documents_stamp(&temp.1).unwrap()
+        );
         let id = batch_id(&request, &held.guard);
         let raw = match state {
             "pending_review" => response("testgame 一起讨论版本", None, "testgame 一起讨论版本"),

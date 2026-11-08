@@ -42,6 +42,13 @@ pub struct QqSink {
     pub tokens: Arc<TokenCache>,
     pub target: QqTarget,
     pub(crate) permit: Option<super::authority::Permit>,
+    pub(crate) current: Option<super::llm::live::Guard>,
+}
+
+struct BodyStyle<'a> {
+    minimal: bool,
+    markdown: bool,
+    cta: Option<&'a str>,
 }
 
 enum Attempt {
@@ -75,6 +82,7 @@ impl QqSink {
         self.permit
             .as_ref()
             .is_none_or(super::authority::Permit::is_current)
+            && self.current.as_ref().is_none_or(|current| current())
     }
     pub async fn token(&self) -> Result<token::AccessToken, TokenError> {
         self.tokens
@@ -105,30 +113,24 @@ impl QqSink {
                 Ok(token) => token,
                 Err(error) => return Attempt::Done(token_outcome(error), false),
             };
-            let caption = crate::notify::format::with_cta(&message.text, cta, false);
-            let content = if minimal {
-                message.minimal.clone()
-            } else if markdown {
-                let body = message.markdown.as_deref().unwrap_or(&message.text);
-                crate::notify::format::with_cta(body, cta, true)
-            } else {
-                caption.clone()
+            let style = BodyStyle {
+                minimal,
+                markdown: markdown && !minimal,
+                cta,
             };
             let result = if !minimal {
                 match self
-                    .send_cover(&token, message, &caption, mode, msg_id, msg_seq, ctx)
+                    .send_cover(&token, message, cta, mode, msg_id, msg_seq, ctx)
                     .await
                 {
                     Some(result) if result.ok => result,
                     _ => {
-                        self.send_text(
-                            &token, message, &content, markdown, mode, msg_id, msg_seq, ctx,
-                        )
-                        .await
+                        self.send_text(&token, message, &style, mode, msg_id, msg_seq, ctx)
+                            .await
                     }
                 }
             } else {
-                self.send_text(&token, message, &content, false, mode, msg_id, msg_seq, ctx)
+                self.send_text(&token, message, &style, mode, msg_id, msg_seq, ctx)
                     .await
             };
             tracing::debug!(
@@ -231,7 +233,7 @@ impl QqSink {
         &self,
         token: &token::AccessToken,
         message: &Rendered,
-        caption: &str,
+        cta: Option<&str>,
         mode: QqMode,
         msg_id: Option<&str>,
         msg_seq: u32,
@@ -253,13 +255,14 @@ impl QqSink {
         if !self.is_current() {
             return Some(ApiResult::not_sent());
         }
+        let caption = crate::notify::format::with_cta(&message.body(false), cta, false);
         Some(
             api::send_c2c_image(
                 &self.http,
                 &self.target.api_base,
                 token,
                 &file_info,
-                &self.envelope(caption, false, mode, msg_id, msg_seq),
+                &self.envelope(&caption, false, mode, msg_id, msg_seq),
                 &message.attempt,
                 ctx.now,
             )
@@ -272,8 +275,7 @@ impl QqSink {
         &self,
         token: &token::AccessToken,
         message: &Rendered,
-        content: &str,
-        markdown: bool,
+        style: &BodyStyle<'_>,
         mode: QqMode,
         msg_id: Option<&str>,
         msg_seq: u32,
@@ -282,11 +284,20 @@ impl QqSink {
         if !self.is_current() {
             return ApiResult::not_sent();
         }
+        let content = if style.minimal {
+            message.minimal.clone()
+        } else {
+            crate::notify::format::with_cta(
+                &message.body(style.markdown),
+                style.cta,
+                style.markdown,
+            )
+        };
         api::send_c2c(
             &self.http,
             &self.target.api_base,
             token,
-            &self.envelope(content, markdown, mode, msg_id, msg_seq),
+            &self.envelope(&content, style.markdown, mode, msg_id, msg_seq),
             &message.attempt,
             ctx.now,
         )

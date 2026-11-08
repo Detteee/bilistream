@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use super::{complete, knowledge, learning, memory, memory_binding, search, Message, Route};
+use super::{complete, identities, knowledge, learning, memory, memory_binding, search, Message, Route};
 use crate::notify::config::LlmConfig;
 use crate::storage::Store;
 
@@ -55,11 +55,15 @@ struct Session {
     deadline: tokio::time::Instant,
     usage: crate::ai_usage::UsageContext,
     runtime_current: Option<Current>,
+    identities: Arc<identities::Snapshot>,
 }
 
 impl Session {
     fn current(&self) -> bool {
         (self.current)()
+            && self.identities.is_current(&self.store)
+            && learning::retirement_epoch(&self.store)
+                .is_ok_and(|epoch| epoch == self.guard.retirement_epoch)
             && memory::learning::generation(&self.store, &self.guard.domain)
                 .is_ok_and(|generation| generation == self.guard.memory_generation)
             && self
@@ -74,6 +78,9 @@ impl Session {
 
     fn writing_current(&self) -> bool {
         (self.publication_current)()
+            && self.identities.is_current(&self.store)
+            && learning::retirement_epoch(&self.store)
+                .is_ok_and(|epoch| epoch == self.guard.retirement_epoch)
             && memory::learning::generation(&self.store, &self.guard.domain)
                 .is_ok_and(|generation| generation == self.guard.memory_generation)
             && memory_binding::snapshot_for_publication(
@@ -243,7 +250,8 @@ async fn session(
     let episodes = request.options.episodes;
     let members = request.options.members;
     let knowledge = request.knowledge.fingerprint();
-    let guard = tokio::task::spawn_blocking(move || {
+    let (guard, identities) = tokio::task::spawn_blocking(move || {
+        let identities = Arc::new(identities::Snapshot::read(&store)?);
         let documents = knowledge::replication::documents_stamp(&store).map_err(|_| "store")?;
         let origin = memory_binding::origin_for_scope(&store, binding.source_scope)
             .map_err(|_| "binding")?;
@@ -254,8 +262,9 @@ async fn session(
             binding.source_binding,
             &origin,
             knowledge,
+            &identities.digest,
         ));
-        Ok::<_, &'static str>(learning::Guard {
+        let guard = learning::Guard {
             deletion_generation: learning::generation(&store, &binding.domain)
                 .map_err(|_| "store")?,
             memory_generation: memory::learning::generation(&store, &binding.domain)
@@ -264,7 +273,9 @@ async fn session(
             permission_generation: format!("comparison1:{permissions}:{documents}"),
             domain: binding.domain,
             link_generation: binding.link_generation,
-        })
+            retirement_epoch: learning::retirement_epoch(&store).map_err(|_| "store")?,
+        };
+        Ok::<_, &'static str>((guard, identities))
     })
     .await
     .map_err(|_| "store")??;
@@ -298,6 +309,7 @@ async fn session(
             usage
         },
         runtime_current: None,
+        identities,
     })
 }
 
@@ -508,24 +520,24 @@ async fn execute(
             }));
         }
     }
-    if let Some(streams) = super::streams::Streams::from_store(&request.store) {
-        let query = request
-            .window
-            .log
-            .iter()
-            .rev()
-            .filter(|line| line.learnable())
-            .take(8)
-            .map(|line| line.text.chars().take(128).collect::<String>())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let Some((evidence, current)) = streams.learning_context(&query) {
-            request.related.extend(evidence);
-            let runtime = session.runtime_current.take();
-            session.runtime_current = Some(Arc::new(move || {
-                current() && runtime.as_ref().is_none_or(|held| held())
-            }));
-        }
+    let query = request
+        .window
+        .log
+        .iter()
+        .rev()
+        .filter(|line| line.learnable())
+        .take(8)
+        .map(|line| line.text.chars().take(128).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some((evidence, current)) =
+        super::streams::Streams::learning_context(&session.identities.channels, &query)
+    {
+        request.related.extend(evidence);
+        let runtime = session.runtime_current.take();
+        session.runtime_current = Some(Arc::new(move || {
+            current() && runtime.as_ref().is_none_or(|held| held())
+        }));
     }
     let prepared = extract::prepare(&request, &session).await?;
     if prepared.evidence.is_empty() {

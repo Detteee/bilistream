@@ -245,7 +245,7 @@ pub async fn apply_monitored_config(payload: MonitoredConfig) -> Result<(), Stri
     let channels = payload.channels_json.clone();
     let areas = payload.areas_json.clone();
     apply_monitored_config_to_config(&mut cfg, payload);
-    crate::config::save_config_with_transaction(&mut cfg, move |tx| {
+    crate::config::save_config_with_channels(&mut cfg, channels.is_some(), move |tx| {
         for (name, value) in [("channels.json", channels), ("areas.json", areas)] {
             if let Some(value) = value {
                 crate::storage::validate_document(name, &value)?;
@@ -426,7 +426,10 @@ async fn require_storage_sync_capability(
         .map_err(|_| "弹幕助手设置暂不可用".to_string())?;
     if (bot.login.is_some() || policy.enabled || policy.live_view)
         && body.get("danmaku_bot_version").and_then(|v| v.as_u64())
-            != Some(u64::from(crate::danmaku_bot::PROTOCOL_VERSION))
+            != Some(u64::from(
+                crate::danmaku_bot::protocol_version(&store)
+                    .map_err(|_| "弹幕助手格式暂不可用".to_string())?,
+            ))
     {
         return Err(format!("{} 需要升级后才能接管弹幕机器人账号", peer.node_id));
     }
@@ -1243,7 +1246,8 @@ async fn apply_cluster_node_mode_inner(
     apply_node_mode_config_state(&mut cfg, channel_targets.as_ref(), monitor_toggles.as_ref());
 
     if config_changed {
-        crate::config::save_config_with_transaction(&mut cfg, move |tx| {
+        let channels_changed = documents.iter().any(|(name, _)| *name == "channels.json");
+        crate::config::save_config_with_channels(&mut cfg, channels_changed, move |tx| {
             for (name, value) in documents {
                 crate::storage::validate_document(name, &value)?;
                 tx.write(name, value)?;

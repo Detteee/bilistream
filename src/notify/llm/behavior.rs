@@ -755,6 +755,10 @@ pub(crate) async fn correct_receipt(input: CorrectionInput) -> Option<Receipt> {
     }
     let receipt_store = Arc::clone(&input.store);
     let receipt_scope = input.scope;
+    let operation_epoch = match learning::lifecycle_state(&input.store) {
+        Ok(state) => state.map(|state| state.operation_epoch),
+        Err(_) => return None,
+    };
     let result = tokio::task::spawn_blocking(move || {
         let valid = || {
             (input.publication_current)()
@@ -846,15 +850,33 @@ pub(crate) async fn correct_receipt(input: CorrectionInput) -> Option<Receipt> {
             occurred_at: None,
             excerpt: crate::notify::format::clip(&input.text, 400),
         };
-        learning::update_guarded(
-            &input.store,
-            &id,
-            before.as_ref().map_or(0, |entry| entry.revision),
-            value,
-            vec![evidence],
-            (Author::Administrator, &operation),
-            &valid,
-        )?;
+        if let Some(epoch) = operation_epoch {
+            learning::update_managed_guarded(
+                &input.store,
+                &id,
+                before.as_ref().map_or(0, |entry| entry.revision),
+                value,
+                vec![evidence],
+                (
+                    Author::Administrator,
+                    &learning::OperationKey {
+                        epoch,
+                        id: operation,
+                    },
+                ),
+                &valid,
+            )?;
+        } else {
+            learning::update_guarded(
+                &input.store,
+                &id,
+                before.as_ref().map_or(0, |entry| entry.revision),
+                value,
+                vec![evidence],
+                (Author::Administrator, &operation),
+                &valid,
+            )?;
+        }
         Ok(())
     })
     .await;

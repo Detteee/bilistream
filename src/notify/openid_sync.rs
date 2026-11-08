@@ -567,21 +567,25 @@ pub fn peer_supports_credentials(node: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn peer_supports_bot_profile(node: &str) -> bool {
+pub fn peer_supports_bot_profile(node: &str, required_schema: u8) -> bool {
     crate::cluster::cluster_state_read()
         .nodes
         .get(node)
         .and_then(|status| status.notify_bot_profile_sync_version)
-        .is_some_and(|version| version >= super::bot_profile::SCHEMA)
+        .is_some_and(|version| version >= required_schema)
 }
 
 /// The authenticated pull header covers a just-upgraded peer whose new
 /// heartbeat has not arrived. Version 1 is the retired preset policy.
-pub fn pull_sends_bot_profile(advertised: bool, request_version: Option<&str>) -> bool {
+pub fn pull_sends_bot_profile(
+    advertised: bool,
+    request_version: Option<&str>,
+    required_schema: u8,
+) -> bool {
     advertised
         || request_version
             .and_then(|version| version.parse::<u8>().ok())
-            .is_some_and(|version| version >= super::bot_profile::SCHEMA)
+            .is_some_and(|version| version >= required_schema)
 }
 
 pub fn peer_supports_group_watch(node: &str) -> bool {
@@ -996,7 +1000,8 @@ impl PeerLink for SignedLink {
         peer_supports_group_watch(node)
     }
     fn bot_profile_sync(&self, node: &str) -> bool {
-        peer_supports_bot_profile(node)
+        super::bot_profile::published_schema(&self.store)
+            .is_ok_and(|schema| peer_supports_bot_profile(node, schema))
     }
 
     async fn forward(

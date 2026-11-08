@@ -15,8 +15,7 @@ pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = MAX_DOC_BYTES * 6 + 8192;
 const MAX_PAGE: usize = 128;
 const MAX_META_BYTES: usize = 8192;
-const MAX_CURATED_DOCUMENTS: u64 = 16_384;
-const MAX_DOCUMENTS: u64 = 40_960;
+const MAX_DOCUMENTS: u64 = 16_384;
 const MAX_CORPUS_BYTES: u64 = 1024 * 1024 * 1024;
 const RECEIPT: &str = "replication_receipt_v1";
 static PUBLICATION: Mutex<()> = Mutex::new(());
@@ -212,6 +211,13 @@ fn query_digest(conn: &Connection, query: &str) -> io::Result<String> {
 }
 
 pub(super) fn refresh_receipt(tx: &Transaction<'_>) -> Result<String, Error> {
+    let (count, bytes): (u64, u64) = tx.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM (SELECT bytes FROM docs UNION ALL SELECT bytes FROM learning_records)", [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(Error::Db)?;
+    if count > MAX_DOCUMENTS || bytes > MAX_CORPUS_BYTES {
+        return Err(Error::Sync(invalid("knowledge_corpus_too_large")));
+    }
     let receipt = inventory_digest(tx, false).map_err(Error::Sync)?;
     tx.execute(
         "INSERT INTO knowledge_meta(name,value) VALUES (?1,?2)
@@ -257,7 +263,7 @@ pub(crate) fn edit_with<T, Failure: From<Error>>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    edit_internal(store, false, &|| true, change)
+    edit_internal(store, EditKind::Content, &|| true, change)
 }
 
 pub(crate) fn edit_with_guarded<T, Failure: From<Error>>(
@@ -265,19 +271,34 @@ pub(crate) fn edit_with_guarded<T, Failure: From<Error>>(
     current: &dyn Fn() -> bool,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    edit_internal(store, false, current, change)
+    edit_internal(store, EditKind::Content, current, change)
 }
 
 pub(crate) fn edit_accounting_with<T, Failure: From<Error>>(
     store: &Store,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    edit_internal(store, true, &|| true, change)
+    edit_internal(store, EditKind::Accounting, &|| true, change)
+}
+
+pub(crate) fn edit_audit_with_guarded<T, Failure: From<Error>>(
+    store: &Store,
+    current: &dyn Fn() -> bool,
+    change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    edit_internal(store, EditKind::Audit, current, change)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Content,
+    Accounting,
+    Audit,
 }
 
 fn edit_internal<T, Failure: From<Error>>(
     store: &Store,
-    accounting: bool,
+    kind: EditKind,
     current: &dyn Fn() -> bool,
     change: impl FnOnce(&Transaction<'_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
@@ -294,7 +315,7 @@ fn edit_internal<T, Failure: From<Error>>(
     let old = held_receipt(&conn)
         .map_err(Error::Sync)?
         .ok_or_else(|| Error::Sync(invalid("knowledge_receipt_missing")))?;
-    if accounting {
+    if kind != EditKind::Content {
         crate::notify::bot_profile::check_accounting_edit(store, &old).map_err(Error::Sync)?;
     } else {
         crate::notify::bot_profile::begin_text_edit(store, &old).map_err(Error::Sync)?;
@@ -304,10 +325,14 @@ fn edit_internal<T, Failure: From<Error>>(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::Db)?;
         let semantic_query = "SELECT doc_id,digest FROM knowledge_digests UNION ALL SELECT id,digest FROM learning_records WHERE kind NOT IN ('batch','budget') ORDER BY 1";
-        let before = accounting
+        let before = (kind == EditKind::Accounting)
             .then(|| query_digest(&tx, semantic_query))
             .transpose()
             .map_err(Error::Sync)?;
+        let audit = (kind == EditKind::Audit)
+            .then(|| super::super::learning::audit_snapshot(&tx))
+            .transpose()
+            .map_err(|_| Error::Sync(invalid("audit_snapshot_invalid")))?;
         check()?;
         let value = change(&tx)?;
         if before
@@ -316,6 +341,10 @@ fn edit_internal<T, Failure: From<Error>>(
             return Err(Failure::from(Error::Sync(invalid(
                 "accounting_content_changed",
             ))));
+        }
+        if let Some(audit) = audit {
+            super::super::learning::validate_audit(&tx, &audit)
+                .map_err(|_| Error::Sync(invalid("audit_content_changed")))?;
         }
         let next = refresh_receipt(&tx)?;
         check()?;
@@ -398,12 +427,6 @@ pub(crate) fn manifest(
         )
         .map_err(sql)?;
     if count > MAX_DOCUMENTS || bytes > MAX_CORPUS_BYTES {
-        return Err(invalid("knowledge_corpus_too_large"));
-    }
-    let curated: u64 = tx
-        .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
-        .map_err(sql)?;
-    if curated > MAX_CURATED_DOCUMENTS {
         return Err(invalid("knowledge_corpus_too_large"));
     }
     let mut page = ManifestPage {
@@ -685,33 +708,45 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
     if inventory_digest(&tx, true)? != expected {
         return Err(invalid("knowledge_inventory_mismatch"));
     }
-    let mut cursor = String::new();
-    loop {
-        let row: Option<(String, String, String, String)> = tx.query_row("SELECT id,meta_json,digest,body FROM knowledge_staging WHERE id>?1 ORDER BY id LIMIT 1", [&cursor], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sql)?;
-        let Some((id, raw, digest, body)) = row else {
-            break;
-        };
-        let meta: DocMeta =
-            serde_json::from_str(&raw).map_err(|_| invalid("knowledge_manifest_invalid"))?;
-        if document_digest(&raw, &body) != digest {
-            return Err(invalid("knowledge_body_mismatch"));
-        }
-        let unchanged: bool = tx
+    let lifecycle_before = super::super::learning::lifecycle_baseline(&tx)
+        .map_err(|_| invalid("learning_copy_invalid"))?;
+    for learning in [true, false] {
+        let mut cursor = String::new();
+        loop {
+            let row: Option<(String, String, String, String)> = tx.query_row("SELECT id,meta_json,digest,body FROM knowledge_staging WHERE id>?1 AND (json_extract(meta_json,'$.kind')='learning')=?2 ORDER BY id LIMIT 1", params![cursor, learning], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).optional().map_err(sql)?;
+            let Some((id, raw, digest, body)) = row else {
+                break;
+            };
+            let meta: DocMeta =
+                serde_json::from_str(&raw).map_err(|_| invalid("knowledge_manifest_invalid"))?;
+            if document_digest(&raw, &body) != digest {
+                return Err(invalid("knowledge_body_mismatch"));
+            }
+            let unchanged: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM knowledge_digests WHERE doc_id=?1 AND digest=?2 UNION ALL SELECT 1 FROM learning_records WHERE id=?1 AND digest=?2)",
                 params![id, digest],
                 |row| row.get(0),
             )
             .map_err(sql)?;
-        if !unchanged {
-            if meta.kind == super::DocKind::Learning {
-                super::super::learning::restore(&tx, &meta, &body, &digest)
-                    .map_err(|_| invalid("learning_copy_invalid"))?;
-            } else {
-                documents::restore(&tx, &meta, &body).map_err(domain)?;
+            if !unchanged {
+                if meta.kind == super::DocKind::Learning {
+                    super::super::learning::restore(&tx, &meta, &body, &digest)
+                        .map_err(|_| invalid("learning_copy_invalid"))?;
+                } else {
+                    documents::restore(&tx, &meta, &body).map_err(domain)?;
+                }
             }
+            cursor = id;
         }
-        cursor = id;
+        if learning {
+            tx.execute("DELETE FROM learning_fts WHERE entry_id NOT IN (SELECT substr(id,10) FROM knowledge_staging)", []).map_err(sql)?;
+            tx.execute(
+                "DELETE FROM learning_records WHERE id NOT IN (SELECT id FROM knowledge_staging)",
+                [],
+            )
+            .map_err(sql)?;
+        }
     }
     tx.execute(
         "DELETE FROM chunks_fts WHERE doc_id NOT IN (SELECT id FROM knowledge_staging)",
@@ -732,12 +767,8 @@ pub(crate) fn apply_locked(store: &Store, expected: &str) -> io::Result<bool> {
     .map_err(sql)?;
     super::super::learning::validate_replica(&tx)
         .map_err(|_| invalid("learning_copy_incomplete"))?;
-    let curated: u64 = tx
-        .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))
-        .map_err(sql)?;
-    if curated > MAX_CURATED_DOCUMENTS {
-        return Err(invalid("knowledge_corpus_too_large"));
-    }
+    super::super::learning::validate_lifecycle_transition(&tx, &lifecycle_before)
+        .map_err(|_| invalid("learning_copy_downgrade"))?;
     let published = refresh_receipt(&tx).map_err(domain)?;
     if published != expected {
         return Err(invalid("knowledge_inventory_mismatch"));

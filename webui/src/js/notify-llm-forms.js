@@ -11,6 +11,8 @@ import { settingsWriterView } from './notify-management.js';
 import { sharedRead, sharedWrite, sharedBinding, sharedEdit, sameSharedBinding, sharedOutcomeUnknown, sharedBindingError, mergeSharedSettings, sharedQuery } from './notify-shared.js';
 import { parseModelTokens, normalizeLearning, normalizeDecide, learningIssue, llmPatchIssues, llmIssueTarget, memoryDeletePrecondition } from './notify-llm-view.js';
 import { createLearningReview } from './notify-llm-learning.js';
+import { createContentManager } from './notify-content.js';
+import { createKnowledgePublication } from './notify-knowledge-publish.js';
 import { createCharacterEditor } from './notify-llm-characters.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
@@ -140,6 +142,8 @@ export function createLlmPanel({ onReload } = {}) {
   let groupModes = {};
   const learningElement = id => document.getElementById(`notify-llm-learning-${id}`);
   const learningReview = createLearningReview({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
+  const contentManager = createContentManager({getView:()=>state.view,canWrite:()=>state.writer.writable});
+  const publicationManager = createKnowledgePublication({getView:()=>state.view,canWrite:()=>state.writer.writable});
   const characterEditor = createCharacterEditor({getView:()=>state.view,canWrite:()=>state.writer.writable,writeHint:()=>state.writer.text});
 
 function readLearning() {
@@ -406,6 +410,8 @@ function updateWriterStatus(data) {
   stickerManager.status(data?.image_collection ?? null);
   paintLearningSettings();
   learningReview.availabilityChanged();
+  contentManager.availabilityChanged();
+  publicationManager.availabilityChanged();
   characterEditor.availabilityChanged();
 }
 
@@ -2874,6 +2880,8 @@ async function reloadPersonas() {
 
 function wire() {
   learningReview.wire();
+  contentManager.wire();
+  publicationManager.wire();
   characterEditor.wire();
   for(const id of ['topics','search','batches','models','searches'])learningElement(id)?.addEventListener(id==='search'?'change':'input',markDirty);
   document.getElementById('notify-learning-admin-save')?.addEventListener('click',()=>saveAdministrator(false));

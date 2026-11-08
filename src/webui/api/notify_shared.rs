@@ -5,7 +5,7 @@ mod tests;
 #[cfg(test)]
 mod transport_tests;
 
-pub(crate) use authority::Mutation;
+pub(crate) use authority::{Current, Mutation};
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -147,6 +147,10 @@ fn binding(store: &Store) -> io::Result<Binding> {
         writer: local.to_string(),
         namespace: format!("{:x}", Sha256::digest(&material)),
     })
+}
+
+pub(crate) fn learning_namespace(store: &Store) -> io::Result<String> {
+    binding(store).map(|binding| binding.namespace)
 }
 
 async fn with_metadata(response: Response, expected: &Binding, mutation: bool) -> Response {

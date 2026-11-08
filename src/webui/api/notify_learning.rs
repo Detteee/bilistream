@@ -435,6 +435,12 @@ pub(crate) async fn characters(
     permit
         .reply(move || {
             let mut view = crate::notify::llm::characters::view(&store);
+            match learning::lifecycle_state(&store) {
+                Ok(state) => {
+                    view["operation_epoch"] = json!(state.map_or(0, |state| state.operation_epoch))
+                }
+                Err(problem) => return error(problem),
+            }
             view["publication"] = json!(if crate::notify::bot_profile::load(&store)
                 .ok()
                 .flatten()
@@ -475,6 +481,8 @@ pub(crate) enum CharacterBody {
         character_id: String,
         expected_revision: u64,
         operation_id: String,
+        #[serde(default)]
+        operation_epoch: u64,
         enabled: bool,
     },
     Asset {
@@ -485,6 +493,8 @@ pub(crate) enum CharacterBody {
         reference: bool,
         expected_revision: u64,
         operation_id: String,
+        #[serde(default)]
+        operation_epoch: u64,
         enabled: bool,
     },
 }
@@ -507,12 +517,13 @@ pub(crate) async fn save_character_authorized(permit: ResourcePermit, auth: Muta
     permit
         .reply(move || {
             use crate::notify::llm::characters::Association;
-            let (association, expected, operation, enabled) = match body {
+            let (association, expected, operation, operation_epoch, enabled) = match body {
                 CharacterBody::Persona {
                     persona_id,
                     character_id,
                     expected_revision,
                     operation_id,
+                    operation_epoch,
                     enabled,
                 } => (
                     Association::Persona {
@@ -521,6 +532,7 @@ pub(crate) async fn save_character_authorized(permit: ResourcePermit, auth: Muta
                     },
                     expected_revision,
                     operation_id,
+                    operation_epoch,
                     enabled,
                 ),
                 CharacterBody::Asset {
@@ -531,6 +543,7 @@ pub(crate) async fn save_character_authorized(permit: ResourcePermit, auth: Muta
                     reference,
                     expected_revision,
                     operation_id,
+                    operation_epoch,
                     enabled,
                 } => {
                     let hash = crate::notify::stickers::library(&store)
@@ -552,10 +565,32 @@ pub(crate) async fn save_character_authorized(permit: ResourcePermit, auth: Muta
                         },
                         expected_revision,
                         operation_id,
+                        operation_epoch,
                         enabled,
                     )
                 }
             };
+            if operation_epoch != 0 {
+                return match crate::notify::llm::characters::save_managed_guarded(
+                    &store,
+                    association,
+                    Audience::Global,
+                    expected,
+                    &learning::OperationKey {
+                        epoch: operation_epoch,
+                        id: operation,
+                    },
+                    enabled,
+                    &|| auth.current(),
+                ) {
+                    Ok(receipt) => reply(
+                        StatusCode::OK,
+                        Some(json!({"receipt":receipt})),
+                        "角色关联已保存",
+                    ),
+                    Err(problem) => error(problem),
+                };
+            }
             match crate::notify::llm::characters::save_guarded(
                 &store,
                 association,
@@ -622,7 +657,7 @@ pub(crate) async fn edit_authorized(permit: ResourcePermit, auth: Mutation, id: 
                 {
                     return Err(Error::Invalid("expression_sample_approval"));
                 }
-                let evidence = learning::revert_preview(&store, &current.change_id)?.evidence;
+                let evidence = learning::entry_detail(&store, &current.id)?.evidence;
                 let mut value = current.value;
                 value.text = body.text;
                 value.context = body.context;
@@ -1038,6 +1073,7 @@ mod tests {
                         memory_generation: 0,
                         link_generation: 0,
                         permission_generation: "test_permission".into(),
+                        retirement_epoch: 0,
                     },
                     cursor: 20,
                     evidence: vec![learning::Evidence {
@@ -1315,6 +1351,7 @@ mod tests {
                 },
                 link_generation: 0,
                 permission_generation: "fixture_permissions".into(),
+                retirement_epoch: 0,
             },
             cursor: 20,
             evidence: vec![learning::Evidence {

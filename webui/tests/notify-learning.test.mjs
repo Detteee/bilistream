@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { addEventListener() {} };
-const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, pendingCompleted, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
+const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
 
@@ -21,7 +21,12 @@ function reviewHarness(read, write = async () => ({ success: true })) {
   }
   const doc={activeElement:null,getElementById:id=>nodes.get(id)||created.find(item=>item.id===id),createElement:tag=>{const item=new Element(tag);created.push(item);return item;},querySelectorAll:()=>[],addEventListener(){},dispatchEvent(){}};
   for(const id of ['list','empty','summary','overview','batches','detail','message','kind','state','query','refresh','panel'])nodes.set(`notify-learning-${id}`,new Element('div'));
-  const controller=createLearningReview({doc,read,write,canWrite:()=>true,confirm:()=>true});
+  let overview;
+  const managedRead=async(operation,...args)=>{
+    if(operation==='learning_history')return ok({items:(overview?.changes || []).map(row=>({change:detail(row.id,row.kind).change,digest:'a'.repeat(64)})),total:overview?.changes?.length || 0,next_sequence:null,history_stamp:'fixture',operation_epoch:1});
+    const response=await read(operation,...args);if(operation==='learning_list')overview=response.data;return response;
+  };
+  const controller=createLearningReview({doc,read:managedRead,write,getView:()=>({shared_edit:metadata}),canWrite:()=>true,confirm:()=>true});
   return {controller,doc,get:id=>nodes.get(`notify-learning-${id}`)};
 }
 const later=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
@@ -82,15 +87,12 @@ test('refresh detail is guarded by selection while stale retained content cannot
   assert.equal(env.controller.state.selected,null);assert.equal(env.controller.state.detail,null);
 });
 
-test('unchanged learning refresh keeps detail identity, scroll, and dirty revision',async()=>{
+test('unchanged learning refresh keeps detail identity and scroll',async()=>{
   const env=reviewHarness(async operation=>ok(operation==='learning_list'?{changes:[change()]}:detail()));
   await env.controller.refresh();await env.controller.open('first');
   const host=env.get('detail');const heading=host.children[0];host.scrollTop=91;
-  const draft=env.controller.state.editDraft(detail().current);draft.text='保留编辑';draft.dirty=true;
   await env.controller.refresh();
   assert.equal(host.children[0],heading);assert.equal(host.scrollTop,91);
-  assert.equal(env.controller.state.drafts.get('entry-first').text,'保留编辑');
-  assert.equal(env.controller.state.drafts.get('entry-first').expected_revision,1);
 });
 
 test('diff keeps context and shows exact removed and added lines independently', () => {
@@ -142,7 +144,6 @@ test('bounded runtime learning explanations remain separate from durable results
   assert.equal(learningDiagnosticLine({...held,count:-1}),null);
   let payload={changes:[],diagnostics_scope:'current_process',diagnostics:[held,{...held,reason:'comparison_limited',count:1}],batches:[{id:'lb_shared',at:200,finished_at:201,usage_complete:true,usage:{model_attempts:1,processed:2},results:[{status:'rejected',reason:'comparison_context_changed'}]}]};
   const env=reviewHarness(async()=>ok(payload));
-  env.controller.state.drafts.set('old',{dirty:true,text:'未提交内容',expected_revision:7});
   await env.controller.refresh();
   const flatten=element=>[element.textContent,...element.children.map(flatten)].join(' ');
   const initial=flatten(env.get('batches'));
@@ -155,21 +156,8 @@ test('bounded runtime learning explanations remain separate from durable results
   assert.match(restarted,/本次原因未记录/);
   assert.match(restarted,/已保存的步骤结果：资料或授权已变化/);
   assert.ok(!restarted.includes('已有资料覆盖，省略重复提案'));
-  assert.equal(env.controller.state.drafts.get('old').text,'未提交内容');
-  assert.equal(env.controller.state.drafts.get('old').expected_revision,7);
   env.controller.state.receive({...payload,diagnostics_scope:'persistent',diagnostics:[held]});
   assert.deepEqual(env.controller.state.diagnostics,[]);
-});
-
-test('pending edits require the original target and exact saved content rather than an unrelated newer revision', () => {
-  const body={expected_revision:2,text:'我的修订',context:'指定语境',status:'candidate'};
-  const pending={id:'change_a',binding,request:{kind:'edit',body}};
-  const detail={shared_edit:metadata,change:{id:'change_a'},current:{revision:3,value:{text:body.text,context:body.context,status:body.status}}};
-  assert.equal(pendingCompleted(pending,detail,[]),true);
-  assert.equal(pendingCompleted(pending,{...detail,change:{id:'change_b'}},[]),false);
-  assert.equal(pendingCompleted(pending,{...detail,current:{...detail.current,revision:4}},[]),false);
-  assert.equal(pendingCompleted(pending,{...detail,current:{revision:3,value:{...detail.current.value,text:'其他管理员的修订'}}},[]),false);
-  assert.equal(pendingCompleted(pending,{...detail,current:null},[]),false);
 });
 
 test('learning usage links use persisted canonical identity and include later public review', () => {
@@ -192,7 +180,7 @@ test('learning usage links bound old ranges and reject malformed IDs or timestam
   for(const patch of [{usage_batch_id:'x'.repeat(129)},{usage_batch_id:'batch&scope=local'},{usage_batch_id:'bad\n'},{at:null},{at:'200'},{at:-1},{at:now+1},{at:now-.5}])assert.equal(batchUsageTarget({...batch,...patch},now),null);
 });
 
-test('read-only learning review can open canonical usage without writes or losing drafts', async () => {
+test('read-only learning review can open canonical usage without writes', async () => {
   class Element {
     constructor(tag){this.tagName=tag;this.children=[];this.dataset={};this.listeners={};this.classList={toggle(){}};this.textContent='';}
     append(...children){this.children.push(...children);}
@@ -205,8 +193,7 @@ test('read-only learning review can open canonical usage without writes or losin
   const events=[];
   const doc={getElementById:id=>ids.get(id),createElement:tag=>new Element(tag),dispatchEvent:event=>events.push(event)};
   const now=Math.floor(Date.now()/1000);
-  const review=createLearningReview({doc,canWrite:()=>false,write:()=>{throw new Error('navigation must not save');},read:async()=>({success:true,data:{batches:[{id:'local_record',usage_batch_id:'canonical_001',at:now-100},{id:'review_record',usage_batch_id:'canonical_001',at:now-100},{id:'legacy_record',usage_batch_id:null,at:now-100}]}})});
-  review.state.drafts.set('entry',{text:'未保存草稿',dirty:true,expected_revision:3});
+  const review=createLearningReview({doc,canWrite:()=>false,write:()=>{throw new Error('navigation must not save');},read:async operation=>ok(operation==='learning_history'?{items:[],total:0,operation_epoch:1}:{batches:[{id:'local_record',usage_batch_id:'canonical_001',at:now-100},{id:'review_record',usage_batch_id:'canonical_001',at:now-100},{id:'legacy_record',usage_batch_id:null,at:now-100}]})});
   await review.refresh();
   const rows=ids.get('notify-learning-batches').children;
   const buttons=rows.flatMap(row=>row.children).filter(child=>child.tagName==='button');
@@ -217,42 +204,20 @@ test('read-only learning review can open canonical usage without writes or losin
   assert.equal(usageEvents.length,2);
   assert.ok(usageEvents.every(event=>event.detail.batchId==='canonical_001'));
   assert.deepEqual(usageEvents[0].detail,usageEvents[1].detail);
-  assert.equal(review.state.drafts.get('entry').text,'未保存草稿');
   assert.equal(rows[2].children.some(child=>child.tagName==='button'),false);
   assert.match(rows[3].textContent,/多个入口不会重复计数/);
 });
 
-test('dirty review text keeps its original CAS through refresh and unrelated changes', () => {
-  const state=createReviewState();
-  const original={id:'entry',revision:2,value:{text:'原内容',context:'原范围',status:'observed'}};
-  const draft=state.editDraft(original);draft.text='未保存修订';draft.dirty=true;
-  const refreshed={...original,revision:3,value:{...original.value,text:'其他管理员的编辑'}};
-  state.receive({changes:[],publication:'current'});
-  state.editDraft({id:'another',revision:7,value:original.value});
-  assert.equal(state.editDraft(refreshed).text,'未保存修订');
-  assert.equal(state.editDraft(refreshed).expected_revision,2);
-  state.drafts.delete(original.id);
-  assert.equal(state.editDraft(refreshed).text,'其他管理员的编辑');
-  assert.equal(state.editDraft(refreshed).expected_revision,3);
-});
-
-test('equal numbered learning revisions from another writer retain and block the original dirty draft',async()=>{
+test('history delegates current editing to the shared Entry reader',async()=>{
   let active=metadata;const writes=[];
   const env=reviewHarness(async operation=>ok(operation==='learning_list'?{changes:[change()],publication:'current'}:detail(),active),
     async(...args)=>{writes.push(args);return ok({});});
   await env.controller.refresh();await env.controller.open('first');
-  const draft=env.controller.state.editDraft(detail().current);
-  draft.text='D'.repeat(65536);draft.dirty=true;
   active={version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
   await env.controller.refresh();
   const save=env.get('detail').querySelectorAll('[data-learning-mutation]').find(button=>button.dataset.learningMutation==='edit');
-  assert.equal(save.disabled,true);
-  await save.listeners.click();
+  assert.equal(save,undefined,'history delegates current editing to the shared Entry reader');
   assert.equal(writes.length,0);
-  assert.equal(env.controller.state.drafts.get('entry-first'),draft);
-  assert.equal(draft.text.length,65536);
-  assert.deepEqual(draft.binding,binding);
-  assert.equal(draft.expected_revision,1);
 });
 
 test('unknown learning write rereads the same namespace without an automatic second mutation',async()=>{

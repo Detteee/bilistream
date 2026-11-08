@@ -126,6 +126,7 @@ fn proposal(previous: &Entry, seed: &str) -> BatchDraft {
             },
             link_generation: 0,
             permission_generation: "retention_permission".into(),
+            retirement_epoch: 0,
         },
         cursor: 1,
         evidence: vec![evidence],
@@ -537,7 +538,7 @@ fn sql_episode_retention_reclaims_expired_targets_and_preserves_current_payload_
     }
     assert!(matches!(
         read_change(&conn, &aged[3].change_id),
-        Err(Error::NotFound)
+        Err(Error::HistoryPruned)
     ));
     let recalled = recall(store, "retention", &aged[3].value.audience, at, 8).unwrap();
     assert!(recalled.contains(&aged[3]));

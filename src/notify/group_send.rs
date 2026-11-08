@@ -78,7 +78,7 @@ pub struct LiveNotice {
     pub is_premiere: bool,
     /// The assistant's one line about this stream, shared by every group that
     /// gets the notice and the copy in the admin's private chat.
-    pub comment: Option<String>,
+    pub(crate) comment: Option<super::sink::GuardedCaption>,
 }
 
 /// One rostered group for an opening notice. `label` is the panel name
@@ -137,7 +137,12 @@ pub fn live_text(notice: &LiveNotice, command: Option<&str>) -> String {
     }
     // The caption is the last thing said about this stream, and it is already
     // one line: the notice body stays a notice, the reaction reads as a reply.
-    if let Some(comment) = notice.comment.as_deref().map(delink) {
+    if let Some(comment) = notice
+        .comment
+        .as_ref()
+        .filter(|comment| (comment.current)())
+        .map(|comment| delink(&comment.text))
+    {
         if !comment.trim().is_empty() {
             text.push_str("\n\n");
             text.push_str(comment.trim());
@@ -215,7 +220,7 @@ pub async fn send_live(
         Err(()) => (Vec::new(), false),
     };
     let command = switch_command(&notice, &streams, restreaming);
-    let text = live_text(&notice, command.as_deref());
+    let body = GroupBody::Live(&notice, command.as_deref());
     let cover = fetch_image(
         &sender.http,
         notice
@@ -232,8 +237,8 @@ pub async fn send_live(
     let mut sent = Vec::with_capacity(targets.len());
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
-        let result =
-            deliver_group_with_retry(sender, &token, &target.openid, &text, cover.as_deref()).await;
+        let (result, text) =
+            deliver_group_with_retry(sender, &token, &target.openid, &body, cover.as_deref()).await;
         if result.ok {
             on_sent(target, &text);
         }
@@ -267,9 +272,16 @@ pub async fn send_comment(
     };
     for (index, target) in targets.iter().enumerate() {
         wait_group_gap(index).await;
-        let result = deliver_group_with_retry(sender, &token, &target.openid, &text, None).await;
+        let (result, delivered) = deliver_group_with_retry(
+            sender,
+            &token,
+            &target.openid,
+            &GroupBody::Text(&text),
+            None,
+        )
+        .await;
         if result.ok {
-            on_sent(target, &text);
+            on_sent(target, &delivered);
         }
         log_group_comment(name, &target.label, &result);
     }
@@ -328,20 +340,34 @@ async fn sleep_group_pace(wait: Duration) {
     tokio::time::sleep(wait).await;
 }
 
+enum GroupBody<'a> {
+    Text(&'a str),
+    Live(&'a LiveNotice, Option<&'a str>),
+}
+
+impl GroupBody<'_> {
+    fn render(&self) -> String {
+        match self {
+            Self::Text(text) => (*text).to_owned(),
+            Self::Live(notice, command) => live_text(notice, *command),
+        }
+    }
+}
+
 async fn deliver_group_with_retry(
     sender: &Sender,
     access_token: &super::qq::token::AccessToken,
     openid: &str,
-    text: &str,
+    body: &GroupBody<'_>,
     cover: Option<&[u8]>,
-) -> api::ApiResult {
+) -> (api::ApiResult, String) {
     let mut access = access_token.clone();
     let mut reauthed = false;
     let mut attempt = 0u32;
     loop {
-        let result = deliver_group(sender, &access, openid, text, cover).await;
+        let (result, text) = deliver_group(sender, &access, openid, body, cover).await;
         if result.ok {
-            return result;
+            return (result, text);
         }
         if result.class() == ErrorClass::NeedsReauth && !reauthed {
             reauthed = true;
@@ -351,11 +377,11 @@ async fn deliver_group_with_retry(
                     access = next;
                     continue;
                 }
-                None => return result,
+                None => return (result, text),
             }
         }
         let Some(wait) = group_retry_wait(result.class(), attempt) else {
-            return result;
+            return (result, text);
         };
         sleep_group_pace(wait).await;
         attempt = attempt.saturating_add(1);
@@ -428,24 +454,25 @@ async fn deliver_group(
     sender: &Sender,
     token: &super::qq::token::AccessToken,
     openid: &str,
-    text: &str,
+    body: &GroupBody<'_>,
     cover: Option<&[u8]>,
-) -> api::ApiResult {
+) -> (api::ApiResult, String) {
     if !sender.is_current() {
-        return api::ApiResult::not_sent();
+        return (api::ApiResult::not_sent(), String::new());
     }
-    let message = GroupMessage {
-        content: text,
-        msg_id: None,
-        msg_seq: 1,
-    };
     if let Some(bytes) = cover.filter(|_| sender.resources_allowed()) {
         let upload =
             api::upload_group_image(&sender.http, &sender.api_base, token, openid, bytes).await;
         if let Some(file_info) = upload.file_info.as_deref() {
             if !sender.is_current() {
-                return api::ApiResult::not_sent();
+                return (api::ApiResult::not_sent(), String::new());
             }
+            let text = body.render();
+            let message = GroupMessage {
+                content: &text,
+                msg_id: None,
+                msg_seq: 1,
+            };
             let result = api::send_group_image(
                 &sender.http,
                 &sender.api_base,
@@ -456,14 +483,22 @@ async fn deliver_group(
             )
             .await;
             if result.ok {
-                return result;
+                return (result, text);
             }
         }
     }
     if !sender.is_current() {
-        return api::ApiResult::not_sent();
+        return (api::ApiResult::not_sent(), String::new());
     }
-    api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await
+    let text = body.render();
+    let message = GroupMessage {
+        content: &text,
+        msg_id: None,
+        msg_seq: 1,
+    };
+    let result =
+        api::send_group_text(&sender.http, &sender.api_base, token, openid, &message).await;
+    (result, text)
 }
 
 enum QueryAnswer {
@@ -1540,21 +1575,30 @@ mod tests {
     #[test]
     fn the_assistants_line_rides_after_the_notice_and_markup_never_survives() {
         let mut with_comment = notice(&["youtube"]);
-        with_comment.comment = Some("这标题一看就是要做黑暗料理".into());
+        with_comment.comment = Some(crate::notify::sink::GuardedCaption {
+            text: "这标题一看就是要做黑暗料理".into(),
+            current: Arc::new(|| true),
+        });
         assert_eq!(
             live_text(&with_comment, None),
             "🟢 主频道 开播了\nYouTube · 今晚直播\n\n这标题一看就是要做黑暗料理"
         );
         // The same renderer feeds every group, so a URL a model slipped in is
         // defused here rather than left for QQ to unfurl.
-        with_comment.comment = Some("看这个 https://example.test 收工".into());
+        with_comment.comment = Some(crate::notify::sink::GuardedCaption {
+            text: "看这个 https://example.test 收工".into(),
+            current: Arc::new(|| true),
+        });
         let text = live_text(&with_comment, None);
         assert!(!text.contains("https://example.test"), "{text}");
         assert!(text.contains("example[.]test"), "{text}");
         assert!(text.ends_with("收工"), "{text}");
         // A failed caption leaves the notice exactly as it was.
         let mut blank = notice(&["youtube"]);
-        blank.comment = Some("   ".into());
+        blank.comment = Some(crate::notify::sink::GuardedCaption {
+            text: "   ".into(),
+            current: Arc::new(|| true),
+        });
         assert_eq!(
             live_text(&blank, None),
             "🟢 主频道 开播了\nYouTube · 今晚直播"
@@ -1688,6 +1732,61 @@ mod tests {
         assert_eq!(delivered[0].1, messages[1].1["content"]);
         assert_eq!(delivered[1].0, "g-b");
         assert_eq!(delivered[1].1, messages[2].1["content"]);
+    }
+
+    #[tokio::test]
+    async fn revoked_caption_is_removed_after_upload_and_before_next_retry() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mock = crate::notify::test_support::MockQq::start().await;
+        mock.script([
+            (200, json!({"file_info":"synthetic-cover"})),
+            (500, json!({})),
+            (429, json!({"code":40034100})),
+            (200, json!({"file_info":"synthetic-cover"})),
+            (200, json!({"id":"sent"})),
+        ]);
+        let gate = mock.hold_next_message();
+        let current = Arc::new(AtomicBool::new(true));
+        let capture = Arc::clone(&current);
+        let mut opening = notice(&["youtube"]);
+        opening.comment = Some(crate::notify::sink::GuardedCaption {
+            text: "已撤回的附句".into(),
+            current: Arc::new(move || capture.load(Ordering::Acquire)),
+        });
+        assert!(live_text(&opening, None).contains("已撤回的附句"));
+        let sender = test_sender(&mock);
+        let send = tokio::spawn(async move {
+            let token = token(&sender).await.unwrap();
+            let mut cover = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2)
+                .write_to(&mut cover, image::ImageFormat::Png)
+                .unwrap();
+            deliver_group_with_retry(
+                &sender,
+                &token,
+                "g-a",
+                &GroupBody::Live(&opening, None),
+                Some(cover.get_ref()),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .unwrap();
+        current.store(false, Ordering::Release);
+        gate.release.notify_one();
+        let (result, text) = send.await.unwrap();
+        assert!(result.ok);
+        assert_eq!(text, "🟢 主频道 开播了\nYouTube · 今晚直播");
+        let messages = mock.messages();
+        for (_, body) in &messages {
+            if let Some(content) = body.get("content") {
+                assert_eq!(content, &text);
+            }
+        }
+        assert_eq!(messages.len(), 5);
     }
 
     #[tokio::test]

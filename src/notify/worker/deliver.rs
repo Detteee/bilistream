@@ -55,7 +55,10 @@ impl Worker {
             match follow.pending.settled() {
                 Some(Ok(line)) => {
                     let rendered = self.comment_message(&follow, &line);
-                    match self.send(&rendered, now).await {
+                    match self
+                        .send_current(&rendered, now, Some(follow.pending.current_guard()))
+                        .await
+                    {
                         SendOutcome::Delivered { .. } => tracing::info!(
                             "QQ 开播评论已补发：{}（{} 字）",
                             crate::logging::safe_text(&follow.name, 40),
@@ -90,6 +93,7 @@ impl Worker {
             text: line.to_string(),
             minimal: line.to_string(),
             markdown: None,
+            caption: None,
             cover: None,
             critical: false,
             undelivered_included: false,
@@ -464,12 +468,10 @@ impl Worker {
             if let Ok(mut pending) = self.caption_pending(&batch, now).await {
                 match pending.line_within(grace).await {
                     Ok(line) => {
-                        rendered.text.push_str("\n\n");
-                        rendered.text.push_str(&line);
-                        if let Some(markdown) = rendered.markdown.as_mut() {
-                            markdown.push_str("\n\n");
-                            markdown.push_str(&line);
-                        }
+                        rendered.caption = Some(super::super::sink::GuardedCaption {
+                            text: line,
+                            current: pending.current_guard(),
+                        });
                     }
                     Err(Miss::Late) => late = Some(caption::FollowUp::new(pending, now, grace)),
                     // A real failure is logged once by the render task.
@@ -716,6 +718,7 @@ impl Worker {
             text,
             minimal: format::minimal(batch, &ctx),
             markdown,
+            caption: None,
             cover: None,
             // Only critical alerts may spend a 唤醒推送 (info/warning never).
             critical: batch.iter().any(|item| {
@@ -727,7 +730,16 @@ impl Worker {
     }
 
     pub(super) async fn send(&mut self, rendered: &Rendered, now: u64) -> SendOutcome {
-        let Some(sink) = self.sink() else {
+        self.send_current(rendered, now, None).await
+    }
+
+    async fn send_current(
+        &mut self,
+        rendered: &Rendered,
+        now: u64,
+        current: Option<super::super::llm::live::Guard>,
+    ) -> SendOutcome {
+        let Some(mut sink) = self.sink() else {
             return SendOutcome::Undeliverable {
                 reason: "通知设置不完整".to_string(),
                 code: None,
@@ -735,6 +747,7 @@ impl Worker {
                 bad_credentials: false,
             };
         };
+        sink.current = current;
         let mut passive = self.passive.take();
         let outcome = {
             let mut ctx = DeliveryContext {
@@ -981,7 +994,12 @@ impl Worker {
                 // card is being sent: the follow-up checks the render again
                 // rather than trusting this snapshot.
                 let had_line = line.is_some();
-                notice.comment = line;
+                notice.comment = line.zip(slot.as_ref()).map(|(text, pending)| {
+                    super::super::sink::GuardedCaption {
+                        text,
+                        current: pending.current_guard(),
+                    }
+                });
                 group_send::wait_group_gap(index).await;
                 let sent = group_send::send_live(&sender, &targets, notice, |target, text| {
                     record(target, text, &notice_id);
@@ -1010,9 +1028,20 @@ impl Worker {
                     continue;
                 };
                 let name = slot.name().to_string();
-                group_send::send_comment(&sender, &targets, &name, &line, |target, text| {
-                    record(target, text, &notice_id);
-                })
+                let current = slot.current_guard();
+                let original = sender.clone();
+                let comment_sender = sender
+                    .clone()
+                    .with_current(Arc::new(move || original.is_current() && current()));
+                group_send::send_comment(
+                    &comment_sender,
+                    &targets,
+                    &name,
+                    &line,
+                    |target, text| {
+                        record(target, text, &notice_id);
+                    },
+                )
                 .await;
             }
         });

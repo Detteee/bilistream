@@ -315,6 +315,7 @@ fn exhaust_learning_budget(store: &Arc<Store>) {
         domain: binding.domain,
         link_generation: binding.link_generation,
         permission_generation: "reply-count-fixture".into(),
+        retirement_epoch: 0,
     };
     let limits = store::load_config(store).unwrap().0.llm.learning;
     for _ in 0..limits.batches_per_scope_hour {

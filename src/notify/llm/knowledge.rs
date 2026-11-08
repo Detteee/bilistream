@@ -7,12 +7,16 @@
 
 mod comparison;
 mod documents;
+pub(crate) mod lineage;
+pub(crate) mod publication;
 pub(crate) mod replication;
 mod sources;
 pub use documents::{get_document, DocDraft, DocKind};
 #[cfg(test)]
 pub use documents::{create_document, save_document};
 pub(crate) use documents::{create_document_guarded, save_document_guarded, edit_glossary_guarded, edit_glossary_entry_guarded};
+pub(crate) use documents::import_published_guarded;
+pub(crate) use documents::read as read_document_in;
 pub(crate) use sources::SourcePlan;
 pub(crate) use comparison::{Comparison, KnownFragment};
 
@@ -23,7 +27,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::ai_usage::{Omission, OmissionKind};
+use crate::ai_usage::Omission;
+#[cfg(test)]
+use crate::ai_usage::OmissionKind;
 use crate::storage::Store;
 
 const DB_NAME: &str = "notify-knowledge.sqlite";
@@ -110,6 +116,8 @@ pub struct DocMeta {
     pub kind: DocKind,
     pub revision: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<String>,
 }
 
 /// Provenance stamped on pack imports. Empty fields mean a plain panel upload.
@@ -133,6 +141,7 @@ pub enum Error {
     Glossary(Vec<super::meme::LineIssue>),
     Sync(std::io::Error),
     PublicationPending,
+    Publication(&'static str),
     Db(rusqlite::Error),
 }
 
@@ -153,6 +162,7 @@ impl std::fmt::Display for Error {
             },
             Self::Sync(_) => write!(f, "知识文档暂不能在本节点修改，请刷新节点状态"),
             Self::PublicationPending => write!(f, "知识文档已保存，机器人状态仍待同步，请稍后刷新"),
+            Self::Publication(code) => write!(f, "资料来源或目标已变化，请重新核对（{code}）"),
             Self::Db(error) => write!(f, "{error}"),
         }
     }
@@ -172,6 +182,7 @@ impl Error {
             Self::Glossary(_) => "knowledge_glossary_format",
             Self::Sync(_) => "knowledge_sync_unavailable",
             Self::PublicationPending => "knowledge_publication_pending",
+            Self::Publication(code) => code,
             Self::Db(_) => "knowledge_io",
         }
     }
@@ -249,7 +260,7 @@ pub(crate) fn chunk_text(body: &str) -> Vec<String> {
     out
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -391,7 +402,7 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
     let mut stmt = conn
         .prepare(
             "SELECT id, title, filename, created_at, bytes, chunk_count, scope_json,
-                    source_pack, source_path, pack_version, kind, revision, updated_at
+                    source_pack, source_path, pack_version, kind, revision, updated_at, publication_ref
              FROM docs ORDER BY created_at DESC",
         )
         .map_err(Error::Db)?;
@@ -414,6 +425,9 @@ pub fn list(store: &Store) -> Result<Vec<DocMeta>, Error> {
                 kind: DocKind::from_db(&row.get::<_, String>(10)?),
                 revision: row.get::<_, i64>(11)?.max(1) as u64,
                 updated_at: row.get::<_, i64>(12)?.max(0) as u64,
+                publication: row
+                    .get::<_, Option<String>>(13)?
+                    .filter(|value| !value.is_empty()),
             })
         })
         .map_err(Error::Db)?;
@@ -437,6 +451,7 @@ pub(crate) fn delete_guarded(store: &Store, id: &str, current: &dyn Fn() -> bool
         let deleted = tx
             .execute("DELETE FROM docs WHERE id = ?1", params![id])
             .map_err(Error::Db)?;
+        super::learning::remove_publication_in(tx, id).map_err(lineage::learning_error)?;
         Ok(deleted > 0)
     })
 }
@@ -743,6 +758,7 @@ fn pin_from_packs(
 /// Pin ≤`remain_slots` short chunks from prefer doc ids when FTS miss.
 /// Prefer order = config list order. Per id ≤1 ordinal-0 chunk. Skip missing
 /// (orphan fail-closed). Never bypasses Scope.
+#[cfg(test)]
 fn pin_from_docs(
     store: &Store,
     prefer_docs: &[String],
@@ -981,8 +997,10 @@ pub(crate) fn fit_hits(lines: Vec<String>, query: &str, slots: usize, chars: usi
 pub(crate) struct Selection {
     pub(crate) lines: Vec<String>,
     pub(crate) omissions: Vec<Omission>,
+    pub(crate) document_uses: Vec<lineage::DocumentUse>,
 }
 
+#[cfg(test)]
 pub(crate) fn fit_hits_measured(
     lines: Vec<String>,
     query: &str,
@@ -1043,6 +1061,7 @@ pub(crate) fn fit_hits_measured(
     Selection {
         lines: out,
         omissions,
+        document_uses: Vec::new(),
     }
 }
 

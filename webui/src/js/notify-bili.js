@@ -2,6 +2,7 @@ import { getJson, jsonRequest } from './api.js';
 import { isViewActive } from './state.js';
 import { nodeManagementUrl } from './notify-management.js';
 import { publishNotifyScope } from './notify-scope-status.js';
+import { openContent } from './notify-content.js';
 import {
   createBiliDraft, accountLine, lengthLine, nodeLine, sourceRows, deliveryLine, deliveryDetails, deliveryScope,
   assistantLine, biliManagementView, policySummary, liveViewLine, policyMode, policyAccountError, memoryLinkLine, biliMemoryRows, biliMemoryPage, biliMemoryScope,
@@ -446,6 +447,7 @@ export function createBiliController({
       const statusLine = doc.createElement('p'); statusLine.className = 'settings-help-text';
       statusLine.textContent = [{ candidate: '待核对', observed: '有来源的观察', user_confirmed: '已确认', public_source: '公开来源' }[note.status] || '已保存备注', note.context].filter(Boolean).join(' · ');
       detail.append(statusLine, content);
+      if(note.entry_id){const action=doc.createElement('button');action.type='button';action.className='btn-secondary';action.textContent='查看当前内容 / 编辑 / 删除';action.addEventListener('click',()=>openContent({id:note.entry_id,domain:memory?.domain},doc));detail.append(action);}
     }
     if (!row.member) {
       if (row.kind === 'member') {
@@ -495,6 +497,7 @@ export function createBiliController({
   }
   const onVisibility = () => { if (visible()) { refresh(); schedulePoll(); } else stopPoll(); };
   function init() {
+    $('memory-current')?.addEventListener('click',async()=>{if(!memory)await loadMemory();if(memory?.domain&&!staleMemory())openContent({domain:memory.domain},doc);});
     if (initialized || !$('panel')) return;
     initialized = true;
     $('panel').addEventListener('toggle', onVisibility);

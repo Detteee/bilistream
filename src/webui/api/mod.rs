@@ -69,6 +69,8 @@ pub use crop::*;
 pub use manage::*;
 pub(crate) use notify::get_notify;
 pub(crate) mod notify_learning;
+pub(crate) mod notify_learning_manage;
+pub(crate) mod notify_publication;
 pub(crate) use notify::llm_api::{
     bulk_llm_meme, community_llm_packs, create_llm_meme, delete_llm_knowledge, delete_llm_member,
     delete_llm_meme, delete_llm_memory, delete_llm_sticker, get_llm_sticker, import_llm_pack,

@@ -216,15 +216,14 @@ impl Streams {
     }
 
     pub(crate) fn learning_context(
-        &self,
+        channels: &[Channel],
         query: &str,
     ) -> Option<(Vec<super::learning::Evidence>, super::live::Guard)> {
         let query = normalize(query);
         if query.is_empty() || query.chars().count() > 400 {
             return None;
         }
-        let channel_ids = self
-            .channels
+        let channel_ids = channels
             .iter()
             .filter(|channel| {
                 names(channel)

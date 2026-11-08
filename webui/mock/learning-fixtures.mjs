@@ -11,7 +11,7 @@ export function createLearningFixture() {
   const original={id:'lc_change',target_id:current.id,batch_id:'lb_example',at:200,author:'learning',before,after:structuredClone(current),reverts:null,reviewed_at:null};
   let changes=[original];let pending=false;let publication='current';let conflict=false;let characterConflict=false;const calls=[];
   let diagnostics=[{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'covered',count:2},{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'comparison_limited',count:1}];
-  const characters={cards:[
+  const characters={operation_epoch:1,cards:[
     {id:'deepseek.whale',name:'DeepSeek 鲸鱼',aliases:['鲸鱼'],description:'示例审核资料中的角色形象',source:'示例来源',version:'1'},
     {id:'vspo.noah',name:'胡桃のあ',aliases:['胡桃诺娅'],description:'示例第三方角色',source:'示例人物资料',version:'1'},
   ],identity:'deepseek.whale',assets:[{file:`${createHash('sha256').update(readFileSync(new URL('../src/icon.png',import.meta.url))).digest('hex').slice(0,32)}.png`,name:'示例角色素材'}],associations:[]};
@@ -34,6 +34,7 @@ export function createLearningFixture() {
     if(path==='/api/notify/llm/learning/characters'){
       if(method==='GET')return ok(characters);
       if(method==='PUT'){
+        if(body.operation_epoch!==characters.operation_epoch)return [409,{success:false,message:'角色管理版本已变化',data:{code:'operation_epoch_conflict'}}];
         const existing=characters.associations.find(row=>body.type==='persona'?row.association.type==='persona'&&row.association.persona_id===body.persona_id:row.association.type==='asset'&&row.file===body.file);
         if(characterConflict||body.expected_revision!==(existing?.entry.revision||0)){characterConflict=false;return [409,{success:false,message:'角色关联已变化',data:{code:'revision_conflict'}}];}
         const association=body.type==='persona'?{type:'persona',persona_id:body.persona_id,character_id:body.character_id}:{type:'asset',sha256:'a'.repeat(64),depicted:body.depicted,variant:body.variant,source:body.source,reference:body.reference};

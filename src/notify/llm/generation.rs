@@ -116,6 +116,10 @@ pub(crate) async fn run(
             }
             binding.ok()
         };
+        let sources = job
+            .sources
+            .with_community(binding.as_ref().map(|binding| &binding.domain));
+        let document_tracker = sources.tracker();
         usage::bind(&mut usage_context, binding.as_ref());
         usage::scope(usage_context.clone(), Vec::new(), Vec::new(), Box::pin(async {
         let (context_guard, behavior) = {
@@ -131,17 +135,17 @@ pub(crate) async fn run(
                     memory::learning::member_audience_for(&store, &binding.domain, origin, speaker)
                 }))
             });
-            let mut audiences = Vec::new();
+            let mut audiences = vec![learning::Audience::Global];
             if let Some(origin) = &origin {
                 audiences.push(learning::Audience::Conversation { origin: origin.clone() });
             }
             if let Some(binding) = &binding {
-                audiences.push(member_audience.clone().unwrap_or_else(|| learning::Audience::Community {
+                audiences.push(learning::Audience::Community {
                     domain: binding.domain.clone(),
-                }));
-            }
-            if audiences.is_empty() {
-                audiences.push(learning::Audience::Global);
+                });
+                if let Some(audience) = &member_audience {
+                    audiences.push(audience.clone());
+                }
             }
             let knowledge_stamps = audiences.into_iter().map(|audience| {
                 learning::context_stamp(&store, &audience)
@@ -159,6 +163,7 @@ pub(crate) async fn run(
                 .map_err(|_| Error::Revoked)?;
             let checked_behavior = behavior.clone();
             let guard: live::Guard = Arc::new(move || checked_behavior.is_current(&store) && identity()
+                && document_tracker.current(&store)
                 && knowledge::replication::documents_stamp(&store)
                     .is_ok_and(|current| current == documents_stamp)
                 && knowledge_stamps.iter().all(|(audience, stamp)| {
@@ -230,13 +235,13 @@ pub(crate) async fn run(
             _ => None,
         };
         let mut knowledge = {
-            let static_hits = if job.sources.enabled {
+            let static_hits = if sources.enabled {
                 memory::lock(job.memory).knowledge(job.store, &asked.focus())
             } else {
                 Vec::new()
             };
             let store = Arc::clone(job.store);
-            let sources = job.sources.clone();
+            let sources = sources.clone();
             let query = asked.knowledge_query();
             let selected = tokio::task::spawn_blocking(move || {
                 sources.reply_measured(&store, &query, local_id, static_hits)
@@ -256,7 +261,7 @@ pub(crate) async fn run(
             &asked,
             job.transcript,
             local_id,
-            job.sources,
+            &sources,
         );
         let meme_lines = meme::render_inject_lines(&meme_hits.hits);
         // C: 【群里叫法】 from channels.json — independent of snapshot / knowledge.
@@ -419,7 +424,7 @@ pub(crate) async fn run(
             job.tools_cfg,
             job.store,
             local_id,
-            job.sources,
+            &sources,
             live,
         );
         if !current() {

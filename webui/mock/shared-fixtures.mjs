@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createNotifyState } from './notify-fixtures.mjs';
+import { createContentFixture } from './content-fixtures.mjs';
 
 const empty = Object.freeze({});
 const notifyPath = '/api/notify/llm';
@@ -31,6 +32,8 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   let unknownNext = '';
   let absentNext = '';
   const calls = [];
+  const management = createContentFixture();
+  let managementActive = false;
   const current = () => isolated ? destination : notify;
   const readSettings = state => structuredClone(state.route('GET', '/api/notify')[1].data);
   const metadata = () => {
@@ -51,6 +54,13 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     if (write && !binding || binding && !matches(binding, meta.binding)) return fail(409, 'shared_binding_changed', '保存节点或成员版本已变化，草稿已保留。');
     if (write && !meta.writable) return fail(503, 'shared_unavailable', '当前保存节点暂不可用');
     if(write&&operation===absentNext){absentNext='';return fail(503,'shared_outcome_unknown','请求结果未知','unknown');}
+    const managed = management.route(operation,payload);
+    if(managed){
+      const answer=management.after(operation,managed);answer[1].shared_edit=meta;
+      if(write)record({path:`/api/notify/shared/${operation}`,method:'POST',patch:structuredClone(payload),binding:structuredClone(binding)});
+      if(write&&answer[1].success&&operation===loseNext){loseNext='';return {lost:true};}
+      return answer;
+    }
     let legacy = (write ? writeOperations : readOperations)[operation];
     let body = payload;
     let query = new URLSearchParams();
@@ -83,6 +93,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     if (!answer) return fail(404, 'fixture_missing', `缺少夹具 ${operation}`);
     answer = structuredClone(answer);
     const data = answer[1].data;
+    if(operation==='knowledge_list'&&managementActive&&data?.docs)data.docs.push(...management.documents());
     if (operation === 'settings' || operation === 'config' && answer[1].success) {
       const runtime = new Set(['stickers', 'participation', 'kb_stats', 'meme_stats']);
       answer[1].data = { revision: data.revision, secret_revision: data.secret_revision, config: { llm: data.config.llm },
@@ -99,6 +110,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   return {
     route,
     control(body) {
+      if(body.management){managementActive=true;management.control(body.management);}
       if (body.reset) {
         isolated = true; destination = createNotifyState(); writer = body.writer || 'ny'; generation++;
         destination.setMode('bot-takeover'); calls.length = 0; loseNext = ''; unknownNext = '';absentNext='';

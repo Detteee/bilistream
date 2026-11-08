@@ -136,7 +136,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     const binding = sharedBinding(data);
     const row = selected();
     const body = { type: element('type').value, expected_revision: row?.entry.revision || 0,
-      operation_id: crypto.randomUUID(), enabled: element('enabled').checked };
+      operation_id: crypto.randomUUID(), operation_epoch:data.operation_epoch, enabled: element('enabled').checked };
     if (body.type === 'persona') Object.assign(body, { persona_id: element('persona').value, character_id: element('character').value });
     else {
       const depicted = element('depicted').value.split('\n').map(value => value.trim()).filter(Boolean).map(line => {

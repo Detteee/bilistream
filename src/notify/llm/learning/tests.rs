@@ -7,6 +7,7 @@ use crate::storage::Store;
 
 mod quality;
 mod policy;
+mod channels;
 
 struct Temp(PathBuf);
 
@@ -53,6 +54,7 @@ fn guard() -> Guard {
         },
         link_generation: 0,
         permission_generation: "permitted-v1".into(),
+        retirement_epoch: 0,
     }
 }
 
@@ -976,7 +978,7 @@ fn sql_episode_replication_preserves_current_payload_without_retained_audit() {
         assert!(changes(store, 10).unwrap().is_empty());
         assert!(matches!(
             revert_preview(store, &learned.change_id),
-            Err(Error::NotFound)
+            Err(Error::HistoryPruned)
         ));
         assert_eq!(
             recall(store, "testgame", &learned.value.audience, now(), 8).unwrap(),
@@ -1075,7 +1077,7 @@ fn bounded_batches_and_revision_retention_preserve_curated_docs_and_sources() {
     assert_eq!(changes(&store, 100).unwrap().len(), MAX_TARGET_CHANGES);
     assert!(matches!(
         revert_preview(&store, &original_id),
-        Err(Error::NotFound)
+        Err(Error::HistoryPruned)
     ));
     let conn = knowledge::open(&store).unwrap();
     validate_replica(&conn).unwrap();

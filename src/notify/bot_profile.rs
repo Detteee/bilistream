@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
 mod resources;
+mod lifecycle;
+pub(crate) use lifecycle::{activate_lifecycle, lifecycle_upgrade_status};
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changing as resources_changing;
 pub(crate) use resources::changed_locked as resources_changed_locked;
@@ -21,9 +23,32 @@ pub const PENDING_RECORD: &str = "notify-bot-profile-pending";
 pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const SCHEMA: u8 = 3;
+pub(crate) const SUPPORTED_SCHEMA: u8 = 4;
 
-fn legacy_schema() -> u8 {
-    1
+pub(crate) fn supported_schema(schema: u8) -> bool {
+    (SCHEMA..=SUPPORTED_SCHEMA).contains(&schema)
+}
+
+pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
+    super::llm::learning::lifecycle_state(store)
+        .map(|state| {
+            if state.is_some() {
+                SUPPORTED_SCHEMA
+            } else {
+                SCHEMA
+            }
+        })
+        .map_err(|error| io::Error::other(error.to_string()))
+}
+
+pub(crate) fn published_schema(store: &Store) -> io::Result<u8> {
+    Ok(load(store)?.map_or(SCHEMA, |meta| meta.schema.max(SCHEMA)))
+}
+
+pub(crate) fn runtime_schema() -> u8 {
+    super::local_bot_profile()
+        .and_then(|status| status.schema)
+        .unwrap_or(SCHEMA)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,7 +69,6 @@ impl Stamp {
 pub struct Meta {
     /// Persisted semantics, distinct from the transport envelope. Only the
     /// selected writer may upgrade an existing installation's policy.
-    #[serde(default = "legacy_schema")]
     pub schema: u8,
     pub stamp: Stamp,
     pub send_revision: u64,
@@ -65,6 +89,8 @@ pub struct Meta {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<u8>,
     pub revision: u64,
     pub writer: String,
     pub send_revision: u64,
@@ -102,6 +128,7 @@ pub fn status(store: &Store) -> io::Result<Status> {
         return Ok(result);
     };
     result.revision = meta.stamp.revision;
+    result.schema = (meta.schema > SCHEMA).then_some(meta.schema);
     result.writer = meta.stamp.writer.clone();
     result.send_revision = meta.send_revision;
     result.credentials_generation = meta.credentials_generation;
@@ -114,7 +141,8 @@ pub fn status(store: &Store) -> io::Result<Status> {
     let credentials =
         credentials::parse_meta(snapshot.get(credentials::CREDENTIALS_RECORD).cloned())?;
     let binding = store::parse_openid(snapshot.get(store::OPENID_RECORD).cloned())?;
-    result.profile_current = meta.schema == SCHEMA
+    let expected_schema = active_schema(store)?;
+    result.profile_current = meta.schema == expected_schema
         && meta.credentials_generation == credentials.generation
         && meta.binding
             == (Stamp {
@@ -128,7 +156,7 @@ pub fn status(store: &Store) -> io::Result<Status> {
         Some("text_publication_pending")
     } else if !result.text_data_current {
         Some("text_data_pending")
-    } else if meta.schema != SCHEMA {
+    } else if meta.schema != expected_schema {
         Some("profile_pending")
     } else if !result.profile_current {
         Some("credentials_pending")
@@ -283,7 +311,7 @@ pub(crate) fn valid_receipt(receipt: &str) -> bool {
 pub(crate) fn parse_meta(doc: Option<Document>) -> io::Result<Option<Meta>> {
     doc.map(|doc| {
         let meta: Meta = serde_json::from_value(doc.value).map_err(|_| invalid())?;
-        if !(1..=SCHEMA).contains(&meta.schema)
+        if !supported_schema(meta.schema)
             || !meta.stamp.valid()
             || meta.send_revision == 0
             || meta.send_revision > meta.stamp.revision
@@ -442,14 +470,21 @@ fn bump_tx(
     send_changed: bool,
     resources: Option<&resources::Snapshot>,
     unchanged_control_groups: Option<&HashSet<u32>>,
+    target_schema: Option<u8>,
 ) -> io::Result<()> {
     if !valid_receipt(receipt) || !valid_node(writer) {
         return Err(invalid());
     }
     let previous = parse_meta(tx.read(RECORD)?)?;
-    let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != SCHEMA);
-    canonicalize_policy_tx(tx)?;
-    memory::canonicalize_tx(tx)?;
+    let schema = target_schema.unwrap_or_else(|| {
+        previous
+            .as_ref()
+            .map_or(SCHEMA, |meta| meta.schema.max(SCHEMA))
+    });
+    if !supported_schema(schema) || previous.as_ref().is_some_and(|meta| meta.schema > schema) {
+        return Err(invalid());
+    }
+    let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != schema);
     let revision = previous
         .as_ref()
         .map_or(0, |meta| meta.stamp.revision)
@@ -461,7 +496,7 @@ fn bump_tx(
         None => resources.ok_or_else(invalid)?.ensure_binding(tx)?,
     };
     let meta = Meta {
-        schema: SCHEMA,
+        schema,
         stamp: Stamp {
             revision,
             writer: writer.to_string(),
@@ -517,27 +552,6 @@ fn control_group_ids(before: &Value, after: &Value) -> io::Result<HashSet<u32>> 
         .into_iter()
         .filter_map(|(id, openid)| (new.get(&id) == Some(&openid)).then_some(id))
         .collect())
-}
-
-/// Called only inside an already authorized profile transaction. Reads keep
-/// legacy preferences usable but never manufacture a new profile revision.
-fn canonicalize_policy_tx(tx: &mut Transaction<'_>) -> io::Result<bool> {
-    let Some(doc) = tx.read(store::CONFIG_RECORD)? else { return Ok(false) };
-    if doc.value.pointer("/llm/talk").is_some_and(Value::is_u64)
-        && doc.value.pointer("/llm/reply_tasks_per_hour").is_some()
-        && doc
-            .value
-            .pointer("/llm/decide/hourly_limit_enabled")
-            .is_some()
-    {
-        return Ok(false);
-    }
-    let cfg = store::parse_config(Some(doc))?.0;
-    tx.write(
-        store::CONFIG_RECORD,
-        serde_json::to_value(cfg).map_err(|_| invalid())?,
-    )?;
-    Ok(true)
 }
 
 fn validate_size_tx(tx: &Transaction<'_>) -> io::Result<()> {
@@ -661,10 +675,8 @@ where
         let before = projection(tx)?;
         let memory_before = tx.revision(memory::MEMORY_RECORD)?;
         let result = edit(tx)?;
-        let policy_changed =
-            parse_meta(tx.read(RECORD)?)?.is_some_and(|meta| meta.schema != SCHEMA);
         let after = projection(tx)?;
-        let send_changed = before != after || policy_changed;
+        let send_changed = before != after;
         let changed = send_changed || memory_before != tx.revision(memory::MEMORY_RECORD)?;
         if changed {
             let control_groups = if tx.revision(super::bot_control::RECORD)?.is_some() {
@@ -684,6 +696,7 @@ where
                 send_changed,
                 resources.as_ref(),
                 control_groups.as_ref(),
+                None,
             )?;
         }
         Ok((result, changed))
@@ -731,7 +744,15 @@ pub(crate) fn begin_text_edit(store: &Store, current_receipt: &str) -> io::Resul
     store.transaction(move |tx| {
         guard.check(tx)?;
         if parse_meta(tx.read(RECORD)?)?.is_none() {
-            bump_tx(tx, &guard.writer, &receipt, true, resources.as_ref(), None)?;
+            bump_tx(
+                tx,
+                &guard.writer,
+                &receipt,
+                true,
+                resources.as_ref(),
+                None,
+                None,
+            )?;
         }
         let mut meta = parse_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
         meta.text_pending = true;
@@ -744,6 +765,7 @@ pub(crate) fn begin_text_edit(store: &Store, current_receipt: &str) -> io::Resul
 pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     let guard = WriteGuard::capture(store)?;
     let receipt = receipt.to_string();
+    let schema = active_schema(store)?;
     let behavior = super::llm::learning::behavior_index(store)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let resources = if guard.base.is_none() {
@@ -753,7 +775,15 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
     };
     store.transaction(move |tx| {
         guard.check(tx)?;
-        bump_tx(tx, &guard.writer, &receipt, false, resources.as_ref(), None)?;
+        bump_tx(
+            tx,
+            &guard.writer,
+            &receipt,
+            false,
+            resources.as_ref(),
+            None,
+            Some(schema),
+        )?;
         let mut meta = parse_meta(tx.read(RECORD)?)?.ok_or_else(invalid)?;
         meta.behavior_fingerprints = behavior;
         write_meta(tx, &meta)
@@ -765,7 +795,7 @@ pub(crate) fn publish_text(store: &Store, receipt: &str) -> io::Result<()> {
 /// Only the selected writer seeds existing installations. A never-saved empty
 /// standby cannot invent the canonical bot while waiting for its first copy.
 pub fn seed(store: &Store) -> io::Result<bool> {
-    if load(store)?.is_some_and(|meta| meta.schema == SCHEMA) {
+    if load(store)?.is_some_and(|meta| supported_schema(meta.schema)) {
         return Ok(false);
     }
     let guard = WriteGuard::capture(store)?;
@@ -777,7 +807,15 @@ pub fn seed(store: &Store) -> io::Result<bool> {
         if tx.read(store::CONFIG_RECORD)?.is_none() {
             return Ok(false);
         }
-        bump_tx(tx, &guard.writer, &receipt, true, Some(&resources), None)?;
+        bump_tx(
+            tx,
+            &guard.writer,
+            &receipt,
+            true,
+            Some(&resources),
+            None,
+            None,
+        )?;
         Ok(true)
     })
 }
@@ -786,7 +824,7 @@ pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Resul
     let Some(meta) = parse_meta(snapshot.get(RECORD).cloned())? else {
         return Ok(None);
     };
-    if meta.schema != SCHEMA
+    if !supported_schema(meta.schema)
         || meta.text_pending
         || pending_stamp(snapshot.get(PENDING_META_RECORD).cloned())?
             .is_some_and(|stamp| stamp > meta.stamp)
@@ -807,7 +845,7 @@ pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Resul
         return Ok(None);
     }
     let copy = Copy {
-        schema: SCHEMA,
+        schema: meta.schema,
         meta,
         settings: Settings::from_config(&cfg),
         secrets: store::llm_secrets_copy(snapshot.get(store::SECRETS_RECORD).cloned())?,
@@ -824,8 +862,8 @@ pub(crate) fn export_snapshot(snapshot: &HashMap<String, Document>) -> io::Resul
 
 impl Copy {
     pub fn validate(&self) -> io::Result<()> {
-        if self.schema != SCHEMA
-            || self.meta.schema != SCHEMA
+        if !supported_schema(self.schema)
+            || self.meta.schema != self.schema
             || !self.meta.stamp.valid()
             || self.meta.text_pending
             || self.meta.send_revision == 0
@@ -939,6 +977,9 @@ pub(crate) fn finish_pending_at(
     let Some(copy) = pending(store)? else {
         return Ok(false);
     };
+    if copy.meta.schema != active_schema(store)? {
+        return Err(invalid());
+    }
     if copy.meta.behavior_fingerprints
         != super::llm::learning::behavior_index(store)
             .map_err(|error| io::Error::other(error.to_string()))?
@@ -1001,7 +1042,23 @@ impl Copy {
 /// positive values; a stale or duplicate copy never resurrects removed state.
 pub(crate) fn stage_tx(tx: &mut Transaction<'_>, copy: &Copy) -> io::Result<bool> {
     copy.validate()?;
-    let current = parse_meta(tx.read(RECORD)?)?.map(|meta| meta.stamp);
+    let current = parse_meta(tx.read(RECORD)?)?;
+    if current
+        .as_ref()
+        .is_some_and(|meta| meta.schema > copy.schema)
+    {
+        return Err(invalid());
+    }
+    if tx
+        .read(PENDING_RECORD)?
+        .filter(|doc| !doc.value.is_null())
+        .map(|doc| serde_json::from_value::<Copy>(doc.value).map_err(|_| invalid()))
+        .transpose()?
+        .is_some_and(|pending| pending.schema > copy.schema)
+    {
+        return Err(invalid());
+    }
+    let current = current.map(|meta| meta.stamp);
     let pending = pending_stamp(tx.read(PENDING_META_RECORD)?)?;
     if current
         .into_iter()
@@ -1034,6 +1091,12 @@ pub(crate) fn apply_tx(
         return Ok(false);
     }
     let previous = parse_meta(tx.read(RECORD)?)?;
+    if previous
+        .as_ref()
+        .is_some_and(|meta| meta.schema > copy.schema)
+    {
+        return Err(invalid());
+    }
     if previous
         .as_ref()
         .is_some_and(|meta| meta.stamp >= copy.meta.stamp)

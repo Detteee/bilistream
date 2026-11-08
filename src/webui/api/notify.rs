@@ -1658,12 +1658,10 @@ pub(crate) async fn peer_openid_pull(
         notify::openid_sync::peer_supports_group_watch(&from),
         group_flag,
     );
-    let bot_profile_sync = notify::openid_sync::pull_sends_bot_profile(
-        notify::openid_sync::peer_supports_bot_profile(&from),
-        headers
-            .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
-            .and_then(|value| value.to_str().ok()),
-    );
+    let profile_version = headers
+        .get(crate::cluster::peer_auth::NOTIFY_BOT_PROFILE_SYNC_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let local = local_node_id().await;
     let result = tokio::task::spawn_blocking(move || {
         // A list saved before this build has revision 0. Seed it before the
@@ -1677,6 +1675,15 @@ pub(crate) async fn peer_openid_pull(
                     .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
             }
         }
+        let _publication = notify::llm::knowledge::replication::publication(&store)
+            .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
+        let required_schema = notify::bot_profile::published_schema(&store)
+            .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
+        let bot_profile_sync = notify::openid_sync::pull_sends_bot_profile(
+            notify::openid_sync::peer_supports_bot_profile(&from, required_schema),
+            profile_version.as_deref(),
+            required_schema,
+        );
         notify::openid_sync::serve_pull(
             &store,
             &from,

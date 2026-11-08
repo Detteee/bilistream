@@ -5,6 +5,7 @@ use rusqlite::{params, Connection};
 use serde_json::json;
 
 use super::{DocKind, DocMeta, Error, Selection, Store};
+use super::lineage::{self, Hit, UseTracker};
 use crate::ai_usage::{Omission, OmissionKind};
 use crate::notify::config::{KnowledgeReply, KnowledgeSource, LlmConfig};
 
@@ -17,6 +18,8 @@ pub(crate) struct SourcePlan {
     caption_packs: Vec<String>,
     caption_docs: Vec<String>,
     glossary_enabled: bool,
+    community: Option<super::super::learning::Domain>,
+    tracker: UseTracker,
     /// Explicit public-document grants; absent retains the legacy QQ audience.
     bili_grants: Option<HashSet<String>>,
 }
@@ -28,6 +31,17 @@ impl Default for SourcePlan {
 }
 
 impl SourcePlan {
+    pub(crate) fn with_community(&self, domain: Option<&super::super::learning::Domain>) -> Self {
+        let mut plan = self.clone();
+        plan.community = domain.cloned();
+        plan.tracker = UseTracker::default();
+        plan
+    }
+
+    pub(crate) fn tracker(&self) -> UseTracker {
+        self.tracker.clone()
+    }
+
     pub(crate) fn fingerprint(&self) -> String {
         let mut grants = self
             .bili_grants
@@ -139,6 +153,8 @@ impl SourcePlan {
             caption_packs: cfg.caption_prefer_packs(),
             caption_docs: cfg.caption_prefer_docs(),
             glossary_enabled: cfg.tools.meme_glossary_enabled,
+            community: None,
+            tracker: UseTracker::default(),
             bili_grants: None,
         }
     }
@@ -266,13 +282,21 @@ impl SourcePlan {
         let mut out = structured
             .fragments
             .into_iter()
-            .map(|fragment| fragment.text)
+            .map(|fragment| Hit {
+                text: fragment.text,
+                uses: fragment.document_uses,
+            })
             .collect::<Vec<_>>();
         if out.is_empty() {
             out = self.reply_documents(store, query, local_id);
         }
-        out.extend(learned(store, query));
-        let mut selected = bounded_measured(out, super::FTS_LIMIT, super::FTS_CHARS);
+        out.extend(
+            learned(store, query, self.community.as_ref())
+                .into_iter()
+                .map(Hit::authored),
+        );
+        let mut selected = fit_document_hits(out, None, super::FTS_LIMIT, super::FTS_CHARS);
+        self.tracker.adopt(&selected.document_uses);
         let mut used = selected
             .lines
             .iter()
@@ -309,7 +333,7 @@ impl SourcePlan {
         selected
     }
 
-    fn reply_documents(&self, store: &Store, query: &str, local_id: Option<u32>) -> Vec<String> {
+    fn reply_documents(&self, store: &Store, query: &str, local_id: Option<u32>) -> Vec<Hit> {
         let docs = self
             .eligible(store, local_id, false, false)
             .unwrap_or_default();
@@ -323,7 +347,7 @@ impl SourcePlan {
                 self.usage(&doc.id, &doc.source_pack, doc.kind).reply == KnowledgeReply::Always
             })
             .collect::<Vec<_>>();
-        super::pin_from_docs(
+        pin(
             store,
             &pin_ids(&always, query, self),
             local_id,
@@ -340,7 +364,10 @@ impl SourcePlan {
         local_id: Option<u32>,
     ) -> Vec<String> {
         bounded(
-            self.reply_documents(store, query, local_id),
+            self.reply_documents(store, query, local_id)
+                .into_iter()
+                .map(|hit| hit.text)
+                .collect(),
             super::FTS_LIMIT,
             super::FTS_CHARS,
         )
@@ -358,7 +385,7 @@ impl SourcePlan {
         let docs = self.eligible(store, None, true, true).unwrap_or_default();
         let mut hits = search(store, query, &docs).unwrap_or_default();
         if hits.is_empty() {
-            hits = super::pin_from_docs(
+            hits = pin(
                 store,
                 &pin_ids(&docs, query, self),
                 None,
@@ -367,12 +394,14 @@ impl SourcePlan {
             );
         }
         // Caption 800-char chunks vs 480 budget: excerpt/skip, never take_while-stop (D).
-        super::fit_hits_measured(
+        let selected = fit_document_hits(
             hits,
-            query,
+            Some(query),
             super::CAPTION_FTS_LIMIT,
             super::CAPTION_FTS_CHARS,
-        )
+        );
+        self.tracker.adopt(&selected.document_uses);
+        selected
     }
 
     pub fn tool_search(
@@ -383,47 +412,56 @@ impl SourcePlan {
     ) -> Result<Vec<String>, Error> {
         let mut hits = search(store, query, &self.eligible(store, local_id, false, true)?)?;
         if self.enabled {
-            hits.extend(learned(store, query));
+            hits.extend(
+                learned(store, query, self.community.as_ref())
+                    .into_iter()
+                    .map(Hit::authored),
+            );
         }
-        Ok(bounded(hits, super::FTS_LIMIT, super::FTS_CHARS))
+        let selected = fit_document_hits(hits, None, super::FTS_LIMIT, super::FTS_CHARS);
+        self.tracker.adopt(&selected.document_uses);
+        Ok(selected.lines)
     }
 }
 
-fn learned(store: &Store, query: &str) -> Vec<String> {
+fn learned(
+    store: &Store,
+    query: &str,
+    community: Option<&super::super::learning::Domain>,
+) -> Vec<String> {
     use super::super::learning::{self, Audience, Kind};
-    learning::recall(
-        store,
-        query,
-        &Audience::Global,
-        super::now_secs(),
-        super::FTS_LIMIT,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|entry| matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary))
-    .map(|entry| {
-        format!(
-            "[学习·{}·{:?}] {}{}",
-            entry.value.topic,
-            entry.value.status,
-            entry.value.text,
-            if entry.value.context.is_empty() {
-                String::new()
-            } else {
-                format!("（{}）", entry.value.context)
-            }
-        )
-    })
-    .collect()
+    let audience = community.map_or(Audience::Global, |domain| Audience::Community {
+        domain: domain.clone(),
+    });
+    learning::recall(store, query, &audience, super::now_secs(), super::FTS_LIMIT)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary))
+        .map(|entry| {
+            format!(
+                "[学习·{}·{:?}] {}{}",
+                entry.value.topic,
+                entry.value.status,
+                entry.value.text,
+                if entry.value.context.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", entry.value.context)
+                }
+            )
+        })
+        .collect()
 }
 
 /// Reply-path budget. Oversize hits are **skipped** (not `take_while`-stopped) so
 /// a later short hit can still land. Caption uses [`super::fit_hits`] instead,
 /// which also excerpts around the query.
+#[cfg(test)]
 fn bounded(lines: Vec<String>, slots: usize, chars: usize) -> Vec<String> {
     bounded_measured(lines, slots, chars).lines
 }
 
+#[cfg(test)]
 fn bounded_measured(lines: Vec<String>, slots: usize, chars: usize) -> Selection {
     let mut skipped = lines.iter().filter(|line| !line.is_empty()).count();
     let mut skipped_chars = lines.iter().map(|line| line.chars().count()).sum::<usize>();
@@ -456,7 +494,67 @@ fn bounded_measured(lines: Vec<String>, slots: usize, chars: usize) -> Selection
     Selection {
         lines: out,
         omissions,
+        document_uses: Vec::new(),
     }
+}
+
+fn fit_document_hits(hits: Vec<Hit>, query: Option<&str>, slots: usize, chars: usize) -> Selection {
+    let mut selected = Selection::default();
+    let mut skipped = hits.iter().filter(|hit| !hit.text.is_empty()).count();
+    let mut skipped_chars = hits
+        .iter()
+        .map(|hit| hit.text.chars().count())
+        .sum::<usize>();
+    let mut used = 0usize;
+    let mut excerpts = 0usize;
+    let mut excerpt_chars = 0usize;
+    for hit in hits {
+        if selected.lines.len() >= slots {
+            break;
+        }
+        let cost = hit.text.chars().count();
+        let remaining = chars.saturating_sub(used);
+        let text = if cost <= remaining {
+            hit.text
+        } else if hit.uses.iter().all(|selected| selected.block_id.is_none()) {
+            let Some(text) =
+                query.and_then(|query| super::excerpt_for_query(&hit.text, query, remaining))
+            else {
+                continue;
+            };
+            text
+        } else {
+            continue;
+        };
+        let chosen = text.chars().count();
+        if chosen == 0 || chosen > remaining {
+            continue;
+        }
+        used += chosen;
+        skipped = skipped.saturating_sub(1);
+        skipped_chars = skipped_chars.saturating_sub(cost);
+        if chosen < cost {
+            excerpts += 1;
+            excerpt_chars += cost - chosen;
+        }
+        selected.lines.push(text);
+        selected.document_uses.extend(hit.uses);
+    }
+    if skipped > 0 {
+        selected.omissions.push(Omission {
+            kind: OmissionKind::KnowledgeSkipped,
+            items: Some(skipped.min(u32::MAX as usize) as u32),
+            chars: Some(skipped_chars as u64),
+        });
+    }
+    if excerpts > 0 {
+        selected.omissions.push(Omission {
+            kind: OmissionKind::KnowledgeExcerpt,
+            items: Some(excerpts.min(u32::MAX as usize) as u32),
+            chars: Some(excerpt_chars as u64),
+        });
+    }
+    selected
 }
 
 fn pin_ids(docs: &[DocMeta], query: &str, plan: &SourcePlan) -> Vec<String> {
@@ -503,7 +601,7 @@ fn pin_ids(docs: &[DocMeta], query: &str, plan: &SourcePlan) -> Vec<String> {
         .collect()
 }
 
-fn search(store: &Store, query: &str, docs: &[DocMeta]) -> Result<Vec<String>, Error> {
+fn search(store: &Store, query: &str, docs: &[DocMeta]) -> Result<Vec<Hit>, Error> {
     let query = super::fts_query(query);
     if query.is_empty() || docs.is_empty() {
         return Ok(Vec::new());
@@ -511,19 +609,98 @@ fn search(store: &Store, query: &str, docs: &[DocMeta]) -> Result<Vec<String>, E
     let ids = serde_json::to_string(&docs.iter().map(|doc| &doc.id).collect::<Vec<_>>())
         .map_err(|_| Error::BadScope)?;
     let conn = super::open(store)?;
-    let mut stmt=conn.prepare("SELECT chunks_fts.text,docs.title FROM chunks_fts JOIN docs ON docs.id=chunks_fts.doc_id WHERE chunks_fts MATCH ?1 AND docs.id IN (SELECT value FROM json_each(?2)) ORDER BY chunks_fts.rank LIMIT 3").map_err(Error::Db)?;
+    let mut stmt=conn.prepare("SELECT chunks.text,chunks.doc_id,chunks.block_id FROM chunks_fts JOIN chunks ON chunks.id=chunks_fts.rowid WHERE chunks_fts MATCH ?1 AND chunks.doc_id IN (SELECT value FROM json_each(?2)) ORDER BY chunks_fts.rank LIMIT 32").map_err(Error::Db)?;
     let rows = stmt
         .query_map(params![query, ids], |row| {
             let text: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            Ok(if title.is_empty() {
-                text
-            } else {
-                format!("[{title}] {text}")
-            })
+            Ok((
+                text,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(Error::Db)?;
-    rows.collect::<Result<_, _>>().map_err(Error::Db)
+    let mut hits = Vec::new();
+    for row in rows {
+        let (text, id, block_id) = row.map_err(Error::Db)?;
+        let Some(doc) = docs.iter().find(|doc| doc.id == id) else {
+            continue;
+        };
+        let Ok(Some(uses)) = lineage::chunk_use(store, &conn, doc, block_id.as_deref()) else {
+            continue;
+        };
+        hits.push(Hit {
+            text: if doc.title.is_empty() {
+                text
+            } else {
+                format!("[{}] {text}", doc.title)
+            },
+            uses,
+        });
+        if hits.len() == super::FTS_LIMIT {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+fn pin(
+    store: &Store,
+    ids: &[String],
+    local_id: Option<u32>,
+    slots: usize,
+    chars: usize,
+) -> Vec<Hit> {
+    let Ok(conn) = super::open(store) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    let mut used = 0usize;
+    for id in ids.iter().take(256) {
+        if hits.len() >= slots {
+            break;
+        }
+        let Ok(Some(doc)) = super::documents::read(&conn, id) else {
+            continue;
+        };
+        if !doc.meta.scope.visible_to(local_id) {
+            continue;
+        }
+        let Ok(mut statement) = conn
+            .prepare("SELECT text,block_id FROM chunks WHERE doc_id=?1 ORDER BY ordinal LIMIT 32")
+        else {
+            continue;
+        };
+        let Ok(rows) = statement.query_map([id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) else {
+            continue;
+        };
+        for (text, block_id) in rows.flatten() {
+            let Ok(Some(uses)) = lineage::chunk_use(store, &conn, &doc.meta, block_id.as_deref())
+            else {
+                continue;
+            };
+            let text = if doc.meta.title.is_empty() {
+                text
+            } else {
+                format!("[{}] {text}", doc.meta.title)
+            };
+            let text = if uses.iter().all(|selected| selected.block_id.is_none()) {
+                super::truncate_chars(&text, 320)
+            } else {
+                text
+            };
+            let cost = text.chars().count();
+            if used + cost > chars {
+                continue;
+            }
+            used += cost;
+            hits.push(Hit { text, uses });
+            break;
+        }
+    }
+    hits
 }
 
 #[cfg(test)]

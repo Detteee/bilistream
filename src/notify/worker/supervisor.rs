@@ -497,6 +497,7 @@ impl Worker {
     pub(super) fn sink(&self) -> Option<QqSink> {
         let secret = self.secret.clone()?;
         Some(QqSink {
+            current: None,
             http: self.http.clone(),
             tokens: Arc::clone(&self.tokens),
             permit: Some(self.owner_permit.clone()?),

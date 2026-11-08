@@ -11,6 +11,7 @@ import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-ll
 import { providerSummary } from './notify-llm-provider-browser.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { memoryPage, memoryRowKey } from './notify-llm-view.js';
+import { openContent } from './notify-content.js';
 import {
   GATE_PROCESS_STAGES,
   gateNodeState,
@@ -965,10 +966,10 @@ function renderMemoryInto(doc, els, current, disabled = false) {
     const remove = doc.createElement('button');
     remove.type = 'button';
     remove.className = 'btn-ghost compact-btn btn-danger notify-llm-memory-delete';
-    remove.textContent = '删除';
+    remove.textContent = item.entry_id ? '管理当前内容' : item.learned_ids?.length ? '查看逐条备注' : '删除';
     remove.disabled = disabled || state.memoryPending || current?.memoryCleanupPending || !item.id;
-    remove.setAttribute('aria-label', `删除 ${title.textContent} 的这条${kind.textContent}`);
-    remove.addEventListener('click', () => item.kind === 'episode'
+    remove.setAttribute('aria-label', `${item.entry_id || item.learned_ids?.length ? '管理' : '删除'} ${title.textContent} 的这条${kind.textContent}`);
+    remove.addEventListener('click', () => item.entry_id ? openContent({id:item.entry_id},doc) : item.learned_ids?.length ? openContent({id:item.learned_ids[0],domain:item.selection?.audience?.domain},doc) : item.kind === 'episode'
       ? handlers.deleteMemory?.(item.local_id, item.id, item.memory_revision==null?undefined:item,sharedBinding(current))
       : handlers.deleteMember?.(item.local_id, item.key, item.title,item.memory_revision==null?undefined:item,sharedBinding(current)));
     head.append(kind, title, remove);
@@ -1010,6 +1011,10 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       meta.append(mark);
     }
     row.append(head, text, meta);
+    for(const [index,id] of (item.learned_ids || []).entries()) {
+      const open=doc.createElement('button');open.type='button';open.className='btn-secondary';open.textContent=`查看 / 管理第 ${index+1} 条当前备注`;
+      open.addEventListener('click',()=>openContent({id,domain:item.selection?.audience?.domain},doc));row.append(open);
+    }
     return row;
     }));
     if (!selected) {

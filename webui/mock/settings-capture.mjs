@@ -11,6 +11,7 @@ import { checkLearning } from './learning-checks.mjs';
 import { checkResourceDetails } from './resource-checks.mjs';
 import { checkNotifyScopes } from './notify-scope-checks.mjs';
 import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
+import { checkContentManagement } from './content-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -99,7 +100,8 @@ try {
       heldStickerRequest = null;
       await command('network.continueRequest', { request });
     } };
-  if (process.env.MOCK_CHECKS === 'notify-scopes') await checkNotifyScopes(tools);
+  if (process.env.MOCK_CHECKS === 'content') await checkContentManagement(tools);
+  else if (process.env.MOCK_CHECKS === 'notify-scopes') await checkNotifyScopes(tools);
   else if (process.env.MOCK_CHECKS === 'qq-admin') await checkQqMemoryAdministrators(tools);
   else if (process.env.MOCK_CHECKS === 'learning') await checkLearning(tools);
   else if (process.env.MOCK_CHECKS === 'resources') await checkResourceDetails(tools);

@@ -559,3 +559,220 @@ async fn browser_source_checks_origin_and_auth_then_reports_one_forward_with_unk
     assert_eq!(reread["data"]["config"]["llm"]["enabled"], true);
     assert_eq!(writer.calls.load(Ordering::SeqCst), previous + 2);
 }
+
+#[tokio::test]
+async fn signed_learning_clear_unknown_readback_and_current_edit_survive_history_removal() {
+    use crate::notify::llm::learning;
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let value = learning::Value {
+        kind: learning::Kind::Knowledge,
+        topic: "signed_learning_fact".into(),
+        predicate: "meaning".into(),
+        text: "Retained current fact".into(),
+        context: "An explicit operator fact".into(),
+        audience: learning::Audience::Global,
+        status: learning::Status::UserConfirmed,
+        evidence_ids: vec!["operator".into()],
+        valid_from: None,
+        expires_at: None,
+    };
+    let current = learning::update(
+        writer.store(),
+        &value.identity(),
+        0,
+        value,
+        vec![learning::Evidence {
+            id: "operator".into(),
+            source: learning::Source::Administrator {
+                principal: "signed_test".into(),
+                operation_id: "create_fact".into(),
+            },
+            audience: learning::Audience::Global,
+            public_topic: true,
+            observed_at: crate::storage::now(),
+            occurred_at: None,
+            excerpt: "Explicit management test".into(),
+        }],
+        learning::Author::Operator,
+        "create_fact",
+    )
+    .unwrap();
+    let (_, state) = source
+        .call("ny", json!({"operation":"learning_lifecycle","payload":{}}))
+        .await
+        .unwrap();
+    assert_eq!(state["data"]["active"], false);
+    let binding = state["shared_edit"]["binding"].clone();
+    let (status, activated) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"learning_activate","payload":{}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{activated}");
+    assert_eq!(activated["data"]["operation_epoch"], 1);
+    let (status, catalogue) = source.call("ny", json!({"binding":binding,"operation":"learning_catalogue","payload":{"q":"signed_learning_fact"}})).await.unwrap();
+    assert_eq!(status, 200, "{catalogue}");
+    assert_eq!(catalogue["data"]["total"], 1);
+    assert_eq!(catalogue["data"]["items"][0]["id"], current.id);
+    let (_, preview) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"learning_history_preview","payload":{}}),
+        )
+        .await
+        .unwrap();
+    let operation = json!({"epoch":preview["data"]["operation_epoch"],"id":"clear_signed_history"});
+    let command = json!({"binding":binding,"operation":"learning_history_clear","payload":{
+        "operation":operation,"selection":{"mode":"all","cutoff":preview["data"]["cutoff"],"clear_token":preview["data"]["clear_token"]}
+    }});
+    let client = reqwest::Client::new();
+    let calls = writer.calls.load(Ordering::SeqCst);
+    writer.hide_response.store(true, Ordering::SeqCst);
+    let response = client
+        .post(format!("{}/api/shared-forward-fixture", source.address))
+        .header("origin", &source.address)
+        .json(&command)
+        .send()
+        .await
+        .unwrap();
+    writer.hide_response.store(false, Ordering::SeqCst);
+    let unknown = response.json::<Value>().await.unwrap();
+    assert_eq!(unknown["data"]["outcome"], "unknown", "{unknown}");
+    assert_eq!(writer.calls.load(Ordering::SeqCst), calls + 1);
+    let (status, proof) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"learning_operation","payload":operation}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{proof}");
+    assert_eq!(proof["data"]["result"]["removed_count"], 1);
+    assert_eq!(
+        learning::entry(writer.store(), &current.id).unwrap(),
+        current
+    );
+    let (status, detail) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"learning_entry","payload":{"id":current.id}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["data"]["change_available"], false);
+    assert_eq!(detail["data"]["management_binding"]["kind"], "global");
+    assert!(detail["data"]["evidence"][0].get("source").is_none());
+    let edit = json!({"binding":binding,"operation":"learning_entry_edit","payload":{
+        "id":current.id,"binding":detail["data"]["management_binding"],"operation":{"epoch":1,"id":"edit_after_clear"},
+        "expected_revision":current.revision,"text":"Corrected without the old Change","context":current.value.context,
+        "status":"user_confirmed","valid_from":null,"expires_at":null
+    }});
+    let (status, edited) = source.call("ny", edit.clone()).await.unwrap();
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(
+        learning::entry(writer.store(), &current.id)
+            .unwrap()
+            .revision,
+        2
+    );
+    let (status, replay) = source.call("ny", edit).await.unwrap();
+    assert_eq!(status, 200, "{replay}");
+    assert_eq!(replay["data"]["receipt"], edited["data"]["receipt"]);
+    assert_eq!(
+        learning::entry(writer.store(), &current.id)
+            .unwrap()
+            .revision,
+        2
+    );
+    let (status, pruned) = source.call("ny", json!({"binding":binding,"operation":"learning_change_revert","payload":{
+        "binding":{"kind":"global"},"request":{"operation":{"epoch":1,"id":"revert_pruned_history"},"change_id":current.change_id,"expected_revision":2,"fields":[]}
+    }})).await.unwrap();
+    assert_eq!(status, 410, "{pruned}");
+    assert_eq!(pruned["data"]["code"], "history_pruned");
+}
+
+#[tokio::test]
+async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_caught_up() {
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    crate::notify::bot_profile::seed(writer.store()).unwrap();
+    let profile = crate::notify::bot_profile::status(writer.store()).unwrap();
+    assert!(
+        profile.profile_current && profile.text_data_current,
+        "{profile:?}"
+    );
+    let (_, members) = crate::notify::openid_sync::current_members(writer.store()).unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&"ny".into()) && members.contains(&"ca".into()));
+    let mut config = writer.store().read("config.json").unwrap().unwrap().value;
+    config["cluster"]["enabled"] = json!(true);
+    writer.store().write("config.json", config).unwrap();
+    let _guard = crate::cluster::tests::ClusterStateGuard::new();
+    let now = crate::storage::now();
+    let mut peer = crate::cluster::empty_node("ca", "ca", &source.address, 1, false, now);
+    peer.health = crate::cluster::ClusterHealth::healthy();
+    peer.last_seen = Some(now);
+    peer.notify_bot_profile_sync_version = Some(3);
+    peer.danmaku_bot_version = Some(4);
+    peer.notify_bot_profile = Some(profile.clone());
+    crate::cluster::cluster_state_write().nodes.clear();
+    let ready = || {
+        serde_json::to_value(
+            crate::notify::bot_profile::lifecycle_upgrade_status(writer.store()).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(ready()["all_members_ready"], false);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(ready()["all_members_ready"], false);
+    peer.notify_bot_profile_sync_version = Some(4);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(ready()["all_members_ready"], true);
+    peer.last_seen = Some(now.saturating_sub(10_000));
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(ready()["all_members_ready"], false);
+    peer.last_seen = Some(now);
+    peer.notify_bot_profile.as_mut().unwrap().pending_revision = Some(profile.revision + 1);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(ready()["all_members_ready"], false);
+    peer.notify_bot_profile = Some(profile.clone());
+    peer.notify_bot_profile.as_mut().unwrap().revision = profile.revision.saturating_sub(1);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(ready()["all_members_ready"], false);
+    peer.notify_bot_profile = Some(profile);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer);
+    let view = ready();
+    assert_eq!(view["all_members_ready"], true);
+    assert_eq!(view["members"].as_array().unwrap().len(), 2);
+    assert!(
+        crate::notify::llm::learning::lifecycle_state(writer.store())
+            .unwrap()
+            .is_none()
+    );
+}

@@ -1,5 +1,5 @@
 //! Active-owned account, policy and notice copies on authenticated member routes.
-use super::{PROTOCOL_VERSION, account, notices::state as notices, policy};
+use super::{account, notices::state as notices, policy};
 use crate::{config::Config, storage::Store};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -122,9 +122,19 @@ pub(crate) fn mark_pending() {
 }
 
 pub(crate) fn export(store: &Store) -> io::Result<Copy> {
-    let docs = store.read_many(&[account::RECORD, policy::RECORD, notices::RECORD])?;
+    let docs = store.read_many(&[
+        account::RECORD,
+        policy::RECORD,
+        notices::RECORD,
+        crate::notify::bot_profile::RECORD,
+    ])?;
+    let profile = crate::notify::bot_profile::parse_meta(
+        docs.get(crate::notify::bot_profile::RECORD).cloned(),
+    )?;
     Ok(Copy {
-        version: PROTOCOL_VERSION,
+        version: super::protocol_for_profile(
+            profile.map_or(crate::notify::bot_profile::SCHEMA, |profile| profile.schema),
+        ),
         account: docs
             .get(account::RECORD)
             .filter(|doc| !doc.value.is_null())
@@ -147,7 +157,7 @@ pub(crate) fn accept(
     from: &str,
     membership_revision: Option<u64>,
 ) -> io::Result<bool> {
-    if incoming.version != PROTOCOL_VERSION
+    if incoming.version != super::protocol_version(store)?
         || serde_json::to_vec(&incoming).map_err(|_| invalid())?.len() > MAX_BYTES
     {
         return Err(invalid());
@@ -210,11 +220,18 @@ pub(crate) fn accept(
     // Absence never clears a local copy; clears travel as stamped tombstones.
     store.transaction(move |tx| {
         membership.check(tx)?;
+        let profile =
+            crate::notify::bot_profile::parse_meta(tx.read(crate::notify::bot_profile::RECORD)?)?;
+        let protocol = super::protocol_for_profile(
+            profile.map_or(crate::notify::bot_profile::SCHEMA, |profile| profile.schema),
+        );
         if tx.revision("config.json")? != config_revision
-            || crate::cluster::current_active_owner() != owner
-            || config
-                .as_ref()
-                .is_some_and(|cfg| !admitted(cfg, &from, &owner))
+            || incoming.version != protocol
+            || config.as_ref().is_some_and(|cfg| {
+                cfg.cluster.enabled
+                    && (crate::cluster::current_active_owner() != owner
+                        || !admitted(cfg, &from, &owner))
+            })
         {
             return Err(account::conflict());
         }

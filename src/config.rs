@@ -1046,14 +1046,14 @@ fn config_from_documents(
 
 /// Saves the configuration to config.json
 pub async fn save_config(config: &mut Config) -> Result<(), Box<dyn Error>> {
-    save_config_inner(config, false, Box::new(|_| Ok(()))).await
+    save_config_inner(config, false, false, Box::new(|_| Ok(()))).await
 }
 
 /// Commit an automated decision only if every input source is still current.
 /// Unlike user field edits, an automated plan must not be rebased over newer
 /// settings that may have disabled or redirected the operation.
 pub async fn save_config_if_current(config: &mut Config) -> Result<(), Box<dyn Error>> {
-    save_config_inner(config, true, Box::new(|_| Ok(()))).await
+    save_config_inner(config, true, false, Box::new(|_| Ok(()))).await
 }
 
 type DocumentEdit =
@@ -1071,7 +1071,18 @@ pub(crate) async fn save_config_with_transaction<F>(
 where
     F: FnOnce(&mut crate::storage::Transaction<'_>) -> std::io::Result<()> + Send + 'static,
 {
-    save_config_inner(config, false, Box::new(edit)).await?;
+    save_config_with_channels(config, false, edit).await
+}
+
+pub(crate) async fn save_config_with_channels<F>(
+    config: &mut Config,
+    channels_changed: bool,
+    edit: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce(&mut crate::storage::Transaction<'_>) -> std::io::Result<()> + Send + 'static,
+{
+    save_config_inner(config, false, channels_changed, Box::new(edit)).await?;
     crate::plugins::set_config_updated();
     crate::webui::public::remap_after_areas_change();
     Ok(())
@@ -1080,6 +1091,7 @@ where
 async fn save_config_inner(
     config: &mut Config,
     require_current: bool,
+    channels_changed: bool,
     documents: DocumentEdit,
 ) -> Result<(), Box<dyn Error>> {
     let edited = serde_json::to_value(&config)?;
@@ -1108,6 +1120,7 @@ async fn save_config_inner(
             crate::storage::global()?,
             snapshot.as_deref().map(|s| &s.json),
             &edited,
+            channels_changed,
             documents,
         )?;
         let mut saved: Config = serde_json::from_value(json.clone())?;
@@ -1176,15 +1189,19 @@ fn commit_config_snapshot(
     base: Option<&serde_json::Value>,
     edited: &serde_json::Value,
 ) -> std::io::Result<serde_json::Value> {
-    commit_config_bundle(store, base, edited, Box::new(|_| Ok(())))
+    commit_config_bundle(store, base, edited, false, Box::new(|_| Ok(())))
 }
 
 fn commit_config_bundle(
     store: Arc<Store>,
     base: Option<&serde_json::Value>,
     edited: &serde_json::Value,
+    channels_changed: bool,
     documents: DocumentEdit,
 ) -> std::io::Result<serde_json::Value> {
+    let _publication = channels_changed
+        .then(|| crate::notify::llm::knowledge::replication::publication(&store))
+        .transpose()?;
     let base = base.cloned();
     let edited = edited.clone();
     store.transaction(move |tx| {
@@ -1294,6 +1311,9 @@ where
     F: FnOnce(&mut T) -> Result<R, String> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || {
+        let _publication = (name == "channels.json")
+            .then(|| crate::notify::llm::knowledge::replication::publication(&store))
+            .transpose()?;
         store.transaction(move |tx| {
             let doc = tx
                 .read(&name)?
@@ -1312,6 +1332,22 @@ where
     .map_err(|e| e.to_string())?;
     managed_document_committed();
     Ok(result)
+}
+
+#[cfg(test)]
+pub(crate) async fn replace_channels_for_test(
+    store: Arc<Store>,
+    channels: ChannelsData,
+) -> Result<(), String> {
+    mutate_stored_document(
+        store,
+        "channels.json".into(),
+        move |held: &mut ChannelsData| {
+            *held = channels;
+            Ok(())
+        },
+    )
+    .await
 }
 
 fn managed_document_committed() {
@@ -1778,6 +1814,79 @@ mod tests {
         );
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn channel_bundle_and_manage_wait_for_learning_publication() {
+        for bundle in [false, true] {
+            let directory = test_dir();
+            let store = isolated_store(&directory);
+            let config = fixture_json();
+            store.write("config.json", config.clone()).unwrap();
+            store
+                .write("channels.json", serde_json::json!({"channels":[]}))
+                .unwrap();
+            let held = crate::notify::llm::knowledge::replication::publication(&store).unwrap();
+            let writing = Arc::clone(&store);
+            let (started, start) = std::sync::mpsc::channel();
+            let (finished, finish) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                if bundle {
+                    commit_config_bundle(
+                        Arc::clone(&writing),
+                        Some(&config),
+                        &config,
+                        true,
+                        Box::new(|transaction| {
+                            transaction.write(
+                                "channels.json",
+                                serde_json::json!({"channels":[],"changed":true}),
+                            )?;
+                            Ok(())
+                        }),
+                    )
+                    .unwrap();
+                } else {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(mutate_stored_document(
+                            writing,
+                            "channels.json".into(),
+                            |value: &mut serde_json::Value| {
+                                value["changed"] = true.into();
+                                Ok(())
+                            },
+                        ))
+                        .unwrap();
+                }
+                finished.send(()).unwrap();
+            });
+            start
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(matches!(
+                finish.recv_timeout(std::time::Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(
+                store.read("channels.json").unwrap().unwrap().value["changed"],
+                serde_json::Value::Null
+            );
+            drop(held);
+            finish
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            writer.join().unwrap();
+            assert_eq!(
+                store.read("channels.json").unwrap().unwrap().value["changed"],
+                true
+            );
+            drop(store);
+            fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[tokio::test]

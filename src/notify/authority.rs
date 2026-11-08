@@ -425,7 +425,7 @@ pub fn read_digest(cfg: &Config, now: u64) -> ClusterDigest {
                 openid_rebind: node.notify_openid_rebind,
                 bot_profile: node
                     .notify_bot_profile_sync_version
-                    .filter(|version| *version >= super::bot_profile::SCHEMA)
+                    .filter(|version| *version >= super::bot_profile::runtime_schema())
                     .and(node.notify_bot_profile.clone()),
                 bot_owner: node.notify_bot_owner.clone(),
             }

@@ -3,9 +3,7 @@
 //! This module never grants, queues or forwards an individual send.
 
 use crate::config::Config;
-use crate::danmaku_bot::{
-    account, events, notices::state as notices, policy, sync as account_sync, PROTOCOL_VERSION,
-};
+use crate::danmaku_bot::{account, events, notices::state as notices, policy, sync as account_sync};
 use crate::notify::{bilibili::sync as conversation_sync, openid_sync, stickers::bilibili as emotes};
 use crate::storage::Store;
 use futures_util::{stream, StreamExt};
@@ -64,7 +62,7 @@ fn boot_id() -> &'static str {
 
 pub(crate) fn head(store: &Store) -> io::Result<Head> {
     Ok(Head {
-        version: PROTOCOL_VERSION,
+        version: crate::danmaku_bot::protocol_version(store)?,
         boot: boot_id().to_owned(),
         revisions: [
             store.revision(account::RECORD)?,
@@ -111,11 +109,17 @@ pub(crate) fn takeover_ready(cfg: &Config) -> bool {
         return true;
     }
     let state = super::cluster_state_read();
-    cfg.cluster.peers.iter().filter(|p| p.node_id != cfg.cluster.node_id).all(|peer| {
-        state.nodes.get(&peer.node_id).is_some_and(|node| {
-            node.draining || node.danmaku_bot_version == Some(PROTOCOL_VERSION)
+    let version = crate::danmaku_bot::runtime_protocol_version();
+    cfg.cluster
+        .peers
+        .iter()
+        .filter(|p| p.node_id != cfg.cluster.node_id)
+        .all(|peer| {
+            state
+                .nodes
+                .get(&peer.node_id)
+                .is_some_and(|node| node.draining || node.danmaku_bot_version == Some(version))
         })
-    })
 }
 
 fn outcome_allowed(origin: events::Origin, from: &str, active: Option<&str>, ai: Option<&str>) -> bool {
@@ -141,7 +145,10 @@ async fn pull_peer(
     ).await?;
     if response.status != 200 { return Err(invalid()); }
     let remote: Head = serde_json::from_slice(&response.body).map_err(|_| invalid())?;
-    if remote.version != PROTOCOL_VERSION || remote.boot.len() > 128 { return Err(invalid()); }
+    let version = crate::danmaku_bot::protocol_version(&store)?;
+    if remote.version != version || remote.boot.len() > 128 {
+        return Err(invalid());
+    }
     if known.as_ref() == Some(&remote) {
         openid_sync::MemberGuard::capture(&store, &from, Some(membership_revision))?;
         return Ok((from, remote));
@@ -154,7 +161,7 @@ async fn pull_peer(
     if response.status != 200 || response.body.len() > MAX_WIRE_BYTES { return Err(invalid()); }
     let body = zeroize::Zeroizing::new(response.body);
     let copy: Copy = serde_json::from_slice(&body).map_err(|_| invalid())?;
-    if copy.head.version != PROTOCOL_VERSION || copy.head.boot.len() > 128 || copy.outcomes.len() > 32 {
+    if copy.head.version != version || copy.head.boot.len() > 128 || copy.outcomes.len() > 32 {
         return Err(invalid());
     }
     let apply_store = Arc::clone(&store);
@@ -172,8 +179,15 @@ async fn pull_peer(
     tokio::task::spawn_blocking(move || {
         let same_active = super::current_active_owner() == active;
         let same_ai = crate::notify::local_bot_owner().and_then(|owner| owner.selected) == ai;
-        if !crate::config::config_is_current(&captured_cfg) || !same_active || !same_ai {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "机器人执行节点已变化"));
+        if !crate::config::config_is_current(&captured_cfg)
+            || !same_active
+            || !same_ai
+            || crate::danmaku_bot::protocol_version(&apply_store)? != version
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "机器人执行节点已变化",
+            ));
         }
         if accept_account {
             if let Some(account) = copy.account {
@@ -250,11 +264,12 @@ impl Driver {
         self.cursors.retain(|id, _| members.contains(id));
         let (peers, fresh): (Vec<_>, HashSet<_>) = {
             let state = super::cluster_state_read();
+            let version = crate::danmaku_bot::protocol_version(&store)?;
             let mut peers = Vec::new();
             let mut fresh = HashSet::new();
             for id in members.iter().filter(|id| *id != &cfg.cluster.node_id) {
                 if let Some(node) = state.nodes.get(id) {
-                    if node.danmaku_bot_version == Some(PROTOCOL_VERSION) {
+                    if node.danmaku_bot_version == Some(version) {
                         peers.push(id.clone());
                         if !node.draining && node.last_seen.is_some_and(|at| !super::election::last_seen_is_stale(at, cfg, crate::storage::now())) {
                             fresh.insert(id.clone());
@@ -328,6 +343,7 @@ pub(crate) async fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::danmaku_bot::PROTOCOL_VERSION;
     use crate::notify::test_support::TestStore;
 
     #[test]

@@ -263,7 +263,7 @@ pub(super) async fn save_setup_bundle(
     auth: Option<std::sync::Arc<crate::webui::listen::AuthState>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let changed = password.is_some();
-    crate::config::save_config_with_transaction(cfg, move |tx| {
+    crate::config::save_config_with_channels(cfg, true, move |tx| {
         apply_setup_documents(tx, channels, areas, password)
     })
     .await?;

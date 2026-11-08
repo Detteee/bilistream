@@ -20,6 +20,7 @@ pub struct MockState {
     pub token_replies: VecDeque<(u16, Value)>,
     /// Delay a captured request to exercise cancellation and caller isolation.
     pub message_delay: std::time::Duration,
+    pub message_gate: Option<Arc<RequestGate>>,
     /// What `/gateway` returns; defaults to a closed loopback port.
     pub gateway_url: Option<String>,
     /// Token-specific discovery refusals and observed Authorization values.
@@ -31,6 +32,12 @@ pub struct MockQq {
     pub base: String,
     pub state: Arc<Mutex<MockState>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+pub struct RequestGate {
+    pub entered: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 impl Drop for MockQq {
@@ -69,6 +76,12 @@ impl MockQq {
     pub fn messages(&self) -> Vec<(String, Value)> {
         self.state.lock().unwrap().messages.clone()
     }
+
+    pub fn hold_next_message(&self) -> Arc<RequestGate> {
+        let gate = Arc::new(RequestGate::default());
+        self.state.lock().unwrap().message_gate = Some(Arc::clone(&gate));
+        gate
+    }
 }
 
 async fn token(
@@ -95,15 +108,19 @@ async fn message(
     Path(openid): Path<String>,
     Json(body): Json<Value>,
 ) -> (axum::http::StatusCode, Json<Value>) {
-    let (status, body, delay) = {
+    let (status, body, delay, gate) = {
         let mut state = state.lock().unwrap();
         state.messages.push((openid, body));
         let (status, body) = state.replies.pop_front().unwrap_or((
             200,
             json!({"id": "msg-1", "timestamp": 1, "ext_info": {"ref_idx": "REFIDX_msg-1"}}),
         ));
-        (status, body, state.message_delay)
+        (status, body, state.message_delay, state.message_gate.take())
     };
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }

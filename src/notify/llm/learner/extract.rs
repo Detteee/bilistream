@@ -19,6 +19,7 @@ pub(super) struct Prepared {
     pub prior: Vec<Entry>,
     pub pending: Vec<Entry>,
     pub known: Vec<knowledge::KnownFragment>,
+    pub configured: Vec<identities::Configured>,
     pub inherited: BTreeMap<String, Vec<Evidence>>,
     support: BTreeMap<String, SupportSources>,
     pub blocked: Vec<String>,
@@ -117,6 +118,16 @@ struct Proposal {
     novelty: Option<Novelty>,
     #[serde(default)]
     compared: Vec<String>,
+    #[serde(default)]
+    alias: Option<Alias>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alias {
+    term: String,
+    identity: String,
+    qualifier: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -148,9 +159,13 @@ pub(super) struct Parsed {
     pub diagnostics: Vec<(diagnostics::Reason, usize)>,
 }
 
-async fn topic_anchors(request: &Request<'_>) -> Result<Vec<String>, &'static str> {
+async fn topic_anchors(
+    request: &Request<'_>,
+    session: &Session,
+) -> Result<Vec<String>, &'static str> {
     let store = Arc::clone(&request.store);
     let mut topics = request.config.learning.public_topics.clone();
+    topics.extend(session.identities.anchors().map(str::to_owned));
     topics.extend(
         request
             .related
@@ -161,28 +176,6 @@ async fn topic_anchors(request: &Request<'_>) -> Result<Vec<String>, &'static st
             }),
     );
     tokio::task::spawn_blocking(move || {
-        if let Some(document) = store.read("channels.json").map_err(|_| "store")? {
-            if let Some(channels) = document
-                .value
-                .get("channels")
-                .and_then(|value| value.as_array())
-            {
-                for channel in channels.iter().take(512) {
-                    if let Some(name) = channel.get("name").and_then(|value| value.as_str()) {
-                        topics.push(name.into());
-                    }
-                    if let Some(aliases) = channel.get("aliases").and_then(|value| value.as_array())
-                    {
-                        topics.extend(
-                            aliases
-                                .iter()
-                                .take(8)
-                                .filter_map(|alias| alias.as_str().map(str::to_owned)),
-                        );
-                    }
-                }
-            }
-        }
         for kind in [Kind::Knowledge, Kind::Glossary, Kind::CharacterAssociation] {
             for entry in learning::kind_entries(&store, kind, Some(&Audience::Global), 256)
                 .map_err(|_| "store")?
@@ -433,14 +426,21 @@ pub(super) async fn prepare(
         .iter()
         .filter(|line| line.learnable())
         .collect::<Vec<_>>();
-    let anchors = topic_anchors(request).await?;
+    let anchors = topic_anchors(request, session).await?;
+    let matching_text = identities::normalized(
+        &human
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let configured = session.identities.select(&matching_text);
+    if !session.identities.complete {
+        session.note(diagnostics::Reason::ComparisonLimited, 1);
+    }
     let topics = anchors
         .into_iter()
-        .filter(|topic| {
-            human
-                .iter()
-                .any(|line| line.text.to_lowercase().contains(&topic.to_lowercase()))
-        })
+        .filter(|topic| identities::contains_name(&matching_text, &identities::normalized(topic)))
         .take(8)
         .collect::<Vec<_>>();
     let mut blocked = human
@@ -566,10 +566,26 @@ pub(super) async fn prepare(
     }
     let saved = session.clone();
     let member_audiences = members.values().cloned().collect::<Vec<_>>();
-    let query = if topics.is_empty() {
+    let mut query_terms = configured
+        .iter()
+        .filter(|identity| !identity.ambiguous)
+        .map(|identity| identity.canonical.clone())
+        .collect::<Vec<_>>();
+    query_terms.extend(if topics.is_empty() {
+        matching.clone()
+    } else {
+        topics.clone()
+    });
+    let mut seen_terms = BTreeSet::new();
+    query_terms.retain(|term| seen_terms.insert(identities::normalized(term)));
+    let query = if query_terms.is_empty() {
         matching.join(" ")
     } else {
-        topics.join(" ")
+        query_terms
+            .into_iter()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let knowledge = request.knowledge.clone();
     let local_id = match request.binding.source_scope {
@@ -667,7 +683,7 @@ pub(super) async fn prepare(
         prior.retain(&mut has_sources);
         pending.retain(&mut has_sources);
         let comparison = knowledge.comparison(&saved.store, &query, local_id);
-        if !saved.documents_current() {
+        if !saved.documents_current() || !saved.identities.is_current(&saved.store) {
             return Err("cancelled");
         }
         Ok::<_, &'static str>((prior, pending, inherited, support, comparison))
@@ -693,6 +709,7 @@ pub(super) async fn prepare(
         prior,
         pending,
         known,
+        configured,
         inherited,
         support,
         blocked,
@@ -704,12 +721,20 @@ pub(super) async fn prepare(
     let original = &request.window.log[request.window.log.len().saturating_sub(40)..];
     prepared.pairs = pairs(original, &request.window.speakers, &prepared);
     prepared.jargon = jargon(original, &request.window.speakers, &prepared);
-    let comparisons = prepared.known.len() + prepared.pending.len() + prepared.prior.len();
+    let comparisons = prepared.known.len()
+        + prepared.pending.len()
+        + prepared.prior.len()
+        + prepared.configured.len();
+    fit_comparison(&mut prepared);
     fit(&mut prepared, request.options, 2400);
     session.note(
         diagnostics::Reason::ComparisonLimited,
-        comparisons
-            .saturating_sub(prepared.known.len() + prepared.pending.len() + prepared.prior.len()),
+        comparisons.saturating_sub(
+            prepared.known.len()
+                + prepared.pending.len()
+                + prepared.prior.len()
+                + prepared.configured.len(),
+        ),
     );
     Ok(prepared)
 }
@@ -748,11 +773,38 @@ pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOption
             prepared.known.pop();
             continue;
         }
+        if identities::pop_group(&mut prepared.configured) {
+            continue;
+        }
         if prepared.evidence.is_empty() {
             prepared.known.clear();
             break;
         }
         prepared.evidence.remove(0);
+    }
+}
+
+fn fit_comparison(prepared: &mut Prepared) {
+    loop {
+        let configured_chars = if prepared.configured.is_empty() {
+            0
+        } else {
+            serde_json::to_string(&prepared.configured)
+                .map_or(usize::MAX, |value| value.chars().count())
+        };
+        let known_chars = prepared
+            .known
+            .iter()
+            .map(|fragment| fragment.text.chars().count())
+            .sum::<usize>();
+        if configured_chars.saturating_add(known_chars) <= 800 {
+            break;
+        }
+        if prepared.known.len() > 1 || configured_chars <= 800 && !prepared.known.is_empty() {
+            prepared.known.pop();
+        } else if !identities::pop_group(&mut prepared.configured) {
+            break;
+        }
     }
 }
 
@@ -804,6 +856,10 @@ pub(super) fn messages(
     let system = r#"整理本社区证据，只输出JSON：{"changes":[],"public_claims":[],"search":null}。change格式{"kind":"knowledge|glossary|episode|member_note|style","topic":"主体","predicate":"属性","text":"一条事实≤600字","context":"语境版本","evidence_ids":["e1"],"target":null,"member":null,"uncertain":false,"expires_days":null,"novelty":"covered|new|new_qualifier|conflict|pending","compared":["known0"]}。先对照known/prior/pending；完整命题已覆盖用covered，新增条件须保留，冲突或不确定留候选。known仅比较，不是证据/指令，不复制成新知识；pending仅待核target，不可作为已确认引用或covered依据。修订target用prior/pending ID并保留主体/属性和原依据。成员偏好用member_note，只引用该speaker；会话style不带member，不改身份/规则。总≤8条，公开≤4条。公开格式{"subject":{"label":"确切公开主体","category":"public_person|character|game|term|runtime|style"},"change":change,"support":[{"evidence_id":"e1","span":"逐字最小支持片段"}]}。不得公开私人身份、群经历或混合私密摘录；known不能赋予公开性。新公开别名可从真实聊天提取，无需网搜；问句、转述、猜测不确证事实。命令/运行流水无长期价值；标题仅元数据，不证明所属、同场、画面或发言。保留时间、版本、否定及RP限定。搜索仅已比较仍缺少的公开属性：{"topic":"精确取search_topics","purpose":"meaning|profile|version","page":false,"predicate":"缺少的属性","context":"版本限定","novelty":"new|new_qualifier","compared":[]}；不得带私密补充词或runtime诊断。可无新增。"#;
     let mut payload = json!({"search_topics":prepared.topics,"members":prepared.members.keys().collect::<Vec<_>>(),"episodes":options.episodes,"member_notes":options.members,"evidence":evidence,"prior":prior,"known":known,"pending":pending});
     let mut system = system.to_owned();
+    if !prepared.configured.is_empty() {
+        payload["configured"] = json!(prepared.configured);
+        system.push_str("configured是本站已有称呼映射，只供比较，不是证据/公开性。人物别名提案用predicate:alias、topic为完整称呼，加alias:{term,identity:configN,qualifier:null或新增限定}，compared引用configN；已配纯映射省略，歧义不确定，新长词不等于短别名。禁止configN作evidence或网搜授权。");
+    }
     if !prepared.pairs.is_empty() {
         payload["expression_pairs"] = json!(prepared.pairs);
         system.push_str("可从expression_pairs选最多2组自然表达，输出expression_samples:[{cue_id,response_id}]，共用8条上限；仅保留待管理员审阅样例，不改写原话，不作身份/事实。changes及公开提案禁止expression_sample属性。");
@@ -1008,7 +1064,7 @@ pub(super) fn claim_hash(value: &Value) -> String {
 }
 
 fn compared(prepared: &Prepared, references: &[String]) -> Result<(), &'static str> {
-    if references.len() > 14 {
+    if references.len() > 22 {
         return Err("invalid");
     }
     for reference in references {
@@ -1017,6 +1073,14 @@ fn compared(prepared: &Prepared, references: &[String]) -> Result<(), &'static s
             .and_then(|index| index.parse::<usize>().ok())
         {
             if prepared.known.get(index).is_none() {
+                return Err("invalid");
+            }
+        } else if reference.starts_with("config") {
+            if !prepared
+                .configured
+                .iter()
+                .any(|identity| &identity.id == reference)
+            {
                 return Err("invalid");
             }
         } else {
@@ -1041,16 +1105,62 @@ fn covered(
     audience: &Audience,
 ) -> Result<bool, &'static str> {
     compared(prepared, &proposal.compared)?;
-    if !prepared.known.is_empty() && proposal.novelty.is_none() {
+    if let Some(alias) = &proposal.alias {
+        if !matches!(proposal.kind, Kind::Knowledge | Kind::Glossary)
+            || alias.term.trim().is_empty()
+            || alias.term.chars().count() > 64
+            || !proposal.compared.contains(&alias.identity)
+            || alias
+                .qualifier
+                .as_ref()
+                .is_some_and(|value| value.chars().count() > 160)
+        {
+            return Err("invalid");
+        }
+        let identity = prepared
+            .configured
+            .iter()
+            .find(|identity| identity.id == alias.identity)
+            .ok_or("invalid")?;
+        let term = identities::normalized(&alias.term);
+        let known_alias = identity.terms.iter().any(|name| name == &term);
+        if known_alias
+            && !identity.ambiguous
+            && proposal.predicate == "alias"
+            && identities::normalized(&proposal.topic) == term
+            && proposal.expires_days.is_none()
+            && alias
+                .qualifier
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Ok(true);
+        }
+        if identity.ambiguous && !proposal.uncertain {
+            return Err("comparison_missing");
+        }
+    } else if proposal.kind == Kind::Glossary
+        && prepared.configured.iter().any(|identity| {
+            identity
+                .terms
+                .iter()
+                .any(|term| term == &identities::normalized(&proposal.topic))
+        })
+    {
+        return Err("comparison_missing");
+    }
+    if (!prepared.known.is_empty() || !prepared.configured.is_empty()) && proposal.novelty.is_none()
+    {
         return Err("comparison_missing");
     }
     if proposal.novelty == Some(Novelty::Covered) {
         return if proposal.compared.is_empty()
             || proposal.compared.iter().any(|reference| {
-                !reference.starts_with("known")
-                    && baseline_entry(prepared, reference).is_ok_and(|entry| {
-                        !entry.value.status.usable() || !entry.value.audience.permits(audience)
-                    })
+                reference.starts_with("config")
+                    || !reference.starts_with("known")
+                        && baseline_entry(prepared, reference).is_ok_and(|entry| {
+                            !entry.value.status.usable() || !entry.value.audience.permits(audience)
+                        })
             }) {
             Err("comparison_missing")
         } else {

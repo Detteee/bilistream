@@ -133,12 +133,18 @@ pub(crate) async fn get_document(
 ) -> Response {
     let store = Arc::clone(auth.runtime().membership.store());
     match permit
-        .run(move || knowledge::get_document(&store, &id))
+        .run(move || {
+            let document = knowledge::get_document(&store, &id)?;
+            let publication = knowledge::lineage::document_view(&store, &id)?;
+            Ok::<_, Error>((document, publication))
+        })
         .await
     {
-        Ok(Ok(doc)) => reply(
+        Ok(Ok((doc, publication))) => reply(
             StatusCode::OK,
-            Some(json!({"document":knowledge::meta_json(&doc.meta),"body":doc.body})),
+            Some(
+                json!({"document":knowledge::meta_json(&doc.meta),"body":doc.body,"publication":publication}),
+            ),
             "",
         ),
         Ok(Err(error)) => error_reply(error),

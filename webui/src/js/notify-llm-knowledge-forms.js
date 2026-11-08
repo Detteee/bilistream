@@ -87,7 +87,9 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
       const draft=knowledgeDraftFromResponse(response);
       if(!draft) throw new Error('文档全文未读取完整。');
       draft.binding=sharedBinding(response);
+      draft.publication=response.data?.publication || null;
       state.knowledgeDraft=draft;
+      doc.dispatchEvent?.(new CustomEvent('bilistream:knowledge-document-read',{detail:{id,publication:draft.publication,body:draft.body,document:response.data?.document,binding:draft.binding}}));
       setBusy(false);render();
       elements().knowledgeEditor?.scrollIntoView?.({block:'center',behavior:'smooth'});
     } catch(error) {setBusy(false);showError(state.knowledgeDraft ? 'knowledgeEditorError' : 'knowledgeOperationError',error);render();}
@@ -380,6 +382,7 @@ export function bindKnowledgeManager({ doc, state, getView, render, setBusy, onD
   }
 
   function wire() {
+    doc.addEventListener?.('bilistream:open-knowledge-document',event=>{if(typeof event.detail?.id==='string')openKnowledgeFile(event.detail.id);});
     const els=elements();
     els.knowledgeNew?.addEventListener('click',()=>newFile('document'));
     els.knowledgeNewGlossary?.addEventListener('click',()=>newFile('glossary'));

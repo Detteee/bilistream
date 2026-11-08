@@ -24,6 +24,36 @@ automatically repeats a save. Local galleries, installed resource files and
 explicit model tests remain on the node whose page you opened. Upgrade the entry
 node and saving node to a version supporting this feature.
 
+## Learning, memory and knowledge documents
+
+Use **通知 → 内容与记忆** to search current content by scope, type, status
+and keyword. Event memories, member notes, knowledge, terminology and expression
+samples serve different purposes. Each detail view shows eligibility, sources,
+validity and where the assistant uses it. QQ and Bilibili open the same content;
+there is no manual move into long-term memory. Configured streamer names and
+aliases help identify existing information, but do not establish public facts.
+
+**学习与审查** separates pending review, change history and execution batches.
+Clearing change history preserves current content, supporting evidence and token
+usage. Changes created after the cleanup preview remain. Editing, disabling,
+deleting current content and reverting a change have distinct effects described
+in their confirmation views. A cleared change cannot be reverted; its current
+content remains editable.
+
+Select eligible public knowledge or terminology and choose **整理为资料** to
+review suggested destinations, edit a compact draft and inspect the document
+diff. This step makes no model request and preserves unrelated authored text.
+Invalid sources remove affected derived sections from assistant use while other
+authored sections remain available. Exporting a knowledge pack is a separate
+download action. It neither installs nor uploads the pack, and cannot recall
+copies already downloaded elsewhere.
+
+There is no universal automatic forgetting policy. Age affects event-memory
+ranking; other content depends on its validity period, status and sources. The
+detail view describes its retention rules. Upgrade every cluster member and
+activate knowledge management before using the new deletion, history cleanup
+and publication controls.
+
 ## Command-line options
 
 Launch the console Web UI or system tray, or change an individual setting:

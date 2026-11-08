@@ -1327,6 +1327,7 @@ export function normalizeMemory(memory) {
       group: String(raw.group ?? ''),
       id: String(raw.id ?? ''),
       text: String(raw.text ?? ''),
+      ...(typeof raw.entry_id === 'string' ? {entry_id:raw.entry_id,entry_revision:raw.entry_revision,topic:raw.topic || '',audience:raw.audience || null} : {}),
       at: intOr(raw.at, 0),
       // 旧记录没有这两个字段，按“普通、不过期”显示。
       importance: intOr(raw.importance, 3),
@@ -3022,7 +3023,7 @@ export function memoryDeletePrecondition(path, row) {
 /** Both stored kinds share the list, filters and sorting. */
 export function memoryRows(episodes, members, filters = {}) {
   const rows = [
-    ...normalizeMemory(episodes).map(item => ({ ...item, kind: 'episode', title: '群里的事' })),
+    ...normalizeMemory(episodes).map(item => ({ ...item, kind: 'episode', title: item.topic || '群里的事' })),
     ...normalizeMemberProfiles(members).map(item => ({
       ...item, id: item.key, kind: 'member', title: item.display_name, text: item.facts,
     })),

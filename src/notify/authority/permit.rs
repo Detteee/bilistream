@@ -167,11 +167,14 @@ impl Permit {
             return false;
         }
         if self.assistant
-            && (snapshot.bot_profile.as_ref().is_none_or(|meta| meta.schema != crate::notify::bot_profile::SCHEMA)
-                || snapshot
+            && (snapshot
                 .bot_profile
                 .as_ref()
-                .is_some_and(|meta| meta.text_pending)
+                .is_none_or(|meta| !crate::notify::bot_profile::supported_schema(meta.schema))
+                || snapshot
+                    .bot_profile
+                    .as_ref()
+                    .is_some_and(|meta| meta.text_pending)
                 || !snapshot.config.0.enabled
                 || !snapshot.config.0.llm.enabled
                 || !crate::notify::llm::ready(&snapshot.config.0.llm, &snapshot.llm_providers))
@@ -206,7 +209,9 @@ impl Permit {
             // reply remains valid under the unchanged send revision.
             profile.revision = meta.stamp.revision;
             profile.writer = meta.stamp.writer.clone();
-            profile.profile_current = meta.schema == crate::notify::bot_profile::SCHEMA
+            profile.schema =
+                (meta.schema > crate::notify::bot_profile::SCHEMA).then_some(meta.schema);
+            profile.profile_current = crate::notify::bot_profile::supported_schema(meta.schema)
                 && meta.credentials_generation == current.generation
                 && meta.binding == current.binding
                 && !snapshot.profile_pending;

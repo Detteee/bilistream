@@ -179,6 +179,48 @@ pub(crate) fn save_guarded(
     enabled: bool,
     current: &dyn Fn() -> bool,
 ) -> Result<learning::Entry, learning::Error> {
+    let (value, evidence) =
+        prepare_association(store, association, audience, operation_id, enabled)?;
+    learning::update_guarded(
+        store,
+        &value.identity(),
+        expected_revision,
+        value,
+        evidence,
+        (learning::Author::Operator, operation_id),
+        current,
+    )
+}
+
+pub(crate) fn save_managed_guarded(
+    store: &Store,
+    association: Association,
+    audience: learning::Audience,
+    expected_revision: u64,
+    operation: &learning::OperationKey,
+    enabled: bool,
+    current: &dyn Fn() -> bool,
+) -> Result<learning::OperationReceipt, learning::Error> {
+    let (value, evidence) =
+        prepare_association(store, association, audience, &operation.id, enabled)?;
+    learning::update_managed_guarded(
+        store,
+        &value.identity(),
+        expected_revision,
+        value,
+        evidence,
+        (learning::Author::Operator, operation),
+        current,
+    )
+}
+
+fn prepare_association(
+    store: &Store,
+    association: Association,
+    audience: learning::Audience,
+    operation_id: &str,
+    enabled: bool,
+) -> Result<(learning::Value, Vec<learning::Evidence>), learning::Error> {
     if !association.valid()
         || !matches!(
             audience,
@@ -236,10 +278,7 @@ pub(crate) fn save_guarded(
         valid_from: None,
         expires_at: None,
     };
-    learning::update_guarded(
-        store,
-        &value.identity(),
-        expected_revision,
+    Ok((
         value,
         vec![learning::Evidence {
             id: "operator".into(),
@@ -253,9 +292,7 @@ pub(crate) fn save_guarded(
             occurred_at: Some(at),
             excerpt: "管理员保存角色关联".into(),
         }],
-        (learning::Author::Operator, operation_id),
-        current,
-    )
+    ))
 }
 
 pub(crate) fn view(store: &Store) -> serde_json::Value {

@@ -5,6 +5,7 @@
 //! list/API/SSE responses; openids never appear either.
 
 mod archive;
+pub(crate) mod export;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -68,6 +69,8 @@ pub struct PackManifest {
     pub max_upload_bytes: u64,
     #[serde(default)]
     pub files: Vec<PackFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<export::Extension>,
 }
 
 impl PackManifest {
@@ -386,6 +389,7 @@ fn import_from_dir(
     scope: Scope,
     current: &dyn Fn() -> bool,
 ) -> Result<ImportResult, Error> {
+    let publications = export::validate_directory(dir, manifest)?;
     let by_path: std::collections::HashMap<&str, &PackFile> = manifest
         .files
         .iter()
@@ -416,6 +420,9 @@ fn import_from_dir(
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let file = by_path.get(rel_str.as_str()).copied();
+        if manifest.publication.is_some() && file.is_none() {
+            return Err(Error::BadManifest("出版知识包只允许导入清单文件".into()));
+        }
         let on_disk = dir.join(&rel);
         let meta_bytes = fs::metadata(&on_disk).map(|m| m.len()).unwrap_or(0);
         let reason = match file {
@@ -480,19 +487,48 @@ fn import_from_dir(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("pack.md");
-        match knowledge::upload_guarded(
-            store,
-            filename,
-            title,
-            &body,
-            scope.clone(),
-            knowledge::PackMeta {
-                source_pack: manifest.id.clone(),
-                source_path: rel_str.clone(),
-                pack_version: manifest.version.clone(),
-            },
-            current,
-        ) {
+        let provenance = knowledge::PackMeta {
+            source_pack: manifest.id.clone(),
+            source_path: rel_str.clone(),
+            pack_version: manifest.version.clone(),
+        };
+        let outcome = if let Some(publications) = &publications {
+            let published = publications
+                .files
+                .iter()
+                .find(|file| file.path == rel_str)
+                .ok_or_else(|| Error::BadManifest("缺少文件出版来源".into()))?;
+            let text = std::str::from_utf8(&body)
+                .map_err(|_| Error::BadManifest("正文不是 UTF-8".into()))?;
+            knowledge::import_published_guarded(
+                store,
+                knowledge::DocDraft {
+                    title: title.into(),
+                    filename: filename.into(),
+                    body: text.into(),
+                    scope: scope.clone(),
+                    kind: knowledge::DocKind::Document,
+                },
+                provenance,
+                published
+                    .blocks
+                    .iter()
+                    .map(export::PublishedBlock::local)
+                    .collect(),
+                current,
+            )
+        } else {
+            knowledge::upload_guarded(
+                store,
+                filename,
+                title,
+                &body,
+                scope.clone(),
+                provenance,
+                current,
+            )
+        };
+        match outcome {
             Ok(doc) => {
                 tracing::info!(
                     pack_id = %manifest.id,

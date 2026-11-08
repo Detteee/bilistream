@@ -103,6 +103,21 @@ pub(crate) fn revert_fields_guarded(
     fields: &[RevertField],
     valid: &dyn Fn() -> bool,
 ) -> Result<Entry, Error> {
+    knowledge::replication::edit_with_guarded(store, valid, |tx| {
+        if lifecycle_state_in(tx)?.is_some() {
+            return Err(Error::Invalid("operation_epoch_required"));
+        }
+        revert_fields_in(tx, id, expected_revision, operation_id, fields)
+    })
+}
+
+pub(super) fn revert_fields_in(
+    tx: &Transaction<'_>,
+    id: &str,
+    expected_revision: u64,
+    operation_id: &str,
+    fields: &[RevertField],
+) -> Result<Entry, Error> {
     if !valid_id(operation_id) {
         return Err(Error::Invalid("operation_id"));
     }
@@ -111,86 +126,82 @@ pub(crate) fn revert_fields_guarded(
         return Err(Error::Invalid("revert_fields"));
     }
     let selected = selected.into_iter().collect::<Vec<_>>();
-    knowledge::replication::edit_with_guarded(store, valid, |tx| {
-        if !valid() {
-            return Err(Error::Revoked);
+    let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
+    if let Some(Record::Change(change)) = load(tx, &change_id)? {
+        return if change.reverts.as_deref() == Some(id) && change.revert_fields == selected {
+            Ok(change.after)
+        } else {
+            Err(Error::Invalid("operation_replay"))
+        };
+    }
+    let original = read_change(tx, id)?;
+    let previous = baseline(&original).ok_or(Error::Invalid("partial_revert_target"))?;
+    let before = read_entry(tx, &original.target_id)?.ok_or(Error::NotFound)?;
+    if before.revision != expected_revision
+        || before.value.kind != original.after.value.kind
+        || before.value.audience != original.after.value.audience
+    {
+        return Err(Error::Conflict(before.revision));
+    }
+    let at = now();
+    if before.value.status == Status::Retracted || denied(tx, id, at)? {
+        return Err(Error::Revoked);
+    }
+    let mut value = before.value.clone();
+    for field in &selected {
+        if field.matches(&previous.value, &original.after.value) {
+            return Err(Error::Invalid("revert_field_unchanged"));
         }
-        let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
-        if let Some(Record::Change(change)) = load(tx, &change_id)? {
-            return if change.reverts.as_deref() == Some(id) && change.revert_fields == selected {
-                Ok(change.after)
-            } else {
-                Err(Error::Invalid("operation_replay"))
-            };
-        }
-        let original = read_change(tx, id)?;
-        let previous = baseline(&original).ok_or(Error::Invalid("partial_revert_target"))?;
-        let before = read_entry(tx, &original.target_id)?.ok_or(Error::NotFound)?;
-        if before.revision != expected_revision
-            || before.value.kind != original.after.value.kind
-            || before.value.audience != original.after.value.audience
-        {
+        if !field.matches(&before.value, &original.after.value) {
             return Err(Error::Conflict(before.revision));
         }
-        let at = now();
-        if before.value.status == Status::Retracted || denied(tx, id, at)? {
-            return Err(Error::Revoked);
-        }
-        let mut value = before.value.clone();
-        for field in &selected {
-            if field.matches(&previous.value, &original.after.value) {
-                return Err(Error::Invalid("revert_field_unchanged"));
-            }
-            if !field.matches(&before.value, &original.after.value) {
-                return Err(Error::Conflict(before.revision));
-            }
-            field.restore(&mut value, &previous.value);
-        }
-        check_evidence(tx, &previous.value, at)?;
-        let public_source = check_evidence(tx, &value, at)?;
-        if value.status == Status::PublicSource
-            && (!public_source
-                || !(previous.value.status == Status::PublicSource
-                    && same_support(&value, &previous.value)
-                    || before.value.status == Status::PublicSource
-                        && same_support(&value, &before.value)))
-        {
-            value.status = Status::UserConfirmed;
-        }
-        validate_value(&value)?;
-        let after = Entry {
-            revision: before
-                .revision
-                .checked_add(1)
-                .ok_or(Error::Capacity("revision"))?,
-            change_id: change_id.clone(),
+        field.restore(&mut value, &previous.value);
+    }
+    check_evidence(tx, &previous.value, at)?;
+    let public_source = check_evidence(tx, &value, at)?;
+    if value.status == Status::PublicSource
+        && (!public_source
+            || !(previous.value.status == Status::PublicSource
+                && same_support(&value, &previous.value)
+                || before.value.status == Status::PublicSource
+                    && same_support(&value, &before.value)))
+    {
+        value.status = Status::UserConfirmed;
+    }
+    validate_value(&value)?;
+    let after = Entry {
+        revision: before
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Capacity("revision"))?,
+        change_id: change_id.clone(),
+        batch_id: String::new(),
+        updated_at: at,
+        value,
+        ..before.clone()
+    };
+    validate_entry(&after)?;
+    if after.value.status.usable() && !lifecycle::retired_allows(tx, &after)? {
+        return Err(Error::Revoked);
+    }
+    deny(tx, id, at)?;
+    save_change(
+        tx,
+        Change {
+            id: change_id,
+            target_id: original.target_id,
             batch_id: String::new(),
-            updated_at: at,
-            value,
-            ..before.clone()
-        };
-        validate_entry(&after)?;
-        deny(tx, id, at)?;
-        save_change(
-            tx,
-            Change {
-                id: change_id,
-                target_id: original.target_id,
-                batch_id: String::new(),
-                at,
-                author: Author::Operator,
-                before: Some(before),
-                after: after.clone(),
-                reverts: Some(id.into()),
-                revert_fields: selected,
-                reviewed_at: None,
-            },
-        )?;
-        if !valid() {
-            return Err(Error::Revoked);
-        }
-        Ok(after)
-    })
+            at,
+            author: Author::Operator,
+            before: Some(before),
+            after: after.clone(),
+            reverts: Some(id.into()),
+            revert_fields: selected,
+            sequence: 0,
+            reviewed_at: None,
+        },
+    )?;
+    Ok(after)
 }
 
 #[cfg(test)]
@@ -717,6 +728,7 @@ mod tests {
                     },
                     link_generation: 0,
                     permission_generation: "test_permission".into(),
+                    retirement_epoch: 0,
                 },
                 cursor: 20,
                 evidence: vec![evidence("learning_source")],
@@ -835,28 +847,31 @@ mod tests {
                 (Vec::new(), Vec::new())
             );
         }
-        let current = edit(store, &original, "restrict_audience", |value| {
-            value.audience = Audience::Conversation {
+        let mut moved = original.value.clone();
+        moved.audience = Audience::Conversation {
                 origin: Origin::Direct {
                     binding: "new_scope".into(),
                 },
             };
-        });
+        let mut current = original.clone();
+        current.value = moved.clone();
         assert_eq!(
             preview_fields(&change, Some(&current)),
             (Vec::new(), Vec::new())
         );
         assert!(matches!(
-            revert_fields_guarded(
+            update(
                 store,
-                &original.change_id,
-                current.revision,
-                "scope_changed",
-                &[RevertField::Text],
-                &|| true,
+                &original.id,
+                original.revision,
+                moved,
+                entry_detail(store, &original.id).unwrap().evidence,
+                Author::Operator,
+                "restrict_audience",
             ),
-            Err(Error::Conflict(revision)) if revision == current.revision
+            Err(Error::Invalid("target_kind_changed"))
         ));
+        assert_eq!(entry(store, &original.id).unwrap(), original);
         knowledge::replication::edit_with(store, |tx| remove(tx, &original.id)).unwrap();
         assert!(matches!(
             revert_fields_guarded(

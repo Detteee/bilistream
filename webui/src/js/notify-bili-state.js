@@ -166,12 +166,12 @@ export function biliMemoryRows(memory, query = '') {
     let row = identity ? linked.get(identity) : null;
     if (!row) {
       row = { id: identity ? `member:${identity}` : `learned:${entry.id || index}`, kind: value.kind === 'member_note' ? 'member' : 'episode',
-        title: value.kind === 'member_note' ? (audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注') : '社区事件', source: memorySource(audience.origin), notes: [], names: [], at: 0 };
+        title: value.topic || (value.kind === 'member_note' ? audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注' : '未命名事件'), source: value.kind === 'member_note' && audience.origin ? memorySource(audience.origin) : '学习条目 · 来源详见当前内容', notes: [], names: [], at: 0 };
       rows.push(row);
       if (identity) linked.set(identity, row);
     }
     const at = entry.updated_at || entry.created_at || 0;
-    row.notes.push({ text: content, context: value.context || '', status: value.status, at });
+    row.notes.push({ entry_id:entry.id, revision:entry.revision, text: content, context: value.context || '', status: value.status, at });
     row.at = Math.max(row.at, at);
   }
   for (const row of rows) {

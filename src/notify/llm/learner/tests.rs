@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 mod quality;
+mod identity;
 
 #[derive(Clone)]
 struct RelayState {

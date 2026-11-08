@@ -1,4 +1,5 @@
 use super::*;
+use crate::danmaku_bot::PROTOCOL_VERSION;
 use crate::cluster::{membership, peer_auth};
 use crate::notify::test_support::TestStore;
 use std::sync::atomic::{AtomicBool, Ordering};

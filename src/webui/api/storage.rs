@@ -170,7 +170,8 @@ pub(crate) async fn storage_sync_capabilities(
     let mut capabilities = json!({
         "config_sync": 2,
         "node_local_credentials": true,
-        "danmaku_bot_version": crate::danmaku_bot::PROTOCOL_VERSION,
+        "danmaku_bot_version": crate::danmaku_bot::runtime_protocol_version(),
+        "notify_bot_profile_sync_version": crate::notify::bot_profile::SUPPORTED_SCHEMA,
     });
     let store = auth.runtime().membership.store().clone();
     // The process watchdog protects only its own installation. Isolated

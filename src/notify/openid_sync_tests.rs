@@ -78,9 +78,12 @@ async fn profile_text_catchup_resumes_and_applies_scope_memory_and_deletion_toge
     )
     .unwrap();
     let salt = "23".repeat(32);
-    let memory_value = serde_json::json!({"revision":4,"updated_at":10,"salt":salt,
+    let mut memory_value = memory::empty_copy();
+    for (field, content) in serde_json::json!({"revision":4,"updated_at":10,"salt":salt,
         "episodes":[{"local_id":1,"text":"群友本周会看联动","at":7,"importance":3,"expires_at":12345}],
-        "members":[{"local_id":1,"key":"1111222233334444","label":"群友","facts":"喜欢联动","at":8}]});
+        "members":[{"local_id":1,"key":"1111222233334444","label":"群友","facts":"喜欢联动","at":8,"names":{}}]}).as_object().unwrap() {
+        memory_value[field] = content.clone();
+    }
     let saved_memory = memory_value.clone();
     bot_profile::mutate(&source.1, move |tx| tx.write(memory::MEMORY_RECORD, saved_memory)).unwrap();
     let mut cfg = store::load_config(&source.1).unwrap().0;

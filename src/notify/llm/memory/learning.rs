@@ -313,6 +313,7 @@ mod tests {
                 source: origin(domain),
                 link_generation: 0,
                 permission_generation: "memory_sql_test".into(),
+                retirement_epoch: 0,
             },
             cursor: 1,
             evidence: vec![Evidence {

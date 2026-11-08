@@ -14,7 +14,8 @@ export async function checkQqMemoryAdministrators({base,context,command,evaluate
     await command('browsingContext.reload',{context,wait:'complete'});
     await waitFor("document.documentElement.classList.contains('app-ready')");
     await openNotifyPage({evaluate,waitFor},'assistants/memory');
-    await waitFor(`${element('notify-llm-management-text')}.textContent.includes('本节点')`);
+    await waitFor(`${element('notify-llm-management-text')}.textContent.includes('可在本页编辑')`);
+    await evaluate("document.querySelector('.notify-content-legacy').open=true");
   };
   const screenshots=async(prefix,target)=>{
     for(const width of [320,375,768,1440])for(const theme of ['dark','light']){

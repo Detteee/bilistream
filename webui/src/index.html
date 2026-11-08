@@ -2595,6 +2595,8 @@
               <div class="notify-bili-secondary">
                 <details id="notify-bili-memory-panel"><summary>本直播间的长期记忆</summary><div class="stack">
                   <p id="notify-bili-memory-summary" class="settings-help-text" role="status">展开后读取</p>
+                  <button id="notify-bili-memory-current" type="button" class="btn-secondary">打开本范围当前内容目录</button>
+                  <p class="settings-help-text">当前目录可逐项编辑、停用或删除；这里保留称呼管理与来源 / 整域维护入口。</p>
                   <div class="notify-bili-memory-toolbar">
                     <label for="notify-bili-memory-kind">查看<select id="notify-bili-memory-kind"><option value="notes">有备注</option><option value="names">仅称呼</option><option value="events">事件</option><option value="all">全部记录</option></select></label>
                     <div class="notify-bili-memory-search"><label for="notify-bili-memory-query">查找名字、旧称呼或记忆内容</label><input id="notify-bili-memory-query" type="search" autocomplete="off"></div>
@@ -3567,9 +3569,10 @@
                   <button type="button" class="btn-secondary" data-learning-review>查看最近学习变更</button>
                 </section>
                 <details id="notify-learning-panel" class="notify-section" data-notify-pages="assistants/learning" open>
-                  <summary>最近学习变更</summary>
+                  <summary>学习与审查</summary>
                   <p id="notify-learning-summary" class="settings-help-text">点击刷新读取变更</p>
-                  <p class="settings-help-text">读取最近 100 条变化与 20 个批次；筛选只查已读摘要的主题、谓词和上下文，不代表所选群或直播间的完整历史。</p>
+                  <p class="settings-help-text">变更记录说明当时改了什么。当前已保存内容可直接参考，无需转存；删除当前内容、撤销修改与清理历史分别处理。</p>
+                  <div class="notify-content-actions"><button id="notify-learning-candidates" type="button" class="btn-secondary">待核对的当前内容</button><button id="notify-learning-history-reset" type="button" class="btn-ghost" hidden>查看全部变化</button><button id="notify-learning-show-batches" type="button" class="btn-ghost">查看执行批次</button></div>
                   <div class="notify-learning-filters">
                     <label>类型<select id="notify-learning-kind"><option value="">全部</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="character_association">角色关联</option><option value="admin_rule">管理员约束</option></select></label>
                     <label>状态<select id="notify-learning-state"><option value="">全部</option><option value="unread">阅读 · 未看</option><option value="read">阅读 · 已看</option><option value="candidate">当次内容 · 待核对</option><option value="retracted">当次内容 · 已撤销</option></select></label>
@@ -3578,7 +3581,10 @@
                     <a href="/api/notify/llm/learning/export" class="btn-ghost" download>导出公开知识文本</a>
                   </div>
                   <p id="notify-learning-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <div class="notify-content-actions"><button id="notify-learning-history-select" type="button" class="btn-ghost">选择本页记录</button><button id="notify-learning-clear-selected" type="button" class="btn-ghost btn-danger">清理所选记录</button><details><summary>管理记录</summary><button id="notify-learning-clear-all" type="button" class="btn-ghost btn-danger">清理全部变更记录</button></details></div>
+                  <section id="notify-learning-clear-preview" class="notify-content-confirmation" aria-label="清理历史预览" hidden></section>
                   <div class="notify-learning-review"><div><div id="notify-learning-list" class="notify-learning-list"></div><p id="notify-learning-empty" class="settings-help-text">尚未读取学习变更。</p></div><section id="notify-learning-detail" class="notify-learning-detail" hidden></section></div>
+                  <div class="notify-content-actions"><button id="notify-learning-history-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-learning-history-next" type="button" class="btn-ghost" disabled>下一页</button></div>
                   <details class="notify-learning-batch-details"><summary>执行批次与用量</summary><div id="notify-learning-batches"></div></details>
                 </details>
                 <section class="notify-section" aria-labelledby="notify-llm-memory-knobs-title" data-notify-pages="assistants/common">
@@ -3618,8 +3624,28 @@
                 </section>
 
                 <section class="notify-section" aria-labelledby="notify-llm-memory-title" data-notify-pages="assistants/memory">
+                  <section id="notify-content-panel" class="notify-content-panel" aria-labelledby="notify-content-title">
+                    <h3 id="notify-content-title" class="subsection-title">当前内容</h3>
+                    <p class="settings-help-text">学习保存当前内容，同时记录变更；不需要再次“转存记忆”。知识、事件和备注按各自范围供助手参考。</p>
+                    <div class="notify-content-toolbar">
+                      <label>范围<select id="notify-content-scope"><option value="">全部范围</option><option value="global">相关公共话题</option></select></label>
+                      <label class="notify-content-search">查找主题或正文<input id="notify-content-query" type="search" maxlength="128" placeholder="服务器查询全部当前内容" autocomplete="off"></label>
+                      <button id="notify-content-refresh" type="button" class="btn-secondary">重新读取</button>
+                    </div>
+                    <details class="notify-content-filters"><summary>类型与状态筛选</summary><div class="notify-content-toolbar">
+                      <label>类型<select id="notify-content-kind"><option value="">全部类型</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="admin_rule">管理员约束</option><option value="character_association">角色关联</option></select></label>
+                      <label>状态<select id="notify-content-status"><option value="">当前内容（不含停用 / 撤销）</option><option value="usable">可供参考</option><option value="unusable">当前不可采用（含到期 / 来源失效）</option><option value="candidate">待核对</option><option value="disabled">已停用</option><option value="retracted">已撤销</option><option value="all">全部状态</option></select></label>
+                    </div></details>
+                    <p id="notify-content-summary" class="settings-help-text" role="status"></p>
+                    <p id="notify-content-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                    <div class="notify-content-actions"><button id="notify-content-activate" type="button" class="btn-secondary" hidden>启用知识管理</button><button id="notify-content-recover" type="button" class="btn-secondary" hidden>读取原操作回执</button><button id="notify-content-end-wait" type="button" class="btn-ghost" hidden>结束等待，保留草稿</button></div>
+                    <div class="notify-content-actions"><label><input id="notify-content-select-page" type="checkbox">选择本页</label><span id="notify-content-selected" class="settings-help-text"></span><button id="notify-content-publish" type="button" class="btn-secondary" disabled>整理为资料</button><button id="notify-content-merge" type="button" class="btn-ghost" disabled>比较 / 合并所选</button><button id="notify-content-delete" type="button" class="btn-ghost btn-danger" disabled>删除所选内容</button></div>
+                    <div id="notify-content-browser" class="notify-content-browser"><div class="notify-content-results"><div id="notify-content-list" class="notify-content-list"></div><p id="notify-content-empty" class="settings-help-text">尚未读取当前目录。</p><div class="notify-content-actions"><button id="notify-content-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-content-next" type="button" class="btn-ghost" disabled>下一页</button></div></div><section id="notify-content-detail" class="notify-content-detail" aria-label="当前条目详情" hidden></section></div>
+                    <section id="notify-content-confirmation" class="notify-content-confirmation" role="region" aria-label="管理影响预览" hidden></section>
+                  </section>
+                  <details class="notify-content-legacy"><summary>人物与称呼、原有记忆及维护</summary>
                   <h3 class="subsection-title" id="notify-llm-memory-title">
-                    <span>长期记忆</span>
+                    <span>人物与称呼</span>
                     <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 条</span>
                   </h3>
                   <div class="notify-llm-switches" id="notify-llm-switches-memory"></div>
@@ -3681,10 +3707,20 @@
                       </div>
                     </div>
                   </details>
+                  </details>
                 </section>
               </div>
 
               <div class="notify-llm-tabpanel" id="notify-llm-panel-knowledge" role="tabpanel" aria-labelledby="notify-llm-tab-knowledge" tabindex="0" data-notify-pages="resources/knowledge resources/search" hidden>
+                <section id="notify-publication-panel" class="notify-section notify-publication-panel" data-notify-pages="resources/knowledge" aria-labelledby="notify-publication-title">
+                  <h3 id="notify-publication-title" class="subsection-title">资料草稿与知识包</h3>
+                  <p class="settings-help-text">从当前可公开复用的知识、术语生成紧凑模板，人工核对后保存至文档。学习条目保留，来源失效会影响对应资料段。此流程不调用模型。</p>
+                  <div class="notify-content-actions"><button id="notify-publication-select" type="button" class="btn-secondary">选择当前内容</button><button id="notify-publication-recover" type="button" class="btn-secondary" hidden>读取原发布回执</button><button id="notify-publication-end-wait" type="button" class="btn-ghost" hidden>结束等待，保留草稿</button></div>
+                  <p id="notify-publication-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <div id="notify-publication-draft" hidden></div>
+                  <section id="notify-publication-preview" class="notify-publication-preview" hidden></section>
+                  <details id="notify-publication-export"><summary>审阅并生成知识包文件</summary><p class="settings-help-text">选择已保存的公开资料并核对版本和授权。生成 ZIP 文件不会安装、导入或自动同步到其他节点。</p><button id="notify-publication-documents" type="button" class="btn-secondary">读取可选文档</button><div id="notify-publication-files"></div><div class="notify-content-toolbar"><label>包标识<input id="notify-publication-pack-id" type="text" maxlength="64" placeholder="streamer-relationships"></label><label>标题<input id="notify-publication-pack-title" type="text" maxlength="80"></label><label>版本<input id="notify-publication-pack-version" type="text" maxlength="64" placeholder="1.0.0"></label><label>授权说明<input id="notify-publication-pack-license" type="text" maxlength="128"></label><label>署名<input id="notify-publication-pack-attribution" type="text" maxlength="256"></label></div><label><input id="notify-publication-public-confirmed" type="checkbox">已核对所选文档可公开分享，包含的署名与授权正确</label><div class="notify-content-actions"><button id="notify-publication-download" type="button" class="btn-primary" disabled>生成知识包文件</button></div><p id="notify-publication-export-message" class="settings-help-text" role="status"></p></details>
+                </section>
                 <div class="notify-llm-actions" data-notify-pages="resources/knowledge"><button type="button" class="btn-secondary compact-btn" data-learning-review="knowledge">查看知识修订</button><button type="button" class="btn-secondary compact-btn" data-learning-review="glossary">查看梗词修订</button></div>
                 <section class="notify-section notify-llm-knowledge-manager" aria-labelledby="notify-llm-knowledge-title" data-notify-pages="resources/knowledge">
                   <h3 class="subsection-title" id="notify-llm-knowledge-title"><span>知识库</span><span class="cluster-badge" id="notify-llm-knowledge-count" role="status">0 份文档</span></h3>

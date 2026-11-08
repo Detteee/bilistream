@@ -10,6 +10,7 @@ fn sink(mock: &MockQq) -> QqSink {
     crate::install_crypto_provider();
     QqSink {
         permit: None,
+        current: None,
         http: reqwest::Client::new(),
         tokens: Arc::new(TokenCache::default()),
         target: QqTarget {
@@ -32,6 +33,7 @@ fn message(critical: bool) -> Rendered {
         text: "🔴 节点故障 · b".into(),
         minimal: "节点故障 b".into(),
         markdown: None,
+        caption: None,
         cover: None,
         critical,
         undelivered_included: false,
@@ -63,6 +65,87 @@ async fn active_send_succeeds_and_charges_the_budget() {
     assert_eq!(messages[0].1["msg_type"], 0);
     assert!(messages[0].1.get("msg_id").is_none());
     assert_eq!(ledger.active_day.values().map(|c| c.count).sum::<u32>(), 1);
+}
+
+#[tokio::test]
+async fn caption_revoked_during_cover_upload_keeps_the_base_notice() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mock = MockQq::start().await;
+    mock.script([(200, json!({"file_info":"synthetic-cover"}))]);
+    let gate = mock.hold_next_message();
+    let current = Arc::new(AtomicBool::new(true));
+    let capture = Arc::clone(&current);
+    let mut rendered = message(false);
+    let mut cover = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2)
+        .write_to(&mut cover, image::ImageFormat::Png)
+        .unwrap();
+    rendered.cover = Some(cover.into_inner());
+    rendered.caption = Some(crate::notify::sink::GuardedCaption {
+        text: "已撤回资料生成的附句".into(),
+        current: Arc::new(move || capture.load(Ordering::Acquire)),
+    });
+    assert!(rendered.body(false).contains("已撤回资料"));
+    let sender = sink(&mock);
+    let send = tokio::spawn(async move {
+        sender
+            .send(
+                &rendered,
+                &mut DeliveryContext {
+                    ledger: &mut NotifyLedger::default(),
+                    passive: None,
+                    now: 1_000,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    current.store(false, Ordering::Release);
+    gate.release.notify_one();
+    assert!(matches!(send.await.unwrap(), SendOutcome::Delivered { .. }));
+    let sent = mock.messages();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].1["content"], "🔴 节点故障 · b");
+    assert_eq!(sent[1].1["msg_type"], 7);
+}
+
+#[tokio::test]
+async fn standalone_caption_revocation_stops_reauthentication_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mock = MockQq::start().await;
+    mock.script([(401, json!({"code":11244}))]);
+    let gate = mock.hold_next_message();
+    let current = Arc::new(AtomicBool::new(true));
+    let capture = Arc::clone(&current);
+    let mut sender = sink(&mock);
+    sender.current = Some(Arc::new(move || capture.load(Ordering::Acquire)));
+    let send = tokio::spawn(async move {
+        sender
+            .send(
+                &message(false),
+                &mut DeliveryContext {
+                    ledger: &mut NotifyLedger::default(),
+                    passive: None,
+                    now: 1_000,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    current.store(false, Ordering::Release);
+    gate.release.notify_one();
+    assert!(!matches!(
+        send.await.unwrap(),
+        SendOutcome::Delivered { .. }
+    ));
+    assert_eq!(mock.messages().len(), 1);
+    assert_eq!(mock.state.lock().unwrap().token_calls, 2);
 }
 
 /// Addendum E rule 1 / rule 18: fault alerts go active first, even with a

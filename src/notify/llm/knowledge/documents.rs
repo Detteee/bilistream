@@ -5,8 +5,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 
 use super::{
-    chunk_text, extension_ok, new_id, now_secs, replication, DocMeta, Error, PackMeta, Scope,
-    Store, MAX_DOC_BYTES,
+    extension_ok, lineage, new_id, now_secs, replication, DocMeta, Error, PackMeta, Scope, Store,
+    MAX_DOC_BYTES,
 };
 use crate::notify::llm::meme;
 
@@ -57,7 +57,7 @@ pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Err
         let rows = stmt.query_map([], |row| row.get(1)).map_err(Error::Db)?;
         rows.collect::<Result<_, _>>().map_err(Error::Db)?
     };
-    if ["kind", "revision", "updated_at"]
+    if ["kind", "revision", "updated_at", "publication_ref"]
         .iter()
         .any(|name| !columns.iter().any(|held| held == name))
     {
@@ -73,11 +73,36 @@ pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Err
             ("kind", "TEXT NOT NULL DEFAULT 'document'"),
             ("revision", "INTEGER NOT NULL DEFAULT 1"),
             ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("publication_ref", "TEXT"),
         ] {
             if !present.iter().any(|held| held == name) {
                 tx.execute_batch(&format!("ALTER TABLE docs ADD COLUMN {name} {declaration}"))
                     .map_err(Error::Db)?;
             }
+        }
+        tx.commit().map_err(Error::Db)?;
+    }
+    let has_block: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='block_id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(Error::Db)?;
+    if !has_block {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(Error::Db)?;
+        let present: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='block_id')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Error::Db)?;
+        if !present {
+            tx.execute_batch("ALTER TABLE chunks ADD COLUMN block_id TEXT")
+                .map_err(Error::Db)?;
         }
         tx.commit().map_err(Error::Db)?;
     }
@@ -115,9 +140,9 @@ fn validate(draft: &DocDraft) -> Result<Vec<meme::ParsedEntry>, Error> {
     }
 }
 
-pub(super) fn read(conn: &Connection, id: &str) -> Result<Option<Document>, Error> {
+pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<Document>, Error> {
     conn.query_row(
-        "SELECT id,title,filename,created_at,bytes,chunk_count,scope_json,source_pack,source_path,pack_version,kind,revision,updated_at,body FROM docs WHERE id=?1",
+        "SELECT id,title,filename,created_at,bytes,chunk_count,scope_json,source_pack,source_path,pack_version,kind,revision,updated_at,body,publication_ref FROM docs WHERE id=?1",
         params![id], |row| {
             let scope = serde_json::from_str(&row.get::<_, String>(6)?).unwrap_or_else(|_| Scope::local_ids(Vec::new()));
             Ok(Document { meta: DocMeta {
@@ -129,6 +154,7 @@ pub(super) fn read(conn: &Connection, id: &str) -> Result<Option<Document>, Erro
                 kind: DocKind::from_db(&row.get::<_, String>(10)?),
                 revision: row.get::<_, i64>(11)?.max(1) as u64,
                 updated_at: row.get::<_, i64>(12)?.max(0) as u64,
+                publication: row.get::<_, Option<String>>(14)?.filter(|value| !value.is_empty()),
             }, body: row.get(13)? })
         }
     ).optional().map_err(Error::Db)
@@ -239,8 +265,14 @@ pub(super) fn upload_guarded(
     })
 }
 
-fn indexed(draft: &DocDraft) -> Result<(Vec<meme::ParsedEntry>, Vec<String>), Error> {
+fn indexed(
+    draft: &DocDraft,
+    publication: Option<&lineage::DocumentPublication>,
+) -> Result<(Vec<meme::ParsedEntry>, Vec<lineage::IndexedChunk>), Error> {
     let entries = validate(draft)?;
+    if publication.is_some() && draft.kind != DocKind::Document {
+        return Err(Error::Publication("publication_kind_invalid"));
+    }
     let indexed_text = if draft.kind == DocKind::Glossary {
         entries
             .iter()
@@ -251,7 +283,80 @@ fn indexed(draft: &DocDraft) -> Result<(Vec<meme::ParsedEntry>, Vec<String>), Er
     } else {
         draft.body.clone()
     };
-    Ok((entries, chunk_text(&indexed_text)))
+    Ok((entries, lineage::chunks(&indexed_text, publication)?))
+}
+
+pub(crate) fn import_published_guarded(
+    store: &Store,
+    draft: DocDraft,
+    provenance: PackMeta,
+    blocks: Vec<lineage::Block>,
+    current: &dyn Fn() -> bool,
+) -> Result<DocMeta, Error> {
+    validate(&draft)?;
+    replication::edit_with_guarded(store, current, |tx| {
+        crate::notify::llm::learning::lifecycle_state_in(tx)
+            .map_err(lineage::learning_error)?
+            .ok_or(Error::Publication("publication_inactive"))?;
+        let old_id: Option<String> = tx.query_row("SELECT id FROM docs WHERE source_pack=?1 AND source_path=?2 ORDER BY created_at DESC LIMIT 1", params![provenance.source_pack, provenance.source_path], |row| row.get(0)).optional().map_err(Error::Db)?;
+        let old = old_id
+            .as_deref()
+            .map(|id| read(tx, id))
+            .transpose()?
+            .flatten();
+        let id = old
+            .as_ref()
+            .map(|doc| doc.meta.id.clone())
+            .unwrap_or_else(new_id);
+        let mut publication = lineage::DocumentPublication {
+            document_id: id.clone(),
+            document_revision: old.as_ref().map_or(1, |doc| doc.meta.revision + 1),
+            body_sha256: lineage::digest(draft.body.as_bytes()),
+            metadata_revision: 1,
+            blocks,
+            routes: Vec::new(),
+        };
+        for block in &publication.blocks {
+            if !lineage::block_current(store, tx, block, now_secs())? {
+                return Err(Error::Publication("publication_import_source_invalid"));
+            }
+        }
+        if let Some(previous) = old
+            .as_ref()
+            .map(|doc| lineage::load_for_doc(tx, &doc.meta, &doc.body))
+            .transpose()?
+            .flatten()
+        {
+            publication.metadata_revision = previous
+                .metadata_revision
+                .checked_add(1)
+                .ok_or(Error::Publication("publication_revision_capacity"))?;
+            publication.routes = previous.routes;
+            for held in previous.blocks {
+                let incoming = publication
+                    .blocks
+                    .iter_mut()
+                    .find(|block| {
+                        block.text_sha256 == held.text_sha256
+                            && block.origin.roots() == held.origin.roots()
+                    })
+                    .ok_or(Error::Publication("publication_bound_edit"))?;
+                if matches!(held.origin, lineage::Origin::Local { .. }) {
+                    incoming.id = held.id;
+                    incoming.origin = held.origin;
+                }
+            }
+        }
+        publication.validate_body(&draft.body)?;
+        write_published(
+            tx,
+            &id,
+            old.as_ref(),
+            &draft,
+            &provenance,
+            Some(&publication),
+        )
+    })
 }
 
 pub(super) fn write(
@@ -261,7 +366,35 @@ pub(super) fn write(
     draft: &DocDraft,
     provenance: &PackMeta,
 ) -> Result<DocMeta, Error> {
-    let (entries, chunks) = indexed(draft)?;
+    let publication = old
+        .map(|document| lineage::load_for_doc(tx, &document.meta, &document.body))
+        .transpose()?
+        .flatten();
+    let publication = publication
+        .map(|publication| {
+            publication.rebind(
+                &old.ok_or(Error::NotFound)?.body,
+                &draft.body,
+                old.ok_or(Error::NotFound)?
+                    .meta
+                    .revision
+                    .checked_add(1)
+                    .ok_or(Error::Publication("publication_revision_capacity"))?,
+            )
+        })
+        .transpose()?;
+    write_published(tx, id, old, draft, provenance, publication.as_ref())
+}
+
+pub(super) fn write_published(
+    tx: &Transaction<'_>,
+    id: &str,
+    old: Option<&Document>,
+    draft: &DocDraft,
+    provenance: &PackMeta,
+    publication: Option<&lineage::DocumentPublication>,
+) -> Result<DocMeta, Error> {
+    let (entries, chunks) = indexed(draft, publication)?;
     let at = now_secs();
     let title = if draft.title.trim().is_empty() {
         draft.filename.trim().to_string()
@@ -282,7 +415,17 @@ pub(super) fn write(
         source_pack: provenance.source_pack.trim().into(),
         source_path: provenance.source_path.trim().replace('\\', "/"),
         pack_version: provenance.pack_version.trim().into(),
+        publication: publication.map(|_| lineage::record_id(id)),
     };
+    if let Some(publication) = publication {
+        if publication.document_id != meta.id || publication.document_revision != meta.revision {
+            return Err(Error::Publication("publication_revision_mismatch"));
+        }
+        crate::notify::llm::learning::save_publication_in(tx, publication)
+            .map_err(lineage::learning_error)?;
+    } else if old.is_some_and(|document| document.meta.publication.is_some()) {
+        return Err(Error::Publication("publication_binding_missing"));
+    }
     write_indexed(tx, &meta, &draft.body, entries, chunks)?;
     Ok(meta)
 }
@@ -297,7 +440,8 @@ pub(super) fn restore(tx: &Transaction<'_>, meta: &DocMeta, body: &str) -> Resul
         scope: meta.scope.clone(),
         kind: meta.kind,
     };
-    let (entries, chunks) = indexed(&draft)?;
+    let publication = lineage::load_for_doc(tx, meta, body)?;
+    let (entries, chunks) = indexed(&draft, publication.as_ref())?;
     if meta.bytes != body.len() as u64 || meta.chunk_count as usize != chunks.len() {
         return Err(Error::Sync(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -312,7 +456,7 @@ fn write_indexed(
     meta: &DocMeta,
     body: &str,
     entries: Vec<meme::ParsedEntry>,
-    chunks: Vec<String>,
+    chunks: Vec<lineage::IndexedChunk>,
 ) -> Result<(), Error> {
     let id = &meta.id;
     let counts: BTreeMap<String, (i64, i64)> = {
@@ -333,21 +477,21 @@ fn write_indexed(
     tx.execute("DELETE FROM glossary_entries WHERE doc_id=?1", params![id])
         .map_err(Error::Db)?;
     tx.execute(
-        "INSERT INTO docs (id,title,filename,created_at,bytes,chunk_count,body,scope_json,source_pack,source_path,pack_version,kind,revision,updated_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-         ON CONFLICT(id) DO UPDATE SET title=excluded.title,filename=excluded.filename,created_at=excluded.created_at,bytes=excluded.bytes,chunk_count=excluded.chunk_count,body=excluded.body,scope_json=excluded.scope_json,source_pack=excluded.source_pack,source_path=excluded.source_path,pack_version=excluded.pack_version,kind=excluded.kind,revision=excluded.revision,updated_at=excluded.updated_at",
-        params![id,meta.title,meta.filename,meta.created_at.min(i64::MAX as u64) as i64,meta.bytes as i64,meta.chunk_count as i64,body,serde_json::to_string(&meta.scope).map_err(|_| Error::BadScope)?,meta.source_pack,meta.source_path,meta.pack_version,meta.kind.as_str(),meta.revision.min(i64::MAX as u64) as i64,meta.updated_at.min(i64::MAX as u64) as i64]
+        "INSERT INTO docs (id,title,filename,created_at,bytes,chunk_count,body,scope_json,source_pack,source_path,pack_version,kind,revision,updated_at,publication_ref)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(id) DO UPDATE SET title=excluded.title,filename=excluded.filename,created_at=excluded.created_at,bytes=excluded.bytes,chunk_count=excluded.chunk_count,body=excluded.body,scope_json=excluded.scope_json,source_pack=excluded.source_pack,source_path=excluded.source_path,pack_version=excluded.pack_version,kind=excluded.kind,revision=excluded.revision,updated_at=excluded.updated_at,publication_ref=excluded.publication_ref",
+        params![id,meta.title,meta.filename,meta.created_at.min(i64::MAX as u64) as i64,meta.bytes as i64,meta.chunk_count as i64,body,serde_json::to_string(&meta.scope).map_err(|_| Error::BadScope)?,meta.source_pack,meta.source_path,meta.pack_version,meta.kind.as_str(),meta.revision.min(i64::MAX as u64) as i64,meta.updated_at.min(i64::MAX as u64) as i64,meta.publication]
     ).map_err(Error::Db)?;
     for (ordinal, chunk) in chunks.iter().enumerate() {
         tx.execute(
-            "INSERT INTO chunks (doc_id,ordinal,text) VALUES (?1,?2,?3)",
-            params![id, ordinal as i64, chunk],
+            "INSERT INTO chunks (doc_id,ordinal,text,block_id) VALUES (?1,?2,?3,?4)",
+            params![id, ordinal as i64, chunk.text, chunk.block_id],
         )
         .map_err(Error::Db)?;
         let rowid = tx.last_insert_rowid();
         tx.execute(
             "INSERT INTO chunks_fts(rowid,text,doc_id) VALUES (?1,?2,?3)",
-            params![rowid, chunk, id],
+            params![rowid, chunk.text, id],
         )
         .map_err(Error::Db)?;
     }

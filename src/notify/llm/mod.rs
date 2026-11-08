@@ -25,6 +25,7 @@ pub(crate) mod context;
 pub(crate) mod generation;
 pub(crate) mod decide;
 pub(crate) mod expression;
+pub(crate) mod identities;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
 pub(crate) mod learner;

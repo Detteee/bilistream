@@ -301,6 +301,7 @@ impl ToolState {
 ///
 /// `tools` turns on the allowlisted tools the assistant may call. It is `None`
 /// for distillation / summary passes, which must stay a single cheap request.
+#[cfg(test)]
 pub async fn chat(
     http: &reqwest::Client,
     routes: &[Route],

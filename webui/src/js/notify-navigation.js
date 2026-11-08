@@ -8,11 +8,11 @@ export const NOTIFY_PAGES = Object.freeze({
   'assistants/qq': { workspace: 'assistants', title: 'QQ 群与私聊', description: '逐群参与模式与 QQ 共用参与策略分开设置。', scope: '群模式按群设置 · 插话与调用上限为 QQ 共用值', saveScope: 'ai' },
   'assistants/bili': { workspace: 'assistants', title: 'B站直播间', description: '管理本直播间的模式、账号、资料授权和记忆关联。', scope: '本直播间策略 · 独立保存', saveScope: 'independent' },
   'assistants/common': { workspace: 'assistants', title: '学习与上下文', description: '调整共同学习目标、调用限额和会话参考窗口。', scope: '共用 AI 设置 · 群聊、直播间及私聊参数分别说明', saveScope: 'ai' },
-  'assistants/memory': { workspace: 'assistants', title: 'QQ 记忆与成员', description: '按现有群范围阅读事件、成员备注和偏好称呼。', scope: '记忆按群隔离 · 称呼与清理独立提交', saveScope: 'ai' },
-  'assistants/learning': { workspace: 'assistants', title: '最近学习', description: '阅读变化、差异与依据，再按条审阅或撤销。', scope: '最近 100 条变化 / 20 个批次 · 已读摘要本地筛选', saveScope: 'independent' },
+  'assistants/memory': { workspace: 'assistants', title: '内容与记忆', description: '查找当前内容，核对来源、适用范围与实际用途。', scope: '当前内容逐项保存 · 称呼与设置独立提交', saveScope: 'ai' },
+  'assistants/learning': { workspace: 'assistants', title: '学习与审查', description: '当前待核对内容、变更记录与执行批次分别查看。', scope: '历史记录可清理 · 当前内容和来源保留', saveScope: 'independent' },
   'resources/models': { workspace: 'resources', title: '模型与判定', description: '配置回话、Image View 与 Jev；保留各自的测试和保存入口。', scope: 'QQ 与 B站共用能力 · 提供商和 Jev 独立保存', saveScope: 'ai' },
   'resources/persona': { workspace: 'resources', title: '人格与表达', description: '管理基础人格、名字线索、置顶内容与学习约束。', scope: 'QQ 与 B站共用 · 人格与角色关联独立保存', saveScope: 'ai' },
-  'resources/knowledge': { workspace: 'resources', title: '文档与梗词', description: '编辑完整文档，并区分正文范围、回话用法和开播附句。', scope: '正文独立保存 · 使用规则归共用 AI · B站另需授权', saveScope: 'ai' },
+  'resources/knowledge': { workspace: 'resources', title: '文档与知识包', description: '维护人工资料，审阅学习草稿，再明确保存或生成知识包。', scope: '正文与资料草稿独立保存 · 使用规则归共用 AI', saveScope: 'ai' },
   'resources/stickers': { workspace: 'resources', title: '图库与素材', description: '按包和分类管理图片、待审内容、使用规则与房间表情。', scope: '本机图库 · 群内收录与 B站原生表情保留各自范围', saveScope: 'ai' },
   'resources/search': { workspace: 'resources', title: '联网搜索', description: '管理搜索源、选择顺序、调用次数与显式测试。', scope: '共用搜索配置 · 独立保存', saveScope: 'independent' },
 });
@@ -133,6 +133,9 @@ export function initNotifyNavigation(doc = documentValue()) {
   const root = doc?.getElementById?.('notify-settings');
   if (!state || !root || root.dataset.navigationBound === 'true') return;
   root.dataset.navigationBound = 'true';
+  for (const button of root.querySelectorAll('[data-notify-page-link]')) {
+    if (['assistants/memory','assistants/learning','resources/knowledge'].includes(button.dataset.notifyPageLink)) button.textContent = NOTIFY_PAGES[button.dataset.notifyPageLink].title;
+  }
   const oldTabs = doc.getElementById('notify-llm-tabs');
   if (oldTabs) oldTabs.hidden = true;
   for (const panel of root.querySelectorAll('.notify-llm-tabpanel')) {

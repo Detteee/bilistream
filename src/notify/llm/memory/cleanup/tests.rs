@@ -120,6 +120,7 @@ fn draft(store: &Store, domain: &Domain, seed: &str, kind: Kind, evidence: Evide
             source,
             link_generation: 0,
             permission_generation: "cleanup_permission".into(),
+            retirement_epoch: 0,
         },
         cursor: 1,
         candidates: vec![Candidate {

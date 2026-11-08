@@ -9,7 +9,23 @@ use sha2::{Digest, Sha256};
 
 use super::knowledge;
 
+pub(crate) use storage::catalogue::{catalogue, entry_detail, CatalogueQuery, EntryDetail};
+pub(crate) use storage::history::{
+    clear_history, clear_preview, history_page, revert_managed, review_managed, ClearRequest,
+    HistoryQuery, RevertRequest, ReviewRequest,
+};
+pub(crate) use storage::lifecycle::{
+    activate_in, audit_snapshot, edit_entry, ensure_operation_capacity, entry_eligible_in,
+    entry_in, entry_sources_in, lifecycle_baseline, lifecycle_state, lifecycle_state_in,
+    operation_begin_in, operation_finish_in, operation_receipt, publication_in,
+    publication_origin_in, publications_in, remove_publication_in, retirement_epoch,
+    save_publication_in, validate_audit, validate_lifecycle_transition, ClearReceipt, EditRequest,
+    LifecycleState, OperationKey, OperationReceipt, OperationResult, RetiredEntry,
+};
 pub(crate) use storage::record_usage;
+pub(crate) use storage::retirement::{
+    delete_entries, delete_preview, merge_entries, DeleteRequest, MergeRequest, Target,
+};
 pub(crate) use storage::{
     apply_deletion, clear_head, compact_guarded, context_stamp, domain_entries, evidence,
     filter_current_sources, memory_entries, revert_fields_guarded, source_leaves,
@@ -17,9 +33,9 @@ pub(crate) use storage::{
 };
 pub(crate) use storage::{
     batch, batches, behavior_index, changes, close_workflow, commit_guarded, comparison_candidates,
-    entry, export_public, finish_unapplied, finish_usage, retained_batches, freeze_guarded,
-    generation, kind_entries, mark_reviewed_guarded, pending, recall, reserve_attempt_guarded,
-    revert_guarded, revert_preview, rules, update_guarded, AttemptKind,
+    entry, export_public, finish_unapplied, finish_usage, freeze_guarded, generation, kind_entries,
+    mark_reviewed_guarded, pending, recall, reserve_attempt_guarded, retained_batches,
+    revert_guarded, revert_preview, rules, update_guarded, update_managed_guarded, AttemptKind,
 };
 #[cfg(test)]
 pub(crate) use storage::{
@@ -248,6 +264,8 @@ pub(crate) struct Guard {
     pub source: Origin,
     pub link_generation: u64,
     pub permission_generation: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retirement_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +387,8 @@ pub(crate) struct Change {
     pub reviewed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revert_fields: Vec<RevertField>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sequence: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -390,6 +410,13 @@ pub(crate) enum Error {
     Conflict(u64),
     Revoked,
     Expired,
+    LifecycleInactive,
+    OperationEpochChanged,
+    ReceiptExpired,
+    OperationReused,
+    HistoryPruned,
+    CatalogueChanged,
+    ImpactChanged,
 }
 
 impl Error {
@@ -402,6 +429,13 @@ impl Error {
             Self::Conflict(_) => "revision_conflict",
             Self::Revoked => "learning_revoked",
             Self::Expired => "learning_expired",
+            Self::LifecycleInactive => "learning_lifecycle_inactive",
+            Self::OperationEpochChanged => "operation_epoch_changed",
+            Self::ReceiptExpired => "receipt_expired",
+            Self::OperationReused => "operation_reused",
+            Self::HistoryPruned => "history_pruned",
+            Self::CatalogueChanged => "catalogue_changed",
+            Self::ImpactChanged => "impact_changed",
         }
     }
 }
@@ -431,11 +465,27 @@ impl std::fmt::Display for Error {
             Self::Conflict(_) => write!(formatter, "学习条目已变更，请重新读取后操作"),
             Self::Revoked => write!(formatter, "来源、记忆绑定或授权已改变"),
             Self::Expired => write!(formatter, "学习批次已过期"),
+            Self::LifecycleInactive => write!(formatter, "内容管理新版本尚未完成集群激活"),
+            Self::OperationEpochChanged => {
+                write!(formatter, "操作凭据已更新，请读取核对后重新操作")
+            }
+            Self::ReceiptExpired => write!(
+                formatter,
+                "原操作回执已回收，请核对当前内容；不能据此判断未提交"
+            ),
+            Self::OperationReused => write!(formatter, "此操作标识已用于不同内容"),
+            Self::HistoryPruned => write!(formatter, "该次变更记录已清理，当前内容仍可管理"),
+            Self::CatalogueChanged => write!(formatter, "内容目录已变化，请保留草稿并刷新列表"),
+            Self::ImpactChanged => write!(formatter, "关联内容已变化，请重新核对影响"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 pub(crate) fn batch_id(guard: &Guard, cursor: u64, source_ids: &[String]) -> String {
     format!("lb_{}", hash_json(&(guard, cursor, source_ids)))

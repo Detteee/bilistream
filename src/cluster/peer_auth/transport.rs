@@ -253,7 +253,7 @@ impl PeerClient {
                     .header(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1")
                     .header(
                         NOTIFY_BOT_PROFILE_SYNC_HEADER,
-                        crate::notify::bot_profile::SCHEMA.to_string(),
+                        crate::notify::bot_profile::SUPPORTED_SCHEMA.to_string(),
                     );
             }
             let response = request

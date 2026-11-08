@@ -594,7 +594,8 @@ async fn settings_revoke_a_slow_judge_without_leaving_the_group_stuck_inflight()
 }
 
 #[tokio::test]
-async fn first_worker_refresh_after_policy_upgrade_keeps_private_and_platform_controls_current() {
+async fn first_worker_refresh_after_lifecycle_upgrade_keeps_private_and_platform_controls_current()
+{
     use crate::notify::{bot_control as control, bot_profile};
     let mock = MockQq::start().await;
     let relay = Relay::start([]).await;
@@ -602,6 +603,7 @@ async fn first_worker_refresh_after_policy_upgrade_keeps_private_and_platform_co
     configure(&store, &mock, OPENID);
     configure_assistant(&store, &relay, true);
     tick_the_assistant(&store);
+    tune(&store, 25, None);
     let now = now_secs();
     let observed = now - 1;
     let identity = control::Identity::of(&bot_profile::load(&store).unwrap().unwrap());
@@ -612,6 +614,7 @@ async fn first_worker_refresh_after_policy_upgrade_keeps_private_and_platform_co
         1,
         control::Group {
             judge: vec![now - 10],
+            tasks: vec![now - 10],
             social: control::Social {
                 fatigue: 0.4,
                 fatigue_at: observed,
@@ -620,29 +623,17 @@ async fn first_worker_refresh_after_policy_upgrade_keeps_private_and_platform_co
             ..Default::default()
         },
     );
-    let mut old = serde_json::to_value(&checkpoint).unwrap();
-    old["version"] = json!(1);
-    let group = old["groups"]["1"].as_object_mut().unwrap();
-    group.remove("tasks");
-    group.insert("mentions".into(), json!([now - 10]));
-    group.insert("automatic".into(), json!([]));
-    let social = group.get_mut("social").unwrap().as_object_mut().unwrap();
-    social.remove("heard");
-    social.insert("spoken".into(), json!([now - 10]));
-    store.write(control::RECORD, old).unwrap();
-    let mut meta = store.read(bot_profile::RECORD).unwrap().unwrap().value;
-    meta.as_object_mut().unwrap().remove("schema");
-    store.write(bot_profile::RECORD, meta).unwrap();
-    let mut cfg = store.read(store::CONFIG_RECORD).unwrap().unwrap().value;
-    cfg["llm"]["talk"] = json!("quiet");
-    store.write(store::CONFIG_RECORD, cfg).unwrap();
+    store
+        .write(control::RECORD, serde_json::to_value(&checkpoint).unwrap())
+        .unwrap();
+    bot_profile::activate_lifecycle(&store, &|| true).unwrap();
 
     let (mut worker, current) = worker_with(&store).await;
     assert_eq!(worker.cfg.llm.talk.value(), 25);
     assert!(worker.control_allows(control::Path::Direct, current));
     assert!(worker.control_allows(control::Path::Active, current));
-    assert_eq!(worker.control_unknown.passive, observed + control::HOUR);
-    assert_eq!(worker.control_unknown.talk, observed + control::HOUR);
+    assert_eq!(worker.control_unknown.passive, 0);
+    assert_eq!(worker.control_unknown.talk, 0);
     assert_eq!(worker.llm_direct.control(current), vec![now - 100]);
     assert_eq!(
         worker

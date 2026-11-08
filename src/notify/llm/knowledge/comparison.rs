@@ -21,6 +21,7 @@ pub(crate) struct KnownFragment {
     pub end: usize,
     pub text: String,
     pub digest: String,
+    pub document_uses: Vec<super::lineage::DocumentUse>,
 }
 
 #[derive(Debug, Default)]
@@ -38,9 +39,9 @@ struct RankedFragment {
     score: usize,
 }
 
-struct Section<'body> {
-    heading: &'body str,
-    range: Range<usize>,
+pub(super) struct Section<'body> {
+    pub(super) heading: &'body str,
+    pub(super) range: Range<usize>,
 }
 
 pub(super) fn select(
@@ -115,7 +116,7 @@ fn select_inner(
             .unwrap_or(HIT_LIMIT)
     });
     result.limited |= docs.len() > DOCUMENT_LIMIT;
-    let mut ranked = Vec::new();
+    let mut candidates = Vec::new();
     for doc in docs.iter().take(DOCUMENT_LIMIT) {
         if structured_only && doc.kind != DocKind::Document {
             continue;
@@ -147,17 +148,62 @@ fn select_inner(
             result.documents_read += 1;
             result.bytes_read += body.len();
         }
+        let Ok((authored, _)) = super::lineage::mask(store, &conn, doc, &body, true) else {
+            continue;
+        };
         let mut selected = fragments(
             doc,
-            &body,
+            &authored,
             &normalized,
             &terms,
             structured_only,
             &mut result.limited,
         );
-        ranked.append(&mut selected);
+        if structured_only {
+            for candidate in &mut selected {
+                candidate
+                    .fragment
+                    .document_uses
+                    .push(super::lineage::DocumentUse::authored(doc));
+            }
+        }
+        if structured_only {
+            if let Some(publication) = super::lineage::load_for_doc(&conn, doc, &body)? {
+                let sections = sections(&body, &mut result.limited);
+                for block in &publication.blocks {
+                    if !super::lineage::block_current(store, &conn, block, super::now_secs())? {
+                        continue;
+                    }
+                    let heading = sections
+                        .iter()
+                        .find(|section| {
+                            section.range.start <= block.start && section.range.end >= block.end
+                        })
+                        .map_or(doc.title.as_str(), |section| section.heading);
+                    let text = format!("{heading}\n{}", body[block.range()].trim());
+                    let lower = text.to_lowercase();
+                    if text.chars().count() > FRAGMENT_CHARS
+                        || !terms.iter().any(|term| contains_term(&lower, term))
+                    {
+                        continue;
+                    }
+                    let mut candidate = ranked(doc, block.range(), text, 200);
+                    candidate
+                        .fragment
+                        .document_uses
+                        .push(super::lineage::DocumentUse {
+                            document_id: doc.id.clone(),
+                            document_revision: doc.revision,
+                            block_id: Some(block.id.clone()),
+                            text_sha256: block.text_sha256.clone(),
+                        });
+                    selected.push(candidate);
+                }
+            }
+        }
+        candidates.append(&mut selected);
     }
-    ranked.sort_by(|left, right| {
+    candidates.sort_by(|left, right| {
         right
             .score
             .cmp(&left.score)
@@ -165,7 +211,7 @@ fn select_inner(
             .then_with(|| left.fragment.start.cmp(&right.fragment.start))
     });
     let mut used = 0;
-    for candidate in ranked {
+    for candidate in candidates {
         let fragment = candidate.fragment;
         if result.fragments.iter().any(|held| {
             held.doc_id == fragment.doc_id
@@ -188,7 +234,7 @@ fn select_inner(
     Ok(result)
 }
 
-fn sections<'body>(body: &'body str, limited: &mut bool) -> Vec<Section<'body>> {
+pub(super) fn sections<'body>(body: &'body str, limited: &mut bool) -> Vec<Section<'body>> {
     let mut sections = Vec::new();
     let mut offset = 0;
     let mut current: Option<Section<'_>> = None;
@@ -317,6 +363,9 @@ fn fragments(
             continue;
         }
         let raw = &body[section.range.clone()];
+        if !super::lineage::has_body_text(raw) {
+            continue;
+        }
         let heading_score = label_score(section.heading, query, false);
         let alias_score = aliases_score(raw, query, explicit_person || heading_score > 0);
         let score = heading_score.max(alias_score);
@@ -499,6 +548,10 @@ fn fragments(
     if out.is_empty() && !structured_only {
         let mut offset = 0;
         for paragraph in body.split_inclusive("\n\n") {
+            if !super::lineage::has_body_text(paragraph) {
+                offset += paragraph.len();
+                continue;
+            }
             if paragraph.chars().count() > FRAGMENT_CHARS {
                 *limited = true;
                 offset += paragraph.len();
@@ -662,6 +715,7 @@ fn ranked(doc: &DocMeta, range: Range<usize>, text: String, score: usize) -> Ran
             end: range.end,
             digest: format!("{:x}", Sha256::digest(text.as_bytes())),
             text,
+            document_uses: Vec::new(),
         },
         score,
     }

@@ -1,7 +1,7 @@
 import { jsonRequest } from './api.js';
 
-const READ_OPERATIONS = new Set(['settings', 'knowledge_list', 'knowledge_document', 'meme_list', 'packs', 'learning_list', 'learning_detail', 'learning_export', 'administrators', 'characters', 'persona_presets', 'persona_preview', 'character_asset']);
-const WRITE_OPERATIONS = new Set(['config', 'providers', 'search', 'decide', 'personas', 'persona_install', 'member_name', 'member_delete', 'memory_delete', 'knowledge_upload', 'knowledge_create', 'knowledge_save', 'knowledge_delete', 'meme_create', 'meme_bulk', 'meme_save', 'meme_delete', 'pack_import', 'learning_review', 'learning_revert', 'learning_edit', 'administrator_save', 'administrator_delete', 'character_save']);
+const READ_OPERATIONS = new Set(['settings', 'knowledge_list', 'knowledge_document', 'meme_list', 'packs', 'learning_list', 'learning_detail', 'learning_export', 'administrators', 'characters', 'persona_presets', 'persona_preview', 'character_asset', 'learning_lifecycle', 'learning_catalogue', 'learning_entry', 'learning_history', 'learning_operation', 'learning_history_preview', 'learning_delete_preview', 'publication_prepare', 'publication_preview']);
+const WRITE_OPERATIONS = new Set(['config', 'providers', 'search', 'decide', 'personas', 'persona_install', 'member_name', 'member_delete', 'memory_delete', 'knowledge_upload', 'knowledge_create', 'knowledge_save', 'knowledge_delete', 'meme_create', 'meme_bulk', 'meme_save', 'meme_delete', 'pack_import', 'learning_review', 'learning_revert', 'learning_edit', 'administrator_save', 'administrator_delete', 'character_save', 'learning_activate', 'learning_entry_edit', 'learning_entry_delete', 'learning_entry_merge', 'learning_change_review', 'learning_change_revert', 'learning_history_clear', 'publication_commit', 'publication_export']);
 
 export function sharedBinding(value) {
   const source = value?.shared_edit?.binding ?? value?.sharedEdit?.binding ?? value?.binding ?? value;

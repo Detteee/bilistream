@@ -2,7 +2,7 @@ use super::*;
 use crate::notify::test_support::TestStore;
 use serde_json::json;
 
-fn configured(label: &str) -> TestStore {
+pub(super) fn configured(label: &str) -> TestStore {
     let store = TestStore::new(label);
     let mut cfg = config::NotifyConfig {
         enabled: true,
@@ -286,86 +286,26 @@ fn unadvertised_peers_receive_legacy_shape_and_empty_install_cannot_seed() {
 }
 
 #[test]
-fn legacy_policy_is_read_without_writes_then_migrated_once_by_the_writer() {
-    let source = configured("profile-policy-migration");
-    let mut config = source.1.read(store::CONFIG_RECORD).unwrap().unwrap().value;
-    config["llm"]["talk"] = json!("quiet");
-    config["llm"]["auto"] = json!(true);
-    config["llm"]["post_bot_judge_secs"] = json!(180);
-    config["llm"]["decide"]["per_hour"] = json!(0);
-    config["llm"]
-        .as_object_mut()
-        .unwrap()
-        .remove("reply_tasks_per_hour");
-    config["llm"]["decide"]
-        .as_object_mut()
-        .unwrap()
-        .remove("hourly_limit_enabled");
-    source.1.write(store::CONFIG_RECORD, config).unwrap();
+fn profiles_older_than_deployed_baseline_are_refused_without_writes() {
+    let source = configured("profile-minimum-schema");
     let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
-    meta.as_object_mut().unwrap().remove("schema");
-    source.1.write(RECORD, meta).unwrap();
-    let before = load(&source.1).unwrap().unwrap();
     let config_revision = source.1.revision(store::CONFIG_RECORD).unwrap();
-    let parsed = store::load_config(&source.1).unwrap().0;
-    assert_eq!(parsed.llm.talk.value(), 25);
-    assert!(parsed.llm.auto && parsed.llm.decide.hourly_limit_enabled);
-    assert_eq!(parsed.llm.decide.hourly(), 60);
-    assert_eq!(parsed.llm.post_bot_judge_secs, 180);
-    assert!(!status(&source.1).unwrap().profile_current);
-    assert_eq!(load(&source.1).unwrap().unwrap(), before);
-    assert_eq!(
-        source.1.revision(store::CONFIG_RECORD).unwrap(),
-        config_revision
-    );
-
-    assert!(seed(&source.1).unwrap());
-    let migrated = load(&source.1).unwrap().unwrap();
-    assert_eq!(migrated.schema, SCHEMA);
-    assert_eq!(migrated.stamp.revision, before.stamp.revision + 1);
-    assert_eq!(migrated.send_revision, migrated.stamp.revision);
-    let config = source.1.read(store::CONFIG_RECORD).unwrap().unwrap();
-    assert_eq!(config.value["llm"]["talk"], 25);
-    assert_eq!(config.value["llm"]["decide"]["per_hour"], 0);
-    assert_eq!(config.value["llm"]["decide"]["hourly_limit_enabled"], true);
-    assert_eq!(config.value["llm"]["reply_tasks_per_hour"], Value::Null);
-    assert!(status(&source.1).unwrap().profile_current);
-    assert!(!seed(&source.1).unwrap());
-    assert_eq!(load(&source.1).unwrap().unwrap(), migrated);
-    assert_eq!(
-        source.1.revision(store::CONFIG_RECORD).unwrap(),
-        Some(config.revision)
-    );
-}
-
-#[test]
-fn a_held_member_cannot_publish_its_readable_legacy_policy() {
-    let source = configured("profile-policy-held");
-    let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
-    meta.as_object_mut().unwrap().remove("schema");
-    source.1.write(RECORD, meta).unwrap();
-    source
-        .1
-        .write(
-            crate::cluster::membership::LOCAL_RECORD,
-            serde_json::to_value(crate::cluster::membership::LocalState {
-                hold: Some("removed".into()),
-                ..Default::default()
-            })
-            .unwrap(),
-        )
-        .unwrap();
-    let before = load(&source.1).unwrap();
-    let config_revision = source.1.revision(store::CONFIG_RECORD).unwrap();
-    assert_eq!(
-        seed(&source.1).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
-    assert_eq!(load(&source.1).unwrap(), before);
-    assert_eq!(
-        source.1.revision(store::CONFIG_RECORD).unwrap(),
-        config_revision
-    );
+    for schema in [None, Some(1), Some(2), Some(SUPPORTED_SCHEMA + 1)] {
+        if let Some(schema) = schema {
+            meta["schema"] = json!(schema);
+        } else {
+            meta.as_object_mut().unwrap().remove("schema");
+        }
+        source.1.write(RECORD, meta.clone()).unwrap();
+        let before = source.1.revision(RECORD).unwrap();
+        assert!(load(&source.1).is_err());
+        assert!(seed(&source.1).is_err());
+        assert_eq!(source.1.revision(RECORD).unwrap(), before);
+        assert_eq!(
+            source.1.revision(store::CONFIG_RECORD).unwrap(),
+            config_revision
+        );
+    }
 }
 
 fn checkpoint(store: &Store, now: u64) -> crate::notify::bot_control::Snapshot {
@@ -422,30 +362,13 @@ fn policy_save_keeps_spent_tasks_on_restart_and_rejects_old_generation_tail() {
 }
 
 #[test]
-fn policy_upgrade_atomically_reassociates_legacy_controls_without_private_cooldown_reset() {
+fn lifecycle_upgrade_preserves_current_controls_without_cooldown_reset() {
     use crate::notify::bot_control as control;
     let source = configured("profile-control-upgrade");
     groups::discovered(&source.1, "group-a", 1, "local").unwrap();
     let now = crate::storage::now();
     let original = checkpoint(&source.1, now);
-    let mut legacy = serde_json::to_value(&original).unwrap();
-    legacy["version"] = json!(1);
-    let group = legacy["groups"]["1"].as_object_mut().unwrap();
-    let tasks = group.remove("tasks").unwrap();
-    group.insert("mentions".into(), tasks.clone());
-    group.insert("automatic".into(), json!([]));
-    let social = group.get_mut("social").unwrap().as_object_mut().unwrap();
-    social.remove("heard");
-    social.insert("spoken".into(), tasks);
-    source.1.write(control::RECORD, legacy).unwrap();
-    let mut meta = source.1.read(RECORD).unwrap().unwrap().value;
-    meta.as_object_mut().unwrap().remove("schema");
-    source.1.write(RECORD, meta).unwrap();
-    let mut cfg = source.1.read(store::CONFIG_RECORD).unwrap().unwrap().value;
-    cfg["llm"]["talk"] = json!("quiet");
-    source.1.write(store::CONFIG_RECORD, cfg).unwrap();
-
-    assert!(seed(&source.1).unwrap());
+    activate_lifecycle(&source.1, &|| true).unwrap();
     let saved = source.1.read(control::RECORD).unwrap().unwrap();
     assert_eq!(saved.value["version"], 2);
     let restored = control::export(&source.1).unwrap().unwrap();
@@ -456,12 +379,9 @@ fn policy_upgrade_atomically_reassociates_legacy_controls_without_private_cooldo
     assert_eq!(restored.outbound, original.outbound);
     assert_eq!(restored.groups[&1].judge, original.groups[&1].judge);
     assert_eq!(restored.groups[&1].asked, original.groups[&1].asked);
-    assert!(restored.groups[&1].tasks.is_empty());
-    assert_eq!(restored.unknown.passive, now + control::HOUR);
-    assert_eq!(restored.unknown.talk, now + control::HOUR);
-    assert_eq!(restored.unknown.direct, 0);
-    assert_eq!(restored.unknown.active, 0);
-    assert!(!seed(&source.1).unwrap());
+    assert_eq!(restored.groups, original.groups);
+    assert_eq!(restored.unknown, original.unknown);
+    activate_lifecycle(&source.1, &|| true).unwrap();
     assert_eq!(
         source.1.read(control::RECORD).unwrap().unwrap().revision,
         saved.revision
@@ -558,10 +478,12 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     assert!(target.1.read(store::SECRETS_RECORD).unwrap().is_none());
     use crate::notify::openid_sync::pull_sends_bot_profile;
     for version in [None, Some("1"), Some("2"), Some("true"), Some("garbage")] {
-        assert!(!pull_sends_bot_profile(false, version));
+        assert!(!pull_sends_bot_profile(false, version, SCHEMA));
     }
-    assert!(pull_sends_bot_profile(false, Some("3")));
-    assert!(pull_sends_bot_profile(true, None));
+    assert!(pull_sends_bot_profile(false, Some("3"), SCHEMA));
+    assert!(pull_sends_bot_profile(true, None, SCHEMA));
+    assert!(!pull_sends_bot_profile(false, Some("3"), SUPPORTED_SCHEMA));
+    assert!(pull_sends_bot_profile(false, Some("4"), SUPPORTED_SCHEMA));
     let legacy = crate::notify::openid_sync::serve_pull(
         &source.1,
         "peer",
@@ -598,9 +520,12 @@ fn bounded_high_capacity_profile_fits_and_oversized_local_write_rolls_back() {
         "local_id":id / 200 + 1,"text":"情景".repeat(200),"at":1,"importance":3,"expires_at":0,
     })).collect();
     let members: Vec<Value> = (0..1000).map(|id| json!({
-        "local_id":id / 200 + 1,"key":format!("{id:016x}"),"label":"称呼".repeat(12),"facts":"喜好".repeat(180),"at":1,
+        "local_id":id / 200 + 1,"key":format!("{id:016x}"),"label":"称呼".repeat(12),"facts":"喜好".repeat(180),"at":1,"names":{},
     })).collect();
-    let value = json!({"revision":1,"updated_at":1,"salt":"ab".repeat(32),"episodes":episodes,"members":members});
+    let mut value = memory::empty_copy();
+    for (field, content) in json!({"revision":1,"updated_at":1,"salt":"ab".repeat(32),"episodes":episodes,"members":members}).as_object().unwrap() {
+        value[field] = content.clone();
+    }
     mutate(&source.1, move |tx| tx.write(memory::MEMORY_RECORD, value)).unwrap();
     let copy = store::export_copy(&source.1).unwrap();
     assert!(serde_json::to_vec(&copy).unwrap().len() < WIRE_LIMIT);
