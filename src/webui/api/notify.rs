@@ -1675,23 +1675,20 @@ pub(crate) async fn peer_openid_pull(
                     .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
             }
         }
-        let _publication = notify::llm::knowledge::replication::publication(&store)
-            .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
-        let required_schema = notify::bot_profile::published_schema(&store)
-            .map_err(|_| notify::openid_sync::ServeRefusal::Store)?;
-        let bot_profile_sync = notify::openid_sync::pull_sends_bot_profile(
-            notify::openid_sync::peer_supports_bot_profile(&from, required_schema),
-            profile_version.as_deref(),
-            required_schema,
-        );
-        notify::openid_sync::serve_pull(
+        notify::openid_sync::serve_pull_with_profile(
             &store,
             &from,
             &members,
             credentials_sync,
             watch_sync,
             group_watch_sync,
-            bot_profile_sync,
+            |required_schema| {
+                notify::openid_sync::pull_sends_bot_profile(
+                    notify::openid_sync::peer_supports_bot_profile(&from, required_schema),
+                    profile_version.as_deref(),
+                    required_schema,
+                )
+            },
         )
     })
     .await

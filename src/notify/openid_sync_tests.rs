@@ -648,6 +648,138 @@ async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8_lossy(&body).into_owned()
 }
 
+#[tokio::test]
+async fn committed_member_pull_completes_and_preserves_profile_capabilities() {
+    const CHILD_ENV: &str = "BILISTREAM_OPENID_PULL_REGRESSION_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        use crate::cluster::membership::{Membership, SetupRequest};
+        use crate::cluster::peer_auth::{
+            NOTIFY_BOT_PROFILE_SYNC_HEADER, NOTIFY_GROUP_WATCH_SYNC_HEADER, NOTIFY_WATCH_SYNC_HEADER,
+        };
+        use crate::notify::{bot_control, bot_profile, config::NotifyConfig};
+
+        let store = crate::storage::global().unwrap();
+        let mut config = crate::test_support::config("a", 0);
+        config.cluster.enabled = false;
+        store
+            .write("config.json", serde_json::to_value(config).unwrap())
+            .unwrap();
+        let mut notify_config = NotifyConfig::default();
+        notify_config.watch.enabled = true;
+        notify_config.group_watch.enabled = true;
+        store
+            .write(
+                store::CONFIG_RECORD,
+                serde_json::to_value(notify_config).unwrap(),
+            )
+            .unwrap();
+        assert!(bot_profile::seed(&store).unwrap());
+        let membership = Membership::new(Arc::clone(&store));
+        membership
+            .setup(
+                SetupRequest {
+                    operation_id: crate::cluster::peer_auth::random_id().unwrap(),
+                    expected_local_revision: 0,
+                    node_id: "a".into(),
+                    name: "pull regression".into(),
+                    api_url: "https://pull.fixture.invalid".into(),
+                    priority: 0,
+                },
+                true,
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let member_id = membership.identity().unwrap().public().member_id.clone();
+        let mut meta = bot_profile::load(&store).unwrap().unwrap();
+        let control = bot_control::Snapshot::new(
+            "a",
+            crate::storage::now(),
+            1,
+            bot_control::Identity::of(&meta),
+        );
+        store
+            .write(bot_control::RECORD, serde_json::to_value(control).unwrap())
+            .unwrap();
+        for (schema, pending, version, sends_profile, sends_control) in [
+            (3, false, None, false, false),
+            (3, false, Some("3"), true, true),
+            (3, false, Some("4"), true, true),
+            (4, false, Some("3"), false, false),
+            (4, false, Some("4"), true, true),
+            (4, true, Some("3"), false, false),
+            (4, true, Some("4"), false, true),
+        ] {
+            meta.schema = schema;
+            meta.text_pending = pending;
+            store
+                .write(bot_profile::RECORD, serde_json::to_value(&meta).unwrap())
+                .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(NOTIFY_WATCH_SYNC_HEADER, "1".parse().unwrap());
+            headers.insert(NOTIFY_GROUP_WATCH_SYNC_HEADER, "1".parse().unwrap());
+            if let Some(version) = version {
+                headers.insert(NOTIFY_BOT_PROFILE_SYNC_HEADER, version.parse().unwrap());
+            }
+            let peer = Some(axum::Extension(
+                crate::cluster::peer_call::AuthenticatedNode {
+                    member_id: member_id.clone(),
+                    node_id: "a".into(),
+                },
+            ));
+            let response = crate::webui::api::notify::peer_openid_pull(peer, headers).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), bot_profile::WIRE_LIMIT)
+                .await
+                .unwrap();
+            let copy: OpenidCopy = open(&body).unwrap();
+            assert_eq!(
+                copy.bot_profile.is_some(),
+                sends_profile,
+                "schema={schema}, pending={pending}, version={version:?}"
+            );
+            assert_eq!(
+                copy.bot_control.is_some(),
+                sends_control,
+                "schema={schema}, pending={pending}, version={version:?}"
+            );
+            if let Some(profile) = &copy.bot_profile {
+                assert_eq!(profile.meta.schema, schema);
+            }
+            assert_eq!(copy.watch.as_ref().unwrap().revision, 1);
+            assert_eq!(copy.group_watch.as_ref().unwrap().revision, 1);
+        }
+        return;
+    }
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "notify::openid_sync::tests::committed_member_pull_completes_and_preserves_profile_capabilities",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let child_id = child.id().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+    if result.is_err() {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let _ = std::fs::remove_dir_all(
+        std::env::temp_dir().join(format!("bilistream-unit-store-{child_id}")),
+    );
+    assert!(
+        result
+            .expect("committed peer pull did not finish before the deadline")
+            .unwrap()
+            .success(),
+        "committed peer pull subprocess failed"
+    );
+}
+
 /// `X-Forwarded-Proto: http` from a remote client is rejected on both
 /// routes. The header is advisory (anyone can send it), so this only shows
 /// the rejection; it is not a security boundary and enforces nothing.

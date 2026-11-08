@@ -639,6 +639,15 @@ const COPY_VIA: [&str; 3] = ["manual", "message", "friend_add"];
 
 /// This node's record as a peer copy.
 pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
+    export_copy_with_schema(store).map(|exported| exported.copy)
+}
+
+pub(crate) struct ExportedCopy {
+    pub copy: OpenidCopy,
+    pub bot_profile_schema: u8,
+}
+
+pub(crate) fn export_copy_with_schema(store: &Store) -> io::Result<ExportedCopy> {
     let node = super::local_node_id();
     if !node.is_empty() {
         // A non-empty revision-0 list becomes revision 1 before it can travel.
@@ -664,26 +673,40 @@ pub fn export_copy(store: &Store) -> io::Result<OpenidCopy> {
     }
     let _publication = super::llm::knowledge::replication::publication(store)?;
     let receipt = super::llm::knowledge::replication::receipt(store)?;
-    let mut copy = export_copy_with(store, || Ok(()))?;
-    if copy
+    let mut exported = export_copy_snapshot_with(store, || Ok(()))?;
+    if exported
+        .copy
         .bot_profile
         .as_ref()
         .is_some_and(|profile| profile.meta.knowledge_receipt != receipt)
     {
-        copy.bot_profile = None;
+        exported.copy.bot_profile = None;
     }
-    Ok(copy)
+    Ok(exported)
 }
 
 /// All exported fields come from one committed snapshot. `after_snapshot`
 /// lets a regression commit a concurrent update after that read, before
 /// projection, without making any field come from the later generation.
+#[cfg(test)]
 pub(crate) fn export_copy_with(
     store: &Store,
     after_snapshot: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<OpenidCopy> {
+    export_copy_snapshot_with(store, after_snapshot).map(|exported| exported.copy)
+}
+
+fn export_copy_snapshot_with(
+    store: &Store,
+    after_snapshot: impl FnOnce() -> io::Result<()>,
+) -> io::Result<ExportedCopy> {
     let snapshot = export_records(store)?;
     after_snapshot()?;
+    let bot_profile_schema =
+        super::bot_profile::parse_meta(snapshot.get(super::bot_profile::RECORD).cloned())?
+            .map_or(super::bot_profile::SCHEMA, |meta| {
+                meta.schema.max(super::bot_profile::SCHEMA)
+            });
     let state = parse_openid(snapshot.get(OPENID_RECORD).cloned())?;
     let copy = OpenidCopy {
         state: if state.is_set() {
@@ -711,7 +734,10 @@ pub(crate) fn export_copy_with(
     {
         return Err(super::bot_profile::too_large());
     }
-    Ok(copy)
+    Ok(ExportedCopy {
+        copy,
+        bot_profile_schema,
+    })
 }
 
 /// What a received copy did here.
@@ -1834,6 +1860,37 @@ mod tests {
     }
 
     const MARKER: &str = "synthetic-notify-secret-marker";
+
+    #[test]
+    fn exported_profile_schema_and_copy_share_the_committed_snapshot() {
+        let temp = TempStore::new();
+        let mut config = crate::test_support::config("snapshot-source", 0);
+        config.cluster.enabled = false;
+        temp.1
+            .write("config.json", serde_json::to_value(config).unwrap())
+            .unwrap();
+        save_config(&temp.1, &NotifyConfig::default(), None).unwrap();
+        assert!(super::super::bot_profile::seed(&temp.1).unwrap());
+        let mut meta = super::super::bot_profile::load(&temp.1).unwrap().unwrap();
+        let exported = export_copy_snapshot_with(&temp.1, || {
+            meta.schema = super::super::bot_profile::SUPPORTED_SCHEMA;
+            temp.1.write(
+                super::super::bot_profile::RECORD,
+                serde_json::to_value(meta).unwrap(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(exported.bot_profile_schema, super::super::bot_profile::SCHEMA);
+        assert_eq!(
+            exported.copy.bot_profile.as_ref().unwrap().meta.schema,
+            exported.bot_profile_schema,
+        );
+        assert_eq!(
+            super::super::bot_profile::published_schema(&temp.1).unwrap(),
+            super::super::bot_profile::SUPPORTED_SCHEMA,
+        );
+    }
 
     fn provider(base: &str, key: &str) -> LlmProvider {
         LlmProvider::new("", base, key)

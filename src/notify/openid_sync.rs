@@ -538,8 +538,30 @@ pub fn serve_pull(
     group_watch_sync: bool,
     bot_profile_sync: bool,
 ) -> Result<OpenidCopy, ServeRefusal> {
+    serve_pull_with_profile(
+        store,
+        from,
+        members,
+        credentials_sync,
+        watch_sync,
+        group_watch_sync,
+        |_| bot_profile_sync,
+    )
+}
+
+pub(crate) fn serve_pull_with_profile(
+    store: &Store,
+    from: &str,
+    members: &[String],
+    credentials_sync: bool,
+    watch_sync: bool,
+    group_watch_sync: bool,
+    bot_profile_sync: impl FnOnce(u8) -> bool,
+) -> Result<OpenidCopy, ServeRefusal> {
     check_member(from, members)?;
-    let mut copy = store::export_copy(store).map_err(|_| ServeRefusal::Store)?;
+    let exported = store::export_copy_with_schema(store).map_err(|_| ServeRefusal::Store)?;
+    let bot_profile_sync = bot_profile_sync(exported.bot_profile_schema);
+    let mut copy = exported.copy;
     if !credentials_sync {
         // The same capability projection as push: old peers reject unknown
         // fields and must never receive an AppSecret they cannot sync.
