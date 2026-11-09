@@ -255,7 +255,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
       const prefix={removed:'− 删除 ',added:'+ 新增 ',same:'  '}[row.kind];
       diff.append(node('pre',prefix+row.text,`notify-learning-diff-${row.kind}`));
     }
-    const sources=node('details',null,'disclosure-panel'); sources.append(node('summary',`来源证据（${detail.evidence?.length || 0}）`));
+    const sources=node('details',null,'disclosure-panel disclosure-panel--detail'); sources.append(node('summary',`来源证据（${detail.evidence?.length || 0}）`));
     const timeline=node('ol',null,'disclosure-timeline');
     for(const evidence of detail.evidence || []){
       const row=node('li',null,'notify-learning-source disclosure-source-card');
@@ -289,7 +289,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     sources.dataset.learningSection='evidence';
     if(change.reverts)container.append(node('p',change.revert_fields?.length ? `部分撤销：${change.revert_fields.map(field=>REVERT_FIELDS[field] || field).join('、')}` : '此修订撤销了一次先前变化','settings-help-text'));
     if(!detail.can_revert){
-      const current=node('details',null,'disclosure-panel'); current.open=true; current.append(node('summary',detail.current ? '当前对象已变化，保留后续修改' : '对象已删除或历史不可恢复'),node('pre',changeText(detail.current),'notify-learning-current'));
+      const current=node('details',null,'disclosure-panel disclosure-panel--detail'); current.open=true; current.append(node('summary',detail.current ? '当前对象已变化，保留后续修改' : '对象已删除或历史不可恢复'),node('pre',changeText(detail.current),'notify-learning-current'));
       container.append(current);
       const fields=detail.reversible_fields || [];
       const conflicts=detail.conflicting_fields || [];

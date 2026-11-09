@@ -102,7 +102,7 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     const check=node('input');check.type='checkbox';check.checked=ui.selected.has(item.id);check.disabled=disabled;check.setAttribute('aria-label',`选择 ${item.name}`);
     check.addEventListener('change',()=>{if(check.checked)ui.selected.add(item.id);else ui.selected.delete(item.id);selectionStatus();});
     const title=node('span',item.name,'notify-sticker-image-name');title.title=item.name;
-    const detail=node('details','','notify-sticker-detail disclosure-panel');
+    const detail=node('details','','notify-sticker-detail disclosure-panel disclosure-panel--detail');
     const summary=node('summary','图片详情');summary.setAttribute('aria-label',`${item.name} 的图片详情`);
     const content=node('div','','notify-sticker-detail-body');
     const close=button('收起详情',()=>{detail.open=false;tile.classList.remove('is-expanded');ui.itemDetail=null;summary.focus();});

@@ -116,7 +116,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
       make('p',profile.description,'notify-character-description'));
     if (profile.aliases.length) host.append(make('p',`别名：${profile.aliases.join(' / ')}`));
     if (profile.context_aliases.length) host.append(make('p',`需要角色语境：${profile.context_aliases.join(' / ')}`));
-    const sources = make('details',null,'disclosure-panel'); sources.append(make('summary',`来源与版本 · ${profile.sources.length}`));
+    const sources = make('details',null,'disclosure-panel disclosure-panel--detail'); sources.append(make('summary',`来源与版本 · ${profile.sources.length}`));
     const sourceList = make('ol',null,'disclosure-timeline');
     profile.sources.forEach((source,index) => {
       const block = make('li',null,'notify-character-source disclosure-source-card'); const url = characterUrl(source.url);
@@ -124,7 +124,7 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
     });
     sources.append(sourceList.children.length ? sourceList : make('p','尚未填写来源。','settings-help-text'));
     host.append(sources);
-    const variants = make('details',null,'disclosure-panel'); variants.append(make('summary',`外观版本 · ${profile.variants.length}`));
+    const variants = make('details',null,'disclosure-panel disclosure-panel--detail'); variants.append(make('summary',`外观版本 · ${profile.variants.length}`));
     const comparisons = make('div',null,'disclosure-variants');
     for (const variant of profile.variants) {
       const block = make('section',null,'notify-character-source disclosure-variant-card');

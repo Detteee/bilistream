@@ -53,7 +53,7 @@
   #view-notify .notify-save-scope-meta { display: block; }
   #view-notify .notify-save-scope-actions :is(button, a),
   #view-notify .notify-learning-filters > a { min-height: 44px; }
-  .disclosure-panel > summary { gap: var(--sp-2); padding-inline: var(--sp-3); }
+  .disclosure-panel > summary { gap: var(--sp-2); }
   #view-notify :is(.notify-media-limits, .notify-save-scopes) { grid-template-columns: minmax(0, 1fr); }
   #view-notify .notify-llm-context-row { padding: var(--sp-3); gap: var(--sp-3); }
   #view-notify .notify-llm-context-sources { grid-template-columns: repeat(2, minmax(0, 1fr)); }

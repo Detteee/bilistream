@@ -339,7 +339,7 @@ function providerEditor(doc, provider, options = {}) {
   editor.append(keyField);
 
   const details = doc.createElement('details');
-  details.className = 'notify-llm-provider-details disclosure-panel';
+  details.className = 'notify-llm-provider-details disclosure-panel disclosure-panel--editor';
   details.open = false;
   const summary = doc.createElement('summary');
   summary.className = 'notify-llm-provider-summary';
@@ -1018,7 +1018,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       if(!draft || !draft.dirty && !draft.pending && !draft.saving){draft={name:item.names?.preferred?.value || '',revision:item.names?.revision || 0,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
       if(draft.pending && sameSharedBinding(draft.binding,current) && (item.names?.revision || 0)>draft.revision && (item.names?.preferred?.value || '')===draft.name){draft={name:draft.name,revision:item.names.revision,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
       const conflict=draft.revision!==(item.names?.revision || 0)||!sameSharedBinding(draft.binding,current);
-      const editor=doc.createElement('details');editor.className='disclosure-panel';const summary=doc.createElement('summary');summary.textContent='改称呼';
+      const editor=doc.createElement('details');editor.className='disclosure-panel disclosure-panel--editor';const summary=doc.createElement('summary');summary.textContent='改称呼';
       editor.open=draft.dirty||draft.pending||draft.saving;
       const input=doc.createElement('input');input.id=`notify-llm-member-name-${encodeURIComponent(draftKey)}`;input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled||draft.saving||draft.pending;
       input.placeholder=item.title;input.setAttribute('aria-label',`${item.title} 的偏好称呼`);

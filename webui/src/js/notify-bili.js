@@ -466,7 +466,7 @@ export function createBiliController({
     const blocked = names.pending || names.conflict || names.revision !== (member.names?.revision || 0);
     const observed = doc.createElement('p'); observed.className = 'settings-help-text';
     observed.textContent = row.names.length ? `已记录称呼：${[...new Set(row.names)].join('、')}` : '没有额外称呼记录。'; detail.append(observed);
-    const editor = doc.createElement('details'); editor.className = 'notify-bili-memory-name-editor disclosure-panel'; editor.open = names.dirty || blocked || previousFocus;
+    const editor = doc.createElement('details'); editor.className = 'notify-bili-memory-name-editor disclosure-panel disclosure-panel--editor'; editor.open = names.dirty || blocked || previousFocus;
     const summary = doc.createElement('summary'); summary.textContent = '改称呼';
     const input = doc.createElement('input'); input.type = 'text'; input.maxLength = 64; input.value = names.name;
     input.setAttribute('aria-label', `${row.title} 的偏好称呼`);
