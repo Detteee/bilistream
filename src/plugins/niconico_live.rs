@@ -317,7 +317,7 @@ async fn fetch_listings(
             let id = id.clone();
             let proxy = proxy.clone();
             async move {
-                let result = fetch_channel_listing(&id, proxy.as_deref(), false)
+                let result = fetch_channel_listing(&id, proxy.as_deref(), true)
                     .await
                     .map_err(|e| e.to_string());
                 (id, result)
@@ -459,7 +459,7 @@ pub async fn monitor_status(
     with_state(|state| {
         state.last_attempt.insert(id.clone(), now);
     });
-    match fetch_channel_listing(&id, cfg.proxy.as_deref(), false).await {
+    match fetch_channel_listing(&id, cfg.proxy.as_deref(), true).await {
         Ok(listing) => {
             let (woken, changed) = with_state(|state| {
                 if state.failing {
@@ -879,6 +879,322 @@ pub fn start_niconico_live_worker() -> Option<NiconicoLiveWorker> {
 mod tests {
     use super::*;
     use chrono::{FixedOffset, TimeZone};
+    use futures_util::FutureExt;
+    use std::future::Future;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    const IDLE_PAGE: &str =
+        r#"<section class="sub now"></section><section class="sub past"></section>"#;
+    const CAPTCHA_PAGE: &str = "<html><body>Please verify you are human</body></html>";
+
+    fn with_listing_pages<Run, Running>(pages: &[(&str, &'static str)], run: Run)
+    where
+        Run: FnOnce(Arc<AtomicUsize>) -> Running,
+        Running: Future<Output = ()>,
+    {
+        let _guard = WatchTestGuard::acquire();
+        crate::install_crypto_provider();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let mut app = axum::Router::new();
+            for (id, page) in pages {
+                let requests = Arc::clone(&requests);
+                let page = *page;
+                app = app.route(
+                    &format!("/{id}/live"),
+                    axum::routing::get(move || {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        async move { axum::response::Html(page) }
+                    }),
+                );
+            }
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                AssertUnwindSafe(
+                    crate::plugins::niconico::TEST_CHANNEL_PAGE_BASE
+                        .scope(format!("http://{address}"), run(requests)),
+                )
+                .catch_unwind(),
+            )
+            .await;
+            server.abort();
+            let _ = server.await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(panic)) => std::panic::resume_unwind(panic),
+                Err(error) => panic!("listing request fixture timed out: {error}"),
+            }
+        });
+    }
+
+    #[test]
+    fn monitor_rejects_unknown_pages_and_retains_live_until_a_recorded_end() {
+        with_listing_pages(&[("vspo", CAPTCHA_PAGE)], |requests| async move {
+            let mut cfg = crate::test_support::config("listing-monitor", 0);
+            cfg.niconico.channel_id = "vspo".to_string();
+            let known_at = Instant::now() - LIVE_PROBE;
+            publish_live(known_at, "vspo", "UCvspo", "lv810401", "live");
+            let before = with_state(|state| state.answers.clone());
+
+            let status = monitor_status(&cfg.niconico, false).await.unwrap();
+            assert!(status.is_live);
+            assert_eq!(status.video_id.as_deref(), Some("lv810401"));
+            with_state(|state| {
+                assert_eq!(state.answers, before);
+                assert_eq!(state.answered_at, Some(known_at));
+                assert_eq!(state.successful_at.get("vspo"), Some(&known_at));
+                assert!(state.failed.contains("vspo"));
+            });
+            assert_eq!(offline_at("vspo"), None);
+            assert!(!crate::plugins::niconico_ended::is_ended("lv810401"));
+            assert_eq!(overlay(Vec::new())[0].id, "niconico-lv810401");
+            assert!(monitor_status(&cfg.niconico, false).await.unwrap().is_live);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+            crate::plugins::niconico_ended::note_ended("lv810401");
+            assert_eq!(
+                monitor_status(&cfg.niconico, false).await.unwrap(),
+                SourceStatus::OFFLINE
+            );
+            assert!(overlay(Vec::new()).is_empty());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                monitor_status(&cfg.niconico, true).await.unwrap(),
+                SourceStatus::OFFLINE
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn monitor_unknown_without_cache_is_an_error_not_offline() {
+        with_listing_pages(
+            &[
+                ("captcha", CAPTCHA_PAGE),
+                ("maintenance", "メンテナンス中"),
+                ("empty", ""),
+            ],
+            |requests| async move {
+                let mut cfg = crate::test_support::config("listing-unknown", 0);
+                for id in ["captcha", "maintenance", "empty"] {
+                    cfg.niconico.channel_id = id.to_string();
+                    let error = monitor_status(&cfg.niconico, false).await.unwrap_err();
+                    assert_eq!(error.to_string(), "Niconico 频道页解析失败");
+                    with_state(|state| {
+                        assert!(state.failed.contains(id));
+                        assert!(!state.answers.listings.contains_key(id));
+                        assert!(!state.successful_at.contains_key(id));
+                        assert_eq!(state.answered_at, None);
+                        let attempted = state.last_attempt[id];
+                        let due = |after| {
+                            channel_due(
+                                Some(attempted),
+                                None,
+                                state.failed.contains(id),
+                                attempted + after,
+                                Local::now(),
+                            )
+                        };
+                        assert!(!due(LIVE_PROBE - Duration::from_secs(1)));
+                        assert!(due(LIVE_PROBE));
+                    });
+                    assert_eq!(offline_at(id), None);
+                }
+                assert_eq!(requests.load(Ordering::SeqCst), 3);
+            },
+        );
+    }
+
+    #[test]
+    fn monitor_recognized_idle_clears_failure_and_keeps_daily_cadence() {
+        with_listing_pages(&[("vspo", IDLE_PAGE)], |requests| async move {
+            let mut cfg = crate::test_support::config("listing-idle", 0);
+            cfg.niconico.channel_id = "vspo".to_string();
+            publish_live(
+                Instant::now() - LIVE_PROBE,
+                "vspo",
+                "UCvspo",
+                "lv810402",
+                "live",
+            );
+            with_state(|state| {
+                state.failed.insert("vspo".to_string());
+                state.failing = true;
+            });
+            assert_eq!(
+                monitor_status(&cfg.niconico, false).await.unwrap(),
+                SourceStatus::OFFLINE
+            );
+            with_state(|state| {
+                assert_eq!(state.answers.listings["vspo"], ChannelLiveListing::Idle);
+                assert!(!state.failed.contains("vspo"));
+                assert!(!state.failing);
+                let attempted = state.last_attempt["vspo"];
+                assert_eq!(state.successful_at["vspo"], attempted);
+                assert_eq!(state.offline_at("vspo", attempted), Some(attempted));
+                assert_eq!(
+                    listing_if_fresh(
+                        state,
+                        "vspo",
+                        attempted + DAY - Duration::from_secs(1),
+                        Local::now()
+                    ),
+                    Some(ChannelLiveListing::Idle)
+                );
+                assert_eq!(
+                    listing_if_fresh(state, "vspo", attempted + DAY, Local::now()),
+                    None
+                );
+            });
+            assert!(overlay(Vec::new()).is_empty());
+            assert_eq!(
+                monitor_status(&cfg.niconico, false).await.unwrap(),
+                SourceStatus::OFFLINE
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn poll_pass_unknown_preserves_listings_without_refreshing_offline_evidence() {
+        with_listing_pages(
+            &[("vspo", CAPTCHA_PAGE), ("idle", IDLE_PAGE)],
+            |requests| async move {
+                let mut cfg = crate::test_support::config("listing-poll", 0);
+                cfg.niconico.enable_monitor = true;
+                cfg.niconico.channel_id = "vspo".to_string();
+                for listing in [
+                    ChannelLiveListing::OnAir(program("lv810403", "live", false)),
+                    ChannelLiveListing::Scheduled(program("lv810404", "scheduled", false)),
+                    ChannelLiveListing::Idle,
+                ] {
+                    let known_at = Instant::now() - DAY;
+                    with_state(|state| {
+                        *state = PollState::default();
+                        remember_listing(state, "vspo", listing.clone(), known_at);
+                        state.last_attempt.insert("vspo".to_string(), known_at);
+                        state.answers.roster = vec![vspo()];
+                    });
+                    poll_pass(&cfg).await;
+                    with_state(|state| {
+                        assert_eq!(state.answers.listings["vspo"], listing);
+                        assert_eq!(state.answered_at, Some(known_at));
+                        assert_eq!(state.successful_at["vspo"], known_at);
+                        assert!(state.failed.contains("vspo"));
+                        assert!(state.failing);
+                        assert_eq!(state.offline_at("vspo", Instant::now()), None);
+                        let attempted = state.last_attempt["vspo"];
+                        assert!(attempted > known_at);
+                        let due = |after| {
+                            channel_due(
+                                Some(attempted),
+                                Some(&listing),
+                                state.failed.contains("vspo"),
+                                attempted + after,
+                                Local::now(),
+                            )
+                        };
+                        assert!(!due(LIVE_PROBE - Duration::from_secs(1)));
+                        assert!(due(LIVE_PROBE));
+                    });
+                    let fetched = requests.load(Ordering::SeqCst);
+                    poll_pass(&cfg).await;
+                    assert_eq!(requests.load(Ordering::SeqCst), fetched);
+                    with_state(|state| {
+                        state
+                            .last_attempt
+                            .insert("vspo".to_string(), Instant::now() - LIVE_PROBE);
+                    });
+                    poll_pass(&cfg).await;
+                    assert_eq!(requests.load(Ordering::SeqCst), fetched + 1);
+                }
+                cfg.niconico.channel_id = "idle".to_string();
+                poll_pass(&cfg).await;
+                with_state(|state| {
+                    assert!(!state.failing);
+                    assert!(state.failed.is_empty());
+                    assert_eq!(state.answers.listings["idle"], ChannelLiveListing::Idle);
+                    assert_eq!(
+                        state.offline_at("idle", Instant::now()),
+                        Some(state.last_attempt["idle"])
+                    );
+                });
+                assert_eq!(requests.load(Ordering::SeqCst), 7);
+            },
+        );
+    }
+
+    #[test]
+    fn fetch_listings_keeps_partial_success_and_failed_channels_cached() {
+        with_listing_pages(
+            &[
+                (
+                    "vspo",
+                    r#"<section class="sub now"><a href="/watch/lv810405">live</a></section>"#,
+                ),
+                (
+                    "scheduled",
+                    r#"<section class="sub future"><a href="/watch/lv810406">soon</a></section>"#,
+                ),
+                ("idle", IDLE_PAGE),
+                ("captcha", CAPTCHA_PAGE),
+                ("empty", ""),
+            ],
+            |requests| async move {
+                let ids = ["vspo", "scheduled", "idle", "captcha", "empty"].map(str::to_string);
+                let fetched = fetch_listings(&ids, None).await.unwrap();
+                assert_eq!(fetched.len(), 3);
+                assert!(
+                    matches!(&fetched["vspo"], ChannelLiveListing::OnAir(program) if program.live_id == "lv810405")
+                );
+                assert!(
+                    matches!(&fetched["scheduled"], ChannelLiveListing::Scheduled(program) if program.live_id == "lv810406")
+                );
+                assert_eq!(fetched["idle"], ChannelLiveListing::Idle);
+                assert!(!fetched.contains_key("captcha"));
+                assert!(!fetched.contains_key("empty"));
+
+                let known_at = Instant::now() - DAY;
+                let retained = HashMap::from([
+                    (
+                        "captcha".to_string(),
+                        ChannelLiveListing::Scheduled(program("lv810407", "known", false)),
+                    ),
+                    ("empty".to_string(), ChannelLiveListing::Idle),
+                ]);
+                let mut state = PollState::default();
+                state.record(
+                    retained.clone(),
+                    Vec::new(),
+                    &ids,
+                    &keep(&ids),
+                    None,
+                    known_at,
+                );
+                let now = Instant::now();
+                state.record(fetched, Vec::new(), &ids, &keep(&ids), None, now);
+                for (id, listing) in retained {
+                    assert_eq!(state.answers.listings[&id], listing);
+                    assert!(!state.successful_at.contains_key(&id));
+                    assert_eq!(state.offline_at(&id, now), None);
+                }
+                assert_eq!(state.offline_at("idle", now), Some(now));
+                let error = fetch_listings(&["captcha".to_string(), "empty".to_string()], None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error, "Niconico 频道页解析失败");
+                assert_eq!(requests.load(Ordering::SeqCst), 7);
+            },
+        );
+    }
 
     fn jst() -> FixedOffset {
         FixedOffset::east_opt(9 * 3600).unwrap()

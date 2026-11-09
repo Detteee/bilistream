@@ -448,12 +448,21 @@ fn niconico_page_request(
         .version(reqwest::Version::HTTP_11))
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_CHANNEL_PAGE_BASE: String;
+}
+
 pub(crate) async fn fetch_channel_listing(
     channel_id: &str,
     proxy: Option<&str>,
     strict: bool,
 ) -> Result<ChannelLiveListing, Box<dyn Error>> {
     let url = channel_live_url(channel_id);
+    #[cfg(test)]
+    let url = TEST_CHANNEL_PAGE_BASE
+        .try_with(|base| format!("{base}/{}/live", normalize_channel_id(channel_id)))
+        .unwrap_or(url);
     let request = niconico_page_request(&url, proxy)?;
     let response = request.send().await?;
     if !response.status().is_success() {
