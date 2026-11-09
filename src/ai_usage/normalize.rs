@@ -85,7 +85,7 @@ impl NormalizedUsage {
                 "prompt_tokens_details",
                 "completion_tokens_details",
             ),
-            Protocol::Responses => result.openai(
+            Protocol::Responses | Protocol::Images => result.openai(
                 usage,
                 "input_tokens",
                 "output_tokens",

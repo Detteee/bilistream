@@ -91,6 +91,8 @@ pub(crate) enum Operation {
     PersonaPresets(Empty),
     PersonaPreview(llm::PresetPreviewBody),
     CharacterAsset(Asset),
+    CharacterReferenceUploadStatus(character_api::ReferenceUploadStatus),
+    CharacterReferenceRead(crate::notify::llm::characters::assets::Handle),
     Config(Config),
     Providers(Box<llm::ProvidersUpdate>),
     Search(Box<llm::SearchUpdate>),
@@ -127,6 +129,7 @@ pub(crate) enum Operation {
     CharacterInitialize(character_api::Initialize),
     CharacterProfileSave(Box<profiles::SaveRequest>),
     CharacterProfileDelete(profiles::DeleteRequest),
+    CharacterReferenceUpload(character_api::ReferenceUpload),
 }
 
 impl Operation {
@@ -159,6 +162,8 @@ impl Operation {
                 | Self::PersonaPresets(_)
                 | Self::PersonaPreview(_)
                 | Self::CharacterAsset(_)
+                | Self::CharacterReferenceUploadStatus(_)
+                | Self::CharacterReferenceRead(_)
         )
     }
 }
@@ -283,6 +288,9 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::CharacterDetail(body), Permit::Read(permit)) => character_api::detail(permit,auth,body).await,
         (Operation::CharacterInitializePreview(_), Permit::Read(permit)) => character_api::initialize_preview(permit,auth).await,
         (Operation::CharacterProfileDeletePreview(body), Permit::Read(permit)) => character_api::delete_preview(permit,auth,body).await,
+        (Operation::CharacterReferenceUploadStatus(body), Permit::Read(permit)) => character_api::reference_upload_status(permit,auth,body).await,
+        (Operation::CharacterReferenceRead(body), Permit::Read(permit)) => character_api::reference_read(permit,auth,body).await,
+        (Operation::CharacterReferenceUpload(body), Permit::Write(permit)) => character_api::reference_upload(permit,auth,body).await,
         (Operation::PersonaPresets(_), Permit::Read(_permit)) => llm::list_persona_presets().await,
         (Operation::PersonaPreview(body), Permit::Read(_permit)) => llm::preview_persona_preset(Json(body)).await,
         (Operation::CharacterAsset(body), Permit::Read(permit)) => permit.reply(move || {

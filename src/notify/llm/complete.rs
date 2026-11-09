@@ -16,11 +16,8 @@ use crate::notify::config::{
 };
 use crate::notify::store::LlmProvider;
 
-/// At most two relays per reply: the third catalog entry is capacity, not a
-/// retry budget.
-pub const MAX_ROUTES: usize = 2;
-/// One relay call. Two of these plus the image fetch still fit inside QQ's
-/// five-minute passive window with room to spare.
+pub const MAX_ROUTES: usize = crate::notify::config::MAX_MODEL_ROUTES;
+/// One model request; callers also enforce a shared turn deadline.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const BODY_LIMIT: usize = 256 * 1024;
 /// Big enough for a phone photo: it is downscaled before it goes on the wire.
@@ -92,6 +89,7 @@ pub(crate) fn client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(10))
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
         .unwrap_or_default()
 }
@@ -353,6 +351,17 @@ pub(crate) async fn chat_learning(
         .map(|reply| reply.text)
 }
 
+pub(crate) async fn chat_planned(
+    http: &reqwest::Client,
+    routes: &[Route],
+    messages: &[Message],
+    tools: Option<&TurnTools>,
+    current: &(dyn Fn() -> bool + Sync),
+    admission: AttemptAdmission,
+) -> Result<Completion, Fail> {
+    chat_admitted(http, routes, messages, tools, current, Some(admission)).await
+}
+
 async fn chat_admitted(
     http: &reqwest::Client,
     routes: &[Route],
@@ -599,7 +608,7 @@ async fn talk(
                                 Some(search) => {
                                     let budget = tools.web_uses.saturating_sub(state.web_spent);
                                     let (outcome, hops) =
-                                        search.run_with_budget(http, &call.arg, budget).await;
+                                        search.run_with_current(http, &call.arg, budget, &|| state.is_current(current)).await;
                                     // Empty/cache (0 hops) still consume one
                                     // use for the tool invocation itself.
                                     state.web_spent = state.web_spent.saturating_add(hops.max(1));

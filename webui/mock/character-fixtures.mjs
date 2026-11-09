@@ -13,6 +13,7 @@ export function createCharacterFixture(associations) {
   let conflict = false;
   let publication = null;
   const receipts = new Map();
+  const referenceUploads = new Map();
   let profiles = seeds.map(profile => ({profile:structuredClone(profile),revision:1,status:'user_confirmed',usable:true}));
   const ok = data => [200,{success:true,data:structuredClone(data)}];
   const fail = (status,message) => [status,{success:false,message,data:{outcome:'not_sent'}}];
@@ -50,6 +51,28 @@ export function createCharacterFixture(associations) {
     },
     route(action,payload) {
       if (action === 'learning_operation') return receipts.has(payload.id) ? ok(receipts.get(payload.id)) : null;
+      if (action === 'character_reference_upload') {
+        const bytes = Buffer.from(payload.base64 || '', 'base64');
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        if (!bytes.length || bytes.length > 3 * 1024 * 1024 - 4096 || payload.sha256 !== sha256 || payload.operation_id !== `r${sha256}`) return fail(400, '参考图或上传标识无效');
+        if (!referenceUploads.has(payload.operation_id)) {
+          const format = bytes.subarray(0, 3).toString() === 'GIF' ? 'gif' : bytes.subarray(8, 12).toString() === 'WEBP' ? 'webp' : 'png';
+          const asset = { id: `ref-${sha256.slice(0, 16)}`, file: `${sha256.slice(0, 32)}.${format}`, sha256,
+            bytes: bytes.length, name: payload.name, reference_only: true };
+          referenceUploads.set(payload.operation_id, { asset, base64: payload.base64, content_type: `image/${format}` });
+          associations().assets.push(asset);
+        }
+        return ok({ operation_id: payload.operation_id, asset: referenceUploads.get(payload.operation_id).asset, associated: false });
+      }
+      if (action === 'character_reference_upload_status') {
+        const upload = referenceUploads.get(payload.operation_id);
+        return upload ? ok({ operation_id: payload.operation_id, asset: upload.asset, associated: false })
+          : [404, { success: false, message: '尚未找到上传结果', data: { code: 'reference_upload_missing' } }];
+      }
+      if (action === 'character_asset') {
+        const upload = [...referenceUploads.values()].find(value => value.asset.file === payload.file);
+        if (upload) return ok({ content_type: upload.content_type, base64: upload.base64 });
+      }
       if (!action.startsWith('character_') || ['character_asset','character_save'].includes(action)) return null;
       if (action === 'character_catalogue') {
         const query = (payload.query || '').toLowerCase();

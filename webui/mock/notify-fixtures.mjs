@@ -171,6 +171,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
     stickers: true,
     model: '',
     model_provider: '',
+    reply_routes: null,
+    planner_routes: [],
+    image_generation: { enabled: false, provider_id: '', model_id: '', per_group_hourly: 3 },
     vision_provider: '',
     vision_model: '',
     collect_images: false,
@@ -195,6 +198,9 @@ export function createNotifyState(now = () => Math.floor(Date.now() / 1000)) {
   let decideSettings = { enabled: true, endpoint: 'https://api.example.com/v1', model: 'jev-latest', confidence_permille: 700, per_hour: 60, hourly_limit_enabled: true, style: 'chat', key_set: true };
   const llmReadback = () => ({
     providers: llmProviders,
+    route_groups: { active: llmConfig().reply_routes !== null, supported_profile: 6,
+      active_profile: llmConfig().reply_routes !== null ? 6 : 5, all_members_ready: true,
+      members: [{ node: 'mock', supported_profile: 6, active_profile: 6, bili_protocol: 6, ready: true }] },
     memory: memoryFacts,
     members: memberNotes,
     knowledge: knowledgeDocuments.map(knowledgeMetadata),

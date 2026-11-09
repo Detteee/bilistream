@@ -2,6 +2,7 @@ import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcom
 import { publishNotifyScope } from './notify-scope-status.js';
 import { createCharacterBrowser, characterIntentCurrent } from './notify-character-browser.js';
 import { characterStatus } from './notify-character-profile.js';
+import { createCharacterUpload } from './notify-character-upload.js';
 
 export function characterSaveMatches(data, pending) {
   if (!pending || !sameSharedBinding(data, pending.binding) || data.publication !== 'current') return false;
@@ -68,6 +69,23 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     },
   });
 
+  const upload = createCharacterUpload({ doc, read, write, getBinding: () => data, getAuthority: getView, getTarget: () => currentTarget(),
+    canStart: () => mutable() && element('type').value === 'asset',
+    async onSaved(asset, intent, binding) {
+      if (!sameSharedBinding(data,binding) || !sameSharedBinding(getView(),binding)) return false;
+      const chooseUploaded = mutable() && !dirty && characterIntentCurrent(intent,currentTarget());
+      data.assets = [...(data.assets || []).filter(item => item.file !== asset.file), asset];
+      choices(element('asset'), data.assets.map(item => [item.file,`${item.name}${item.reference_only ? ' · 仅作参考' : ''}`]));
+      if (!chooseUploaded) return false;
+      element('asset').value = asset.file;
+      const preview = loadSelection();
+      element('reference').checked = true;
+      changed();
+      await preview;
+      return true;
+    },
+  });
+
   function openPicker(rowKey=null,opener=element('character')) {
     if (!mutable()) return;
     const type = element('type').value;
@@ -124,6 +142,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
       state: waiting ? 'pending' : conflict ? 'conflict' : dirty ? 'dirty' : data ? 'clean' : 'unloaded',
       detail: waiting ? '请重新读取角色关联并核对结果。' : conflict ? '原关联草稿保留，请重新读取比较。' : '' }, doc);
     browser.availabilityChanged();
+    upload.availabilityChanged();
   }
 
   function clearPreview() {
@@ -182,7 +201,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
     }
     data = fresh; dirty = false; conflict = false; references.clear();
     choices(element('persona'), [['builtin', personas?.builtin?.name || '内置人格'], ...(personas?.cards || []).map(card => [card.id, card.name])]);
-    choices(element('asset'), (data.assets || []).map(asset => [asset.file, asset.name]));
+    choices(element('asset'), (data.assets || []).map(asset => [asset.file, `${asset.name}${asset.reference_only ? ' · 仅作参考' : ''}`]));
     await loadSelection();
   }
 
@@ -244,6 +263,7 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
 
   function wire() {
     browser.wire();
+    upload.wire();
     if (element('asset-fields') && !element('preview')) {
       const image = doc.createElement('img'); image.id = 'notify-character-preview'; image.alt = '当前选中的图库素材';
       image.className = 'notify-character-preview'; image.hidden = true; element('asset-fields').prepend(image);
@@ -278,5 +298,5 @@ export function createCharacterEditor({ doc = document, getView, canWrite, write
       if (event.detail?.id) await browser.openDetail(event.detail.id);
     });
   }
-  return { wire, availabilityChanged, refresh, save, browser };
+  return { wire, availabilityChanged, refresh, save, browser, upload };
 }

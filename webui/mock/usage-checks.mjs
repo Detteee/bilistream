@@ -26,7 +26,10 @@ export async function checkUsageDashboard({ base, context, command, evaluate, wa
     assert.equal(await evaluate(`${element('usage-error')}.textContent`), '');
     assert.equal(await evaluate(`${element('usage-activity-basis')}.textContent`), '按节点分别去重');
     assert.equal(await evaluate(`${element('usage-batch-count')}.textContent`), '3');
-    assert.equal(await evaluate(`${element('usage-purposes')}.querySelectorAll('[id^="usage-purpose-"]').length`), 9);
+    const purposeKeys = JSON.parse(await evaluate(`JSON.stringify([...${element('usage-purposes')}.querySelectorAll('[id^="usage-purpose-"]')].map(item=>item.id))`));
+    assert.deepEqual(purposeKeys, ['chat', 'danmaku', 'vision', 'memory', 'image_plan', 'image_generation', 'learning', 'judge', 'caption', 'probe', 'other'].map(key=>`usage-purpose-${key}`));
+    assert.match(await evaluate(`${element('usage-purpose-image_plan')}.textContent`), /生图规划/);
+    assert.match(await evaluate(`${element('usage-purpose-image_generation')}.textContent`), /图片生成/);
     assert.equal(await evaluate(`${element('usage-request-rows')}.querySelectorAll('tbody tr').length`), 25);
     assert.equal(await evaluate(`getComputedStyle(document.querySelector('#view-analytics > [data-module="overview"]')).display`), 'none');
     assert.equal(await evaluate(`Boolean(${element('usage-chart')}.querySelector('canvas'))`), true);
@@ -58,6 +61,18 @@ export async function checkUsageDashboard({ base, context, command, evaluate, wa
     assert.equal(await evaluate(`${element('usage-scene')}.value`), '');
     assert.equal(await evaluate(`${element('usage-purpose')}.value`), '');
 
+    for (const [purpose,label] of [['image_plan','生图规划'], ['image_generation','图片生成']]) {
+      await choose('usage-purpose',purpose); await settled();
+      assert.equal(await evaluate(`${element('usage-request-rows')}.querySelectorAll('tbody tr').length`),1);
+      assert.equal(await evaluate(`${element('usage-request-rows')}.querySelector('tbody tr').children[1].textContent`),label);
+    }
+    await evaluate(`${element('usage-request-rows')}.querySelector('[data-attempt="local:1:10031"]').click()`);
+    await waitFor(`${element('usage-detail')}.open`);
+    assert.match(await evaluate(`${element('usage-detail-body')}.textContent`),/Images API/);
+    assert.match(await evaluate(`${element('usage-detail-body')}.textContent`),/未返回用量/);
+    await key('\uE00C'); await waitFor(`!${element('usage-detail')}.open`);
+    await click('usage-reset'); await settled();
+
     await evaluate(`${element('usage-request-rows')}.querySelector('[data-attempt="local:1:10001"]').click()`);
     await waitFor(`${element('usage-detail')}.open`);
     assert.match(await evaluate(`${element('usage-detail-body')}.textContent`), /2,345/);
@@ -88,6 +103,21 @@ export async function checkUsageDashboard({ base, context, command, evaluate, wa
     await selectRequest('10007');
     assert.match(await evaluate(`${element('usage-context-body')}.textContent`), /−7,192 Token/);
     assert.equal(await evaluate(`${element('usage-context-body')}.querySelector('.usage-health').dataset.tone`), 'danger');
+
+    const writesBeforeImageNavigation = (await(await fetch(`${base}/mock/writes`)).json()).length;
+    for (const [id,label,target] of [['10030','查看生图规划线路','notify-llm-planner-choose'], ['10031','查看图片生成设置','notify-llm-image-model']]) {
+      await selectRequest(id);
+      if(id==='10031') {
+        assert.equal(await evaluate(`${element('usage-context-ratio')}.textContent`),'—');
+        assert.match(await evaluate(`${element('usage-context-body')}.textContent`),/图片生成不使用文字上下文窗口/);
+      }
+      assert.equal(await evaluate(`${element('usage-context-model')}.textContent`),label);
+      await click('usage-context-model');
+      await waitFor(`${element('view-notify')}.classList.contains('is-active') && document.activeElement.id===${JSON.stringify(target)}`);
+      assert.equal(await evaluate(`${element('notify-settings')}.dataset.notifyPage`),'resources/models');
+      await click('notify-llm-model-return'); await settled();
+    }
+    assert.equal((await(await fetch(`${base}/mock/writes`)).json()).length,writesBeforeImageNavigation,'opening planner/image settings is read-only');
 
     await selectRequest('10012');
     await click('usage-context-model');
@@ -129,6 +159,8 @@ export async function checkUsageDashboard({ base, context, command, evaluate, wa
     assert.equal(await evaluate(`${element('usage-kpi-total')}.textContent`), '—');
     assert.equal(await evaluate(`${element('usage-kpi-attempts')}.textContent`), '0');
     assert.match(await evaluate(`${element('usage-purpose-learning')}.textContent`), /无调用/);
+    assert.match(await evaluate(`${element('usage-purpose-image_plan')}.textContent`), /无调用/);
+    assert.match(await evaluate(`${element('usage-purpose-image_generation')}.textContent`), /无调用/);
     await mode('error');
     assert.match(await evaluate(`${element('usage-error')}.textContent`), /history.sqlite/);
     assert.match(await evaluate(`${element('usage-request-error')}.textContent`), /history.sqlite/);

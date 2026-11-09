@@ -26,17 +26,21 @@ pub enum Purpose {
     Memory,
     Learning,
     Vision,
+    ImagePlan,
+    ImageGeneration,
     Caption,
     Probe,
     #[default]
     Other,
 }
 
-pub const INSTRUMENTED_PURPOSES: [Purpose; 7] = [
+pub const INSTRUMENTED_PURPOSES: [Purpose; 9] = [
     Purpose::Reply,
     Purpose::Judge,
     Purpose::Learning,
     Purpose::Vision,
+    Purpose::ImagePlan,
+    Purpose::ImageGeneration,
     Purpose::Caption,
     Purpose::Probe,
     Purpose::Other,
@@ -132,6 +136,7 @@ pub enum Protocol {
     ChatCompletions,
     Responses,
     AnthropicMessages,
+    Images,
     Typesafe,
     #[default]
     Unknown,

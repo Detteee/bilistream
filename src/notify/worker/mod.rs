@@ -43,6 +43,7 @@ mod consolidation;
 mod control;
 mod deliver;
 mod events;
+mod image_generation;
 
 mod supervisor;
 
@@ -409,6 +410,7 @@ pub struct Worker {
     /// Pixel-only facts and extra recognition budget. Settings reloads retain
     /// both; no image bytes or per-group interpretation are cached here.
     llm_images: super::llm::image_state::Shared,
+    image_generation_slots: Arc<tokio::sync::Semaphore>,
     /// Every social fact about a group: transcript, attention, fatigue, mute,
     /// sticker streak, unasked streak, heard rate and continuation anchor. Held only for
     /// short synchronous blocks, never across an await.

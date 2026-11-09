@@ -21,6 +21,12 @@ test('provider summaries expose only host, configured credential and exact assig
   assert.equal(summary.credential, '未配置密钥');
   assert.equal(summary.host, 'second.example');
   assert.equal(JSON.stringify(summary).includes('在线'), false);
+  assert.deepEqual(providerSummary(catalog[1], {
+    reply: pair('first', 'same'), vision: pair('second', 'same'),
+    replyRoutes: [{ provider_id: 'second', model_id: 'same' }],
+    plannerRoutes: [{ provider_id: 'second', model_id: 'same' }],
+  }).roles, ['回话', '生图规划', 'Image View']);
+  assert.deepEqual(providerSummary(catalog[0], { reply: pair('first', 'same'), replyRoutes: [] }).roles, []);
 });
 
 test('all presets and custom are searchable without inventing model capacity', () => {

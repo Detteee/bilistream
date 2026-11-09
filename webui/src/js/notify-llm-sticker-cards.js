@@ -9,7 +9,7 @@ import { publishNotifyScope } from './notify-scope-status.js';
 export function renderStickerCollectionStatus(doc,state,current) {
   const ui=stickerUiState(state),el=doc.getElementById(STICKER_IDS['collect-state']);if(!el)return;
   const collection=ui.collectionDraft||{enabled:current?.collectImages===true,budget:current?.imageExtraHourly??6};
-  const roles=state.modelRoleDraft||modelRoleValues(current),vision=modelRolePlan(current?.providers,roles.reply,roles.vision).vision;
+  const roles=state.modelRoleDraft||modelRoleValues(current),vision=modelRolePlan(current?.providers,roles.reply,roles.vision,roles.replyRoutes).vision;
   const usage=ui.collectionStatus;
   const counter=usage&&!ui.collectionDraft&&usage.extra_limit===Number(collection.budget)?(usage.extra_remaining===0?'额外调用额度已用完，正常接话仍继续。':`本小时额外调用已用 ${usage.extra_used} / ${usage.extra_limit} 次。`):`额外调用每小时最多 ${collection.budget} 次。`;
   const text=!collection.enabled?'图片收集已关闭。':!vision?'尚无可用的 Image View 模型，请到「模型与通道」设置；当前无法收集。':`${counter}${ui.collectionDraft?'设置尚未保存。':''}`;
@@ -94,6 +94,9 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
   };
   els.grid.replaceChildren(...shown.map(item=>{
     const tile=node('article','','notify-sticker-tile');tile.dataset.itemId=item.id;
+    const localId=item.generated?.local_id ?? item.understanding?.local_id;
+    const group=gallery.groups.find(group=>group.local_id===localId);
+    const scope=item.reference_only ? '仅作角色参考，不作为聊天表情发送' : localId ? `仅供 ${group?.label || `群 ${localId}`} 使用` : '按使用规则选用';
     const image=node('img');image.src=`${STICKER_PATH}/${encodeURIComponent(item.file)}`;image.alt=item.name;image.loading='lazy';image.decoding='async';
     image.addEventListener('error',()=>tile.classList.add('image-missing'),{once:true});
     const check=node('input');check.type='checkbox';check.checked=ui.selected.has(item.id);check.disabled=disabled;check.setAttribute('aria-label',`选择 ${item.name}`);
@@ -109,11 +112,11 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
       if(content.children.length)return;
       const original=node('img');original.src=image.src;original.alt=item.name;original.decoding='async';
       const metadata=node('dl');
-      const group=gallery.groups.find(group=>group.local_id===item.understanding?.local_id);
       const values=[['所属包',pack?.name || '未记录'],['分类',item.category],['标签',item.tags.join('、') || '无'],
         ['所属包来源',pack?.source ? [pack.source.repo,pack.source.ref].filter(Boolean).join(' · ') || '未记录' : '未记录'],
+        ...(item.generated ? [['图片来源',item.generated.source || '群内图片生成']] : []),
         ['群内用途',item.understanding?.usage || '未记录'],
-        ['使用范围',item.understanding ? `仅供 ${group?.label || `群 ${item.understanding.local_id}`} 使用` : '按使用规则选用'],
+        ['使用范围',scope],
         ...(item.understanding ? [['画面',item.understanding.facts?.visual || '未记录'],['视角',STICKER_PERSPECTIVES[item.understanding.perspective] || '不确定']] : [])];
       for(const [label,value] of values)metadata.append(node('dt',label),node('dd',value));
       content.append(original,metadata,close);
@@ -129,9 +132,10 @@ export function renderStickerManager(doc,state,current,handlers,disabled = false
     if(item.tags.length)tile.append(node('small',item.tags.join(' · '),'settings-help-text'));
     const edit=button('改标签',event=>{event.preventDefault();event.stopPropagation();handlers.stickerEditTags?.(item);});
     edit.setAttribute('aria-label',`修改 ${item.name} 的标签`);tile.append(edit);
+    if(item.generated)tile.append(node('small','生成图片','settings-help-text'));
+    if(item.reference_only)tile.append(node('small','仅作角色参考','settings-help-text'));
+    if(localId)tile.append(node('small',scope,'settings-help-text'));
     if(item.understanding) {
-      const group=gallery.groups.find(group=>group.local_id===item.understanding.local_id);
-      tile.append(node('small',`仅供 ${group?.label||`群 ${item.understanding.local_id}`} 使用`,'settings-help-text'));
       const meaning=button('编辑理解',event=>{event.preventDefault();event.stopPropagation();handlers.stickerMeaningEdit?.(item);});
       meaning.setAttribute('aria-label',`编辑 ${item.name} 的群内理解`);tile.append(meaning);
     }

@@ -1,6 +1,8 @@
 mod image;
+pub(crate) mod assets;
 pub(crate) mod profiles;
 mod runtime;
+pub(crate) mod generation_refs;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -152,6 +154,8 @@ pub(crate) fn save_guarded(
     enabled: bool,
     current: &dyn Fn() -> bool,
 ) -> Result<learning::Entry, learning::Error> {
+    let available = association.clone();
+    let scope = audience.clone();
     let (value, evidence) =
         prepare_association(store, association, audience, operation_id, enabled)?;
     learning::update_guarded(
@@ -161,7 +165,7 @@ pub(crate) fn save_guarded(
         value,
         evidence,
         (learning::Author::Operator, operation_id),
-        current,
+        &|| current() && (!enabled || assets::association_available(store, &available, &scope)),
     )
 }
 
@@ -174,6 +178,8 @@ pub(crate) fn save_managed_guarded(
     enabled: bool,
     current: &dyn Fn() -> bool,
 ) -> Result<learning::OperationReceipt, learning::Error> {
+    let available = association.clone();
+    let scope = audience.clone();
     let (value, evidence) =
         prepare_association(store, association, audience, &operation.id, enabled)?;
     learning::update_managed_guarded(
@@ -183,7 +189,7 @@ pub(crate) fn save_managed_guarded(
         value,
         evidence,
         (learning::Author::Operator, operation),
-        current,
+        &|| current() && (!enabled || assets::association_available(store, &available, &scope)),
     )
 }
 
@@ -210,7 +216,9 @@ fn prepare_association(
         }
     }
     let (topic, predicate) = match &association {
-        Association::Asset { sha256, .. } => {
+        Association::Asset {
+            sha256, reference, ..
+        } => {
             let scope = match &audience {
                 learning::Audience::Global => memory::Scope::Direct,
                 learning::Audience::Community {
@@ -222,9 +230,13 @@ fn prepare_association(
                 _ => return Err(learning::Error::Invalid("character_scope")),
             };
             if enabled {
-                let eligible = selected_items(store, scope)
-                    .iter()
-                    .any(|item| item.sha256 == *sha256);
+                let eligible = if *reference {
+                    assets::eligible_item(store, sha256, &audience).is_some()
+                } else {
+                    selected_items(store, scope)
+                        .iter()
+                        .any(|item| item.sha256 == *sha256)
+                };
                 let referenced = profiles::names_snapshot(store)?.items.iter().any(|name| {
                     name.reference_hashes.contains(sha256)
                 });
@@ -320,10 +332,9 @@ enum Reference {
         character_id: String,
         reference: profiles::Reference,
     },
-    Gallery {
+    Shared {
         character_id: String,
-        file: String,
-        sha256: String,
+        handle: assets::Handle,
     },
 }
 
@@ -345,7 +356,8 @@ fn selected_items(store: &Store, scope: memory::Scope) -> Vec<stickers::Item> {
         .items
         .iter()
         .filter(|item| {
-            selected.contains(&item.pack_id)
+            !item.reference_only
+                && selected.contains(&item.pack_id)
                 && library
                     .packs
                     .iter()
@@ -354,6 +366,7 @@ fn selected_items(store: &Store, scope: memory::Scope) -> Vec<stickers::Item> {
                     .understanding
                     .as_ref()
                     .is_none_or(|meaning| Some(meaning.local_id) == local_id)
+                && stickers::generated::visible(store, item.generated.as_ref(), local_id)
         })
         .cloned()
         .collect()

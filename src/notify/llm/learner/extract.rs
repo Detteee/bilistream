@@ -805,8 +805,14 @@ pub(super) async fn prepare(
         + prepared.pending.len()
         + prepared.prior.len()
         + prepared.configured.len();
+    #[cfg(test)]
+    super::tests::input_coverage::capture("prepared", &prepared, request.options);
     fit_comparison(&mut prepared);
+    #[cfg(test)]
+    super::tests::input_coverage::capture("comparison", &prepared, request.options);
     fit(&mut prepared, request.options, 2400);
+    #[cfg(test)]
+    super::tests::input_coverage::capture("fitted", &prepared, request.options);
     session.note(
         diagnostics::Reason::ComparisonLimited,
         comparisons.saturating_sub(
@@ -820,6 +826,7 @@ pub(super) async fn prepare(
 }
 
 pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOptions, budget: usize) {
+    let mut removed = Vec::new();
     loop {
         let retained = prepared
             .evidence
@@ -840,7 +847,7 @@ pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOption
             break;
         }
         if prepared.evidence.len() > 2 {
-            prepared.evidence.remove(0);
+            removed.push(prepared.evidence.remove(0));
             continue;
         }
         if prepared.prior.pop().is_some() {
@@ -860,7 +867,13 @@ pub(super) fn fit(prepared: &mut Prepared, options: &memory::ConsolidationOption
             prepared.known.clear();
             break;
         }
-        prepared.evidence.remove(0);
+        removed.push(prepared.evidence.remove(0));
+    }
+    while let Some(source) = removed.pop() {
+        prepared.evidence.insert(0, source);
+        if message_chars(&messages(prepared, options)) > budget {
+            prepared.evidence.remove(0);
+        }
     }
 }
 

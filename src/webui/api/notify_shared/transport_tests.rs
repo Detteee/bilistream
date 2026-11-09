@@ -254,10 +254,15 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
     assert!(read["data"]["llm"].get("participation").is_none());
     assert!(read["data"]["llm"].get("stickers").is_none());
     let binding = read["shared_edit"]["binding"].clone();
+    let reply_routes = json!([
+        {"provider_id":"relay","model_id":"second"},
+        {"provider_id":"relay","model_id":"first"}
+    ]);
+    let planner_routes = json!([{"provider_id":"planner","model_id":"reasoner"}]);
     let command = |revision, enabled| {
         json!({
             "binding":binding,"operation":"config",
-            "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled}}}
+            "payload":{"expected_revision":revision,"config":{"llm":{"enabled":enabled,"reply_routes":reply_routes,"planner_routes":planner_routes}}}
         })
     };
     let held = Arc::clone(&writer.operations).try_acquire_owned().unwrap();
@@ -293,6 +298,15 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
         .unwrap();
     assert_eq!(status, 200, "{accepted}");
     assert_eq!(accepted["shared_edit"]["binding"], binding);
+    assert_eq!(
+        accepted["data"]["config"]["llm"]["reply_routes"],
+        reply_routes
+    );
+    assert_eq!(
+        accepted["data"]["config"]["llm"]["planner_routes"],
+        planner_routes
+    );
+    assert_eq!(accepted["data"]["llm"]["route_groups"]["active_profile"], 6);
     assert!(
         notify_store::load_config(writer.store())
             .unwrap()
@@ -317,6 +331,158 @@ async fn signed_editor_uses_writer_revision_and_existing_replication_preserves_l
     let replicated = notify_store::load_config(source.store()).unwrap().0;
     assert!(replicated.llm.enabled);
     assert_eq!(replicated.qq.api_base, local.qq.api_base);
+    assert_eq!(
+        serde_json::to_value(replicated.llm.reply_routes).unwrap(),
+        reply_routes
+    );
+    assert_eq!(
+        serde_json::to_value(replicated.llm.planner_routes).unwrap(),
+        planner_routes
+    );
+    assert_eq!(
+        crate::notify::bot_profile::published_schema(source.store()).unwrap(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn signed_reference_upload_recovers_by_content_and_reads_only_current_associations() {
+    use base64::Engine;
+    use crate::notify::llm::characters;
+    let (writer, source) = paired().await;
+    notify_store::save_config(
+        writer.store(),
+        &crate::notify::NotifyConfig::default(),
+        None,
+    )
+    .unwrap();
+    let (_, initial) = source
+        .call("ny", json!({"operation":"characters","payload":{}}))
+        .await
+        .unwrap();
+    let binding = initial["shared_edit"]["binding"].clone();
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        8,
+        8,
+        image::Rgba([30, 50, 240, 255]),
+    ))
+    .write_to(&mut bytes, image::ImageFormat::Png)
+    .unwrap();
+    let bytes = bytes.into_inner();
+    let hash = characters::fingerprint(&bytes);
+    let operation = format!("r{hash}");
+    let upload = json!({"binding":binding,"operation":"character_reference_upload","payload":{
+        "operation_id":operation,"sha256":hash,"name":"管理员角色图","base64":base64::engine::general_purpose::STANDARD.encode(&bytes)
+    }});
+    let before_rules = crate::notify::stickers::library(writer.store())
+        .unwrap()
+        .rules;
+    set_response_fault(&writer.address, Some(ResponseFault::TamperBody));
+    assert!(source.call("ny", upload.clone()).await.is_err());
+    set_response_fault(&writer.address, None);
+    let (status, recovered) = source.call("ny", json!({"binding":binding,"operation":"character_reference_upload_status","payload":{"operation_id":operation}})).await.unwrap();
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(recovered["data"]["operation_id"], operation);
+    assert_eq!(recovered["data"]["asset"]["sha256"], hash);
+    assert_eq!(recovered["data"]["asset"]["reference_only"], true);
+    assert_eq!(
+        crate::notify::stickers::library(writer.store())
+            .unwrap()
+            .rules,
+        before_rules
+    );
+    assert!(crate::notify::stickers::catalog(writer.store(), None)
+        .keys
+        .is_empty());
+    assert!(crate::notify::stickers::library(source.store())
+        .unwrap()
+        .items
+        .is_empty());
+    let revision = crate::notify::stickers::library(writer.store())
+        .unwrap()
+        .revision;
+    assert_eq!(source.call("ny", upload).await.unwrap().0, 200);
+    assert_eq!(
+        crate::notify::stickers::library(writer.store())
+            .unwrap()
+            .revision,
+        revision
+    );
+    let file = recovered["data"]["asset"]["file"].clone();
+    let save = |expected, enabled, id: &str| json!({"binding":binding,"operation":"character_save","payload":{
+        "type":"asset","file":file,"depicted":[{"character_id":"gemini.cat","region":"中央","role":"参考角色"}],
+        "variant":"三视图","source":"操作者提供；作者待补充","reference":true,
+        "expected_revision":expected,"operation_epoch":0,"operation_id":id,"enabled":enabled
+    }});
+    let (status, saved) = source.call("ny", save(0, true, "signed_reference_save")).await.unwrap();
+    assert_eq!(status, 200, "{saved}");
+    let (_, view) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"characters","payload":{}}),
+        )
+        .await
+        .unwrap();
+    let row = &view["data"]["associations"][0];
+    let handle = json!({"entry_id":row["entry"]["id"],"revision":row["entry"]["revision"],"sha256":hash,
+        "audience":row["entry"]["value"]["audience"],"characters":["gemini.cat"]});
+    let (status, read) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"character_reference_read","payload":handle}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{read}");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(read["data"]["base64"].as_str().unwrap())
+            .unwrap(),
+        bytes
+    );
+    let mut wrong = handle.clone();
+    wrong["characters"] = json!(["deepseek.whale"]);
+    let (status, _) = source
+        .call(
+            "ny",
+            json!({"binding":binding,"operation":"character_reference_read","payload":wrong}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(status, 200);
+    assert!(crate::notify::stickers::delete_pack(
+        writer.store(),
+        crate::notify::stickers::LOCAL_PACK
+    )
+    .is_err());
+    assert_eq!(
+        source
+            .call(
+                "ny",
+                save(
+                    row["entry"]["revision"].as_u64().unwrap(),
+                    false,
+                    "signed_reference_disable"
+                )
+            )
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert_ne!(
+        source
+            .call(
+                "ny",
+                json!({"binding":binding,"operation":"character_reference_read","payload":handle})
+            )
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert!(crate::notify::stickers::read(writer.store(), file.as_str().unwrap()).is_some());
 }
 
 #[tokio::test]
@@ -738,6 +904,7 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
         .unwrap()
     };
     let character_ready = || serde_json::to_value(crate::notify::bot_profile::character_upgrade_status(writer.store()).unwrap()).unwrap();
+    let routes_ready = || serde_json::to_value(crate::notify::bot_profile::route_groups_upgrade_status(writer.store()).unwrap()).unwrap();
     assert_eq!(ready()["all_members_ready"], false);
     crate::cluster::cluster_state_write()
         .nodes
@@ -752,24 +919,33 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     peer.notify_bot_profile_sync_version = Some(5);
     crate::cluster::cluster_state_write().nodes.insert("ca".into(),peer.clone());
     assert_eq!(character_ready()["all_members_ready"], true);
+    assert_eq!(routes_ready()["all_members_ready"], false);
+    peer.notify_bot_profile_sync_version = Some(6);
+    crate::cluster::cluster_state_write()
+        .nodes
+        .insert("ca".into(), peer.clone());
+    assert_eq!(routes_ready()["all_members_ready"], true);
     peer.last_seen = Some(now.saturating_sub(10_000));
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
     assert_eq!(character_ready()["all_members_ready"], false);
+    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.last_seen = Some(now);
     peer.notify_bot_profile.as_mut().unwrap().pending_revision = Some(profile.revision + 1);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
+    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile.clone());
     peer.notify_bot_profile.as_mut().unwrap().revision = profile.revision.saturating_sub(1);
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
+    assert_eq!(routes_ready()["all_members_ready"], false);
     peer.notify_bot_profile = Some(profile);
     crate::cluster::cluster_state_write()
         .nodes
@@ -777,6 +953,7 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     let view = ready();
     assert_eq!(view["all_members_ready"], true);
     assert_eq!(view["members"].as_array().unwrap().len(), 2);
+    assert_eq!(routes_ready()["all_members_ready"], true);
     assert!(
         crate::notify::llm::learning::lifecycle_state(writer.store())
             .unwrap()

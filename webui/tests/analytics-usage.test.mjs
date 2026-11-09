@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  compactTokens, exactTokens, purposeOf, modelPair, parseModelPair, modelSettingsTarget, summaryMetrics, activityCounts, trendRows, purposeRows,
+  compactTokens, exactTokens, purposeOf, purposeName, protocolName, modelPair, parseModelPair, modelSettingsTarget, summaryMetrics, activityCounts, trendRows, purposeRows,
   contextHealth, operationRows, operationSummary, contextSources, omissionRows, cacheInfo, coverageNotes,
   contextQuery, cursorValue, queryMatches,
 } from '../src/js/analytics-usage-format.js';
@@ -69,7 +69,7 @@ test('no measured totals and no records do not claim zero tokens', () => {
   assert.equal(summaryMetrics(usageTotals([]))[0].value, '—');
   assert.equal(summaryMetrics(usageTotals([]))[3].value, '0');
   const rows = purposeRows({ purposes: [] });
-  assert.equal(rows.length, 9);
+  assert.equal(rows.length, 11);
   assert.equal(rows.find(row => row.key === 'learning').totals, null);
 });
 
@@ -102,6 +102,37 @@ test('separate judge model settings use their dedicated navigation event', () =>
   const regular = modelSettingsTarget(byId('10012'));
   assert.equal(regular.event, 'bilistream:open-model-editor');
   assert.deepEqual(regular.detail, { providerId: 'p1', modelId: 'deepseek-flash', returnTo: 'analytics' });
+});
+
+test('生图规划和图片生成显示独立用途，并导航至各自设置', () => {
+  const row = byId('10012');
+  row.started.attribution.purpose = 'image_plan';
+  assert.equal(purposeName(purposeOf(row)), '生图规划');
+  assert.deepEqual(modelSettingsTarget(row), { event: 'bilistream:open-model-editor', label: '查看生图规划线路', detail: { role: 'planner', returnTo: 'analytics' } });
+  row.started.attribution.purpose = 'image_generation';
+  row.started.model.protocol = 'images';
+  assert.equal(purposeName(purposeOf(row)), '图片生成');
+  assert.equal(protocolName(row.started.model.protocol), 'Images API');
+  assert.deepEqual(modelSettingsTarget(row), { event: 'bilistream:open-model-editor', label: '查看图片生成设置', detail: { role: 'image_generation', returnTo: 'analytics' } });
+  assert.equal(contextHealth(row).ratio, null);
+  assert.match(contextHealth(row).reason, /不使用文字上下文窗口/);
+  const categories = purposeRows({ purposes: [], instrumented_purposes: ['image_plan', 'image_generation'] });
+  assert.equal(categories.find(item => item.key === 'image_generation').emptyLabel, '无调用');
+});
+
+test('fixture images separate planning from one image request and preserve unknown usage', () => {
+  const planned = response('ai-usage/requests', { ...query, display_group: 'image_plan' });
+  const generated = response('ai-usage/requests', { ...query, display_group: 'image_generation' });
+  assert.equal(planned.items.length, 1); assert.equal(generated.items.length, 1);
+  assert.equal(planned.items[0].started.attribution.operation_id, generated.items[0].started.attribution.operation_id);
+  assert.equal(generated.items[0].started.model.protocol, 'images');
+  assert.equal(generated.items[0].usage.total_tokens, null);
+  assert.equal(generated.items[0].usage.state, 'missing');
+  const totals = response('ai-usage', { ...query, display_group: 'image_generation' });
+  assert.equal(totals.totals.unknown_total_attempts, 1);
+  assert.equal(totals.totals.known_total_attempts, 0);
+  assert.ok(totals.instrumented_purposes.includes('image_plan'));
+  assert.ok(totals.instrumented_purposes.includes('image_generation'));
 });
 
 test('context uses a request window snapshot and preserves signed output headroom', () => {

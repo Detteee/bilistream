@@ -835,10 +835,10 @@ async fn a_picture_refused_everywhere_falls_back_to_text() {
 }
 
 #[tokio::test]
-async fn only_two_relays_are_ever_tried() {
+async fn explicit_route_attempts_stop_at_the_eight_route_boundary() {
     let relays: Vec<Relay> = {
         let mut relays = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..=MAX_ROUTES {
             relays.push(Relay::start([Reply::status(503)]).await);
         }
         relays
@@ -856,9 +856,96 @@ async fn only_two_relays_are_ever_tried() {
         })
         .collect();
     assert!(chat(&client(), &routes, &turn(), None).await.is_err());
-    assert_eq!(relays[0].seen().len(), 1);
-    assert_eq!(relays[1].seen().len(), 1);
-    assert!(relays[2].seen().is_empty());
+    for relay in &relays[..MAX_ROUTES] {
+        assert_eq!(relay.seen().len(), 1);
+    }
+    assert!(relays[MAX_ROUTES].seen().is_empty());
+}
+
+#[tokio::test]
+async fn one_provider_can_fallback_between_selected_models_and_stop_on_success() {
+    let relay = Relay::start([Reply::status(429), Reply::text("second model")]).await;
+    let unused = Relay::start([Reply::text("not selected")]).await;
+    let mut routes: Vec<_> = ["primary", "fallback", "unused-third"]
+        .into_iter()
+        .map(|model_id| {
+            let mut route = relay.route(Protocol::ChatCompletions);
+            route.model.id = model_id.into();
+            route
+        })
+        .collect();
+    routes.push(unused.route(Protocol::ChatCompletions));
+    assert_eq!(
+        chat(&client(), &routes, &turn(), None).await,
+        Ok("second model".into())
+    );
+    assert_eq!(
+        relay
+            .seen()
+            .iter()
+            .map(|seen| seen.body["model"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["primary", "fallback"]
+    );
+    assert!(unused.seen().is_empty());
+}
+
+#[tokio::test]
+async fn planner_fallback_shares_tool_results_and_checks_each_request_admission() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let first = Relay::start([
+        Reply::tool("old_call", "web_search", json!({"query":"大肥鱼"})),
+        Reply::status(503),
+    ])
+    .await;
+    let second = Relay::start([Reply::text("{\"prompt\":\"whale\"}")]).await;
+    let unused = Relay::start([Reply::text("unused")]).await;
+    let mut tools = tools_at(first.base());
+    tools.web_uses = 1;
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&admitted);
+    let admission: AttemptAdmission = Arc::new(move || {
+        let allowed = counter.fetch_add(1, Ordering::SeqCst) < 3;
+        Box::pin(async move { allowed })
+    });
+    let routes = [
+        first.route(Protocol::ChatCompletions),
+        second.route(Protocol::ChatCompletions),
+        unused.route(Protocol::ChatCompletions),
+    ];
+    let answer = chat_planned(
+        &client(),
+        &routes,
+        &turn(),
+        Some(&tools),
+        &|| true,
+        admission,
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer.text, "{\"prompt\":\"whale\"}");
+    assert_eq!(admitted.load(Ordering::SeqCst), 3);
+    assert_eq!(first.lookups().len(), 1);
+    assert_eq!(first.seen().len(), 2);
+    assert_eq!(second.seen().len(), 1);
+    assert!(unused.seen().is_empty());
+    assert!(second.seen()[0].body["tools"].is_null());
+    assert!(tool_reference(&second.seen()[0].body).contains("晚上八点开播"));
+    assert!(!second.seen()[0].body.to_string().contains("old_call"));
+
+    let revoked = Relay::start([Reply::text("must not run")]).await;
+    let admission: AttemptAdmission = Arc::new(|| Box::pin(async { false }));
+    assert!(chat_planned(
+        &client(),
+        &[revoked.route(Protocol::ChatCompletions)],
+        &turn(),
+        None,
+        &|| true,
+        admission
+    )
+    .await
+    .is_err());
+    assert!(revoked.seen().is_empty());
 }
 
 #[tokio::test]
@@ -1892,6 +1979,106 @@ async fn failover_keeps_tool_evidence_and_budget() {
     let body = body.to_string();
     assert!(!body.contains("old_call"));
     assert!(!body.contains("tool_calls"));
+}
+
+#[tokio::test]
+async fn planner_search_failover_rechecks_revocation_without_debiting_model_admission() {
+    use crate::notify::config::SearchKind;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    for revoke in [false, true] {
+        let relay = Relay::start([
+            Reply::tool(
+                "search_once",
+                "web_search",
+                json!({"query":"held planner search"}),
+            ),
+            Reply::text("planning complete"),
+        ])
+        .await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let primary_count = Arc::new(AtomicUsize::new(0));
+        let fallback_count = Arc::new(AtomicUsize::new(0));
+        let primary = Arc::clone(&primary_count);
+        let fallback = Arc::clone(&fallback_count);
+        let started = Arc::clone(&entered);
+        let held = Arc::clone(&release);
+        let app = Router::new()
+            .route(
+                "/held",
+                get(move || {
+                    let primary = Arc::clone(&primary);
+                    let started = Arc::clone(&started);
+                    let held = Arc::clone(&held);
+                    async move {
+                        primary.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        held.acquire().await.unwrap().forget();
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            )
+            .route(
+                "/fallback",
+                get(move || {
+                    let fallback = Arc::clone(&fallback);
+                    async move {
+                        fallback.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, RSS)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let search = search::Search::from_candidates(["held", "fallback"].into_iter().map(|path| {
+            search::ReadyProvider {
+                id: path.into(), kind: SearchKind::Bing, endpoint: format!("{endpoint}/{path}"),
+                key: zeroize::Zeroizing::new(String::new()),
+            }
+        }).collect(), 2).unwrap();
+        let tools = TurnTools::web_only(Arc::new(search));
+        let current = AtomicBool::new(true);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let paid = Arc::clone(&calls);
+        let admission: AttemptAdmission = Arc::new(move || {
+            paid.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { true })
+        });
+        let http = client();
+        let routes = [relay.route(Protocol::ChatCompletions)];
+        let messages = turn();
+        let check = || current.load(Ordering::SeqCst);
+        let completion = chat_planned(&http, &routes, &messages, Some(&tools), &check, admission);
+        let control = async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .unwrap();
+            if revoke {
+                current.store(false, Ordering::SeqCst);
+            }
+            release.add_permits(1);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), completion),
+            control
+        );
+        server.abort();
+        let result = result.unwrap();
+        assert_eq!(primary_count.load(Ordering::SeqCst), 1);
+        if revoke {
+            assert_eq!(result.err(), Some(Fail::NoRoute));
+            assert_eq!(fallback_count.load(Ordering::SeqCst), 0);
+            assert_eq!(relay.seen().len(), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        } else {
+            assert_eq!(result.unwrap().text, "planning complete");
+            assert_eq!(fallback_count.load(Ordering::SeqCst), 1);
+            assert_eq!(relay.seen().len(), 2);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
 }
 
 #[tokio::test]

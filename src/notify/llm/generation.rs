@@ -79,6 +79,7 @@ pub(crate) struct Output {
     pub live_guard: Option<live::Guard>,
     pub context_guard: live::Guard,
     pub behavior: behavior::Snapshot,
+    pub usage_context: crate::ai_usage::UsageContext,
 }
 
 pub(crate) enum Error {
@@ -102,11 +103,33 @@ pub(crate) async fn run(
     job: &Request<'_>,
     current: impl Fn() -> bool + Send + Sync + Clone + 'static,
 ) -> Result<Output, Error> {
+    run_with(job, current, None).await
+}
+
+pub(crate) async fn run_planner(
+    job: &Request<'_>,
+    current: impl Fn() -> bool + Send + Sync + Clone + 'static,
+    instruction: &str,
+    admission: complete::AttemptAdmission,
+    characters: characters::Snapshot,
+) -> Result<Output, Error> {
+    run_with(job, current, Some((instruction, admission, characters))).await
+}
+
+async fn run_with(
+    job: &Request<'_>,
+    current: impl Fn() -> bool + Send + Sync + Clone + 'static,
+    planning: Option<(&str, complete::AttemptAdmission, characters::Snapshot)>,
+) -> Result<Output, Error> {
     let scope = job.lease.scope();
     if !current() {
         return Err(Error::Revoked);
     }
     let mut usage_context = usage::reply_context(job.usage_context, scope);
+    if planning.is_some() {
+        usage_context.purpose = crate::ai_usage::Purpose::ImagePlan;
+        usage_context.origin_purpose = crate::ai_usage::Purpose::ImagePlan;
+    }
     let mut failure_guard: Option<live::Guard> = None;
     let generated = tokio::time::timeout_at(job.deadline, async {
         let binding = if scope == memory::Scope::Direct { None } else {
@@ -131,11 +154,15 @@ pub(crate) async fn run(
             job.transcript,
             job.brief,
         );
-        let character_store = Arc::clone(job.store);
-        let character_query = asked.knowledge_query();
-        let characters = tokio::task::spawn_blocking(move || {
-            characters::Snapshot::capture(&character_store, scope, &character_query)
-        }).await.map_err(|_| Error::Revoked)?.map_err(|_| Error::Revoked)?;
+        let characters = if let Some((_, _, characters)) = &planning {
+            characters.clone()
+        } else {
+            let character_store = Arc::clone(job.store);
+            let character_query = asked.knowledge_query();
+            tokio::task::spawn_blocking(move || {
+                characters::Snapshot::capture(&character_store, scope, &character_query)
+            }).await.map_err(|_| Error::Revoked)?.map_err(|_| Error::Revoked)?
+        };
         let (context_guard, behavior) = {
             let store = Arc::clone(job.store);
             let binding = binding.clone();
@@ -198,7 +225,12 @@ pub(crate) async fn run(
         let captured_context = Arc::clone(&context_guard);
         let current = move || original_current() && captured_context();
         failure_guard = Some(Arc::new(current.clone()));
-        let (image, video_evidence) = prepare_visual(job, &characters, current.clone()).await;
+        let (image, video_evidence) = if planning.is_some() {
+            (visual::prepare_snapshot(job.http, job.plan, job.image_url, None,
+                (job.store, &characters, job.user_text), job.deadline, Arc::new(current.clone())).await, None)
+        } else {
+            prepare_visual(job, &characters, current.clone()).await
+        };
         let failure_current: live::Guard = Arc::new(current.clone());
         failure_guard = Some(Arc::clone(&failure_current));
         if !current() {
@@ -424,7 +456,7 @@ pub(crate) async fn run(
                 )
                 .map(|turn| turn.with_characters(Arc::clone(job.store), &characters, job.user_text))
             });
-        let turn_tools = tools::TurnTools::for_turn(
+        let mut turn_tools = tools::TurnTools::for_turn(
             job.search.clone(),
             job.tools_cfg,
             job.store,
@@ -432,18 +464,33 @@ pub(crate) async fn run(
             &sources,
             live,
         );
+        let input_chars = messages.last().map_or(0, |message| message.content.chars().count() as u64);
+        if let Some((instruction, _, _)) = &planning {
+            messages.push(Message::system(*instruction));
+            source_counts.push(SourceCount { kind: SourceKind::Other,
+                chars: instruction.chars().count() as u64, items: 1 });
+            if let Some(tools) = turn_tools.as_mut() {
+                tools.schemas.retain(|schema| matches!(schema["name"].as_str(),
+                    Some("web_search" | "read_page" | "kb_search" | "meme_lookup")));
+                tools.streams = None;
+                tools.runtime = None;
+                tools.live = None;
+            }
+        }
         if !current() {
             return Err(Error::Revoked);
         }
         source_counts.push(SourceCount { kind: SourceKind::CurrentInput,
-            chars: messages.last().map_or(0, |message| message.content.chars().count() as u64), items: 1 });
-        let generated = usage::scope(usage_context, source_counts, omissions, complete::chat_evidence(
-            job.http,
-            &job.plan.reply,
-            &messages,
-            turn_tools.as_ref(),
-            &current,
-        ))
+            chars: input_chars, items: 1 });
+        let generated = usage::scope(usage_context.clone(), source_counts, omissions, async {
+            if let Some((_, admission, _)) = &planning {
+                complete::chat_planned(job.http, &job.plan.reply, &messages,
+                    turn_tools.as_ref(), &current, Arc::clone(admission)).await
+            } else {
+                complete::chat_evidence(job.http, &job.plan.reply, &messages,
+                    turn_tools.as_ref(), &current).await
+            }
+        })
         .await;
         if !current() {
             return Err(Error::Revoked);
@@ -456,6 +503,7 @@ pub(crate) async fn run(
             live_guard: generated.live_guard,
             context_guard,
             behavior,
+            usage_context,
         })
         })).await
     })

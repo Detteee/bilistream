@@ -1,8 +1,8 @@
 //! The group assistant: one passive text reply per @, through the operator's
 //! own relay.
 //!
-//! Everything here is best effort and off by default. A reply uses at most two
-//! reply providers and one optional Image View request within one deadline.
+//! Everything here is best effort and off by default. A reply uses its bounded
+//! ordered route group and one optional Image View request within one deadline.
 //! The worker tick, relay loop and heartbeat never wait on a slow model.
 //!
 //! Layer order (each may only depend on the ones above it):
@@ -26,6 +26,7 @@ pub(crate) mod generation;
 pub(crate) mod decide;
 pub(crate) mod expression;
 pub(crate) mod identities;
+pub(crate) mod image_generation;
 pub(crate) mod image_state;
 pub(crate) mod knowledge;
 pub(crate) mod learner;
@@ -50,7 +51,7 @@ pub(crate) mod visual;
 
 use std::sync::{Arc, Mutex};
 
-use crate::notify::config::{LlmConfig, LlmMemory, LlmTools};
+use crate::notify::config::{LlmConfig, LlmMemory, LlmTools, ModelRoute, MAX_MODEL_ROUTES};
 use crate::notify::format;
 use crate::notify::group_send;
 use crate::notify::outbound;
@@ -90,6 +91,14 @@ pub(crate) struct ReplyPlan {
 }
 
 pub(crate) fn plan_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> ReplyPlan {
+    if let Some(routes) = &cfg.reply_routes {
+        return ReplyPlan {
+            reply: resolve_routes(cfg, providers, routes),
+            vision: cfg.vision_selected().and_then(|(entry, model)| {
+                exact_route(entry, model, providers)
+            }),
+        };
+    }
     let selected = cfg.selected();
     let primary = selected.and_then(|(wanted, _)| {
         cfg.providers
@@ -144,7 +153,7 @@ pub(crate) fn plan_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> ReplyPl
         if let Some(route) = model.and_then(|model| resolve(index, model)) {
             reply.push(route);
         }
-        if reply.len() == complete::MAX_ROUTES {
+        if reply.len() == 2 {
             break;
         }
     }
@@ -155,6 +164,45 @@ pub(crate) fn plan_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> ReplyPl
             .and_then(|index| resolve(index, model))
     });
     ReplyPlan { reply, vision }
+}
+
+pub(crate) fn planner_routes(cfg: &LlmConfig, providers: &[LlmProvider]) -> Vec<Route> {
+    resolve_routes(cfg, providers, &cfg.planner_routes)
+}
+
+fn resolve_routes(
+    cfg: &LlmConfig,
+    providers: &[LlmProvider],
+    selections: &[ModelRoute],
+) -> Vec<Route> {
+    let mut seen = std::collections::HashSet::new();
+    selections
+        .iter()
+        .take(MAX_MODEL_ROUTES)
+        .filter(|selection| seen.insert((&selection.provider_id, &selection.model_id)))
+        .filter_map(|selection| {
+            let entry = cfg.providers.iter().find(|entry| {
+                !selection.provider_id.is_empty() && entry.id == selection.provider_id
+            })?;
+            let model = entry
+                .models
+                .iter()
+                .find(|model| model.id == selection.model_id)?;
+            exact_route(entry, model, providers)
+        })
+        .collect()
+}
+
+fn exact_route(
+    entry: &crate::notify::config::Provider,
+    model: &crate::notify::config::LlmModel,
+    providers: &[LlmProvider],
+) -> Option<Route> {
+    let secret = providers
+        .iter()
+        .find(|secret| !entry.id.is_empty() && secret.id == entry.id)?;
+    (secret.is_set() && crate::notify::config::llm_base_url_allowed(&secret.base_url))
+        .then(|| Route::new(entry, secret.clone(), model.clone()))
 }
 
 /// The sealed half of a provider entry: by `id` when both sides have one, by
@@ -498,6 +546,104 @@ mod tests {
         );
         assert_eq!(cfg.model_provider, "a");
         assert_eq!(cfg.model, "chosen");
+    }
+
+    #[test]
+    fn explicit_route_groups_preserve_exact_order_and_independent_roles() {
+        let mut cfg = config(
+            vec![
+                entry("a", vec![model("one", false), model("two", false)]),
+                entry("b", vec![model("one", true)]),
+                entry("unselected", vec![model("one", false)]),
+            ],
+            "one",
+        );
+        let pair = |provider: &str, model: &str| ModelRoute {
+            provider_id: provider.into(),
+            model_id: model.into(),
+        };
+        cfg.reply_routes = Some(vec![pair("a", "two"), pair("b", "one"), pair("a", "one")]);
+        cfg.planner_routes = vec![pair("b", "one"), pair("a", "two")];
+        cfg.vision_provider = "b".into();
+        cfg.vision_model = "one".into();
+        let keys = [secret("b", "b-key"), secret("a", "a-key"), secret("unselected", "unused")];
+        let pairs = |routes: Vec<Route>| routes.into_iter()
+            .map(|route| (route.provider.id, route.model.id))
+            .collect::<Vec<_>>();
+        assert_eq!(pairs(plan_routes(&cfg, &keys).reply), vec![
+            ("a".into(), "two".into()), ("b".into(), "one".into()), ("a".into(), "one".into()),
+        ]);
+        assert_eq!(pairs(planner_routes(&cfg, &keys)), vec![
+            ("b".into(), "one".into()), ("a".into(), "two".into()),
+        ]);
+        assert_eq!(plan_routes(&cfg, &keys).vision.unwrap().provider.id, "b");
+        cfg.reply_routes = Some(Vec::new());
+        assert!(!ready(&cfg, &keys));
+        assert_eq!(planner_routes(&cfg, &keys).len(), 2);
+        cfg.planner_routes.clear();
+        assert!(planner_routes(&cfg, &keys).is_empty());
+    }
+
+    #[test]
+    fn unavailable_explicit_pairs_never_rebind_or_append_catalog_fallback() {
+        let pair = |provider: &str, model: &str| ModelRoute {
+            provider_id: provider.into(),
+            model_id: model.into(),
+        };
+        let mut cfg = config(
+            vec![
+                entry("gone-key", vec![model("one", false)]),
+                entry("a", vec![model("other", false)]),
+                entry("b", vec![model("one", false)]),
+                entry("", vec![model("one", false)]),
+            ],
+            "one",
+        );
+        let selected = vec![pair("gone-key", "one"), pair("a", "one"), pair("", "one")];
+        cfg.reply_routes = Some(selected.clone());
+        let keys = [secret("a", "a-key"), secret("b", "b-key")];
+        assert!(plan_routes(&cfg, &keys).reply.is_empty());
+        assert_eq!(cfg.reply_routes.as_ref().unwrap(), &selected);
+        cfg.reply_routes.as_mut().unwrap().push(pair("b", "one"));
+        let routes = plan_routes(&cfg, &keys).reply;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].provider.id, "b");
+    }
+
+    #[test]
+    fn explicit_conversion_preserves_the_current_two_route_plan() {
+        let mut cfg = config(
+            vec![
+                entry("a", vec![model("one", false)]),
+                entry("b", vec![model("two", false)]),
+                entry("c", vec![model("three", false)]),
+            ],
+            "two",
+        );
+        let keys = [
+            secret("c", "c-key"),
+            secret("a", "a-key"),
+            secret("b", "b-key"),
+        ];
+        let original: Vec<_> = plan_routes(&cfg, &keys)
+            .reply
+            .into_iter()
+            .map(|route| ModelRoute {
+                provider_id: route.provider.id,
+                model_id: route.model.id,
+            })
+            .collect();
+        cfg.reply_routes = Some(original.clone());
+        let explicit: Vec<_> = plan_routes(&cfg, &keys)
+            .reply
+            .into_iter()
+            .map(|route| ModelRoute {
+                provider_id: route.provider.id,
+                model_id: route.model.id,
+            })
+            .collect();
+        assert_eq!(explicit, original);
+        assert_eq!(explicit.len(), 2);
     }
 }
 

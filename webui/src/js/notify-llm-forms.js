@@ -17,7 +17,8 @@ import { createCharacterEditor } from './notify-llm-characters.js';
 
 import { AUTH_LABELS, IDS, LLM_AUTHS, LLM_DECIDE_PATH, LLM_DECIDE_TEST_PATH, LLM_UNMUTE_PATH, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PERSONAS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PICKER_PATH, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_KNOWLEDGE_REJECT, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_PATH, LLM_SEARCH_TEST_PATH, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_PATH, PROTOCOL_LABELS, STICKER_MAX_TAG_CHARS, STICKER_MAX_TAGS, THINKING_LABELS, addModelEffort, cloneProvider, cloneSearchProvider, decideDirty, decideErrorMessage, decideFromResponse, decidePatch, effort, ensureReasoningEffort, filterModelCatalog, intOr, knowledgeClientReject, knowledgeDeletePath, knowledgeErrorMessage, knowledgeScopeQuery, knowledgeUploadPath, LLM_MEME_PATH, LLM_MEME_BULK_PATH, memeBulkBody, memeBulkProblem, memeBulkResultText, LLM_MEME_DELETE_CONFIRM, memeClientReject, memeDeletePath, memeErrorMessage, memeSaveBody, normalizeMeme, LLM_PACKS_IMPORT_PATH, packImportPayload, packImportSummary, packsErrorMessage, normalizePacks, normalizeKnowledgeDocs, normalizeKnowledgePreferPacks, mergeKnowledgePreferOrder, normalizeCaptionPreferPacks, mergeCaptionPreferOrder, normalizeKnowledgePreferDocs, mergeKnowledgePreferDocsOrder, normalizeCaptionPreferDocs, mergeCaptionPreferDocsOrder, normalizeMemoryKnobs, memoryKnobsPatch, normalizeTalk, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memberGroups, memoryDeletePath, memoryClearPath, mergeSelectedModels, modelCatalogErrorMessage, modelsMeta, normalizeKnowledgeDoc, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parseModelCatalog, parsePins, parseStickerTags, personaCopyDraft, personaDefaultSubmit, personaDraftDirty, personaEditorHeading, personaSaveBody, personaSaveLabel, personaTableAfterDelete, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerProbeBody, providerTableAfterDelete, providersPayload, removeModelEffort, searchDirty, searchErrorMessage, searchFromResponse, searchKindNeedsKey, searchPatch, searchProviderKey, searchProviderLabel, moveSearchProviderInList, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerTagsPath, stickerTagsProblem, stickerUploadPath, validateLlmPatch, validatePersonaBuiltin, validatePersonaCards, validateProviders, validateWake, wakePatch, parseWakeKeywords } from './notify-llm-view.js';
 
-import { modelPair, modelRoleValues, modelRolePlan, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRolePlan, modelGroupRoutes, modelRouteRows,
+  editModelRoutes, LLM_MAX_MODEL_ROUTES, LLM_PRESETS, LLM_VISION_TEST_PATH, visionFileProblem, visionErrorMessage } from './notify-llm-view.js';
 
 import { bindCards, createCardsState, setHidden, setText } from './notify-llm-cards.js';
 import { activateLlmTab } from './notify-llm-tabs.js';
@@ -27,6 +28,7 @@ import { bindKnowledgeManager } from './notify-llm-knowledge-forms.js';
 import { bindPersonaPresets } from './notify-llm-preset-forms.js';
 import { bindStickerManager } from './notify-llm-sticker-forms.js';
 import { bindProviderBrowser, modelEditorTarget, rolePickerRows } from './notify-llm-provider-browser.js';
+import { imageGenerationStatus } from './notify-image-generation.js';
 
 /// 409 是「别人先改过」而不是校验失败，所有保存路径都要区别对待。
 function isConflict(error) {
@@ -108,6 +110,7 @@ export function createLlmPanel({ onReload } = {}) {
     decideKeyTouched: false,
     decideThresholdTouched: false,
     modelRoleDraft: null,
+    imageGenerationDraft: null,
     providerBaseline: null,
     modelReturnTo: null,
     visionProbe: { busy: false, token: 0 },
@@ -366,7 +369,8 @@ function applyWriterControls() {
   };
   for (const key of [
     'enabled','commentLive','commentGrace','pins','aliases','talkRange','talkValue','postBotSeconds','replyLimitEnabled','replyLimit',
-    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','modelChoose','visionChoose','providerAdd','saveConfig',
+    'wakeName','wakeTopic','wakeChance','wakeKeywords','model','visionModel','modelChoose','plannerChoose','visionChoose','providerAdd','saveConfig',
+    'imageEnabled','imageProvider','imageModel','imageHourly',
     'memoryRoomLines','memoryRoomChars','memoryIdleSecs','memoryShortTurns','memoryShortChars','memoryImportance',
     'memoryFreshHalfDays','memoryEpisodesPerGroup','memoryEpisodesTotal','memoryClear',
     'searchEnabled','searchMode','searchUses','searchProviderAdd','searchSave',
@@ -382,6 +386,7 @@ function applyWriterControls() {
     '.notify-llm-persona-default-action','.notify-llm-persona-delete','.notify-llm-persona-save-as',
     '.notify-llm-memory-delete','.notify-llm-member-name','.notify-llm-member-name-save','.notify-llm-participation-unmute','.notify-llm-meme-delete',
     '.notify-llm-knowledge-scope-id',
+    '.notify-llm-route-row button',
   ]) for (const control of document.querySelectorAll?.(selector) || []) lock(control);
   for (const container of [els.providerList, els.searchProviderList]) {
     for (const control of container?.querySelectorAll?.('input, select, textarea') || []) lock(control);
@@ -586,11 +591,17 @@ function syncSaveConfigEnabled() {
   if(!comparison&&state.commonConflict){comparison=document.createElement('details');comparison.id='notify-llm-conflict-current';els.configError?.parentElement?.append(comparison);}
   if(comparison){
     comparison.hidden=!state.commonConflict;
-    if(state.commonConflict&&comparison.dataset.revision!==String(state.view.revision)){
-      comparison.dataset.revision=String(state.view.revision);
+    const identity=JSON.stringify([sharedBinding(state.view),state.view.revision]);
+    if(state.commonConflict&&comparison.dataset.identity!==identity){
+      comparison.dataset.identity=identity;
       const title=document.createElement('summary');title.textContent=`比较服务器当前设置（版本 ${state.view.revision}）`;
       const text=document.createElement('pre');
-      text.textContent=JSON.stringify({'助手开关':state.view.enabled,'开播附句':state.view.commentLive,'置顶内容':state.view.pins,'名字线索':state.view.aliases,'插话意愿':state.view.talk,'回话模型':state.view.model,'Image View 模型':state.view.visionModel,'群模式':state.view.groupModes,'关注主题':state.view.learning?.public_topics,'后续关注秒数':state.view.postBotJudgeSecs},null,2);
+      text.textContent=JSON.stringify({'保存节点':sharedBinding(state.view)?.writer,'助手开关':state.view.enabled,'开播附句':state.view.commentLive,
+        '置顶内容':state.view.pins,'名字线索':state.view.aliases,'插话意愿':state.view.talk,
+        '回话提供商':state.view.modelProvider,'回话模型':state.view.model,
+        '回话路由组':state.view.replyRoutes??'沿用当前回话模型与备用顺序','生图规划路由组':state.view.plannerRoutes,
+        'Image View 提供商':state.view.visionProvider,'Image View 模型':state.view.visionModel,'图片生成':state.view.imageGeneration,
+        '群模式':state.view.groupModes,'关注主题':state.view.learning?.public_topics,'后续关注秒数':state.view.postBotJudgeSecs},null,2);
       comparison.replaceChildren(title,text);
     }
   }
@@ -638,6 +649,7 @@ function errorMessage(error) {
     beginSearchProviderEdit, deleteSearchProvider, cancelSearchProviderEdit,
     applySearchProviderEditor, setSearchActive, moveSearchProvider, refreshSearchProviders, deleteKnowledge,
     editMeme, deleteMeme,
+    openRoute, editRoute,
     switchChanged: () => { refreshTalkControls(); markDirty(); },
   };
   const screen = bindCards(state, handlers, { before: releaseWriterControls, after: applyWriterControls });
@@ -667,7 +679,7 @@ function errorMessage(error) {
       beginProviderAdd();
       if (presetKey !== 'custom') fillProviderPreset(presetKey);
     },
-    onRole: changeModelRole, bindDialog, bindListboxKeyboard,
+    onRole: changeModelRole, onRoute: chooseRoute, bindDialog, bindListboxKeyboard,
   });
 
 // ---------- DOM 读取 ----------
@@ -1077,9 +1089,10 @@ function setBusy(next) {
 }
 
 function currentModelRoles() {
+  if (state.modelRoleDraft) return state.modelRoleDraft;
   const els = elements();
   const saved = modelRoleValues(state.view);
-  return { reply: els.model?.value ?? saved.reply, vision: els.visionModel?.value ?? saved.vision };
+  return { ...saved, reply: els.model?.value ?? saved.reply, vision: els.visionModel?.value ?? saved.vision };
 }
 
 function changeModelRole(role, value) {
@@ -1089,19 +1102,97 @@ function changeModelRole(role, value) {
   const select = role === 'vision' ? elements().visionModel : elements().model;
   if (!select) return;
   select.value = value;
-  modelRoleChanged();
+  modelRoleChanged({ target: select });
 }
 
-function modelRoleChanged() {
-  state.modelRoleDraft = currentModelRoles();
+function modelRoleChanged(event) {
+  const roles = structuredClone(currentModelRoles());
+  roles.vision = elements().visionModel?.value ?? roles.vision;
+  if (event?.target === elements().model) {
+    const pair = modelPair(elements().model.value);
+    roles.reply = elements().model.value;
+    roles.replyRoutes = pair.providerId && pair.modelId ? [{ provider_id: pair.providerId, model_id: pair.modelId }] : [];
+  }
+  state.modelRoleDraft = roles;
   clearVisionResult();
   refreshModelRoles();
   markDirty();
 }
 
-function openModelEditor({ providerId, modelId, returnTo } = {}) {
+function routeEditable() {
+  return !state.busy && state.view?.ready && state.writer.writable && state.editingProvider === null;
+}
+
+function openRoute(role, trigger, replace = null) {
+  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
+  if (!replace && routes.length >= LLM_MAX_MODEL_ROUTES) return;
+  providerBrowser.openRoute(role, trigger, replace);
+}
+
+function chooseRoute(role, value, intent) {
+  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  const roles = currentModelRoles();
+  const routes = modelGroupRoutes(state.view.providers, roles, role);
+  if (JSON.stringify(routes) !== intent?.routes || !sameSharedBinding(intent.binding, sharedBinding(state.view))) return;
+  const rows = rolePickerRows(state.view.providers, value);
+  if (!rows.some(row => row.value === value && !row.stale)) return;
+  const next = editModelRoutes(routes, intent.replace ? 'replace' : 'add', intent.replace || value, value);
+  if (next) {
+    const index = intent.replace ? routes.findIndex(route => modelPairValue(route.provider_id, route.model_id) === intent.replace) : routes.length;
+    applyRouteDraft(role, next);
+    document.getElementById(`notify-llm-${role}-route-${index}-choose`)?.focus?.();
+  }
+}
+
+function editRoute(role, action, value) {
+  if (!routeEditable() || !['reply', 'planner'].includes(role)) return;
+  const routes = modelGroupRoutes(state.view.providers, currentModelRoles(), role);
+  const next = editModelRoutes(routes, action, value);
+  if (!next) return;
+  const oldIndex = routes.findIndex(route => modelPairValue(route.provider_id, route.model_id) === value);
+  applyRouteDraft(role, next);
+  const nextIndex = action === 'up' ? oldIndex - 1 : action === 'down' ? oldIndex + 1 : Math.min(oldIndex, next.length - 1);
+  const target = nextIndex >= 0 ? document.getElementById(`notify-llm-${role}-route-${nextIndex}-${action === 'remove' ? 'choose' : action}`)
+    : role === 'reply' ? elements().modelChoose : elements().plannerChoose;
+  if (target?.disabled) document.getElementById(`notify-llm-${role}-route-${nextIndex}-choose`)?.focus?.();
+  else target?.focus?.();
+}
+
+function applyRouteDraft(role, routes) {
+  const roles = structuredClone(currentModelRoles());
+  if (roles.replyRoutes === null) roles.replyRoutes = modelGroupRoutes(state.view.providers, roles, 'reply');
+  roles[role === 'reply' ? 'replyRoutes' : 'plannerRoutes'] = routes;
+  roles.reply = modelPairValue(roles.replyRoutes[0]?.provider_id, roles.replyRoutes[0]?.model_id);
+  state.modelRoleDraft = roles;
+  clearVisionResult();
+  refreshModelRoles();
+  markDirty();
+}
+
+function imageGenerationChanged() {
+  if (state.busy || !state.view?.ready || !state.writer.writable) return;
+  const els = elements();
+  state.imageGenerationDraft = {
+    enabled: els.imageEnabled?.checked === true,
+    provider_id: els.imageProvider?.value ?? '',
+    model_id: els.imageModel?.value ?? '',
+    per_group_hourly: els.imageHourly?.value ?? '',
+  };
+  setText(els.imageStatus, imageGenerationStatus(state.imageGenerationDraft, state.view.providers,
+    modelRouteRows(state.view.providers, currentModelRoles().plannerRoutes).some(row => row.available)));
+  markDirty();
+}
+
+function openModelEditor({ providerId, modelId, returnTo, role } = {}) {
   if (state.busy || !state.view?.ready) return false;
   activateLlmTab('channels');
+  if (role === 'planner' || role === 'image_generation') {
+    state.modelReturnTo = returnTo === 'analytics' ? 'analytics' : null;
+    setHidden(elements().modelReturn, !state.modelReturnTo);
+    revealNotifyTarget(role === 'planner' ? IDS.plannerChoose : IDS.imageModel, { focus: true });
+    return true;
+  }
   const target = modelEditorTarget(state.view.providers, providerId, modelId);
   if (!target) {
     showError(elements().providerError, '该模型已从提供商目录移除。历史用量仍保留原模型与容量。');
@@ -1137,9 +1228,24 @@ function refreshVisionControls() {
   releaseWriterControls();
   const els = elements();
   const roles = currentModelRoles();
-  const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision).vision;
+  const configured = modelRolePlan(state.view?.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
   const unavailable = state.busy || !state.view?.ready || state.editingProvider !== null;
-  for (const select of [els.model, els.visionModel, els.modelChoose, els.visionChoose]) if (select) select.disabled = unavailable;
+  for (const key of ['imageEnabled', 'imageProvider', 'imageModel', 'imageHourly']) {
+    if (els[key]) els[key].disabled = state.busy || !state.view?.ready;
+  }
+  for (const select of [els.model, els.visionModel, els.visionChoose]) if (select) select.disabled = unavailable;
+  for (const role of ['reply', 'planner']) {
+    const routes = modelGroupRoutes(state.view?.providers, roles, role);
+    const add = role === 'reply' ? els.modelChoose : els.plannerChoose;
+    if (add) add.disabled = unavailable || routes.length >= LLM_MAX_MODEL_ROUTES;
+    const list = role === 'reply' ? els.replyRoutes : els.plannerRoutes;
+    for (const [index, row] of [...(list?.children || [])].entries()) {
+      for (const button of row.querySelectorAll?.('button') || []) {
+        button.disabled = unavailable || button.dataset.routeAction === 'up' && index === 0
+          || button.dataset.routeAction === 'down' && index === routes.length - 1;
+      }
+    }
+  }
   if (els.visionFile) els.visionFile.disabled = unavailable || state.visionProbe.busy;
   if (els.visionTest) {
     els.visionTest.disabled = unavailable || state.visionProbe.busy || !configured || Boolean(visionFileProblem(els.visionFile?.files?.[0]));
@@ -1162,7 +1268,7 @@ async function testVision() {
   if (issue) { showError(els.visionError, issue); return; }
   const roles = currentModelRoles();
   const pair = modelPair(roles.vision);
-  if (!modelRolePlan(state.view.providers, roles.reply, roles.vision).vision) {
+  if (!modelRolePlan(state.view.providers, roles.reply, roles.vision, roles.replyRoutes).vision) {
     showError(els.visionError, '请选择已保存且可用的 Image View 模型。');
     return;
   }
@@ -1231,7 +1337,8 @@ function commonDraft() {
     ]),
     groupModes: { ...groupModes }, revision: state.commonRevision ?? state.view.revision,
     binding: state.commonBinding ?? sharedBinding(state.view),
-    roles: state.modelRoleDraft ? { ...state.modelRoleDraft } : null,
+    roles: state.modelRoleDraft ? structuredClone(state.modelRoleDraft) : null,
+    imageGeneration: state.imageGenerationDraft ? structuredClone(state.imageGenerationDraft) : null,
     collection: state.stickersUI?.collectionDraft ? { ...state.stickersUI.collectionDraft } : null,
     sources: state.knowledgeSourceDraft ? structuredClone(state.knowledgeSourceDraft) : null,
   };
@@ -1241,7 +1348,8 @@ function restoreCommonDraft(draft) {
   if (!draft) return;
   restoreControlDraft(draft.controls);
   groupModes = draft.groupModes;
-  state.modelRoleDraft = draft.roles;
+  state.modelRoleDraft = draft.roles ? structuredClone(draft.roles) : null;
+  state.imageGenerationDraft = draft.imageGeneration ? structuredClone(draft.imageGeneration) : null;
   if(state.stickersUI)state.stickersUI.collectionDraft=draft.collection;
   state.knowledgeSourceDraft=draft.sources;
   state.commonRevision = draft.revision;
@@ -2206,6 +2314,11 @@ async function saveConfig() {
     modelProvider: reply.providerId,
     visionProvider: vision.providerId,
     visionModel: vision.modelId,
+    ...(roles.replyRoutes !== null ? {
+      replyRoutes: modelGroupRoutes(state.view.providers, roles, 'reply'),
+      plannerRoutes: modelGroupRoutes(state.view.providers, roles, 'planner'),
+    } : {}),
+    ...(state.imageGenerationDraft ? { imageGeneration: state.imageGenerationDraft } : {}),
     ...(collection ? { collectImages: collection.enabled, imageExtraHourly: collection.budget } : {}),
     pins: parsePins(els.pins?.value),
     aliases: parseAliases(els.aliases?.value),
@@ -2254,7 +2367,7 @@ async function saveConfig() {
     const latestDraft = commonDraft();
     const heldIndependent = independentDrafts();
     const editedDuringSave = JSON.stringify(latestDraft) !== JSON.stringify(startedDraft);
-    if (!editedDuringSave) state.modelRoleDraft = null;
+    if (!editedDuringSave) { state.modelRoleDraft = null; state.imageGenerationDraft = null; }
     stickerManager.settingsSaved();
     state.view = llmView(mergeSharedSettings(state.localSettings, result));
     advanceOtherVersions({revision:submittedRevision,binding},{revision:state.view.revision,binding},'common');
@@ -2279,6 +2392,9 @@ async function saveConfig() {
     } else if (botProfileWriteError(error)) {
       setText(els.configResult, '');
       showError(els.configError, botProfileWriteError(error));
+    } else if (error?.body?.data?.code === 'route_group_members_not_ready') {
+      setText(els.configResult, '');
+      showError(els.configError, error.body?.message || '部分节点尚未支持路由组，当前草稿已保留；请待节点更新就绪后保存。');
     } else if (isConflict(error)) {
       setText(els.configResult, '设置已在其他节点更新，正在重新读取…');
       state.commonConflict = true;
@@ -2388,7 +2504,7 @@ async function submitProviderTable(providers, keys, successText, options = {}) {
     state.openProviderModel = null;
     screen.renderProviders(document, elements(), state.view, { disabled: false, editing: false });
     refreshModelRoles();
-    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
+    if (state.modelRoleDraft || state.imageGenerationDraft || stickerManager.settingsDirty()) state.dirty = true;
     setText(els.providerResult, successText);
     showNotification(successText, 'success');
     state.busy = false;
@@ -2945,7 +3061,8 @@ function wire() {
   });
   els.model?.addEventListener('change', modelRoleChanged);
   els.visionModel?.addEventListener('change', modelRoleChanged);
-  els.modelChoose?.addEventListener('click', () => providerBrowser.openRole('reply', els.modelChoose));
+  els.modelChoose?.addEventListener('click', () => openRoute('reply', els.modelChoose));
+  els.plannerChoose?.addEventListener('click', () => openRoute('planner', els.plannerChoose));
   els.visionChoose?.addEventListener('click', () => providerBrowser.openRole('vision', els.visionChoose));
   els.visionFile?.addEventListener('change', () => {
     clearVisionResult();
@@ -3047,6 +3164,9 @@ function wire() {
   els.decideSave?.addEventListener('click', saveDecide);
   els.decideTest?.addEventListener('click', testDecide);
   els.saveConfig?.addEventListener('click', saveConfig);
+  for (const [key, event] of [['imageEnabled', 'change'], ['imageProvider', 'change'], ['imageModel', 'input'], ['imageHourly', 'input']]) {
+    els[key]?.addEventListener(event, imageGenerationChanged);
+  }
   document.getElementById('notify-llm-config-reread')?.addEventListener('click', async () => {
     if (state.busy) return;
     await reloadPanel();
@@ -3058,7 +3178,7 @@ function wire() {
     if(state.commonPending && state.readEpoch<=state.commonPending.readEpoch){showError(elements().configError,'请先重新读取当前权威设置并核对，再采用服务器内容；不会重复提交。');return;}
     if(!window.confirm('放弃全部共用AI草稿，并载入最近读取的服务器设置？独立卡片草稿保留，不会再次提交待核对的写入。'))return;
     const independent=independentDrafts();
-    state.dirty=false;state.commonRevision=null;state.commonBinding=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;
+    state.dirty=false;state.commonRevision=null;state.commonBinding=null;state.commonConflict=false;state.commonPending=null;state.modelRoleDraft=null;state.imageGenerationDraft=null;
     knowledgeManager.saved();stickerManager.settingsSaved();
     screen.renderLlmInto(document,elements(),state.view,{busy:false,dirty:false});paintLearningSettings(true);restoreIndependentDrafts(independent);
     hideError(elements().configError);hideError(elements().wakeError);syncSaveConfigEnabled();
@@ -3160,7 +3280,7 @@ function wire() {
     ].map(key=>IDS[key]));
     if (state.commonPending && sameSharedBinding(state.commonPending.binding,data) && data?.revision > state.commonPending.revision && llmPatchMatches(state.commonPending.patch, data?.config?.llm)) {
       if(JSON.stringify(heldCommon)===JSON.stringify(state.commonPending.draft)){
-        heldCommon=null;state.dirty=false;state.modelRoleDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
+        heldCommon=null;state.dirty=false;state.modelRoleDraft=null;state.imageGenerationDraft=null;knowledgeManager.saved();stickerManager.settingsSaved();
       }
       state.commonPending = null;
       state.commonRevision = heldCommon ? data.revision : null;
@@ -3177,7 +3297,7 @@ function wire() {
       renderPicker();
     }
     const previousRoles = currentModelRoles();
-    const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision).vision;
+    const previousVision = modelRolePlan(state.view?.providers, previousRoles.reply, previousRoles.vision, previousRoles.replyRoutes).vision;
     const previousSecretRevision = state.view?.secretRevision;
     if (state.memoryPending?.committed && sameSharedBinding(state.memoryPending.binding,data)
       && state.view?.memoryCleanupPending && data?.llm?.memory_cleanup_pending === false) state.memoryPending=false;
@@ -3206,10 +3326,10 @@ function wire() {
     knowledgeManager.updated();
     refreshModelRoles();
     const roles = currentModelRoles();
-    const vision = modelRolePlan(state.view.providers, roles.reply, roles.vision).vision;
+    const vision = modelRolePlan(state.view.providers, roles.reply, roles.vision, roles.replyRoutes).vision;
     if (roles.vision !== previousRoles.vision || JSON.stringify(vision) !== JSON.stringify(previousVision)
       || state.view.secretRevision !== previousSecretRevision) clearVisionResult();
-    if (state.modelRoleDraft || stickerManager.settingsDirty()) state.dirty = true;
+    if (state.modelRoleDraft || state.imageGenerationDraft || stickerManager.settingsDirty()) state.dirty = true;
     syncSaveConfigEnabled();
     applyWriterControls();
     publishProvider();

@@ -3309,13 +3309,20 @@
                       <button id="notify-character-character" type="button" class="btn-secondary" aria-haspopup="dialog">选择人格角色</button>
                     </div>
                     <div id="notify-character-asset-fields" hidden>
+                      <div class="notify-character-upload">
+                        <label for="notify-character-upload-file">上传角色参考图<input id="notify-character-upload-file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" aria-describedby="notify-character-upload-help"></label>
+                        <div class="notify-llm-actions">
+                          <button id="notify-character-upload-submit" type="button" class="btn-secondary compact-btn" disabled>上传参考图</button>
+                        </div>
+                        <p id="notify-character-upload-help" class="settings-help-text">单张最多约 3 MiB，保存到当前共享写入节点。上传素材仅作参考；再选择图中人物、填写版本与来源说明，并单独保存关联。</p>
+                      </div>
                       <label>图库素材<select id="notify-character-asset"></select></label>
                       <p class="settings-help-text">标注图中人物的位置与动作关系，最多四人。</p>
                       <div id="notify-character-depicted" class="notify-character-people"></div>
                       <button id="notify-character-add-person" type="button" class="btn-secondary" aria-haspopup="dialog">添加图中人物</button>
                       <label>素材外观版本<input id="notify-character-variant" type="text" maxlength="120"></label>
                       <label>素材来源说明<input id="notify-character-source" type="text" maxlength="512"></label>
-                      <label class="notify-llm-check-row"><input id="notify-character-reference" type="checkbox">作为审核参考素材</label>
+                      <label class="notify-llm-check-row"><input id="notify-character-reference" type="checkbox">作为角色识图与生图参考</label>
                     </div>
                     <p id="notify-character-saved" class="notify-character-saved" role="status">尚未读取当前关联。</p>
                     <label class="notify-llm-check-row"><input id="notify-character-enabled" type="checkbox" checked>启用此关联</label>
@@ -3323,6 +3330,9 @@
                   </div>
                   <button id="notify-character-save" type="button" class="btn-primary">保存人格关联</button>
                   <p id="notify-character-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <p id="notify-character-upload-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <button id="notify-character-upload-recover" type="button" class="btn-ghost compact-btn" hidden>重新读取上传结果</button>
+                  <button id="notify-character-upload-end-wait" type="button" class="btn-ghost compact-btn" hidden>结束上传结果核对</button>
                   <dialog id="notify-character-browser" class="notify-character-browser" aria-labelledby="notify-character-browser-title">
                     <div class="notify-character-browser-head"><h2 id="notify-character-browser-title">浏览角色资料</h2><button id="notify-character-browser-close" type="button" class="btn-ghost">关闭</button></div>
                     <p id="notify-character-publication" class="settings-help-text" role="status" hidden>角色资料仍待发布，可继续浏览。重新打开角色资料读取当前状态后，再进行新增、编辑或保存；已有草稿保留。</p>
@@ -3899,12 +3909,23 @@
                   <h3 class="subsection-title" id="notify-llm-model-title"><span>模型分工</span><span class="notify-save-mode" data-mode="dock">随共用AI设置保存</span></h3>
                   <button type="button" class="btn-ghost compact-btn" id="notify-llm-model-return" hidden>返回 AI 用量</button>
                   <div class="notify-llm-role-grid">
-                    <div class="control-group">
-                      <label for="notify-llm-model-choose">回话模型</label>
+                    <div class="control-group notify-llm-route-group">
+                      <label id="notify-llm-reply-routes-title" for="notify-llm-model-choose">回话路由组</label>
                       <select id="notify-llm-model" hidden aria-hidden="true" tabindex="-1"></select>
-                      <button type="button" class="notify-llm-role-choose" id="notify-llm-model-choose" aria-haspopup="dialog" aria-describedby="notify-llm-model-roles-help">选择回话模型</button>
+                      <ol class="notify-llm-route-list" id="notify-llm-reply-routes" aria-labelledby="notify-llm-reply-routes-title"></ol>
+                      <small class="settings-help-text" id="notify-llm-reply-routes-summary" role="status"></small>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-model-choose" aria-haspopup="dialog" aria-describedby="notify-llm-route-groups-status">添加回话线路</button>
                       <small class="settings-help-text notify-llm-role-selected" id="notify-llm-model-selected" hidden></small>
                     </div>
+                    <div class="control-group notify-llm-route-group">
+                      <label id="notify-llm-planner-routes-title" for="notify-llm-planner-choose">生图规划路由组</label>
+                      <ol class="notify-llm-route-list" id="notify-llm-planner-routes" aria-labelledby="notify-llm-planner-routes-title"></ol>
+                      <small class="settings-help-text" id="notify-llm-planner-routes-summary" role="status"></small>
+                      <button type="button" class="btn-ghost compact-btn" id="notify-llm-planner-choose" aria-haspopup="dialog" aria-describedby="notify-llm-route-groups-status">添加生图规划线路</button>
+                    </div>
+                  </div>
+                  <p class="settings-help-text" id="notify-llm-route-groups-status" role="status"></p>
+                  <div class="notify-llm-role-grid">
                     <div class="control-group">
                       <label for="notify-llm-vision-choose">Image View 模型</label>
                       <select id="notify-llm-vision-model" hidden aria-hidden="true" tabindex="-1"></select>
@@ -3951,13 +3972,40 @@
                   <small class="settings-help-text is-invalid" id="notify-llm-vision-error" role="alert" hidden></small>
                 </section>
 
+                <section class="notify-section" aria-labelledby="notify-llm-image-title" data-notify-pages="resources/models">
+                  <h3 class="subsection-title" id="notify-llm-image-title"><span>图片生成</span><span class="notify-save-mode" data-mode="dock">随共用AI设置保存</span></h3>
+                  <label class="notify-llm-check-row" for="notify-llm-image-enabled">
+                    <input type="checkbox" id="notify-llm-image-enabled">
+                    <span>允许群内明确请求生成或修改图片</span>
+                  </label>
+                  <div class="notify-llm-role-grid">
+                    <div class="control-group">
+                      <label for="notify-llm-image-provider">图片提供商</label>
+                      <select id="notify-llm-image-provider" aria-describedby="notify-llm-image-provider-help"></select>
+                      <small class="settings-help-text" id="notify-llm-image-provider-help">使用下方已保存的地址和密钥，服务须支持 OpenAI 兼容的 Images API。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-image-model">图片生成型号</label>
+                      <input type="text" id="notify-llm-image-model" maxlength="120" placeholder="例如 example-image-model" spellcheck="false" autocomplete="off" aria-describedby="notify-llm-image-model-help">
+                      <small class="settings-help-text" id="notify-llm-image-model-help">按图片服务填写独立型号，无需加入文字模型目录。</small>
+                    </div>
+                    <div class="control-group">
+                      <label for="notify-llm-image-hourly">每群每小时生成额度</label>
+                      <input type="number" id="notify-llm-image-hourly" min="1" max="30" step="1" inputmode="numeric" aria-describedby="notify-llm-image-budget-help">
+                      <small class="settings-help-text" id="notify-llm-image-budget-help">1–30 次。受理的生图请求计入额度，规划未完成或超时也计入。</small>
+                    </div>
+                  </div>
+                  <p class="settings-help-text">上方生图规划路由组结合用户要求、角色印象和可用资料，决定纯文字生图或使用参考图改图；规划失败可按组内顺序回退。每次图片生成只发送一次请求、生成一张，失败或超时不会自动重试。</p>
+                  <p class="settings-help-text" id="notify-llm-image-status" role="status" aria-live="polite"></p>
+                </section>
+
                 <section class="notify-section" aria-labelledby="notify-llm-provider-title" data-notify-pages="resources/models">
                   <h3 class="subsection-title" id="notify-llm-provider-title">
                     <span>提供商目录</span>
                     <span class="notify-save-mode" data-mode="single" title="「保存提供商」只提交这张卡，不跟随底部保存条">单独保存</span>
                     <span class="cluster-badge" id="notify-llm-provider-count" role="status">0 / 8</span>
                   </h3>
-                  <p class="settings-help-text">每家提供商保存一套地址、密钥和模型目录。添加到目录后，再在上方选择回话或 Image View 模型。</p>
+                  <p class="settings-help-text">每家提供商保存一套地址、密钥和模型目录。保存后可供回话、生图规划、Image View 或图片生成使用。</p>
                   <div class="notify-llm-provider-list" id="notify-llm-provider-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-provider-empty">还没有提供商。</p>
                   <div class="notify-llm-actions">

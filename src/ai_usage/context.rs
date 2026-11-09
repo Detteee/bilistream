@@ -114,6 +114,13 @@ impl ContextSnapshot {
                 capture.content(&request["instructions"], SourceKind::Other);
                 capture.responses_input(&request["input"]);
             }
+            Protocol::Images => {
+                capture.content(&request["prompt"], SourceKind::CurrentInput);
+                capture.snapshot.request.images = request["reference_count"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .min(u32::MAX as u64) as u32;
+            }
             Protocol::Typesafe | Protocol::Unknown => {
                 capture.snapshot.capture_state = CaptureState::Unsupported;
                 capture.snapshot.request.complete = false;

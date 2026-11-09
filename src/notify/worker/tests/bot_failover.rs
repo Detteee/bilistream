@@ -34,7 +34,7 @@ fn snapshot(worker: &Worker, now: u64, legacy: bool) -> ClusterNodeSnapshot {
     node.notify_gateway_held = Some(worker.gateway.is_some());
     node.notify_credentials_generation = Some(worker.cred_meta.generation);
     if !legacy {
-        node.notify_bot_profile_sync_version = Some(crate::notify::bot_profile::SCHEMA);
+        node.notify_bot_profile_sync_version = Some(crate::notify::bot_profile::SUPPORTED_SCHEMA);
         node.notify_bot_profile = Some(worker.bot_profile.clone());
         node.notify_bot_owner = Some(worker.bot_resolution.view.clone());
     }
@@ -141,15 +141,28 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         a.cluster_cfg = Some(ca.clone());
         b.cluster_cfg = Some(cb.clone());
         c.cluster_cfg = Some(cc.clone());
+        let heartbeat = crate::cluster::collect_local_snapshot(&ca, String::new()).await;
         let now = now_secs();
-        install_view(
-            &ca,
-            &[
-                snapshot(&a, now, false),
-                snapshot(&b, now, false),
-                snapshot(&c, now, true),
-            ],
-        );
+        let peers = [
+            snapshot(&a, now, false),
+            snapshot(&b, now, false),
+            snapshot(&c, now, true),
+        ];
+        for (peer, store) in peers.iter().zip([&sa, &sb]) {
+            assert_eq!(
+                bot_profile::published_schema(store).unwrap(),
+                bot_profile::SCHEMA
+            );
+            assert!(peer.notify_bot_profile.as_ref().unwrap().schema.is_none());
+            assert_eq!(
+                peer.notify_bot_profile_sync_version,
+                heartbeat.notify_bot_profile_sync_version,
+                "current peer must advertise the real heartbeat reader capability independently of its active profile"
+            );
+        }
+        assert!(peers[2].notify_bot_profile_sync_version.is_none());
+        assert!(peers[2].notify_bot_profile.is_none());
+        install_view(&ca, &peers);
         let view_installed = std::time::Instant::now();
         let now = now_secs();
         let digest = a.digest(now);
@@ -202,6 +215,15 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         let now = now_secs();
         let digest = b.digest(now);
         assert!(digest.quorum && digest.owner_agreed == Some(true), "{digest:?}");
+        assert_eq!(
+            digest.node("a").unwrap().bot_profile.as_ref(),
+            Some(&a.bot_profile)
+        );
+        assert_eq!(
+            digest.node("b").unwrap().bot_profile.as_ref(),
+            Some(&b.bot_profile)
+        );
+        assert!(digest.node("c").unwrap().bot_profile.is_none());
         let previous_resolution = json!({
             "selected": b.bot_resolution.selected,
             "reason": b.bot_resolution.reason,

@@ -3,6 +3,7 @@ import { localHistoryScope, recorderNotes } from './analytics-history.js';
 
 export const PURPOSES = [
   ['chat', '聊天'], ['danmaku', '弹幕回复'], ['vision', '识图'], ['memory', '记忆整理'],
+  ['image_plan', '生图规划'], ['image_generation', '图片生成'],
   ['learning', '持续学习'], ['judge', '接话判定'], ['caption', '开播附句'], ['probe', '调试测试'], ['other', '其他用途'],
 ];
 export const SCENES = [
@@ -39,6 +40,8 @@ export function purposeOf(request) {
 }
 export const purposeName = key => PURPOSES.find(([value]) => value === key)?.[1] || '其他用途';
 export const sceneName = key => SCENES.find(([value]) => value === key)?.[1] || '未记录场景';
+export const protocolName = key => ({ chat_completions: 'Chat Completions', responses: 'Responses',
+  anthropic_messages: 'Anthropic Messages', typesafe: 'TypeSafe', images: 'Images API' }[key] || '未记录协议');
 export const outcomeName = request => request?.outcome ? OUTCOMES[request.outcome] || '未知状态' : '进行中';
 export function usageStateName(usage) {
   return { complete: '完整回执', partial: '部分回执', invalid: '回执字段异常', unsupported: '协议未支持计量', missing: '未返回用量' }[usage?.state] || '未返回用量';
@@ -91,6 +94,11 @@ export function modelSettingsTarget(request) {
   const model = request?.started?.model;
   if (!model?.provider_id || !model.model_id) return null;
   if (model.provider_id === '__judge__') return { event: 'bilistream:open-judge-settings', label: '查看接话判定设置', detail: { returnTo: 'analytics' } };
+  const purpose = purposeOf(request);
+  if (purpose === 'image_plan' || purpose === 'image_generation') return {
+    event: 'bilistream:open-model-editor', label: purpose === 'image_plan' ? '查看生图规划线路' : '查看图片生成设置',
+    detail: { role: purpose === 'image_plan' ? 'planner' : 'image_generation', returnTo: 'analytics' },
+  };
   return { event: 'bilistream:open-model-editor', label: '编辑该模型', detail: { providerId: model.provider_id, modelId: model.model_id, returnTo: 'analytics' } };
 }
 export function coverageNotes(data, status, scope = '') {
@@ -119,6 +127,7 @@ export function contextHealth(request) {
   const cap = context.requested_output_tokens;
   let reason = '';
   if (!request) reason = '选择一次请求查看快照';
+  else if (model.protocol === 'images') reason = '图片生成不使用文字上下文窗口';
   else if (['typesafe', 'unknown'].includes(model.protocol)) reason = '此协议没有可用的容量合同';
   else if (request.reported_model && request.reported_model !== model.model_id) reason = '回执模型与配置模型不同，容量基准不确定';
   else if (request.usage?.state === 'invalid') reason = '回执字段异常，无法可靠计算占用';

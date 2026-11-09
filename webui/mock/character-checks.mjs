@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { openNotifyPage } from './notify-navigation-tools.mjs';
 
 export async function checkCharacterAssociations({base,evaluate,waitFor}) {
@@ -21,6 +23,81 @@ export async function checkCharacterAssociations({base,evaluate,waitFor}) {
   assert.equal(await evaluate(`${element('depicted')}.children.length`),2);
   const calls=(await(await fetch(`${base}/mock/learning-stats`)).json()).data.filter(call=>call.method==='PUT'&&call.path.endsWith('/characters'));
   assert.equal(calls.length,2);assert.equal(calls[0].body.character_id,'vspo:kurumi_noah');assert.equal(calls[1].body.depicted.length,2);
+}
+
+export async function checkCharacterUploads({base,context,command,evaluate,waitFor,capture,captureDir}) {
+  const element = id => `document.getElementById('notify-character-${id}')`;
+  const control = body => fetch(`${base}/mock/shared-control`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const calls = async () => (await(await fetch(`${base}/mock/shared-stats`)).json()).data.calls;
+  const writes = async () => (await calls()).filter(row=>row.kind==='write');
+  await control({reset:true,writer:'ny',characters:{count:9,publication:'current'}});
+  await command('browsingContext.reload',{context,wait:'complete'});
+  await waitFor("document.documentElement.classList.contains('app-ready')");
+  await openNotifyPage({evaluate,waitFor},'resources/persona');
+  await evaluate(`window.confirm=()=>true;${element('panel')}.open=true`);
+  await waitFor(`${element('persona')}.options.length>0`);
+  await evaluate(`${element('type')}.value='asset';${element('type')}.dispatchEvent(new Event('change',{bubbles:true}))`);
+  await waitFor(`!${element('upload-file')}.disabled`);
+  await evaluate("(()=>{document.querySelector('.notify-llm-persona-edit').click();const field=document.getElementById('notify-llm-persona-content');field.value='P'.repeat(65536);field.dispatchEvent(new Event('input',{bubbles:true}))})()");
+  const handle = await command('script.evaluate',{expression:element('upload-file'),target:{context},awaitPromise:false});
+  for (const [index, fixture] of ['uniform1.webp','uniform2.webp'].entries()) {
+    const file = fileURLToPath(new URL(`../../src/notify/llm/picture/fixtures/${fixture}`,import.meta.url));
+    const bytes = await readFile(file);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const before = (await writes()).length;
+    await command('input.setFiles',{context,element:{sharedId:handle.result.sharedId},files:[file]});
+    await waitFor(`!${element('upload-submit')}.disabled`);
+    if(index)await control({unknown_next:'character_reference_upload'});
+    await evaluate(`${element('upload-submit')}.focus();${element('upload-submit')}.click()`);
+    if(index){
+      await waitFor(`!${element('upload-recover')}.hidden`);
+      assert.equal(await evaluate(`${element('upload-submit')}.disabled`),true);
+      await evaluate(`${element('upload-submit')}.click();${element('upload-recover')}.click()`);
+    }
+    await waitFor(`${element('upload-message')}.textContent.includes('尚未保存人物关联') && ${element('upload-recover')}.hidden`);
+    const submitted=(await writes()).slice(before);
+    assert.equal(submitted.length,1);
+    assert.equal(submitted[0].operation,'character_reference_upload');
+    assert.deepEqual(submitted[0].payload,{operation_id:`r${sha256}`,sha256,name:fixture.replace(/\.webp$/,''),base64:bytes.toString('base64')});
+    assert.equal(submitted[0].binding.writer,'ny');
+    assert.equal(await evaluate(`${element('asset')}.value`),`${sha256.slice(0,32)}.webp`);
+    assert.equal(await evaluate(`${element('reference')}.checked`),true);
+    await waitFor(`!${element('preview')}.hidden && ${element('preview')}.naturalWidth>0`);
+    await evaluate(`${element('add-person')}.click()`);
+    await waitFor(`${element('list')}.children.length===9`);
+    await evaluate("document.querySelector('[data-character-id=\"gemini.cat\"]').click()");
+    await waitFor(`!${element('choose')}.disabled`);
+    await evaluate(`${element('choose')}.click()`);
+    await evaluate(`${element('variant')}.value='三视图示例';${element('variant')}.dispatchEvent(new Event('input',{bubbles:true}));${element('source')}.value='管理员上传的参考';${element('source')}.dispatchEvent(new Event('input',{bubbles:true}));${element('save')}.click()`);
+    await waitFor(`${element('message')}.textContent.includes('已保存') && !${element('save')}.disabled`);
+    const saved=(await writes()).at(-1);
+    assert.equal(saved.operation,'character_save');assert.equal(saved.payload.file,`${sha256.slice(0,32)}.webp`);
+    assert.equal(saved.payload.reference,true);assert.equal(saved.payload.depicted[0].character_id,'gemini.cat');
+  }
+  assert.equal(await evaluate("document.getElementById('notify-llm-persona-content').value.length"),65536);
+  for(const width of [375,1440])for(const theme of ['dark','light']){
+    await command('browsingContext.setViewport',{context,viewport:{width,height:1100},devicePixelRatio:1});
+    await evaluate(`document.documentElement.classList.toggle('light-theme',${theme==='light'});${element('upload-file')}.scrollIntoView({block:'center'})`);
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth+1'),true);
+    await capture(join(captureDir,`character-upload-${width}-${theme}.png`));
+  }
+  const beforeUnavailable=(await writes()).length;
+  await command('input.setFiles',{context,element:{sharedId:handle.result.sharedId},files:[fileURLToPath(new URL('../../src/notify/llm/picture/fixtures/uniform6.webp',import.meta.url))]});
+  await evaluate(`${element('source')}.value='原上传等待期间保留的关联草稿';${element('source')}.dispatchEvent(new Event('input',{bubbles:true}))`);
+  await control({absent_next:'character_reference_upload'});
+  await evaluate(`${element('upload-submit')}.click()`);await waitFor(`!${element('upload-recover')}.hidden`);
+  assert.equal(await evaluate(`${element('upload-end-wait')}.hidden`),true);
+  await control({writer:'jp'});await evaluate("document.getElementById('notify-refresh-btn').click()");
+  await waitFor("!document.getElementById('notify-refresh-btn').disabled && document.getElementById('notify-character-access').textContent.includes('保存节点已变化')");
+  await evaluate(`${element('upload-recover')}.click()`);
+  await waitFor(`!${element('upload-end-wait')}.hidden && !${element('upload-end-wait')}.disabled`);
+  assert.match(await evaluate(`${element('upload-message')}.textContent`),/当前保存节点 jp.*原节点 ny/);
+  await evaluate(`${element('upload-end-wait')}.click()`);
+  await waitFor(`${element('upload-recover')}.hidden && ${element('upload-end-wait')}.hidden`);
+  assert.match(await evaluate(`${element('upload-message')}.textContent`),/原结果仍未知，未重新提交/);
+  assert.equal(await evaluate(`${element('source')}.value`),'原上传等待期间保留的关联草稿');
+  assert.equal((await writes()).length,beforeUnavailable+1,'ending an unavailable upload never replays it');
+  console.log('Compiled character upload: native files/SHA/writer/preview, separate association save, unknown recovery and explicit end-wait without replay, sibling draft and 375/1440 dark/light passed.');
 }
 
 export async function checkCharacterPublication({base,context,command,evaluate,waitFor,capture,captureDir}) {

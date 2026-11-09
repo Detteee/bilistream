@@ -24,6 +24,43 @@ automatically repeats a save. Local galleries, installed resource files and
 explicit model tests remain on the node whose page you opened. Upgrade the entry
 node and saving node to a version supporting this feature.
 
+### Reply and image routes
+
+In **模型与判定**, configure separate ordered groups for replies and image planning.
+Each group accepts up to eight saved provider/model pairs. Move rows to set priority;
+eligible failures advance to the next row and success stops the sequence. Missing
+keys or deleted models remain visible as unavailable. An empty reply group stops
+model replies; an empty planner group affects image generation only. Image View
+keeps its separate selection.
+
+**图片生成** is off by default. Select a provider supporting the OpenAI-compatible
+Images API, enter its image model, and configure the planner group. The image model
+is independent of the text model catalogue; for example, relay URL
+`https://api.api.example.invalid` and model `example-image-model` use that provider's saved
+key. The per-group hourly limit defaults to three and allows 1–30. Admission counts
+before planning, including incomplete plans and timeouts. Planning can fall back
+within its group; image generation sends one request without automatic retry.
+
+In a QQ group with assistant conversation enabled, mention the bot with an explicit
+request such as **生图……** or **改图……**. Attach or quote an image, or ask for a
+maintained character design. Planning uses the current persona, character profiles,
+permitted memory and knowledge to choose text generation or references, and asks
+for clarification when needed. Enabled read-only search tools can help. The result
+returns to the same group.
+
+The bot administrator bound in WebUI can quote the generated image's original
+message and send **把这张图加入表情包** to adopt it for that group immediately, with
+no second WebUI review. The sender ID must exactly match the current bot-admin
+binding; QQ group-admin status alone does not grant permission. Existing group
+sticker rules still determine use in replies. Unadopted records last at most
+24 hours. After a saving-node change, images whose original receipts are absent
+cannot be adopted by quoting them.
+
+The saving node retains up to eight generation records per group and 64 overall
+within the 24-hour window, with at most 32 MiB of image data. At capacity it reports
+that the record cannot be saved and makes no planner or image-model request.
+This storage limit is independent of the hourly quota.
+
 ## Learning, memory and knowledge documents
 
 ### Character profiles and associations
@@ -42,6 +79,15 @@ afterwards profiles can be added, edited, disabled or deleted. Restarting does n
 restore deleted profiles. Existing references show unavailable content and can be
 explicitly replaced, disabled or removed. Keep drafts and reread the saved result
 when an operation is uncertain or publication remains pending.
+
+The character association editor can upload a reference image, then separately save
+its depicted characters, appearance label and source note. Open the panel through
+HTTPS or localhost and select a PNG, JPEG, GIF or WebP up to approximately 3 MiB.
+Original bytes are stored on the displayed saving node and read on demand by the
+processing node. Uploading does not save an association or enable the image as a
+reply sticker. Unlink active character references before deleting their image;
+removing an association preserves the original. Use **重新读取上传结果** to resolve
+an uncertain upload without repeating it.
 
 ### Current content and review
 

@@ -105,6 +105,7 @@ try {
   if (!reducedMotion) throw new Error('Firefox reduced-motion preference did not take effect');
   const tools = { base, context, command, evaluate, waitFor, capture, captureDir };
   const trendOnly = process.env.MOCK_CHECKS === 'usage-trend';
+  const providersOnly = process.env.MOCK_CHECKS === 'providers';
   const navigationOnly = process.env.MOCK_CHECKS === 'usage-navigation';
   const learningUsageOnly = process.env.MOCK_CHECKS === 'learning-usage';
   const heatmapOnly = process.argv.includes('--heatmap') || process.env.MOCK_CHECKS === 'usage-heatmap';
@@ -115,11 +116,12 @@ try {
   else if (trendOnly) await checkUsageTrendMapping(tools);
   else if (navigationOnly) await checkUsageNavigation(tools);
   else if (learningUsageOnly) await checkLearningUsageLink(tools);
+  else if (providersOnly) await checkProviderSettings(tools);
   else {
     await checkUsageDashboard(tools);
     await checkProviderSettings(tools);
   }
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: headerOnly ? ['history-header'] : rangesOnly ? ['history-range'] : sharedOnly ? ['shared-settings'] : heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : ['usage', 'providers'], widths: headerOnly ? [320, 1440] : rangesOnly || heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: headerOnly ? ['dark'] : ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: headerOnly ? ['history-header'] : rangesOnly ? ['history-range'] : sharedOnly ? ['shared-settings'] : heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : providersOnly ? ['providers'] : ['usage', 'providers'], widths: headerOnly ? [320, 1440] : rangesOnly || heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: headerOnly ? ['dark'] : ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
   if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
   console.log(`Compiled browser validation passed: ${captureDir}`);
 } catch (error) {

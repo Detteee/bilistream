@@ -285,7 +285,7 @@ async fn image_only_character_source_revocation_blocks_held_native_reply_and_fal
                 }],
                 variant: "合成测试图片".into(),
                 source: "本地合成图片审核".into(),
-                reference: false,
+                reference: true,
             },
             learning::Audience::Global,
             0,

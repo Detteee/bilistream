@@ -445,7 +445,8 @@ pub(crate) async fn characters(
                 view["assets"] = json!(library
                     .items
                     .iter()
-                    .map(|item| json!({"file":item.file,"name":item.name}))
+                    .map(|item| json!({"id":item.id,"file":item.file,"name":item.name,
+                        "sha256":item.sha256,"bytes":item.bytes,"reference_only":item.reference_only}))
                     .collect::<Vec<_>>());
                 if let Some(associations) = view["associations"].as_array_mut() {
                     for row in associations {

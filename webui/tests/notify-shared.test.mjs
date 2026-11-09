@@ -68,6 +68,24 @@ test('401, response loss and malformed success never replay a shared write', asy
   } finally { globalThis.fetch = original; }
 });
 
+test('参考上传与原operation状态读取走已注册的共享通道和固定binding', async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
+    return reply(200, { success: true, data: {}, shared_edit: metadata });
+  };
+  try {
+    const payload = { operation_id: `r${'b'.repeat(64)}`, sha256: 'b'.repeat(64), name: '角色图', base64: 'AA==' };
+    await sharedWrite('character_reference_upload', payload, binding);
+    await sharedRead('character_reference_upload_status', { operation_id: payload.operation_id }, binding);
+    assert.deepEqual(calls, [
+      { url: '/api/notify/shared/write', body: { operation: 'character_reference_upload', payload, binding } },
+      { url: '/api/notify/shared/read', body: { operation: 'character_reference_upload_status', payload: { operation_id: payload.operation_id }, binding } },
+    ]);
+  } finally { globalThis.fetch = original; }
+});
+
 test('writer projection supplies shared revisions while local runtime/gallery stay local', () => {
   const local = { revision: 8, config: { qq: { token_url: 'local' } }, llm: { stickers: { items: ['ca'] }, participation: { local: 'ca' }, kb_stats: { count: 1 }, meme_stats: { count: 2 }, packs: { packs: ['local-only'] } }, quota: 3 };
   const remote = { revision: 95, secret_revision: 61, config: { llm: { pins: ['ny'] } }, llm: { stickers: { items: ['ny'] }, participation: { local: 'ny' }, packs: { packs: ['writer-pack'] }, providers: [] } };

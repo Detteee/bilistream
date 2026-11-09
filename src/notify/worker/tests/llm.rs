@@ -47,6 +47,8 @@ mod persona_caption;
 mod rich_messages;
 #[path = "knowledge_flow.rs"]
 mod knowledge_flow;
+#[path = "image_generation.rs"]
+mod image_generation;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 

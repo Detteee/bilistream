@@ -13,7 +13,10 @@ use std::io;
 
 mod resources;
 mod lifecycle;
-pub(crate) use lifecycle::{activate_lifecycle, lifecycle_upgrade_status, character_upgrade_status, initialize_characters};
+pub(crate) use lifecycle::{
+    activate_lifecycle, lifecycle_upgrade_status, character_upgrade_status, initialize_characters,
+    route_groups_upgrade_status,
+};
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changing as resources_changing;
 pub(crate) use resources::changed_locked as resources_changed_locked;
@@ -24,24 +27,34 @@ pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const SCHEMA: u8 = 3;
 pub(crate) const LIFECYCLE_SCHEMA: u8 = 4;
-pub(crate) const SUPPORTED_SCHEMA: u8 = 5;
+pub(crate) const CHARACTER_SCHEMA: u8 = 5;
+pub(crate) const ROUTE_GROUP_SCHEMA: u8 = 6;
+pub(crate) const SUPPORTED_SCHEMA: u8 = ROUTE_GROUP_SCHEMA;
 
 pub(crate) fn supported_schema(schema: u8) -> bool {
     (SCHEMA..=SUPPORTED_SCHEMA).contains(&schema)
 }
 
 pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
-    super::llm::learning::lifecycle_state(store)
+    let base = super::llm::learning::lifecycle_state(store)
         .map(|state| {
             if state.as_ref().is_some_and(|state| state.characters_initialized) {
-                SUPPORTED_SCHEMA
+                CHARACTER_SCHEMA
             } else if state.is_some() {
                 LIFECYCLE_SCHEMA
             } else {
                 SCHEMA
             }
         })
-        .map_err(|error| io::Error::other(error.to_string()))
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let config = store::load_config(store)?.0;
+    Ok(
+        if config.llm.requires_route_groups() || published_schema(store)? >= ROUTE_GROUP_SCHEMA {
+            ROUTE_GROUP_SCHEMA
+        } else {
+            base
+        },
+    )
 }
 
 pub(crate) fn published_schema(store: &Store) -> io::Result<u8> {
@@ -479,13 +492,33 @@ fn bump_tx(
         return Err(invalid());
     }
     let previous = parse_meta(tx.read(RECORD)?)?;
-    let schema = target_schema.unwrap_or_else(|| {
+    let mut schema = target_schema.unwrap_or_else(|| {
         previous
             .as_ref()
             .map_or(SCHEMA, |meta| meta.schema.max(SCHEMA))
     });
+    let config = store::parse_config(tx.read(store::CONFIG_RECORD)?)?.0;
+    if let Some(routes) = &config.llm.reply_routes {
+        config::validate_model_routes(routes).map_err(|_| invalid())?;
+    }
+    config::validate_model_routes(&config.llm.planner_routes).map_err(|_| invalid())?;
+    config
+        .llm
+        .image_generation
+        .validate()
+        .map_err(|_| invalid())?;
+    if config.llm.requires_route_groups() {
+        schema = schema.max(ROUTE_GROUP_SCHEMA);
+    }
     if !supported_schema(schema) || previous.as_ref().is_some_and(|meta| meta.schema > schema) {
         return Err(invalid());
+    }
+    if schema >= ROUTE_GROUP_SCHEMA
+        && previous
+            .as_ref()
+            .is_none_or(|meta| meta.schema < ROUTE_GROUP_SCHEMA)
+    {
+        lifecycle::require_route_group_members(tx)?;
     }
     let policy_changed = previous.as_ref().is_some_and(|meta| meta.schema != schema);
     let revision = previous
@@ -590,6 +623,40 @@ where
 
 pub(crate) type MutationCheck = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
 
+pub(crate) fn activate_reference_assets(store: &Store, current: MutationCheck) -> io::Result<()> {
+    let guard = WriteGuard::capture(store)?;
+    let _publication = super::llm::knowledge::replication::publication(store)?;
+    let receipt = super::llm::knowledge::replication::receipt(store)?;
+    let resources = resources::snapshot(store)?;
+    store.transaction(move |tx| {
+        guard.check(tx)?;
+        if !current() {
+            return Err(write_refused("shared_binding_changed"));
+        }
+        let previous = parse_meta(tx.read(RECORD)?)?;
+        if previous.as_ref().is_some_and(|meta| meta.text_pending) {
+            return Err(write_refused("text_publication_pending"));
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|meta| meta.schema >= ROUTE_GROUP_SCHEMA)
+        {
+            return Ok(());
+        }
+        bump_tx(
+            tx,
+            &guard.writer,
+            &receipt,
+            true,
+            Some(&resources),
+            None,
+            Some(ROUTE_GROUP_SCHEMA),
+        )
+    })?;
+    schedule_push(store);
+    Ok(())
+}
+
 pub(crate) fn mutate_checked<T, F>(
     store: &Store,
     current: MutationCheck,
@@ -679,6 +746,15 @@ where
         let memory_before = tx.revision(memory::MEMORY_RECORD)?;
         let result = edit(tx)?;
         let after = projection(tx)?;
+        if !roster_only
+            && before["settings"]["llm"]["reply_routes"].is_array()
+            && !after["settings"]["llm"]["reply_routes"].is_array()
+        {
+            return Err(write_denied(super::Refusal::simple(
+                "reply_routes_required",
+                "回话路由组启用后请使用列表保存；清空列表可关闭回话线路",
+            )));
+        }
         let send_changed = before != after;
         let changed = send_changed || memory_before != tx.revision(memory::MEMORY_RECORD)?;
         if changed {
@@ -882,6 +958,9 @@ impl Copy {
         let mut cfg = config::NotifyConfig::default();
         self.settings.apply(&mut cfg);
         config::validate(&cfg).map_err(|_| invalid())?;
+        if cfg.llm.requires_route_groups() && self.schema < ROUTE_GROUP_SCHEMA {
+            return Err(invalid());
+        }
         store::validate_persona_copy(&self.personas)?;
         memory::validate_copy(&self.memory)?;
         let mut ids = HashSet::new();
@@ -980,7 +1059,7 @@ pub(crate) fn finish_pending_at(
     let Some(copy) = pending(store)? else {
         return Ok(false);
     };
-    if copy.meta.schema != active_schema(store)? {
+    if copy.schema < ROUTE_GROUP_SCHEMA && copy.meta.schema != active_schema(store)? {
         return Err(invalid());
     }
     if copy.meta.behavior_fingerprints
@@ -1045,6 +1124,15 @@ impl Copy {
 /// positive values; a stale or duplicate copy never resurrects removed state.
 pub(crate) fn stage_tx(tx: &mut Transaction<'_>, copy: &Copy) -> io::Result<bool> {
     copy.validate()?;
+    if store::parse_config(tx.read(store::CONFIG_RECORD)?)?
+        .0
+        .llm
+        .reply_routes
+        .is_some()
+        && copy.settings.llm.reply_routes.is_none()
+    {
+        return Err(invalid());
+    }
     let current = parse_meta(tx.read(RECORD)?)?;
     if current
         .as_ref()
@@ -1120,6 +1208,9 @@ pub(crate) fn apply_tx(
         return Ok(false);
     }
     let mut cfg = store::parse_config(tx.read(store::CONFIG_RECORD)?)?.0;
+    if cfg.llm.reply_routes.is_some() && copy.settings.llm.reply_routes.is_none() {
+        return Err(invalid());
+    }
     let before_roster = tx
         .revision(super::bot_control::RECORD)?
         .is_some()

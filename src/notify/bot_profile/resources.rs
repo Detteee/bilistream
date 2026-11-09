@@ -58,6 +58,12 @@ pub(super) fn snapshot(store: &Store) -> io::Result<Snapshot> {
             .iter()
             .filter_map(|item| item.understanding.as_ref().map(|meaning| meaning.local_id)),
     );
+    scoped_ids.extend(
+        library
+            .items
+            .iter()
+            .filter_map(|item| item.generated.as_ref().map(|generated| generated.local_id)),
+    );
     let selected: BTreeSet<&str> = library
         .rules
         .default_packs
@@ -73,13 +79,18 @@ pub(super) fn snapshot(store: &Store) -> io::Result<Snapshot> {
         .collect();
     let mut available = gallery_valid;
     let items: Vec<Value> = library.items.iter().filter(|item| {
-        library.packs.iter().any(|pack| pack.enabled && pack.manifest.id == item.pack_id)
+        !item.reference_only
+            && library.packs.iter().any(|pack| pack.enabled && pack.manifest.id == item.pack_id)
             && selected.contains(item.pack_id.as_str())
     }).map(|item| {
         available &= std::fs::symlink_metadata(store.data_dir().join("stickers").join(&item.file))
             .is_ok_and(|meta| meta.is_file() && meta.len() == item.bytes);
-        json!({"id":item.id,"name":item.name,"pack":item.pack_id,"category":item.category,
-            "sha256":item.sha256,"bytes":item.bytes,"tags":item.tags,"understanding":item.understanding})
+        let mut value = json!({"id":item.id,"name":item.name,"pack":item.pack_id,"category":item.category,
+            "sha256":item.sha256,"bytes":item.bytes,"tags":item.tags,"understanding":item.understanding});
+        if let Some(generated) = &item.generated {
+            value["generated"] = json!(generated);
+        }
+        value
     }).collect();
     let fonts = crate::notify::card_font::library(store).ok();
     available &= fonts.is_some();

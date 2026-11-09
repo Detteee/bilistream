@@ -151,14 +151,84 @@ struct SnapshotData {
     names: Arc<profiles::Names>,
     version: String,
     associations: Vec<(learning::Entry, Association)>,
-    items: Vec<stickers::Item>,
     candidates: Vec<String>,
     identity: Option<String>,
     records: Mutex<BTreeMap<String, Option<profiles::Record>>>,
     qualifications: Mutex<Vec<learning::Entry>>,
+    reference_assets: Mutex<BTreeMap<String, assets::Availability>>,
 }
 
 impl Snapshot {
+    pub(crate) fn generation_references(
+        &self,
+        store: &Store,
+    ) -> Result<super::generation_refs::Inventory, learning::Error> {
+        let mut inventory = super::generation_refs::Inventory::default();
+        let ids = self
+            .0
+            .candidates
+            .iter()
+            .chain(self.0.identity.iter())
+            .collect::<std::collections::BTreeSet<_>>();
+        for id in ids {
+            let Some(record) = self.record(store, id)?.filter(|record| record.usable) else {
+                continue;
+            };
+            inventory
+                .characters
+                .push(super::generation_refs::CharacterOption {
+                    id: id.clone(),
+                    name: record.profile.name.clone(),
+                    revision: record.revision,
+                    is_self: self.0.identity.as_ref() == Some(id),
+                });
+            for (entry, association) in &self.0.associations {
+                let Association::Asset {
+                    depicted,
+                    reference: true,
+                    variant,
+                    ..
+                } = association
+                else {
+                    continue;
+                };
+                if entry.value.status != learning::Status::UserConfirmed
+                    || !depicted
+                        .iter()
+                        .any(|depiction| depiction.character_id == *id)
+                {
+                    continue;
+                }
+                let Some(handle) = assets::handle(entry, association) else {
+                    continue;
+                };
+                let count = inventory.references.len();
+                inventory.push(
+                    id,
+                    &record.profile.name,
+                    variant,
+                    super::generation_refs::Source::Shared {
+                        handle: handle.clone(),
+                    },
+                );
+                if inventory.references.len() > count {
+                    self.adopt_reference(store, entry, &handle);
+                }
+            }
+            for variant in &record.profile.variants {
+                let Some(reference) = &variant.reference else { continue; };
+                if self.0.associations.iter().any(|(_, association)| matches!(association,
+                    Association::Asset { sha256, .. } if sha256 == &reference.sha256)) { continue; }
+                inventory.push(id, &record.profile.name, &variant.id,
+                    super::generation_refs::Source::Public { url: reference.url.clone(), sha256: reference.sha256.clone() });
+            }
+        }
+        if !self.is_current(store) {
+            return Err(learning::Error::Revoked);
+        }
+        Ok(inventory)
+    }
+
     pub(crate) fn capture(
         store: &Store,
         scope: memory::Scope,
@@ -189,11 +259,11 @@ impl Snapshot {
             names,
             version,
             associations,
-            items: selected_items(store, scope),
             candidates,
             identity,
             records: Mutex::new(BTreeMap::new()),
             qualifications: Mutex::new(Vec::new()),
+            reference_assets: Mutex::new(BTreeMap::new()),
         }));
         for id in snapshot
             .0
@@ -255,8 +325,31 @@ impl Snapshot {
         }
     }
 
+    fn adopt_reference(&self, store: &Store, entry: &learning::Entry, handle: &assets::Handle) {
+        self.adopt(entry);
+        let availability = assets::availability(store, handle);
+        if let Some(availability) = availability {
+            self.0
+                .reference_assets
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(handle.sha256.clone())
+                .or_insert(availability);
+        }
+    }
+
     pub(crate) fn is_current(&self, store: &Store) -> bool {
         if !runtime_version(store, self.0.scope).is_ok_and(|version| version == self.0.version) {
+            return false;
+        }
+        if !self
+            .0
+            .reference_assets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .all(|reference| reference.is_current(store))
+        {
             return false;
         }
         let records = self
@@ -369,16 +462,19 @@ impl Snapshot {
         let mut exact = None;
         if let Some((
             entry,
-            Association::Asset {
+            association @ Association::Asset {
                 depicted,
                 variant,
                 source,
+                reference,
                 ..
             },
         )) = explicit
         {
-            if entry.value.status == learning::Status::UserConfirmed {
-                let mut available = self.0.items.iter().any(|item| item.sha256 == hash);
+            if *reference && entry.value.status == learning::Status::UserConfirmed {
+                let mut available = explicit
+                    .and_then(|(entry, association)| assets::handle(entry, association))
+                    .is_some();
                 let mut depictions = Vec::new();
                 for depiction in depicted {
                     if let Some(record) = self
@@ -398,7 +494,9 @@ impl Snapshot {
                     }
                 }
                 if available && depictions.len() == depicted.len() {
-                    self.adopt(entry);
+                    if let Some(handle) = assets::handle(entry, association) {
+                        self.adopt_reference(store, entry, &handle);
+                    }
                     exact = Some(format!("已审核素材精确匹配：{}；版本：{}；来源：{}；关联修订{}。只对应当前文件，不推广到相似图。",
                         depictions.join("；"), variant, source, entry.revision));
                 }
@@ -457,7 +555,6 @@ impl Snapshot {
                     continue;
                 }
                 if let Association::Asset {
-                    sha256,
                     depicted,
                     reference: true,
                     ..
@@ -467,13 +564,11 @@ impl Snapshot {
                         .iter()
                         .any(|depiction| &depiction.character_id == candidate)
                     {
-                        if let Some(item) = self.0.items.iter().find(|item| &item.sha256 == sha256)
-                        {
-                            self.adopt(entry);
-                            references.push(Reference::Gallery {
+                        if let Some(handle) = assets::handle(entry, association) {
+                            self.adopt_reference(store, entry, &handle);
+                            references.push(Reference::Shared {
                                 character_id: candidate.clone(),
-                                file: item.file.clone(),
-                                sha256: sha256.clone(),
+                                handle,
                             });
                         }
                     }

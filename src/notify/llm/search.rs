@@ -456,6 +456,19 @@ impl Search {
         self.run_admitted(http, query, budget, None).await
     }
 
+    pub(crate) async fn run_with_current(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> (Result<Vec<Hit>, Error>, u8) {
+        let (outcome, attempts, _) = self
+            .run_guarded_measured(http, query, budget, None, current)
+            .await;
+        (outcome, attempts)
+    }
+
     pub(crate) async fn run_admitted(
         &self,
         http: &reqwest::Client,
@@ -476,6 +489,21 @@ impl Search {
         budget: u8,
         admission: Option<&super::complete::AttemptAdmission>,
     ) -> (Result<Vec<Hit>, Error>, u8, u8) {
+        self.run_guarded_measured(http, query, budget, admission, &|| true)
+            .await
+    }
+
+    async fn run_guarded_measured(
+        &self,
+        http: &reqwest::Client,
+        query: &str,
+        budget: u8,
+        admission: Option<&super::complete::AttemptAdmission>,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> (Result<Vec<Hit>, Error>, u8, u8) {
+        if !current() {
+            return (Err(Error::Unreachable), 0, 0);
+        }
         let query = query.trim();
         if query.is_empty() {
             return (Ok(Vec::new()), 0, 0);
@@ -485,7 +513,7 @@ impl Search {
         }
         if self.mode == SearchMode::Aggregate {
             return self
-                .run_aggregate_admitted(http, query, budget, SEARCH_TIMEOUT, admission)
+                .run_aggregate_admitted(http, query, budget, SEARCH_TIMEOUT, admission, current)
                 .await;
         }
         let primary = &self.candidates[0];
@@ -496,17 +524,21 @@ impl Search {
         let mut last_err = Error::Unreachable;
         let mut hops: u8 = 0;
         for (i, provider) in self.candidates.iter().enumerate() {
-            if hops >= budget {
+            if hops >= budget || !current() {
                 break;
             }
             if let Some(admit) = admission {
-                if !admit().await {
+                if !admit().await || !current() {
                     break;
                 }
             }
             hops = hops.saturating_add(1);
             let cache_key = cache_key(provider, query);
-            match self.lookup(http, provider, query).await {
+            let result = self.lookup(http, provider, query).await;
+            if !current() {
+                return (Err(Error::Unreachable), hops, 0);
+            }
+            match result {
                 Ok(hits) => {
                     let hits: Vec<Hit> = hits.into_iter().take(MAX_HITS).collect();
                     if hits.is_empty() {
@@ -549,7 +581,7 @@ impl Search {
         timeout: Duration,
     ) -> (Result<Vec<Hit>, Error>, u8) {
         let (outcome, attempts, _) = self
-            .run_aggregate_admitted(http, query, budget, timeout, None)
+            .run_aggregate_admitted(http, query, budget, timeout, None, &|| true)
             .await;
         (outcome, attempts)
     }
@@ -561,6 +593,7 @@ impl Search {
         budget: u8,
         timeout: Duration,
         admission: Option<&super::complete::AttemptAdmission>,
+        current: &(dyn Fn() -> bool + Sync),
     ) -> (Result<Vec<Hit>, Error>, u8, u8) {
         let deadline = tokio::time::Instant::now() + timeout;
         let slots = self.candidates.len().min(2).min(usize::from(budget));
@@ -576,8 +609,11 @@ impl Search {
                 results[index] = Ok(hits);
             } else {
                 pending.push(async move {
+                    if !current() {
+                        return (index, key, Err(Error::Unreachable));
+                    }
                     if let Some(admit) = admission {
-                        if !admit().await {
+                        if !admit().await || !current() {
                             return (index, key, Err(Error::Unreachable));
                         }
                     }
@@ -589,6 +625,9 @@ impl Search {
         while let Ok(Some((index, key, result))) =
             tokio::time::timeout_at(deadline, pending.next()).await
         {
+            if !current() {
+                break;
+            }
             results[index] = result.map(|hits| {
                 let hits: Vec<_> = hits.into_iter().take(MAX_HITS).collect();
                 remember(&key, &hits, Instant::now());
@@ -597,6 +636,9 @@ impl Search {
         }
         drop(pending);
         let attempts = started.into_iter().filter(|started| *started).count() as u8;
+        if !current() {
+            return (Err(Error::Unreachable), attempts, cache_hits);
+        }
         if results.iter().any(Result::is_ok) {
             (Ok(merge_hits(providers, &results)), attempts, cache_hits)
         } else if results.contains(&Err(Error::Refused)) {

@@ -300,6 +300,12 @@ async fn fallback_records_both_real_requests_and_preserves_context() {
         18,
     ))])
     .await;
+    let unused = Relay::start([Reply::ok(receipt(
+        Protocol::ChatCompletions,
+        Some("unused answer"),
+        12,
+    ))])
+    .await;
     let routes = vec![
         route(
             &failed.base,
@@ -312,6 +318,12 @@ async fn fallback_records_both_real_requests_and_preserves_context() {
             Protocol::ChatCompletions,
             "provider-b",
             "key-b",
+        ),
+        route(
+            &unused.base,
+            Protocol::ChatCompletions,
+            "provider-c",
+            "key-c",
         ),
     ];
     let (bus, mut receiver) = bus();
@@ -327,6 +339,7 @@ async fn fallback_records_both_real_requests_and_preserves_context() {
     assert_eq!(answer.text, "fallback answer");
     assert_eq!(failed.requests().len(), 1);
     assert_eq!(successful.requests().len(), 1);
+    assert!(unused.requests().is_empty());
     assert_eq!(successful.requests()[0]["max_tokens"], 384);
     let attempts = finished(&mut receiver);
     assert_eq!(attempts.len(), 2);

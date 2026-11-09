@@ -511,6 +511,19 @@ impl Worker {
                 self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
                     .await;
                 let heard = super::super::voice::heard(&content, attachment.as_ref());
+                if self.answer_image_command(image_generation::Incoming {
+                    group: &openid,
+                    message_id: &msg_id,
+                    actor: author.as_deref(),
+                    text: &heard,
+                    attachment: attachment.as_ref(),
+                    quote: quote.as_ref(),
+                    rich: rich.as_ref(),
+                    addressed: true,
+                    at,
+                }) {
+                    return;
+                }
                 if let Some((local_id, actor)) = self
                     .roster
                     .assistant_target(&openid)
@@ -559,6 +572,20 @@ impl Worker {
                 if !author_bot {
                     self.observe_member_name(&openid, author.as_deref(), observed_name.as_ref())
                         .await;
+                    if self.answer_image_command(image_generation::Incoming {
+                        group: &openid,
+                        message_id: &msg_id,
+                        actor: author.as_deref(),
+                        text: &content,
+                        attachment: attachment.as_ref(),
+                        quote: quote.as_ref(),
+                        rich: rich.as_ref(),
+                        addressed: mentions_bot
+                            || super::super::routing::mentions(&content, &self.cfg.qq.app_id),
+                        at,
+                    }) {
+                        return;
+                    }
                     if let Some((local_id, actor)) = self
                         .roster
                         .assistant_target(&openid)

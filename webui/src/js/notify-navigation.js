@@ -10,7 +10,7 @@ export const NOTIFY_PAGES = Object.freeze({
   'assistants/common': { workspace: 'assistants', title: '学习与上下文', description: '调整共同学习目标、调用限额和会话参考窗口。', scope: '共用 AI 设置 · 群聊、直播间及私聊参数分别说明', saveScope: 'ai' },
   'assistants/memory': { workspace: 'assistants', title: '内容与记忆', description: '查找当前内容，核对来源、适用范围与实际用途。', scope: '当前内容逐项保存 · 称呼与设置独立提交', saveScope: 'ai' },
   'assistants/learning': { workspace: 'assistants', title: '学习与审查', description: '当前待核对内容、变更记录与执行批次分别查看。', scope: '历史记录可清理 · 当前内容和来源保留', saveScope: 'independent' },
-  'resources/models': { workspace: 'resources', title: '模型与判定', description: '配置回话、Image View 与 Jev；保留各自的测试和保存入口。', scope: 'QQ 与 B站共用能力 · 提供商和 Jev 独立保存', saveScope: 'ai' },
+  'resources/models': { workspace: 'resources', title: '模型与判定', description: '配置回话与生图规划线路、Image View、图片生成及 Jev。', scope: 'QQ 与 B站共用能力 · 提供商和 Jev 独立保存', saveScope: 'ai' },
   'resources/persona': { workspace: 'resources', title: '人格与表达', description: '管理基础人格、名字线索、置顶内容与学习约束。', scope: 'QQ 与 B站共用 · 人格与角色关联独立保存', saveScope: 'ai' },
   'resources/knowledge': { workspace: 'resources', title: '文档与知识包', description: '维护人工资料，审阅学习草稿，再明确保存或生成知识包。', scope: '正文与资料草稿独立保存 · 使用规则归共用 AI', saveScope: 'ai' },
   'resources/stickers': { workspace: 'resources', title: '图库与素材', description: '按包和分类管理图片、待审内容、使用规则与房间表情。', scope: '本机图库 · 群内收录与 B站原生表情保留各自范围', saveScope: 'ai' },

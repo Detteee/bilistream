@@ -358,6 +358,7 @@ impl Worker {
             llm_images: Arc::new(std::sync::Mutex::new(
                 super::super::llm::image_state::ImageState::default(),
             )),
+            image_generation_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             follow_ups: Vec::new(),
             participation: Arc::new(std::sync::Mutex::new(ParticipationBook::default())),
             name_attempts: HashMap::new(),

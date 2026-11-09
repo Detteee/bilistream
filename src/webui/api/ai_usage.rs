@@ -376,6 +376,8 @@ fn display_group(purpose: Purpose, scene: Scene) -> &'static str {
         Purpose::Memory => "memory",
         Purpose::Learning => "learning",
         Purpose::Vision => "vision",
+        Purpose::ImagePlan => "image_plan",
+        Purpose::ImageGeneration => "image_generation",
         Purpose::Caption => "caption",
         Purpose::Probe => "probe",
         Purpose::Other => "other",

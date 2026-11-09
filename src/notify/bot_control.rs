@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 
+mod images;
+pub(crate) use images::{image_checkpoint, reserve_image, ImageAdmission, ImageControl};
+
 pub(crate) const RECORD: &str = "notify-bot-control";
 pub(crate) const HOUR: u64 = 3600;
 pub(crate) const DAY: u64 = 86_400;
@@ -176,6 +179,8 @@ pub struct Snapshot {
     pub(crate) groups: BTreeMap<u32, Group>,
     pub(crate) outbound: Outbound,
     pub(crate) unknown: Unknown,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) images: Option<ImageControl>,
 }
 
 impl std::fmt::Debug for Snapshot {
@@ -233,10 +238,14 @@ impl Snapshot {
                 ..Default::default()
             },
             unknown: Unknown::default(),
+            images: None,
         }
     }
 
     pub(crate) fn validate_at(&self, now: u64) -> io::Result<()> {
+        if let Some(images) = &self.images {
+            images.validate(self.at)?;
+        }
         if self.version != 2
             || !node(&self.source)
             || self.at > now.saturating_add(CLOCK_SKEW)
@@ -309,6 +318,9 @@ impl Snapshot {
     }
 
     fn prune(&mut self, now: u64) {
+        if let Some(images) = &mut self.images {
+            images.prune(now);
+        }
         retain_hour(&mut self.direct, now);
         self.direct_asked
             .retain(|row| now.saturating_sub(row.at) < HOUR);
@@ -543,7 +555,19 @@ pub(crate) fn reassociate_tx(
     if !snapshot.same_bot(&Identity::of(previous)) {
         return Ok(());
     }
+    if previous.schema < bot_profile::ROUTE_GROUP_SCHEMA
+        && next.schema >= bot_profile::ROUTE_GROUP_SCHEMA
+        && snapshot.images.is_none()
+    {
+        snapshot.images = Some(ImageControl::default());
+    }
     if let Some(unchanged) = unchanged_groups {
+        if let Some(images) = &mut snapshot.images {
+            if images.groups.keys().any(|id| !unchanged.contains(id)) {
+                images.unknown_until = images.unknown_until.max(snapshot.at.saturating_add(HOUR));
+            }
+            images.groups.retain(|id, _| unchanged.contains(id));
+        }
         let changed = snapshot.groups.keys().any(|id| !unchanged.contains(id));
         let active_changed = snapshot
             .outbound
@@ -632,6 +656,12 @@ fn accept_tx_at(tx: &mut Transaction<'_>, incoming: &Snapshot, now: u64) -> io::
         .groups
         .keys()
         .chain(incoming.outbound.active.keys())
+        .chain(
+            incoming
+                .images
+                .iter()
+                .flat_map(|images| images.groups.keys()),
+        )
         .any(|id| !roster.groups.iter().any(|group| group.local_id == *id))
     {
         return Err(invalid());
@@ -647,6 +677,12 @@ fn accept_tx_at(tx: &mut Transaction<'_>, incoming: &Snapshot, now: u64) -> io::
         return Ok(false);
     }
     let mut next = incoming.clone();
+    if let Some(held) = previous
+        .as_ref()
+        .filter(|held| held.same_bot(&incoming.identity))
+    {
+        images::merge(&mut next.images, held.images.as_ref(), next.at);
+    }
     if let Some(held) = previous
         .as_ref()
         .filter(|held| held.same_bot(&incoming.identity) && held.source != incoming.source)
@@ -707,7 +743,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> TestStore {
+    pub(super) fn fixture() -> TestStore {
         let fixture = TestStore::new("bot-controls");
         let mut meta = bot_profile::Meta::default();
         meta.stamp = bot_profile::Stamp {
@@ -735,12 +771,12 @@ mod tests {
         fixture
     }
 
-    fn put(store: &Store, snapshot: &Snapshot, now: u64) -> io::Result<bool> {
+    pub(super) fn put(store: &Store, snapshot: &Snapshot, now: u64) -> io::Result<bool> {
         let snapshot = snapshot.clone();
         store.transaction(move |tx| accept_tx_at(tx, &snapshot, now))
     }
 
-    fn copy(source: &str, at: u64, sequence: u64) -> Snapshot {
+    pub(super) fn copy(source: &str, at: u64, sequence: u64) -> Snapshot {
         let mut copy = Snapshot::new(source, at, sequence, identity());
         copy.groups.insert(1, Group::default());
         copy

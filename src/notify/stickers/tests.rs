@@ -91,6 +91,8 @@ fn gallery_quota_rejects_before_reading_any_lazy_body() {
             pack_id: LOCAL_PACK.into(),
             category: LEGACY_CATEGORY.into(),
             understanding: None,
+            generated: None,
+            reference_only: false,
         });
     }
     let reads = std::cell::Cell::new(0);

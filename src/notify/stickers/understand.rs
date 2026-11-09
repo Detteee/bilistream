@@ -357,6 +357,8 @@ pub fn approve(store: &Store, id: &str, approval: Approval) -> Result<Item, Erro
                 usage,
                 perspective: approval.perspective,
             }),
+            generated: None,
+            reference_only: false,
         };
         lib.pending.remove(index);
         lib.items.push(item.clone());

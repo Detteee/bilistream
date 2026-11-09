@@ -76,6 +76,11 @@ const notify = createNotifyLoader({
 
 document.addEventListener('bilistream:open-model-editor', event => {
   const target = event.detail;
+  if (target?.role === 'planner' || target?.role === 'image_generation') {
+    activateView('notify');
+    notify.openModelEditor({ role: target.role, returnTo: 'analytics' });
+    return;
+  }
   if (!target || typeof target.providerId !== 'string' || typeof target.modelId !== 'string') return;
   activateView('notify');
   notify.openModelEditor({ providerId: target.providerId, modelId: target.modelId, returnTo: 'analytics' });

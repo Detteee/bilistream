@@ -2954,6 +2954,8 @@ html:not(.app-ready) #main-page {
 .notify-character-preview { display: block; width: auto; max-width: 100%; max-height: 16rem; object-fit: contain; margin-block: var(--sp-2); }
 .notify-character-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: var(--sp-2); margin-block: var(--sp-3); }
 .notify-character-toolbar > label { flex: 1 1 9rem; }
+.notify-character-upload { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.notify-character-upload p { margin: 0; overflow-wrap: anywhere; }
 #notify-character-panel :is(button,select,input:not([type="checkbox"])) { min-height: 44px; }
 #notify-character-panel button { white-space: normal; overflow-wrap: anywhere; }
 .notify-character-browse { display: inline-flex; align-items: center; gap: var(--sp-2); min-height: 44px; }
@@ -5108,6 +5110,44 @@ html.light-theme .analytics {
 }
 .notify-settings .notify-llm-role-choose::after { content: '⌄'; float: right; margin-left: var(--sp-2); color: var(--text-mute); }
 .notify-settings .notify-llm-role-choose:disabled { cursor: default; opacity: .6; }
+.notify-settings .notify-llm-route-group { align-content: start; }
+.notify-settings .notify-llm-route-list {
+  display: grid;
+  gap: var(--sp-2);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  min-width: 0;
+}
+.notify-settings .notify-llm-route-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  min-width: 0;
+}
+.notify-settings .notify-llm-route-number {
+  display: grid;
+  place-content: center;
+  align-self: start;
+  min-width: 1.5rem;
+  min-height: 48px;
+  color: var(--text-mute);
+  font-variant-numeric: tabular-nums;
+}
+.notify-settings .notify-llm-route-main { display: grid; gap: var(--sp-1); min-width: 0; }
+.notify-settings .notify-llm-route-main small { margin: 0; }
+.notify-settings .notify-llm-route-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: end;
+  gap: var(--sp-2);
+  grid-column: 2;
+}
+.notify-settings .notify-llm-route-actions button { min-width: 44px; min-height: 44px; }
+.notify-settings .notify-llm-route-group > button { justify-self: start; min-height: 44px; }
 #notify-llm-provider-browser .notify-llm-provider-browser-content {
   width: min(700px, calc(100vw - 32px));
   max-height: min(760px, calc(100dvh - 32px));

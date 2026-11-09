@@ -200,6 +200,7 @@ fn settings_view(store: &crate::storage::Store) -> std::io::Result<Value> {
     let (memory, members, memory_stamp) = llm_api::long_memory_view(store, &group_names);
     view["llm"] = json!({
         "providers": llm_api::providers_view(&llm_config, &settings.llm_providers),
+        "route_groups": notify::bot_profile::route_groups_upgrade_status(store)?,
         "memory": memory,
         "memory_stamp": memory_stamp,
         "memory_cleanup_pending": notify::llm::memory::cleanup::pending(store).map_or(true, |pending| !pending.is_empty()),
@@ -247,10 +248,25 @@ pub(crate) fn shared_settings_view(store: &crate::storage::Store) -> std::io::Re
         "llm":{},
     });
     for key in [
-        "providers", "memory", "memory_stamp", "memory_cleanup_pending", "memory_knobs",
-        "members", "personas", "search", "tools", "memes", "knowledge", "knowledge_sources",
-        "packs", "decide", "knowledge_prefer_packs", "caption_prefer_packs",
-        "knowledge_prefer_docs", "caption_prefer_docs",
+        "providers",
+        "memory",
+        "memory_stamp",
+        "memory_cleanup_pending",
+        "memory_knobs",
+        "members",
+        "personas",
+        "search",
+        "tools",
+        "memes",
+        "knowledge",
+        "knowledge_sources",
+        "packs",
+        "decide",
+        "knowledge_prefer_packs",
+        "caption_prefer_packs",
+        "knowledge_prefer_docs",
+        "caption_prefer_docs",
+        "route_groups",
     ] {
         if let Some(value) = full["llm"].get(key) {
             view["llm"][key] = value.clone();
@@ -603,6 +619,25 @@ pub(crate) fn updated_config(
     if let Some(llm) = patch.get_mut("llm").and_then(Value::as_object_mut) {
         llm.remove("providers");
         llm.remove("catalogs");
+        for (key, field) in [
+            ("reply_routes", "llm.reply_routes"),
+            ("planner_routes", "llm.planner_routes"),
+        ] {
+            if let Some(value) = llm.get(key) {
+                if key == "reply_routes" && value.is_null() && current.llm.reply_routes.is_none() {
+                    continue;
+                }
+                let routes: Vec<notify::config::ModelRoute> = serde_json::from_value(value.clone())
+                    .map_err(|_| {
+                        UpdateError::InvalidField(
+                            field,
+                            "模型路由组需要完整的提供商和型号列表".into(),
+                        )
+                    })?;
+                notify::config::validate_model_routes(&routes)
+                    .map_err(|message| UpdateError::InvalidField(field, message))?;
+            }
+        }
         if llm.get("talk").is_some_and(|value| {
             serde_json::from_value::<notify::config::Talk>(value.clone()).is_err()
         }) {
@@ -645,6 +680,11 @@ pub(crate) fn updated_config(
     parsed.llm.model_provider = parsed.llm.model_provider.trim().to_string();
     parsed.llm.vision_model = parsed.llm.vision_model.trim().to_string();
     parsed.llm.vision_provider = parsed.llm.vision_provider.trim().to_string();
+    parsed
+        .llm
+        .image_generation
+        .validate()
+        .map_err(|message| UpdateError::InvalidField("llm.image_generation", message))?;
     if !(1..=30).contains(&parsed.llm.image_extra_hourly) {
         return Err(UpdateError::InvalidField(
             "llm.image_extra_hourly",
@@ -3041,6 +3081,150 @@ mod tests {
         assert_eq!(
             serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap(),
             before
+        );
+    }
+
+    #[tokio::test]
+    async fn model_route_groups_round_trip_order_empty_and_unavailable_pairs_with_cas() {
+        let (_root, store) = temp_store();
+        let initial = settings_view(&store).unwrap();
+        assert!(initial["config"]["llm"].get("reply_routes").is_none());
+        assert_eq!(initial["config"]["llm"]["planner_routes"], json!([]));
+        assert_eq!(initial["llm"]["route_groups"]["active"], false);
+        let reply = json!([
+            {"provider_id":"missing","model_id":"second"},
+            {"provider_id":"missing","model_id":"first"}
+        ]);
+        let planner = json!([{"provider_id":"planner","model_id":"reasoner"}]);
+        let saved = update(
+            &store,
+            UpdateNotify {
+                expected_revision: initial["revision"].as_u64(),
+                config: Some(json!({"llm":{"reply_routes":reply,"planner_routes":planner}})),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let read = shared_settings_view(&store).unwrap();
+        assert_eq!(read["config"]["llm"]["reply_routes"], reply);
+        assert_eq!(read["config"]["llm"]["planner_routes"], planner);
+        assert_eq!(read["llm"]["route_groups"]["active"], true);
+        assert_eq!(read["llm"]["route_groups"]["supported_profile"], 6);
+        let unrelated = update(
+            &store,
+            UpdateNotify {
+                expected_revision: saved["revision"].as_u64(),
+                config: Some(json!({"llm":{"direct":false}})),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unrelated["config"]["llm"]["reply_routes"], reply);
+        assert_eq!(unrelated["config"]["llm"]["planner_routes"], planner);
+        let before = serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap();
+        for (field, bad) in [
+            ("reply_routes", Value::Null),
+            ("planner_routes", Value::Null),
+            (
+                "reply_routes",
+                json!([{"provider_id":"missing","model_id":""}]),
+            ),
+            (
+                "planner_routes",
+                json!([{"provider_id":"relay","model_id":"same"},{"provider_id":"relay","model_id":"same"}]),
+            ),
+            (
+                "reply_routes",
+                json!([{"provider_id":"relay","model_id":"same","extra":true}]),
+            ),
+        ] {
+            let error = update(
+                &store,
+                UpdateNotify {
+                    expected_revision: unrelated["revision"].as_u64(),
+                    config: Some(json!({"llm":{field:bad}})),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            let (status, error) = body(error.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(error["data"]["field"], format!("llm.{field}"));
+        }
+        let stale = update(
+            &store,
+            UpdateNotify {
+                expected_revision: saved["revision"].as_u64(),
+                config: Some(json!({"llm":{"reply_routes":[]}})),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::to_value(store.read(store::CONFIG_RECORD).unwrap()).unwrap(),
+            before
+        );
+        let empty = update(
+            &store,
+            UpdateNotify {
+                expected_revision: unrelated["revision"].as_u64(),
+                config: Some(json!({"llm":{"reply_routes":[],"planner_routes":[]}})),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(empty["config"]["llm"]["reply_routes"], json!([]));
+        assert_eq!(empty["config"]["llm"]["planner_routes"], json!([]));
+        assert_eq!(empty["llm"]["route_groups"]["active_profile"], 6);
+    }
+
+    #[tokio::test]
+    async fn image_generation_round_trip_requires_explicit_pair_and_bounded_rate() {
+        let (_root, store) = temp_store();
+        let initial = settings_view(&store).unwrap();
+        assert_eq!(
+            initial["config"]["llm"]["image_generation"]["enabled"],
+            false
+        );
+        let image = json!({"enabled":true,"provider_id":"relay","model_id":"example-image-model","per_group_hourly":4});
+        let saved = update(
+            &store,
+            UpdateNotify {
+                expected_revision: initial["revision"].as_u64(),
+                config: Some(json!({"llm":{"image_generation":image}})),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved["config"]["llm"]["image_generation"], image);
+        assert_eq!(saved["llm"]["route_groups"]["active_profile"], 6);
+        assert_eq!(
+            shared_settings_view(&store).unwrap()["config"]["llm"]["image_generation"],
+            image
+        );
+        for patch in [
+            json!({"per_group_hourly":0}),
+            json!({"per_group_hourly":31}),
+            json!({"model_id":""}),
+            json!({"provider_id":" relay"}),
+        ] {
+            let error = update(
+                &store,
+                UpdateNotify {
+                    expected_revision: saved["revision"].as_u64(),
+                    config: Some(json!({"llm":{"image_generation":patch}})),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            let (status, error) = body(error.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(error["data"]["field"], "llm.image_generation");
+        }
+        assert_eq!(
+            settings_view(&store).unwrap()["config"]["llm"]["image_generation"],
+            image
         );
     }
 

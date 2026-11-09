@@ -193,6 +193,12 @@ impl Worker {
             control::Identity::of(&meta),
         );
         snapshot.unknown = self.control_unknown.clone();
+        snapshot.images = control::image_checkpoint(
+            &self.node_id,
+            self.control_snapshot.as_deref(),
+            meta.schema,
+            now,
+        );
         snapshot.direct = self.llm_direct.control(now);
         snapshot.outbound = self
             .gate

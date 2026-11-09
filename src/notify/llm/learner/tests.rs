@@ -15,6 +15,7 @@ mod identity;
 mod replay;
 mod scene_quality;
 mod json_response;
+pub(super) mod input_coverage;
 
 #[derive(Clone)]
 struct RelayState {

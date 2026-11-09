@@ -75,6 +75,34 @@ test('library detail opens the complete image without selecting it or inventing 
   });
 });
 
+test('群内已收录生成图显示实际群范围与来源，不展示再次批准或编造识图事实',async()=>{
+  await harness(async({els,current,render,calls})=>{
+    const item=current.stickerGallery.items.find(item=>item.id===els.grid.children[0].dataset.itemId);
+    delete item.understanding;
+    item.generated={local_id:1,operation_id:'generation-operation',source:'生成模型：fixture-image'};
+    const group=current.stickerGallery.groups.find(group=>group.local_id===1);
+    render();
+    const tile=els.grid.children.find(tile=>tile.dataset.itemId===item.id);
+    assert.match(tile.textContent,/生成图片/);
+    assert.ok(tile.textContent.includes(`仅供 ${group?.label || '群 1'} 使用`));
+    tile.children.find(node=>node.className.includes('notify-sticker-image-button')).click();
+    assert.match(tile.textContent,/图片来源生成模型：fixture-image/);
+    assert.doesNotMatch(tile.textContent,/批准|编辑理解|画面/);
+    assert.equal(calls.length,0);
+  });
+});
+
+test('参考专用素材详情说明用途，不显示普通聊天表情范围',async()=>{
+  await harness(async({els,current,render})=>{
+    const item=current.stickerGallery.items.find(item=>item.id===els.grid.children[0].dataset.itemId);
+    delete item.understanding;item.reference_only=true;render();
+    const tile=els.grid.children.find(tile=>tile.dataset.itemId===item.id);
+    tile.children.find(node=>node.className.includes('notify-sticker-image-button')).click();
+    assert.match(tile.textContent,/仅作角色参考，不作为聊天表情发送/);
+    assert.doesNotMatch(tile.textContent,/按使用规则选用|编辑理解/);
+  });
+});
+
 test('bulk movement confirms exact selected scope and displays only the API changed count',async()=>{
   await harness(async({els,state,current,calls,confirmations,render})=>{
     const ui=state.stickersUI;

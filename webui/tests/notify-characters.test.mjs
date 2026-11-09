@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { controllerDocument, deferred } from './helpers/controller-dom.mjs';
 import { createLearningFixture } from '../mock/learning-fixtures.mjs';
 import { createCharacterFixture } from '../mock/character-fixtures.mjs';
@@ -7,6 +8,7 @@ import { createCharacterFixture } from '../mock/character-fixtures.mjs';
 globalThis.document ??= {addEventListener(){}};
 const {createCharacterEditor,characterSaveMatches} = await import('../src/js/notify-llm-characters.js');
 const {validateCharacterProfile,characterUrl} = await import('../src/js/notify-character-profile.js');
+const { CHARACTER_REFERENCE_MAX_BYTES, characterReferenceFileProblem } = await import('../src/js/notify-character-upload.js');
 const binding = {writer:'ny',namespace:'a'.repeat(64)};
 const metadata = {version:1,writable:true,writer:'ny',binding};
 const changedMetadata = {version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
@@ -32,6 +34,7 @@ function characterDocument() {
     return node;
   };
   for (const id of ['panel','type','persona','asset','character','depicted','variant','source','reference','enabled','save','refresh','message','access','persona-fields','asset-fields','preview',
+    'upload-file','upload-submit','upload-recover','upload-message','upload-end-wait',
     'saved','draft-state','add-person','browse','browse-count','browser','browser-title','browser-close','query','status','list','directory-summary','empty','prev','next','new','initialize','directory-refresh',
     'detail','detail-body','detail-actions','profile-editor','profile-form','profile-baseline','profile-save','profile-discard','choose','back','confirmation','browser-message','recover','profile-end-wait','publication']) doc.node(`notify-character-${id}`);
   return doc;
@@ -73,6 +76,132 @@ async function selectRole(env,id,asset=false) {
   await env.element(asset?'add-person':'character').dispatch('click'); await settle();
   await env.browser.openDetail(id); await env.element('choose').dispatch('click');
 }
+
+const referenceFile = () => new File([new Uint8Array([137,80,78,71,13,10,26,10])], '三视图.png', { type: 'image/png' });
+async function prepareUpload(env, file = referenceFile()) {
+  env.element('type').value = 'asset'; await env.element('type').dispatch('change');
+  env.element('upload-file').files = [file]; await env.element('upload-file').dispatch('change');
+  return file;
+}
+
+test('参考图校验小于共享封装上限，非法文件不发送上传',async()=>{
+  assert.ok(characterReferenceFileProblem({ size: CHARACTER_REFERENCE_MAX_BYTES + 1, type: 'image/png' }));
+  assert.equal(characterReferenceFileProblem({ size: CHARACTER_REFERENCE_MAX_BYTES, type: 'image/png' }), '');
+  await withEditor(async env=>{
+    await prepareUpload(env, new File(['text'], 'not-image.txt', { type: 'text/plain' }));
+    await env.element('upload-submit').dispatch('click');
+    assert.equal(env.writes().length,0);
+    assert.match(env.element('upload-message').textContent,/PNG/);
+  });
+});
+
+test('上传发送实际字节与SHA到原writer，选择新参考图仍需显式保存人物关联',async()=>{
+  await withEditor(async env=>{
+    const file=await prepareUpload(env);
+    await env.element('upload-submit').dispatch('click');
+    const uploaded=env.writes()[0];
+    assert.equal(uploaded.action,'character_reference_upload');
+    assert.deepEqual(uploaded.binding,binding);
+    const bytes=Buffer.from(uploaded.payload.base64,'base64');
+    assert.deepEqual(bytes,Buffer.from(await file.arrayBuffer()));
+    const sha=createHash('sha256').update(bytes).digest('hex');
+    assert.equal(uploaded.payload.sha256,sha);assert.equal(uploaded.payload.operation_id,`r${sha}`);
+    assert.equal(env.element('asset').value,`${sha.slice(0,32)}.png`);
+    assert.equal(env.element('reference').checked,true);
+    assert.match(env.element('asset').textContent,/三视图 · 仅作参考/);
+    assert.match(env.element('upload-message').textContent,/尚未保存人物关联/);
+    assert.equal(env.writes().length,1);
+    await selectRole(env,'gemini.cat',true);
+    env.element('variant').value='管理员选择的三视图';await env.element('variant').dispatch('input');
+    env.element('source').value='我上传的设计参考';await env.element('source').dispatch('input');
+    await env.editor.save();
+    const association=env.writes()[1];assert.equal(association.action,'character_save');
+    assert.equal(association.payload.reference,true);assert.equal(association.payload.file,`${sha.slice(0,32)}.png`);
+    assert.equal(association.payload.depicted[0].character_id,'gemini.cat');
+    assert.equal(association.payload.source,'我上传的设计参考');
+    assert.equal(association.payload.variant,'管理员选择的三视图');
+    assert.equal(Object.hasOwn(association.payload,'url'),false);
+  });
+});
+
+test('未知上传只核对原operation，404和失效回执不允许重复上传',async()=>{
+  await withEditor(async env=>{
+    await prepareUpload(env);
+    env.onWrite((action,payload,expected,next)=>{next();throw new TypeError('response lost');});
+    await env.element('upload-submit').dispatch('click');
+    assert.equal(env.element('upload-recover').hidden,false);assert.equal(env.element('upload-submit').disabled,true);
+    await env.element('upload-submit').dispatch('click');assert.equal(env.writes().length,1);
+    const operation=env.writes()[0].payload.operation_id;
+    env.onRead((action,payload,expected,next)=>{
+      if(action==='character_reference_upload_status')throw Object.assign(new Error('missing'),{status:404,body:{data:{code:'reference_upload_missing'}}});
+      return next();
+    });
+    await env.element('upload-recover').dispatch('click');assert.equal(env.element('upload-submit').disabled,true);
+    assert.match(env.element('upload-message').textContent,/仍无法确认/);
+    env.onRead(null);await env.element('upload-recover').dispatch('click');
+    assert.equal(env.element('upload-recover').hidden,true);assert.match(env.element('upload-message').textContent,/尚未保存人物关联/);
+    assert.equal(env.writes().length,1);
+    const reads=env.calls.filter(call=>call.action==='character_reference_upload_status');
+    assert.ok(reads.every(call=>call.payload.operation_id===operation&&call.binding.namespace===binding.namespace));
+  });
+});
+
+test('上传期间的关联修改与writer变化不会被晚到结果替换',async()=>{
+  for (const moved of [false,true]) await withEditor(async env=>{
+    await prepareUpload(env);const oldFile=env.element('asset').value;
+    const held=deferred();const sent=deferred();
+    env.onWrite((action,payload,expected,next)=>{const result=next();sent.resolve();return held.promise.then(()=>result);});
+    const upload=env.element('upload-submit').dispatch('click');await sent.promise;
+    if(moved){env.view.sharedEdit=changedMetadata;env.editor.availabilityChanged();}
+    else{env.element('source').value='上传期间新写的来源';await env.element('source').dispatch('input');}
+    held.resolve();await upload;
+    assert.equal(env.element('asset').value,oldFile);
+    if(!moved)assert.equal(env.element('source').value,'上传期间新写的来源');
+    assert.equal(env.writes().length,1);assert.match(env.element('upload-message').textContent,/草稿已保留/);
+  });
+});
+
+test('已有角色关联草稿跨参考图上传保留，readonly拒绝新上传',async()=>{
+  await withEditor(async env=>{
+    await prepareUpload(env);await selectRole(env,'deepseek.whale',true);
+    const selected=env.element('asset').value;
+    await env.element('upload-submit').dispatch('click');
+    assert.equal(env.element('asset').value,selected);assert.equal(env.element('depicted').children.length,1);
+    assert.match(env.element('upload-message').textContent,/草稿已保留/);
+    env.readonly();await env.element('upload-submit').dispatch('click');
+    assert.equal(env.writes().length,1);assert.equal(env.element('upload-file').disabled,true);
+  });
+});
+
+test('原writer失联后显式结束上传核对需当前权威读取，保留草稿且不会重传',async()=>{
+  await withEditor(async env=>{
+    await prepareUpload(env);env.element('source').value='保留原关联来源';await env.element('source').dispatch('input');
+    env.onWrite(()=>{throw new TypeError('lost response');});
+    await env.element('upload-submit').dispatch('click');
+    assert.equal(env.element('upload-end-wait').hidden,true);
+    await env.element('upload-end-wait').dispatch('click');assert.equal(env.element('upload-recover').hidden,false);
+    env.view.sharedEdit=changedMetadata;env.editor.availabilityChanged();
+    env.onRead((action,payload,expected,next)=>{
+      if(action==='character_reference_upload_status')throw Object.assign(new Error('old writer missing'),{status:409,body:{data:{code:'shared_binding_changed'}}});
+      return next();
+    });
+    await env.element('upload-recover').dispatch('click');
+    assert.equal(env.element('upload-end-wait').hidden,false);assert.equal(env.element('upload-end-wait').disabled,false);
+    assert.deepEqual(env.calls.findLast(call=>call.action==='character_reference_upload_status').binding,binding);
+    assert.equal(env.calls.findLast(call=>call.action==='characters').binding,null);
+    assert.match(env.element('upload-message').textContent,/当前保存节点 jp.*原节点 ny/);
+    env.view.sharedEdit=metadata;env.editor.availabilityChanged();
+    await env.element('upload-end-wait').dispatch('click');assert.equal(env.element('upload-recover').hidden,false);
+    env.view.sharedEdit=changedMetadata;env.editor.availabilityChanged();
+    globalThis.window.confirm=()=>false;await env.element('upload-end-wait').dispatch('click');
+    assert.equal(env.element('upload-recover').hidden,false);
+    globalThis.window.confirm=()=>true;await env.element('upload-end-wait').dispatch('click');
+    assert.equal(env.element('upload-recover').hidden,true);assert.equal(env.element('upload-end-wait').hidden,true);
+    assert.equal(env.element('source').value,'保留原关联来源');
+    assert.match(env.element('upload-message').textContent,/原结果仍未知，未重新提交/);
+    assert.equal(env.writes().length,1);
+  });
+});
 
 test('unbound persona remains unbound; directory reads cannot rebase an association draft or save it',async()=>{
   await withEditor(async env=>{

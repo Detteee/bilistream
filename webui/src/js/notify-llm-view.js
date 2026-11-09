@@ -4,9 +4,11 @@ import { putJson } from './api.js';
 import { botProfileWriteError } from './notify-state.js';
 import { normalizeStickerGallery } from './notify-llm-sticker-view.js';
 import { sharedEdit } from './notify-shared.js';
+import { normalizeImageGeneration, imageGenerationPatch, imageGenerationMatches, imageGenerationIssues } from './notify-image-generation.js';
 
 export const LLM_MAX_PROVIDERS = 8;
 export const LLM_MAX_MODELS = 8;
+export const LLM_MAX_MODEL_ROUTES = 8;
 export const LLM_MAX_EFFORTS = 8;
 export const LLM_MAX_PINS = 8;
 export const LLM_MAX_ALIASES = 8;
@@ -351,6 +353,17 @@ export const IDS = {
   providerBrowserNote: 'notify-llm-provider-browser-note',
   providerBrowserClose: 'notify-llm-provider-browser-close',
   modelChoose: 'notify-llm-model-choose',
+  plannerChoose: 'notify-llm-planner-choose',
+  replyRoutes: 'notify-llm-reply-routes',
+  plannerRoutes: 'notify-llm-planner-routes',
+  replyRoutesSummary: 'notify-llm-reply-routes-summary',
+  plannerRoutesSummary: 'notify-llm-planner-routes-summary',
+  routeGroupsStatus: 'notify-llm-route-groups-status',
+  imageEnabled: 'notify-llm-image-enabled',
+  imageProvider: 'notify-llm-image-provider',
+  imageModel: 'notify-llm-image-model',
+  imageHourly: 'notify-llm-image-hourly',
+  imageStatus: 'notify-llm-image-status',
   visionChoose: 'notify-llm-vision-choose',
   modelReturn: 'notify-llm-model-return',
   providerResult: 'notify-llm-provider-result',
@@ -799,10 +812,39 @@ export function modelPair(value) {
 }
 
 export function modelRoleValues(view = {}) {
+  const replyRoutes = normalizeModelRoutes(view?.replyRoutes, true);
   return {
-    reply: modelPairValue(view?.modelProvider, view?.model),
+    reply: replyRoutes === null ? modelPairValue(view?.modelProvider, view?.model)
+      : modelPairValue(replyRoutes[0]?.provider_id, replyRoutes[0]?.model_id),
     vision: modelPairValue(view?.visionProvider, view?.visionModel),
+    replyRoutes,
+    plannerRoutes: normalizeModelRoutes(view?.plannerRoutes),
   };
+}
+
+export function normalizeModelRoutes(value, legacy = false) {
+  if (value == null && legacy) return null;
+  return (Array.isArray(value) ? value : []).map(route => ({
+    provider_id: String(route?.provider_id ?? ''),
+    model_id: String(route?.model_id ?? ''),
+  }));
+}
+
+export function modelRoutesProblem(value) {
+  if (!Array.isArray(value) || value.length > LLM_MAX_MODEL_ROUTES) return `每组最多 ${LLM_MAX_MODEL_ROUTES} 条线路。`;
+  const seen = new Set();
+  for (const route of value) {
+    const provider = route?.provider_id, model = route?.model_id;
+    if (typeof provider !== 'string' || typeof model !== 'string' || !provider || !model
+      || provider !== provider.trim() || model !== model.trim() || Array.from(provider).length > 16
+      || Array.from(model).length > 120 || /[\u0000-\u001f\u007f-\u009f]/u.test(provider + model)) {
+      return '每条线路需要完整的提供商和型号，且不能包含控制字符。';
+    }
+    const key = modelPairValue(provider, model);
+    if (seen.has(key)) return '同一路由组不能重复选择相同提供商和型号。';
+    seen.add(key);
+  }
+  return '';
 }
 
 function catalogModel(providers, pair, legacy = false) {
@@ -816,10 +858,17 @@ const sameModelPair = (row, pair) => Boolean(row && row.provider.id === pair.pro
 const modelRoleLabel = row => `${providerLabel(row.provider)} · ${row.model.name || row.model.id}${row.model.name && row.model.name !== row.model.id ? `（${row.model.id}）` : ''}`;
 
 // Same primary/fallback boundary as the backend planner; dedicated Image View never becomes implicit text fallback.
-export function modelRolePlan(providers, replyValue, visionValue) {
+export function modelRolePlan(providers, replyValue, visionValue, replyRoutes = null) {
   const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
   const replyPair = modelPair(replyValue);
   const visionPair = modelPair(visionValue);
+  const vision = catalogModel(list, visionPair);
+  const usableVision = vision?.model.vision && usableModel(vision) ? vision : null;
+  if (replyRoutes !== null) {
+    const rows = modelRouteRows(list, replyRoutes);
+    const routes = rows.filter(row => row.available).map(row => ({ provider: row.provider, model: row.model }));
+    return { chosen: rows[0]?.model ? rows[0] : null, reply: routes[0] || null, vision: usableVision, routes };
+  }
   const chosen = catalogModel(list, replyPair, true);
   const explicitSame = Boolean(replyPair.modelId && replyPair.modelId === visionPair.modelId && sameModelPair(chosen, visionPair));
   const dedicated = Boolean(visionPair.providerId && visionPair.modelId && !explicitSame);
@@ -837,8 +886,49 @@ export function modelRolePlan(providers, replyValue, visionValue) {
     if (usableModel(row)) routes.push(row);
     if (routes.length === 2) break;
   }
-  const vision = catalogModel(list, visionPair);
-  return { chosen, reply: routes[0] || null, vision: vision?.model.vision && usableModel(vision) ? vision : null };
+  return { chosen, reply: routes[0] || null, vision: usableVision, routes };
+}
+
+export function modelGroupRoutes(providers, roles, role) {
+  if (role === 'planner') return normalizeModelRoutes(roles?.plannerRoutes);
+  if (roles?.replyRoutes != null) return normalizeModelRoutes(roles.replyRoutes);
+  return modelRolePlan(providers, roles?.reply, roles?.vision).routes
+    .map(row => ({ provider_id: row.provider.id, model_id: row.model.id }));
+}
+
+export function modelRouteRows(providers, routes) {
+  const list = (Array.isArray(providers) ? providers : []).map(normalizeProvider);
+  return normalizeModelRoutes(routes).map(route => {
+    const pair = { providerId: route.provider_id, modelId: route.model_id };
+    const row = pair.providerId && pair.modelId ? catalogModel(list, pair) : null;
+    const available = usableModel(row);
+    const problem = !row ? '型号或提供商已移除' : !row.provider.set ? '未配置密钥'
+      : !available ? '提供商地址不可用' : '';
+    return {
+      ...route, value: modelPairValue(pair.providerId, pair.modelId),
+      provider: row?.provider || null, model: row?.model || null, available, problem,
+      label: row ? modelRoleLabel(row) : `${pair.providerId || '未选提供商'} · ${pair.modelId || '未选型号'}`,
+    };
+  });
+}
+
+export function editModelRoutes(routes, action, value, nextValue = '') {
+  const next = normalizeModelRoutes(routes);
+  const index = next.findIndex(route => modelPairValue(route.provider_id, route.model_id) === value);
+  if (action === 'add' || action === 'replace') {
+    const pair = modelPair(nextValue || value);
+    const route = { provider_id: pair.providerId, model_id: pair.modelId };
+    if (action === 'add') next.push(route);
+    else if (index >= 0) next[index] = route;
+    else return null;
+  } else if (index < 0) return null;
+  else if (action === 'remove') next.splice(index, 1);
+  else if (action === 'up' || action === 'down') {
+    const target = index + (action === 'up' ? -1 : 1);
+    if (target < 0 || target >= next.length) return null;
+    [next[index], next[target]] = [next[target], next[index]];
+  } else return null;
+  return modelRoutesProblem(next) ? null : next;
 }
 
 export function modelRoleOptions(providers, selected, vision = false) {
@@ -865,12 +955,12 @@ export function modelRoleOptions(providers, selected, vision = false) {
   return options;
 }
 
-export function modelRolesHelp(providers, replyValue, visionValue) {
-  const plan = modelRolePlan(providers, replyValue, visionValue);
+export function modelRolesHelp(providers, replyValue, visionValue, replyRoutes = null) {
+  const plan = modelRolePlan(providers, replyValue, visionValue, replyRoutes);
   if (!plan.reply) return '尚无可用的回话模型；请先保存提供商、型号和密钥。';
   const selected = modelPair(replyValue);
   const fallback = selected.providerId && (!plan.chosen || !usableModel(plan.chosen))
-    ? '回话选择暂不可用，会尝试备用提供商。'
+    ? replyRoutes === null ? '回话选择暂不可用，会尝试备用提供商。' : '首选线路暂不可用，会按顺序尝试组内备用线路。'
     : selected.modelId && plan.chosen?.model.id !== selected.modelId ? '原回话型号已失效，会自动尝试可用型号。' : '';
   const visualInput = '图片、动图采样和视频抽帧';
   if (plan.reply.model.vision) return `${fallback}回话模型支持看图，${visualInput}会直接交给它。`;
@@ -1283,7 +1373,7 @@ export function llmReadiness(current) {
   const view = current && typeof current === 'object' ? current : {};
   const providers = Array.isArray(view.providers) ? view.providers : [];
   const roles = modelRoleValues(view);
-  const usable = modelRolePlan(providers, roles.reply, roles.vision).reply;
+  const usable = modelRolePlan(providers, roles.reply, roles.vision, roles.replyRoutes).reply;
   const decide = view.decide && typeof view.decide === 'object' ? view.decide : {};
   const search = view.search && typeof view.search === 'object' ? view.search : {};
   const searchReady = (Array.isArray(search.providers) ? search.providers : []).some(searchProviderReady);
@@ -1554,6 +1644,10 @@ export function llmView(data) {
       modelProvider: '',
       visionProvider: '',
       visionModel: '',
+      replyRoutes: null,
+      plannerRoutes: [],
+      routeGroups: null,
+      imageGeneration: normalizeImageGeneration(),
       collectImages: false,
       imageExtraHourly: 6,
       pins: [],
@@ -1612,6 +1706,10 @@ export function llmView(data) {
     modelProvider: String(llm.model_provider ?? ''),
     visionProvider: String(llm.vision_provider ?? ''),
     visionModel: String(llm.vision_model ?? ''),
+    replyRoutes: normalizeModelRoutes(llm.reply_routes, true),
+    plannerRoutes: normalizeModelRoutes(llm.planner_routes),
+    routeGroups: root.llm?.route_groups ?? null,
+    imageGeneration: normalizeImageGeneration(llm.image_generation),
     collectImages: llm.collect_images === true,
     imageExtraHourly: llm.image_extra_hourly ?? 6,
     pins: Array.isArray(llm.pins) ? llm.pins.map(String) : [],
@@ -2644,6 +2742,9 @@ export function llmPatch(input) {
   if (source.modelProvider !== undefined) patch.model_provider = String(source.modelProvider);
   if (source.visionProvider !== undefined) patch.vision_provider = String(source.visionProvider);
   if (source.visionModel !== undefined) patch.vision_model = String(source.visionModel);
+  if (source.replyRoutes !== undefined) patch.reply_routes = normalizeModelRoutes(source.replyRoutes, true);
+  if (source.plannerRoutes !== undefined) patch.planner_routes = normalizeModelRoutes(source.plannerRoutes);
+  if (source.imageGeneration !== undefined) patch.image_generation = imageGenerationPatch(source.imageGeneration);
   if (source.collectImages !== undefined) patch.collect_images = source.collectImages === true;
   if (source.imageExtraHourly !== undefined) patch.image_extra_hourly = Number(source.imageExtraHourly);
   // wake 只在调用方显式带上时进 patch：老调用方与老测试的 payload 保持不变。
@@ -2707,6 +2808,13 @@ export function llmPatchMatches(patch, savedLlm) {
   for (const key of ['model_provider', 'vision_provider', 'vision_model']) {
     if (patch[key] !== undefined && String(savedLlm[key] ?? '') !== patch[key]) return false;
   }
+  for (const key of ['reply_routes', 'planner_routes']) {
+    if (patch[key] === undefined) continue;
+    if (!Array.isArray(patch[key]) || !Array.isArray(savedLlm[key]) || patch[key].length !== savedLlm[key].length) return false;
+    if (patch[key].some((route, index) => route.provider_id !== savedLlm[key][index]?.provider_id
+      || route.model_id !== savedLlm[key][index]?.model_id)) return false;
+  }
+  if (patch.image_generation !== undefined && !imageGenerationMatches(patch.image_generation, savedLlm.image_generation)) return false;
   if (patch.collect_images !== undefined && (savedLlm.collect_images === true) !== patch.collect_images) return false;
   if (patch.image_extra_hourly !== undefined && (savedLlm.image_extra_hourly ?? 6) !== patch.image_extra_hourly) return false;
   const pins = Array.isArray(savedLlm.pins) ? savedLlm.pins.map(String) : [];
@@ -2883,6 +2991,13 @@ export function llmPatchIssues(patch) {
   if (patch?.reply_tasks_per_hour !== undefined && patch.reply_tasks_per_hour !== null && (!Number.isInteger(patch.reply_tasks_per_hour) || patch.reply_tasks_per_hour < 1 || patch.reply_tasks_per_hour > 600)) add('reply_tasks_per_hour', '回话任务启动上限请填写每群每小时 1–600 次，或关闭限制。');
   if (patch?.post_bot_judge_secs !== undefined && (!Number.isInteger(patch.post_bot_judge_secs) || patch.post_bot_judge_secs < 60 || patch.post_bot_judge_secs > 300)) add('post_bot_judge_secs', '留意后续请填写 60–300 秒的整数。');
   if (Boolean(patch?.vision_provider) !== Boolean(patch?.vision_model)) add('vision_model', 'Image View 模型需要同时选择提供商和型号。');
+  if (patch?.image_generation !== undefined) problems.push(...imageGenerationIssues(patch.image_generation));
+  for (const key of ['reply_routes', 'planner_routes']) {
+    if (patch?.[key] !== undefined) {
+      const problem = modelRoutesProblem(patch[key]);
+      if (problem) add(key, problem);
+    }
+  }
   if (patch?.image_extra_hourly !== undefined && (!Number.isInteger(patch.image_extra_hourly) || patch.image_extra_hourly < 1 || patch.image_extra_hourly > 30)) add('image_extra_hourly', '额外 Image View 调用上限需为每小时 1–30 次。');
   const pinIssue = pinsProblem(patch?.pins);
   if (pinIssue) add('pins', pinIssue);
@@ -2899,6 +3014,10 @@ export function llmIssueTarget(field) {
   const targets = {
     talk: IDS.talkValue, reply_tasks_per_hour: IDS.replyLimit, post_bot_judge_secs: IDS.postBotSeconds,
     vision_model: IDS.visionChoose, vision_provider: IDS.visionChoose, image_extra_hourly: 'notify-sticker-collect-budget',
+    reply_routes: IDS.modelChoose, planner_routes: IDS.plannerChoose,
+    image_generation: IDS.imageProvider, 'image_generation.enabled': IDS.imageEnabled,
+    'image_generation.provider_id': IDS.imageProvider, 'image_generation.model_id': IDS.imageModel,
+    'image_generation.per_group_hourly': IDS.imageHourly,
     pins: IDS.pins, aliases: IDS.aliases, wake: IDS.wakeKeywords, 'wake.keywords': IDS.wakeKeywords,
     'learning.public_topics': 'notify-llm-learning-topics', 'learning.batches_per_scope_hour': 'notify-llm-learning-batches',
     'learning.model_attempts_per_hour': 'notify-llm-learning-models', 'learning.searches_per_hour': 'notify-llm-learning-searches',

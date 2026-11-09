@@ -325,6 +325,76 @@ impl Default for LlmLearning {
     }
 }
 
+pub const MAX_MODEL_ROUTES: usize = 8;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRoute {
+    pub provider_id: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageGeneration {
+    pub enabled: bool,
+    pub provider_id: String,
+    pub model_id: String,
+    pub per_group_hourly: u32,
+}
+
+impl Default for ImageGeneration {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_id: String::new(),
+            model_id: String::new(),
+            per_group_hourly: 3,
+        }
+    }
+}
+
+pub(crate) fn validate_model_routes(routes: &[ModelRoute]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    if routes.len() > MAX_MODEL_ROUTES {
+        return Err(format!("每组最多 {MAX_MODEL_ROUTES} 条模型线路"));
+    }
+    for route in routes {
+        if !valid_model_id(&route.provider_id, 16) || !valid_model_id(&route.model_id, 120) {
+            return Err("模型线路需要完整的提供商和型号；提供商最多 16 字，型号最多 120 字，不能含首尾空格或控制字符".into());
+        }
+        if !seen.insert((&route.provider_id, &route.model_id)) {
+            return Err("同一组不能重复选择相同的提供商和型号".into());
+        }
+    }
+    Ok(())
+}
+
+fn valid_model_id(id: &str, limit: usize) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.chars().count() <= limit
+        && !id.chars().any(char::is_control)
+}
+
+impl ImageGeneration {
+    pub(crate) fn configured(&self) -> bool {
+        self.enabled || !self.provider_id.is_empty() || !self.model_id.is_empty()
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !(1..=30).contains(&self.per_group_hourly) {
+            return Err("群内生图额度应为每群每小时 1–30 次".into());
+        }
+        if self.configured()
+            && (!valid_model_id(&self.provider_id, 16) || !valid_model_id(&self.model_id, 120))
+        {
+            return Err("生图需要完整的提供商和型号；提供商最多 16 字，型号最多 120 字，不能含首尾空格或控制字符".into());
+        }
+        Ok(())
+    }
+}
+
 /// 群助手 (design §llm). Every switch is here so one record decides what the
 /// helper may do; `enabled` is the master switch and defaults off.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -386,6 +456,12 @@ pub struct LlmConfig {
     /// still resolve to the first matching model in the catalog.
     pub model: String,
     pub model_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_routes: Option<Vec<ModelRoute>>,
+    #[serde(default)]
+    pub planner_routes: Vec<ModelRoute>,
+    #[serde(default)]
+    pub image_generation: ImageGeneration,
     /// Optional Image View selection. Both ids must be present; no implicit
     /// cross-provider choice is made when this pair becomes unavailable.
     pub vision_provider: String,
@@ -466,6 +542,9 @@ impl Default for LlmConfig {
             comment_grace_secs: 30,
             model: String::new(),
             model_provider: String::new(),
+            reply_routes: None,
+            planner_routes: Vec::new(),
+            image_generation: ImageGeneration::default(),
             vision_provider: String::new(),
             vision_model: String::new(),
             pins: Vec::new(),
@@ -483,6 +562,12 @@ impl Default for LlmConfig {
 }
 
 impl LlmConfig {
+    pub(crate) fn requires_route_groups(&self) -> bool {
+        self.reply_routes.is_some()
+            || !self.planner_routes.is_empty()
+            || self.image_generation.configured()
+    }
+
     pub fn group_mode(&self, local_id: u32) -> AssistantMode {
         if !self.enabled {
             AssistantMode::Off
@@ -1141,6 +1226,11 @@ fn default_aliases() -> Vec<String> {
 }
 
 fn validate_llm(llm: &LlmConfig) -> Result<(), String> {
+    if let Some(routes) = &llm.reply_routes {
+        validate_model_routes(routes)?;
+    }
+    validate_model_routes(&llm.planner_routes)?;
+    llm.image_generation.validate()?;
     let mut administrators = std::collections::HashSet::new();
     if llm.administrators.len() > 32
         || llm.administrators.iter().any(|administrator| {
@@ -1544,6 +1634,85 @@ pub fn llm_base_url_allowed(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_groups_distinguish_legacy_empty_and_exact_bounded_pairs() {
+        let legacy: LlmConfig = serde_json::from_value(serde_json::json!({"model":"old"})).unwrap();
+        assert!(legacy.reply_routes.is_none());
+        assert!(legacy.planner_routes.is_empty());
+        assert!(!legacy.requires_route_groups());
+        let mut config = NotifyConfig::default();
+        config.llm.reply_routes = Some(Vec::new());
+        assert!(config.llm.requires_route_groups());
+        assert!(validate(&config).is_ok());
+        let route = ModelRoute {
+            provider_id: "relay".into(),
+            model_id: "missing-model".into(),
+        };
+        config.llm.reply_routes = Some(vec![route.clone()]);
+        config.llm.planner_routes = vec![route.clone()];
+        assert!(validate(&config).is_ok());
+        let saved = serde_json::to_value(&config).unwrap();
+        let read: NotifyConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.llm, config.llm);
+        config.llm.planner_routes.push(route.clone());
+        assert!(validate(&config).is_err());
+        for (provider, model) in [
+            ("", "text"),
+            ("relay", ""),
+            (" relay", "text"),
+            ("relay", "text\n"),
+        ] {
+            config.llm.planner_routes = vec![ModelRoute {
+                provider_id: provider.into(),
+                model_id: model.into(),
+            }];
+            assert!(validate(&config).is_err());
+        }
+        config.llm.planner_routes = (0..MAX_MODEL_ROUTES)
+            .map(|index| ModelRoute {
+                provider_id: "relay".into(),
+                model_id: format!("model-{index}"),
+            })
+            .collect();
+        assert!(validate(&config).is_ok());
+        config.llm.planner_routes.push(route);
+        assert!(validate(&config).is_err());
+        config.llm.planner_routes = vec![ModelRoute {
+            provider_id: "p".repeat(17),
+            model_id: "text".into(),
+        }];
+        assert!(validate(&config).is_err());
+        config.llm.planner_routes = vec![ModelRoute {
+            provider_id: "relay".into(),
+            model_id: "m".repeat(121),
+        }];
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn image_generation_selection_is_independent_and_has_a_finite_budget() {
+        let mut config = NotifyConfig::default();
+        assert_eq!(config.llm.image_generation.per_group_hourly, 3);
+        assert!(!config.llm.image_generation.enabled);
+        config.llm.image_generation.enabled = true;
+        assert!(validate(&config).is_err());
+        config.llm.image_generation.provider_id = "relay".into();
+        assert!(validate(&config).is_err());
+        config.llm.image_generation.model_id = "example-image-model".into();
+        assert!(config.llm.providers.is_empty());
+        assert!(validate(&config).is_ok());
+        assert!(config.llm.requires_route_groups());
+        for limit in [0, 31] {
+            config.llm.image_generation.per_group_hourly = limit;
+            assert!(validate(&config).is_err());
+        }
+        config.llm.image_generation = ImageGeneration {
+            provider_id: "relay".into(),
+            ..Default::default()
+        };
+        assert!(validate(&config).is_err());
+    }
 
     #[test]
     fn group_modes_keep_old_switches_and_separate_learning_from_chat() {

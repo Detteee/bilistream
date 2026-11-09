@@ -34,7 +34,7 @@ fn association(hash: &str, character: &str) -> Association {
         }],
         variant: "测试审核版".into(),
         source: "管理员审核素材".into(),
-        reference: false,
+        reference: true,
     }
 }
 
@@ -170,14 +170,35 @@ fn one_turn_decodes_eight_distinct_profiles_once_and_guards_only_recheck_metadat
     let tmp = TestStore::new("character-bounded-turn");
     initialize(&tmp.1);
     let asset = stickers::add(&tmp.1, "四人合成素材", &png()).unwrap();
-    save_managed_guarded(&tmp.1, Association::Asset {
-        sha256: asset.sha256.clone(),
-        depicted: ["gemini.cat", "qwen.girl", "vspo:kurumi_noah", "vspo:tachibana_hinano"].into_iter()
-            .enumerate().map(|(index, id)| Depiction {
-                character_id: id.into(), region: format!("第{}人", index + 1), role: "素材人物".into(),
-            }).collect(),
-        variant: "四人图".into(), source: "人工审核".into(), reference: false,
-    }, learning::Audience::Global, 0, &operation(&tmp.1, "four_depictions"), true, &|| true).unwrap();
+    save_managed_guarded(
+        &tmp.1,
+        Association::Asset {
+            sha256: asset.sha256.clone(),
+            depicted: [
+                "gemini.cat",
+                "qwen.girl",
+                "vspo:kurumi_noah",
+                "vspo:tachibana_hinano",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| Depiction {
+                character_id: id.into(),
+                region: format!("第{}人", index + 1),
+                role: "素材人物".into(),
+            })
+            .collect(),
+            variant: "四人图".into(),
+            source: "人工审核".into(),
+            reference: true,
+        },
+        learning::Audience::Global,
+        0,
+        &operation(&tmp.1, "four_depictions"),
+        true,
+        &|| true,
+    )
+    .unwrap();
     let ((snapshot, exact), reads) = profiles::measure_reads(|| {
         let snapshot = Snapshot::capture(&tmp.1, memory::Scope::Direct, "GPT娘 Claude娘 GLM娘").unwrap();
         let exact = snapshot.plan(&tmp.1, &asset.sha256).unwrap();
@@ -283,18 +304,34 @@ fn long_reviewed_asset_context_keeps_safety_rules_and_omits_whole_exact_detail()
         save_profile(&tmp.1, profile, 0, &format!("long_asset_profile_{index}"));
     }
     let asset = stickers::add(&tmp.1, "长审核资料素材", &png()).unwrap();
-    save_managed_guarded(&tmp.1, Association::Asset {
-        sha256: asset.sha256.clone(),
-        depicted: (0..4).map(|index| Depiction {
-            character_id: format!("custom:asset{index}"),
-            region: "r".repeat(128),
-            role: "a".repeat(128),
-        }).collect(),
-        variant: "v".repeat(128),
-        source: format!("exact-start-{}-not-bot-biography", "s".repeat(475)),
-        reference: false,
-    }, learning::Audience::Global, 0, &operation(&tmp.1, "long_asset_association"), true, &|| true).unwrap();
-    let plan = plan(&tmp.1, memory::Scope::Direct, "custom:asset0 custom:asset1 custom:asset2", &asset.sha256);
+    save_managed_guarded(
+        &tmp.1,
+        Association::Asset {
+            sha256: asset.sha256.clone(),
+            depicted: (0..4)
+                .map(|index| Depiction {
+                    character_id: format!("custom:asset{index}"),
+                    region: "r".repeat(128),
+                    role: "a".repeat(128),
+                })
+                .collect(),
+            variant: "v".repeat(128),
+            source: format!("exact-start-{}-not-bot-biography", "s".repeat(475)),
+            reference: true,
+        },
+        learning::Audience::Global,
+        0,
+        &operation(&tmp.1, "long_asset_association"),
+        true,
+        &|| true,
+    )
+    .unwrap();
+    let plan = plan(
+        &tmp.1,
+        memory::Scope::Direct,
+        "custom:asset0 custom:asset1 custom:asset2",
+        &asset.sha256,
+    );
     assert!(plan.exact.as_deref().unwrap().contains("not-bot-biography"));
     let (context, omissions) = plan.reference_context_measured();
     assert!(context.chars().count() <= 2400);
@@ -444,7 +481,7 @@ fn asset_edits_preserve_identity_and_selected_persona_changes_retire_the_snapsho
 }
 
 #[test]
-fn community_character_evidence_stays_local_and_pack_deselection_retires_it() {
+fn community_character_evidence_stays_local_and_reference_permission_survives_pack_deselection() {
     let tmp = TestStore::new("character-community-access");
     let mut config = crate::notify::config::NotifyConfig {
         enabled: true,
@@ -501,8 +538,11 @@ fn community_character_evidence_stays_local_and_pack_deselection_retires_it() {
     assert!(
         plan(&tmp.1, memory::Scope::Group(1), "这是谁", &asset.sha256)
             .exact
-            .is_none()
+            .as_deref()
+            .unwrap()
+            .contains("GPT娘")
     );
+    assert!(stickers::catalog(&tmp.1, Some(1)).keys.is_empty());
 }
 
 #[test]

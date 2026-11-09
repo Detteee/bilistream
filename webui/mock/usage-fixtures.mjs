@@ -47,6 +47,11 @@ export function usageFixtures(now = ANCHOR) {
   add({ at: now - 360, input: null, output: null, protocol: 'typesafe', state: 'unsupported', purpose: 'judge', provider: '__judge__', model: 'example-judge-model', id: '10006' });
   add({ at: now - 420, input: 31000, id: '10007', omissions: [{ kind: 'knowledge_excerpt', chars: null, items: null }] });
   add({ at: now - 480, input: 6000, id: '10008', omissions: [{ kind: 'transcript_lines', items: 32, chars: 4600 }, { kind: 'knowledge_skipped', items: null, chars: null }] });
+  add({ at: now - 510, purpose: 'image_plan', input: 1800, output: 260, operation: 'example-image-generation', id: '10030', stage: 'initial' });
+  const generated = add({ at: now - 500, purpose: 'image_generation', input: null, output: null, window: 0,
+    state: 'missing', protocol: 'images', model: 'fixture-image-model', operation: 'example-image-generation', id: '10031', stage: 'initial' });
+  generated.started.context = { requested_output_tokens: null, request: { messages: 0, tool_definitions: 0, tool_results: 0, images: 0, text_chars: 0, complete: false },
+    sources: [], omissions: [], capture_state: 'unsupported' };
   for (const [index, input] of [8000, 12000, 15000].entries()) add({ at: now - 900 + index * 60, input, operation: 'example-growth', id: `${10010 + index}`, omissions: [{ kind: 'alias_limit', items: 3, chars: null }] });
   add({at:LEARNING_USAGE_FIXTURE_AT+10,purpose:'learning',stage:'local_extract',input:8000,output:400,operation:'learning-local',batch:LEARNING_USAGE_FIXTURE_ID,id:'10020'});
   add({at:LEARNING_USAGE_FIXTURE_AT+3700,purpose:'vision',stage:'image_facts',input:2000,output:200,operation:'learning-review',batch:LEARNING_USAGE_FIXTURE_ID,id:'10021'});
@@ -126,5 +131,5 @@ export function usageRoute(path, params, mode, ok, now = ANCHOR) {
   const buckets = [];
   for (let at = start; at < query.to; at += step) buckets.push({ at, totals: usageTotals(rows.filter(row => row.started.started_at >= at && row.started.started_at < at + step)) });
   const activityCount = field => new Set(rows.filter(row => row.started.attribution[field]).map(row => JSON.stringify([row.node, row.started.attribution[field]]))).size;
-  return [200, ok({ ...common, step, totals: usageTotals(rows), buckets, purposes: groups(rows, 'purpose'), models: groups(rows, 'model'), scenes: groups(rows, 'scene'), groups_truncated: false, operation_count: activityCount('operation_id'), batch_count: activityCount('batch_id'), activity_count_basis: 'per_node', instrumented_purposes: ['reply', 'judge', 'memory', 'learning', 'vision', 'caption', 'probe', 'other'] })];
+  return [200, ok({ ...common, step, totals: usageTotals(rows), buckets, purposes: groups(rows, 'purpose'), models: groups(rows, 'model'), scenes: groups(rows, 'scene'), groups_truncated: false, operation_count: activityCount('operation_id'), batch_count: activityCount('batch_id'), activity_count_basis: 'per_node', instrumented_purposes: ['reply', 'judge', 'memory', 'learning', 'vision', 'image_plan', 'image_generation', 'caption', 'probe', 'other'] })];
 }

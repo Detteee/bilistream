@@ -484,7 +484,9 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     assert!(pull_sends_bot_profile(true, None, SCHEMA));
     assert!(!pull_sends_bot_profile(false, Some("3"), SUPPORTED_SCHEMA));
     assert!(!pull_sends_bot_profile(false, Some("4"), SUPPORTED_SCHEMA));
-    assert!(pull_sends_bot_profile(false, Some("5"), SUPPORTED_SCHEMA));
+    assert!(pull_sends_bot_profile(false, Some("5"), CHARACTER_SCHEMA));
+    assert!(!pull_sends_bot_profile(false, Some("5"), SUPPORTED_SCHEMA));
+    assert!(pull_sends_bot_profile(false, Some("6"), SUPPORTED_SCHEMA));
     let legacy = crate::notify::openid_sync::serve_pull(
         &source.1,
         "peer",
@@ -497,6 +499,60 @@ fn legacy_copies_are_refused_and_legacy_pull_cannot_receive_current_schema() {
     .unwrap();
     let wire = serde_json::to_value(legacy).unwrap();
     assert!(wire.get("bot_profile").is_none() && wire.get("bot_control").is_none());
+}
+
+#[test]
+fn route_groups_promote_pending_copies_and_reject_downgrades_or_implicit_reply_reset() {
+    let source = configured("profile-routes-source");
+    let target = configured("profile-routes-target");
+    let old = store::export_copy(&source.1)
+        .unwrap()
+        .bot_profile
+        .take()
+        .unwrap();
+    let (mut config, revision) = store::load_config(&source.1).unwrap();
+    config.llm.reply_routes = Some(vec![config::ModelRoute {
+        provider_id: "p1".into(),
+        model_id: "reply-model".into(),
+    }]);
+    config.llm.planner_routes = vec![config::ModelRoute {
+        provider_id: "unavailable".into(),
+        model_id: "planner".into(),
+    }];
+    store::save_config(&source.1, &config, revision).unwrap();
+    let copy = store::export_copy(&source.1)
+        .unwrap()
+        .bot_profile
+        .take()
+        .unwrap();
+    assert_eq!(copy.schema, ROUTE_GROUP_SCHEMA);
+    let mut wrong_envelope = copy.clone();
+    wrong_envelope.schema = CHARACTER_SCHEMA;
+    wrong_envelope.meta.schema = CHARACTER_SCHEMA;
+    assert!(wrong_envelope.validate().is_err());
+    assert_eq!(published_schema(&target.1).unwrap(), SCHEMA);
+    assert!(target.1.transaction(move |tx| stage_tx(tx, &copy)).unwrap());
+    assert!(finish_pending(&target.1).unwrap());
+    assert_eq!(store::load_config(&target.1).unwrap().0.llm, config.llm);
+    assert!(status(&target.1).unwrap().profile_current);
+    assert_eq!(published_schema(&target.1).unwrap(), ROUTE_GROUP_SCHEMA);
+
+    let before = store::load_config(&source.1).unwrap();
+    config.llm.reply_routes = None;
+    let error = store::save_config(&source.1, &config, None).unwrap_err();
+    assert_eq!(refusal(&error).unwrap().code(), "reply_routes_required");
+    assert_eq!(store::load_config(&source.1).unwrap(), before);
+    config.llm.reply_routes = Some(Vec::new());
+    config.llm.planner_routes.clear();
+    store::save_config(&source.1, &config, before.1).unwrap();
+    assert_eq!(published_schema(&source.1).unwrap(), ROUTE_GROUP_SCHEMA);
+    assert!(status(&source.1).unwrap().profile_current);
+    let mut downgrade = old;
+    downgrade.meta.stamp.revision = load(&source.1).unwrap().unwrap().stamp.revision + 1;
+    assert!(source
+        .1
+        .transaction(move |tx| stage_tx(tx, &downgrade))
+        .is_err());
 }
 
 #[test]

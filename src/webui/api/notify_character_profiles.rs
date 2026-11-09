@@ -1,10 +1,15 @@
 use axum::{http::StatusCode, response::Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use base64::Engine;
 
 use crate::notify::{
     bot_profile,
-    llm::{characters::profiles, knowledge, learning},
+    llm::{
+        characters::{assets, profiles},
+        knowledge, learning,
+    },
+    stickers,
 };
 use crate::webui::api::{
     notify::reply,
@@ -35,6 +40,110 @@ pub(crate) struct Identifier {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Initialize {
     pub operation: learning::OperationKey,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceUpload {
+    operation_id: String,
+    sha256: String,
+    name: String,
+    base64: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReferenceUploadStatus {
+    operation_id: String,
+}
+
+fn uploaded(item: stickers::Item) -> Response {
+    reply(
+        StatusCode::OK,
+        Some(json!({"operation_id":item.id,"asset":item,"associated":false})),
+        "参考图已上传，选择角色并保存关联后生效",
+    )
+}
+
+pub(crate) async fn reference_upload(
+    permit: ResourcePermit,
+    auth: Mutation,
+    body: ReferenceUpload,
+) -> Response {
+    if !stickers::references::operation_valid(&body.operation_id)
+        || body.operation_id[1..] != body.sha256
+        || body.base64.len() > stickers::references::MAX_UPLOAD_BYTES.div_ceil(3) * 4
+    {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            Some(json!({"code":"invalid_reference_upload"})),
+            "参考图过大或内容摘要无效",
+        );
+    }
+    crate::notify::media::run_admitted(move || {
+        let _permit = permit;
+        if !auth.current() {
+            return error(learning::Error::Revoked);
+        }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(&body.base64) {
+            Ok(bytes) if bytes.len() <= stickers::references::MAX_UPLOAD_BYTES
+                && crate::notify::llm::characters::fingerprint(&bytes) == body.sha256 => bytes,
+            _ => return reply(StatusCode::BAD_REQUEST, Some(json!({"code":"invalid_reference_upload"})), "参考图内容摘要不匹配或文件过大"),
+        };
+        let store = auth.store();
+        if let Err(problem) = bot_profile::activate_reference_assets(&store, auth.guard()) {
+            return crate::webui::api::notify::store_error_reply(problem);
+        }
+        match stickers::references::add(&store, &body.operation_id, &body.name, &bytes, &|| auth.current()) {
+            Ok(item) => uploaded(item),
+            Err(problem) => crate::webui::api::notify_stickers::error_reply(problem),
+        }
+    }).await.unwrap_or_else(|| reply(StatusCode::INTERNAL_SERVER_ERROR, None, "参考图上传未完成，请读取原上传结果核对"))
+}
+
+pub(crate) async fn reference_upload_status(
+    permit: ResourceReadPermit,
+    auth: Mutation,
+    body: ReferenceUploadStatus,
+) -> Response {
+    permit
+        .reply(move || {
+            if !auth.current() {
+                return error(learning::Error::Revoked);
+            }
+            match stickers::references::uploaded(&auth.store(), &body.operation_id) {
+                Ok(Some(item)) => uploaded(item),
+                Ok(None) => reply(
+                    StatusCode::NOT_FOUND,
+                    Some(json!({"code":"reference_upload_missing"})),
+                    "尚未找到这次上传的素材，请保留原上传记录核对",
+                ),
+                Err(problem) => crate::webui::api::notify_stickers::error_reply(problem),
+            }
+        })
+        .await
+}
+
+pub(crate) async fn reference_read(
+    permit: ResourceReadPermit,
+    auth: Mutation,
+    body: assets::Handle,
+) -> Response {
+    permit.reply(move || {
+        if !auth.current() { return error(learning::Error::Revoked); }
+        let store = auth.store();
+        if !bot_profile::published_schema(&store).is_ok_and(|schema| schema >= bot_profile::ROUTE_GROUP_SCHEMA) {
+            return error(learning::Error::Invalid("reference_reader_unavailable"));
+        }
+        match assets::read_local(&store, &body) {
+            Ok((bytes, content_type)) if auth.current() => reply(StatusCode::OK, Some(json!({
+                "entry_id":body.entry_id,"revision":body.revision,"sha256":body.sha256,
+                "content_type":content_type,"base64":base64::engine::general_purpose::STANDARD.encode(bytes),
+            })), ""),
+            Ok(_) => error(learning::Error::Revoked),
+            Err(problem) => error(problem),
+        }
+    }).await
 }
 
 fn publication(store: &crate::storage::Store) -> Result<&'static str, learning::Error> {

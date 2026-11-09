@@ -5,6 +5,8 @@ mod protocol;
 mod archive;
 pub(crate) mod bilibili;
 pub mod understand;
+pub mod generated;
+pub(crate) mod references;
 pub use community::{
     community_index, community_index_view, CommunityIndexMeta, CommunityIndexView, CommunityPack,
     CommunitySourceMeta, Source,
@@ -58,6 +60,10 @@ pub struct Item {
     pub category: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub understanding: Option<understand::ReviewedMeaning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated: Option<generated::Membership>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reference_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +130,8 @@ pub struct Library {
     pub rules: Rules,
     #[serde(default)]
     pub pending: Vec<understand::PendingImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) generated_artifacts: Vec<generated::Artifact>,
 }
 impl Default for Library {
     fn default() -> Self {
@@ -134,6 +142,7 @@ impl Default for Library {
             packs: vec![local_default()],
             rules: Rules::default(),
             pending: Vec::new(),
+            generated_artifacts: Vec::new(),
         }
     }
 }
@@ -253,7 +262,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     }
     if matches!(
         raw.get("version").and_then(serde_json::Value::as_u64),
-        Some(2 | 3)
+        Some(2..=5)
     ) && (!raw.get("packs").is_some_and(serde_json::Value::is_array)
         || !raw.get("rules").is_some_and(serde_json::Value::is_object))
     {
@@ -261,7 +270,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     }
     // v3 is the compatibility fence for group-private learned memberships.
     // A downgraded version field must never turn them into ordinary pack items.
-    if raw.get("version") != Some(&serde_json::json!(3))
+    if !matches!(raw["version"].as_u64(), Some(3..=5))
         && (raw
             .get("pending")
             .is_some_and(|value| value.as_array().is_none_or(|rows| !rows.is_empty()))
@@ -274,6 +283,22 @@ pub fn library(store: &Store) -> Result<Library, Error> {
     {
         return Err(Error::Corrupt);
     }
+    if !matches!(raw["version"].as_u64(), Some(4 | 5))
+        && (raw.get("generated_artifacts").is_some_and(|value| {
+            value.as_array().is_none_or(|rows| !rows.is_empty())
+        }) || raw["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item.get("generated").is_some_and(|value| !value.is_null()))
+        }))
+    {
+        return Err(Error::Corrupt);
+    }
+    if raw["version"].as_u64() != Some(5)
+        && raw["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item["reference_only"] == true)
+        })
+    {
+        return Err(Error::Corrupt);
+    }
     let mut lib: Library = serde_json::from_value(raw).map_err(|_| Error::Corrupt)?;
     if lib.version == 1 {
         lib.packs = vec![local_default()];
@@ -283,7 +308,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
             item.category = legacy_category();
             item.id = membership_id(&item.pack_id, &item.category, &item.name, &item.file);
         }
-    } else if !matches!(lib.version, 2 | 3) || lib.packs.is_empty() && !lib.items.is_empty() {
+    } else if !matches!(lib.version, 2..=5) || lib.packs.is_empty() && !lib.items.is_empty() {
         return Err(Error::Corrupt);
     }
     let mut ids = HashSet::new();
@@ -308,6 +333,12 @@ pub fn library(store: &Store) -> Result<Library, Error> {
                 .understanding
                 .as_ref()
                 .is_some_and(|meaning| !meaning.valid())
+            || item
+                .generated
+                .as_ref()
+                .is_some_and(|generated| !generated.valid())
+            || (item.generated.is_some() && item.understanding.is_some())
+            || (item.reference_only && (item.generated.is_some() || item.understanding.is_some()))
             || !lib.packs.iter().any(|pack| {
                 pack.manifest.id == item.pack_id
                     && pack.manifest.categories.contains_key(&item.category)
@@ -317,6 +348,7 @@ pub fn library(store: &Store) -> Result<Library, Error> {
         }
     }
     understand::validate_pending(&lib.pending)?;
+    generated::validate(&lib.generated_artifacts)?;
     quota(&lib).map_err(|_| Error::Corrupt)?;
     Ok(lib)
 }
@@ -342,11 +374,17 @@ fn assets(lib: &Library) -> BTreeMap<String, Asset> {
                 .flat_map(|pack| pack.resources.values().cloned()),
         )
         .chain(lib.pending.iter().map(|pending| pending.asset.clone()))
+        .chain(
+            lib.generated_artifacts
+                .iter()
+                .filter_map(|artifact| artifact.asset.clone()),
+        )
         .map(|asset| (asset.file.clone(), asset))
         .collect()
 }
 fn quota(lib: &Library) -> Result<(), Error> {
     understand::pending_quota(&lib.pending)?;
+    generated::quota(&lib.generated_artifacts)?;
     if lib.items.len() > MAX_FILES
         || lib.packs.len() > MAX_PACKS
         || lib
@@ -429,9 +467,21 @@ fn publish_iter_locked<'a, B: AsRef<[u8]>>(
     blobs: impl IntoIterator<Item = Result<(&'a Asset, B), Error>>,
 ) -> Result<(), Error> {
     next.pending.retain(|pending| pending.expires_at > now());
+    next.generated_artifacts
+        .retain(|artifact| artifact.expires_at > now());
     quota(next)?;
+    references::protect_pins(store, old, next)?;
     backup_legacy(store, old)?;
-    next.version = 3;
+    next.version = if old.version == 5 || next.items.iter().any(|item| item.reference_only) {
+        5
+    } else if old.version == 4
+        || !next.generated_artifacts.is_empty()
+        || next.items.iter().any(|item| item.generated.is_some())
+    {
+        4
+    } else {
+        3
+    };
     next.revision = old.revision.checked_add(1).ok_or(Error::Corrupt)?;
     let bytes = serde_json::to_vec_pretty(next).map_err(|_| Error::Corrupt)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
@@ -725,6 +775,7 @@ pub fn add_to(
             && item.pack_id == pack_id
             && item.category == category
             && item.understanding.is_none()
+            && !item.reference_only
     }) {
         if !tags.is_empty() {
             next.items[index].tags = tags;
@@ -750,6 +801,8 @@ pub fn add_to(
         pack_id: pack_id.into(),
         category: category.into(),
         understanding: None,
+        generated: None,
+        reference_only: false,
     };
     next.items.push(item.clone());
     publish(store, &old, &mut next, &[(asset, bytes)])?;
@@ -818,7 +871,11 @@ fn read_asset(store: &Store, asset: &Asset) -> Option<Vec<u8>> {
         .then_some(bytes)
 }
 pub fn read(store: &Store, file: &str) -> Option<(Vec<u8>, &'static str)> {
-    let lib = library(store).ok()?;
+    let mut lib = library(store).ok()?;
+    lib.generated_artifacts.clear();
+    lib.items.retain(|item| item.generated.as_ref().is_none_or(|scope| {
+        generated::visible(store, Some(scope), Some(scope.local_id))
+    }));
     let asset = assets(&lib).remove(file)?;
     Some((read_asset(store, &asset)?, media_type(file)?))
 }
@@ -873,11 +930,13 @@ impl Catalog {
         // Compare the captured membership, including its meaning, not the
         // library revision: another group's new pending image is unrelated.
         if !current.items.contains(&item)
+            || item.reference_only
             || !pack_selected(&current, self.local_id, &item.pack_id)
             || item
                 .understanding
                 .as_ref()
                 .is_some_and(|meaning| Some(meaning.local_id) != self.local_id)
+            || !generated::visible(store, item.generated.as_ref(), self.local_id)
         {
             return None;
         }
@@ -911,13 +970,30 @@ pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog
         local_id,
         ..Catalog::default()
     };
+    for item in lib
+        .items
+        .iter()
+        .filter(|item| item.generated.is_some() && !item.reference_only)
+    {
+        if generated::visible(store, item.generated.as_ref(), local_id)
+            && pack_selected(&lib, local_id, &item.pack_id)
+            && dir(store).join(&item.file).is_file()
+        {
+            out.offer(
+                format!("item:{}", item.id),
+                format!("{} / 本群管理员收录", item.name),
+                vec![item.clone()],
+            );
+        }
+    }
     let query = understand::terms(query);
     let mut learned = lib
         .items
         .iter()
         .filter_map(|item| {
             let meaning = item.understanding.as_ref()?;
-            if Some(meaning.local_id) != local_id
+            if item.reference_only
+                || Some(meaning.local_id) != local_id
                 || !pack_selected(&lib, local_id, &item.pack_id)
                 || !dir(store).join(&item.file).is_file()
             {
@@ -959,7 +1035,9 @@ pub fn catalog_for(store: &Store, local_id: Option<u32>, query: &str) -> Catalog
             .iter()
             .filter(|item| {
                 &item.pack_id == id
+                    && !item.reference_only
                     && item.understanding.is_none()
+                    && item.generated.is_none()
                     && dir(store).join(&item.file).is_file()
             })
             .cloned()
@@ -1016,7 +1094,7 @@ pub fn by_name(store: &Store, name: &str) -> Option<Item> {
     pick_rotating(
         items(store)
             .into_iter()
-            .filter(|item| item.name == name && item.understanding.is_none()),
+            .filter(|item| item.name == name && !item.reference_only && item.understanding.is_none() && item.generated.is_none()),
     )
 }
 pub fn by_key(store: &Store, key: &str) -> Option<Item> {

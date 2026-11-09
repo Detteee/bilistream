@@ -6,9 +6,11 @@
 import { formatUtc8 } from './notify-state.js';
 import { sharedBinding, sameSharedBinding } from './notify-shared.js';
 import { POST_BOT_JUDGE_SECS_DEFAULT, normalizeTalk, talkHelpLine, participationPolicyLine, contextRows, llmReadiness, shortChars, AUTH_LABELS, IDS, LLM_ALIAS_MAX_CHARS, LLM_DECIDE_STYLES, LLM_AUTHS, LLM_EFFORT_BUDGET, LLM_EFFORT_CUSTOM, LLM_MAX_ALIASES, LLM_MAX_EFFORTS, LLM_MAX_MODELS, LLM_MAX_PINS, LLM_MAX_PIN_BYTES, LLM_MAX_PROVIDERS, LLM_PROTOCOLS, LLM_KNOWLEDGE_DELETE_CONFIRM, LLM_KNOWLEDGE_EMPTY, LLM_MAX_SEARCH_PROVIDERS, LLM_SEARCH_KIND_LABELS, LLM_SEARCH_KINDS, LLM_SWITCHES, LLM_THINKING_FORMATS, NEW_PROVIDER_ID, NEW_SEARCH_PROVIDER_ID, PERSONA_BUILTIN_ID, PROTOCOL_LABELS, THINKING_LABELS, cloneProvider, cloneSearchProvider, decidePercent, effort, effortChoices, filterModelCatalog, llmElements, llmPatch, llmPatchMatches, llmView, memberDeletePath, memoryDeletePath, memoryRows, memoryStatusLine, modelsMeta, normalizeDecide, normalizeKnowledgeDocs, normalizeMemberProfiles, normalizeModel, normalizePersonas, normalizeProvider, normalizeSearch, normalizeSearchProvider, off, parseAliases, parsePins, personaDefaultSelected, personaDraftDirty, personaEditorHeading, personaRows, personaSaveLabel, pinStats, providerErrorMessage, providerFromResponse, providerKey, providerLabel, providerPreset, providerTableAfterDelete, providersPayload, reasoningChoices, searchKindNeedsKey, searchProviderKey, searchProviderLabel, searchProviderReady, searchProviderPlan, searchProviderRole, searchModeHelp, stickerDeletePath, stickerErrorMessage, stickerGroups, stickerNameFromFile, stickerPreviewPath, stickerUploadPath, validateLlmPatch, validateProviders, WAKE_KEYWORD_MAX_CHARS, WAKE_MAX_KEYWORDS, normalizeWake, parseWakeKeywords, wakeKeywordsText, groupReasonsByLayer, decisionStripRow, participationLayerLabel, PARTICIPATION_LAYER_ORDER, PARTICIPATION_POST_BOT_FOOTNOTE, PARTICIPATION_INFLIGHT_FOOTNOTE, LLM_PACKS_EMPTY, LLM_KNOWLEDGE_PREFER_LABEL, LLM_KNOWLEDGE_PREFER_HELP, LLM_KNOWLEDGE_PREFER_MISSING, knowledgePreferMissing, normalizeKnowledgePreferPacks, LLM_CAPTION_PREFER_LABEL, LLM_CAPTION_PREFER_HELP, LLM_CAPTION_PREFER_MISSING, captionPreferMissing, normalizeCaptionPreferPacks, LLM_KNOWLEDGE_SECTION_HELP, LLM_PACKS_IMPORT_HELP, normalizeKnowledgePreferDocs, normalizeCaptionPreferDocs, knowledgePreferDocsMissing, captionPreferDocsMissing, knowledgeProvenanceLabel, normalizePacks, defaultPackSelection, packFileSelectable, normalizeMemoryKnobs, normalizeTools, normalizeKbStats, kbToolsMetaLine, LLM_KB_SEARCH_LABEL, LLM_KB_SEARCH_HELP, normalizeMemes, normalizeMemeStats, memeStatsLine, LLM_MEME_GLOSSARY_LABEL, LLM_MEME_GLOSSARY_HELP, LLM_MEME_LOOKUP_LABEL, LLM_MEME_LOOKUP_HELP, LLM_MEME_PLANE_HELP, LLM_MEME_EMPTY } from './notify-llm-view.js';
-import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat } from './notify-llm-view.js';
+import { modelPair, modelPairValue, modelRoleValues, modelRoleOptions, modelRolesHelp, providerThinkingFormat,
+  modelGroupRoutes, modelRouteRows, LLM_MAX_MODEL_ROUTES } from './notify-llm-view.js';
 import { parseModelTokens, modelTokensInput, modelTokensHint } from './notify-llm-view.js';
 import { providerSummary } from './notify-llm-provider-browser.js';
+import { normalizeImageGeneration, renderImageGeneration } from './notify-image-generation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { memoryPage, memoryRowKey } from './notify-llm-view.js';
 import { openContent } from './notify-content.js';
@@ -755,25 +757,62 @@ function renderModelSelect(doc, select, providers, selected, disabled, vision = 
 
 function renderModelRoles(doc, els, current, options = {}) {
   const providers = current?.ready ? current.providers : [];
-  const saved = modelRoleValues(current);
-  const reply = options.reply ?? saved.reply;
-  const vision = options.vision ?? saved.vision;
+  const roles = { ...modelRoleValues(current), ...(state.modelRoleDraft || {}), ...options };
+  const { reply, vision } = roles;
   const disabled = options.disabled === true || !current?.ready || state.editingProvider !== null;
   renderModelSelect(doc, els.model, providers, reply, disabled);
   renderModelSelect(doc, els.visionModel, providers, vision, disabled, true);
-  for (const [id, value, image] of [
-    ['notify-llm-model-choose', reply, false],
-    ['notify-llm-vision-choose', vision, true],
-  ]) {
-    const button = doc.getElementById(id);
-    if (!button) continue;
-    button.textContent = modelRoleOptions(providers, value, image).find(item => item.value === value)?.label || '选择模型';
-    button.disabled = disabled;
+  if (els.visionChoose) {
+    els.visionChoose.textContent = modelRoleOptions(providers, vision, true).find(item => item.value === vision)?.label || '选择模型';
+    els.visionChoose.disabled = disabled;
   }
+  for (const role of ['reply', 'planner']) {
+    const list = role === 'reply' ? els.replyRoutes : els.plannerRoutes;
+    const add = role === 'reply' ? els.modelChoose : els.plannerChoose;
+    const summary = role === 'reply' ? els.replyRoutesSummary : els.plannerRoutesSummary;
+    const label = role === 'reply' ? '回话' : '生图规划';
+    const routes = modelGroupRoutes(providers, roles, role);
+    const rows = modelRouteRows(providers, routes);
+    if (add) { add.textContent = `添加${label}线路`; add.disabled = disabled || routes.length >= LLM_MAX_MODEL_ROUTES; }
+    if (summary) summary.textContent = rows.length
+      ? `${rows.length} / ${LLM_MAX_MODEL_ROUTES} 条 · ${rows.filter(row => row.available).length} 条已配置${role === 'reply' && roles.replyRoutes === null ? ' · 编辑线路后固定当前顺序' : ''}`
+      : role === 'reply' ? '未选择线路，回话不可用。' : '尚未配置生图规划线路，不影响普通回话。';
+    if (!list) continue;
+    list.replaceChildren(...rows.map((row, index) => {
+      const item = doc.createElement('li'); item.className = 'notify-llm-route-row'; item.dataset.routePair = row.value;
+      const number = doc.createElement('span'); number.className = 'notify-llm-route-number'; number.textContent = String(index + 1); number.setAttribute('aria-hidden', 'true');
+      const main = doc.createElement('div'); main.className = 'notify-llm-route-main';
+      const choose = doc.createElement('button'); choose.type = 'button'; choose.className = 'notify-llm-role-choose';
+      choose.id = `notify-llm-${role}-route-${index}-choose`; choose.dataset.routeAction = 'choose'; choose.disabled = disabled;
+      choose.setAttribute('aria-haspopup', 'dialog'); choose.setAttribute('aria-label', `更换${label}线路 ${index + 1}：${row.label}`); choose.textContent = row.label;
+      choose.addEventListener('click', () => handlers.openRoute?.(role, choose, row.value));
+      const status = doc.createElement('small'); status.className = 'settings-help-text'; status.textContent = row.problem || '已配置';
+      if (!row.available) status.dataset.tone = 'warn';
+      main.append(choose, status);
+      const controls = doc.createElement('div'); controls.className = 'notify-llm-route-actions';
+      for (const [action, text] of [['up', '↑'], ['down', '↓'], ['remove', '移除']]) {
+        const button = doc.createElement('button'); button.type = 'button'; button.className = 'btn-ghost compact-btn';
+        button.id = `notify-llm-${role}-route-${index}-${action}`; button.dataset.routeAction = action;
+        button.textContent = text; button.disabled = disabled || action === 'up' && index === 0 || action === 'down' && index === rows.length - 1;
+        button.setAttribute('aria-label', `${action === 'up' ? '上移' : action === 'down' ? '下移' : '移除'}${label}线路 ${index + 1}：${row.label}`);
+        button.addEventListener('click', () => handlers.editRoute?.(role, action, row.value));
+        controls.append(button);
+      }
+      item.append(number, main, controls);
+      return item;
+    }));
+  }
+  const status = current?.routeGroups;
+  const waiting = status?.members?.filter(member => !member.ready).map(member => member.node) || [];
+  setText(els.routeGroupsStatus, !status?.active && status?.all_members_ready === false
+    ? `路由组暂不能保存，等待节点就绪${waiting.length ? `：${waiting.join('、')}` : ''}。当前草稿会保留。`
+    : '按顺序优先尝试，失败才切换至下一条；每组最多 8 条，只使用组内线路。');
   const selectedLabel = (value, image) => modelRoleOptions(providers, value, image).find(item => item.value === value)?.label || '';
   setText(els.modelSelected, selectedLabel(reply, false));
   setText(els.visionSelected, selectedLabel(vision, true));
-  setText(els.modelRolesHelp, modelRolesHelp(providers, reply, vision));
+  setText(els.modelRolesHelp, modelRolesHelp(providers, reply, vision, roles.replyRoutes));
+  renderImageGeneration(doc, els, state.imageGenerationDraft || normalizeImageGeneration(current?.imageGeneration), providers,
+    modelRouteRows(providers, roles.plannerRoutes).some(row => row.available), options.disabled === true || !current?.ready);
 }
 
 function updatePinsCount(els) {

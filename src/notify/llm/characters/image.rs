@@ -51,37 +51,15 @@ pub(super) async fn prepare(
                     _ => None,
                 }
             }
-            Reference::Gallery {
-                character_id,
-                file,
-                sha256,
-            } => {
-                let store = Arc::clone(store);
-                let file = file.clone();
-                let sha256 = sha256.clone();
-                let bytes = timeout_at(
-                    deadline,
-                    tokio::task::spawn_blocking(move || {
-                        stickers::read(&store, &file)
-                            .filter(|(bytes, _)| fingerprint(bytes) == sha256)
-                            .map(|(bytes, _)| bytes)
-                    }),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
-                match bytes {
+            Reference::Shared { character_id, handle } => {
+                match assets::read_current(store, handle, deadline, &*current).await {
                     Some(bytes) => crate::notify::media::run_admitted_until(
                         deadline,
                         std::future::pending(),
                         move || super::super::picture::prepare(&bytes),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|image| matches!(image.picture, Picture::Still))
-                    .map(|image| (character_id.clone(), image)),
+                    ).await.ok().flatten()
+                        .filter(|image| matches!(image.picture, Picture::Still))
+                        .map(|image| (character_id.clone(), image)),
                     None => None,
                 }
             }

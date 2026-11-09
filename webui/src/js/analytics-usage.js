@@ -1,7 +1,7 @@
 import uPlot from 'uplot';
 import { formatCount, formatPercent, formatAbsolute, formatMonthDay, formatClockShort, customRange } from './analytics-format.js';
 import {
-  PURPOSES, SCENES, compactTokens, exactTokens, tokenNumber, purposeName, purposeOf, sceneName,
+  PURPOSES, SCENES, compactTokens, exactTokens, tokenNumber, purposeName, purposeOf, sceneName, protocolName,
   outcomeName, usageStateName, modelPair, parseModelPair, modelSettingsTarget, summaryMetrics, activityCounts, totalValue, trendRows,
   purposeRows, coverageNotes, contextHealth, operationRows, operationSummary, contextSources,
   omissionRows, cacheInfo,
@@ -379,6 +379,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     get('detail-body').replaceChildren(
       facts([
         ['模型', `${model.provider_id} / ${model.model_id}`], ['回执模型', request.reported_model || '未返回'],
+        ['协议', protocolName(model.protocol)],
         ['场景', sceneName(attribution.scene)], ['来源节点', request.node],
         ['状态', `${outcomeName(request)}${request.http_status ? ` · HTTP ${request.http_status}` : ''}`],
         ['耗时', tokenNumber(request.elapsed_ms) ? `${formatCount(request.elapsed_ms)} ms` : '未完成'],

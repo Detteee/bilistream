@@ -406,6 +406,8 @@ fn prepare<R: Read + Seek>(
             pack_id: manifest.id.clone(),
             category: parts[0].into(),
             understanding: None,
+            generated: None,
+            reference_only: false,
         });
         checked.insert(*index);
         blobs.push(PreparedBlob {
@@ -606,7 +608,7 @@ fn export_pack_limited(store: &Store, id: &str, max_bytes: usize) -> Result<Vec<
     for item in lib
         .items
         .iter()
-        .filter(|item| item.pack_id == id && item.understanding.is_none())
+        .filter(|item| item.pack_id == id && !item.reference_only && item.understanding.is_none() && item.generated.is_none())
     {
         zip.start_file(
             format!(

@@ -20,19 +20,27 @@ pub(crate) struct UpgradeStatus {
     members: Vec<UpgradeMember>,
 }
 
-fn configured(store: &Store) -> io::Result<Option<crate::config::Config>> {
-    store
-        .read("config.json")?
-        .map(|document| serde_json::from_value(document.value).map_err(|_| invalid()))
-        .transpose()
+fn upgrade_members(store: &Store, required: u8) -> io::Result<Vec<UpgradeMember>> {
+    let records = store.read_many(&[
+        RECORD,
+        "config.json",
+        crate::cluster::membership::LOCAL_RECORD,
+        crate::cluster::membership::MANIFEST_RECORD,
+    ])?;
+    upgrade_members_from(&|name| Ok(records.get(name).cloned()), required)
 }
 
-fn upgrade_members(store: &Arc<Store>, required: u8) -> io::Result<Vec<UpgradeMember>> {
-    let local_profile = load(store)?;
+fn upgrade_members_from(
+    read: &dyn Fn(&str) -> io::Result<Option<Document>>,
+    required: u8,
+) -> io::Result<Vec<UpgradeMember>> {
+    let local_profile = parse_meta(read(RECORD)?)?;
     let local_schema = local_profile
         .as_ref()
         .map_or(SCHEMA, |profile| profile.schema);
-    let configuration = configured(store)?;
+    let configuration: Option<crate::config::Config> = read("config.json")?
+        .map(|document| serde_json::from_value(document.value).map_err(|_| invalid()))
+        .transpose()?;
     let local_node = configuration
         .as_ref()
         .map_or("local", |config| config.cluster.node_id.as_str());
@@ -40,19 +48,38 @@ fn upgrade_members(store: &Arc<Store>, required: u8) -> io::Result<Vec<UpgradeMe
         node: local_node.to_owned(),
         supported_profile: Some(SUPPORTED_SCHEMA),
         active_profile: Some(local_schema),
-        bili_protocol: Some(crate::danmaku_bot::protocol_version(store)?),
+        bili_protocol: Some(crate::danmaku_bot::protocol_for_profile(local_schema)),
         ready: true,
     };
     let Some(configuration) = configuration.filter(|configuration| configuration.cluster.enabled)
     else {
         return Ok(vec![local]);
     };
-    let (_, members) = super::super::openid_sync::current_members(store)?;
+    use crate::cluster::membership::{Lifecycle, LocalState, Manifest, LOCAL_RECORD, MANIFEST_RECORD};
+    let local_state: LocalState =
+        serde_json::from_value(read(LOCAL_RECORD)?.ok_or_else(invalid)?.value)
+            .map_err(|_| invalid())?;
+    let manifest: Manifest =
+        serde_json::from_value(read(MANIFEST_RECORD)?.ok_or_else(invalid)?.value)
+            .map_err(|_| invalid())?;
+    manifest.validate()?;
+    if local_state.lifecycle != Lifecycle::Managed
+        || local_state.hold.is_some()
+        || local_state.descriptor.as_ref().is_none_or(|descriptor| {
+            manifest.member(&descriptor.member_id).is_none_or(|member| {
+                member.node_id != configuration.cluster.node_id || member != descriptor
+            })
+        })
+    {
+        return Err(invalid());
+    }
     let now = crate::storage::now();
     let mut result = vec![local];
     let state = crate::cluster::cluster_state_read();
-    for node_id in members
+    for node_id in manifest
+        .members
         .iter()
+        .map(|member| &member.node_id)
         .filter(|node| *node != &configuration.cluster.node_id)
     {
         let node = state.nodes.get(node_id);
@@ -97,6 +124,34 @@ fn upgrade_members(store: &Arc<Store>, required: u8) -> io::Result<Vec<UpgradeMe
     }
     result.sort_by(|left, right| left.node.cmp(&right.node));
     Ok(result)
+}
+
+pub(crate) fn route_groups_upgrade_status(store: &Store) -> io::Result<UpgradeStatus> {
+    let active_profile = published_schema(store)?;
+    let readiness = upgrade_members(store, ROUTE_GROUP_SCHEMA);
+    let all_members_ready = readiness
+        .as_ref()
+        .is_ok_and(|members| members.iter().all(|member| member.ready));
+    Ok(UpgradeStatus {
+        active: active_profile >= ROUTE_GROUP_SCHEMA,
+        supported_profile: SUPPORTED_SCHEMA,
+        active_profile,
+        all_members_ready,
+        members: readiness.unwrap_or_default(),
+    })
+}
+
+pub(super) fn require_route_group_members(tx: &Transaction<'_>) -> io::Result<()> {
+    if upgrade_members_from(&|name| tx.read(name), ROUTE_GROUP_SCHEMA)
+        .is_ok_and(|members| members.iter().all(|member| member.ready))
+    {
+        Ok(())
+    } else {
+        Err(write_denied(super::super::Refusal::simple(
+            "route_group_members_not_ready",
+            "请先将所有共享节点升级并等待同步完成，再启用模型路由组或群内生图",
+        )))
+    }
 }
 
 pub(crate) fn lifecycle_upgrade_status(store: &Arc<Store>) -> io::Result<UpgradeStatus> {
@@ -163,7 +218,7 @@ pub(crate) fn activate_lifecycle(
 
 pub(crate) fn character_upgrade_status(store: &Arc<Store>) -> io::Result<UpgradeStatus> {
     let state = learning::lifecycle_state(store).map_err(|error| io::Error::other(error.to_string()))?;
-    let members = upgrade_members(store, SUPPORTED_SCHEMA)?;
+    let members = upgrade_members(store, CHARACTER_SCHEMA)?;
     Ok(UpgradeStatus {
         active: state.as_ref().is_some_and(|state| state.characters_initialized),
         supported_profile: SUPPORTED_SCHEMA, active_profile: published_schema(store)?,
@@ -197,7 +252,7 @@ pub(crate) fn initialize_characters(
             return Err(learning::Error::OperationReused);
         }
     }
-    let ready = || check() && upgrade_members(store,SUPPORTED_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready));
+    let ready = || check() && upgrade_members(store,CHARACTER_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready));
     if !ready() { return Err(learning::Error::Invalid("character_members_not_ready")); }
     learning::ensure_operation_capacity(store,operation,&ready)?;
     crate::notify::llm::characters::profiles::edit_guarded(store,&ready,|tx| crate::notify::llm::characters::profiles::initialize_in(tx,operation))
@@ -206,6 +261,202 @@ pub(crate) fn initialize_characters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn route_activation_rechecks_actual_members_inside_the_config_transaction() {
+        use crate::cluster::membership::{Manifest, Membership, SetupRequest, MANIFEST_RECORD};
+        use crate::cluster::peer_auth::random_id;
+        let writer = super::super::tests::configured("route-readiness-writer");
+        let peer = super::super::tests::configured("route-readiness-peer");
+        let mut descriptors = Vec::new();
+        for (fixture, name) in [(&writer, "ny"), (&peer, "ca")] {
+            let mut config = crate::test_support::config(name, 0);
+            config.cluster.enabled = false;
+            fixture
+                .1
+                .write("config.json", serde_json::to_value(config).unwrap())
+                .unwrap();
+            let membership = Membership::new(Arc::clone(&fixture.1));
+            membership
+                .setup(
+                    SetupRequest {
+                        operation_id: random_id().unwrap(),
+                        expected_local_revision: 0,
+                        node_id: name.into(),
+                        name: name.into(),
+                        api_url: format!("https://{name}.example.test"),
+                        priority: 0,
+                    },
+                    true,
+                    || async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            descriptors.push(membership.local().unwrap().descriptor.unwrap());
+        }
+        let membership = Membership::new(Arc::clone(&writer.1));
+        let original = membership.manifest().unwrap().unwrap();
+        let manifest = Manifest::new(
+            original.cluster_id,
+            original.revision + 1,
+            descriptors,
+            original.public_member_id,
+        )
+        .unwrap();
+        writer
+            .1
+            .write(MANIFEST_RECORD, serde_json::to_value(manifest).unwrap())
+            .unwrap();
+        let _guard = crate::cluster::tests::ClusterStateGuard::new();
+        crate::cluster::cluster_state_write().nodes.clear();
+        let profile = status(&writer.1).unwrap();
+        let now = crate::storage::now();
+        let mut snapshot =
+            crate::cluster::empty_node("ca", "ca", "https://ca.example.test", 0, false, now);
+        snapshot.health = crate::cluster::ClusterHealth::healthy();
+        snapshot.last_seen = Some(now);
+        snapshot.notify_bot_profile_sync_version = Some(ROUTE_GROUP_SCHEMA);
+        snapshot.notify_bot_profile = Some(profile);
+        snapshot.danmaku_bot_version = Some(crate::danmaku_bot::PROTOCOL_VERSION);
+        crate::cluster::cluster_state_write()
+            .nodes
+            .insert("ca".into(), snapshot.clone());
+        assert!(
+            route_groups_upgrade_status(&writer.1)
+                .unwrap()
+                .all_members_ready
+        );
+        let (mut config, _) = store::load_config(&writer.1).unwrap();
+        config.llm.reply_routes = Some(Vec::new());
+        let receipt = load(&writer.1).unwrap().unwrap().knowledge_receipt;
+        let before_config = writer.1.read(store::CONFIG_RECORD).unwrap().unwrap();
+        let before_profile = load(&writer.1).unwrap();
+        let attempt = |config: config::NotifyConfig| {
+            let receipt = receipt.clone();
+            writer.1.transaction(move |tx| {
+                tx.write(store::CONFIG_RECORD, serde_json::to_value(config).unwrap())?;
+                bump_tx(tx, "local", &receipt, true, None, None, None)
+            })
+        };
+        snapshot.notify_bot_profile_sync_version = Some(CHARACTER_SCHEMA);
+        crate::cluster::cluster_state_write()
+            .nodes
+            .insert("ca".into(), snapshot.clone());
+        let error = attempt(config.clone()).unwrap_err();
+        assert_eq!(
+            refusal(&error).unwrap().code(),
+            "route_group_members_not_ready"
+        );
+        assert_eq!(
+            writer
+                .1
+                .read(store::CONFIG_RECORD)
+                .unwrap()
+                .unwrap()
+                .revision,
+            before_config.revision
+        );
+        assert_eq!(load(&writer.1).unwrap(), before_profile);
+        snapshot.notify_bot_profile_sync_version = Some(ROUTE_GROUP_SCHEMA);
+        snapshot.last_seen = Some(now.saturating_sub(10_000));
+        crate::cluster::cluster_state_write()
+            .nodes
+            .insert("ca".into(), snapshot.clone());
+        assert_eq!(
+            refusal(&attempt(config.clone()).unwrap_err())
+                .unwrap()
+                .code(),
+            "route_group_members_not_ready"
+        );
+        snapshot.last_seen = Some(now);
+        crate::cluster::cluster_state_write()
+            .nodes
+            .insert("ca".into(), snapshot);
+        attempt(config.clone()).unwrap();
+        assert_eq!(published_schema(&writer.1).unwrap(), ROUTE_GROUP_SCHEMA);
+        crate::cluster::cluster_state_write().nodes.clear();
+        config.llm.planner_routes = vec![config::ModelRoute {
+            provider_id: "p1".into(),
+            model_id: "reply-model".into(),
+        }];
+        attempt(config).unwrap();
+        assert_eq!(published_schema(&writer.1).unwrap(), ROUTE_GROUP_SCHEMA);
+    }
+
+    #[test]
+    fn character_activation_stays_at_five_until_routes_and_clearing_keeps_six() {
+        let fixture = super::super::tests::configured("profile-character-route-schema");
+        let store = &fixture.1;
+        let state = activate_lifecycle(store, &|| true).unwrap();
+        initialize_characters(
+            store,
+            &learning::OperationKey {
+                epoch: state.operation_epoch,
+                id: "initialize_route_schema_fixture".into(),
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(SUPPORTED_SCHEMA, ROUTE_GROUP_SCHEMA);
+        assert_eq!(active_schema(store).unwrap(), CHARACTER_SCHEMA);
+        assert_eq!(published_schema(store).unwrap(), CHARACTER_SCHEMA);
+        assert!(status(store).unwrap().profile_current);
+        let (mut config, revision) = store::load_config(store).unwrap();
+        config.llm.planner_routes = vec![config::ModelRoute {
+            provider_id: "p1".into(),
+            model_id: "reply-model".into(),
+        }];
+        let revision = store::save_config(store, &config, revision).unwrap();
+        assert_eq!(published_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        config.llm.planner_routes.clear();
+        store::save_config(store, &config, Some(revision)).unwrap();
+        assert!(!config.llm.requires_route_groups());
+        {
+            let _publication = knowledge::replication::publication(store).unwrap();
+            let receipt = knowledge::replication::receipt(store).unwrap();
+            publish_text(store, &receipt).unwrap();
+        }
+        assert_eq!(active_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        assert_eq!(published_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        assert!(status(store).unwrap().profile_current);
+        assert_eq!(
+            crate::danmaku_bot::protocol_version(store).unwrap(),
+            crate::danmaku_bot::SUPPORTED_PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn reference_upload_activation_before_character_initialization_stays_at_six() {
+        let fixture = super::super::tests::configured("reference-before-characters");
+        let store = &fixture.1;
+        activate_reference_assets(store, Arc::new(|| true)).unwrap();
+        assert_eq!(published_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        assert!(store::load_config(store)
+            .unwrap()
+            .0
+            .llm
+            .reply_routes
+            .is_none());
+        assert!(store::load_config(store)
+            .unwrap()
+            .0
+            .llm
+            .planner_routes
+            .is_empty());
+        let state = activate_lifecycle(store, &|| true).unwrap();
+        initialize_characters(
+            store,
+            &learning::OperationKey {
+                epoch: state.operation_epoch,
+                id: "references_then_characters".into(),
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(active_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        assert_eq!(published_schema(store).unwrap(), ROUTE_GROUP_SCHEMA);
+        assert!(status(store).unwrap().profile_current);
+    }
 
     #[test]
     fn bridge_remains_current_and_activation_is_monotonic() {
