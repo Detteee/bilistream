@@ -116,18 +116,23 @@ export function createCharacterBrowser({doc,getView,getPublication=()=>null,canW
       make('p',profile.description,'notify-character-description'));
     if (profile.aliases.length) host.append(make('p',`别名：${profile.aliases.join(' / ')}`));
     if (profile.context_aliases.length) host.append(make('p',`需要角色语境：${profile.context_aliases.join(' / ')}`));
-    const sources = make('details'); sources.append(make('summary',`来源与版本 · ${profile.sources.length}`));
+    const sources = make('details',null,'disclosure-panel'); sources.append(make('summary',`来源与版本 · ${profile.sources.length}`));
+    const sourceList = make('ol',null,'disclosure-timeline');
     profile.sources.forEach((source,index) => {
-      const block = make('div',null,'notify-character-source'); const url = characterUrl(source.url);
-      block.append(make('strong',`来源 ${index + 1}${url ? ` · ${new URL(url).hostname}` : ''}`),link(source.url),make('p',source.version),make('small',`来源 ID：${source.id}`)); sources.append(block);
+      const block = make('li',null,'notify-character-source disclosure-source-card'); const url = characterUrl(source.url);
+      block.append(make('strong',`来源 ${index + 1}${url ? ` · ${new URL(url).hostname}` : ''}`),link(source.url),make('p',source.version || '版本说明未填写'),make('small',`来源 ID：${source.id}`)); sourceList.append(block);
     });
+    sources.append(sourceList.children.length ? sourceList : make('p','尚未填写来源。','settings-help-text'));
     host.append(sources);
-    const variants = make('details'); variants.append(make('summary',`外观版本 · ${profile.variants.length}`));
+    const variants = make('details',null,'disclosure-panel'); variants.append(make('summary',`外观版本 · ${profile.variants.length}`));
+    const comparisons = make('div',null,'disclosure-variants');
     for (const variant of profile.variants) {
-      const block = make('div',null,'notify-character-source'); block.append(make('h4',variant.name),make('p',variant.description,'notify-character-description'));
+      const block = make('section',null,'notify-character-source disclosure-variant-card');
+      block.append(make('h4',variant.name),make('span',variant.reference ? '含参考图链接' : '文字资料','disclosure-variant-status'),make('p',variant.description,'notify-character-description'));
       if (variant.source_ids.length) block.append(make('p',`来源：${variant.source_ids.join(' / ')}`));
-      if (variant.reference) block.append(link(variant.reference.url),make('code',`SHA256 ${variant.reference.sha256}`)); variants.append(block);
+      if (variant.reference) block.append(link(variant.reference.url),make('code',`SHA256 ${variant.reference.sha256}`)); comparisons.append(block);
     }
+    variants.append(comparisons.children.length ? comparisons : make('p','尚未填写外观版本。','settings-help-text'));
     host.append(variants);
     if (detail.status !== 'retracted') {
       element('detail-actions').append(button('编辑此资料',() => editProfile(detail)),

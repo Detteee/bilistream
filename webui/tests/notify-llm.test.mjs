@@ -1116,7 +1116,12 @@ test('notification workspaces retain original fields and separate save scopes', 
   for (const workspace of ['overview', 'notifications', 'assistants', 'resources']) assert.equal(html.split(`data-notify-workspace="${workspace}"`).length - 1, 1);
   assert.match(html, /id="notify-learning-panel"[^>]*data-notify-pages="assistants\/learning"/);
   assert.match(html, /id="notify-llm-save-config">保存共用AI设置/);
-  assert.match(html, /「即时生效」直接提交/);
+  const saveGuidance = html.match(/<details\b[^>]*class="[^"]*\bnotify-save-legend\b[^"]*"[^>]*>([\s\S]*?)<\/details>/)?.[1];
+  assert.ok(saveGuidance, '保存条保留独立的保存范围说明');
+  const scopes = [...saveGuidance.matchAll(/<section\b[^>]*>([\s\S]*?)<\/section>/g)].map(match => match[1]);
+  assert.deepEqual(scopes.map(scope => scope.match(/<h4>([^<]+)<\/h4>/)?.[1]), ['共用 AI', '通知设置', '即时操作', '各卡片独立保存']);
+  assert.ok(scopes[2].includes('直接提交') && scopes[2].includes('无需再保存整页'), '即时操作说明自身提交，不要求再保存整页');
+  assert.ok(scopes[3].includes('在该卡片保存'), '独立卡片说明保留自己的保存入口');
 });
 
 test('表情包标签纯函数：分隔、去重、上限与上传 query', async () => {

@@ -206,7 +206,7 @@
 
         <!-- Step 1: Bilibili login -->
         <div class="setup-step" id="setup-step-1">
-          <details class="disclosure"><summary>已有备份？直接恢复</summary><input type="file" id="setup-restore-file" accept=".backup" aria-label="选择加密备份"><input type="password" id="setup-restore-password" placeholder="备份密码" autocomplete="off" aria-label="备份密码"><button type="button" id="setup-restore" class="btn-secondary">恢复备份</button></details>
+          <details class="disclosure disclosure-panel"><summary>已有备份？直接恢复</summary><input type="file" id="setup-restore-file" accept=".backup" aria-label="选择加密备份"><input type="password" id="setup-restore-password" placeholder="备份密码" autocomplete="off" aria-label="备份密码"><button type="button" id="setup-restore" class="btn-secondary">恢复备份</button></details>
           <h3 class="setup-step-title">第一步 · 登录 Bilibili</h3>
           <p class="setup-step-description">使用 Bilibili APP 扫描下方二维码登录</p>
 
@@ -273,7 +273,7 @@
           <button id="setup-load-areas" type="button" class="btn-secondary">加载官方分区</button>
           <p id="setup-area-hint" class="setup-help-text" role="status">按分类选择分区，也可以使用本地分区。</p>
 
-          <details class="setup-platform-card setup-favorites-panel" id="setup-favorites-panel">
+          <details class="setup-platform-card setup-favorites-panel disclosure-panel" id="setup-favorites-panel">
             <summary class="setup-platform-title">从 Holodex 收藏导入（可选）</summary>
             <p class="setup-help-text">勾选想要导入的频道，也可以跳过。</p>
             <div class="control-group">
@@ -289,7 +289,7 @@
               <small class="setup-muted-help setup-block-help">
                 收藏导入需要 API Key 和 JWT。
               </small>
-              <details class="setup-jwt-details">
+              <details class="setup-jwt-details disclosure-panel">
                 <summary class="setup-jwt-summary">如何获取 JWT</summary>
                 <ol class="setup-jwt-steps">
                   <li>打开 <a href="https://holodex.net/login" target="_blank"
@@ -338,7 +338,7 @@
                 <option value="235">其他单机 (235)</option>
               </select>
             </div>
-            <details class="setup-advanced"><summary>画质与代理（可选）</summary>
+            <details class="setup-advanced disclosure-panel"><summary>画质与代理（可选）</summary>
             <div class="control-group">
               <label for="setup-yt-quality">画质</label>
               <select id="setup-yt-quality">
@@ -385,7 +385,7 @@
                 <option value="235">其他单机 (235)</option>
               </select>
             </div>
-            <details class="setup-advanced"><summary>画质与代理（可选）</summary>
+            <details class="setup-advanced disclosure-panel"><summary>画质与代理（可选）</summary>
             <div class="control-group">
               <label for="setup-tw-region">代理区域</label>
               <select id="setup-tw-region">
@@ -439,7 +439,7 @@
             </div>
           </div>
 
-          <details class="setup-platform-card setup-advanced"><summary class="setup-platform-title">其他选项（可选）</summary>
+          <details class="setup-platform-card setup-advanced disclosure-panel"><summary class="setup-platform-title">其他选项（可选）</summary>
             <label class="toggle-label">
               <span class="toggle-switch">
                 <input type="checkbox" id="setup-lol-monitor">
@@ -1740,7 +1740,7 @@
                 <label for="yt-cookie-upload">YouTube Cookie</label>
                 <p id="yt-cookie-status" class="settings-help-text" aria-live="polite">正在读取…</p>
                 <input type="file" id="yt-cookie-upload" accept=".txt,text/plain">
-                <details><summary>粘贴 Cookie</summary><textarea id="yt-cookie-paste" rows="4" spellcheck="false" autocomplete="off" aria-label="Netscape Cookie 内容"></textarea></details>
+                <details class="disclosure-panel"><summary>粘贴 Cookie</summary><textarea id="yt-cookie-paste" rows="4" spellcheck="false" autocomplete="off" aria-label="Netscape Cookie 内容"></textarea></details>
                 <div class="session-check-actions"><button type="button" id="yt-cookie-save" class="btn-primary">保存 Cookie</button><button type="button" id="yt-cookie-clear" class="btn-secondary">清除</button></div>
                 <small class="settings-help-text">支持 Netscape 格式，自动保存并同步给 yt-dlp。</small>
                 <input type="hidden" id="config-yt-cookies-file" value="">
@@ -1838,7 +1838,7 @@
                 <figcaption class="hours-chart-title">上传列表按开播时段分配</figcaption>
                 <div class="hours-chart-plots"></div>
                 <p class="hours-chart-summary settings-help-text"></p>
-                <details class="hours-chart-table">
+                <details class="hours-chart-table disclosure-panel">
                   <summary>逐小时数据</summary>
                 </details>
               </figure>
@@ -1854,7 +1854,7 @@
               <div id="config-riot-api-group" class="settings-dependent-group">
                 <div class="credential-heading"><label for="config-riot-key">Riot API Key</label><div class="credential-state"><a href="https://developer.riotgames.com/" target="_blank" rel="noopener noreferrer" class="settings-help-link" aria-label="获取 riot API Key">获取</a><span id="config-clear-riot-key-status" class="sr-only" role="status">正在读取…</span><button type="button" id="config-clear-riot-key" class="btn-ghost compact-btn credential-clear" aria-label="清除已保存的Riot API Key" disabled>清除</button></div></div>
                 <input type="password" autocomplete="new-password" id="config-riot-key" placeholder="用于监控游戏内违禁词汇">
-                <details id="config-player-filter-group" class="control-group">
+                <details id="config-player-filter-group" class="control-group disclosure-panel">
                   <summary>玩家名称过滤关键词</summary>
                   <textarea id="config-player-filter" rows="5" aria-label="玩家名称过滤关键词" placeholder="每行一个关键词"></textarea>
                   <button type="button" id="save-player-filter" class="btn-secondary">保存过滤关键词</button>
@@ -2065,7 +2065,7 @@
             <p id="storage-state" class="settings-help-text" aria-live="polite"></p>
             <div class="settings-grid">
               <div class="control-group"><label for="storage-backup-password">备份密码</label><input type="password" id="storage-backup-password" autocomplete="new-password" placeholder="至少 12 个字符"><button type="button" id="storage-backup" class="btn-secondary">下载加密备份</button></div>
-              <details class="control-group"><summary>恢复备份</summary><input type="file" id="storage-restore-file" accept=".backup" aria-label="加密备份文件"><input type="password" id="storage-restore-password" autocomplete="off" placeholder="备份密码" aria-label="恢复备份密码"><button type="button" id="storage-restore" class="btn-secondary">恢复</button><small class="settings-help-text">仅能恢复到尚未完成配置的新安装。</small></details>
+              <details class="control-group disclosure-panel"><summary>恢复备份</summary><input type="file" id="storage-restore-file" accept=".backup" aria-label="加密备份文件"><input type="password" id="storage-restore-password" autocomplete="off" placeholder="备份密码" aria-label="恢复备份密码"><button type="button" id="storage-restore" class="btn-secondary">恢复</button><small class="settings-help-text">仅能恢复到尚未完成配置的新安装。</small></details>
             </div>
             <h3 class="subsection-title">防撞车设置</h3>
             <label class="toggle-label">
@@ -2314,7 +2314,7 @@
             <span>执行批次 <strong id="usage-batch-count">未知</strong></span>
             <span id="usage-activity-basis">去重口径未返回</span>
           </div>
-          <div id="usage-coverage-panel" class="usage-coverage"><p id="usage-coverage" class="usage-note" role="status"></p><details class="usage-data"><summary>来源覆盖</summary><div id="usage-coverage-nodes" class="usage-table-wrap"></div></details></div>
+          <div id="usage-coverage-panel" class="usage-coverage"><p id="usage-coverage" class="usage-note" role="status"></p><details class="usage-data disclosure-panel"><summary>来源覆盖</summary><div id="usage-coverage-nodes" class="usage-table-wrap"></div></details></div>
           <div id="usage-overview" class="usage-view"></div>
           <div id="usage-context" class="usage-view" hidden>
             <div class="usage-context-toolbar">
@@ -2379,7 +2379,7 @@
             <div class="analytics-kpis" id="analytics-kpis" aria-label="关键指标" aria-busy="true">
               <div class="empty-state">正在加载…</div>
             </div>
-            <details class="analytics-retention usage-data">
+            <details class="analytics-retention usage-data disclosure-panel">
               <summary id="analytics-retention"></summary>
               <div id="analytics-retention-tiers"></div>
               <p class="settings-help-text">保留政策与实际覆盖分开显示；历史覆盖取决于开始记录时间、节点与已保存的数据。</p>
@@ -2522,7 +2522,7 @@
               <nav data-notify-menu="assistants" aria-label="助手内容" hidden><span class="notify-nav-caption">参与与学习</span><button type="button" data-notify-page-link="assistants/qq">QQ 群与私聊</button><button type="button" data-notify-page-link="assistants/bili">B站直播间</button><button type="button" data-notify-page-link="assistants/common">学习与上下文</button><button type="button" data-notify-page-link="assistants/memory">QQ 记忆与成员</button><button type="button" data-learning-review data-notify-page-link="assistants/learning">最近学习</button></nav>
               <nav data-notify-menu="resources" aria-label="共用资源内容" hidden><span class="notify-nav-caption">能力与资料</span><button type="button" data-notify-page-link="resources/models">模型与判定</button><button type="button" data-notify-page-link="resources/persona">人格与表达</button><button type="button" data-notify-page-link="resources/knowledge">文档与梗词</button><button type="button" data-notify-page-link="resources/stickers">图库与素材</button><button type="button" data-notify-page-link="resources/search">联网搜索</button></nav>
               <p class="notify-sidebar-note">切换页面保留草稿。每项设置沿自己的范围保存。</p>
-              <details id="notify-pending-summary" class="notify-pending-summary" hidden><summary>其他待处理</summary><ul id="notify-pending-list"></ul></details>
+              <details id="notify-pending-summary" class="notify-pending-summary disclosure-panel" hidden><summary>其他待处理</summary><ul id="notify-pending-list"></ul></details>
             </aside>
             <div class="notify-workspace-main">
               <header class="notify-page-heading"><div><p class="page-eyebrow" id="notify-page-location">概览</p><h2 id="notify-page-title" tabindex="-1">通知与助手</h2><p id="notify-page-description">查看已有运行状态，再进入对应设置或最近学习。</p></div><button type="button" id="notify-page-back" class="btn-secondary compact-btn" hidden>返回来源页</button><p id="notify-page-scope" class="notify-scope-note">运行概况 · 只读</p></header>
@@ -2568,7 +2568,7 @@
                     <p id="notify-bili-nodes">等待节点状态</p><p id="notify-bili-sync"></p>
                     <p id="notify-bili-assistant">聊天回复状态待读取</p><p id="notify-bili-length">长度待确认</p><p>最近发送：<span id="notify-bili-delivery">本节点暂无发送结果</span></p>
                     <p id="notify-bili-delivery-scope" class="settings-help-text">本节点最近一次发送；其他节点的结果请到相应节点查看。</p>
-                    <details id="notify-bili-delivery-details" hidden><summary>投递详情</summary><p id="notify-bili-delivery-detail" class="settings-help-text"></p></details>
+                    <details class="disclosure-panel" id="notify-bili-delivery-details" hidden><summary>投递详情</summary><p id="notify-bili-delivery-detail" class="settings-help-text"></p></details>
                   </div>
                   <div class="notify-bili-shared">
                     <p class="settings-help-text">和群助手共用的设置</p>
@@ -2600,11 +2600,11 @@
                   <div class="notify-bili-memory-switches"><label><input id="notify-bili-episodic" type="checkbox" checked disabled> 记住直播间里的事</label><label><input id="notify-bili-members" type="checkbox" checked disabled> 记住观众备注</label></div>
                   <div class="control-group"><label for="notify-bili-memory-link">关联群记忆</label><select id="notify-bili-memory-link" aria-describedby="notify-bili-memory-link-status" disabled><option value="">本直播间（独立）</option></select><p class="settings-help-text">共享所选群的社区事件与成员备注；QQ 与 Bili 成员身份分别保存。</p><p id="notify-bili-memory-link-status" class="settings-help-text" role="status"></p></div>
                   </div>
-                  <details><summary>模型调用上限</summary><div class="notify-bili-limits">
+                  <details class="disclosure-panel"><summary>模型调用上限</summary><div class="notify-bili-limits">
                     <label><span><input id="notify-bili-task-limit-enabled" type="checkbox" disabled> 限制每小时回复任务</span><input id="notify-bili-task-limit" type="number" min="1" max="1200" value="60" inputmode="numeric" aria-label="每小时回复任务上限" aria-describedby="notify-bili-policy-error" disabled></label>
                     <label><span><input id="notify-bili-judge-limit-enabled" type="checkbox" checked disabled> 限制每小时接话判断</span><input id="notify-bili-judge-limit" type="number" min="1" max="1200" value="60" inputmode="numeric" aria-label="每小时接话判断上限" aria-describedby="notify-bili-policy-error" disabled></label>
                   </div></details>
-                  <details><summary>允许直播间使用的知识</summary><p class="settings-help-text">选择可供本直播间参考的文件；文件内容在共用知识库中编辑。</p><div id="notify-bili-sources" class="notify-bili-sources"></div></details>
+                  <details class="disclosure-panel"><summary>允许直播间使用的知识</summary><p class="settings-help-text">选择可供本直播间参考的文件；文件内容在共用知识库中编辑。</p><div id="notify-bili-sources" class="notify-bili-sources"></div></details>
                   <div class="notify-bili-policy-footer">
                     <p id="notify-bili-policy-error" class="settings-help-text is-invalid" role="alert" hidden></p>
                     <div class="notify-bili-actions"><button id="notify-bili-save" class="btn-primary" type="button" data-bili-action disabled>保存直播间设置</button><button id="notify-bili-reload" class="btn-ghost" type="button" data-bili-action>放弃草稿并重读</button><button id="notify-bili-policy-retry" class="btn-secondary" type="button" data-bili-action hidden>读取最新版本并保留草稿</button></div>
@@ -2614,7 +2614,7 @@
                 </section>
               </div>
               <div class="notify-bili-secondary">
-                <details id="notify-bili-memory-panel"><summary>本直播间的长期记忆</summary><div class="stack">
+                <details class="disclosure-panel" id="notify-bili-memory-panel"><summary>本直播间的长期记忆</summary><div class="stack">
                   <p id="notify-bili-memory-summary" class="settings-help-text" role="status">展开后读取</p>
                   <button id="notify-bili-memory-current" type="button" class="btn-secondary">打开本范围当前内容目录</button>
                   <p class="settings-help-text">当前目录可逐项编辑、停用或删除；这里保留称呼管理与来源 / 整域维护入口。</p>
@@ -2633,7 +2633,7 @@
                   <p id="notify-bili-memory-access" class="settings-help-text"></p>
                   <div class="notify-bili-actions"><button id="notify-bili-memory-refresh" type="button" class="btn-secondary" data-bili-action>刷新记忆</button><button id="notify-bili-memory-clear-origin" type="button" class="btn-ghost btn-danger" data-bili-action hidden>清除本直播间的贡献</button><button id="notify-bili-memory-clear" type="button" class="btn-ghost btn-danger" data-bili-action>清空本直播间记忆</button></div>
                 </div></details>
-                <details><summary>知识与输出预览</summary><div class="stack">
+                <details class="disclosure-panel"><summary>知识与输出预览</summary><div class="stack">
                   <label for="notify-bili-preview-input">预览问题或弹幕文字</label><textarea id="notify-bili-preview-input" rows="2" maxlength="2000" placeholder="例如：OreApo 是谁和谁？"></textarea>
                   <button id="notify-bili-preview" class="btn-secondary" type="button" data-bili-action>预览已保存的知识设置</button><pre id="notify-bili-preview-output" class="notify-bili-preview"></pre>
                   <p class="settings-help-text">不调用模型、不发送弹幕。输出使用已保存的知识与记忆，并按当前账号长度处理。</p>
@@ -3100,7 +3100,7 @@
                   <p id="notify-learning-overview" class="settings-help-text">按收到的信息整理人物、话题与事件。</p><button type="button" class="btn-secondary compact-btn" data-learning-review>查看最近学习变更</button>
                 </section>
 
-                <details class="notify-section" aria-labelledby="notify-llm-participation-title" id="notify-llm-participation" data-notify-pages="overview">
+                <details class="notify-section disclosure-panel" aria-labelledby="notify-llm-participation-title" id="notify-llm-participation" data-notify-pages="overview">
                   <summary><h3 class="subsection-title" id="notify-llm-participation-title">
                     <span>接话闸门</span>
                     <span class="cluster-badge" id="notify-llm-participation-count" role="status">0 个群</span>
@@ -3140,7 +3140,7 @@
                   <small class="settings-help-text is-invalid" id="notify-llm-participation-error" role="alert" hidden></small>
                 </details>
 
-                <details class="notify-section" aria-labelledby="notify-llm-context-title" id="notify-llm-context" data-notify-pages="overview">
+                <details class="notify-section disclosure-panel" aria-labelledby="notify-llm-context-title" id="notify-llm-context" data-notify-pages="overview">
                   <summary><h3 class="subsection-title" id="notify-llm-context-title"><span>上一条回复带了什么</span></h3></summary>
                   <p class="settings-help-text">每个群最近一次回复时，模型拿到的参考分节和大小。只有名字和字数，不存正文。</p>
                   <ol class="notify-llm-context-list" id="notify-llm-context-list"></ol>
@@ -3175,7 +3175,7 @@
                     <small class="settings-help-text" id="notify-llm-talk-judge-note" hidden>点名与续话识别需要接话判定；关闭判定时，未 @ 消息按插话处理。</small>
                     <div class="notify-llm-talk-notice" id="notify-llm-talk-migration" hidden><small class="settings-help-text">插话意愿已改为连续刻度；旧版话少／适中／话多对应 25／50／100，旧句数上限不再适用。</small><button type="button" class="btn-ghost compact-btn" id="notify-llm-talk-migration-dismiss">知道了</button></div>
                   </fieldset>
-                  <details class="notify-llm-talk-advanced" id="notify-llm-talk-advanced">
+                  <details class="notify-llm-talk-advanced disclosure-panel" id="notify-llm-talk-advanced">
                     <summary>高级 · 留意后续与调用限制</summary>
                     <div class="notify-llm-talk-advanced-body">
                       <div class="control-group">
@@ -3295,7 +3295,7 @@
 
               <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" role="tabpanel" aria-labelledby="notify-llm-tab-persona" tabindex="0" data-notify-pages="resources/persona resources/stickers" hidden>
                 <div class="notify-page-fragment" data-notify-pages="resources/persona">
-                <details class="notify-section" id="notify-character-panel">
+                <details class="notify-section disclosure-panel" id="notify-character-panel">
                   <summary>自我身份与角色素材</summary>
                   <p id="notify-character-access" class="settings-help-text"></p>
                   <div class="notify-character-toolbar">
@@ -3367,7 +3367,7 @@
                   <h3 class="subsection-title">学习风格与管理约束</h3>
                   <p class="settings-help-text">基础身份由人格卡决定，学习的表达习惯与管理员约束可以单独查看、修订和撤销。</p>
                   <button type="button" class="btn-secondary compact-btn" data-learning-review>查看风格与约束的变更</button>
-                  <details id="notify-learning-admin-panel">
+                  <details class="disclosure-panel" id="notify-learning-admin-panel">
                     <summary>可信管理员 <span id="notify-learning-admin-count"></span></summary>
                     <p class="notify-admin-help">管理员可在指定群或直播间调整助手的学习风格与约束。授权只对所选范围有效。</p>
                     <ul id="notify-learning-admin-list" class="notify-admin-grant-list" aria-label="已授权管理员"></ul>
@@ -3383,7 +3383,7 @@
                       <button id="notify-learning-admin-save" type="button" class="btn-secondary">添加管理员</button>
                       <button id="notify-learning-admin-reload" type="button" class="btn-ghost">重新读取授权</button>
                     </div>
-                    <details>
+                    <details class="disclosure-panel">
                       <summary>按平台标识撤销</summary>
                       <p class="notify-admin-help">填写上方授权范围和账号标识，可撤销对应授权；通常直接使用列表中的「撤销」即可。</p>
                       <button id="notify-learning-admin-remove" type="button" class="btn-ghost btn-danger compact-btn">撤销填写的账号</button>
@@ -3412,7 +3412,7 @@
 
                   <div class="notify-llm-persona-list" id="notify-llm-persona-list"></div>
                   <p class="settings-help-text notify-watch-empty" id="notify-llm-persona-empty">还没有自己的人格卡；内置卡可以直接编辑，也可以「另存为」一张。</p>
-                  <details class="notify-llm-knowledge-import" id="notify-llm-persona-presets">
+                  <details class="notify-llm-knowledge-import disclosure-panel" id="notify-llm-persona-presets">
                     <summary>从公开预设安装</summary>
                     <p class="settings-help-text" id="notify-llm-persona-presets-health" role="status"></p>
                     <div class="notify-sticker-toolbar">
@@ -3542,7 +3542,7 @@
                       <button id="notify-sticker-move" type="button" class="btn-ghost compact-btn">移动所选</button>
                       <button id="notify-sticker-delete" type="button" class="btn-ghost compact-btn btn-danger">删除所选</button>
                     </div>
-                    <details class="notify-sticker-upload"><summary>上传图片</summary>
+                    <details class="notify-sticker-upload disclosure-panel"><summary>上传图片</summary>
                       <p class="settings-help-text">先选择一个分类。可多选图片，单张最多 8 MiB；名字留空时使用文件名。每张最多 4 个标签，每个最多 8 字。</p>
                       <div class="notify-sticker-toolbar">
                         <input id="notify-sticker-upload-name" type="text" maxlength="64" placeholder="图片名字（可留空）" aria-label="图片名字">
@@ -3558,7 +3558,7 @@
                     <div class="notify-sticker-toolbar"><input id="notify-sticker-community-search" type="search" placeholder="查找社区表情包" aria-label="查找社区表情包"><button id="notify-sticker-community-refresh" type="button" class="btn-ghost compact-btn">刷新资源广场</button></div>
                     <p class="settings-help-text" id="notify-sticker-community-health" role="status"></p>
                     <div id="notify-sticker-community-list" class="notify-sticker-community-list"></div>
-                    <details><summary>从公开 GitHub 仓库安装</summary>
+                    <details class="disclosure-panel"><summary>从公开 GitHub 仓库安装</summary>
                       <div class="notify-sticker-editor">
                         <label>仓库<input id="notify-sticker-github-repo" type="text" placeholder="owner/repo 或 GitHub 仓库地址"></label>
                         <label>分支或标签<input id="notify-sticker-github-ref" type="text" value="main"></label>
@@ -3566,7 +3566,7 @@
                         <button id="notify-sticker-github-install" type="button" class="btn-ghost compact-btn">安装来源</button>
                       </div>
                     </details>
-                    <details><summary>导入 ZIP 表情包</summary>
+                    <details class="disclosure-panel"><summary>导入 ZIP 表情包</summary>
                       <p class="settings-help-text">ZIP 内包含 manifest.json 和 memes/分类/图片。最多 128 MiB；同名包不会覆盖。</p>
                       <div class="notify-sticker-toolbar"><input id="notify-sticker-import-file" type="file" accept=".zip,application/zip" aria-label="选择 ZIP 表情包"><button id="notify-sticker-import" type="button" class="btn-ghost compact-btn">导入 ZIP</button></div>
                     </details>
@@ -3656,7 +3656,7 @@
                   <p class="settings-help-text">与共用 AI 设置一起保存；搜索还需可用的搜索提供商。</p>
                   <button type="button" class="btn-secondary" data-learning-review>查看最近学习变更</button>
                 </section>
-                <details id="notify-learning-panel" class="notify-section" data-notify-pages="assistants/learning" open>
+                <details id="notify-learning-panel" class="notify-section disclosure-panel" data-notify-pages="assistants/learning" open>
                   <summary>学习与审查</summary>
                   <p id="notify-learning-summary" class="settings-help-text">点击刷新读取变更</p>
                   <p class="settings-help-text">变更记录说明当时改了什么。当前已保存内容可直接参考，无需转存；删除当前内容、撤销修改与清理历史分别处理。</p>
@@ -3669,11 +3669,11 @@
                     <a href="/api/notify/llm/learning/export" class="btn-ghost" download>导出公开知识文本</a>
                   </div>
                   <p id="notify-learning-message" class="settings-help-text" role="status" aria-live="polite"></p>
-                  <div class="notify-content-actions"><button id="notify-learning-history-select" type="button" class="btn-ghost">选择本页记录</button><button id="notify-learning-clear-selected" type="button" class="btn-ghost btn-danger">清理所选记录</button><details><summary>管理记录</summary><button id="notify-learning-clear-all" type="button" class="btn-ghost btn-danger">清理全部变更记录</button></details></div>
+                  <div class="notify-content-actions"><button id="notify-learning-history-select" type="button" class="btn-ghost">选择本页记录</button><button id="notify-learning-clear-selected" type="button" class="btn-ghost btn-danger">清理所选记录</button><details class="disclosure-panel"><summary>管理记录</summary><button id="notify-learning-clear-all" type="button" class="btn-ghost btn-danger">清理全部变更记录</button></details></div>
                   <section id="notify-learning-clear-preview" class="notify-content-confirmation" aria-label="清理历史预览" hidden></section>
                   <div class="notify-learning-review"><div><div id="notify-learning-list" class="notify-learning-list"></div><p id="notify-learning-empty" class="settings-help-text">尚未读取学习变更。</p></div><section id="notify-learning-detail" class="notify-learning-detail" hidden></section></div>
                   <div class="notify-content-actions"><button id="notify-learning-history-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-learning-history-next" type="button" class="btn-ghost" disabled>下一页</button></div>
-                  <details class="notify-learning-batch-details"><summary>执行批次与用量</summary><div id="notify-learning-batches"></div></details>
+                  <details class="notify-learning-batch-details disclosure-panel"><summary>执行批次与用量</summary><div id="notify-learning-batches"></div></details>
                 </details>
                 <section class="notify-section" aria-labelledby="notify-llm-memory-knobs-title" data-notify-pages="assistants/common">
                   <h3 class="subsection-title" id="notify-llm-memory-knobs-title">
@@ -3695,7 +3695,7 @@
                       <input type="number" id="notify-llm-memory-idle-secs" min="60" max="86400" step="1" inputmode="numeric">
                     </div>
                   </div>
-                  <details class="notify-llm-memory-advanced">
+                  <details class="notify-llm-memory-advanced disclosure-panel">
                     <summary>私聊上下文</summary>
                     <p class="settings-help-text">私聊保留最近的问答轮次；记录保留时间沿用上面的设置。</p>
                     <div class="notify-llm-memory-knobs">
@@ -3720,7 +3720,7 @@
                       <label class="notify-content-search">查找主题或正文<input id="notify-content-query" type="search" maxlength="128" placeholder="服务器查询全部当前内容" autocomplete="off"></label>
                       <button id="notify-content-refresh" type="button" class="btn-secondary">重新读取</button>
                     </div>
-                    <details class="notify-content-filters"><summary>类型与状态筛选</summary><div class="notify-content-toolbar">
+                    <details class="notify-content-filters disclosure-panel"><summary>类型与状态筛选</summary><div class="notify-content-toolbar">
                       <label>类型<select id="notify-content-kind"><option value="">全部类型</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="admin_rule">管理员约束</option><option value="character_association">角色关联</option><option value="character_profile">角色资料</option></select></label>
                       <label>状态<select id="notify-content-status"><option value="">当前内容（不含停用 / 撤销）</option><option value="usable">可供参考</option><option value="unusable">当前不可采用（含到期 / 来源失效）</option><option value="candidate">待核对</option><option value="disabled">已停用</option><option value="retracted">已撤销</option><option value="all">全部状态</option></select></label>
                     </div></details>
@@ -3731,7 +3731,7 @@
                     <div id="notify-content-browser" class="notify-content-browser"><div class="notify-content-results"><div id="notify-content-list" class="notify-content-list"></div><p id="notify-content-empty" class="settings-help-text">尚未读取当前目录。</p><div class="notify-content-actions"><button id="notify-content-prev" type="button" class="btn-ghost" disabled>上一页</button><button id="notify-content-next" type="button" class="btn-ghost" disabled>下一页</button></div></div><section id="notify-content-detail" class="notify-content-detail" aria-label="当前条目详情" hidden></section></div>
                     <section id="notify-content-confirmation" class="notify-content-confirmation" role="region" aria-label="管理影响预览" hidden></section>
                   </section>
-                  <details class="notify-content-legacy"><summary>人物与称呼、原有记忆及维护</summary>
+                  <details class="notify-content-legacy disclosure-panel"><summary>人物与称呼、原有记忆及维护</summary>
                   <h3 class="subsection-title" id="notify-llm-memory-title">
                     <span>人物与称呼</span>
                     <span class="cluster-badge" id="notify-llm-memory-count" role="status">0 条</span>
@@ -3772,7 +3772,7 @@
                     <span class="notify-save-mode" data-mode="instant" title="删除记忆会立即提交">删除即时生效</span>
                     <small class="settings-help-text is-invalid" id="notify-llm-memory-error" role="alert" hidden></small>
                   </div>
-                  <details class="notify-llm-memory-advanced">
+                  <details class="notify-llm-memory-advanced disclosure-panel">
                     <summary>长期记忆的保留规则</summary>
                     <div class="notify-llm-memory-knobs">
                       <div class="control-group">
@@ -3807,7 +3807,7 @@
                   <p id="notify-publication-message" class="settings-help-text" role="status" aria-live="polite"></p>
                   <div id="notify-publication-draft" hidden></div>
                   <section id="notify-publication-preview" class="notify-publication-preview" hidden></section>
-                  <details id="notify-publication-export"><summary>审阅并生成知识包文件</summary><p class="settings-help-text">选择已保存的公开资料并核对版本和授权。生成 ZIP 文件不会安装、导入或自动同步到其他节点。</p><button id="notify-publication-documents" type="button" class="btn-secondary">读取可选文档</button><div id="notify-publication-files"></div><div class="notify-content-toolbar"><label>包标识<input id="notify-publication-pack-id" type="text" maxlength="64" placeholder="streamer-relationships"></label><label>标题<input id="notify-publication-pack-title" type="text" maxlength="80"></label><label>版本<input id="notify-publication-pack-version" type="text" maxlength="64" placeholder="1.0.0"></label><label>授权说明<input id="notify-publication-pack-license" type="text" maxlength="128"></label><label>署名<input id="notify-publication-pack-attribution" type="text" maxlength="256"></label></div><label><input id="notify-publication-public-confirmed" type="checkbox">已核对所选文档可公开分享，包含的署名与授权正确</label><div class="notify-content-actions"><button id="notify-publication-download" type="button" class="btn-primary" disabled>生成知识包文件</button></div><p id="notify-publication-export-message" class="settings-help-text" role="status"></p></details>
+                  <details class="disclosure-panel" id="notify-publication-export"><summary>审阅并生成知识包文件</summary><p class="settings-help-text">选择已保存的公开资料并核对版本和授权。生成 ZIP 文件不会安装、导入或自动同步到其他节点。</p><button id="notify-publication-documents" type="button" class="btn-secondary">读取可选文档</button><div id="notify-publication-files"></div><div class="notify-content-toolbar"><label>包标识<input id="notify-publication-pack-id" type="text" maxlength="64" placeholder="streamer-relationships"></label><label>标题<input id="notify-publication-pack-title" type="text" maxlength="80"></label><label>版本<input id="notify-publication-pack-version" type="text" maxlength="64" placeholder="1.0.0"></label><label>授权说明<input id="notify-publication-pack-license" type="text" maxlength="128"></label><label>署名<input id="notify-publication-pack-attribution" type="text" maxlength="256"></label></div><label><input id="notify-publication-public-confirmed" type="checkbox">已核对所选文档可公开分享，包含的署名与授权正确</label><div class="notify-content-actions"><button id="notify-publication-download" type="button" class="btn-primary" disabled>生成知识包文件</button></div><p id="notify-publication-export-message" class="settings-help-text" role="status"></p></details>
                 </section>
                 <div class="notify-llm-actions" data-notify-pages="resources/knowledge"><button type="button" class="btn-secondary compact-btn" data-learning-review="knowledge">查看知识修订</button><button type="button" class="btn-secondary compact-btn" data-learning-review="glossary">查看梗词修订</button></div>
                 <section class="notify-section notify-llm-knowledge-manager" aria-labelledby="notify-llm-knowledge-title" data-notify-pages="resources/knowledge">
@@ -3836,12 +3836,12 @@
                     <p class="settings-help-text" id="notify-llm-knowledge-editor-result" role="status" aria-live="polite"></p>
                     <small class="settings-help-text is-invalid" id="notify-llm-knowledge-editor-error" role="alert" hidden></small>
                   </section>
-                  <details class="notify-llm-knowledge-import"><summary>上传已有文档</summary>
+                  <details class="notify-llm-knowledge-import disclosure-panel"><summary>上传已有文档</summary>
                     <div class="notify-llm-knowledge-upload"><div class="control-group"><label for="notify-llm-knowledge-title-input">名称</label><input id="notify-llm-knowledge-title-input" type="text" maxlength="80" placeholder="留空使用文件名"></div><div class="control-group"><label for="notify-llm-knowledge-file">文档文件</label><input id="notify-llm-knowledge-file" type="file" accept=".md,.txt,text/plain,text/markdown"></div></div>
                     <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-knowledge-scope" id="notify-llm-knowledge-scope-groups">指定助手群</label><div id="notify-llm-knowledge-scope-list" hidden></div></fieldset>
                     <div class="notify-llm-actions"><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-upload">上传文档</button><p class="settings-help-text" id="notify-llm-knowledge-result" role="status" aria-live="polite"></p></div><small class="settings-help-text is-invalid" id="notify-llm-knowledge-error" role="alert" hidden></small>
                   </details>
-                  <details class="notify-llm-knowledge-import" id="notify-llm-packs-install-panel">
+                  <details class="notify-llm-knowledge-import disclosure-panel" id="notify-llm-packs-install-panel">
                     <summary>安装知识包到本机</summary>
                     <p class="settings-help-text" id="notify-llm-packs-install-health" role="status"></p>
                     <p class="settings-help-text">写入本机知识包目录，不导入知识库。导入后的文档在列表中编辑；远程索引不覆盖本机内容。</p>
@@ -3852,13 +3852,13 @@
                     <label class="notify-llm-check-row"><input type="checkbox" id="notify-llm-packs-install-overwrite">覆盖同名知识包</label>
                     <div class="notify-llm-actions"><button type="button" class="btn-ghost compact-btn" id="notify-llm-packs-install-submit">安装到本机</button><p class="settings-help-text" id="notify-llm-packs-install-result" role="status" aria-live="polite"></p></div>
                   </details>
-                  <details class="notify-llm-knowledge-import" id="notify-llm-knowledge-import-panel"><summary>从本机知识包导入</summary>
+                  <details class="notify-llm-knowledge-import disclosure-panel" id="notify-llm-knowledge-import-panel"><summary>从本机知识包导入</summary>
                     <p class="settings-help-text">将所选文档导入知识库。仅安装到本机的包不会导入。</p>
                     <div class="control-group"><label for="notify-llm-knowledge-import-pack">知识包</label><select id="notify-llm-knowledge-import-pack"></select></div><div class="notify-llm-import-files" id="notify-llm-knowledge-import-files"></div>
                     <fieldset class="notify-llm-knowledge-scope"><legend>适用范围</legend><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-all" checked>全部助手群</label><label class="notify-llm-check-row"><input type="radio" name="notify-llm-import-scope" id="notify-llm-knowledge-import-scope-groups">指定助手群</label><div id="notify-llm-knowledge-import-scope-list" hidden></div></fieldset><button type="button" class="btn-ghost compact-btn" id="notify-llm-knowledge-import-submit">导入到知识库</button>
                   </details>
                   <small class="settings-help-text is-invalid" id="notify-llm-knowledge-operation-error" role="alert" hidden></small>
-                  <details class="notify-llm-knowledge-import"><summary>模型主动查询</summary>
+                  <details class="notify-llm-knowledge-import disclosure-panel"><summary>模型主动查询</summary>
                     <div class="notify-llm-kb-tools" id="notify-llm-kb-tools"><label class="notify-llm-check-row"><input type="checkbox" id="notify-llm-kb-search-enabled"><span id="notify-llm-kb-search-label">让模型自己查知识库</span></label><small class="settings-help-text" id="notify-llm-kb-search-help">模型可主动查询允许本群使用的说明和梗词文档。</small><p class="notify-llm-kb-tools-meta" id="notify-llm-kb-tools-meta" role="status"><span id="notify-llm-kb-tools-max-uses">每轮最多 1 次</span><span class="cluster-badge" id="notify-llm-kb-stats-ok">命中 0</span><span class="cluster-badge" id="notify-llm-kb-stats-empty">空 0</span><span class="cluster-badge" id="notify-llm-kb-stats-fail">失败 0</span><small id="notify-llm-kb-tools-since"></small></p></div>
                     <label class="notify-llm-check-row"><input type="checkbox" id="notify-llm-meme-lookup-enabled"><span id="notify-llm-meme-lookup-label">允许查公网梗词</span></label><small class="settings-help-text" id="notify-llm-meme-lookup-help">本地文档未找到时，可主动查询公网梗词库。</small>
                   </details>
@@ -3950,14 +3950,28 @@
                         <dd>发送 QQ 视频或 B站视频链接，并明确说「总结这个视频」。普通分享不会下载视频。</dd>
                       </div>
                     </dl>
-                    <details class="notify-llm-media-details" id="notify-llm-media-details">
+                    <details class="notify-llm-media-details disclosure-panel" id="notify-llm-media-details">
                       <summary>采样与内容边界</summary>
-                      <ul>
-                        <li>GIF / WebP 动图最多取 4 帧。达到处理上限或解码失败时，只能参考已读取的开头片段。</li>
-                        <li>视频每次最多取 6 帧，取帧区间不超过 5 分钟。超过 5 分钟的视频须指定片段，例如「总结这个视频 00:30-01:30」；未指定时不抽取画面。</li>
-                        <li>视频不做语音转写；B站视频可参考能取得的标题和现有字幕，QQ 视频没有字幕补充。采样画面不能代表完整内容。</li>
-                        <li>转发与引用只读取 QQ 提供的内容，缺失正文不会补抓。视频请求需有一个明确目标，仅限 QQ 消息，直播间弹幕不处理视频。</li>
-                      </ul>
+                      <div class="disclosure-sections notify-media-limits">
+                        <section class="notify-media-limit">
+                          <div class="notify-media-limit-head"><h5>动图采样</h5><span class="notify-media-limit-badge">最多 4 帧</span></div>
+                          <div class="notify-media-samples" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+                          <p>GIF / WebP 按时间取样。达到处理上限或解码失败时，只能参考已读取的开头片段。</p>
+                        </section>
+                        <section class="notify-media-limit">
+                          <div class="notify-media-limit-head"><h5>视频片段</h5><span class="notify-media-limit-badge">最多 6 帧 · 5 分钟内</span></div>
+                          <div class="notify-media-samples" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+                          <p>超过 5 分钟的视频须指定片段，例如「总结这个视频 00:30-01:30」；未指定时不抽取画面。采样画面不能代表完整内容。</p>
+                        </section>
+                        <section class="notify-media-limit">
+                          <div class="notify-media-limit-head"><h5>声音与字幕</h5><span class="notify-media-limit-badge">不做语音转写</span></div>
+                          <dl class="notify-media-evidence"><div><dt>B站视频</dt><dd>能取得的标题、现有字幕</dd></div><div><dt>QQ 视频</dt><dd>没有字幕补充</dd></div></dl>
+                        </section>
+                        <section class="notify-media-limit">
+                          <div class="notify-media-limit-head"><h5>转发与引用</h5><span class="notify-media-limit-badge">仅用已提供内容</span></div>
+                          <p>只读取 QQ 提供的内容，缺失正文不会补抓。视频请求需有一个明确目标，仅限 QQ 消息，直播间弹幕不处理视频。</p>
+                        </section>
+                      </div>
                     </details>
                   </div>
                   <div class="notify-llm-vision-test">
@@ -4066,7 +4080,31 @@
                 <small class="settings-help-text is-invalid" id="notify-llm-config-error" role="alert" hidden></small>
               </div>
             </div>
-            <details class="notify-save-legend"><summary>查看保存范围</summary><p>共用 AI 一次保存参与开关、群模式、学习与上下文、模型角色、名字与置顶、知识用法和素材收集等跨页草稿。通知设置另行保存；「即时生效」直接提交。直播间、文档、人格、提供商、搜索和判定在各自卡片保存。</p></details>
+            <details class="notify-save-legend disclosure-panel">
+              <summary>查看保存范围</summary>
+              <div class="disclosure-sections notify-save-scopes">
+                <section class="notify-save-scope-guide">
+                  <h4>共用 AI</h4>
+                  <ol class="notify-save-flow" aria-label="共用 AI 保存流程"><li>编辑跨页草稿</li><li>保存共用 AI</li><li>生效</li></ol>
+                  <p>参与开关、群模式、学习与上下文、模型角色、名字与置顶、知识用法和素材收集等，一次保存。</p>
+                </section>
+                <section class="notify-save-scope-guide">
+                  <h4>通知设置</h4>
+                  <ol class="notify-save-flow" aria-label="通知设置保存流程"><li>编辑通知草稿</li><li>保存通知设置</li><li>生效</li></ol>
+                  <p>通知设置另行保存，有自己的保存按钮。</p>
+                </section>
+                <section class="notify-save-scope-guide">
+                  <h4>即时操作</h4>
+                  <ol class="notify-save-flow" aria-label="即时操作流程"><li>执行标为即时生效的操作</li><li>直接提交</li></ol>
+                  <p>标为「即时生效」的操作直接提交，无需再保存整页。</p>
+                </section>
+                <section class="notify-save-scope-guide">
+                  <h4>各卡片独立保存</h4>
+                  <ol class="notify-save-flow" aria-label="独立卡片保存流程"><li>编辑当前卡片</li><li>在该卡片保存</li></ol>
+                  <p>直播间、文档、人格、提供商、搜索和判定分别保存。</p>
+                </section>
+              </div>
+            </details>
           </div>
             </div>
           </div>
@@ -4171,7 +4209,7 @@
           <label for="holodex-jwt-input">JWT Token</label>
           <input type="password" id="holodex-jwt-input" placeholder="粘贴 Holodex JWT">
         </div>
-        <details class="holodex-login-help">
+        <details class="holodex-login-help disclosure-panel">
           <summary>如何获取 JWT</summary>
           <ol>
             <li>点击下方的「打开 Holodex」并完成登录</li>

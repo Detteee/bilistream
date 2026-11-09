@@ -669,7 +669,7 @@ function renderStatus() {
     rows.push(row(writer.label, writer.text, { valueClass: writer.warn ? 'is-skipped' : '' }));
     const details = document.createElement('details');
     details.id = 'notify-bot-readiness';
-    details.className = 'notify-bot-readiness';
+    details.className = 'notify-bot-readiness disclosure-panel';
     details.open = document.getElementById(details.id)?.open === true;
     const summary = document.createElement('summary');
     summary.textContent = `同步与接管 · ${botProfileSummary(s)}`;

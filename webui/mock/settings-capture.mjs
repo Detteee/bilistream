@@ -13,6 +13,7 @@ import { checkNotifyScopes } from './notify-scope-checks.mjs';
 import { checkQqMemoryAdministrators } from './qq-admin-checks.mjs';
 import { checkContentManagement } from './content-checks.mjs';
 import { checkCharacterBaseline, checkCharacterPublication, checkCharacters, checkCharacterUploads } from './character-checks.mjs';
+import { checkDisclosures } from './disclosure-checks.mjs';
 
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -22,6 +23,9 @@ const captureDir = process.argv[2] || '/tmp/bilistream-llm-settings-ui/controls'
 await mkdir(captureDir, { recursive: true });
 const browser = spawn(process.env.FIREFOX || 'firefox', ['--headless', '--no-remote', '--profile', profile, '--remote-debugging-port', '0']);
 let socket;
+let evaluate;
+let capture;
+const browserErrors = [];
 try {
   const address = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('Firefox startup timeout')), 20000);
@@ -34,6 +38,7 @@ try {
   const pending = new Map();
   socket.onmessage = ({ data }) => {
     const message = JSON.parse(data), call = pending.get(message.id);
+    if (message.method === 'log.entryAdded' && message.params.type === 'javascript' && message.params.level === 'error') browserErrors.push(message.params.text);
     if (call) { pending.delete(message.id); clearTimeout(call.timer); message.type === 'error' ? call.reject(new Error(message.message)) : call.resolve(message.result); }
   };
   const command = (method, params) => new Promise((resolve, reject) => {
@@ -69,9 +74,9 @@ try {
         headers: [{ name: 'Content-Type', value: { type: 'string', value: 'image/png' } }], body: { type: 'base64', value: placeholder } });
     operation.catch(error => console.error(error.message));
   });
-  await command('session.subscribe', { events: ['network.beforeRequestSent'] });
+  await command('session.subscribe', { events: ['network.beforeRequestSent', 'log.entryAdded'] });
   await command('network.addIntercept', { phases: ['beforeRequestSent'], contexts: [context] });
-  const evaluate = async expression => {
+  evaluate = async expression => {
     const result = await command('script.evaluate', { expression, target: { context }, awaitPromise: true });
     if (result.type === 'exception') throw new Error(result.exceptionDetails.text);
     return result.result?.value;
@@ -83,7 +88,7 @@ try {
     }
     throw new Error(`UI condition timed out: ${expression}`);
   };
-  const capture = async path => {
+  capture = async path => {
     await new Promise(resolve => setTimeout(resolve, 250));
     const { data } = await command('browsingContext.captureScreenshot', { context, origin: 'viewport' });
     await writeFile(path, Buffer.from(data, 'base64'));
@@ -101,7 +106,8 @@ try {
       heldStickerRequest = null;
       await command('network.continueRequest', { request });
     } };
-  if (process.env.MOCK_CHECKS === 'characters-baseline') await checkCharacterBaseline(tools);
+  if (process.env.MOCK_CHECKS === 'disclosures') await checkDisclosures(tools);
+  else if (process.env.MOCK_CHECKS === 'characters-baseline') await checkCharacterBaseline(tools);
   else if (process.env.MOCK_CHECKS === 'characters') await checkCharacters(tools);
   else if (process.env.MOCK_CHECKS === 'character-uploads') await checkCharacterUploads(tools);
   else if (process.env.MOCK_CHECKS === 'characters-publication') await checkCharacterPublication(tools);
@@ -121,8 +127,14 @@ try {
     await checkResourceDetails(tools);
     await checkQqMemoryAdministrators(tools);
   }
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, themes: ['dark', 'light'], widths: [375, 1440],
-    injectedKnowledgeReadFailures }, null, 2));
+  if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suite: process.env.MOCK_CHECKS || 'settings', themes: ['dark', 'light'], widths: [375, 1440],
+    injectedKnowledgeReadFailures, browserErrors }, null, 2));
+} catch (error) {
+  if (capture) await capture(join(captureDir, 'failure.png')).catch(() => {});
+  await writeFile(join(captureDir, 'failure-state.json'), JSON.stringify({ error: error.message, browserErrors,
+    state: evaluate ? await evaluate('JSON.stringify({active:document.querySelector(".view.is-active")?.id,focus:document.activeElement?.id})').catch(() => '') : '' }, null, 2));
+  throw error;
 } finally {
   socket?.close(); browser.kill(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve));
   await rm(profile, { recursive: true, force: true });

@@ -85,7 +85,7 @@ export async function checkMediaSettings({ base, context, command, evaluate, wai
           return (Math.max(foreground,background)+.05)/(Math.min(foreground,background)+.05);
         };
         return { overflow: document.documentElement.scrollWidth > innerWidth + 1,
-          guideContrast: contrast('dd'), detailContrast: contrast('li'), summaryContrast: contrast('summary'),
+          guideContrast: contrast('dd'), detailContrast: contrast('.notify-media-limit p'), summaryContrast: contrast('summary'),
           open: ${element('notify-llm-media-details')}.open };
       })())`));
       assert.equal(measured.overflow, false);

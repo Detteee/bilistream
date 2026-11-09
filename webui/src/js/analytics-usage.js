@@ -139,7 +139,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     legend.append(mark);
   }
   summary.head.append(legend);
-  const trendData = element('details', 'usage-data');
+  const trendData = element('details', 'usage-data disclosure-panel');
   trendData.id = 'usage-trend-data';
   trendData.append(element('summary', '', '查看趋势数据表'));
   const trendTable = element('div', 'usage-table-wrap');
@@ -181,7 +181,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     heatmapLegend.append(key);
   }
   heatmapFigure.append(heatmapScroll, heatmapLegend);
-  const heatmapData = element('details', 'usage-data');
+  const heatmapData = element('details', 'usage-data disclosure-panel');
   heatmapData.id = 'usage-heatmap-data';
   heatmapData.append(element('summary', '', '查看每日数据表'));
   const heatmapTable = element('div', 'usage-table-wrap');

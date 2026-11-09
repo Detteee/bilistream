@@ -135,6 +135,29 @@ test('unchanged learning refresh keeps detail identity and scroll',async()=>{
   assert.equal(host.children[0],heading);assert.equal(host.scrollTop,91);
 });
 
+test('evidence cards keep observed and occurred dates distinct without fetching on expansion',async()=>{
+  const evidence=[
+    {label:'群内消息',observed_at:1700000000,occurred_at:null,excerpt:'原始群消息'},
+    {label:'公开来源',observed_at:1700000100,occurred_at:1700000000,excerpt:'已取得的来源正文',query:'公开术语',provider:'fixture',page:true,url:'https://example.org/source'},
+  ];
+  const reads=[];const writes=[];
+  const env=reviewHarness(async operation=>{reads.push(operation);return ok(operation==='learning_list'?{changes:[change()]}:{...detail(),evidence});},async(...args)=>{writes.push(args);return ok({});});
+  await env.controller.refresh();await env.controller.open('first');
+  const sources=env.get('detail').children.find(node=>node.tagName==='DETAILS'&&node.dataset.learningSection==='evidence');
+  const timeline=sources.children[1];assert.equal(timeline.tagName,'OL');assert.equal(timeline.children.length,2);
+  const [message,page]=timeline.children;assert.equal(message.tagName,'LI');
+  assert.equal(message.children[0].textContent,'群内消息');
+  const facts=message.children[1].children.map(row=>row.children.map(node=>node.textContent));
+  assert.equal(facts[0][0],'收录时间');assert.notEqual(facts[0][1],'—');assert.deepEqual(facts[1],['发生时间','未记录']);
+  assert.equal(message.children[2].textContent,'原始群消息');
+  const pageFacts=Object.fromEntries(page.children[1].children.map(row=>row.children.map(node=>node.textContent)));
+  assert.equal(pageFacts['检索词'],'公开术语');assert.equal(pageFacts['检索提供商'],'fixture');assert.equal(pageFacts['采用内容'],'页面正文');
+  assert.notEqual(pageFacts['发生时间'],'未记录');assert.equal(page.children.at(-1).href,'https://example.org/source');
+  const before=reads.length;sources.open=true;await env.controller.refresh();
+  assert.equal(env.get('detail').children.find(node=>node.dataset.learningSection==='evidence'),sources);
+  assert.equal(sources.open,true);assert.equal(reads.length,before+2,'only explicit refresh reads overview and selected detail');assert.equal(writes.length,0);
+});
+
 test('diff keeps context and shows exact removed and added lines independently', () => {
   assert.deepEqual(changeDiff('主题\n45\n结束','主题\n50\n结束'),[
     {kind:'same',text:'主题'},{kind:'removed',text:'45'},{kind:'added',text:'50'},{kind:'same',text:'结束'},

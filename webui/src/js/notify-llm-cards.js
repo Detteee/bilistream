@@ -339,7 +339,7 @@ function providerEditor(doc, provider, options = {}) {
   editor.append(keyField);
 
   const details = doc.createElement('details');
-  details.className = 'notify-llm-provider-details';
+  details.className = 'notify-llm-provider-details disclosure-panel';
   details.open = false;
   const summary = doc.createElement('summary');
   summary.className = 'notify-llm-provider-summary';
@@ -1018,7 +1018,7 @@ function renderMemoryInto(doc, els, current, disabled = false) {
       if(!draft || !draft.dirty && !draft.pending && !draft.saving){draft={name:item.names?.preferred?.value || '',revision:item.names?.revision || 0,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
       if(draft.pending && sameSharedBinding(draft.binding,current) && (item.names?.revision || 0)>draft.revision && (item.names?.preferred?.value || '')===draft.name){draft={name:draft.name,revision:item.names.revision,binding:sharedBinding(current),dirty:false,pending:false};state.memberNameDrafts.set(draftKey,draft);}
       const conflict=draft.revision!==(item.names?.revision || 0)||!sameSharedBinding(draft.binding,current);
-      const editor=doc.createElement('details');const summary=doc.createElement('summary');summary.textContent='改称呼';
+      const editor=doc.createElement('details');editor.className='disclosure-panel';const summary=doc.createElement('summary');summary.textContent='改称呼';
       editor.open=draft.dirty||draft.pending||draft.saving;
       const input=doc.createElement('input');input.id=`notify-llm-member-name-${encodeURIComponent(draftKey)}`;input.type='text';input.maxLength=64;input.value=draft.name;input.className='notify-llm-member-name';input.readOnly=disabled||draft.saving||draft.pending;
       input.placeholder=item.title;input.setAttribute('aria-label',`${item.title} 的偏好称呼`);
@@ -1180,21 +1180,84 @@ function renderContextInto(doc, els, context) {
     head.className = 'notify-llm-context-head';
     const label = doc.createElement('strong');
     label.textContent = row.label;
-    const meta = doc.createElement('span');
-    meta.className = 'notify-llm-context-meta';
+    const total = doc.createElement('div');
+    total.className = 'notify-llm-context-total';
+    const totalValue = doc.createElement('strong');
+    totalValue.textContent = row.total.toLocaleString('zh-CN');
+    const totalLabel = doc.createElement('span');
+    totalLabel.textContent = '记录总字数';
+    total.append(totalValue, totalLabel);
+    head.append(label, total);
+    const facts = doc.createElement('dl');
+    facts.className = 'notify-llm-context-facts';
     const trigger = PARTICIPATION_TRIGGERS[row.trigger] || row.trigger || '—';
-    meta.textContent = `${formatUtc8(row.at)} · ${trigger} · 共 ${shortChars(row.total)} 字`;
-    head.append(label, meta);
-    const chips = doc.createElement('div');
-    chips.className = 'notify-llm-context-chips';
-    chips.replaceChildren(...row.chips.map(chip => {
-      const span = doc.createElement('span');
-      span.className = 'notify-llm-context-chip';
-      span.dataset.section = chip.key;
-      span.textContent = chip.text;
-      return span;
+    for (const [name, value] of [['回复时间', formatUtc8(row.at)], ['触发方式', trigger]]) {
+      const fact = doc.createElement('div');
+      const nameNode = doc.createElement('dt');
+      nameNode.textContent = name;
+      const valueNode = doc.createElement('dd');
+      valueNode.textContent = value;
+      fact.append(nameNode, valueNode);
+      facts.append(fact);
+    }
+    item.append(head, facts);
+    if (!row.sections.length) {
+      const empty = doc.createElement('p');
+      empty.className = 'notify-llm-context-no-sources';
+      empty.textContent = '这次回复未记录分节明细。';
+      item.append(empty);
+      return item;
+    }
+    const composition = doc.createElement('div');
+    composition.className = 'notify-llm-context-composition';
+    const note = doc.createElement('p');
+    note.className = 'notify-llm-context-composition-note';
+    note.textContent = row.displayedChars > 0
+      ? `已列分节 ${row.displayedChars.toLocaleString('zh-CN')} 字的构成${row.displayedChars !== row.total ? '；与记录总字数分别展示。' : '。'}`
+      : '已列分节均为 0 字，不计算占比。';
+    if (row.displayedChars > 0) {
+      const bar = doc.createElement('div');
+      bar.className = 'notify-llm-context-bar';
+      bar.setAttribute('role', 'img');
+      bar.setAttribute('aria-label', `已列分节字数构成：${row.sections.map(section => `${section.label} ${section.chars.toLocaleString('zh-CN')} 字`).join('，')}`);
+      row.sections.forEach(section => {
+        if (section.chars <= 0) return;
+        const segment = doc.createElement('span');
+        segment.className = 'notify-llm-context-segment';
+        segment.dataset.section = section.key;
+        segment.dataset.color = String(section.color);
+        segment.style.flexGrow = String(section.chars);
+        segment.setAttribute('aria-hidden', 'true');
+        bar.append(segment);
+      });
+      composition.append(bar);
+    }
+    composition.append(note);
+    const sources = doc.createElement('ul');
+    sources.className = 'notify-llm-context-sources';
+    sources.setAttribute('aria-label', '参考分节与字数');
+    sources.replaceChildren(...row.sections.map(section => {
+      const source = doc.createElement('li');
+      source.className = 'notify-llm-context-source';
+      source.dataset.section = section.key;
+      source.dataset.color = String(section.color);
+      const name = doc.createElement('strong');
+      name.className = 'notify-llm-context-source-label';
+      name.textContent = section.label;
+      const count = doc.createElement('span');
+      count.className = 'notify-llm-context-source-count';
+      count.textContent = section.count;
+      const size = doc.createElement('span');
+      size.className = 'notify-llm-context-source-size';
+      size.textContent = `${shortChars(section.chars)} 字`;
+      size.title = `${section.chars.toLocaleString('zh-CN')} 字`;
+      const share = doc.createElement('span');
+      share.className = 'notify-llm-context-source-share';
+      share.textContent = section.share === null ? '占比未计算' : `${(section.share * 100).toFixed(1)}%`;
+      source.append(name, count, size, share);
+      return source;
     }));
-    item.append(head, chips);
+    item.append(composition, sources);
     return item;
   }));
 }

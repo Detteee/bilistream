@@ -77,6 +77,35 @@ async function selectRole(env,id,asset=false) {
   await env.browser.openDetail(id); await env.element('choose').dispatch('click');
 }
 
+test('角色外观对比卡保留版本、来源和参考链接，展开不下载额外图片',async()=>{
+  await withEditor(async env=>{
+    env.onRead((action,payload,expected,next)=>{
+      const response=next();
+      if(action==='character_detail') {
+        response.data.profile.sources=[{id:'source-one',url:'https://example.org/design',version:'设计版本甲'}];
+        response.data.profile.variants=[
+          {id:'appearance-one',name:'外观甲',description:'短发蓝色外套',source_ids:['source-one'],reference:{url:'https://example.org/reference.png',sha256:'a'.repeat(64)}},
+          {id:'appearance-two',name:'外观乙',description:'长发白色服装',source_ids:[],reference:null},
+        ];
+      }
+      return response;
+    });
+    await env.browser.open();await env.browser.openDetail('gemini.cat');
+    const host=env.element('detail-body');
+    const disclosures=host.children.filter(node=>node.tagName==='DETAILS');
+    assert.equal(disclosures.length,2);
+    const cards=disclosures[1].children[1].children;
+    assert.deepEqual(cards.map(node=>node.children[0].textContent),['外观甲','外观乙']);
+    assert.deepEqual(cards.map(node=>node.children[1].textContent),['含参考图链接','文字资料']);
+    assert.match(cards[0].textContent,/短发蓝色外套.*source-one.*SHA256/);
+    assert.equal(descendants(cards[0]).find(node=>node.tagName==='A').href,'https://example.org/reference.png');
+    assert.equal(descendants(host).filter(node=>node.tagName==='IMG').length,0);
+    assert.match(disclosures[0].textContent,/设计版本甲/);
+    const before=env.calls.length;disclosures.forEach(node=>{node.open=true;});
+    assert.equal(env.calls.length,before);assert.equal(env.writes().length,0);
+  });
+});
+
 const referenceFile = () => new File([new Uint8Array([137,80,78,71,13,10,26,10])], '三视图.png', { type: 'image/png' });
 async function prepareUpload(env, file = referenceFile()) {
   env.element('type').value = 'asset'; await env.element('type').dispatch('change');

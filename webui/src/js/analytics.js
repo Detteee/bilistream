@@ -1772,7 +1772,7 @@ function renderCalendar(summary) {
   fig.setAttribute('role', 'group');
   fig.setAttribute('aria-label', calendarFigureSummary(days, pad));
   fig.append(wrap, legend);
-  const details = el('details', 'usage-data');
+  const details = el('details', 'usage-data disclosure-panel');
   details.append(el('summary', '', '查看每日数据表'));
   const table = el('table', 'analytics-table');
   const head = el('tr');

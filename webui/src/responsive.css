@@ -52,8 +52,14 @@
   #view-notify .notify-save-scope-actions { justify-content: flex-start; }
   #view-notify .notify-save-scope-meta { display: block; }
   #view-notify .notify-save-scope-actions :is(button, a),
-  #view-notify .notify-learning-filters > a,
-  #view-notify :is(.notify-learning-batch-details, .notify-sticker-detail) > summary { min-height: 44px; }
+  #view-notify .notify-learning-filters > a { min-height: 44px; }
+  .disclosure-panel > summary { gap: var(--sp-2); padding-inline: var(--sp-3); }
+  #view-notify :is(.notify-media-limits, .notify-save-scopes) { grid-template-columns: minmax(0, 1fr); }
+  #view-notify .notify-llm-context-row { padding: var(--sp-3); gap: var(--sp-3); }
+  #view-notify .notify-llm-context-sources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #view-notify .notify-llm-context-source { padding: var(--sp-2); grid-template-columns: minmax(0, 1fr); }
+  #view-notify .notify-llm-context-source-share { grid-column: 1; grid-row: 3; }
+  #view-notify .notify-llm-context-source-count { grid-row: 4; }
   #view-notify .notify-save-legend { display: block; }
   #view-notify .notify-save-scope-actions #notify-llm-save-reason { flex: 1 1 100%; }
   #view-notify .notify-save-dock { max-height: 45vh; overflow-y: auto; }
@@ -246,7 +252,6 @@
   .analytics .icon-btn,
   .analytics .analytics-more,
   .analytics #analytics-strip-toggle { min-height: 44px; min-width: 44px; }
-  .analytics .analytics-data summary { min-height: 44px; display: flex; align-items: center; }
   .analytics .analytics-heatmap-wrap { overflow-x: auto; }
   .analytics .analytics-hbar { grid-template-columns: minmax(0, 1fr) minmax(5.5rem, auto); }
   .analytics .analytics-hbar-track { grid-column: 1 / -1; grid-row: 2; }

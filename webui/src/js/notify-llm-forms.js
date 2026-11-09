@@ -588,7 +588,7 @@ function syncSaveConfigEnabled() {
   }
   publishNotifyScope({ id: 'ai', label: '共用AI设置', target: state.commonTarget || IDS.enabled, state: !state.view?.ready ? 'unloaded' : state.commonPending ? 'pending' : state.commonSaving ? 'saving' : state.commonConflict ? 'conflict' : state.dirty ? 'dirty' : 'clean', detail: reason });
   let comparison=document.getElementById('notify-llm-conflict-current');
-  if(!comparison&&state.commonConflict){comparison=document.createElement('details');comparison.id='notify-llm-conflict-current';els.configError?.parentElement?.append(comparison);}
+  if(!comparison&&state.commonConflict){comparison=document.createElement('details');comparison.className='disclosure-panel';comparison.id='notify-llm-conflict-current';els.configError?.parentElement?.append(comparison);}
   if(comparison){
     comparison.hidden=!state.commonConflict;
     const identity=JSON.stringify([sharedBinding(state.view),state.view.revision]);

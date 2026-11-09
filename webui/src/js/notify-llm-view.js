@@ -1347,25 +1347,43 @@ export function shortChars(chars) {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
 }
 
+const CONTEXT_SECTION_COLORS = new Map([
+  ['snapshot', 0], ['transcript', 1], ['recall', 2], ['memes', 3],
+  ['how', 4], ['turn', 5], ['knowledge', 6],
+]);
+
+function contextSectionColor(key) {
+  if (CONTEXT_SECTION_COLORS.has(key)) return CONTEXT_SECTION_COLORS.get(key);
+  let color = 0;
+  for (const character of key) color = (color * 31 + character.codePointAt(0)) % 7;
+  return color;
+}
+
 // 「上一条回复带了什么」：每个群最近一条，按时间新的在前。
 export function contextRows(context) {
   return normalizeContext(context)
     .flatMap(group => group.replies.length ? [{ group, reply: group.replies[0] }] : [])
     .sort((a, b) => b.reply.at - a.reply.at)
-    .map(({ group, reply }) => ({
-      localId: group.local_id,
-      label: group.label || `群 ${group.local_id}`,
-      at: reply.at,
-      trigger: reply.trigger,
-      total: reply.total,
-      chips: reply.sections.map(section => {
-        const count = section.key === 'transcript' ? `${section.items} 行` : section.items > 1 ? `${section.items} 条` : '';
-        return {
+    .map(({ group, reply }) => {
+      const displayedChars = reply.sections.reduce((sum, section) => sum + Math.max(0, section.chars), 0);
+      return {
+        localId: group.local_id,
+        label: group.label || `群 ${group.local_id}`,
+        at: reply.at,
+        trigger: reply.trigger,
+        total: reply.total,
+        displayedChars,
+        sections: reply.sections.map(section => ({
           key: section.key,
-          text: [section.label, count, shortChars(section.chars)].filter(Boolean).join(' · '),
-        };
-      }),
-    }));
+          color: contextSectionColor(section.key),
+          label: section.label || '未命名分节',
+          items: Math.max(0, section.items),
+          chars: Math.max(0, section.chars),
+          count: `${Math.max(0, section.items)} ${section.key === 'transcript' ? '行' : '条'}`,
+          share: displayedChars > 0 ? Math.max(0, section.chars) / displayedChars : null,
+        })),
+      };
+    });
 }
 
 // 概览的就绪清单：哪一块还没配好，点一下跳到那一页。只看回读视图，不发请求。

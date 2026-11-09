@@ -29,6 +29,7 @@ class FakeElement {
     this.attributes = new Map();
     this._text = '';
     this.className = '';
+    this.style = {};
     this.hidden = false;
     this.disabled = false;
     this.checked = false;
@@ -211,12 +212,18 @@ const CONTEXT = [
   { local_id: 9, label: '', replies: [] },
 ];
 
-test('上一条回复带了什么：每群最近一条，新的在前，标签带行数与大小', () => {
+test('上一条回复带了什么：每群最近一条，构成保留原标签、数量和字数', () => {
   assert.equal(shortChars(999), '999');
   assert.equal(shortChars(1_930), '1.9k');
   const rows = contextRows(CONTEXT);
   assert.deepEqual(rows.map(row => row.localId), [8, 7]);
-  assert.deepEqual(rows[1].chips.map(chip => chip.text), ['群聊记录 · 14 行 · 1.4k', '你记得的 · 2 条 · 120', '频道知识 · 410']);
+  assert.deepEqual(rows[1].sections.map(({ key, label, items, chars, count }) => ({ key, label, items, chars, count })), [
+    { key: 'transcript', label: '群聊记录', items: 14, chars: 1400, count: '14 行' },
+    { key: 'recall', label: '你记得的', items: 2, chars: 120, count: '2 条' },
+    { key: 'knowledge', label: '频道知识', items: 1, chars: 410, count: '1 条' },
+  ]);
+  assert.equal(rows[1].displayedChars, 1930);
+  assert.equal(rows[1].sections[0].share, 1400 / 1930);
   assert.equal(normalizeParticipation({ context: CONTEXT }).context.length, 3);
 });
 
@@ -228,14 +235,83 @@ test('上一条回复带了什么：渲染列表与空态', () => {
   assert.equal(els.contextEmpty.hidden, true);
   const [newest, older] = els.contextList.children;
   assert.equal(newest.dataset.localId, '8');
-  assert.equal(byClass(newest, 'notify-llm-context-chip').length, 0, '乙群没有分节');
-  const chips = byClass(older, 'notify-llm-context-chip');
-  assert.deepEqual(chips.map(chip => chip.dataset.section), ['transcript', 'recall', 'knowledge']);
+  assert.equal(byClass(newest, 'notify-llm-context-source').length, 0, '乙群没有分节');
+  assert.equal(byClass(newest, 'notify-llm-context-bar').length, 0, '缺少分节明细不画构成图');
+  assert.match(byClass(newest, 'notify-llm-context-no-sources')[0].textContent, /未记录分节明细/);
+  const sources = byClass(older, 'notify-llm-context-source');
+  assert.deepEqual(sources.map(source => source.dataset.section), ['transcript', 'recall', 'knowledge']);
+  assert.deepEqual(byClass(older, 'notify-llm-context-source-label').map(node => node.textContent), ['群聊记录', '你记得的', '频道知识']);
+  assert.deepEqual(byClass(older, 'notify-llm-context-source-count').map(node => node.textContent), ['14 行', '2 条', '1 条']);
+  assert.deepEqual(byClass(older, 'notify-llm-context-source-size').map(node => node.textContent), ['1.4k 字', '120 字', '410 字']);
+  const bar = byClass(older, 'notify-llm-context-bar')[0];
+  assert.equal(bar.getAttribute('role'), 'img');
+  assert.match(bar.getAttribute('aria-label'), /群聊记录 1,400 字/);
+  assert.deepEqual(bar.children.map(node => node.style.flexGrow), ['1400', '120', '410']);
+  assert.deepEqual(byClass(older, 'notify-llm-context-facts')[0].children.map(fact => fact.children[0].textContent), ['回复时间', '触发方式']);
+  assert.equal(byClass(older, 'notify-llm-context-total')[0].children[0].textContent, '1,930');
   assert.match(older.textContent, /甲群/);
   assert.match(older.textContent, /判定/);
   renderParticipationInto(doc, els, normalizeParticipation({ available: true }));
   assert.equal(els.contextList.children.length, 0);
   assert.equal(els.contextEmpty.hidden, false);
+});
+
+test('分节构成仅使用已列字数，保留零值与总字数差异而不伪造比例', () => {
+  const context = [{ local_id: 5, label: '', replies: [{ at: 1200, total: 900, trigger: 'mention', sections: [
+    { key: 'new-source', label: '<自定义参考>', chars: 30, items: 1 },
+    { key: 'empty', label: '空分节', chars: 0, items: 0 },
+    { key: 'recall', label: '记忆', chars: 70, items: 2 },
+  ] }] }];
+  const row = contextRows(context)[0];
+  assert.equal(row.label, '群 5');
+  assert.equal(row.total, 900);
+  assert.equal(row.displayedChars, 100);
+  assert.deepEqual(row.sections.map(section => section.share), [0.3, 0, 0.7]);
+  const doc = makeDocument();
+  const els = llmElements(doc);
+  renderParticipationInto(doc, els, normalizeParticipation({ available: true, context }));
+  const item = els.contextList.children[0];
+  assert.match(byClass(item, 'notify-llm-context-composition-note')[0].textContent, /已列分节 100 字.*与记录总字数分别展示/);
+  assert.deepEqual(byClass(item, 'notify-llm-context-segment').map(node => node.dataset.section), ['new-source', 'recall']);
+  assert.equal(byClass(item, 'notify-llm-context-source')[1].textContent, '空分节0 条0 字0.0%');
+  assert.equal(byClass(item, 'notify-llm-context-source-label')[0].textContent, '<自定义参考>');
+  assert.equal(byClass(item, 'notify-llm-context-source-label')[0].children.length, 0, '来源名称只能作为文字');
+  context[0].replies[0].sections.forEach(section => { section.chars = 0; });
+  renderParticipationInto(doc, els, normalizeParticipation({ available: true, context }));
+  const zero = els.contextList.children[0];
+  assert.equal(byClass(zero, 'notify-llm-context-bar').length, 0);
+  assert.equal(byClass(zero, 'notify-llm-context-source').length, 3);
+  assert.ok(byClass(zero, 'notify-llm-context-source-share').every(node => node.textContent === '占比未计算'));
+  assert.match(zero.textContent, /均为 0 字/);
+  assert.doesNotMatch(zero.textContent, /Token|NaN|Infinity/);
+});
+
+test('上下文颜色随来源身份保持稳定，不随群或展示次序变化', () => {
+  const sections = [
+    { key: 'transcript', label: '群聊记录', chars: 70, items: 2 },
+    { key: 'custom-reference', label: '自定义来源', chars: 30, items: 1 },
+    { key: 'knowledge', label: '频道知识', chars: 20, items: 1 },
+  ];
+  const groups = [
+    { local_id: 1, replies: [{ at: 200, total: 120, sections }] },
+    { local_id: 2, replies: [{ at: 100, total: 120, sections: [...sections].reverse() }] },
+  ];
+  const rows = contextRows(groups);
+  const colors = row => Object.fromEntries(row.sections.map(section => [section.key, section.color]));
+  assert.deepEqual(colors(rows[0]), colors(rows[1]));
+  assert.notEqual(colors(rows[0]).transcript, colors(rows[0]).knowledge);
+  assert.ok(rows.every(row => row.sections.every(section => Number.isInteger(section.color) && section.color >= 0 && section.color < 7)));
+  assert.ok(rows.every(row => row.displayedChars === 120));
+  assert.equal(rows[0].sections[0].share, 70 / 120);
+  const doc = makeDocument();
+  const els = llmElements(doc);
+  renderParticipationInto(doc, els, normalizeParticipation({ available: true, context: groups }));
+  for (const row of els.contextList.children) {
+    const segments = byClass(row, 'notify-llm-context-segment');
+    const sources = byClass(row, 'notify-llm-context-source');
+    assert.deepEqual(segments.map(segment => [segment.dataset.section, segment.dataset.color]),
+      sources.map(source => [source.dataset.section, source.dataset.color]));
+  }
 });
 
 test('页面：概览的就绪清单、上下文区与「何时说话」的流程条', async () => {

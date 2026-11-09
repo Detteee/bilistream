@@ -92,9 +92,12 @@ export function createContentManager({ doc = document, read = sharedRead, write 
   function field(label, input) { const holder = make('label', label); holder.append(input); return holder; }
   function sourceNodes(evidence) {
     return (evidence || []).map(source => {
-      const row = make('div', null, 'notify-learning-source');
-      row.append(make('p',[source.label || '原来源未记录',sourceScope(source)].filter(Boolean).join(' · '),'settings-help-text'),
-        make('blockquote',source.excerpt || '来源正文不可读'),make('small',`收录 ${formatUtc8(source.observed_at)} · ${source.occurred_at ? `发生 ${formatUtc8(source.occurred_at)}` : '发生时间未记录'}`));
+      const row = make('li', null, 'notify-learning-source disclosure-source-card');
+      const metadata = make('dl',null,'disclosure-source-meta');
+      for(const [label,value] of [['范围',sourceScope(source) || '未记录'],['收录时间',formatUtc8(source.observed_at)],['发生时间',source.occurred_at ? formatUtc8(source.occurred_at) : '未记录']]) {
+        const field = make('div'); field.append(make('dt',label),make('dd',value));metadata.append(field);
+      }
+      row.append(make('strong',source.label || '原来源未记录'),metadata,make('blockquote',source.excerpt || '未保存来源摘录'));
       if (source.url) { try { const url = new URL(source.url); if (['http:','https:'].includes(url.protocol) && !url.username && !url.password) { const link = make('a','打开公开来源'); link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; row.append(link); } } catch {} }
       return row;
     });
@@ -132,7 +135,9 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     if(value.kind==='member_note')facts.append(make('dt','原记录主题'),make('dd',value.topic || '未指定'));
     const use = make('section'); use.append(make('h4','保留与使用'),make('p',(detail.qualification?.consumers || []).map(name => CONTENT_USES[name] || '专用参考').join('、') || '尚无可用消费者'),
       make('p','可供参考表示具备采用资格；实际使用还取决于问题、授权和上下文预算。','settings-help-text'),make('p',contentRetention(entry,getView()?.memoryKnobs?.fresh_half_days || 14),'settings-help-text'));
-    const evidence = make('details'); evidence.append(make('summary',`来源与时间（${detail.evidence?.length || 0}）`),...sourceNodes(detail.evidence));
+    const evidence = make('details',null,'disclosure-panel');
+    const timeline = make('ol',null,'disclosure-timeline'); timeline.append(...sourceNodes(detail.evidence));
+    evidence.append(make('summary',`来源与时间（${detail.evidence?.length || 0}）`),timeline.children.length ? timeline : make('p','这条内容没有可读取的来源明细。','settings-help-text'));
     const actions = make('div',null,'notify-content-actions');
     const history = button('查看变化', () => { const EventType = doc.defaultView?.CustomEvent || globalThis.CustomEvent; doc.dispatchEvent(new EventType('bilistream:open-learning-history',{detail:{targetId:entry.id}})); });
     const related = button('打开知识文档', () => revealNotifyTarget('notify-llm-knowledge-title',{doc}));
@@ -140,7 +145,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     if (entryPublishable({...entry,qualification:detail.qualification})) actions.append(button('整理为资料', () => publishEntries([entry])));
     host.replaceChildren(back,heading,badges,content,facts,use,evidence,actions);
     if (detail.merge_candidates?.length) {
-      const candidates = make('details');candidates.append(make('summary',`可能相关的事件（${detail.merge_candidates.length}）`),make('p','根据同范围、主体以及来源或发生时间重合列出，不代表是同一事件。先核对，再明确选择是否合并。','settings-help-text'));
+      const candidates = make('details',null,'disclosure-panel');candidates.append(make('summary',`可能相关的事件（${detail.merge_candidates.length}）`),make('p','根据同范围、主体以及来源或发生时间重合列出，不代表是同一事件。先核对，再明确选择是否合并。','settings-help-text'));
       const reasons = {same_subject:'相同主体',shared_source:'共用来源',shared_occurrence:'发生时间重合',occurrence_unknown:'发生时间未完整记录'};
       for(const candidate of detail.merge_candidates.slice(0,8)) {
         if(!currentEntry(candidate.entry)) continue;
@@ -151,11 +156,11 @@ export function createContentManager({ doc = document, read = sharedRead, write 
       host.append(candidates);
     }
     const documents=(getView()?.knowledge || []).filter(document=>`${document.title || ''} ${document.filename || ''}`.toLowerCase().includes(value.topic.toLowerCase())).slice(0,8);
-    const relatedDocs=make('details');relatedDocs.append(make('summary',`相关文档（标题匹配 ${documents.length}）`),make('p','文档按原使用规则参与学习比较与回复。学习内容不会自动覆盖人工资料。','settings-help-text'));
+    const relatedDocs=make('details',null,'disclosure-panel');relatedDocs.append(make('summary',`相关文档（标题匹配 ${documents.length}）`),make('p','文档按原使用规则参与学习比较与回复。学习内容不会自动覆盖人工资料。','settings-help-text'));
     for(const document of documents)relatedDocs.append(button(`${document.title || document.filename} · ${document.source_pack ? '包导入文档' : '人工文档'}`,()=>{revealNotifyTarget('notify-llm-knowledge-title',{doc});doc.dispatchEvent(new CustomEvent('bilistream:open-knowledge-document',{detail:{id:document.id}}));}));
     if(!documents.length)relatedDocs.append(make('p','当前已读文档标题中没有匹配项；这不表示全文没有相关资料。','settings-help-text'));
     host.append(relatedDocs);
-    const identities=make('details');identities.append(make('summary','名字与配置身份'),make('p','配置别名用于识别和比较已有内容，不是独立公开事实证据。','settings-help-text'));
+    const identities=make('details',null,'disclosure-panel');identities.append(make('summary','名字与配置身份'),make('p','配置别名用于识别和比较已有内容，不是独立公开事实证据。','settings-help-text'));
     if(Array.isArray(detail.configured_identities)){
       for(const identity of detail.configured_identities.slice(0,8)){
         const row=make('dl',null,'notify-content-facts');
@@ -169,7 +174,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     if (!detail.management_binding) host.append(make('p','原范围的管理权限暂不可用。当前内容可查阅，重新读取后再修改。','settings-help-text'));
     else if (!['admin_rule','character_association'].includes(value.kind)) {
       const draft = state.draft(detail); const conflict = !state.draftCurrent(draft,detail);
-      const editor = make('details'); editor.open = draft.dirty; editor.append(make('summary',sample ? '审查表达样本' : '编辑当前内容 / 停用'));
+      const editor = make('details',null,'disclosure-panel'); editor.open = draft.dirty; editor.append(make('summary',sample ? '审查表达样本' : '编辑当前内容 / 停用'));
       if (!sample) {
         for (const [key,label,rows] of [['text','当前内容',5],['context','适用语境',2]]) {
           const input = make('textarea'); input.rows = rows; input.value = draft[key]; input.id = `notify-content-edit-${key}`;
@@ -178,7 +183,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
         const status = make('select'); status.id = 'notify-content-edit-status';
         for (const [key,label] of Object.entries(CONTENT_STATUS)) { if (key === 'retracted' || key === 'public_source' && value.status !== key) continue; const option = make('option',label); option.value = key; status.append(option); }
         status.value = draft.status; status.addEventListener('change', () => { if(state.busy||state.pending)return;draft.status = status.value; draft.dirty = true; publish(); }); editor.append(field('内容状态',status));
-        const times=make('details');times.append(make('summary','有效时间（UTC，可留空）'));
+        const times=make('details',null,'disclosure-panel');times.append(make('summary','有效时间（UTC，可留空）'));
         for(const [key,label] of [['valid_from','开始时间'],['expires_at','到期时间']]){
           const input=make('input');input.type='datetime-local';const date=new Date(draft[key]*1000);input.value=draft[key]==null||!Number.isFinite(date.getTime())?'':date.toISOString().slice(0,16);
           input.addEventListener('input',()=>{if(state.busy||state.pending)return;draft[key]=input.value?Math.floor(Date.parse(`${input.value}:00Z`)/1000):null;draft.dirty=true;publish();});times.append(field(label,input));
@@ -194,7 +199,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
       editor.append(make('p',conflict ? `原草稿基于修订 ${draft.expected_revision}，当前修订或保存范围已变化；草稿保留。` : `基于当前修订 ${draft.expected_revision}；只保存这一项。`,'settings-help-text'),save,disable,discard);
       host.append(editor);
     } else host.append(make('p','管理员约束与角色关联使用各自的专用编辑器。','settings-help-text'),button('打开专用设置', () => revealNotifyTarget(value.kind === 'admin_rule' ? 'notify-learning-admin-panel' : 'notify-character-panel',{doc})));
-    const more = make('details'); const remove = button('删除当前内容', () => prepareTargets('delete',[entry]),'btn-ghost btn-danger'); remove.dataset.contentMutation = 'delete';
+    const more = make('details',null,'disclosure-panel'); const remove = button('删除当前内容', () => prepareTargets('delete',[entry]),'btn-ghost btn-danger'); remove.dataset.contentMutation = 'delete';
     more.append(make('summary','更多管理操作'),make('p','删除后停止采用，并保留阻止旧任务或同源恢复的必要凭据。清理变更记录是另一项操作。','settings-help-text'),remove); host.append(more);
     paintActions(); publish();
   }

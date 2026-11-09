@@ -286,6 +286,8 @@ test('continuous controls use native range/number semantics and advanced limits 
   assert.match(html, /type="range" id="notify-llm-talk-range" min="0" max="100" step="1"/);
   assert.match(html, /type="number" id="notify-llm-talk-value" min="0" max="100" step="1"/);
   assert.doesNotMatch(html, /name="notify-llm-talk"|notify-llm-talk-(quiet|normal|chatty)/);
-  assert.match(html, /<details class="notify-llm-talk-advanced" id="notify-llm-talk-advanced">/);
+  const advanced = html.match(/<details\b[^>]*\bid="notify-llm-talk-advanced"[^>]*>/)?.[0];
+  assert.ok(advanced, 'advanced limits remain a native disclosure');
+  assert.doesNotMatch(advanced, /\sopen(?:\s|=|>)/, 'advanced limits start collapsed');
   assert.match(html, /一次任务可能调用多次模型或工具/);
 });

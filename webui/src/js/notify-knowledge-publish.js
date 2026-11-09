@@ -77,7 +77,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
       const area = make('textarea'); area.rows = 4; area.value = draft.texts[index]; area.id = `notify-publication-text-${index}`;
       area.addEventListener('input',() => {if(busy||pending)return;draft.texts[index] = area.value;changed();});
       host.append(field(`${material.topic} · 当前修订 ${material.entry.revision}`,area));
-      const source = make('details'); source.append(make('summary','核对原始当前内容与限定'),make('blockquote',material.text),make('p',material.context || '无补充语境','settings-help-text'));
+      const source = make('details',null,'disclosure-panel'); source.append(make('summary','核对原始当前内容与限定'),make('blockquote',material.text),make('p',material.context || '无补充语境','settings-help-text'));
       host.append(source);
     }
     const select = make('select'); select.id = 'notify-publication-target';
@@ -120,7 +120,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
       for(const [key,label] of [['title','文档标题'],['filename','文件名']]) {const input = make('input');input.type = 'text';input.value = draft[key];input.id = `notify-publication-${key}`;input.addEventListener('input',() => {if(busy||pending)return;draft[key] = input.value;changed();});host.append(field(label,input));}
     } else if(draft.suggestion) {
       host.append(make('p',`明确目标：《${draft.suggestion.title}》 / ${draft.suggestion.heading} · 修订 ${draft.suggestion.document_revision}`,'settings-help-text'));
-      const before = make('details');before.append(make('summary','查看目标完整文档'),make('pre',draft.targetBody || '目标正文正在读取','notify-content-document'));host.append(before);
+      const before = make('details',null,'disclosure-panel');before.append(make('summary','查看目标完整文档'),make('pre',draft.targetBody || '目标正文正在读取','notify-content-document'));host.append(before);
       if(draft.suggestion.section && Number.isSafeInteger(draft.suggestion.occurrence)) {
         const remember = make('input');remember.type = 'checkbox';remember.id = 'notify-publication-remember-target';remember.checked = Boolean(draft.rememberTarget);
         remember.addEventListener('change',()=>{if(busy||pending)return;draft.rememberTarget=remember.checked;changed();});
@@ -176,7 +176,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
     host.replaceChildren(make('h4',request.target.kind === 'new' ? '审阅新文档' : '审阅资料段更新'),make('p',`已覆盖 ${result.covered} 份材料 · ${result.model_called === false ? '没有新增模型调用' : '处理方式待核验'} · 原人工段落保留`,'settings-help-text'));
     const diff = make('div',null,'notify-learning-diff');
     for(const row of changeDiff(result.before,result.after)) diff.append(make('pre',`${{removed:'− ',added:'+ ',same:'  '}[row.kind]}${row.text}`,`notify-learning-diff-${row.kind}`));
-    const full = make('details');full.append(make('summary','查看完整保存结果'),make('pre',result.after,'notify-content-document'));
+    const full = make('details',null,'disclosure-panel');full.append(make('summary','查看完整保存结果'),make('pre',result.after,'notify-content-document'));
     const submit = button(request.target.kind === 'new' ? '创建资料文档' : '保存至所选文档',commit,'btn-primary');submit.id = 'notify-publication-commit';submit.dataset.publicationWrite = '';
     host.append(diff,full,submit,button('返回修改',() => {host.hidden = true;element('draft')?.scrollIntoView?.({block:'start'});},'btn-ghost'));
     host.scrollIntoView?.({block:'nearest'});
@@ -244,7 +244,7 @@ export function createKnowledgePublication({doc = document, read = sharedRead, w
     const editor = doc.getElementById('notify-llm-knowledge-editor');if(!editor) return;
     doc.getElementById('notify-publication-document-blocks')?.remove();
     if(!detail?.publication?.blocks?.length) return;
-    const host = make('details');host.id = 'notify-publication-document-blocks';
+    const host = make('details',null,'disclosure-panel');host.id = 'notify-publication-document-blocks';
     host.append(make('summary',`资料来源段（${detail.publication.blocks.length}）`),make('p','这些段落保留来源依赖，不能在全文编辑中解除。人工段落可继续原样编辑；失效段可单独删除。','settings-help-text'));
     for(const block of detail.publication.blocks) {
       const row = make('section');row.append(make('p',`${block.origin.kind === 'local' ? '由当前学习条目整理' : '外部出版快照'} · ${block.usable ? '来源仍可用' : '当前不可采用'}`));

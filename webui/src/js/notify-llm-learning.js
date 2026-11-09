@@ -255,15 +255,20 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
       const prefix={removed:'− 删除 ',added:'+ 新增 ',same:'  '}[row.kind];
       diff.append(node('pre',prefix+row.text,`notify-learning-diff-${row.kind}`));
     }
-    const sources=node('details'); sources.append(node('summary',`来源证据（${detail.evidence?.length || 0}）`));
+    const sources=node('details',null,'disclosure-panel'); sources.append(node('summary',`来源证据（${detail.evidence?.length || 0}）`));
+    const timeline=node('ol',null,'disclosure-timeline');
     for(const evidence of detail.evidence || []){
-      const row=node('div',null,'notify-learning-source');
-      row.append(node('p',`${evidence.label || evidence.source?.kind || '来源'} · 收录于 ${formatUtc8(evidence.observed_at)}${evidence.occurred_at ? ` · 发生于 ${formatUtc8(evidence.occurred_at)}` : ' · 原始发生时间未记录'}`,'settings-help-text'),node('blockquote',evidence.excerpt));
-      if(evidence.query)row.append(node('p',`检索：${evidence.query}${evidence.provider ? ` · ${evidence.provider}` : ''} · ${evidence.page ? '页面正文' : '搜索摘要'}`,'settings-help-text'));
+      const row=node('li',null,'notify-learning-source disclosure-source-card');
+      const metadata=node('dl',null,'disclosure-source-meta');
+      const values=[['收录时间',formatUtc8(evidence.observed_at)],['发生时间',evidence.occurred_at ? formatUtc8(evidence.occurred_at) : '未记录']];
+      if(evidence.query)values.push(['检索词',evidence.query],['检索提供商',evidence.provider || '未记录'],['采用内容',evidence.page ? '页面正文' : '搜索摘要']);
+      for(const [label,value] of values){const field=node('div');field.append(node('dt',label),node('dd',value));metadata.append(field);}
+      row.append(node('strong',evidence.label || evidence.source?.kind || '来源'),metadata,node('blockquote',evidence.excerpt || '未保存来源摘录'));
       const url=evidence.url || evidence.source?.url;
       if(url){try{const parsed=new URL(url);if(['http:','https:'].includes(parsed.protocol)&&!parsed.username&&!parsed.password){const link=node('a','打开原始来源');link.href=url;link.target='_blank';link.rel='noopener noreferrer';row.append(link);}}catch{}}
-      sources.append(row);
+      timeline.append(row);
     }
+    sources.append(timeline.children.length ? timeline : node('p','这条变化没有可读取的来源明细。','settings-help-text'));
     const actions=node('div',null,'notify-llm-actions');
     const currentLink=node('button','查看当前内容 / 编辑 / 整理资料','btn-primary');currentLink.type='button';
     currentLink.disabled=!detail.current;
@@ -284,7 +289,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     sources.dataset.learningSection='evidence';
     if(change.reverts)container.append(node('p',change.revert_fields?.length ? `部分撤销：${change.revert_fields.map(field=>REVERT_FIELDS[field] || field).join('、')}` : '此修订撤销了一次先前变化','settings-help-text'));
     if(!detail.can_revert){
-      const current=node('details'); current.open=true; current.append(node('summary',detail.current ? '当前对象已变化，保留后续修改' : '对象已删除或历史不可恢复'),node('pre',changeText(detail.current),'notify-learning-current'));
+      const current=node('details',null,'disclosure-panel'); current.open=true; current.append(node('summary',detail.current ? '当前对象已变化，保留后续修改' : '对象已删除或历史不可恢复'),node('pre',changeText(detail.current),'notify-learning-current'));
       container.append(current);
       const fields=detail.reversible_fields || [];
       const conflicts=detail.conflicting_fields || [];
