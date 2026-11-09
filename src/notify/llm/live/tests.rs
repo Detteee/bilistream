@@ -30,6 +30,45 @@ fn plan() -> ReplyPlan {
 }
 
 #[tokio::test]
+async fn independent_live_character_evidence_retires_after_profile_publication() {
+    use crate::notify::llm::{characters, learning, memory};
+    crate::install_crypto_provider();
+    let fixture = crate::notify::test_support::TestStore::new("live-character-revision");
+    let store = &fixture.1;
+    let lifecycle = crate::notify::bot_profile::activate_lifecycle(store, &|| true).unwrap();
+    crate::notify::bot_profile::initialize_characters(store, &learning::OperationKey {
+        epoch: lifecycle.operation_epoch,
+        id: "live_character_initialize".into(),
+    }, &|| true).unwrap();
+    let character_snapshot = characters::Snapshot::capture(store, memory::Scope::Bilibili(1), "GPT娘").unwrap();
+    let observed_at = Instant::now();
+    let handle = Handle::new(move || Some(Snapshot {
+        frames: vec![Frame { jpeg: jpeg([40, 60, 80]), sampled_at: 1, observed_at }],
+        source: "合成直播画面".into(),
+        current: Arc::new(|| true),
+    }));
+    let turn = Turn::new(handle, "当前直播间画面里是GPT娘吗", None, &Default::default(), &plan(),
+        observed_at + Duration::from_secs(90)).unwrap()
+        .with_characters(Arc::clone(store), &character_snapshot, "GPT娘");
+    let mut evidence = turn.freeze("当前直播间", &|| true).await.unwrap();
+    assert!(evidence.message(true).content.contains("ChatGPT白龙娘"));
+    assert!(evidence.is_current());
+    let record = characters::profiles::lookup(store, "gpt.dragon").unwrap().unwrap();
+    let mut profile = record.profile;
+    profile.description = "已经保存的新外观说明。".into();
+    characters::profiles::save_guarded(store, &characters::profiles::SaveRequest {
+        profile,
+        expected_revision: record.revision,
+        operation: learning::OperationKey { epoch: lifecycle.operation_epoch, id: "live_character_edit".into() },
+        enabled: true,
+        impact_hash: None,
+    }, &|| true).unwrap();
+    assert!(!crate::notify::bot_profile::load(store).unwrap().unwrap().text_pending);
+    assert!(!evidence.is_current());
+    assert!(turn.freeze("当前直播间", &|| true).await.is_err());
+}
+
+#[tokio::test]
 async fn latest_and_recent_select_real_pixels_once_without_refreshing_original_times() {
     use base64::Engine;
     let original = Instant::now();

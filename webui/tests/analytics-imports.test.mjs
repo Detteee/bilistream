@@ -14,7 +14,7 @@ const SRC = new URL('../src/js/', import.meta.url);
 const read = name => readFileSync(fileURLToPath(new URL(name, SRC)), 'utf8');
 
 // The pure modules analytics.js is allowed to depend on.
-const HELPERS = ['analytics-format.js', 'analytics-strip.js', 'analytics-history.js', 'analytics-events.js', 'analytics-share.js'];
+const HELPERS = ['analytics-format.js', 'analytics-strip.js', 'analytics-history.js', 'analytics-events.js', 'analytics-share.js', 'analytics-calendar.js'];
 
 /** Names a module exports, whatever the export syntax. */
 function exportsOf(source) {

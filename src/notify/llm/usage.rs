@@ -94,6 +94,19 @@ pub(crate) async fn fallback<Output>(future: impl std::future::Future<Output = O
     }
 }
 
+pub(crate) async fn with_omissions<Output>(
+    omissions: Vec<Omission>,
+    future: impl std::future::Future<Output = Output>,
+) -> Output {
+    let mut capture = CONTEXT.try_with(Clone::clone).unwrap_or_else(|_| Capture {
+        context: UsageContext::new(Purpose::Other, Scene::Background, None),
+        sources: Vec::new(),
+        omissions: Vec::new(),
+    });
+    capture.omissions.extend(omissions);
+    CONTEXT.scope(capture, future).await
+}
+
 pub(crate) fn begin(
     route: &Route,
     body: &serde_json::Value,

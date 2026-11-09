@@ -4,12 +4,9 @@
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 
-/// Older versions this build opens: 28a20792's v6 and the shipped v7/v8.
-/// Upgrades add indexes, usage tables and a nullable event payload inside one
-/// transaction, preserving existing history rows.
-const UPGRADABLE_VERSION: i64 = 6;
+const UPGRADABLE_VERSION: i64 = 9;
 
 /// The v8 schema: the `sqlite_master` SQL of a v6 database built by
 /// 28a20792's V1..V6 chain, verbatim and in creation order. Statements
@@ -306,10 +303,10 @@ fn refusal(version: i64, has_schema: bool) -> Option<rusqlite::Error> {
         0 if has_schema => Some(refuse(
             "统计数据库没有版本号，无法识别；请删除该统计数据库后重新创建".into(),
         )),
-        0 | UPGRADABLE_VERSION | 7 | 8 | SCHEMA_VERSION => None,
+        0 | UPGRADABLE_VERSION | SCHEMA_VERSION => None,
         v if v > SCHEMA_VERSION => Some(refuse("统计数据库版本较新".into())),
         v => Some(refuse(format!(
-            "统计数据库版本过旧 (v{v})，本版本只能升级 v6、v7 与 v8；请先用上一版本打开一次完成升级，或删除该统计数据库后重新创建"
+            "统计数据库主文件版本过旧 (v{v})，本版本从 v9 升级；请先用支持 v9 的部署版本完成升级和 WAL checkpoint，保留数据库及旁路文件后重试"
         ))),
     }
 }
@@ -350,16 +347,17 @@ fn open_rw_once(path: &Path) -> rusqlite::Result<Connection> {
         let tx = conn.unchecked_transaction()?;
         if version == 0 {
             tx.execute_batch(V8_BASELINE)?;
-        } else if version < 8 {
+        }
+        if version == 0 {
+            tx.execute_batch(super::ai_usage::SCHEMA)?;
             tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS bili_lives_room_started \
-                 ON bili_lives(room, started_at);",
+                "ALTER TABLE events ADD COLUMN payload TEXT;
+                 CREATE INDEX events_kind_time ON events(kind,at);",
             )?;
         }
-        tx.execute_batch(super::ai_usage::SCHEMA)?;
+        tx.execute_batch(super::tiers::SCHEMA)?;
         tx.execute_batch(
-            "ALTER TABLE events ADD COLUMN payload TEXT;
-             CREATE INDEX events_kind_time ON events(kind,at);",
+            "CREATE INDEX sessions_live_key ON sessions(live_key) WHERE live_key IS NOT NULL;",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -369,10 +367,21 @@ fn open_rw_once(path: &Path) -> rusqlite::Result<Connection> {
 
 /// Read-only connection for one API query.
 pub(crate) fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
+    if let Probe::Refuse(error) = probe_header(path) {
+        return Err(error);
+    }
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version != SCHEMA_VERSION {
+        return Err(refuse(if version > SCHEMA_VERSION {
+            "统计数据库版本较新".into()
+        } else {
+            "统计数据库需要在启动时完成升级后才能读取".into()
+        }));
+    }
     conn.execute_batch("PRAGMA busy_timeout=2000; PRAGMA cache_size=-2000;")?;
     Ok(conn)
 }

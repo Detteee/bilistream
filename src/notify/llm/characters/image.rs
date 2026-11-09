@@ -21,13 +21,14 @@ pub(super) async fn prepare(
         references: Vec::new(),
         layout: "整张图片为当前输入；没有附带参考像素。".into(),
     };
+    let current = plan.guard(Arc::clone(store));
     let available = MAX_REFERENCES.saturating_sub(slots).min(MAX_REFERENCES);
-    if available == 0 || plan.exact.is_some() {
+    if available == 0 || plan.exact.is_some() || !current() {
         return fallback();
     }
     let mut references = Vec::new();
     for reference in plan.references.iter().take(available) {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || !current() {
             break;
         }
         let loaded = match reference {
@@ -85,6 +86,9 @@ pub(super) async fn prepare(
                 }
             }
         };
+        if !current() {
+            return fallback();
+        }
         if let Some(reference) = loaded {
             references.push(reference);
         }
@@ -104,6 +108,9 @@ pub(super) async fn prepare(
         .await
         .ok()
         .flatten();
+    if !current() {
+        return fallback();
+    }
     match result {
         Some(image) => Visual {
             image,

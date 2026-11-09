@@ -16,13 +16,14 @@ const deferred = () => {
 test('batch navigation accepts bounded canonical identifiers and UTC-second ranges only', () => {
   assert.deepEqual(usageNavigationTarget(target, NOW), { batch_id: target.batchId, from: target.from, to: target.to, scope: 'cluster' });
   assert.deepEqual(usageNavigationTarget({ ...target, scope: undefined }, NOW), { batch_id: target.batchId, from: target.from, to: target.to, scope: 'cluster' });
-  assert.ok(usageNavigationTarget({ ...target, batchId: `lb_${'a'.repeat(64)}`, from: NOW - 90 * 86400 }, NOW));
+  assert.ok(usageNavigationTarget({ ...target, batchId: `lb_${'a'.repeat(64)}`, from: NOW - 730 * 86400 }, NOW));
+  assert.ok(usageNavigationTarget({ ...target, from: NOW - 731 * 86400, to: NOW - 730 * 86400 }, NOW), 'batch navigation bounds span, not age');
   assert.ok(usageNavigationTarget({ ...target, to: NOW + 1 }, NOW));
   assert.ok(usageNavigationTarget({ ...target, to: NOW + 60 }, NOW));
   for (const patch of [
     { batchId: '' }, { batchId: 'x'.repeat(129) }, { batchId: 'batch&scene=admin' }, { batchId: 'batch/../../' },
     { batchId: '批次' }, { batchId: 'batch\n' }, { scope: 'other-node' }, { scope: 'local' },
-    { from: -1 }, { from: NOW }, { from: NOW + 1 }, { from: NOW - 90 * 86400 - 1 },
+    { from: -1 }, { from: NOW }, { from: NOW + 1 }, { from: NOW - 730 * 86400 - 1 },
     { to: NOW + 61 }, { to: NOW * 1000 }, { from: String(NOW - 100) }, { from: NOW - .5 },
   ]) assert.equal(usageNavigationTarget({ ...target, ...patch }, NOW), null, JSON.stringify(patch));
   assert.equal(usageNavigationTarget(null, NOW), null);

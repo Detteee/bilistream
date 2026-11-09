@@ -13,7 +13,7 @@ use std::io;
 
 mod resources;
 mod lifecycle;
-pub(crate) use lifecycle::{activate_lifecycle, lifecycle_upgrade_status};
+pub(crate) use lifecycle::{activate_lifecycle, lifecycle_upgrade_status, character_upgrade_status, initialize_characters};
 pub(crate) use resources::changed as resources_changed;
 pub(crate) use resources::changing as resources_changing;
 pub(crate) use resources::changed_locked as resources_changed_locked;
@@ -23,7 +23,8 @@ pub const PENDING_RECORD: &str = "notify-bot-profile-pending";
 pub const PENDING_META_RECORD: &str = "notify-bot-profile-pending-meta";
 pub const WIRE_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const SCHEMA: u8 = 3;
-pub(crate) const SUPPORTED_SCHEMA: u8 = 4;
+pub(crate) const LIFECYCLE_SCHEMA: u8 = 4;
+pub(crate) const SUPPORTED_SCHEMA: u8 = 5;
 
 pub(crate) fn supported_schema(schema: u8) -> bool {
     (SCHEMA..=SUPPORTED_SCHEMA).contains(&schema)
@@ -32,8 +33,10 @@ pub(crate) fn supported_schema(schema: u8) -> bool {
 pub(crate) fn active_schema(store: &Store) -> io::Result<u8> {
     super::llm::learning::lifecycle_state(store)
         .map(|state| {
-            if state.is_some() {
+            if state.as_ref().is_some_and(|state| state.characters_initialized) {
                 SUPPORTED_SCHEMA
+            } else if state.is_some() {
+                LIFECYCLE_SCHEMA
             } else {
                 SCHEMA
             }

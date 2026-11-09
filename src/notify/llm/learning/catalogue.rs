@@ -511,6 +511,7 @@ fn consumers(entry: &Entry) -> Vec<&'static str> {
         Kind::Style => vec!["expression_style"],
         Kind::AdminRule => vec!["administrator_rule"],
         Kind::CharacterAssociation => vec!["character_association"],
+        Kind::CharacterProfile => vec!["character_profile"],
     }
 }
 
@@ -541,7 +542,7 @@ fn stamp(conn: &Connection, binding: &str) -> Result<String, Error> {
     Ok(hash_json(&(rows, binding)))
 }
 
-struct Eligibility<'request> {
+pub(super) struct Eligibility<'request> {
     conn: &'request Connection,
     pending: Vec<Deletion>,
     heads: ReadHeads<'request>,
@@ -549,7 +550,7 @@ struct Eligibility<'request> {
 }
 
 impl<'request> Eligibility<'request> {
-    fn new(store: &'request Store, conn: &'request Connection) -> Result<Self, Error> {
+    pub(super) fn new(store: &'request Store, conn: &'request Connection) -> Result<Self, Error> {
         Ok(Self {
             conn,
             pending: super::super::super::memory::cleanup::pending(store)
@@ -559,7 +560,7 @@ impl<'request> Eligibility<'request> {
         })
     }
 
-    fn qualification(&mut self, entry: &Entry, at: u64) -> Result<Qualification, Error> {
+    pub(super) fn qualification(&mut self, entry: &Entry, at: u64) -> Result<Qualification, Error> {
         let available = if !entry.value.status.usable() || entry.value.valid_from.is_some_and(|start| start > at) || entry.value.expires_at.is_some_and(|end| end <= at)
             || !lifecycle::retired_allows(self.conn, entry)?
             || entry.value.audience.domain().is_some_and(|domain| !self.heads.current(domain))
@@ -606,7 +607,7 @@ impl<'request> Eligibility<'request> {
         })
     }
 
-    fn unchanged(&self, store: &Store) -> bool {
+    pub(super) fn unchanged(&self, store: &Store) -> bool {
         self.heads.unchanged()
             && super::super::super::memory::cleanup::pending(store)
                 .is_ok_and(|pending| pending == self.pending)

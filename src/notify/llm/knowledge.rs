@@ -207,13 +207,21 @@ pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
            bytes INTEGER NOT NULL,
            chunk_count INTEGER NOT NULL,
            body TEXT NOT NULL,
-           scope_json TEXT NOT NULL
+           scope_json TEXT NOT NULL,
+           source_pack TEXT NOT NULL DEFAULT '',
+           source_path TEXT NOT NULL DEFAULT '',
+           pack_version TEXT NOT NULL DEFAULT '',
+           kind TEXT NOT NULL DEFAULT 'document',
+           revision INTEGER NOT NULL DEFAULT 1,
+           updated_at INTEGER NOT NULL DEFAULT 0,
+           publication_ref TEXT
          );
          CREATE TABLE IF NOT EXISTS chunks (
            id INTEGER PRIMARY KEY,
            doc_id TEXT NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
            ordinal INTEGER NOT NULL,
-           text TEXT NOT NULL
+           text TEXT NOT NULL,
+           block_id TEXT
          );
          CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
            text,
@@ -222,21 +230,9 @@ pub(crate) fn open(store: &Store) -> Result<Connection, Error> {
          );",
     )
     .map_err(Error::Db)?;
-    // Provenance columns for pack imports (idempotent).
-    for col in [
-        "ALTER TABLE docs ADD COLUMN source_pack TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE docs ADD COLUMN source_path TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE docs ADD COLUMN pack_version TEXT NOT NULL DEFAULT ''",
-    ] {
-        match conn.execute_batch(col) {
-            Ok(()) => {}
-            Err(error) if error.to_string().contains("duplicate column") => {}
-            Err(error) => return Err(Error::Db(error)),
-        }
-    }
     super::learning::initialize(&conn)
         .map_err(|error| Error::Sync(std::io::Error::other(error.to_string())))?;
-    documents::initialize(store, &mut conn)?;
+    documents::initialize(&conn)?;
     replication::initialize(&mut conn)?;
     Ok(conn)
 }

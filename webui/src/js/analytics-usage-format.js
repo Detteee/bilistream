@@ -1,5 +1,5 @@
 import { formatCount, formatPercent, formatAbsolute } from './analytics-format.js';
-import { localHistoryScope } from './analytics-history.js';
+import { localHistoryScope, recorderNotes } from './analytics-history.js';
 
 export const PURPOSES = [
   ['chat', '聊天'], ['danmaku', '弹幕回复'], ['vision', '识图'], ['memory', '记忆整理'],
@@ -94,12 +94,11 @@ export function modelSettingsTarget(request) {
   return { event: 'bilistream:open-model-editor', label: '编辑该模型', detail: { providerId: model.provider_id, modelId: model.model_id, returnTo: 'analytics' } };
 }
 export function coverageNotes(data, status, scope = '') {
-  const notes = [];
+  const notes = recorderNotes(status);
   const coverage = data?.coverage;
   const missing = data?.missing_nodes || [];
   const local = localHistoryScope(status, scope);
-  if (local && status?.enabled === false) notes.push('本节点统计已关闭，已有记录仍可读取。');
-  else if (local && status?.writer?.state && status.writer.state !== 'running') notes.push('本节点记录已暂停，显示已有历史。');
+  if (local && status?.enabled === false) notes.push('当前选择本节点的已有记录。');
   if (missing.length) notes.push(`部分节点未返回：${missing.map(item => item.node_id || item.node || '未知节点').join('、')}。`);
   if (coverage?.partial || data?.partial || data?.per_node?.some(source => source.coverage?.partial)) notes.push('记录覆盖不完整；已知总量不代表全部消耗。');
   const losses = data?.per_node?.length ? data.per_node.reduce((sum, source) => sum + (source.coverage?.loss_count || 0), 0) : coverage?.loss_count || 0;

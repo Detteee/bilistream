@@ -14,6 +14,7 @@ pub(crate) mod query;
 pub(crate) mod read;
 pub(crate) mod runtime;
 pub(crate) mod schema;
+pub(crate) mod tiers;
 pub(crate) mod writer;
 
 #[cfg(test)]
@@ -270,6 +271,17 @@ pub(crate) async fn start_with_continuation(
         HANDLE.get().is_some_and(|h| h.shared.enabled)
     });
     if !cfg.history.enabled {
+        if shared.path.exists() {
+            let migration_path = shared.path.clone();
+            let migrated =
+                tokio::task::spawn_blocking(move || schema::open_rw(&migration_path).map(drop))
+                    .await
+                    .map_err(|_| "统计数据库升级线程已停止")?;
+            if let Err(error) = migrated {
+                set_state(&shared, "error", Some(error.to_string()));
+                return Ok(None);
+            }
+        }
         set_state(&shared, "disabled", None);
         return Ok(None);
     }
@@ -369,7 +381,7 @@ fn flush_prefix(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &
     // committed or in this FIFO prefix. A live background producer cannot
     // extend this barrier indefinitely by appending more events.
     let mut remaining = rx.len();
-    while remaining > 0 {
+    while remaining > 0 || w.has_pending_lifecycle() {
         let retention = shared
             .cfg
             .lock()
@@ -397,14 +409,15 @@ fn flush_prefix(w: &mut writer::Writer, rx: &mut Receiver<Arc<Event>>, shared: &
                 Err(_) => break,
             }
         }
-        if batch.is_empty() {
+        if batch.is_empty() && !w.has_pending_lifecycle() {
             break;
         }
         remaining -= batch.len();
         if let Err(error) = w.commit_refs(batch.iter().map(AsRef::as_ref)) {
-            shared
-                .dropped
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
+            shared.dropped.fetch_add(
+                w.defer(batch.iter().map(AsRef::as_ref)) as u64,
+                Ordering::Relaxed,
+            );
             set_state(shared, "error", Some(error.to_string()));
             return false;
         }
@@ -431,6 +444,11 @@ fn clear_rows(
         return Err("正在转播，请先停止转播再清理历史".into());
     }
     let _ = flush_queued(w, rx, shared);
+    for _ in 0..rx.len() {
+        if rx.try_recv().is_err() {
+            break;
+        }
+    }
     let rows = maintain::clear(&w.conn)
         .map_err(|error| crate::logging::safe_text(&error.to_string(), 120))?;
     w.forget();
@@ -460,6 +478,10 @@ pub(crate) fn run_writer(
     shared: Arc<Shared>,
     publish: bool,
 ) {
+    if let Err(error) = w.seed_lifecycle() {
+        set_state(&shared, "error", Some(error.to_string()));
+        return;
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -530,7 +552,7 @@ pub(crate) fn run_writer(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retention
-                .clone();
+                .effective();
             // Apply changed limits before every batch. A pinned WAL pauses
             // all history mutations, including maintenance and heartbeats.
             let admitted = maintain::configure_limits(&w.conn, &retention)
@@ -538,19 +560,27 @@ pub(crate) fn run_writer(
             match admitted {
                 Ok(true) => {}
                 result => {
-                    shared
-                        .dropped
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                    shared.dropped.fetch_add(
+                        w.defer(batch.iter().map(AsRef::as_ref)) as u64,
+                        Ordering::Relaxed,
+                    );
                     let error = result.err().map(|e| e.to_string());
                     set_state(
                         &shared,
                         if error.is_some() { "error" } else { "paused" },
                         error,
                     );
+                    if t >= last_maint + 60 {
+                        if let Err(error) = maintain::tick(&w.conn, t as i64, &retention) {
+                            tracing::debug!("统计维护失败：{error}");
+                        }
+                        last_maint = t;
+                    }
                     continue;
                 }
             }
-            if !batch.is_empty() {
+            if !batch.is_empty() || w.has_pending_lifecycle() {
+                let replayed = w.has_pending_lifecycle();
                 match w.commit_refs(batch.iter().map(AsRef::as_ref)) {
                     Ok(_) => {
                         let mut s = shared.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -558,11 +588,16 @@ pub(crate) fn run_writer(
                         s.last_batch_at = Some(t);
                         s.last_error = None;
                         pending_pub = true;
+                        drop(s);
+                        if replayed {
+                            record_usage_coverage(&w, &shared, t);
+                        }
                     }
                     Err(error) => {
-                        shared
-                            .dropped
-                            .fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        shared.dropped.fetch_add(
+                            w.defer(batch.iter().map(AsRef::as_ref)) as u64,
+                            Ordering::Relaxed,
+                        );
                         set_state(&shared, "error", Some(error.to_string()));
                         // A full file can recover by pruning closed history.
                         last_maint = 0;
@@ -575,7 +610,7 @@ pub(crate) fn run_writer(
                 last_pub = t;
                 pending_pub = false;
             }
-            if t >= last_hb + HEARTBEAT_SECS {
+            if t >= last_hb + HEARTBEAT_SECS && !w.has_pending_lifecycle() {
                 let _ = w.heartbeat(t);
                 record_usage_coverage(&w, &shared, t);
                 last_hb = t;

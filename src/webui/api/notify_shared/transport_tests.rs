@@ -710,6 +710,7 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     )
     .unwrap();
     crate::notify::bot_profile::seed(writer.store()).unwrap();
+    crate::notify::bot_profile::activate_lifecycle(writer.store(), &|| true).unwrap();
     let profile = crate::notify::bot_profile::status(writer.store()).unwrap();
     assert!(
         profile.profile_current && profile.text_data_current,
@@ -736,6 +737,7 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
         )
         .unwrap()
     };
+    let character_ready = || serde_json::to_value(crate::notify::bot_profile::character_upgrade_status(writer.store()).unwrap()).unwrap();
     assert_eq!(ready()["all_members_ready"], false);
     crate::cluster::cluster_state_write()
         .nodes
@@ -746,11 +748,16 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], true);
+    assert_eq!(character_ready()["all_members_ready"], false);
+    peer.notify_bot_profile_sync_version = Some(5);
+    crate::cluster::cluster_state_write().nodes.insert("ca".into(),peer.clone());
+    assert_eq!(character_ready()["all_members_ready"], true);
     peer.last_seen = Some(now.saturating_sub(10_000));
     crate::cluster::cluster_state_write()
         .nodes
         .insert("ca".into(), peer.clone());
     assert_eq!(ready()["all_members_ready"], false);
+    assert_eq!(character_ready()["all_members_ready"], false);
     peer.last_seen = Some(now);
     peer.notify_bot_profile.as_mut().unwrap().pending_revision = Some(profile.revision + 1);
     crate::cluster::cluster_state_write()
@@ -773,6 +780,64 @@ async fn lifecycle_readiness_requires_every_actual_committed_member_fresh_and_ca
     assert!(
         crate::notify::llm::learning::lifecycle_state(writer.store())
             .unwrap()
-            .is_none()
+            .is_some_and(|state| !state.characters_initialized)
     );
+}
+
+#[tokio::test]
+async fn signed_character_profile_crud_keeps_receipts_cas_and_reference_summaries() {
+    use crate::notify::llm::{characters::profiles,learning};
+    let (writer,source) = paired().await;
+    notify_store::save_config(writer.store(),&crate::notify::NotifyConfig::default(),None).unwrap();
+    crate::notify::bot_profile::activate_lifecycle(writer.store(),&|| true).unwrap();
+    let (_,read) = source.call("ny",json!({"operation":"character_initialize_preview","payload":{}})).await.unwrap();
+    assert_eq!(read["data"]["initialized"],false);
+    assert_eq!(read["data"]["profiles"].as_array().unwrap().len(),9);
+    let binding = read["shared_edit"]["binding"].clone();
+    let epoch = read["data"]["operation_epoch"].as_u64().unwrap();
+    let command = |operation:&str,payload:Value| json!({"binding":binding,"operation":operation,"payload":payload});
+    let (status,initialized) = source.call("ny",command("character_initialize",json!({"operation":{"epoch":epoch,"id":"signed_character_init"}}))).await.unwrap();
+    assert_eq!(status,200,"{initialized}");
+    assert_eq!(initialized["data"]["receipt"]["result"]["entries"].as_array().unwrap().len(),10);
+    let (status,listing) = source.call("ny",command("character_catalogue",json!({"limit":2,"query":"hnn"}))).await.unwrap();
+    assert_eq!(status,200,"{listing}");
+    assert_eq!(listing["data"]["total"],1);
+    assert_eq!(listing["data"]["items"][0]["id"],"vspo:tachibana_hinano");
+    let (_,detail) = source.call("ny",command("character_detail",json!({"id":"deepseek.whale"}))).await.unwrap();
+    let mut profile: profiles::Profile = serde_json::from_value(detail["data"]["profile"].clone()).unwrap();
+    profile.name = "可维护的角色名称".into();
+    {
+        let _publication = crate::notify::llm::knowledge::replication::publication(writer.store()).unwrap();
+        let receipt = crate::notify::llm::knowledge::replication::receipt(writer.store()).unwrap();
+        crate::notify::bot_profile::begin_text_edit(writer.store(),&receipt).unwrap();
+    }
+    let (status,blocked) = source.call("ny",command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":{"epoch":epoch,"id":"signed_pending_blocked"},"enabled":true}))).await.unwrap();
+    assert_eq!(status,409,"{blocked}");
+    assert_eq!(blocked["data"]["code"],"text_publication_pending");
+    assert_eq!(blocked["data"]["outcome"],"not_sent");
+    assert_eq!(profiles::lookup(writer.store(),"deepseek.whale").unwrap().unwrap().revision,1);
+    crate::notify::bot_profile::repair_publication(writer.store()).unwrap();
+    let key = learning::OperationKey {epoch,id:"signed_profile_edit".into()};
+    let edit = command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":key,"enabled":true}));
+    let calls = writer.calls.load(Ordering::SeqCst);
+    set_response_fault(&writer.address,Some(ResponseFault::TamperBody));
+    assert!(source.call("ny",edit).await.is_err());
+    set_response_fault(&writer.address,None);
+    assert_eq!(writer.calls.load(Ordering::SeqCst),calls+1);
+    let (_,receipt) = source.call("ny",command("learning_operation",json!(key))).await.unwrap();
+    assert_eq!(receipt["data"]["operation_id"],"signed_profile_edit");
+    let (status,stale) = source.call("ny",command("character_profile_save",json!({"profile":profile,"expected_revision":1,"operation":{"epoch":epoch,"id":"signed_stale"},"enabled":true}))).await.unwrap();
+    assert_eq!(status,409,"{stale}");
+    let (_,impact) = source.call("ny",command("character_profile_delete_preview",json!({"id":"deepseek.whale","expected_revision":2}))).await.unwrap();
+    assert_eq!(impact["data"]["references"].as_array().unwrap().len(),1);
+    let (status,deleted) = source.call("ny",command("character_profile_delete",json!({"id":"deepseek.whale","expected_revision":2,"impact_hash":impact["data"]["impact_hash"],"operation":{"epoch":epoch,"id":"signed_profile_delete"}}))).await.unwrap();
+    assert_eq!(status,200,"{deleted}");
+    let (_,associations) = source.call("ny",command("characters",json!({}))).await.unwrap();
+    assert!(associations["data"]["cards"].as_array().unwrap().is_empty());
+    assert_eq!(associations["data"]["identity"],"deepseek.whale");
+    assert_eq!(associations["data"]["references"][0]["status"],"retracted");
+    let (_,final_detail) = source.call("ny",command("character_detail",json!({"id":"deepseek.whale"}))).await.unwrap();
+    assert_eq!(final_detail["data"]["profile"]["name"],"可维护的角色名称");
+    assert_eq!(final_detail["data"]["revision"],3);
+    assert_eq!(final_detail["data"]["usable"],false);
 }

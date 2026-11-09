@@ -4,8 +4,11 @@ globalThis.document ??= { addEventListener() {} };
 const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
+const {historyChange,learningGroups,learningRowView,learningStateLine} = await import('../src/js/notify-learning-view.js');
+import {learningHistoryFixture} from '../mock/learning-history-fixture.mjs';
+import { usageNavigationTarget } from '../src/js/analytics-loader.js';
 
-function reviewHarness(read, write = async () => ({ success: true })) {
+function reviewHarness(read, write = async () => ({ success: true }), historyItems = null) {
   const nodes=new Map();
   const created=[];
   class Element {
@@ -21,9 +24,10 @@ function reviewHarness(read, write = async () => ({ success: true })) {
   }
   const doc={activeElement:null,getElementById:id=>nodes.get(id)||created.find(item=>item.id===id),createElement:tag=>{const item=new Element(tag);created.push(item);return item;},querySelectorAll:()=>[],addEventListener(){},dispatchEvent(){}};
   for(const id of ['list','empty','summary','overview','batches','detail','message','kind','state','query','refresh','panel'])nodes.set(`notify-learning-${id}`,new Element('div'));
+  if(historyItems)for(const id of ['history-select','filter-summary','clear-preview'])nodes.set(`notify-learning-${id}`,new Element('div'));
   let overview;
   const managedRead=async(operation,...args)=>{
-    if(operation==='learning_history')return ok({items:(overview?.changes || []).map(row=>({change:detail(row.id,row.kind).change,digest:'a'.repeat(64)})),total:overview?.changes?.length || 0,next_sequence:null,history_stamp:'fixture',operation_epoch:1});
+    if(operation==='learning_history')return ok({items:historyItems || (overview?.changes || []).map(row=>({change:detail(row.id,row.kind).change,digest:'a'.repeat(64)})),total:historyItems?.length || overview?.changes?.length || 0,next_sequence:null,history_stamp:'fixture',operation_epoch:1});
     const response=await read(operation,...args);if(operation==='learning_list')overview=response.data;return response;
   };
   const controller=createLearningReview({doc,read:managedRead,write,getView:()=>({shared_edit:metadata}),canWrite:()=>true,confirm:()=>true});
@@ -39,6 +43,42 @@ const detail = (id='first',kind='knowledge') => {
 const binding={writer:'ny',namespace:'a'.repeat(64)};
 const metadata={version:1,writable:true,writer:'ny',binding};
 const ok = (data,shared_edit=metadata) => ({success:true,shared_edit,data:{...data,shared_edit}});
+
+test('history groups only proven targets or projection processes and retains each exact change',()=>{
+  const {items}=learningHistoryFixture();const changes=items.map(historyChange);const groups=learningGroups(changes);
+  assert.equal(groups.length,5);assert.equal(groups.flatMap(group=>group.changes).length,7);
+  assert.equal(groups.find(group=>group.kind==='projection').changes.length,3);
+  assert.equal(groups.filter(group=>group.changes.some(change=>change.topic==='示例别名')).length,3);
+  assert.equal(learningGroups(changes.map(change=>({...change,group_key:null}))).length,7);
+  assert.equal(learningGroups(changes.map(change=>({...change,group_key:'same',group_kind:'unsupported'}))).length,7);
+  const member=learningRowView(changes.find(change=>change.id==='lc_member_note'));
+  assert.equal(member.title,'示例观众001');assert.match(member.preview,/周末/);assert.match(member.meta,/成员备注.*B站弹幕/);
+  assert.match(learningStateLine(changes.find(change=>change.id==='lc_projection_pending')),/当时：待核对 → 当前：已撤销/);
+  assert.equal(learningStateLine(changes.find(change=>change.id==='lc_projection_retired')),'当次：待核对 → 已撤销');
+  assert.match(learningStateLine({...changes[0],current_target:null}),/当前状态未读取/);
+  assert.match(learningStateLine({...changes[0],current_target:{exists:false}}),/当前对象已不存在/);
+  assert.equal(filterChanges(changes,{query:'示例观众001'}).length,1);
+  assert.equal(filterChanges(changes,{query:'周末看合作游戏'}).length,1);
+});
+
+test('group expansion keeps exact detail selection and selected history digests',async()=>{
+  const {items,entries}=learningHistoryFixture();const reads=[];const writes=[];
+  const env=reviewHarness(async(operation,payload)=>{reads.push({operation,payload});if(operation==='learning_list')return ok({changes:[],publication:'current'});const item=items.find(row=>row.change.id===payload.id);return ok({...item,current:entries.find(entry=>entry.id===item.change.target_id),evidence:[],can_revert:false});},async(operation,payload,bound)=>{writes.push({operation,payload,bound});return ok({receipt:{epoch:payload.operation.epoch,operation_id:payload.operation.id,result:{kind:'history_cleared',removed_count:1}}});},items);
+  await env.controller.refresh();assert.equal(env.get('list').children.length,5);assert.match(env.get('filter-summary').textContent,/5 组 \/ 7 条变化/);
+  const group=env.get('list').children.find(node=>node.tagName==='DETAILS');assert.equal(group.children[1].children.length,3);
+  group.open=true;const child=group.children[1].children[1];const checkbox=child.children[0];checkbox.checked=true;checkbox.listeners.change();
+  await child.children[1].listeners.click();assert.equal(env.controller.state.selected,'lc_projection_retired');
+  assert.equal(reads.at(-1).payload.id,'lc_projection_retired');
+  await env.controller.previewHistory(false);
+  assert.match(env.get('clear-preview').children[1].textContent,/1 条/);
+  assert.deepEqual([...env.controller.state.history.selected],['lc_projection_retired']);
+  assert.equal(env.controller.state.history.items.find(item=>item.change.id==='lc_projection_retired').digest,items.find(item=>item.change.id==='lc_projection_retired').digest);
+  assert.equal(group.open,true);
+  await env.controller.clearHistory();
+  assert.equal(writes.length,1);assert.equal(writes[0].operation,'learning_history_clear');
+  assert.deepEqual(writes[0].payload.selection,{mode:'selected',changes:[{id:'lc_projection_retired',digest:items.find(item=>item.change.id==='lc_projection_retired').digest}]});
+  assert.deepEqual(writes[0].bound,binding);
+});
 
 test('learning initial error, confirmed empty and filtered no-match use different states',async()=>{
   let payload=null;
@@ -175,9 +215,23 @@ test('learning usage links bound old ranges and reject malformed IDs or timestam
   const now=1800000000;
   const batch={id:'record',usage_batch_id:`lb_${'a'.repeat(64)}`,at:now-100};
   const old=batchUsageTarget({...batch,at:1},now);
-  assert.equal(old.to-old.from,90*86400);
+  assert.equal(old.to-old.from,730*86400);
   assert.equal(old.to,now+1);
   for(const patch of [{usage_batch_id:'x'.repeat(129)},{usage_batch_id:'batch&scope=local'},{usage_batch_id:'bad\n'},{at:null},{at:'200'},{at:-1},{at:now+1},{at:now-.5}])assert.equal(batchUsageTarget({...batch,...patch},now),null);
+});
+
+test('historical learning batch producer and receiver preserve canonical correlation through the 730-day boundary', () => {
+  const now=1800000000;
+  for(const days of [91,120,365,729,730,731]){
+    const batch={id:`local_record_${days}`,usage_batch_id:'canonical_old_batch',at:now-days*86400,finished_at:now-days*86400+60};
+    const target=batchUsageTarget(batch,now);
+    assert.equal(target.from,Math.max(batch.at,now+1-730*86400));
+    assert.equal(target.to,now+1);
+    assert.deepEqual(usageNavigationTarget(target,now),{batch_id:batch.usage_batch_id,from:target.from,to:target.to,scope:'cluster'});
+    assert.deepEqual(batchUsageTarget({...batch,id:`review_record_${days}`,finished_at:now-30},now),target);
+    if(days<730)assert.equal(target.from,batch.at,'retained historical stages are no longer clipped to90days');
+    else assert.equal(target.to-target.from,730*86400);
+  }
 });
 
 test('read-only learning review can open canonical usage without writes', async () => {
@@ -193,19 +247,22 @@ test('read-only learning review can open canonical usage without writes', async 
   const events=[];
   const doc={getElementById:id=>ids.get(id),createElement:tag=>new Element(tag),dispatchEvent:event=>events.push(event)};
   const now=Math.floor(Date.now()/1000);
-  const review=createLearningReview({doc,canWrite:()=>false,write:()=>{throw new Error('navigation must not save');},read:async operation=>ok(operation==='learning_history'?{items:[],total:0,operation_epoch:1}:{batches:[{id:'local_record',usage_batch_id:'canonical_001',at:now-100},{id:'review_record',usage_batch_id:'canonical_001',at:now-100},{id:'legacy_record',usage_batch_id:null,at:now-100}]})});
+  const review=createLearningReview({doc,canWrite:()=>false,write:()=>{throw new Error('navigation must not save');},read:async operation=>ok(operation==='learning_history'?{items:[],total:0,operation_epoch:1}:{batches:[{id:'local_record',usage_batch_id:'canonical_001',at:now-120*86400},{id:'review_record',usage_batch_id:'canonical_001',at:now-120*86400},{id:'legacy_record',usage_batch_id:null,at:now-100},{id:'expired_record',usage_batch_id:'canonical_expired',at:now-731*86400}]})});
   await review.refresh();
   const rows=ids.get('notify-learning-batches').children;
   const buttons=rows.flatMap(row=>row.children).filter(child=>child.tagName==='button');
-  assert.equal(buttons.length,2);
+  assert.equal(buttons.length,3);
   assert.equal(buttons[0].disabled,undefined);
   buttons[0].click();buttons[1].click();
   const usageEvents=events.filter(event=>event.type==='bilistream:open-ai-usage');
   assert.equal(usageEvents.length,2);
   assert.ok(usageEvents.every(event=>event.detail.batchId==='canonical_001'));
   assert.deepEqual(usageEvents[0].detail,usageEvents[1].detail);
+  assert.equal(usageEvents[0].detail.from,now-120*86400);
+  assert.equal(usageNavigationTarget(usageEvents[0].detail,now+1).batch_id,'canonical_001');
   assert.equal(rows[2].children.some(child=>child.tagName==='button'),false);
-  assert.match(rows[3].textContent,/多个入口不会重复计数/);
+  assert.ok(rows[3].children.some(child=>/仅查看最近 730 天/.test(child.textContent)));
+  assert.match(rows[4].textContent,/多个入口不会重复计数/);
 });
 
 test('history delegates current editing to the shared Entry reader',async()=>{
@@ -285,4 +342,11 @@ test('Bili memory includes sealed learned rows without borrowing an unproven ide
   assert.equal(biliMemoryRows(memory,'Bili 观众')[0].member,undefined);
   assert.equal(biliMemoryRows(memory,'Bili 观众')[0].title,'观众备注');
   assert.match(biliMemoryRows(memory,'新事件')[0].text,/待核对/);
+});
+
+test('Bili learned-only member headers use the server display sidecar without rewriting old topic',()=>{
+  const entry={id:'learned-member',member_display:'示例观众001',value:{kind:'member_note',topic:'member-tag',text:'喜欢周末观看',status:'observed',audience:{kind:'member',origin:{kind:'bili_room',room_id:77},key:'opaque'}}};
+  const rows=biliMemoryRows({learned:[entry]});
+  assert.equal(rows[0].title,'示例观众001');assert.equal(entry.value.topic,'member-tag');
+  assert.equal(biliMemoryRows({learned:[{...entry,member_display:null} ]})[0].title,'观众备注');
 });

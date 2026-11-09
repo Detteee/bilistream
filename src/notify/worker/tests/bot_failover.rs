@@ -150,6 +150,7 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
                 snapshot(&c, now, true),
             ],
         );
+        let view_installed = std::time::Instant::now();
         let now = now_secs();
         let digest = a.digest(now);
         assert!(digest.quorum && digest.source_fence_pending.is_none());
@@ -158,9 +159,18 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         assert!(a.gateway.is_some() && a.bot_resolution.assistant);
         assert_eq!(a.writer.as_ref().unwrap().node_id, "a");
         let old_permit = a.owner_permit.clone().unwrap().assistant();
+        let started = (std::time::Instant::now(), qa.state.lock().unwrap().token_calls);
+        let permit_before = old_permit.is_current();
         a.handle_gateway_event(at("合成首条消息", "source-message", now))
             .await;
-        assert_eq!(wait_messages(&qa, 1).await.len(), 1);
+        let messages = wait_messages(&qa, 1).await;
+        let diagnostic = json!({
+            "worker": worker_wait_diagnostics(&a, &relay, &qa, started),
+            "installed_view_elapsed_ms": view_installed.elapsed().as_millis(),
+            "assistant_permit_before": permit_before,
+        });
+        eprintln!("worker_wait original_owner {diagnostic}");
+        assert_eq!(messages.len(), 1, "{diagnostic}");
         wait_ours(&a, GROUP, now).await;
         let now = now_secs();
         a.control_saved_at = 0;
@@ -192,8 +202,69 @@ fn synchronized_backup_keeps_model_persona_and_controls_while_old_nodes_cannot_s
         let now = now_secs();
         let digest = b.digest(now);
         assert!(digest.quorum && digest.owner_agreed == Some(true), "{digest:?}");
+        let previous_resolution = json!({
+            "selected": b.bot_resolution.selected,
+            "reason": b.bot_resolution.reason,
+            "gateway_owner": b.gateway_owner,
+        });
+        let was_holder = b.gateway_owner;
         b.apply_digest(&digest, false, now);
-        assert_eq!(b.bot_resolution.selected.as_deref(), Some("a"));
+        let diagnostic = json!({
+            "now": digest.now,
+            "local": digest.local,
+            "owner": digest.owner,
+            "notify_node": digest.notify_node,
+            "members": digest.members,
+            "quorum": digest.quorum,
+            "owner_agreed": digest.owner_agreed,
+            "fence_block": digest.fence_block,
+            "handoff_pending": digest.handoff_pending,
+            "local_draining": digest.local_draining,
+            "local_fault_latched": digest.local_fault_latched,
+            "source_fence_pending": digest.source_fence_pending,
+            "membership_blocked": false,
+            "was_holder": was_holder,
+            "local_worker": {
+                "capable": b.capable(),
+                "credentials_ready": b.credentials_ready(),
+                "generation": b.cred_meta.generation,
+                "profile": {
+                    "revision": b.bot_profile.revision,
+                    "writer": b.bot_profile.writer,
+                    "profile_current": b.bot_profile.profile_current,
+                    "schema": b.bot_profile.schema,
+                    "reason": b.bot_profile.reason,
+                },
+            },
+            "nodes": digest.nodes.iter().map(|node| json!({
+                "id": node.id,
+                "fresh": node.fresh,
+                "stale": node.stale,
+                "draining": node.draining,
+                "notify_capable": node.notify_capable,
+                "notify_authority": node.notify_authority,
+                "gateway_held": node.gateway_held,
+                "credentials_generation": node.credentials_generation,
+                "profile": node.bot_profile.as_ref().map(|profile| json!({
+                    "revision": profile.revision,
+                    "writer": profile.writer,
+                    "profile_current": profile.profile_current,
+                    "schema": profile.schema,
+                    "reason": profile.reason,
+                })),
+                "owner": node.bot_owner,
+            })).collect::<Vec<_>>(),
+            "previous_resolution": previous_resolution,
+            "resolution": {
+                "selected": b.bot_resolution.selected,
+                "writer": b.bot_resolution.writer,
+                "reason": b.bot_resolution.reason,
+                "send": b.bot_resolution.send,
+                "gateway": b.bot_resolution.gateway,
+                "assistant": b.bot_resolution.assistant,
+            },
+        });
+        assert_eq!(b.bot_resolution.selected.as_deref(), Some("a"), "{diagnostic}");
         assert!(!b.gateway_owner && b.gateway.is_none());
         // Lose A after the existing source fence. Advance only its recorded
         // observations; no wall sleep or display lease creates takeover proof.

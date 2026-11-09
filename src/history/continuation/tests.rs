@@ -29,7 +29,15 @@ impl Drop for Fixture {
 }
 
 fn event(at: u64, kind: EventKind) -> Event {
-    Event { at, kind }
+    Event {
+        at: timestamp(at),
+        kind,
+    }
+}
+
+fn timestamp(offset: u64) -> u64 {
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| crate::storage::now().saturating_sub(3600)) + offset
 }
 
 fn begin(writer: &mut Writer, seq: u64, run: u64) {
@@ -121,7 +129,7 @@ fn adopted_run_keeps_rows_and_all_new_writer_paths_target_it() {
             token.session.id,
             token.session.eid.clone(),
             11,
-            110,
+            timestamp(110) as i64,
             1,
             "same-live".into(),
             1,
@@ -176,7 +184,10 @@ fn adopted_run_keeps_rows_and_all_new_writer_paths_target_it() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(end, (token.run.eid, 111, 130));
+    assert_eq!(
+        end,
+        (token.run.eid, timestamp(111) as i64, timestamp(130) as i64)
+    );
     let counts: (i64, i64) = replacement
         .conn
         .query_row(
@@ -254,7 +265,7 @@ fn invalid_or_failed_adoption_does_not_rebind_or_poison_writer_maps() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(ended, Some(130));
+    assert_eq!(ended, Some(timestamp(130) as i64));
 }
 
 #[test]
@@ -295,7 +306,7 @@ async fn prepare_barrier_commits_prefix_despite_an_unrelated_historic_drop() {
     let cfg = crate::test_support::config("local", 1);
     let shared = Arc::new(crate::history::Shared {
         path: fixture.0.clone(),
-        recording_since: 100,
+        recording_since: timestamp(100),
         dropped: std::sync::atomic::AtomicU64::new(1),
         status: Mutex::new(Default::default()),
         cfg: Mutex::new(cfg.history.clone()),

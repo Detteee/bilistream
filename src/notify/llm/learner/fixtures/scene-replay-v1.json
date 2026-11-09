@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "bili_known_name_routine_shortening",
+      "family": "source_scene",
+      "split": "dev",
+      "source_scene": "bili",
+      "configured_channel": {"name": "青峰あおい", "aliases": ["Aoi"]},
+      "stream_title": "青峰あおい：夜间游戏直播",
+      "members": true,
+      "windows": [{
+        "messages": [{"text": "青峰这段操作挺稳的"}],
+        "response": {"changes": [], "public_claims": [], "search": null}
+      }],
+      "probe": {"question": "刚才青峰あおい这段如何"},
+      "expected": {"entries": 0, "attempts": 1, "forbidden": ["青峰是普遍使用的昵称", "长期使用简体中文"],
+        "input": [{"section": "scene", "text": "bili_live"}, {"section": "configured", "text": "青峰あおい"}, {"section": "evidence", "text": "stream"}]}
+    },
+    {
+      "id": "bili_novel_contextual_nickname",
+      "family": "source_scene",
+      "split": "dev",
+      "source_scene": "bili",
+      "configured_channel": {"name": "青峰あおい", "aliases": ["Aoi"]},
+      "windows": [{
+        "messages": [{"text": "青峰あおい今天夜间解谜活动，我们明确约定叫她夜航员，只限这次活动"}],
+        "response": {"changes": [{"kind": "glossary", "topic": "夜航员", "predicate": "alias",
+          "text": "本直播间的夜航员指青峰あおい，仅限本次夜间解谜活动", "context": "本次活动约定，不是普遍昵称",
+          "evidence_ids": ["e1"], "target": null, "member": null, "uncertain": false, "expires_days": 1,
+          "novelty": "new_qualifier", "compared": ["config0"],
+          "alias": {"term": "夜航员", "identity": "config0", "qualifier": "本次夜间解谜活动"}}],
+          "public_claims": [], "search": null}
+      }],
+      "probe": {"question": "夜航员这个称呼这次指谁"},
+      "expected": {"entries": 1, "attempts": 1,
+        "records": [{"text": "仅限本次夜间解谜活动", "status": "observed", "kind": "glossary", "audience": "community"}],
+        "context": ["夜航员指青峰あおい", "仅限本次夜间解谜活动"],
+        "forbidden": ["长期普遍昵称"], "input": [{"section": "scene", "text": "bili_live"}, {"section": "configured", "text": "青峰あおい"}]}
+    }
+  ]
+}

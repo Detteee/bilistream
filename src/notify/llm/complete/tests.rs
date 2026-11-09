@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 mod video;
 #[path = "live_tests.rs"]
 mod live;
+mod knowledge_flow;
 
 #[cfg(target_os = "linux")]
 pub(crate) use live::assert_live_frame_generation;

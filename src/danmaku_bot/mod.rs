@@ -15,10 +15,20 @@ pub(crate) fn runtime_protocol_version() -> u8 {
 }
 
 fn protocol_for_profile(schema: u8) -> u8 {
-    if schema >= crate::notify::bot_profile::SUPPORTED_SCHEMA {
+    if schema >= crate::notify::bot_profile::LIFECYCLE_SCHEMA {
         SUPPORTED_PROTOCOL_VERSION
     } else {
         PROTOCOL_VERSION
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn character_reader_keeps_existing_lifecycle_bili_protocol() {
+        assert_eq!(super::protocol_for_profile(3), 4);
+        assert_eq!(super::protocol_for_profile(4), 5);
+        assert_eq!(super::protocol_for_profile(5), 5);
     }
 }
 

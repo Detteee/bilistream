@@ -16,6 +16,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+#[path = "notify_learning_view.rs"]
+pub(super) mod view;
+#[path = "notify_character_profiles.rs"]
+pub(super) mod profiles;
+
 fn error(error: Error) -> Response {
     if let Error::Knowledge(error) = error {
         return super::notify_knowledge::error_reply(error);
@@ -40,6 +45,7 @@ fn summary(change: &learning::Change) -> Value {
         "topic":change.after.value.topic,"predicate":change.after.value.predicate,
         "context":change.after.value.context,"audience":change.after.value.audience,
         "status":change.after.value.status,"revision":change.after.revision,
+        "text":change.after.value.text,
         "reviewed_at":change.reviewed_at,"reverts":change.reverts,"revert_fields":change.revert_fields,
     })
 }
@@ -99,30 +105,12 @@ pub(crate) async fn detail(
     let store = Arc::clone(auth.runtime().membership.store());
     permit
         .reply(move || match detail_view(&store, &id) {
-            Ok(preview) => match serde_json::to_value(preview) {
+            Ok(preview) => match serde_json::to_value(&preview) {
                 Ok(mut data) => {
-                    if let Some(evidence) = data["evidence"].as_array_mut() {
-                        for row in evidence {
-                            let source = row["source"].clone();
-                            row["label"] = match source["kind"].as_str() {
-                                Some("message") => json!("收到的消息"),
-                                Some("runtime") => json!("bilistream 运行事实"),
-                                Some("stream") => json!("直播资料"),
-                                Some("web") => json!("公开检索"),
-                                Some("administrator") => json!("管理员纠正"),
-                                Some("projection") => json!("公开内容整理"),
-                                _ => json!("已有知识"),
-                            };
-                            row["url"] = source["url"].clone();
-                            if source["kind"] == "web" {
-                                for key in ["query", "provider", "page"] {
-                                    row[key] = source[key].clone();
-                                }
-                            }
-                            if let Some(object) = row.as_object_mut() {
-                                object.remove("source");
-                            }
-                        }
+                    data["evidence"] = json!(preview.evidence.iter().map(view::evidence).collect::<Vec<_>>());
+                    match learning::change_contexts(&store, std::slice::from_ref(&preview.change)) {
+                        Ok(contexts) => view::extend(&mut data, view::Presentation::new(&store).change(&preview.change, &contexts[0])),
+                        Err(problem) => return error(problem),
                     }
                     reply(StatusCode::OK, Some(data), "")
                 }
@@ -434,7 +422,10 @@ pub(crate) async fn characters(
     let store = Arc::clone(auth.runtime().membership.store());
     permit
         .reply(move || {
-            let mut view = crate::notify::llm::characters::view(&store);
+            let mut view = match crate::notify::llm::characters::view(&store) {
+                Ok(view) => view,
+                Err(problem) => return error(problem),
+            };
             match learning::lifecycle_state(&store) {
                 Ok(state) => {
                     view["operation_epoch"] = json!(state.map_or(0, |state| state.operation_epoch))
@@ -632,7 +623,7 @@ pub(crate) async fn edit_authorized(permit: ResourcePermit, auth: Mutation, id: 
             let result = learning::entry(&store, &id).and_then(|current| {
                 if matches!(
                     current.value.kind,
-                    Kind::Episode | Kind::MemberNote | Kind::AdminRule | Kind::CharacterAssociation
+                    Kind::Episode | Kind::MemberNote | Kind::AdminRule | Kind::CharacterAssociation | Kind::CharacterProfile
                 ) {
                     return Err(Error::Invalid("specialized_target_editor_required"));
                 }
@@ -1142,6 +1133,8 @@ mod tests {
                 .unwrap();
         assert_eq!(listing["data"]["changes"].as_array().unwrap().len(), 1);
         assert!(listing["data"]["changes"][0].get("before").is_none());
+        assert_eq!(listing["data"]["changes"][0]["text"], entry.value.text);
+        assert!(listing["data"]["changes"][0].get("current_target").is_none());
         assert_eq!(listing["data"]["publication"], "current");
         let response = app
             .clone()
@@ -1160,6 +1153,11 @@ mod tests {
         assert!(!text.contains("private-speaker-key"));
         let detail: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(detail["data"]["can_revert"], true);
+        assert_eq!(detail["data"]["evidence"][0]["source_kind"], "message");
+        assert_eq!(detail["data"]["evidence"][0]["source_scope"]["kind"], "qq_group");
+        assert_eq!(detail["data"]["group_kind"], "target");
+        assert_eq!(detail["data"]["current_target"]["status"], "observed");
+        assert_eq!(detail["data"]["source_labels"], json!(["QQ群消息"]));
         let response = app
             .oneshot(Request::get("/export").body(Body::empty()).unwrap())
             .await

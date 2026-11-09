@@ -4,9 +4,134 @@
 use super::event::{BiliLiveRecord, BiliSummaryPhase, EndReason, Event, EventKind, Severity};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static EXPIRED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+const PENDING_LIFECYCLE_EVENTS: usize = 64;
+const PENDING_LIFECYCLE_BYTES: usize = 128 * 1024;
+
+pub(crate) fn expired_samples() -> u64 {
+    EXPIRED_SAMPLES.load(Ordering::Relaxed)
+}
 
 #[path = "writer_continuation.rs"]
 mod continuation;
+#[cfg(test)]
+#[path = "pause_lifecycle_tests.rs"]
+mod pause_lifecycle_tests;
+
+#[derive(Clone, Default)]
+struct LifecycleSnapshot {
+    process: Option<Arc<Event>>,
+    session: Option<Arc<Event>>,
+    live_key: Option<Arc<Event>>,
+    run: Option<Arc<Event>>,
+    bili: Option<Arc<Event>>,
+    incomplete: bool,
+}
+
+impl LifecycleSnapshot {
+    fn session_seq(&self) -> Option<u64> {
+        match &self.session.as_ref()?.kind {
+            EventKind::SessionStarted { seq, .. } => Some(*seq),
+            _ => None,
+        }
+    }
+
+    fn run_identity(&self) -> Option<(u64, u64)> {
+        match &self.run.as_ref()?.kind {
+            EventKind::FfmpegStarted { seq, run } => Some((*seq, *run)),
+            _ => None,
+        }
+    }
+
+    fn events(&self) -> Vec<Arc<Event>> {
+        [
+            &self.process,
+            &self.session,
+            &self.live_key,
+            &self.run,
+            &self.bili,
+        ]
+        .into_iter()
+        .filter_map(|event| event.as_ref().cloned())
+        .collect()
+    }
+
+    fn observe(&mut self, event: Arc<Event>) {
+        match &event.kind {
+            EventKind::ProcessStarted { .. } => self.process = Some(event),
+            EventKind::SessionStarted { .. } => {
+                self.session = Some(event);
+                self.live_key = None;
+                self.run = None;
+                self.incomplete = false;
+            }
+            EventKind::SessionLiveKey { seq, .. } if Some(*seq) == self.session_seq() => {
+                self.live_key = Some(event);
+            }
+            EventKind::SessionEnded { seq, .. } if Some(*seq) == self.session_seq() => {
+                self.session = None;
+                self.live_key = None;
+                self.run = None;
+            }
+            EventKind::FfmpegStarted { seq, .. } if Some(*seq) == self.session_seq() => {
+                self.run = Some(event);
+            }
+            EventKind::FfmpegExited { seq, run, .. }
+                if Some((*seq, *run)) == self.run_identity() =>
+            {
+                self.run = None;
+            }
+            EventKind::BiliLiveState { .. } => self.bili = Some(event),
+            _ => {}
+        }
+    }
+}
+
+fn lifecycle_bytes(event: &Event) -> Option<usize> {
+    let optional = |value: &Option<String>| value.as_ref().map_or(0, String::capacity);
+    let strings = match &event.kind {
+        EventKind::ProcessStarted { .. }
+        | EventKind::SessionEnded { .. }
+        | EventKind::FfmpegStarted { .. }
+        | EventKind::FfmpegStuck { .. } => 0,
+        EventKind::SessionStarted {
+            channel_id,
+            channel_name,
+            title,
+            live_key,
+            source_id,
+            ..
+        } => {
+            channel_id.capacity()
+                + channel_name.capacity()
+                + optional(title)
+                + optional(live_key)
+                + optional(source_id)
+        }
+        EventKind::SessionLiveKey { live_key, .. }
+        | EventKind::BiliLiveStarted { live_key, .. }
+        | EventKind::BiliLiveStopped { live_key, .. }
+        | EventKind::BiliLiveSummary { live_key, .. }
+        | EventKind::BiliLiveSkipped { live_key } => live_key.capacity(),
+        EventKind::FfmpegExited { diagnostic, .. } => optional(diagnostic),
+        EventKind::BiliLiveState { record } => {
+            record.live_key.capacity()
+                + record.started_by.capacity()
+                + optional(&record.summary_node)
+        }
+        _ => return None,
+    };
+    Some(std::mem::size_of::<Event>() + strings)
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleIdentity {
+    sequence: Option<u64>,
+    run: Option<(u64, u64)>,
+}
 
 pub(crate) struct Writer {
     pub(crate) conn: Connection,
@@ -24,6 +149,9 @@ pub(crate) struct Writer {
     secrets: Vec<String>,
     /// (cut, room) → the row recorded for the current Bilibili 警告/切断.
     violations: HashMap<(bool, u64), ViolationRow>,
+    lifecycle: LifecycleSnapshot,
+    pending_lifecycle: Vec<Arc<Event>>,
+    reconcile_lifecycle: Option<LifecycleIdentity>,
 }
 
 /// Bilibili may send CUT_OFF, CUT_OFF_V2 or both for one cut, and repeat a
@@ -67,6 +195,9 @@ impl Writer {
             open_session: None,
             secrets: Vec::new(),
             violations: HashMap::new(),
+            lifecycle: LifecycleSnapshot::default(),
+            pending_lifecycle: Vec::new(),
+            reconcile_lifecycle: None,
         }
     }
 
@@ -81,6 +212,130 @@ impl Writer {
         self.runs.clear();
         self.open_session = None;
         self.violations.clear();
+        self.lifecycle = LifecycleSnapshot::default();
+        self.pending_lifecycle.clear();
+        self.reconcile_lifecycle = None;
+    }
+
+    pub(crate) fn has_pending_lifecycle(&self) -> bool {
+        !self.pending_lifecycle.is_empty() || self.reconcile_lifecycle.is_some()
+    }
+
+    pub(crate) fn defer<'a>(&mut self, events: impl IntoIterator<Item = &'a Event>) -> usize {
+        let mut dropped = 0;
+        for event in events {
+            let Some(bytes) = lifecycle_bytes(event) else {
+                dropped += 1;
+                continue;
+            };
+            if bytes > PENDING_LIFECYCLE_BYTES / 8 {
+                dropped += 1;
+                self.lifecycle.incomplete = true;
+                self.lifecycle.session = None;
+                self.lifecycle.run = None;
+                self.lifecycle.live_key = None;
+            } else {
+                let event = Arc::new(event.clone());
+                self.lifecycle.observe(Arc::clone(&event));
+                self.pending_lifecycle.push(event);
+            }
+            let snapshot = self.lifecycle.events();
+            let retained_bytes: usize = self
+                .pending_lifecycle
+                .iter()
+                .chain(&snapshot)
+                .filter_map(|event| lifecycle_bytes(event))
+                .sum();
+            if self.pending_lifecycle.len() > PENDING_LIFECYCLE_EVENTS
+                || retained_bytes > PENDING_LIFECYCLE_BYTES
+                || self.lifecycle.incomplete
+            {
+                dropped += self
+                    .pending_lifecycle
+                    .iter()
+                    .filter(|event| !snapshot.iter().any(|kept| Arc::ptr_eq(event, kept)))
+                    .count();
+                self.pending_lifecycle = snapshot;
+                self.reconcile_lifecycle = Some(LifecycleIdentity {
+                    sequence: self.lifecycle.session_seq(),
+                    run: self.lifecycle.run_identity(),
+                });
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn seed_lifecycle(&mut self) -> rusqlite::Result<()> {
+        let Some(session) = self.open_session else {
+            return Ok(());
+        };
+        let event = self.conn.query_row(
+            "SELECT seq,platform,channel_id,channel_name,title,live_key,source_id,area_v2,room,started_at
+             FROM sessions WHERE id=?1 AND ended_at IS NULL",
+            [session],
+            |row| Ok(Event {
+                at: row.get(9)?,
+                kind: EventKind::SessionStarted {
+                    seq: row.get(0)?,
+                    platform: match row.get::<_, String>(1)?.as_str() {
+                        "TW" => "TW", "NC" => "NC", _ => "YT",
+                    },
+                    channel_id: row.get(2)?, channel_name: row.get(3)?, title: row.get(4)?,
+                    live_key: row.get(5)?, source_id: row.get(6)?, area_v2: row.get(7)?,
+                    room: row.get::<_, Option<u64>>(8)?.unwrap_or(0),
+                },
+            }),
+        )?;
+        let sequence = match &event.kind {
+            EventKind::SessionStarted { seq, .. } => *seq,
+            _ => 0,
+        };
+        self.lifecycle.observe(Arc::new(event));
+        let run = self
+            .conn
+            .query_row(
+                "SELECT run,started_at FROM runs WHERE session_id=?1 AND ended_at IS NULL
+             ORDER BY started_at DESC,id DESC LIMIT 1",
+                [session],
+                |row| {
+                    Ok(Event {
+                        at: row.get(1)?,
+                        kind: EventKind::FfmpegStarted {
+                            seq: sequence,
+                            run: row.get(0)?,
+                        },
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(run) = run {
+            self.lifecycle.observe(Arc::new(run));
+        }
+        Ok(())
+    }
+
+    fn reconcile(
+        &mut self,
+        sequence: Option<u64>,
+        run: Option<(u64, u64)>,
+    ) -> rusqlite::Result<()> {
+        let session_id = sequence.and_then(|seq| self.sessions.get(&seq).copied());
+        let run_id = run.and_then(|identity| self.runs.get(&identity).copied());
+        self.conn.execute(
+            "UPDATE runs SET ended_at=last_seen_at WHERE ended_at IS NULL
+             AND session_id IN (SELECT id FROM sessions WHERE node=?1 AND boot_id=?2)
+             AND (?3 IS NULL OR id<>?3)",
+            params![self.node, self.boot_id, run_id],
+        )?;
+        self.conn.execute(
+            "UPDATE sessions SET ended_at=last_seen_at,end_reason='aborted'
+             WHERE node=?1 AND boot_id=?2 AND ended_at IS NULL AND (?3 IS NULL OR id<>?3)",
+            params![self.node, self.boot_id, session_id],
+        )?;
+        self.sessions.retain(|seq, _| Some(*seq) == sequence);
+        self.runs.retain(|identity, _| Some(*identity) == run);
+        self.open_session = session_id;
+        Ok(())
     }
 
     /// Replaces verbatim secrets before any TEXT is bound (design §5.7).
@@ -111,27 +366,57 @@ impl Writer {
         &mut self,
         batch: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<usize> {
+        let batch: Vec<_> = batch.into_iter().collect();
+        if self.lifecycle.incomplete
+            && !batch.iter().any(|event| {
+                matches!(event.kind, EventKind::SessionStarted { .. })
+                    && lifecycle_bytes(event)
+                        .is_some_and(|bytes| bytes <= PENDING_LIFECYCLE_BYTES / 8)
+            })
+        {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT),
+                Some("统计缺少当前转播记录，等待下一次开播".into()),
+            ));
+        }
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let saved_sessions = self.sessions.clone();
         let saved_runs = self.runs.clone();
         let saved_open = self.open_session;
         let saved_counter = self.counter;
         let saved_violations = self.violations.clone();
-        let mut written = 0;
-        for event in batch {
-            if let Err(error) = self.apply(event) {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                self.sessions = saved_sessions;
-                self.runs = saved_runs;
-                self.open_session = saved_open;
-                self.counter = saved_counter;
-                self.violations = saved_violations;
-                return Err(error);
+        let saved_lifecycle = self.lifecycle.clone();
+        let pending = self.pending_lifecycle.clone();
+        let result = (|| {
+            if let Some(identity) = self.reconcile_lifecycle {
+                self.reconcile(identity.sequence, identity.run)?;
             }
-            written += 1;
-        }
-        match self.conn.execute_batch("COMMIT") {
-            Ok(()) => Ok(written),
+            for event in &pending {
+                let recorded = match &event.kind {
+                    EventKind::SessionStarted { seq, .. } => self.sessions.contains_key(seq),
+                    EventKind::FfmpegStarted { seq, run } => self.runs.contains_key(&(*seq, *run)),
+                    EventKind::ProcessStarted { .. } => self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM boots WHERE boot_id=?1)",
+                        [self.boot_id],
+                        |row| row.get(0),
+                    )?,
+                    _ => false,
+                };
+                if !recorded {
+                    self.apply(event)?;
+                }
+            }
+            for event in &batch {
+                self.apply(event)?;
+            }
+            self.conn.execute_batch("COMMIT")
+        })();
+        match result {
+            Ok(()) => {
+                self.pending_lifecycle.clear();
+                self.reconcile_lifecycle = None;
+                Ok(pending.len() + batch.len())
+            }
             Err(error) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 self.sessions = saved_sessions;
@@ -139,6 +424,7 @@ impl Writer {
                 self.open_session = saved_open;
                 self.counter = saved_counter;
                 self.violations = saved_violations;
+                self.lifecycle = saved_lifecycle;
                 Err(error)
             }
         }
@@ -754,6 +1040,16 @@ impl Writer {
                 })?;
             }
         }
+        if let Some(bytes) = lifecycle_bytes(event) {
+            if bytes <= PENDING_LIFECYCLE_BYTES / 8 {
+                self.lifecycle.observe(Arc::new(event.clone()));
+            } else if matches!(event.kind, EventKind::SessionStarted { .. }) {
+                self.lifecycle = LifecycleSnapshot {
+                    incomplete: true,
+                    ..Default::default()
+                };
+            }
+        }
         Ok(())
     }
 
@@ -769,20 +1065,36 @@ impl Writer {
         if !(min.is_finite() && max.is_finite() && mean.is_finite()) {
             return Ok(());
         }
-        self.conn.execute(
-            "INSERT INTO samples_raw (metric,node,ts,session_id,min,max,sum,count) VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
-            params![metric, self.node, ts, sid.unwrap_or(0), min, max, mean],
-        )?;
-        // A sample delayed beyond the rollup grace is applied to the durable
-        // bucket in the same transaction. Later maintenance starts after the
-        // watermark, so this late observation is neither lost nor counted twice.
-        self.conn.execute(
-            "INSERT INTO samples_1m(metric,node,bucket,session_id,min,max,sum,count)
-             SELECT ?1,?2,?3-?3%60,?4,?5,?6,?7,1
-             WHERE ?3<coalesce((SELECT cast(value AS INTEGER) FROM meta WHERE key='rollup_1m_watermark'),0)
-             ON CONFLICT(bucket,metric,node,session_id) DO UPDATE SET min=min(samples_1m.min,excluded.min),max=max(samples_1m.max,excluded.max),sum=samples_1m.sum+excluded.sum,count=samples_1m.count+1",
-            params![metric,self.node,ts,sid.unwrap_or(0),min,max,mean],
-        )?;
+        use super::tiers::SampleOwner;
+        let owner = super::tiers::owner(&self.conn, ts, crate::storage::now() as i64)?;
+        if matches!(owner, SampleOwner::Expired) {
+            EXPIRED_SAMPLES.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if matches!(owner, SampleOwner::Cleared) {
+            return Ok(());
+        }
+        if matches!(
+            owner,
+            SampleOwner::Raw | SampleOwner::Aggregate { keep_raw: true, .. }
+        ) {
+            self.conn.execute(
+                "INSERT INTO samples_raw (metric,node,ts,session_id,min,max,sum,count) VALUES (?1,?2,?3,?4,?5,?6,?7,1)",
+                params![metric, self.node, ts, sid.unwrap_or(0), min, max, mean],
+            )?;
+        }
+        if let SampleOwner::Aggregate { tier, .. } = owner {
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO {}(metric,node,bucket,session_id,min,max,sum,count)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,1)
+                     ON CONFLICT(bucket,metric,node,session_id) DO UPDATE SET
+                     min=min(min,excluded.min),max=max(max,excluded.max),sum=sum+excluded.sum,count=count+1",
+                    tier.table,
+                ),
+                params![metric,self.node,ts.div_euclid(tier.seconds)*tier.seconds,sid.unwrap_or(0),min,max,mean],
+            )?;
+        }
         Ok(())
     }
 

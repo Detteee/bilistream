@@ -79,9 +79,10 @@ export function eventFilter(id) {
  * `from` never reaches further back than EVENT_WINDOW_SECS before it. Both
  * ends are inclusive.
  */
-export function eventWindow(range) {
+export function eventWindow(range, mode = 'recent') {
   const to = Math.floor(Number(range?.to) || 0);
-  const from = Math.max(Math.floor(Number(range?.from) || 0), to - EVENT_WINDOW_SECS);
+  const start = Math.floor(Number(range?.from) || 0);
+  const from = mode === 'range' ? start : Math.max(start, to - EVENT_WINDOW_SECS);
   return { from, to };
 }
 
@@ -94,11 +95,11 @@ export function eventWindow(range) {
  *   window, so the server pages *inside* the window instead of the whole range.
  * - `group` comes from EVENT_FILTERS; `all` adds nothing.
  */
-export function eventParams(range, filterId, cursor) {
+export function eventParams(range, filterId, cursor, mode = 'recent') {
   const filter = eventFilter(filterId);
-  const { from, to } = eventWindow(range);
+  const { from, to } = eventWindow(range, mode);
   const hasCursor = typeof cursor === 'string' && cursor.length > 0;
-  const params = { from, to, limit: hasCursor ? EVENT_PAGE : EVENT_FIRST_LIMIT, ...filter.params };
+  const params = { from, to, limit: mode === 'range' || !hasCursor ? EVENT_FIRST_LIMIT : EVENT_PAGE, ...filter.params };
   if (hasCursor) params.cursor = cursor;
   return params;
 }

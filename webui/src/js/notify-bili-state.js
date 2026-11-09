@@ -166,7 +166,7 @@ export function biliMemoryRows(memory, query = '') {
     let row = identity ? linked.get(identity) : null;
     if (!row) {
       row = { id: identity ? `member:${identity}` : `learned:${entry.id || index}`, kind: value.kind === 'member_note' ? 'member' : 'episode',
-        title: value.topic || (value.kind === 'member_note' ? audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注' : '未命名事件'), source: value.kind === 'member_note' && audience.origin ? memorySource(audience.origin) : '学习条目 · 来源详见当前内容', notes: [], names: [], at: 0 };
+        title: value.kind === 'member_note' ? entry.member_display || (audience.origin?.kind === 'bili_room' ? '观众备注' : '成员备注') : value.topic || '未命名事件', source: value.kind === 'member_note' && audience.origin ? memorySource(audience.origin) : '学习条目 · 来源详见当前内容', notes: [], names: [], at: 0 };
       rows.push(row);
       if (identity) linked.set(identity, row);
     }

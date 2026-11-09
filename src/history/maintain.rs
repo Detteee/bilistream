@@ -69,8 +69,8 @@ pub(crate) fn rollup_1m(conn: &Connection, now: i64) -> rusqlite::Result<Option<
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "INSERT INTO samples_1m(metric,node,bucket,session_id,min,max,sum,count)
-         SELECT metric,node,ts-ts%60,session_id,min(min),max(max),sum(sum),sum(count)
-         FROM samples_raw WHERE ts>=?1 AND ts<?2 GROUP BY ts-ts%60,metric,node,session_id
+         SELECT metric,node,ts-(ts%60+60)%60,session_id,min(min),max(max),sum(sum),sum(count)
+         FROM samples_raw WHERE ts>=?1 AND ts<?2 GROUP BY ts-(ts%60+60)%60,metric,node,session_id
          ON CONFLICT(bucket,metric,node,session_id) DO UPDATE SET min=excluded.min,max=excluded.max,sum=excluded.sum,count=excluded.count",
         params![start,end],
     )?;
@@ -147,7 +147,6 @@ fn delete_rows(
     table: &str,
     col: &str,
     before: i64,
-    cap: u64,
     closed_only: bool,
     key: &str,
 ) -> rusqlite::Result<usize> {
@@ -157,36 +156,32 @@ fn delete_rows(
     } else {
         ""
     };
-    // Count once: the loop used to re-run `count(*)` on every batch (up to 12
-    // full scans of a 200k-row table per tick) for a value that only changes
-    // by the rows this call deletes.
-    let mut over_remaining: i64 = conn
-        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
-            r.get::<_, i64>(0)
-        })?
-        .saturating_sub(cap.min(i64::MAX as u64) as i64)
-        .max(0);
+    let dependency = if table == "events" {
+        "AND (kind NOT IN ('bili.cut_off','bili.warning.stop') OR (
+          NOT EXISTS(SELECT 1 FROM sessions protected WHERE protected.id=events.session_id
+            AND protected.pruned=0 AND (protected.ended_at IS NULL OR protected.ended_at>=?1)
+            AND (protected.ended_at IS NULL OR protected.end_reason='bili_stopped')
+            AND (events.kind='bili.cut_off' OR protected.ended_at IS NULL OR events.at>=protected.ended_at-600))
+          AND NOT EXISTS(SELECT 1 FROM sessions protected WHERE protected.node=events.node
+            AND protected.started_at<=events.at AND protected.pruned=0
+            AND (protected.ended_at IS NULL OR protected.ended_at>=max(?1,events.at))
+            AND (protected.ended_at IS NULL OR protected.end_reason='bili_stopped')
+            AND (events.kind='bili.cut_off' OR protected.ended_at IS NULL OR events.at>=protected.ended_at-600))))"
+    } else {
+        ""
+    };
     for _ in 0..MAX_BATCHES {
         if !admit_maintenance(conn)? {
             break;
         }
-        let over = over_remaining.min(BATCH);
         let tx = conn.unchecked_transaction()?;
         let ids: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT id,{col} FROM {table} WHERE {col}<?1 {closed} ORDER BY {col},id LIMIT ?2"
+                "SELECT id,{col} FROM {table} WHERE {col}<?1 {closed} {dependency} ORDER BY {col},id LIMIT ?2"
             ))?;
-            let mut ids = stmt
+            let ids = stmt
                 .query_map(params![before, BATCH], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            if ids.is_empty() && over > 0 {
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT id,{col} FROM {table} WHERE 1=1 {closed} ORDER BY {col},id LIMIT ?1"
-                ))?;
-                ids = stmt
-                    .query_map([over], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-            }
             ids
         };
         if ids.is_empty() {
@@ -208,7 +203,6 @@ fn delete_rows(
         )?;
         tx.commit()?;
         total += ids.len();
-        over_remaining = over_remaining.saturating_sub(ids.len() as i64);
     }
     Ok(total)
 }
@@ -216,30 +210,21 @@ fn delete_rows(
 /// Evict sessions as complete groups. A group being removed is hidden from
 /// reads before its runs are deleted, so a half-pruned session cannot report
 /// an invented success rate or availability. Active sessions are protected.
-fn prune_sessions(
-    conn: &Connection,
-    now: i64,
-    r: &HistoryRetention,
-    pressure: bool,
-) -> rusqlite::Result<usize> {
+fn prune_sessions(conn: &Connection, now: i64, r: &HistoryRetention) -> rusqlite::Result<usize> {
     if !admit_maintenance(conn)? {
         return Ok(0);
     }
     let age = cutoff(now, r.event_days);
-    let sessions: i64 = conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?;
-    let runs: i64 = conn.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?;
-    let cap = r.event_rows.min(i64::MAX as u64) as i64;
-    let over = sessions > cap || runs > cap || pressure;
     let mut total = 0;
     {
         let tx = conn.unchecked_transaction()?;
         let marks: Vec<(i64, i64)> = {
             let mut stmt = tx.prepare(
                 "SELECT id,ended_at FROM sessions WHERE ended_at IS NOT NULL AND pruned=0
-                 AND (ended_at<?1 OR ?2) ORDER BY ended_at,id LIMIT 32",
+                 AND ended_at<?1 ORDER BY ended_at,id LIMIT 32",
             )?;
             let rows = stmt
-                .query_map(params![age, over], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .query_map([age], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             rows
         };
@@ -275,39 +260,24 @@ fn prune_book_and_boots(
     conn: &Connection,
     now: i64,
     r: &HistoryRetention,
-    pressure: bool,
 ) -> rusqlite::Result<usize> {
     if !admit_maintenance(conn)? {
         return Ok(0);
     }
     let age = cutoff(now, r.event_days);
-    let cap = if pressure {
-        0
-    } else {
-        r.event_rows.min(i64::MAX as u64) as i64
-    };
-    let excess = |table: &str| -> rusqlite::Result<i64> {
-        let count: i64 =
-            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
-        Ok(count.saturating_sub(cap).clamp(0, BATCH))
-    };
-    let lives_over = excess("bili_lives")?;
-    let boots_over = excess("boots")?;
     let tx = conn.unchecked_transaction()?;
     let lives: Vec<(String, i64)> = {
         let mut stmt = tx.prepare(
         "SELECT b.live_key,coalesce(b.ended_at,b.started_at) FROM bili_lives b
-         WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.live_key=b.live_key AND s.ended_at IS NULL)
+         WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.live_key=b.live_key)
          AND (b.ended_at IS NOT NULL OR EXISTS(SELECT 1 FROM bili_lives n WHERE n.room=b.room AND n.started_at>b.started_at))
-         ORDER BY coalesce(b.ended_at,b.started_at),b.live_key LIMIT ?1",
+         AND coalesce(b.ended_at,b.started_at)<?1
+         ORDER BY coalesce(b.ended_at,b.started_at),b.live_key LIMIT ?2",
         )?;
         let rows = stmt
-            .query_map([BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(params![age, BATCH], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
-        rows.into_iter()
-            .enumerate()
-            .filter_map(|(i, row)| (row.1 < age || (i as i64) < lives_over).then_some(row))
-            .collect()
+        rows
     };
     for (key, at) in &lives {
         tx.execute("DELETE FROM bili_lives WHERE live_key=?1", [key])?;
@@ -316,11 +286,11 @@ fn prune_book_and_boots(
     // Keep only boots still referenced by retained sessions or recent process
     // observations. Removing them cannot change any retained session identity.
     let boots = tx.execute(
-        "DELETE FROM boots WHERE boot_id IN (SELECT b.boot_id FROM boots b WHERE (b.last_seen_at<?1 OR ?3>0)
+        "DELETE FROM boots WHERE boot_id IN (SELECT b.boot_id FROM boots b WHERE b.last_seen_at<?1
          AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.boot_id=b.boot_id AND s.node=b.node)
          AND b.boot_id<>(SELECT boot_id FROM boots ORDER BY started_at DESC,boot_id DESC LIMIT 1)
          ORDER BY b.last_seen_at LIMIT ?2)",
-        params![age, if boots_over > 0 { boots_over } else { BATCH }, boots_over],
+        params![age, BATCH],
     )?;
     tx.commit()?;
     Ok(lives.len() + boots)
@@ -402,6 +372,13 @@ fn checkpoint(conn: &Connection, truncate: bool) -> rusqlite::Result<bool> {
     result.map(|busy| busy == 0)
 }
 
+fn vacuum_batch(conn: &Connection) -> rusqlite::Result<()> {
+    let mut statement = conn.prepare_cached("PRAGMA incremental_vacuum(256)")?;
+    let mut rows = statement.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
+}
+
 /// A tick contains several independently committed cleanup batches. Admit
 /// each one against the WAL allowance installed by configure_limits, not
 /// just the first batch: a reader can pin every later commit in that tick.
@@ -428,7 +405,11 @@ pub(crate) fn admit_maintenance(conn: &Connection) -> rusqlite::Result<bool> {
 pub(crate) fn admit_write(conn: &Connection, r: &HistoryRetention) -> rusqlite::Result<bool> {
     let s = space(conn, r)?;
     if s.wal_bytes >= s.wal_limit_bytes || s.db_bytes.saturating_add(s.wal_bytes) >= s.limit_bytes {
-        return checkpoint(conn, true);
+        if !checkpoint(conn, true)? {
+            return Ok(false);
+        }
+        let current = space(conn, r)?;
+        return Ok(current.db_bytes.saturating_add(current.wal_bytes) < current.limit_bytes);
     }
     Ok(true)
 }
@@ -440,6 +421,7 @@ pub(crate) struct TickReport {
     pub rollup_deleted: usize,
     pub other_deleted: usize,
     pub pressure: bool,
+    pub compaction_deferred: bool,
 }
 
 pub(crate) fn tick(
@@ -447,64 +429,60 @@ pub(crate) fn tick(
     now: i64,
     r: &HistoryRetention,
 ) -> rusqlite::Result<TickReport> {
+    let retention = r.effective();
+    let r = &retention;
     let s = configure_limits(conn, r)?;
     let mut report = TickReport {
         pressure: s.pressure,
         ..Default::default()
     };
-    if !admit_write(conn, r)? {
+    if !admit_maintenance(conn)? {
         return Ok(report);
     }
-    for _ in 0..MAX_BATCHES {
-        let Some((a, b)) = rollup_1m(conn, now)? else {
-            break;
-        };
-        report.rolled = Some((report.rolled.map_or(a, |(start, _)| start), b));
+    report.raw_deleted = prune_raw(conn, now, r.raw_days)?;
+    let sample_expiry = cutoff(now, r.rollup_days).div_euclid(3600) * 3600;
+    for tier in super::tiers::TIERS {
+        report.rollup_deleted += delete_samples(
+            conn,
+            tier.table,
+            "bucket",
+            sample_expiry,
+            "samples_pruned_before",
+        )?;
     }
-    // Cap pressure first shortens raw storage, then minute history, then
-    // complete oldest closed sessions/events. Active rows are never victims.
-    let raw_days = if s.pressure {
-        r.raw_days.min(1)
-    } else {
-        r.raw_days
-    };
-    report.raw_deleted = prune_raw(conn, now, raw_days)?;
-    let rollup_days = if s.pressure && report.raw_deleted == 0 {
-        r.rollup_days.min(14)
-    } else {
-        r.rollup_days
-    };
-    report.rollup_deleted = delete_samples(
-        conn,
-        "samples_1m",
-        "bucket",
-        cutoff(now, rollup_days),
-        "samples_pruned_before",
-    )?;
     let age = cutoff(now, r.event_days);
-    let evict = s.pressure && report.raw_deleted == 0 && report.rollup_deleted == 0;
     for (table, col, key, closed) in [
         ("events", "at", "events_pruned_before", false),
         ("notify_sends", "at", "notify_pruned_before", false),
         ("node_segments", "ended_at", "nodes_pruned_before", true),
     ] {
-        report.other_deleted += delete_rows(
-            conn,
-            table,
-            col,
-            age,
-            if evict { 0 } else { r.event_rows },
-            closed,
-            key,
-        )?;
+        report.other_deleted += delete_rows(conn, table, col, age, closed, key)?;
     }
-    report.other_deleted += prune_sessions(conn, now, r, evict)?;
-    report.other_deleted +=
-        super::ai_usage::prune(conn, age, if evict { 0 } else { r.event_rows })?;
-    report.other_deleted += prune_book_and_boots(conn, now, r, evict)?;
+    report.other_deleted += prune_sessions(conn, now, r)?;
+    report.other_deleted += super::ai_usage::prune(conn, age)?;
+    report.other_deleted += prune_book_and_boots(conn, now, r)?;
     let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
     if free > 0 && admit_maintenance(conn)? {
-        conn.execute_batch("PRAGMA incremental_vacuum(256)")?;
+        vacuum_batch(conn)?;
+    }
+    for _ in 0..MAX_BATCHES {
+        let Some((start, end)) = rollup_1m(conn, now)? else {
+            break;
+        };
+        report.rolled = Some((report.rolled.map_or(start, |(first, _)| first), end));
+    }
+    report.raw_deleted += prune_raw(conn, now, r.raw_days)?;
+    for tier in super::tiers::TIERS.into_iter().take(3) {
+        for _ in 0..MAX_BATCHES {
+            if !admit_maintenance(conn)? {
+                break;
+            }
+            let compaction = super::tiers::compact(conn, tier, now)?;
+            report.compaction_deferred |= compaction.deferred;
+            if compaction.advanced.is_none() {
+                break;
+            }
+        }
     }
     let truncate = s.pressure
         || s.wal_bytes >= s.wal_limit_bytes
@@ -514,6 +492,11 @@ pub(crate) fn tick(
     }
     if admit_maintenance(conn)? {
         set_value(conn, "space_pressure", s.pressure as i64)?;
+        set_value(
+            conn,
+            "compaction_deferred",
+            report.compaction_deferred as i64,
+        )?;
     }
     Ok(report)
 }
@@ -524,12 +507,15 @@ pub(crate) fn tick(
 /// have drained its queue and dropped every cached row id first.
 pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<u64> {
     // Children before parents; `runs` is the only foreign key into `sessions`.
-    const TABLES: [&str; 9] = [
+    const TABLES: [&str; 12] = [
         "runs",
         "events",
         "notify_sends",
         "node_segments",
         "samples_1m",
+        "samples_5m",
+        "samples_15m",
+        "samples_1h",
         "sample_frames",
         "bili_lives",
         "sessions",
@@ -545,6 +531,14 @@ pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<u64> {
                 return Err(error);
             }
         }
+    }
+    if let Err(error) = set_value(
+        conn,
+        super::tiers::CLEAR_FLOOR,
+        crate::storage::now() as i64,
+    ) {
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(error);
     }
     match super::ai_usage::clear(
         conn,
@@ -565,7 +559,7 @@ pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<u64> {
     // Give the pages back now instead of waiting for the next tick. The file
     // is empty, so the incremental vacuum truncates rather than rewrites; a
     // reader pinning the old snapshot only delays the WAL truncation.
-    let _ = conn.execute_batch("PRAGMA incremental_vacuum");
+    let _ = vacuum_batch(conn);
     let _ = checkpoint(conn, true);
     Ok(rows)
 }

@@ -45,6 +45,8 @@ mod reply_failure;
 mod persona_caption;
 #[path = "rich_messages.rs"]
 mod rich_messages;
+#[path = "knowledge_flow.rs"]
+mod knowledge_flow;
 
 const GROUP: &str = "G1A2B3C4D5E6F708192A3B4C5D6E7F80";
 
@@ -417,6 +419,47 @@ async fn wait_messages(mock: &MockQq, want: usize) -> Vec<(String, Value)> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     mock.messages()
+}
+
+fn worker_wait_diagnostics(
+    worker: &Worker,
+    relay: &Relay,
+    mock: &MockQq,
+    started: (std::time::Instant, usize),
+) -> Value {
+    let (token_calls, messages) = {
+        let state = mock.state.lock().unwrap();
+        (state.token_calls, state.messages.len())
+    };
+    let digest = worker.digest(now_secs());
+    let decisions = worker
+        .participation
+        .lock()
+        .unwrap()
+        .snapshot(now_secs())
+        .decisions
+        .iter()
+        .rev()
+        .take(4)
+        .map(|row| {
+            json!({
+                "outcome": format!("{:?}", row.outcome), "reason": row.reason_id(),
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "elapsed_ms": started.0.elapsed().as_millis(), "model_requests": relay.calls(),
+        "qq_token_calls_since_start": token_calls.saturating_sub(started.1), "qq_messages": messages,
+        "group_busy": memory::Memory::scope_busy(&worker.llm_memory, memory::Scope::Group(1)),
+        "direct_busy": memory::Memory::scope_busy(&worker.llm_memory, memory::Scope::Direct),
+        "assistant_permit_current": worker.owner_permit.as_ref().map(|permit| permit.assistant().is_current()),
+        "gateway_owner": worker.gateway_owner, "control_baseline": worker.control_baseline,
+        "cached_owner_reason": worker.bot_resolution.reason, "cached_profile_reason": worker.bot_profile.reason,
+        "fresh_digest": { "enabled": digest.enabled, "quorum": digest.quorum,
+            "owner_agreed": digest.owner_agreed, "source_fence_pending": digest.source_fence_pending.is_some(),
+            "fresh_nodes": digest.nodes.iter().filter(|node| node.fresh).count(), "nodes": digest.nodes.len() },
+        "decision_states": decisions,
+    })
 }
 
 /// Wait for a spawned reply to finish writing the short-term ring. `wait_messages`

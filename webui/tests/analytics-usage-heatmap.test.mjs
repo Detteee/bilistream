@@ -57,11 +57,11 @@ test('fixed positive, negative and quarter-hour offsets define days independentl
   assert.equal(dailyUsage(summary({ offset: -210 })).timezone, 'UTC−03:30');
 });
 
-test('midnight-exclusive queries preserve leap days, month changes and bounded 7/30/90-day grids', () => {
+test('midnight-exclusive queries preserve leap days, month changes and bounded 7/30/90/365/730-day grids', () => {
   const leap = dailyUsage(summary({ from: FEBRUARY, to: FEBRUARY + 3 * DAY, step: DAY }));
   assert.deepEqual(leap.days.map(day => day.date), ['2024-02-28', '2024-02-29', '2024-03-01']);
   assert.ok(leap.days.every(day => !day.partial));
-  for (const count of [7, 30, 90]) {
+  for (const count of [7, 30, 90, 365, 730]) {
     const from = FEBRUARY + 8 * 3600;
     const rolling = dailyUsage(summary({ from, to: from + count * DAY, step: DAY }));
     assert.equal(rolling.days.length, count + 1);
@@ -137,6 +137,8 @@ test('unsafe counts and bucket/day overflow never produce precise intensity or t
 test('unsupported step or misaligned, missing, duplicate and out-of-range buckets are unavailable', () => {
   const transforms = [
     payload => { payload.step = 7200; },
+    payload => { payload.step = 7 * DAY; },
+    payload => { payload.step = 30 * DAY; },
     payload => { payload.buckets[0].at++; },
     payload => { payload.buckets.pop(); },
     payload => { payload.buckets[1].at = payload.buckets[0].at; },
@@ -153,7 +155,7 @@ test('unsupported step or misaligned, missing, duplicate and out-of-range bucket
 });
 
 test('no response and invalid windows never appear as all-zero recorded days', () => {
-  for (const payload of [null, {}, { query: {} }, summary({ from: -1, to: 1 }), summary({ to: FEBRUARY }), summary({ to: FEBRUARY + 91 * DAY, step: DAY }), summary({ offset: 841 })]) {
+  for (const payload of [null, {}, { query: {} }, summary({ from: -1, to: 1 }), summary({ to: FEBRUARY }), summary({ to: FEBRUARY + 730 * DAY + 1, step: DAY }), summary({ offset: 841 })]) {
     assert.equal(dailyUsage(payload).available, false);
     assert.deepEqual(dailyUsage(payload).days, []);
   }
@@ -161,7 +163,7 @@ test('no response and invalid windows never appear as all-zero recorded days', (
 
 test('real summary fixtures preserve additive counts and keep operation/batch/cache outside daily totals', () => {
   const now = 1_800_000_000;
-  for (const range of [1, 7, 30, 90]) {
+  for (const range of [1, 7, 30, 90, 365, 730]) {
     const params = new URLSearchParams({ from: now - range * DAY, to: now, tz_offset_min: 345, display_group: 'learning', scope: 'cluster' });
     const payload = usageRoute('/api/history/ai-usage', params, 'partial', value => value, now)[1];
     const result = dailyUsage(payload);

@@ -292,6 +292,7 @@ impl HistoryPatch {
         saved: &crate::config::HistoryConfig,
     ) -> Result<crate::config::HistoryConfig, &'static str> {
         let mut next = saved.clone();
+        next.retention = saved.retention.effective();
         if let Some(value) = self.enabled {
             next.enabled = value
         }
@@ -327,16 +328,14 @@ impl HistoryPatch {
         if !(5..=60).contains(&next.sample_secs) || !(5..=60).contains(&next.bili_sample_secs) {
             return Err("统计采样间隔须为 5–60 秒");
         }
-        if !(1..=90).contains(&next.retention.raw_days)
-            || !(1..=90).contains(&next.retention.rollup_days)
+        if next.retention.raw_days != 7
+            || next.retention.rollup_days != 730
             || next.retention.raw_days > next.retention.rollup_days
         {
-            return Err("统计样本保留期须为 1–90 天，原始样本不能长于分钟数据");
+            return Err("原始统计采样保留期须为 7 天，分级汇总保留期须为 730 天");
         }
-        if !(1..=3650).contains(&next.retention.event_days)
-            || !(100..=2_000_000).contains(&next.retention.event_rows)
-        {
-            return Err("统计事件保留期须为 1–3650 天，记录上限须为 100–2000000");
+        if !(730..=3650).contains(&next.retention.event_days) {
+            return Err("统计事件保留期须为 730–3650 天");
         }
         if !(16..=65_536).contains(&next.retention.max_mb) {
             return Err("统计空间上限须为 16–65536 MiB");
@@ -1180,6 +1179,51 @@ pub async fn update_priority_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_policy_upgrade_uses_the_saved_form_baseline_and_rejects_stale_edits() {
+        let mut saved = crate::test_support::config("local", 0);
+        saved.history.retention.rollup_days = 90;
+        saved.history.retention.event_days = 180;
+        let response = config_response(&saved);
+        let expected = HashMap::from([("history".into(), response["history"].clone())]);
+        assert_eq!(config_form_values(&saved)["history"], response["history"]);
+        let patch = json!({"history":{"retention":{"max_mb":1024,"event_rows":0}}});
+        assert!(
+            validate_edit_preconditions(&config_form_values(&saved), &patch, Some(&expected))
+                .is_ok()
+        );
+        let update: HistoryPatch = serde_json::from_value(patch["history"].clone()).unwrap();
+        let upgraded = update.apply(&saved.history).unwrap();
+        assert_eq!(saved.history.retention.rollup_days, 90);
+        assert_eq!(saved.history.retention.event_days, 180);
+        assert_eq!(upgraded.retention.raw_days, 7);
+        assert_eq!(upgraded.retention.rollup_days, 730);
+        assert_eq!(upgraded.retention.event_days, 730);
+        assert_eq!(upgraded.retention.max_mb, 1024);
+        assert_eq!(upgraded.retention.event_rows, 0);
+        saved.history = upgraded;
+        assert!(!saved.history.retention.upgrade_pending());
+        assert_eq!(
+            validate_edit_preconditions(&config_form_values(&saved), &patch, Some(&expected)),
+            Err(EDIT_CONFLICT)
+        );
+        let expected =
+            HashMap::from([("history".into(), config_response(&saved)["history"].clone())]);
+        assert!(
+            validate_edit_preconditions(&config_form_values(&saved), &patch, Some(&expected))
+                .is_ok()
+        );
+        for retention in [
+            json!({"raw_days":6}),
+            json!({"rollup_days":90}),
+            json!({"event_days":180}),
+        ] {
+            let update: HistoryPatch =
+                serde_json::from_value(json!({"retention":retention})).unwrap();
+            assert!(update.apply(&saved.history).is_err());
+        }
+    }
 
     #[test]
     fn credentials_are_masked_and_proxy_addresses_are_visible_in_admin_config() {

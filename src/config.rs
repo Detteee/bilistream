@@ -873,11 +873,26 @@ impl Default for HistoryRetention {
     fn default() -> Self {
         Self {
             raw_days: 7,
-            rollup_days: 90,
-            event_days: 180,
+            rollup_days: 730,
+            event_days: 730,
             event_rows: 200_000,
             max_mb: 512,
         }
+    }
+}
+
+impl HistoryRetention {
+    pub(crate) fn effective(&self) -> Self {
+        Self {
+            raw_days: 7,
+            rollup_days: 730,
+            event_days: self.event_days.max(730),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn upgrade_pending(&self) -> bool {
+        self.raw_days != 7 || self.rollup_days != 730 || self.event_days < 730
     }
 }
 
@@ -1773,6 +1788,54 @@ mod tests {
         assert_eq!(saved["extension"]["keep"], "old-custom-value");
         assert_eq!(saved["youtube"]["channel_id"], old["youtube"]["channel_id"]);
         drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn history_retention_upgrade_survives_reopen_and_conflicting_commit_rolls_back() {
+        let dir = test_dir();
+        let store = isolated_store(&dir);
+        let mut base = fixture_json();
+        base["history"]["retention"]["rollup_days"] = serde_json::json!(90);
+        base["history"]["retention"]["event_days"] = serde_json::json!(180);
+        store.write("config.json", base.clone()).unwrap();
+        let mut edited = config_from_documents(&base, None).unwrap();
+        edited.history.retention = edited.history.retention.effective();
+        edited.history.retention.max_mb = 1024;
+        let edited = serde_json::to_value(edited).unwrap();
+        let mut concurrent = base.clone();
+        concurrent["history"]["retention"]["max_mb"] = serde_json::json!(2048);
+        concurrent["interval"] = serde_json::json!(30);
+        commit_config_snapshot(Arc::clone(&store), Some(&base), &concurrent).unwrap();
+        assert_eq!(
+            commit_config_snapshot(Arc::clone(&store), Some(&base), &edited)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            store.read("config.json").unwrap().unwrap().value,
+            concurrent
+        );
+        let mut fresh = config_from_documents(&concurrent, None).unwrap();
+        fresh.history.retention = fresh.history.retention.effective();
+        fresh.history.retention.max_mb = 1024;
+        let saved = commit_config_snapshot(
+            Arc::clone(&store),
+            Some(&concurrent),
+            &serde_json::to_value(fresh).unwrap(),
+        )
+        .unwrap();
+        drop(store);
+        let reopened = isolated_store(&dir);
+        let reloaded = reopened.read("config.json").unwrap().unwrap().value;
+        assert_eq!(reloaded, saved);
+        assert_eq!(reloaded["history"]["retention"]["raw_days"], 7);
+        assert_eq!(reloaded["history"]["retention"]["rollup_days"], 730);
+        assert_eq!(reloaded["history"]["retention"]["event_days"], 730);
+        assert_eq!(reloaded["history"]["retention"]["max_mb"], 1024);
+        assert_eq!(reloaded["interval"], 30);
+        drop(reopened);
         fs::remove_dir_all(dir).unwrap();
     }
 

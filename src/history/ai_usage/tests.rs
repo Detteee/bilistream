@@ -283,7 +283,7 @@ fn clear_and_retention_prevent_late_terminal_resurrection() {
             .len(),
         1
     );
-    prune(&writer.conn, NOW + 7, 100).unwrap();
+    prune(&writer.conn, NOW + 7).unwrap();
     write(&mut writer, &next_finished);
     assert!(requests(&writer.conn, "local", &query())
         .unwrap()
@@ -295,7 +295,7 @@ fn clear_and_retention_prevent_late_terminal_resurrection() {
 }
 
 #[test]
-fn row_cap_keeps_newer_rows_and_prevents_same_second_replay() {
+fn row_cap_preserves_retained_attempts_and_age_fence_prevents_replay() {
     let (mut writer, _) = database("cap");
     let records: Vec<_> = (1..=6)
         .map(|sequence| finish(start(sequence, Purpose::Reply, Scene::QqGroup), 10, 1))
@@ -303,13 +303,20 @@ fn row_cap_keeps_newer_rows_and_prevents_same_second_replay() {
     for record in &records {
         write(&mut writer, record);
     }
-    assert_eq!(prune(&writer.conn, NOW - 1000, 2).unwrap(), 4);
+    assert_eq!(prune(&writer.conn, NOW - 1000).unwrap(), 0);
     for record in &records {
         write(&mut writer, record);
     }
     let result = requests(&writer.conn, "local", &query()).unwrap();
-    assert_eq!(result.items.len(), 2);
-    assert!(result.items.iter().all(|item| item.started.sequence >= 5));
+    assert_eq!(result.items.len(), 6);
+    assert_eq!(prune(&writer.conn, NOW + 1).unwrap(), 6);
+    for record in &records {
+        write(&mut writer, record);
+    }
+    assert!(requests(&writer.conn, "local", &query())
+        .unwrap()
+        .items
+        .is_empty());
 }
 
 #[test]

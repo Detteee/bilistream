@@ -2291,7 +2291,7 @@
             </div>
           </div>
           <div class="usage-filters">
-            <label><span class="sr-only">AI 用量时间范围</span><select id="usage-range"><option value="1">24 小时</option><option value="7" selected>7 天</option><option value="30">30 天</option><option value="90">90 天</option></select></label>
+            <label><span class="sr-only">AI 用量时间范围</span><select id="usage-range"><option value="1">24 小时</option><option value="7" selected>7 天</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">1 年</option><option value="730">2 年</option><option value="custom">自定义</option></select></label>
             <label><span class="sr-only">用途</span><select id="usage-purpose"></select></label>
             <label><span class="sr-only">实际场景</span><select id="usage-scene"></select></label>
             <label><span class="sr-only">提供商与模型</span><select id="usage-model"><option value="">全部模型</option></select></label>
@@ -2299,6 +2299,13 @@
             <button type="button" class="btn-ghost compact-btn" id="usage-reset">重置筛选</button>
             <button type="button" class="btn-secondary compact-btn" id="usage-refresh">刷新</button>
           </div>
+          <div class="analytics-custom" id="usage-custom" hidden>
+            <label class="control-group">开始日期<input type="date" id="usage-from"></label>
+            <label class="control-group">结束日期<input type="date" id="usage-to"></label>
+            <button type="button" class="btn-secondary compact-btn" id="usage-apply">应用</button>
+            <span class="settings-help-text" id="usage-custom-error" role="alert"></span>
+          </div>
+          <button type="button" class="btn-secondary compact-btn" id="usage-range-back" hidden>返回上一范围</button>
           <div class="usage-filter-summary"><span id="usage-filter-note" class="usage-note"></span><span id="usage-range-label" class="usage-note"></span></div>
           <p id="usage-error" class="usage-note" data-tone="danger" role="alert" hidden></p>
           <div id="usage-metrics" class="usage-metrics" aria-label="当前筛选的用量"></div>
@@ -2338,6 +2345,9 @@
                 <label><input type="radio" name="analytics-range" value="30d"><span>30 天</span></label>
                 <label><input type="radio" name="analytics-range" value="custom"><span>自定义</span></label>
               </div>
+              <select id="analytics-long-range" class="analytics-scope" aria-label="较长时间范围">
+                <option value="">更多范围</option><option value="90d">90 天</option><option value="1y">1 年</option><option value="2y">2 年</option>
+              </select>
               <select id="analytics-scope" class="analytics-scope" aria-label="统计范围" hidden>
                 <option value="">全部节点</option>
               </select>
@@ -2356,6 +2366,7 @@
             </div>
           </div>
           <div class="panel__body">
+            <div class="usage-filter-summary"><span class="settings-help-text" id="analytics-range-label"></span><button class="btn-secondary compact-btn" type="button" id="analytics-range-back" hidden>返回上一范围</button></div>
             <div class="analytics-custom" id="analytics-custom" hidden>
               <label class="control-group">开始日期<input type="date" id="analytics-from"></label>
               <label class="control-group">结束日期<input type="date" id="analytics-to"></label>
@@ -2368,7 +2379,12 @@
             <div class="analytics-kpis" id="analytics-kpis" aria-label="关键指标" aria-busy="true">
               <div class="empty-state">正在加载…</div>
             </div>
-            <small class="settings-help-text analytics-retention" id="analytics-retention"></small>
+            <details class="analytics-retention usage-data">
+              <summary id="analytics-retention"></summary>
+              <div id="analytics-retention-tiers"></div>
+              <p class="settings-help-text">保留政策与实际覆盖分开显示；历史覆盖取决于开始记录时间、节点与已保存的数据。</p>
+            </details>
+            <p class="settings-help-text" id="analytics-recorder-status" role="status"></p>
           </div>
         </section>
         <!-- ② 观众 -->
@@ -2381,12 +2397,17 @@
           <div class="panel__body" id="analytics-audience-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
           </div>
+          <div class="usage-footer analytics-session-pagination">
+            <button type="button" class="btn-secondary compact-btn" id="analytics-session-prev" disabled>上一页场次</button>
+            <span class="settings-help-text" id="analytics-session-page-note" role="status"></span>
+            <button type="button" class="btn-secondary compact-btn" id="analytics-session-next" disabled>下一页场次</button>
+          </div>
         </section>
         <!-- ②b 开播日历 · 与观众同行 -->
         <section class="panel analytics-span-4" data-module="calendar" data-empty="记录满一天后显示开播日历。" aria-labelledby="analytics-calendar-title">
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-calendar-title">开播日历</h2>
-            <span class="panel__sub" id="analytics-calendar-sub">近 13 周 · 每日推流时长</span>
+            <span class="panel__sub" id="analytics-calendar-sub">每日推流时长</span>
           </div>
           <div class="panel__body" id="analytics-calendar-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
@@ -2462,7 +2483,7 @@
           <div class="panel__head">
             <h2 class="panel__title" id="analytics-events-title">最近事件</h2>
             <span class="panel__sub" id="analytics-events-sub"></span>
-            <div class="panel__actions"><select id="analytics-event-filter" class="analytics-scope" aria-label="事件筛选"><option value="all" selected>全部</option><option value="anomaly">转播异常</option><option value="bili">B站 停播</option><option value="conn">连接中断</option><option value="infra">集群与服务</option><option value="normal">正常</option></select></div>
+            <div class="panel__actions"><select id="analytics-event-window" class="analytics-scope" aria-label="事件时间范围"><option value="recent">范围末尾 24 小时</option><option value="range">所选范围全部事件</option></select><select id="analytics-event-filter" class="analytics-scope" aria-label="事件筛选"><option value="all" selected>全部</option><option value="anomaly">转播异常</option><option value="bili">B站 停播</option><option value="conn">连接中断</option><option value="infra">集群与服务</option><option value="normal">正常</option></select></div>
           </div>
           <div class="panel__body" id="analytics-events-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
@@ -3274,7 +3295,64 @@
 
               <div class="notify-llm-tabpanel" id="notify-llm-panel-persona" role="tabpanel" aria-labelledby="notify-llm-tab-persona" tabindex="0" data-notify-pages="resources/persona resources/stickers" hidden>
                 <div class="notify-page-fragment" data-notify-pages="resources/persona">
-                <details class="notify-section" id="notify-character-panel"><summary>自我身份与角色素材</summary><p id="notify-character-access" class="settings-help-text"></p><button id="notify-character-refresh" type="button" class="btn-secondary compact-btn">重新读取角色资料</button><div class="notify-learning-settings"><label>关联类型<select id="notify-character-type"><option value="persona">人格身份</option><option value="asset">图库素材</option></select></label><div id="notify-character-persona-fields"><label>人格<select id="notify-character-persona"></select></label><label>当前角色<select id="notify-character-character"></select></label></div><div id="notify-character-asset-fields" hidden><label>图库素材<select id="notify-character-asset"></select></label><label>图中人物（每行：角色 ID | 位置 | 动作角色）<textarea id="notify-character-depicted" rows="3" placeholder="vspo.noah | 左侧 | 动作施事"></textarea></label><label>外观版本<input id="notify-character-variant" type="text" maxlength="120"></label><label>来源说明<input id="notify-character-source" type="text" maxlength="512"></label><label class="notify-llm-check-row"><input id="notify-character-reference" type="checkbox">作为审核参考素材</label></div><label class="notify-llm-check-row"><input id="notify-character-enabled" type="checkbox" checked>启用此关联</label></div><button id="notify-character-save" type="button" class="btn-primary">保存角色关联</button><p id="notify-character-message" class="settings-help-text" role="status"></p><details><summary>可用角色与来源</summary><pre id="notify-character-catalog" class="notify-learning-current"></pre></details></details>
+                <details class="notify-section" id="notify-character-panel">
+                  <summary>自我身份与角色素材</summary>
+                  <p id="notify-character-access" class="settings-help-text"></p>
+                  <div class="notify-character-toolbar">
+                    <button id="notify-character-browse" type="button" class="btn-secondary notify-character-browse" aria-haspopup="dialog" aria-controls="notify-character-browser" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span>浏览角色资料<span id="notify-character-browse-count"></span></span></button>
+                    <button id="notify-character-refresh" type="button" class="btn-ghost">重新读取关联</button>
+                  </div>
+                  <div class="notify-character-association">
+                    <label>关联类型<select id="notify-character-type"><option value="persona">人格身份</option><option value="asset">图库素材</option></select></label>
+                    <div id="notify-character-persona-fields">
+                      <label>人格<select id="notify-character-persona"></select></label>
+                      <button id="notify-character-character" type="button" class="btn-secondary" aria-haspopup="dialog">选择人格角色</button>
+                    </div>
+                    <div id="notify-character-asset-fields" hidden>
+                      <label>图库素材<select id="notify-character-asset"></select></label>
+                      <p class="settings-help-text">标注图中人物的位置与动作关系，最多四人。</p>
+                      <div id="notify-character-depicted" class="notify-character-people"></div>
+                      <button id="notify-character-add-person" type="button" class="btn-secondary" aria-haspopup="dialog">添加图中人物</button>
+                      <label>素材外观版本<input id="notify-character-variant" type="text" maxlength="120"></label>
+                      <label>素材来源说明<input id="notify-character-source" type="text" maxlength="512"></label>
+                      <label class="notify-llm-check-row"><input id="notify-character-reference" type="checkbox">作为审核参考素材</label>
+                    </div>
+                    <p id="notify-character-saved" class="notify-character-saved" role="status">尚未读取当前关联。</p>
+                    <label class="notify-llm-check-row"><input id="notify-character-enabled" type="checkbox" checked>启用此关联</label>
+                    <p id="notify-character-draft-state" class="settings-help-text"></p>
+                  </div>
+                  <button id="notify-character-save" type="button" class="btn-primary">保存人格关联</button>
+                  <p id="notify-character-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                  <dialog id="notify-character-browser" class="notify-character-browser" aria-labelledby="notify-character-browser-title">
+                    <div class="notify-character-browser-head"><h2 id="notify-character-browser-title">浏览角色资料</h2><button id="notify-character-browser-close" type="button" class="btn-ghost">关闭</button></div>
+                    <p id="notify-character-publication" class="settings-help-text" role="status" hidden>角色资料仍待发布，可继续浏览。重新打开角色资料读取当前状态后，再进行新增、编辑或保存；已有草稿保留。</p>
+                    <div class="notify-character-browser-layout">
+                      <section class="notify-character-directory" aria-label="角色目录">
+                        <label>搜索全部角色<input id="notify-character-query" type="search" maxlength="128" placeholder="名称、别名或角色 ID" autocomplete="off"></label>
+                        <div class="notify-character-toolbar"><label>资料状态<select id="notify-character-status"><option value="usable">可用资料</option><option value="all">全部状态</option><option value="disabled">已停用</option><option value="retracted">已删除</option></select></label><button id="notify-character-directory-refresh" type="button" class="btn-ghost">重新读取</button></div>
+                        <p id="notify-character-directory-summary" class="settings-help-text" role="status"></p>
+                        <div id="notify-character-list" class="notify-character-list"></div>
+                        <p id="notify-character-empty" class="settings-help-text">尚未读取角色目录。</p>
+                        <div class="notify-character-toolbar"><button id="notify-character-prev" type="button" class="btn-secondary">上一页</button><button id="notify-character-next" type="button" class="btn-secondary">下一页</button></div>
+                        <div class="notify-character-toolbar"><button id="notify-character-new" type="button" class="btn-secondary">新增角色资料</button><button id="notify-character-initialize" type="button" class="btn-secondary">预览资料初始化</button></div>
+                      </section>
+                      <section id="notify-character-detail" class="notify-character-detail" aria-label="所选角色资料" hidden>
+                        <button id="notify-character-back" type="button" class="btn-ghost">返回目录</button>
+                        <div id="notify-character-detail-body"></div>
+                        <button id="notify-character-choose" type="button" class="btn-primary" hidden>选择为此人格角色</button>
+                        <div id="notify-character-detail-actions" class="notify-character-toolbar"></div>
+                        <section id="notify-character-profile-editor" class="notify-character-profile-editor" aria-label="编辑角色资料" hidden>
+                          <h3>编辑角色资料</h3><p id="notify-character-profile-baseline" class="settings-help-text"></p>
+                          <div id="notify-character-profile-form"></div>
+                          <div class="notify-character-toolbar"><button id="notify-character-profile-save" type="button" class="btn-primary">保存此角色资料</button><button id="notify-character-profile-discard" type="button" class="btn-ghost">放弃此资料草稿</button></div>
+                        </section>
+                      </section>
+                    </div>
+                    <section id="notify-character-confirmation" class="notify-character-confirmation" aria-label="资料操作影响" hidden></section>
+                    <p id="notify-character-browser-message" class="settings-help-text" role="status" aria-live="polite"></p>
+                    <div class="notify-character-toolbar"><button id="notify-character-recover" type="button" class="btn-secondary" hidden>核对原资料操作回执</button><button id="notify-character-profile-end-wait" type="button" class="btn-ghost" hidden>结束原操作等待</button></div>
+                  </dialog>
+                </details>
                 <section class="notify-section">
                   <h3 class="subsection-title">学习风格与管理约束</h3>
                   <p class="settings-help-text">基础身份由人格卡决定，学习的表达习惯与管理员约束可以单独查看、修订和撤销。</p>
@@ -3574,7 +3652,7 @@
                   <p class="settings-help-text">变更记录说明当时改了什么。当前已保存内容可直接参考，无需转存；删除当前内容、撤销修改与清理历史分别处理。</p>
                   <div class="notify-content-actions"><button id="notify-learning-candidates" type="button" class="btn-secondary">待核对的当前内容</button><button id="notify-learning-history-reset" type="button" class="btn-ghost" hidden>查看全部变化</button><button id="notify-learning-show-batches" type="button" class="btn-ghost">查看执行批次</button></div>
                   <div class="notify-learning-filters">
-                    <label>类型<select id="notify-learning-kind"><option value="">全部</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="character_association">角色关联</option><option value="admin_rule">管理员约束</option></select></label>
+                    <label>类型<select id="notify-learning-kind"><option value="">全部</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="character_association">角色关联</option><option value="character_profile">角色资料</option><option value="admin_rule">管理员约束</option></select></label>
                     <label>状态<select id="notify-learning-state"><option value="">全部</option><option value="unread">阅读 · 未看</option><option value="read">阅读 · 已看</option><option value="candidate">当次内容 · 待核对</option><option value="retracted">当次内容 · 已撤销</option></select></label>
                     <label>查找主题<input id="notify-learning-query" type="search" autocomplete="off"></label>
                     <button id="notify-learning-refresh" type="button" class="btn-secondary">重新读取核对</button>
@@ -3633,7 +3711,7 @@
                       <button id="notify-content-refresh" type="button" class="btn-secondary">重新读取</button>
                     </div>
                     <details class="notify-content-filters"><summary>类型与状态筛选</summary><div class="notify-content-toolbar">
-                      <label>类型<select id="notify-content-kind"><option value="">全部类型</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="admin_rule">管理员约束</option><option value="character_association">角色关联</option></select></label>
+                      <label>类型<select id="notify-content-kind"><option value="">全部类型</option><option value="knowledge">知识</option><option value="glossary">术语与梗</option><option value="episode">事件记忆</option><option value="member_note">成员备注</option><option value="style">表达风格</option><option value="admin_rule">管理员约束</option><option value="character_association">角色关联</option><option value="character_profile">角色资料</option></select></label>
                       <label>状态<select id="notify-content-status"><option value="">当前内容（不含停用 / 撤销）</option><option value="usable">可供参考</option><option value="unusable">当前不可采用（含到期 / 来源失效）</option><option value="candidate">待核对</option><option value="disabled">已停用</option><option value="retracted">已撤销</option><option value="all">全部状态</option></select></label>
                     </div></details>
                     <p id="notify-content-summary" class="settings-help-text" role="status"></p>

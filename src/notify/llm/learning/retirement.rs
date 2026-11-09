@@ -71,7 +71,7 @@ pub(crate) fn merge_entries(
         let before = read_entry(tx, &request.target.id)?.ok_or(Error::NotFound)?;
         if matches!(
             before.value.kind,
-            Kind::AdminRule | Kind::CharacterAssociation | Kind::Style
+            Kind::AdminRule | Kind::CharacterAssociation | Kind::CharacterProfile | Kind::Style
         ) || before.value.status == Status::Retracted
         {
             return Err(Error::Invalid("merge_kind"));
@@ -506,6 +506,11 @@ pub(crate) fn delete_entries(
             return Ok(receipt);
         }
         let preview = preview_in(tx, &request.targets)?;
+        for target in &preview.targets {
+            if read_entry(tx, &target.id)?.is_some_and(|entry| entry.value.kind == Kind::CharacterProfile) {
+                return Err(Error::Invalid("specialized_target_editor_required"));
+            }
+        }
         if preview.impact_digest != request.impact_digest {
             return Err(Error::ImpactChanged);
         }
@@ -535,6 +540,21 @@ pub(crate) fn delete_entries(
             OperationResult::Entries { entries },
         )
     })
+}
+
+pub(crate) fn retire_character_in(
+    tx: &Transaction<'_>,
+    entry: Entry,
+    operation: &OperationKey,
+) -> Result<Entry, Error> {
+    if entry.value.kind != Kind::CharacterProfile {
+        return Err(Error::Invalid("character_profile"));
+    }
+    let mut state = lifecycle_state_in(tx)?.ok_or(Error::LifecycleInactive)?;
+    state.retirement_epoch = lifecycle::advance(state.retirement_epoch)?;
+    state.revision = lifecycle::advance(state.revision)?;
+    write(tx, Record::Lifecycle(state.clone()))?;
+    retract_in(tx, entry, operation, state.retirement_epoch, true)
 }
 
 pub(crate) fn candidate_value(

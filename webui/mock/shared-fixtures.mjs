@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createNotifyState } from './notify-fixtures.mjs';
 import { createContentFixture } from './content-fixtures.mjs';
+import { createCharacterFixture } from './character-fixtures.mjs';
 
 const empty = Object.freeze({});
 const notifyPath = '/api/notify/llm';
@@ -27,12 +28,14 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   let isolated = false;
   let writer = 'ny';
   let generation = 1;
+  let readOnly = false;
   let destination = createNotifyState();
   let loseNext = '';
   let unknownNext = '';
   let absentNext = '';
   const calls = [];
   const management = createContentFixture();
+  const characters = createCharacterFixture(learning.characters);
   let managementActive = false;
   const current = () => isolated ? destination : notify;
   const readSettings = state => structuredClone(state.route('GET', '/api/notify')[1].data);
@@ -40,7 +43,7 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     const status = notify.route('GET', '/api/notify/status')[1].data;
     const target = isolated ? writer : status.openid_writer?.node_id || 'local';
     const binding = { writer: target, namespace: createHash('sha256').update(`${target}:${generation}`).digest('hex') };
-    return { version: 1, writer: target, writable: isolated || status.openid_writer?.is_local === true, binding };
+    return { version: 1, writer: target, writable: !readOnly && (isolated || status.openid_writer?.is_local === true), binding };
   };
   const matches = (binding, current) => binding?.writer === current.writer && binding?.namespace === current.namespace;
   const fail = (status, code, message, outcome = 'not_sent') => [status, { success: false, message, data: { code, outcome } }];
@@ -54,6 +57,14 @@ export function createSharedFixture(notify, learning, record = () => {}) {
     if (write && !binding || binding && !matches(binding, meta.binding)) return fail(409, 'shared_binding_changed', '保存节点或成员版本已变化，草稿已保留。');
     if (write && !meta.writable) return fail(503, 'shared_unavailable', '当前保存节点暂不可用');
     if(write&&operation===absentNext){absentNext='';return fail(503,'shared_outcome_unknown','请求结果未知','unknown');}
+    const characterResult = characters.route(operation,payload);
+    if (characterResult) {
+      characterResult[1].shared_edit = meta;
+      if (write) record({path:`/api/notify/shared/${operation}`,method:'POST',patch:structuredClone(payload),binding:structuredClone(binding)});
+      if (write && characterResult[1].success && operation === loseNext) { loseNext = ''; return {lost:true}; }
+      if (write && characterResult[1].success && operation === unknownNext) { unknownNext = ''; return fail(503,'shared_outcome_unknown','请求已发送，结果未知','unknown'); }
+      return characterResult;
+    }
     const managed = management.route(operation,payload);
     if(managed){
       const answer=management.after(operation,managed);answer[1].shared_edit=meta;
@@ -100,7 +111,10 @@ export function createSharedFixture(notify, learning, record = () => {}) {
         groups: data.groups, group_roster_revision: data.group_roster_revision,
         llm: Object.fromEntries(Object.entries(data.llm).filter(([key]) => !runtime.has(key))) };
     }
-    if (operation === 'characters' && data) data.publication = learning.route('GET', `${notifyPath}/learning`)[1].data.publication;
+    if (operation === 'characters' && data) {
+      data.publication = learning.route('GET', `${notifyPath}/learning`)[1].data.publication;
+      answer[1].data = characters.overlay(data);
+    }
     answer[1].shared_edit = meta;
     if (write && answer[1].success && operation === loseNext) { loseNext = ''; return { lost: true }; }
     if (write && answer[1].success && operation === unknownNext) { unknownNext = ''; return fail(503, 'shared_outcome_unknown', '请求已发送，结果未知', 'unknown'); }
@@ -110,6 +124,8 @@ export function createSharedFixture(notify, learning, record = () => {}) {
   return {
     route,
     control(body) {
+      if (body.characters) characters.control(body.characters);
+      if (body.read_only != null) readOnly = body.read_only;
       if(body.management){managementActive=true;management.control(body.management);}
       if (body.reset) {
         isolated = true; destination = createNotifyState(); writer = body.writer || 'ny'; generation++;

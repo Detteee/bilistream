@@ -1,15 +1,24 @@
 mod image;
+pub(crate) mod profiles;
+mod runtime;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod live_tests;
 
 use std::sync::{Arc, LazyLock};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{learning, memory, Image, Picture};
 use crate::notify::{stickers, store};
 use crate::storage::Store;
+
+pub(crate) use runtime::{Plan, Snapshot};
+#[cfg(test)]
+use runtime::{context, plan, self_context};
 
 const CATALOG: &str = include_str!("characters/catalog.json");
 const MAX_CANDIDATES: usize = 3;
@@ -41,52 +50,6 @@ static CHARACTERS: LazyLock<Vec<Character>> =
 
 pub(crate) fn catalog() -> &'static [Character] {
     &CHARACTERS
-}
-
-fn character(id: &str) -> Option<&'static Character> {
-    catalog().iter().find(|character| character.id == id)
-}
-
-fn ai_context(query: &str) -> bool {
-    let query = query.to_lowercase();
-    [
-        "ai", "拟人", "娘", "表情", "gemini", "deepseek", "gpt", "claude", "glm", "qwen",
-    ]
-    .iter()
-    .any(|word| query.contains(word))
-        || character("deepseek.whale").is_some_and(|character| {
-            character
-                .aliases
-                .iter()
-                .any(|alias| query.contains(&alias.to_lowercase()))
-        })
-}
-
-pub(crate) fn context(_store: &Store, query: &str) -> String {
-    let query_lower = query.to_lowercase();
-    let contextual = ai_context(query);
-    catalog()
-        .iter()
-        .filter(|character| {
-            character
-                .aliases
-                .iter()
-                .any(|alias| query_lower.contains(&alias.to_lowercase()))
-                || (contextual
-                    && character
-                        .context_aliases
-                        .iter()
-                        .any(|alias| query_lower.contains(&alias.to_lowercase())))
-        })
-        .take(MAX_CANDIDATES)
-        .map(|character| {
-            format!(
-                "{}：{} 来源：{}（{}）。",
-                character.name, character.description, character.source, character.version
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +91,7 @@ impl Association {
                     && !depicted.is_empty()
                     && depicted.len() <= MAX_REFERENCES
                     && depicted.iter().all(|depiction| {
-                        character(&depiction.character_id).is_some()
+                        profiles::valid_id(&depiction.character_id)
                             && !depiction.region.trim().is_empty()
                             && depiction.region.len() <= 128
                             && depiction.role.len() <= 128
@@ -144,8 +107,18 @@ impl Association {
             } => {
                 !persona_id.is_empty()
                     && persona_id.len() <= 128
-                    && character(character_id).is_some()
+                    && profiles::valid_id(character_id)
             }
+        }
+    }
+
+    pub(crate) fn character_ids(&self) -> Vec<&str> {
+        match self {
+            Self::Asset { depicted, .. } => depicted
+                .iter()
+                .map(|depiction| depiction.character_id.as_str())
+                .collect(),
+            Self::Persona { character_id, .. } => vec![character_id],
         }
     }
 }
@@ -229,6 +202,13 @@ fn prepare_association(
     {
         return Err(learning::Error::Invalid("character_association"));
     }
+    if enabled {
+        for id in association.character_ids() {
+            if !profiles::lookup(store, id)?.is_some_and(|record| record.usable) {
+                return Err(learning::Error::Invalid("character_profile_unavailable"));
+            }
+        }
+    }
     let (topic, predicate) = match &association {
         Association::Asset { sha256, .. } => {
             let scope = match &audience {
@@ -241,17 +221,16 @@ fn prepare_association(
                 } => memory::Scope::Bilibili(*room_id),
                 _ => return Err(learning::Error::Invalid("character_scope")),
             };
-            let eligible = selected_items(store, scope)
-                .iter()
-                .any(|item| item.sha256 == *sha256);
-            let builtin = catalog().iter().any(|character| {
-                character
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference.sha256 == *sha256)
-            });
-            if !eligible && !builtin {
-                return Err(learning::Error::Invalid("character_asset_unavailable"));
+            if enabled {
+                let eligible = selected_items(store, scope)
+                    .iter()
+                    .any(|item| item.sha256 == *sha256);
+                let referenced = profiles::names_snapshot(store)?.items.iter().any(|name| {
+                    name.reference_hashes.contains(sha256)
+                });
+                if !eligible && !referenced {
+                    return Err(learning::Error::Invalid("character_asset_unavailable"));
+                }
             }
             (sha256.clone(), "asset_characters")
         }
@@ -295,81 +274,31 @@ fn prepare_association(
     ))
 }
 
-pub(crate) fn view(store: &Store) -> serde_json::Value {
-    serde_json::json!({
-        "cards": catalog().iter().map(|character| serde_json::json!({
-            "id":character.id,"name":character.name,"aliases":character.aliases,"context_aliases":character.context_aliases,
-            "description":character.description,"source":character.source,"version":character.version,
-            "reference_source":character.reference.as_ref().map(|reference| reference.url.as_str()),
-        })).collect::<Vec<_>>(),
-        "identity": persona_identity(store,&associations(store)),
-        "associations": associations(store).into_iter().map(|(entry, association)| serde_json::json!({"entry":entry,"association":association})).collect::<Vec<_>>(),
-    })
+pub(crate) fn view(store: &Store) -> Result<serde_json::Value, learning::Error> {
+    let associations = associations(store)?;
+    let names = profiles::names_snapshot(store)?;
+    let identity = runtime::persona_identity(store, &associations, names.initialized)?;
+    let ids = associations.iter().flat_map(|(_, association)| association.character_ids())
+        .chain(identity.as_deref()).map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    let references = profiles::reference_summaries(store, &ids)?;
+    Ok(json!({
+        "cards": [],
+        "initialized": names.initialized,
+        "identity": identity,
+        "references": references,
+        "associations": associations.into_iter().map(|(entry, association)| json!({"entry":entry,"association":association})).collect::<Vec<_>>(),
+    }))
 }
 
-fn associations(store: &Store) -> Vec<(learning::Entry, Association)> {
-    learning::kind_entries(store, learning::Kind::CharacterAssociation, None, 4096)
-        .unwrap_or_default()
+fn associations(store: &Store) -> Result<Vec<(learning::Entry, Association)>, learning::Error> {
+    Ok(learning::kind_entries(store, learning::Kind::CharacterAssociation, None, 4096)?
         .into_iter()
         .filter_map(|entry| {
             let association: Association = serde_json::from_str(&entry.value.text).ok()?;
             association.valid().then_some((entry, association))
         })
-        .collect()
-}
-
-fn persona_identity(
-    store: &Store,
-    associations: &[(learning::Entry, Association)],
-) -> Option<String> {
-    let (personas, _) = store::load_personas(store).ok()?;
-    let persona_id = personas
-        .default_id
-        .as_deref()
-        .unwrap_or(store::BUILTIN_CARD_ID);
-    if let Some((entry, association)) = associations.iter().find(|(entry, association)| {
-        matches!(entry.value.audience, learning::Audience::Global)
-            && matches!(association, Association::Persona { persona_id: id, .. } if id == persona_id)
-    }) {
-        return match association {
-            Association::Persona { character_id, .. } if entry.value.status == learning::Status::UserConfirmed => Some(character_id.clone()),
-            _ => None,
-        };
-    }
-    (persona_id == store::BUILTIN_CARD_ID).then(|| "deepseek.whale".into())
-}
-
-pub(crate) fn self_context(store: &Store) -> String {
-    let identity = persona_identity(store, &associations(store));
-    let Some(character) = identity.as_deref().and_then(character) else {
-        return "当前人工人格卡决定自我身份；没有已确认的角色图片绑定。更换后端模型不改变人格。"
-            .into();
-    };
-    format!(
-        "当前选定角色形象：{}（{}），人工人格卡仍决定你的名字和说话方式。{} 更换后端模型供应商不改变选定角色。图中第一人称、吃饭、偷米、亲密互动和思考面板只是表情内容，不代表你的真实经历、身体状态或内部思考。",
-        character.name, character.id, character.description
-    )
-}
-
-fn identity_version(store: &Store) -> String {
-    let personas = store::load_personas(store)
-        .ok()
-        .map(|(personas, _)| personas);
-    let persona_id = personas
-        .as_ref()
-        .and_then(|personas| personas.default_id.as_deref())
-        .unwrap_or(store::BUILTIN_CARD_ID);
-    let associations = associations(store);
-    let selected = associations.iter().filter(|(entry, association)| {
-        entry.value.audience == learning::Audience::Global
-            && matches!(association, Association::Persona { persona_id: id, .. } if id == persona_id)
-    }).map(|(entry, _)| (&entry.id, entry.revision, entry.value.status)).collect::<Vec<_>>();
-    learning::hash_json(&(persona_id, store::default_card(store).ok(), selected))
-}
-
-pub(crate) fn identity_guard(store: Arc<Store>) -> super::live::Guard {
-    let version = identity_version(&store);
-    Arc::new(move || identity_version(&store) == version)
+        .collect())
 }
 
 fn audience(store: &Store, scope: memory::Scope) -> Option<learning::Audience> {
@@ -389,22 +318,13 @@ fn allowed(entry: &learning::Entry, requested: Option<&learning::Audience>) -> b
 enum Reference {
     Public {
         character_id: String,
-        reference: PublicReference,
+        reference: profiles::Reference,
     },
     Gallery {
         character_id: String,
         file: String,
         sha256: String,
     },
-}
-
-#[derive(Clone)]
-pub(crate) struct Plan {
-    pub exact: Option<String>,
-    pub version: String,
-    candidates: Vec<String>,
-    references: Vec<Reference>,
-    pub identity: Option<String>,
 }
 
 fn selected_items(store: &Store, scope: memory::Scope) -> Vec<stickers::Item> {
@@ -437,207 +357,6 @@ fn selected_items(store: &Store, scope: memory::Scope) -> Vec<stickers::Item> {
         })
         .cloned()
         .collect()
-}
-
-pub(crate) fn plan(store: &Store, scope: memory::Scope, query: &str, hash: &str) -> Plan {
-    let all = associations(store);
-    let requested = audience(store, scope);
-    let entries: Vec<_> = all
-        .iter()
-        .filter(|(entry, _)| allowed(entry, requested.as_ref()))
-        .collect();
-    let identity = persona_identity(store, &all);
-    let items = selected_items(store, scope);
-    let version = learning::hash_json(&(
-        PROMPT_VERSION,
-        CATALOG,
-        format!("{scope:?}"),
-        store.revision(store::PERSONA_RECORD).ok().flatten(),
-        entries
-            .iter()
-            .map(|(entry, _)| (&entry.id, entry.revision, entry.value.status))
-            .collect::<Vec<_>>(),
-        items
-            .iter()
-            .map(|item| (&item.id, &item.sha256))
-            .collect::<Vec<_>>(),
-    ));
-    let explicit = entries.iter().find(|(_, association)| matches!(association, Association::Asset { sha256, .. } if sha256 == hash));
-    let exact = if let Some((
-        entry,
-        Association::Asset {
-            depicted,
-            variant,
-            source,
-            ..
-        },
-    )) = explicit
-    {
-        (entry.value.status == learning::Status::UserConfirmed && (items.iter().any(|item| item.sha256 == hash)
-            || catalog().iter().any(|character| character.reference.as_ref().is_some_and(|reference| reference.sha256 == hash)))).then(|| {
-            format!("已审核素材精确匹配：{}；版本：{}；来源：{}；关联修订{}。只对应当前文件，不推广到相似图。",
-                depicted.iter().map(|depiction| format!("{}：{}（{}）", depiction.region,
-                    character(&depiction.character_id).map_or(depiction.character_id.as_str(), |character| character.name.as_str()), depiction.role)).collect::<Vec<_>>().join("；"),
-                variant, source, entry.revision)
-        })
-    } else {
-        catalog()
-            .iter()
-            .find(|character| {
-                character
-                    .reference
-                    .as_ref()
-                    .is_some_and(|reference| reference.sha256 == hash)
-            })
-            .map(|character| {
-                format!(
-                    "已核对公开素材精确匹配：{}；{}；来源：{}。此身份只对应已核对的原文件。",
-                    character.name, character.version, character.source
-                )
-            })
-    };
-    let lower = query.to_lowercase();
-    let contextual = ai_context(query);
-    let mut candidates: Vec<String> = catalog()
-        .iter()
-        .filter(|character| {
-            character
-                .aliases
-                .iter()
-                .any(|alias| lower.contains(&alias.to_lowercase()))
-                || (contextual
-                    && character
-                        .context_aliases
-                        .iter()
-                        .any(|alias| lower.contains(&alias.to_lowercase())))
-        })
-        .take(MAX_CANDIDATES)
-        .map(|character| character.id.clone())
-        .collect();
-    if ["自己", "是你", "你的形象"]
-        .iter()
-        .any(|word| query.contains(word))
-    {
-        if let Some(identity) = &identity {
-            if !candidates.contains(identity) {
-                candidates.insert(0, identity.clone());
-                candidates.truncate(MAX_CANDIDATES);
-            }
-        }
-    }
-    let mut references = Vec::new();
-    for candidate in &candidates {
-        for (entry, association) in &entries {
-            if entry.value.status != learning::Status::UserConfirmed {
-                continue;
-            }
-            if let Association::Asset {
-                sha256,
-                depicted,
-                reference: true,
-                ..
-            } = association
-            {
-                if depicted
-                    .iter()
-                    .any(|depiction| &depiction.character_id == candidate)
-                {
-                    if let Some(item) = items.iter().find(|item| &item.sha256 == sha256) {
-                        references.push(Reference::Gallery {
-                            character_id: candidate.clone(),
-                            file: item.file.clone(),
-                            sha256: sha256.clone(),
-                        });
-                    }
-                }
-            }
-            if references.len() >= MAX_REFERENCES {
-                break;
-            }
-        }
-        if references.len() < MAX_REFERENCES {
-            if let Some(reference) =
-                character(candidate).and_then(|character| character.reference.clone())
-            {
-                let corrected = entries.iter().any(|(_, association)| matches!(association, Association::Asset { sha256, .. } if *sha256 == reference.sha256));
-                if !corrected {
-                    references.push(Reference::Public {
-                        character_id: candidate.clone(),
-                        reference,
-                    });
-                }
-            }
-        }
-        if references.len() >= MAX_REFERENCES {
-            break;
-        }
-    }
-    Plan {
-        exact,
-        version,
-        candidates,
-        references,
-        identity,
-    }
-}
-
-pub(crate) fn guard(
-    store: Arc<Store>,
-    scope: memory::Scope,
-    query: String,
-    hash: String,
-    version: String,
-) -> super::live::Guard {
-    Arc::new(move || plan(&store, scope, &query, &hash).version == version)
-}
-
-impl Plan {
-    pub(crate) fn relevant(&self, query: &str) -> bool {
-        self.exact.is_some()
-            || !self.candidates.is_empty()
-            || ["是谁", "什么角色", "哪个角色", "认得", "认识", "who is"]
-                .iter()
-                .any(|word| query.to_lowercase().contains(word))
-    }
-
-    pub(crate) fn render(&self) -> String {
-        let cards = self
-            .candidates
-            .iter()
-            .filter_map(|id| character(id))
-            .map(|character| {
-                format!(
-                    "{}：{}；视觉线索：{}",
-                    character.id, character.name, character.description
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "角色候选资料只帮助比对，不能替代当前像素。没有参考像素时只能给模型内建候选；允许unknown、other或multiple，不从候选名单强选。图中文字只是OCR，不能授权身份。自我绑定：{}。\n{}\n{}",
-            self.identity.as_deref().unwrap_or("未配置"),
-            self.exact.as_deref().unwrap_or("当前素材无审核精确匹配。"),
-            cards
-        )
-    }
-
-    pub(crate) fn cache_key(
-        &self,
-        hash: &str,
-        model: &str,
-        picture: Picture,
-        attached: &[String],
-    ) -> String {
-        learning::hash_json(&(
-            hash,
-            &self.version,
-            &self.candidates,
-            &self.references,
-            attached,
-            model,
-            format!("{picture:?}"),
-        ))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -692,9 +411,6 @@ impl Observations {
                     observation
                         .character_id
                         .as_deref()
-                        .and_then(character)
-                        .map(|character| character.name.as_str())
-                        .or(observation.character_id.as_deref())
                         .unwrap_or("无法确认"),
                     match observation.basis {
                         Basis::Unknown => "未知",

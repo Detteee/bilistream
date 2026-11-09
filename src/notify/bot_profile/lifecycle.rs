@@ -27,7 +27,7 @@ fn configured(store: &Store) -> io::Result<Option<crate::config::Config>> {
         .transpose()
 }
 
-fn upgrade_members(store: &Arc<Store>) -> io::Result<Vec<UpgradeMember>> {
+fn upgrade_members(store: &Arc<Store>, required: u8) -> io::Result<Vec<UpgradeMember>> {
     let local_profile = load(store)?;
     let local_schema = local_profile
         .as_ref()
@@ -68,7 +68,7 @@ fn upgrade_members(store: &Arc<Store>) -> io::Result<Vec<UpgradeMember>> {
                 && node.last_seen.is_some_and(|seen| {
                     now.saturating_sub(seen) <= configuration.cluster.failover_timeout_secs.max(1)
                 })
-                && supported.is_some_and(|version| version >= SUPPORTED_SCHEMA)
+                && supported.is_some_and(|version| version >= required)
                 && profile.is_some_and(|profile| {
                     profile.profile_current
                         && profile.text_data_current
@@ -103,7 +103,7 @@ pub(crate) fn lifecycle_upgrade_status(store: &Arc<Store>) -> io::Result<Upgrade
     let active = learning::lifecycle_state(store)
         .map_err(|error| io::Error::other(error.to_string()))?
         .is_some();
-    let members = upgrade_members(store)?;
+    let members = upgrade_members(store, LIFECYCLE_SCHEMA)?;
     Ok(UpgradeStatus {
         active,
         supported_profile: SUPPORTED_SCHEMA,
@@ -149,7 +149,7 @@ pub(crate) fn activate_lifecycle(
                 .is_ok_and(|changed| changed.is_none())
             && crate::cluster::membership::execution_hold(store).is_ok_and(|hold| hold.is_none())
             && (!guard.cluster || super::super::check_writer("启用知识管理格式").is_ok())
-            && upgrade_members(store).is_ok_and(|members| members.iter().all(|member| member.ready))
+            && upgrade_members(store, LIFECYCLE_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready))
     };
     if !check() {
         return Err(learning::Error::Invalid("lifecycle_members_not_ready"));
@@ -159,6 +159,48 @@ pub(crate) fn activate_lifecycle(
         return Ok(state);
     }
     knowledge::replication::edit_with_guarded(store, &check, learning::activate_in)
+}
+
+pub(crate) fn character_upgrade_status(store: &Arc<Store>) -> io::Result<UpgradeStatus> {
+    let state = learning::lifecycle_state(store).map_err(|error| io::Error::other(error.to_string()))?;
+    let members = upgrade_members(store, SUPPORTED_SCHEMA)?;
+    Ok(UpgradeStatus {
+        active: state.as_ref().is_some_and(|state| state.characters_initialized),
+        supported_profile: SUPPORTED_SCHEMA, active_profile: published_schema(store)?,
+        all_members_ready: state.is_some() && members.iter().all(|member| member.ready), members,
+    })
+}
+
+pub(crate) fn initialize_characters(
+    store: &Arc<Store>,
+    operation: &learning::OperationKey,
+    current: &dyn Fn() -> bool,
+) -> Result<learning::OperationReceipt, learning::Error> {
+    let guard = WriteGuard::capture(store).map_err(knowledge::Error::Sync)?;
+    let names = ["config.json",crate::cluster::membership::MANIFEST_RECORD,crate::cluster::membership::LOCAL_RECORD];
+    let captured = store.read_many(&names).map_err(knowledge::Error::Sync)?;
+    let revisions = names.map(|name| captured.get(name).map(|document| document.revision));
+    let check = || {
+        current() && store.read_many_if_changed(&names,Some(&revisions)).is_ok_and(|changed| changed.is_none())
+            && crate::cluster::membership::execution_hold(store).is_ok_and(|hold| hold.is_none())
+            && (!guard.cluster || super::super::check_writer("初始化角色资料").is_ok())
+    };
+    if !check() { return Err(learning::Error::Revoked); }
+    if learning::lifecycle_state(store)?.is_none() { return Err(learning::Error::LifecycleInactive); }
+    if crate::notify::llm::characters::profiles::initialized(store)? {
+        repair_publication(store).map_err(knowledge::Error::Sync)?;
+        if let Ok(receipt) = learning::operation_receipt(store,operation) {
+            if receipt.operation_kind == "character_initialize"
+                && receipt.request_digest == learning::hash_json(&("character_initialize",operation)) {
+                return Ok(receipt);
+            }
+            return Err(learning::Error::OperationReused);
+        }
+    }
+    let ready = || check() && upgrade_members(store,SUPPORTED_SCHEMA).is_ok_and(|members| members.iter().all(|member| member.ready));
+    if !ready() { return Err(learning::Error::Invalid("character_members_not_ready")); }
+    learning::ensure_operation_capacity(store,operation,&ready)?;
+    crate::notify::llm::characters::profiles::edit_guarded(store,&ready,|tx| crate::notify::llm::characters::profiles::initialize_in(tx,operation))
 }
 
 #[cfg(test)]
@@ -200,11 +242,11 @@ mod tests {
         assert!(learning::lifecycle_state(&store).unwrap().is_none());
         let active = activate_lifecycle(&store, &|| true).unwrap();
         assert_eq!(active.retirement_epoch, 1);
-        assert_eq!(published_schema(&store).unwrap(), SUPPORTED_SCHEMA);
+        assert_eq!(published_schema(&store).unwrap(), LIFECYCLE_SCHEMA);
         assert!(status(&store).unwrap().profile_current);
         assert_eq!(
             serde_json::to_value(status(&store).unwrap()).unwrap()["schema"],
-            SUPPORTED_SCHEMA
+            LIFECYCLE_SCHEMA
         );
         assert_eq!(
             crate::danmaku_bot::protocol_version(&store).unwrap(),
@@ -215,7 +257,7 @@ mod tests {
             .bot_profile
             .take()
             .unwrap();
-        assert_eq!(current.schema, SUPPORTED_SCHEMA);
+        assert_eq!(current.schema, LIFECYCLE_SCHEMA);
         assert!(crate::danmaku_bot::sync::accept(&store, bili_copy, "local", None).is_err());
         assert_eq!(
             crate::danmaku_bot::sync::export(&store).unwrap().version,
@@ -227,7 +269,7 @@ mod tests {
         assert!(store
             .transaction(move |transaction| stage_tx(transaction, &downgrade))
             .is_err());
-        assert_eq!(published_schema(&store).unwrap(), SUPPORTED_SCHEMA);
+        assert_eq!(published_schema(&store).unwrap(), LIFECYCLE_SCHEMA);
     }
 
     #[test]
@@ -253,7 +295,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(activate_lifecycle(store, &|| true).unwrap(), committed);
-        assert_eq!(published_schema(store).unwrap(), SUPPORTED_SCHEMA);
+        assert_eq!(published_schema(store).unwrap(), LIFECYCLE_SCHEMA);
         assert!(status(store).unwrap().profile_current);
         assert!(status(store).unwrap().text_data_current);
     }

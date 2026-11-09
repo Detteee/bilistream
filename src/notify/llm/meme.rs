@@ -2,7 +2,7 @@
 //!
 //! The complete knowledge file is authoritative; the entry table is a derived
 //! index used for bounded matching. Optional wiki lookup is separate from local
-//! interpretation. The old glossary database is read-only migration input.
+//! interpretation.
 
 #[cfg(test)]
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use serde_json::json;
 use super::knowledge::{self, Scope};
 
 mod document;
+mod selection;
 use crate::storage::Store;
 pub use document::LineIssue;
 pub(crate) use document::{entry_id, entry_line, parse_document, upsert, ParsedEntry};
@@ -382,21 +383,6 @@ pub fn list_view(store: &Store) -> serde_json::Value {
         .unwrap_or_else(|_| json!([]))
 }
 
-fn load_enabled(
-    store: &Store,
-    local_id: Option<u32>,
-    sources: &knowledge::SourcePlan,
-) -> Result<Vec<MemeEntry>, Error> {
-    Ok(list(store)?
-        .into_iter()
-        .filter(|entry| {
-            entry.enabled
-                && sources.visible_to(&entry.doc_id, &entry.scope, local_id)
-                && sources.glossary_allowed(&entry.doc_id, &entry.source_pack)
-        })
-        .collect())
-}
-
 fn entry_to_hit(entry: &MemeEntry) -> MemeHit {
     MemeHit {
         term: entry.term.clone(),
@@ -413,63 +399,43 @@ pub(crate) fn local_lookup_with_sources(
     local_id: Option<u32>,
     sources: &knowledge::SourcePlan,
 ) -> Result<Vec<MemeHit>, Error> {
-    let q_norm = normalize_term(query);
-    if q_norm.is_empty() {
-        return Ok(Vec::new());
-    }
-    let entries = load_enabled(store, local_id, sources)?;
-    let mut exact = Vec::new();
-    let mut substr = Vec::new();
-    for entry in &entries {
-        let term_norm = normalize_term(&entry.term);
-        if term_norm == q_norm {
-            exact.push(entry_to_hit(entry));
-        } else if term_norm.len() >= 2
-            && (term_norm.contains(&q_norm) || q_norm.contains(&term_norm))
-        {
-            substr.push(entry_to_hit(entry));
+    Ok(selection::lookup(store, query, local_id, sources)?
+        .iter()
+        .take(LOOKUP_MAX_HITS)
+        .map(entry_to_hit)
+        .collect())
+}
+
+fn fit_hit(mut hit: MemeHit, remaining: usize) -> Option<(MemeHit, usize)> {
+    if format_hit_line(&hit).chars().count() + 3 > remaining {
+        hit.how_to_reply.clear();
+        let head = format_hit_line(&MemeHit {
+            meaning: String::new(),
+            ..hit.clone()
+        })
+        .chars()
+        .count()
+            + 3;
+        if remaining <= head {
+            return None;
         }
+        hit.meaning = clip_chars(&hit.meaning, remaining - head);
     }
-    // Longer terms first for substring (avoid ultra-short noise).
-    substr.sort_by_key(|a| std::cmp::Reverse(a.term.chars().count()));
-    let mut out = exact;
-    for hit in substr {
-        if out.iter().any(|h| h.term == hit.term) {
-            continue;
-        }
-        out.push(hit);
-        if out.len() >= LOOKUP_MAX_HITS {
-            break;
-        }
-    }
-    out.truncate(LOOKUP_MAX_HITS);
-    Ok(out)
+    let cost = format_hit_line(&hit).chars().count() + 3;
+    Some((hit, cost))
 }
 
 fn cap_hits(hits: Vec<MemeHit>, max_hits: usize, max_chars: usize) -> Vec<MemeHit> {
     let mut out = Vec::new();
     let mut used = 0usize;
-    for mut hit in hits {
+    for hit in hits {
         if out.len() >= max_hits {
             break;
         }
-        let remaining = max_chars.saturating_sub(used);
-        if format_hit_line(&hit).chars().count() + 3 > remaining {
-            hit.how_to_reply.clear();
-            let head = format_hit_line(&MemeHit {
-                meaning: String::new(),
-                ..hit.clone()
-            })
-            .chars()
-            .count()
-                + 3;
-            if remaining <= head {
-                continue;
-            }
-            hit.meaning = clip_chars(&hit.meaning, remaining - head);
+        if let Some((hit, cost)) = fit_hit(hit, max_chars.saturating_sub(used)) {
+            used += cost;
+            out.push(hit);
         }
-        used += format_hit_line(&hit).chars().count() + 3;
-        out.push(hit);
     }
     out
 }
@@ -530,18 +496,18 @@ fn ranked(
             (weight > 0).then_some((weight, entry))
         })
         .collect();
-    scored.sort_by(|(a_weight, a), (b_weight, b)| {
-        b_weight
-            .cmp(a_weight)
-            .then_with(|| b.term.chars().count().cmp(&a.term.chars().count()))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.id.cmp(&b.id))
+    scored.sort_by(|(left_weight, left), (right_weight, right)| {
+        right_weight
+            .cmp(left_weight)
+            .then_with(|| right.term.chars().count().cmp(&left.term.chars().count()))
+            .then_with(|| {
+                matches!(right.scope, Scope::Local { .. })
+                    .cmp(&matches!(left.scope, Scope::Local { .. }))
+            })
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| left.id.cmp(&right.id))
     });
-    let mut seen = std::collections::HashSet::new();
-    scored
-        .into_iter()
-        .filter_map(|(_, entry)| seen.insert(normalize_term(&entry.term)).then_some(entry))
-        .collect()
+    selection::prefer_scoped(scored.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// Local, read-only interpretation of the member's line, its quote and the room.
@@ -552,10 +518,6 @@ pub(crate) fn match_window_with_sources(
     local_id: Option<u32>,
     sources: &knowledge::SourcePlan,
 ) -> Matches {
-    let entries = match load_enabled(store, local_id, sources) {
-        Ok(entries) => entries,
-        Err(_) => return Matches::default(),
-    };
     let window: Vec<_> = transcript
         .said
         .iter()
@@ -564,6 +526,18 @@ pub(crate) fn match_window_with_sources(
         .take(8)
         .map(|said| said.line.text.as_str())
         .collect();
+    let entries = match selection::window(
+        store,
+        &asked.line,
+        asked.quote.as_deref(),
+        &window,
+        local_id,
+        sources,
+        true,
+    ) {
+        Ok(entries) => entries,
+        Err(_) => return Matches::default(),
+    };
     let always = entries
         .iter()
         .filter(|entry| {
@@ -580,28 +554,25 @@ pub(crate) fn match_window_with_sources(
         .collect::<Vec<_>>();
     let mut entries = ranked(entries, &asked.line, asked.quote.as_deref(), &window);
     for entry in always {
-        if !entries
-            .iter()
-            .any(|held| normalize_term(&held.term) == normalize_term(&entry.term))
-        {
+        if !entries.iter().any(|held| held.id == entry.id) {
             entries.push(entry);
         }
     }
-    let hits = cap_hits(
-        entries.iter().map(entry_to_hit).collect(),
-        INJECT_MAX_HITS,
-        INJECT_MAX_CHARS,
-    );
-    let ids = hits
-        .iter()
-        .filter_map(|hit| {
-            entries
-                .iter()
-                .find(|entry| entry.term == hit.term)
-                .map(|entry| entry.id.clone())
-        })
-        .collect();
-    Matches { hits, ids }
+    let mut matched = Matches::default();
+    let mut used = 0usize;
+    for entry in selection::prefer_scoped(entries) {
+        if matched.hits.len() == INJECT_MAX_HITS {
+            break;
+        }
+        if let Some((hit, cost)) =
+            fit_hit(entry_to_hit(&entry), INJECT_MAX_CHARS.saturating_sub(used))
+        {
+            used += cost;
+            matched.hits.push(hit);
+            matched.ids.push(entry.id);
+        }
+    }
+    matched
 }
 
 /// Terms only for sampling/Jev; does not count a hint as an injected reference.
@@ -611,9 +582,12 @@ pub(crate) fn terms_in_with_sources(
     local_id: Option<u32>,
     sources: &knowledge::SourcePlan,
 ) -> Vec<String> {
-    let entries = load_enabled(store, local_id, sources).unwrap_or_default();
+    let entries = selection::window(store, text, None, &[], local_id, sources, false)
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
     ranked(entries, text, None, &[])
         .into_iter()
+        .filter(|entry| seen.insert(normalize_term(&entry.term)))
         .take(INJECT_MAX_HITS)
         .map(|entry| entry.term)
         .collect()
@@ -779,6 +753,8 @@ pub fn default_cnmeme_base() -> &'static str {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    mod selection;
 
     #[test]
     fn successor_delete_after_glossary_save_does_not_claim_the_save_never_landed() {
@@ -1136,15 +1112,16 @@ mod tests {
     }
 
     #[test]
-    fn old_glossary_schema_migrates_without_losing_rows_or_hits() {
+    fn current_glossary_reopens_without_reimporting_the_old_standalone_database() {
         let temp = TempStore::new();
-        let conn = Connection::open(temp.1.data_dir().join("notify-meme-glossary.sqlite")).unwrap();
+        let current = create(&temp.1, "OTBN", "当前释义", "", Scope::all(), true).unwrap();
+        let old_path = temp.1.data_dir().join("notify-meme-glossary.sqlite");
+        let conn = Connection::open(&old_path).unwrap();
         conn.execute_batch("CREATE TABLE memes (id TEXT PRIMARY KEY,term TEXT NOT NULL,term_norm TEXT NOT NULL,meaning TEXT NOT NULL,how_to_reply TEXT NOT NULL DEFAULT '',scope_json TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL)").unwrap();
         conn.execute("INSERT INTO memes VALUES ('old','OTBN','otbn','旧释义','','{\"all_assistant_groups\":true}',1,10)", []).unwrap();
         drop(conn);
-        let migrated = list(&temp.1).unwrap();
-        assert_eq!(migrated.len(), 1);
-        assert_eq!(migrated[0].hit_count, 0);
+        let old_bytes = std::fs::read(&old_path).unwrap();
+        assert_eq!(list(&temp.1).unwrap(), vec![current.clone()]);
         let matched = match_window(
             &temp.1,
             &super::super::context::Asked {
@@ -1155,10 +1132,9 @@ mod tests {
             Some(1),
         );
         note_injected(&temp.1, &matched, 1, 100).unwrap();
-        let migrated_id = migrated[0].id.clone();
         let updated = update(
             &temp.1,
-            &migrated_id,
+            &current.id,
             "OTBN",
             "更新释义",
             "",
@@ -1168,13 +1144,20 @@ mod tests {
         .unwrap();
         assert_eq!(updated.hit_count, 1);
         assert_eq!(updated.last_hit_at, 100);
-        assert_eq!(list(&temp.1).unwrap()[0].id, migrated_id);
-        let doc_id = migrated[0].doc_id.clone();
-        knowledge::delete(&temp.1, &doc_id).unwrap();
+        assert_eq!(updated.id, current.id);
+        let receipt = knowledge::replication::receipt(&temp.1).unwrap();
+        let document = knowledge::get_document(&temp.1, &current.doc_id).unwrap();
+        assert_eq!(list(&temp.1).unwrap(), vec![updated]);
+        let reopened = knowledge::get_document(&temp.1, &current.doc_id).unwrap();
+        assert_eq!(reopened.meta, document.meta);
+        assert_eq!(reopened.body, document.body);
+        assert_eq!(knowledge::replication::receipt(&temp.1).unwrap(), receipt);
+        knowledge::delete(&temp.1, &current.doc_id).unwrap();
         assert!(
             list(&temp.1).unwrap().is_empty(),
-            "deleted migrated files must not return on the next read"
+            "an obsolete standalone database must not resurrect deleted current content"
         );
+        assert_eq!(std::fs::read(old_path).unwrap(), old_bytes);
     }
 
     #[test]

@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 use super::{Binding, Mutation};
 use crate::notify::llm::{knowledge::publication, learning, packs};
+use crate::notify::llm::characters::profiles;
+use crate::webui::api::notify_learning::profiles as character_api;
 use crate::webui::api::notify::llm_api as llm;
 use crate::webui::api::notify_resources::{ResourcePermit, ResourceReadPermit};
 use crate::webui::api::{
@@ -82,6 +84,10 @@ pub(crate) enum Operation {
     PublicationPreview(publication::PreviewRequest),
     Administrators(Empty),
     Characters(Empty),
+    CharacterCatalogue(profiles::CatalogueQuery),
+    CharacterDetail(character_api::Identifier),
+    CharacterInitializePreview(Empty),
+    CharacterProfileDeletePreview(profiles::Target),
     PersonaPresets(Empty),
     PersonaPreview(llm::PresetPreviewBody),
     CharacterAsset(Asset),
@@ -118,6 +124,9 @@ pub(crate) enum Operation {
     AdministratorSave(notify_learning::AdministratorBody),
     AdministratorDelete(notify_learning::RemoveAdministratorBody),
     CharacterSave(Box<notify_learning::CharacterBody>),
+    CharacterInitialize(character_api::Initialize),
+    CharacterProfileSave(Box<profiles::SaveRequest>),
+    CharacterProfileDelete(profiles::DeleteRequest),
 }
 
 impl Operation {
@@ -143,6 +152,10 @@ impl Operation {
                 | Self::PublicationPreview(_)
                 | Self::Administrators(_)
                 | Self::Characters(_)
+                | Self::CharacterCatalogue(_)
+                | Self::CharacterDetail(_)
+                | Self::CharacterInitializePreview(_)
+                | Self::CharacterProfileDeletePreview(_)
                 | Self::PersonaPresets(_)
                 | Self::PersonaPreview(_)
                 | Self::CharacterAsset(_)
@@ -266,6 +279,10 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         }).await,
         (Operation::Administrators(_), Permit::Read(permit)) => notify_learning::list_administrators(permit, read_auth).await,
         (Operation::Characters(_), Permit::Read(permit)) => notify_learning::characters(permit, read_auth).await,
+        (Operation::CharacterCatalogue(body), Permit::Read(permit)) => character_api::catalogue(permit,auth,body).await,
+        (Operation::CharacterDetail(body), Permit::Read(permit)) => character_api::detail(permit,auth,body).await,
+        (Operation::CharacterInitializePreview(_), Permit::Read(permit)) => character_api::initialize_preview(permit,auth).await,
+        (Operation::CharacterProfileDeletePreview(body), Permit::Read(permit)) => character_api::delete_preview(permit,auth,body).await,
         (Operation::PersonaPresets(_), Permit::Read(_permit)) => llm::list_persona_presets().await,
         (Operation::PersonaPreview(body), Permit::Read(_permit)) => llm::preview_persona_preset(Json(body)).await,
         (Operation::CharacterAsset(body), Permit::Read(permit)) => permit.reply(move || {
@@ -329,6 +346,9 @@ pub(super) async fn execute(auth: Mutation, operation: Operation, permit: Permit
         (Operation::AdministratorSave(body), Permit::Write(permit)) => notify_learning::administrators_authorized(permit, auth, body).await,
         (Operation::AdministratorDelete(body), Permit::Write(permit)) => notify_learning::remove_administrator_authorized(permit, auth, body).await,
         (Operation::CharacterSave(body), Permit::Write(permit)) => notify_learning::save_character_authorized(permit, auth, *body).await,
+        (Operation::CharacterInitialize(body), Permit::Write(permit)) => character_api::initialize(permit,auth,body).await,
+        (Operation::CharacterProfileSave(body), Permit::Write(permit)) => character_api::save(permit,auth,*body).await,
+        (Operation::CharacterProfileDelete(body), Permit::Write(permit)) => character_api::delete(permit,auth,body).await,
         _ => notify::reply(StatusCode::BAD_REQUEST, None, "共用设置操作类型不匹配"),
     }
 }

@@ -71,6 +71,7 @@ pub(crate) struct Prepared {
     pub(crate) source: Option<String>,
     pub(crate) meaning: Option<String>,
     pub(crate) characters: Option<String>,
+    pub(crate) character_omissions: Vec<crate::ai_usage::Omission>,
     pub(crate) characters_current: Option<super::live::Guard>,
 }
 
@@ -114,6 +115,7 @@ pub(crate) async fn prepare(
     prepare_for(http, plan, url, deadline, None, None, Arc::new(|| true)).await
 }
 
+#[cfg(test)]
 pub(crate) async fn prepare_context(
     http: &reqwest::Client,
     plan: &ReplyPlan,
@@ -123,19 +125,43 @@ pub(crate) async fn prepare_context(
     deadline: Instant,
     current: super::live::Guard,
 ) -> Prepared {
+    let Ok(snapshot) = characters::Snapshot::capture(context.0, context.1, context.2) else {
+        return Prepared {
+            characters_current: Some(Arc::new(|| false)),
+            ..Prepared::default()
+        };
+    };
+    prepare_snapshot(http, plan, url, group, (context.0, &snapshot, context.2), deadline, current).await
+}
+
+pub(crate) async fn prepare_snapshot(
+    http: &reqwest::Client,
+    plan: &ReplyPlan,
+    url: Option<&str>,
+    group: Option<&Group>,
+    context: (&Arc<Store>, &characters::Snapshot, &str),
+    deadline: Instant,
+    current: super::live::Guard,
+) -> Prepared {
     let url = group
         .map(|group| group.source.attachment.url.as_str())
         .or(url);
-    prepare_for(
+    let snapshot_guard = context.1.guard(Arc::clone(context.0));
+    let current: super::live::Guard = Arc::new(move || current() && snapshot_guard());
+    let mut prepared = prepare_for(
         http,
         plan,
         url,
         deadline,
         group.map(|group| (group, context.0)),
         Some(context),
-        current,
+        Arc::clone(&current),
     )
-    .await
+    .await;
+    if prepared.characters_current.is_none() {
+        prepared.characters_current = Some(current);
+    }
+    prepared
 }
 
 async fn prepare_for(
@@ -144,7 +170,7 @@ async fn prepare_for(
     url: Option<&str>,
     deadline: Instant,
     group: Option<(&Group, &Arc<Store>)>,
-    character_context: Option<(&Arc<Store>, super::memory::Scope, &str)>,
+    character_context: Option<(&Arc<Store>, &characters::Snapshot, &str)>,
     current: super::live::Guard,
 ) -> Prepared {
     if !current() {
@@ -174,37 +200,30 @@ async fn prepare_for(
     }
     let picture = Some(loaded.image.picture);
     let character_plan = match (character_context, loaded.sha256.as_deref()) {
-        (Some((store, scope, question)), Some(hash)) => {
+        (Some((store, snapshot, _)), Some(hash)) => {
             let saved = Arc::clone(store);
-            let question = question.to_owned();
+            let snapshot = snapshot.clone();
             let hash = hash.to_owned();
             timeout_at(
                 until,
                 tokio::task::spawn_blocking(move || {
-                    characters::plan(&saved, scope, &question, &hash)
+                    snapshot.plan(&saved, &hash)
                 }),
             )
             .await
             .ok()
+            .and_then(Result::ok)
             .and_then(Result::ok)
             .filter(|plan| plan.relevant(character_context.map_or("", |(_, _, question)| question)))
         }
         _ => None,
     };
     let mut character_meaning = character_plan.as_ref().and_then(|plan| plan.exact.clone());
+    let mut character_omissions = character_plan.as_ref().map(|plan| plan.exact_omissions.clone()).unwrap_or_default();
     let character_guard = character_plan
         .as_ref()
         .zip(character_context)
-        .zip(loaded.sha256.as_ref())
-        .map(|((plan, (store, scope, question)), hash)| {
-            characters::guard(
-                Arc::clone(store),
-                scope,
-                question.into(),
-                hash.clone(),
-                plan.version.clone(),
-            )
-        });
+        .map(|(plan, (store, _, _))| plan.guard(Arc::clone(store)));
     let current: super::live::Guard = match character_guard.clone() {
         Some(characters) => Arc::new(move || current() && characters()),
         None => current,
@@ -236,7 +255,9 @@ async fn prepare_for(
             .await;
             main_image = pixels.image.clone();
             if primary.model.vision {
-                character_meaning = Some(format!("{}\n{}", plan.render(), pixels.layout));
+                let (reference, omissions) = plan.reference_context_measured();
+                character_meaning = Some(format!("{reference}\n{}", pixels.layout));
+                character_omissions = omissions;
             }
             comparison = Some(pixels);
         }
@@ -253,6 +274,7 @@ async fn prepare_for(
                 image: Some(main_image),
                 picture,
                 characters: character_meaning,
+                character_omissions,
                 characters_current: character_guard,
                 ..Prepared::default()
             };
@@ -291,6 +313,7 @@ async fn prepare_for(
             description,
             picture,
             characters: character_meaning,
+            character_omissions,
             characters_current: character_guard,
             ..Prepared::default()
         };
@@ -302,6 +325,7 @@ async fn prepare_for(
             picture,
             source: Some(group.source.reference()),
             characters: character_meaning,
+            character_omissions,
             characters_current: character_guard,
             ..Prepared::default()
         };
@@ -383,12 +407,14 @@ async fn prepare_for(
     }
     if let Some(observations) = observations {
         character_meaning = Some(observations.render());
+        character_omissions.clear();
     }
     let mut prepared = Prepared {
         image: primary.model.vision.then_some(main_image),
         picture,
         description: facts.as_ref().map(ImageFacts::render),
         characters: character_meaning,
+        character_omissions,
         characters_current: character_guard,
         ..Prepared::default()
     };
@@ -447,13 +473,14 @@ async fn describe_characters(
         facts: ImageFacts,
         characters: characters::Observations,
     }
+    let (characters, omissions) = plan.render_measured();
     let instruction = format!(
         "只返回JSON对象，顶层字段facts与characters。facts仅描述第1输入区，字段visible_text、visual、suggested_usage、perspective，与下述中性规则一致。characters是至多4项数组，每项字段character_id（候选ID或null）、region（输入区中的人物区域／采样）、basis（reference_comparison/model_prior_candidate/unknown）、evidence（可见支持或反对线索）。未看过对应参考只能model_prior_candidate；模糊/其他人物可unknown并令character_id=null；多人逐区域区分。不要把参考图区当成当前人物。{}\n{}\n中性事实规则：{}",
         pixels.layout,
-        plan.render(),
+        characters,
         FACT_INSTRUCTION
     );
-    let raw = complete::describe_with(http, route, pixels.image, &instruction).await?;
+    let raw = complete::describe_with_measured(http, route, pixels.image, &instruction, omissions).await?;
     if raw.len() > 8192 {
         return Err(complete::Fail::Body);
     }

@@ -785,10 +785,9 @@ pub(crate) async fn run(mut job: Job) -> Option<String> {
         .ok()?
         .ok()?;
     let context_guard = behavior.guard(Arc::clone(&job.store));
-    let identity = characters::identity_guard(Arc::clone(&job.store));
     let previous = job.sender.clone();
     job.sender = job.sender.with_current(Arc::new(move || {
-        previous.is_current() && context_guard() && identity()
+        previous.is_current() && context_guard()
     }));
     let job = Arc::new(job);
     // The lease is the proof this reply owns the slot, so it is also where the

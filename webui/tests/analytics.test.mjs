@@ -14,6 +14,7 @@ import {
   createAnalyticsLoader, renderChunkError, CHUNK_ERROR_TITLE, CHUNK_ERROR_BODY, CHUNK_ERROR_BUTTON,
 } from '../src/js/analytics-loader.js';
 import { historyRoute } from '../mock/history-fixtures.mjs';
+import { calendarRangeLabel } from '../src/js/analytics-calendar.js';
 
 const fixture = async name => JSON.parse(await readFile(new URL(`./fixtures/${name}`, import.meta.url), 'utf8'));
 const DAY = 86400;
@@ -123,13 +124,14 @@ test('custom range: raw samples only when ≤ 3 days and inside retention.raw_da
   assert.equal(tier(NOW - 9 * DAY, NOW - 7.5 * DAY), '1m');
 });
 
-test('custom range validation uses the rollup retention', () => {
+test('custom range validation permits retained peer history beyond the local rollup window', () => {
   const now = Math.floor(new Date(2026, 9, 14, 12).getTime() / 1000);
   const r = customRange('2026-10-12', '2026-10-13', 90, now);
   assert.equal(r.preset, 'custom');
   assert.equal(r.to - r.from, 2 * DAY);
   assert.equal(customRange('2026-10-14', '2026-10-14', 90, now).to, now, 'clamped to now');
-  assert.equal(customRange('2026-01-01', '2026-10-13', 90, now).error, '最长 90 天（按当前保留设置）');
+  assert.equal(customRange('2026-01-01', '2026-10-13', 90, now).preset, 'custom');
+  assert.ok(customRange('2023-01-01', '2023-01-02', 90, now).error);
   assert.ok(customRange('2026-10-13', '2026-10-12', 90, now).error);
   assert.ok(customRange('', '2026-10-12', 90, now).error);
 });
@@ -634,9 +636,9 @@ test('统计 KPI row: 弹幕 and 新增粉丝 replace 平均恢复 and 开播场
   assert.match(view, /sub\.push\(`\$\{formatCount\(kpis\.sessions\)\} 场`\)/, '开播场次 is still reported by the 时长与排行 sub line');
 
   // One name for new followers everywhere it is read.
-  assert.match(view, /activitySection\('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal', \{ areaKnown \}\)/);
+  assert.match(view, /activitySection\('新增粉丝排行', summary\.rankings\.add_fans, '人', labels, 'teal'\)/);
   // 转播时长 joins them as the headline leaderboard, in hours and all exact (m02939).
-  assert.match(view, /activitySection\('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', \{ fmt: formatHours, areaKnown \}\)/);
+  assert.match(view, /activitySection\('转播时长排行', summary\.rankings\.duration, '小时', labels, 'ok', \{ fmt: formatHours \}\)/);
   assert.doesNotMatch(view, /涨粉/, 'the old 涨粉 wording is gone from the view');
   assert.doesNotMatch(html, /涨粉/);
 });
@@ -654,11 +656,11 @@ test('排行面板: 前三名领奖台 + 渐变热度条，不足三项时只出
   assert.match(view, /const listed = podium \? rows\.slice\(PODIUM_MAX\) : rows;/);
   assert.match(view, /const first = podium \? PODIUM_MAX \+ 1 : 1;/);
   assert.match(view, /list\.setAttribute\('start', String\(first\)\)/);
-  assert.match(view, /const rankOf = keyOf => \(typeof field === 'function' \? field\(broadcasts, keyOf, r\) : activityRank\(broadcasts, field, keyOf, r\)\);/);
+  assert.match(view, /ranks\?\.channels/, 'channel ranks consume the full-range response');
+  assert.match(view, /ranks\?\.areas/, 'area ranks consume the full-range response');
   assert.match(view, /rankBoard\('按频道', channelRank, key => labels\.get\(key\) \|\| key, unit, tone, \{ photos: true, fmt \}\)/);
   assert.match(view, /rankBoard\('按分区', areaRank, areaLabelOf, unit, tone, \{ photos: false, fmt, max: Math\.min\(RANK_MAX, channelRows\.length\), tipOf: areaTipOf \}\)/);
   // 排行 ignores platforms: one channel is one competitor, shown without YT/TW (m02676).
-  assert.match(view, /const channelKeys = segment => channelRankKey\(segmentFirst\(segment\)\);/);
   assert.match(view, /put\(channelRankKey\(s\), s\.channel_name \|\| s\.channel_id\);/);
   assert.match(view, /put\(row\.label, row\.label\);/);
   assert.doesNotMatch(view, /rankColumn\(/, 'the old dot-on-track column is gone');
@@ -1023,7 +1025,7 @@ test('④ 非破坏刷新: an identical payload and a foreign-range payload pain
     /paintChanged\('audience', key, \[stats, view\.sessions, view\.summaryKey === key \? view\.summary : null, keep\]\)/,
     /paintChanged\('quality', rangeKey\(r\), \[stats\]\)/,
     /paintChanged\('reliability', view\.summaryKey, \[summary\]\)/,
-    /paintChanged\('calendar', view\.summaryKey, \[summary\]\)/,
+    /paintChanged\('calendar', view\.summaryKey, \[summary, calendarSelection\]\)/,
     /paintChanged\('nodes', view\.summaryKey, \[summary\]\)/,
     /paintChanged\('events', rangeKey\(view\.range\), \[data\]\)/,
   ]) assert.match(view, guard);
@@ -1332,7 +1334,8 @@ async function feedHarness() {
   const ctx = {
     view,
     prefs: { scope: '' },
-    eventFilter, eventWindow, withinWindow, mergeFeed, pageState, EVENT_PAGE,
+    eventFilter, eventWindow, withinWindow, mergeFeed, pageState, EVENT_PAGE, calendarRangeLabel,
+    $: () => ({}),
     rangeKey: range => `${range?.from}:${range?.to}`,
     paintChanged: () => true,
     paintEvents() {},

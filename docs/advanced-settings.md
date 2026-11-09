@@ -26,6 +26,25 @@ node and saving node to a version supporting this feature.
 
 ## Learning, memory and knowledge documents
 
+### Character profiles and associations
+
+Under **通知 → 共用资源 → 人格与表达**, choose **浏览角色资料** to search
+names, aliases or stable character IDs. Short catalogue rows lead to individual
+details with expandable sources and appearance variants. Choosing a character
+changes a draft; **保存人格关联** saves the bot's character association, while
+**保存素材人物** labels the people, positions and actions in one image. Image
+dialogue, clothes and interactions do not become the bot's identity or real experiences.
+
+Before editing profiles for the first time, activate knowledge management, then
+preview and initialize the original nine profiles. All cluster members must be
+upgraded and synchronized. Initialization preserves existing profiles and choices;
+afterwards profiles can be added, edited, disabled or deleted. Restarting does not
+restore deleted profiles. Existing references show unavailable content and can be
+explicitly replaced, disabled or removed. Keep drafts and reread the saved result
+when an operation is uncertain or publication remains pending.
+
+### Current content and review
+
 Use **通知 → 内容与记忆** to search current content by scope, type, status
 and keyword. Event memories, member notes, knowledge, terminology and expression
 samples serve different purposes. Each detail view shows eligibility, sources,
@@ -149,13 +168,13 @@ History settings are local to each server. Advanced clients can read them throug
 | `sample_secs` | `10` | Stream-quality sample interval, 5–60 seconds. |
 | `bili_sample_secs` | `5` | Minimum interval for each Bilibili audience counter, 5–60 seconds. |
 | `bili_stop_summary` | `true` | Fetch available Bilibili totals after the broadcast ends. |
-| `retention.raw_days` | `7` | Days of raw samples, 1–90. |
-| `retention.rollup_days` | `90` | Days of minute summaries, 1–90; must be at least `raw_days`. |
-| `retention.event_days` | `180` | Event retention, 1–3650 days. |
-| `retention.event_rows` | `200000` | Retained event-row budget, 100–2000000. |
+| `retention.raw_days` | `7` | Fixed raw-sample retention. |
+| `retention.rollup_days` | `730` | Fixed aggregate retention: 1 minute through day 30, 5 minutes through day 90, 15 minutes through day 365, then 1 hour. |
+| `retention.event_days` | `730` | Exact event, session, notification and AI-attempt retention, 730–3650 days. |
+| `retention.event_rows` | `200000` | Accepted from existing configurations but ignored; row counts no longer shorten retention. |
 | `retention.max_mb` | `512` | History storage budget in MiB, 16–65536. |
 
-Shorter retention removes older history as maintenance runs. Check [data and backups](data-and-upgrades.md#analytics-history) before clearing history or moving a server.
+The recorder protects the two-year window while older saved settings await their next normal configuration update. The statistics page distinguishes the effective policy from actual recorded coverage. It cannot recover previously deleted records. If the storage budget is exhausted, recording pauses and reports gaps while existing history stays readable; increase the budget or free disk space to resume. Check [data and backups](data-and-upgrades.md#analytics-history) before clearing history or moving a server.
 
 ## Public status page
 

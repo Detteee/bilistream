@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub(crate) const VERSION: u32 = 1;
-const MAX_RANGE: i64 = 90 * 86_400;
+const MAX_RANGE: i64 = 730 * 86_400;
 const MAX_GROUPS: usize = 64;
 const MAX_POINTS: usize = 2000;
 const COLUMNS: &str = "attempt_id,node,started_json,finished_at,elapsed_ms,outcome,http_status,reported_model,usage_json";
@@ -77,7 +77,7 @@ impl UsageQuery {
             || self.to > i64::MAX - 86_400
             || self.to.saturating_sub(self.from) > MAX_RANGE
         {
-            return Err(bad("用量时间范围须在 90 天内且开始早于结束"));
+            return Err(bad("用量时间范围须在 730 天内且开始早于结束"));
         }
         if !(-720..=840).contains(&self.tz_offset_min) {
             return Err(bad("tz_offset_min 超出范围"));
@@ -140,7 +140,7 @@ impl UsageQuery {
             _ => 86_400,
         };
         let points = if self.max_points == 0 {
-            400
+            731
         } else {
             self.max_points.min(MAX_POINTS)
         } as i64;
@@ -196,7 +196,7 @@ pub(crate) fn parse(
     let to = integer("to", now)?.min(now.saturating_add(60));
     let from = integer("from", to.saturating_sub(7 * 86_400))?;
     let limit = integer("limit", 25)?;
-    let max_points = integer("max_points", 400)?;
+    let max_points = integer("max_points", 731)?;
     if limit < 1 || max_points < 1 {
         return Err(bad("limit/max_points"));
     }

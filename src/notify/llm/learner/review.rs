@@ -277,7 +277,7 @@ pub(super) fn draft(
     if raw.len() > 16 * 1024 {
         return Err("invalid");
     }
-    let response: Response = serde_json::from_str(raw).map_err(|_| "invalid")?;
+    let response: Response = serde_json::from_str(json_response(raw)?).map_err(|_| "invalid")?;
     if response.reviews.len() > claims.len() {
         return Err("invalid");
     }

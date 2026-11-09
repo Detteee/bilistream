@@ -1,4 +1,4 @@
-import { stopLiveDataToBili } from '../src/js/analytics-format.js';
+import { stopLiveDataToBili, broadcastGroups, durationRank, activityRank, channelRankKey, areaShareKey, areaBucketKey, areaLabel } from '../src/js/analytics-format.js';
 import { usageRoute } from './usage-fixtures.mjs';
 // Synthetic /api/history/* responses for the 统计 view. Shapes follow
 // Architect's contract (.trellis/tasks/10-11-analytics-dashboard/design.md §9).
@@ -50,15 +50,20 @@ function rng(seed) {
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32);
 }
 
-const RETENTION = { raw_days: 7, rollup_days: 90, event_days: 180, event_rows: 200000 };
+const RETENTION = { raw_days: 7, rollup_days: 730, event_days: 730, tiers: [
+  { from_days: 0, to_days: 30, step_seconds: 60 }, { from_days: 30, to_days: 90, step_seconds: 300 },
+  { from_days: 90, to_days: 365, step_seconds: 900 }, { from_days: 365, to_days: 730, step_seconds: 3600 },
+] };
 
 export function historyStatus(mode, now) {
   const empty = mode === 'empty';
+  const sessions = empty ? [] : allSessions(now).filter(session => session.node === 'local');
+  const oldest = sessionCoverage(sessions).from;
   return {
     enabled: true, schema_version: 1,
-    oldest_at: empty ? null : now - 21 * DAY, recording_since: now - 21 * DAY, db_bytes: empty ? 24576 : 18_874_368,
+    oldest_at: oldest, recording_since: oldest, db_bytes: empty ? 24576 : 18_874_368,
     rows: empty ? { sessions: 0, runs: 0, events: 0, samples_raw: 0, samples_1m: 0, notify_sends: 0 }
-      : { sessions: 46, runs: 61, events: 312, samples_raw: 60480, samples_1m: 30240, notify_sends: 9 },
+      : { sessions: sessions.length, runs: 61, events: 312, samples_raw: 60480, samples_1m: 30240, notify_sends: 9 },
     dropped: { history: 0, notify: 0 },
     writer: { state: 'running', last_batch_at: now - 4, last_error: null },
     retention: RETENTION, recorder: 'primary',
@@ -95,7 +100,8 @@ function allSessions(now) {
   const rand = rng(Math.floor(now / DAY));
   const out = [];
   let id = 1;
-  for (let day = 20; day >= 0; day--) {
+  const days = Math.max(21, Math.min(730, Math.trunc(Number(process.env.MOCK_HISTORY_DAYS)) || 21));
+  for (let day = days - 1; day >= 0; day--) {
     for (const hour of [3, 13]) {
       const started_at = Math.floor(now / DAY) * DAY - day * DAY + hour * 3600 + Math.floor(rand() * 1800);
       if (started_at > now - 600) continue;
@@ -125,6 +131,13 @@ function allSessions(now) {
   restartedLive(out);
   markEndReasons(out);
   return out;
+}
+
+function sessionCoverage(sessions) {
+  const perNode = {};
+  for (const session of sessions) perNode[session.node] = Math.min(perNode[session.node] ?? Infinity, session.started_at);
+  const oldest = Object.values(perNode);
+  return { from: oldest.length ? Math.min(...oldest) : null, per_node: perNode };
 }
 
 // One Bilibili live carried two channels (a priority switch mid-live), so
@@ -261,7 +274,7 @@ function summary(q, now, partial) {
   const sessions = allSessions(now);
   const inRange = sessions.filter(s => overlaps(s, from, to));
   const buckets = [];
-  for (let start = from; start < to && buckets.length < 400; start += size) {
+  for (let start = from; start < to && buckets.length < 731; start += size) {
     const end = start + size;
     const live_secs = Object.fromEntries(PLATFORMS.map(p => [p, 0]));
     const hit = inRange.filter(s => overlaps(s, start, end));
@@ -271,23 +284,40 @@ function summary(q, now, partial) {
   }
   const span = to - from;
   const prev = sessions.filter(s => overlaps(s, from - span, from));
+  const offset = (Number(q.tz_offset_min) || 0) * 60;
+  const calendarStart = Math.floor((from + offset) / DAY) * DAY - offset;
   const calendar = q.bucket === 'day' || q.calendar === '1'
-    ? Array.from({ length: 91 }, (_, i) => {
-      const day = Math.floor(now / DAY) * DAY - (90 - i) * DAY;
+    ? Array.from({ length: Math.min(731, Math.ceil((to - calendarStart) / DAY)) }, (_, i) => {
+      const day = calendarStart + i * DAY;
       const hit = sessions.filter(s => overlaps(s, day, day + DAY));
       return { day, live_secs: hit.reduce((n, s) => n + Math.min(day + DAY, s.ended_at ?? now) - Math.max(day, s.started_at), 0), failures: hit.reduce((n, s) => n + s.failures, 0) };
     })
     : [];
   const k = kpis(inRange, from, to);
+  const coverage = sessionCoverage(sessions);
+  const previousAvailable = coverage.from !== null && coverage.from <= from - span;
   const shares = relayShares(inRange, from, to);
+  const broadcasts = broadcastGroups(inRange);
+  const knownAreas = new Set(shares.area_shares.map(row => row.key));
+  const rank = field => {
+    const aggregate = key => field === 'duration' ? durationRank(broadcasts, key, { from, to }) : activityRank(broadcasts, field, key, { from, to });
+    const channels = aggregate(segment => channelRankKey(segment.members?.[0]));
+    const areas = aggregate(segment => areaBucketKey(areaShareKey(segment.members?.[0]), knownAreas));
+    return {
+      channels: [...channels].map(([key, row]) => ({ key, label: key, ...row })),
+      areas: [...areas].map(([key, row]) => ({ key, label: shares.area_shares.find(area => area.key === key)?.label || areaLabel(key), ...row })),
+    };
+  };
   return {
-    buckets, kpis: k, prev_kpis: kpis(prev, from - span, from), calendar,
+    rankings: { duration: rank('duration'), danmu: rank('danmu'), add_fans: rank('add_fans') },
+    buckets, kpis: k, prev_available: previousAvailable, prev_kpis: previousAvailable ? kpis(prev, from - span, from) : null, calendar,
+    ...(from + buckets.length * size < to ? { buckets_truncated: true } : {}),
     reliability: { clean: inRange.length - k.failures, counted_failures: k.failures, planned: 1, reasons: failureReasons(k.failures) },
     per_node: [
       { node_id: 'local', live_secs: Math.round(k.live_secs * 0.8), failures: k.failures, down_secs: 0, last_seen_at: now },
       { node_id: 'tokyo-1', live_secs: Math.round(k.live_secs * 0.2), failures: 0, down_secs: 600, last_seen_at: now - 3 },
     ],
-    coverage: { from: now - 21 * DAY, per_node: { local: now - 21 * DAY, 'tokyo-1': now - 10 * DAY } },
+    coverage,
     // serde `skip_serializing_if = "Vec::is_empty"`: absent, never `[]`.
     ...(shares.channel_shares.length ? { channel_shares: shares.channel_shares } : {}),
     ...(shares.area_shares.length ? { area_shares: shares.area_shares } : {}),
@@ -403,8 +433,9 @@ function statsResponse(q, now, partial) {
   }
   const resolution = to - from <= 3 * DAY && from >= now - RETENTION.raw_days * DAY ? 'raw' : '1m';
   const points = Math.max(2, Math.min(2000, Math.trunc(Number(q.max_points)) || 1000));
-  // At most `points` samples: count = floor(span / step) + 1 ≤ points.
-  const step = Math.max(resolution === 'raw' ? 10 : 60, Math.ceil((to - from) / (points - 1)));
+  const precision = resolution === 'raw' ? 10 : 60;
+  const step = Math.max(precision, Math.ceil((to - from) / (points - 1) / precision) * precision);
+  const start = Math.floor(from / step) * step;
   const sessions = allSessions(now);
   const metrics = (q.metrics || 'bitrate,fps,speed,online,watched').split(',');
   const base = { bitrate: 6000, fps: 60, speed: 1, online: 120, watched: 900 };
@@ -412,7 +443,7 @@ function statsResponse(q, now, partial) {
   const ts = [];
   const series = Object.fromEntries(metrics.map(m => [m, { mean: [], min: [], max: [] }]));
   const rand = rng(from);
-  for (let t = from; t <= to && ts.length < points; t += step) {
+  for (let t = start; t < to && ts.length < points; t += step) {
     ts.push(t);
     const s = sessions.find(x => t >= x.started_at && t < (x.ended_at ?? now));
     for (const m of metrics) {
@@ -424,7 +455,7 @@ function statsResponse(q, now, partial) {
       col.mean.push(+v.toFixed(2)); col.min.push(+(v - spread).toFixed(2)); col.max.push(+(v + spread).toFixed(2));
     }
   }
-  return { resolution, ts, series, missing_nodes: partial ? MISSING : [] };
+  return { version: 2, resolution, step, requested_range: { from, to }, effective_range: { from, to }, ts, series, missing_nodes: partial ? MISSING : [] };
 }
 
 const EMPTY_KPIS = {
@@ -433,7 +464,7 @@ const EMPTY_KPIS = {
 };
 function emptySummary() {
   return {
-    buckets: [], kpis: { ...EMPTY_KPIS }, prev_kpis: { ...EMPTY_KPIS }, calendar: [],
+    buckets: [], kpis: { ...EMPTY_KPIS }, prev_available: false, prev_kpis: null, calendar: [],
     reliability: { clean: 0, counted_failures: 0, planned: 0, reasons: [] },
     per_node: [], coverage: { from: null, per_node: {} }, missing_nodes: [],
   };

@@ -217,6 +217,25 @@ impl SourcePlan {
         self.enabled && self.usage(id, pack, DocKind::Glossary).reply != KnowledgeReply::Off
     }
 
+    pub(crate) fn glossary_documents(
+        &self,
+        store: &Store,
+        local_id: Option<u32>,
+    ) -> Result<Vec<String>, Error> {
+        if !self.enabled {
+            return Ok(Vec::new());
+        }
+        Ok(super::list(store)?
+            .into_iter()
+            .filter(|doc| {
+                doc.kind == DocKind::Glossary
+                    && self.visible_to(&doc.id, &doc.scope, local_id)
+                    && self.glossary_allowed(&doc.id, &doc.source_pack)
+            })
+            .map(|doc| doc.id)
+            .collect())
+    }
+
     pub fn rows(&self, store: &Store) -> serde_json::Value {
         match super::list(store) {
             Ok(docs) => json!(docs
@@ -290,12 +309,16 @@ impl SourcePlan {
         if out.is_empty() {
             out = self.reply_documents(store, query, local_id);
         }
-        out.extend(
-            learned(store, query, self.community.as_ref())
-                .into_iter()
-                .map(Hit::authored),
+        let learned = learned(store, query, self.community.as_ref())
+            .into_iter()
+            .map(Hit::authored)
+            .collect();
+        let mut selected = fit_mixed_hits(
+            out,
+            learned,
+            super::FTS_LIMIT,
+            super::FTS_CHARS,
         );
-        let mut selected = fit_document_hits(out, None, super::FTS_LIMIT, super::FTS_CHARS);
         self.tracker.adopt(&selected.document_uses);
         let mut used = selected
             .lines
@@ -410,15 +433,16 @@ impl SourcePlan {
         query: &str,
         local_id: Option<u32>,
     ) -> Result<Vec<String>, Error> {
-        let mut hits = search(store, query, &self.eligible(store, local_id, false, true)?)?;
-        if self.enabled {
-            hits.extend(
-                learned(store, query, self.community.as_ref())
-                    .into_iter()
-                    .map(Hit::authored),
-            );
-        }
-        let selected = fit_document_hits(hits, None, super::FTS_LIMIT, super::FTS_CHARS);
+        let hits = search(store, query, &self.eligible(store, local_id, false, true)?)?;
+        let learned = if self.enabled {
+            learned(store, query, self.community.as_ref())
+                .into_iter()
+                .map(Hit::authored)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let selected = fit_mixed_hits(hits, learned, super::FTS_LIMIT, super::FTS_CHARS);
         self.tracker.adopt(&selected.document_uses);
         Ok(selected.lines)
     }
@@ -433,10 +457,16 @@ fn learned(
     let audience = community.map_or(Audience::Global, |domain| Audience::Community {
         domain: domain.clone(),
     });
-    learning::recall(store, query, &audience, super::now_secs(), super::FTS_LIMIT)
+    learning::recall_kinds(
+        store,
+        query,
+        &audience,
+        super::now_secs(),
+        &[Kind::Knowledge, Kind::Glossary],
+        super::FTS_LIMIT,
+    )
         .unwrap_or_default()
         .into_iter()
-        .filter(|entry| matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary))
         .map(|entry| {
             format!(
                 "[学习·{}·{:?}] {}{}",
@@ -496,6 +526,36 @@ fn bounded_measured(lines: Vec<String>, slots: usize, chars: usize) -> Selection
         omissions,
         document_uses: Vec::new(),
     }
+}
+
+fn fit_mixed_hits(
+    mut documents: Vec<Hit>,
+    mut learned: Vec<Hit>,
+    slots: usize,
+    chars: usize,
+) -> Selection {
+    let pair = if slots >= 2 {
+        documents.iter().enumerate().find_map(|(doc_index, doc)| {
+            let cost = doc.text.chars().count();
+            if cost == 0 || cost > chars {
+                return None;
+            }
+            learned
+                .iter()
+                .position(|hit| !hit.text.is_empty() && hit.text.chars().count() <= chars - cost)
+                .map(|learned_index| (doc_index, learned_index))
+        })
+    } else {
+        None
+    };
+    let mut hits = Vec::with_capacity(documents.len() + learned.len());
+    if let Some((doc_index, learned_index)) = pair {
+        hits.push(documents.remove(doc_index));
+        hits.push(learned.remove(learned_index));
+    }
+    hits.extend(documents);
+    hits.extend(learned);
+    fit_document_hits(hits, None, slots, chars)
 }
 
 fn fit_document_hits(hits: Vec<Hit>, query: Option<&str>, slots: usize, chars: usize) -> Selection {
@@ -706,6 +766,132 @@ fn pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tracked_hit(id: &str, chars: usize) -> Hit {
+        Hit {
+            text: id.repeat(chars),
+            uses: vec![lineage::DocumentUse {
+                document_id: id.into(),
+                document_revision: 1,
+                block_id: Some(format!("block_{id}")),
+                text_sha256: "a".repeat(64),
+            }],
+        }
+    }
+
+    #[test]
+    fn mixed_budget_selects_a_complete_pair_and_tracks_only_retained_documents() {
+        let first = tracked_hit("甲", 800);
+        let second = tracked_hit("乙", 700);
+        let third = tracked_hit("丙", 100);
+        let learned = Hit::authored("新".repeat(300));
+        let expected_uses = second.uses.clone();
+        let selected = fit_mixed_hits(vec![first, second, third], vec![learned], 3, 1024);
+        assert_eq!(selected.lines, ["乙".repeat(700), "新".repeat(300)]);
+        assert_eq!(selected.document_uses, expected_uses);
+        assert_eq!(
+            selected.omissions,
+            [Omission {
+                kind: OmissionKind::KnowledgeSkipped,
+                items: Some(2),
+                chars: Some(900),
+            }]
+        );
+    }
+
+    #[test]
+    fn mixed_budget_preserves_single_source_order_and_does_not_excerpt_blocks() {
+        let first = tracked_hit("甲", 800);
+        let learned = Hit::authored("新".repeat(300));
+        let selected = fit_mixed_hits(vec![first.clone()], vec![learned], 3, 1024);
+        assert_eq!(selected.lines, std::slice::from_ref(&first.text));
+        assert_eq!(selected.document_uses, first.uses);
+        assert_eq!(selected.omissions[0].chars, Some(300));
+        assert!(selected
+            .omissions
+            .iter()
+            .all(|omission| omission.kind != OmissionKind::KnowledgeExcerpt));
+        for (documents, learned) in [
+            (vec![tracked_hit("甲", 800), tracked_hit("乙", 100)], Vec::new()),
+            (Vec::new(), vec![Hit::authored("新".repeat(300)), Hit::authored("后".repeat(100))]),
+        ] {
+            let expected = fit_document_hits(
+                documents.iter().chain(&learned).cloned().collect(),
+                None,
+                3,
+                1024,
+            );
+            let actual = fit_mixed_hits(documents, learned, 3, 1024);
+            assert_eq!(actual.lines, expected.lines);
+            assert_eq!(actual.document_uses, expected.document_uses);
+            assert_eq!(actual.omissions, expected.omissions);
+        }
+    }
+
+    #[test]
+    fn mixed_budget_keeps_both_representatives_before_filling_remaining_slots() {
+        let selected = fit_mixed_hits(
+            vec![tracked_hit("甲", 100), tracked_hit("乙", 100), tracked_hit("丙", 100)],
+            vec![Hit::authored("新".repeat(100)), Hit::authored("后".repeat(100))],
+            3,
+            1024,
+        );
+        assert_eq!(selected.lines, ["甲".repeat(100), "新".repeat(100), "乙".repeat(100)]);
+        assert_eq!(selected.document_uses.len(), 2);
+        assert_eq!(selected.omissions[0].items, Some(2));
+        let selected = fit_mixed_hits(
+            vec![tracked_hit("甲", 100)],
+            vec![Hit::authored("新".repeat(100))],
+            1,
+            1024,
+        );
+        assert_eq!(selected.lines, ["甲".repeat(100)]);
+    }
+
+    #[test]
+    fn glossary_document_selection_preserves_source_scope_and_bilibili_grants() {
+        let temporary = crate::notify::test_support::TestStore::new("glossary-document-selection");
+        let mut documents = Vec::new();
+        for (title, scope, kind) in [
+            ("public", super::super::Scope::all(), DocKind::Glossary),
+            ("local", super::super::Scope::local_ids(vec![7]), DocKind::Glossary),
+            ("other", super::super::Scope::local_ids(vec![8]), DocKind::Glossary),
+            ("ordinary", super::super::Scope::all(), DocKind::Document),
+        ] {
+            documents.push(super::super::create_document(
+                &temporary.1,
+                super::super::DocDraft {
+                    title: title.into(),
+                    filename: format!("{title}.md"),
+                    body: format!("{title} = 内容"),
+                    scope,
+                    kind,
+                },
+            ).unwrap());
+        }
+        let mut config = LlmConfig::default();
+        config.tools.meme_glossary_enabled = true;
+        let selected = SourcePlan::of(&config)
+            .glossary_documents(&temporary.1, Some(7))
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(&documents[0].id));
+        assert!(selected.contains(&documents[1].id));
+        config.knowledge_sources = Some(BTreeMap::from([(
+            documents[1].id.clone(),
+            KnowledgeSource { reply: KnowledgeReply::Off, caption: false },
+        )]));
+        assert_eq!(SourcePlan::of(&config).glossary_documents(&temporary.1, Some(7)).unwrap(), [documents[0].id.clone()]);
+        let bili = SourcePlan::for_bilibili(&config, BTreeMap::new());
+        assert!(bili.glossary_documents(&temporary.1, Some(7)).unwrap().is_empty());
+        let bili = SourcePlan::for_bilibili(&config, BTreeMap::from([
+            (documents[0].id.clone(), KnowledgeSource::default()),
+            (documents[1].id.clone(), KnowledgeSource::default()),
+        ]));
+        assert_eq!(bili.glossary_documents(&temporary.1, Some(7)).unwrap(), [documents[0].id.clone()]);
+        config.knowledge = false;
+        assert!(SourcePlan::of(&config).glossary_documents(&temporary.1, Some(7)).unwrap().is_empty());
+    }
 
     #[test]
     fn reply_omissions_count_only_candidates_lost_to_fitting() {

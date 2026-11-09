@@ -12,6 +12,9 @@ use std::sync::Mutex;
 
 mod quality;
 mod identity;
+mod replay;
+mod scene_quality;
+mod json_response;
 
 #[derive(Clone)]
 struct RelayState {

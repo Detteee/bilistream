@@ -24,7 +24,7 @@ export async function checkUsageNavigation({ context, command, evaluate, waitFor
   await waitFor(`Boolean(${element('notify-llm-model-ctx-p1-0')})`);
   await evaluate(`${element('notify-llm-model-ctx-p1-0')}.value='64k';${element('notify-llm-model-ctx-p1-0')}.dispatchEvent(new Event('input',{bubbles:true}))`);
   const beforeInvalid = await evaluate("performance.getEntriesByType('resource').filter(entry=>new URL(entry.name).pathname.startsWith('/api/history/')).length");
-  for (const invalid of [{ ...target, batchId: 'batch&scene=admin' }, { ...target, to: target.to + 86400 }, { ...target, from: target.to - 91 * 86400 }, { ...target, scope: 'local' }]) await dispatch(invalid);
+  for (const invalid of [{ ...target, batchId: 'batch&scene=admin' }, { ...target, to: target.to + 86400 }, { ...target, from: target.to - 731 * 86400 }, { ...target, scope: 'local' }]) await dispatch(invalid);
   assert.equal(await evaluate(`${element('view-notify')}.classList.contains('is-active')`), true);
   assert.equal(await evaluate("performance.getEntriesByType('resource').filter(entry=>new URL(entry.name).pathname.startsWith('/api/history/')).length"), beforeInvalid);
   await evaluate('performance.clearResourceTimings()');
@@ -79,7 +79,9 @@ export async function checkUsageNavigation({ context, command, evaluate, waitFor
   assert.equal(cleared.summary.query.batch_id, undefined);
   assert.equal(cleared.requests.query.batch_id, undefined);
   assert.ok(cleared.requests.items.some(request => request.started.attribution.batch_id !== target.batchId));
-  assert.equal(await evaluate(`${element('usage-range')}.value`), '7');
+  assert.equal(await evaluate(`${element('usage-range')}.value`), 'custom');
+  assert.equal(cleared.summary.query.from, target.from - 86400);
+  assert.equal(cleared.summary.query.to, target.to);
   assert.equal(await evaluate(`${element('usage-filter-note')}.textContent.includes('关联学习批次')`), false);
   await click('tab-notify');
   await waitFor(`${element('view-notify')}.classList.contains('is-active')`);

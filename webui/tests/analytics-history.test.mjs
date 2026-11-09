@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
-import { createHistoryClient, historyStateNotice, localHistoryScope } from '../src/js/analytics-history.js';
+import { createHistoryClient, historyStateNotice, localHistoryScope, recorderNotes } from '../src/js/analytics-history.js';
+import { calendarRangeLabel } from '../src/js/analytics-calendar.js';
 import * as format from '../src/js/analytics-format.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -198,6 +199,7 @@ test('a 304 without a retained representation retries once without a validator',
 const source = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
 const refreshSource = source.slice(source.indexOf('async function refresh('), source.indexOf('\nfunction selectRange('));
 const historySource = source.slice(source.indexOf('async function history('), source.indexOf('\nfunction roundedRange('));
+const retentionSource = source.slice(source.indexOf('let retentionSeen ='), source.indexOf('\nfunction applyMissing('));
 const NOW = 1_790_000_000;
 
 test('node availability uses recorded coverage and leaves zero or unknown coverage empty', () => {
@@ -245,21 +247,21 @@ test('the real uPlot options draw isolated retained samples without joining gaps
 // Run the real orchestration and real request client. Rendering is observed
 // at the DOM boundary, so a correct helper alone cannot hide skipped routes
 // or an obsolete refresh painting the page.
-function refreshHarness(getJson, statusScope = '') {
+function refreshHarness(getJson, statusScope = '', range = { from: NOW - 600, to: NOW, preset: 'custom' }) {
   const painted = { notices: [], errors: [], summaries: [], sessions: [], stats: [], events: [] };
   const elements = new Map();
   const element = id => {
     if (!elements.has(id)) elements.set(id, {
       disabled: false, textContent: '', dataset: {}, clientWidth: 800,
-      querySelector() { return null; }, append() {},
+      querySelector() { return null; }, append() {}, replaceChildren() {},
     });
     return elements.get(id);
   };
   const ctx = vm.createContext({
-    ...format, AbortController, createHistoryClient, historyStateNotice, localHistoryScope,
+    ...format, calendarRangeLabel, AbortController, createHistoryClient, historyStateNotice, localHistoryScope, recorderNotes,
     mounted: true, generation: 0, refreshController: null, eventsController: null, analyticsSection: 'relay',
     historyClient: createHistoryClient(getJson), prefs: { scope: statusScope, quality: 'range' },
-    view: { sessions: [], stats: null }, retentionSeen: [], eventsRetention: null,
+    view: { sessions: [], stats: null },
     // R3: a push only marks the view stale and the deferred cue needs a timer;
     // both stay inert here so a round is observed through its routes alone.
     historyStale: false, paintStale() {}, PENDING_CUE_MS: 400,
@@ -267,18 +269,18 @@ function refreshHarness(getJson, statusScope = '') {
     NotSupported: class NotSupported extends Error {}, NOT_SUPPORTED: 'unsupported',
     $: element, bodyOf: element,
     el: () => ({ dataset: {}, setAttribute() {} }),
-    resolvedRange: () => ({ from: NOW - 600, to: NOW, preset: 'custom' }),
+    resolvedRange: () => range,
     roundedRange: r => ({ from: r.from, to: r.to }),
     scopeParam: () => statusScope ? { scope: statusScope } : {},
     eventParams: r => ({ from: r.from, to: r.to, ...(statusScope ? { scope: statusScope } : {}) }),
-    setLoading() {}, restoreOrder() {}, resetRetention() {}, applyRetention() {},
+    setLoading() {}, restoreOrder() {},
     paintChanged: () => true, setPending() {}, clearPending() {},
     showNotice: (text, tone) => { painted.notices.push({ text, tone }); },
     applyMissing: missing => { painted.missing = missing; },
     setError: (key, error) => { painted.errors.push({ key, message: error.message }); },
     emptyAll: text => { painted.empty = text; },
     renderKpis: summary => { painted.summaries.push(summary); },
-    renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {},
+    renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {}, paintSessionPage() {},
     renderStrips: sessions => { painted.sessions.push(sessions); },
     // paintSessions paints both panels; a missing stub here is a hole the round
     // no longer swallows, so it must exist even though this suite watches the
@@ -289,7 +291,7 @@ function refreshHarness(getJson, statusScope = '') {
     renderEvents: data => { painted.events.push(data); },
     errorText: error => error.message,
   });
-  vm.runInContext(`${historySource}\n${refreshSource}\nglobalThis.refresh = refresh;`, ctx);
+  vm.runInContext(`${retentionSource}\n${historySource}\n${refreshSource}\nglobalThis.refresh = refresh;`, ctx);
   return { ctx, painted, elements, refresh: ctx.refresh };
 }
 
@@ -339,6 +341,44 @@ test('local disabled and failed-writer states do not invent a recording start', 
     assert.match(harness.painted.notices.at(-1).text, expected);
     assert.ok(!harness.painted.notices.some(n => /从.*开始记录/.test(n.text)));
   }
+});
+
+test('the coverage header keeps shorter local and longer peer archives distinct from the selected range', async () => {
+  const range = { from: NOW - 730 * 86400, to: NOW, preset: '2y' };
+  for (const [scope, oldest] of [['local', NOW - 21 * 86400], ['ny', NOW - 729 * 86400]]) {
+    const harness = refreshHarness(async path => {
+      const route = new URL(path, 'http://test').pathname.split('/').pop();
+      return { data: route === 'status'
+        ? { enabled: true, oldest_at: NOW - 21 * 86400, node_id: 'jp', cluster_nodes: ['jp', 'ny'], writer: { state: 'running' } }
+        : route === 'summary' ? { ...peerData.summary, coverage: { from: oldest } } : peerData[route] };
+    }, scope, range);
+    await harness.refresh();
+    assert.equal(harness.elements.get('analytics-coverage').textContent, `现存覆盖：${calendarRangeLabel(oldest, NOW)} ${format.formatOffset()} · ${scope}`);
+    assert.equal(harness.elements.get('analytics-range-label').textContent, `所选范围：${calendarRangeLabel(range.from, range.to)}`);
+    assert.deepEqual(harness.painted.errors, []);
+  }
+});
+
+test('an accepted truncated summary names the partial chart and keeps range totals unchanged', async () => {
+  let truncated = true;
+  const harness = refreshHarness(async path => {
+    const route = new URL(path, 'http://test').pathname.split('/').pop();
+    return { data: route === 'status'
+      ? { enabled: true, oldest_at: NOW - 600, node_id: 'jp', writer: { state: 'running' } }
+      : route === 'summary' ? { ...peerData.summary, buckets_truncated: truncated } : peerData[route] };
+  });
+  await harness.refresh();
+  const notice = harness.elements.get('analytics-partial-notice');
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /推流时长图仅展示部分时间桶/);
+  assert.match(notice.textContent, /范围累计仍按完整所选范围统计/);
+  assert.equal(harness.painted.summaries.at(-1).kpis.live_secs, 600);
+  truncated = false;
+  await harness.refresh({ force: true });
+  assert.equal(notice.hidden, true);
+  assert.equal(notice.textContent, '');
+  assert.equal(harness.painted.summaries.at(-1).kpis.live_secs, 600);
+  assert.deepEqual(harness.painted.errors, []);
 });
 
 test('a superseded real refresh cannot paint old data or oversubscribe the server', async () => {

@@ -23,6 +23,8 @@ mod lifecycle_tests;
 mod retention_tests;
 #[path = "retirement.rs"]
 pub(crate) mod retirement;
+#[path = "readmission.rs"]
+mod readmission;
 
 const SCHEMA: u8 = 3;
 const BRIDGE_SCHEMA: u8 = 2;
@@ -181,6 +183,8 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
          CREATE INDEX IF NOT EXISTS learning_kind ON learning_records(kind, updated_at, id);
          CREATE INDEX IF NOT EXISTS learning_target ON learning_records(kind, target, updated_at);
          CREATE INDEX IF NOT EXISTS learning_topic ON learning_records(kind, topic);
+         CREATE INDEX IF NOT EXISTS learning_typed_entry ON learning_records(
+           json_extract(body,'$.value.data.value.kind'),id,digest) WHERE kind='entry';
          CREATE VIRTUAL TABLE IF NOT EXISTS learning_fts USING fts5(
            text, entry_id UNINDEXED, tokenize = 'trigram'
          );",
@@ -203,7 +207,8 @@ fn decode(body: &str) -> Result<Record, Error> {
             | Record::Retired(_)
             | Record::Operation(_)
             | Record::DocumentPublication(_)
-    );
+    ) || matches!(&envelope.value, Record::Entry(entry) if entry.value.kind == Kind::CharacterProfile)
+        || matches!(&envelope.value, Record::Change(change) if change.after.value.kind == Kind::CharacterProfile);
     let bridge_has_new_fields = if envelope.schema == BRIDGE_SCHEMA
         && matches!(envelope.value, Record::Change(_) | Record::Batch(_))
     {
@@ -312,16 +317,16 @@ fn store_record(
     if let Record::Entry(entry) = record {
         tx.execute("DELETE FROM learning_fts WHERE entry_id=?1", [&entry.id])?;
         if entry.value.status.usable() {
+            let text = if entry.value.kind == Kind::CharacterProfile {
+                super::super::characters::profiles::search_text(&entry.value)?
+            } else {
+                format!("{} {} {} {}", entry.value.topic, entry.value.predicate,
+                    entry.value.text, entry.value.context)
+            };
             tx.execute(
                 "INSERT INTO learning_fts(text,entry_id) VALUES (?1,?2)",
                 params![
-                    format!(
-                        "{} {} {} {}",
-                        entry.value.topic,
-                        entry.value.predicate,
-                        entry.value.text,
-                        entry.value.context
-                    ),
+                    text,
                     entry.id,
                 ],
             )?;
@@ -348,7 +353,7 @@ fn read_entry(conn: &Connection, id: &str) -> Result<Option<Entry>, Error> {
 }
 
 fn read_supported_entry(conn: &Connection, id: &str) -> Result<Option<Entry>, Error> {
-    read_entry(conn, id)
+    Ok(read_entry(conn, id)?.filter(|entry| entry.value.kind != Kind::CharacterProfile))
 }
 
 pub(crate) fn domain_entries(store: &Store, domain: &Domain) -> Result<Vec<Entry>, Error> {
@@ -1027,7 +1032,7 @@ fn validate_batch(draft: &BatchDraft) -> Result<(), Error> {
                 .audience
                 .domain()
                 .is_some_and(|domain| domain != &draft.guard.domain)
-            || candidate.value.kind == Kind::AdminRule
+            || matches!(candidate.value.kind, Kind::AdminRule | Kind::CharacterProfile)
             || candidate.value.status == Status::UserConfirmed
         {
             return Err(Error::Invalid("candidate"));
@@ -1419,7 +1424,16 @@ fn apply_candidate(
             .is_none_or(|entry| entry.value.status == Status::Retracted)
         && candidate.expected_revision == 0
         && candidate.target_id.is_none();
-    if revision != candidate.expected_revision && !reintroducing {
+    let relearned = if retired.is_none() {
+        match before.as_ref() {
+            Some(before) => readmission::after_clear(tx, before, candidate, &batch.draft, at)?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let relearning = relearned.is_some();
+    if revision != candidate.expected_revision && !reintroducing && !relearning {
         return Ok(StepResult::Conflict {
             current_revision: revision,
         });
@@ -1429,7 +1443,10 @@ fn apply_candidate(
             reason: "target_deleted".into(),
         });
     }
-    let mut value = resolve_value(tx, &candidate.value, &batch.draft.evidence)?;
+    let mut value = match relearned {
+        Some(value) => value,
+        None => resolve_value(tx, &candidate.value, &batch.draft.evidence)?,
+    };
     match retirement::candidate_value(tx, &id, &mut value) {
         Ok(Some(retired_revision)) => revision = revision.max(retired_revision),
         Ok(None) => {}
@@ -1449,7 +1466,9 @@ fn apply_candidate(
                 reason: "target_identity_changed".into(),
             });
         }
-        if matches!(before.value.status, Status::Retracted | Status::Disabled) && !reintroducing {
+        if matches!(before.value.status, Status::Retracted | Status::Disabled)
+            && !reintroducing && !relearning
+        {
             return Ok(StepResult::Rejected {
                 reason: "target_inactive".into(),
             });
@@ -1643,6 +1662,9 @@ pub(crate) fn update_guarded(
     operation: (Author, &str),
     valid: &dyn Fn() -> bool,
 ) -> Result<Entry, Error> {
+    if value.kind == Kind::CharacterProfile {
+        return Err(Error::Invalid("specialized_target_editor_required"));
+    }
     let request = Update {
         id,
         expected_revision,
@@ -1662,6 +1684,7 @@ pub(crate) fn update_guarded(
                 Err(Error::Invalid("operation_replay"))
             };
         }
+        super::super::characters::profiles::validate_association_in(store, tx, &request.value)?;
         update_in(tx, request, operation.1, change_id)
     })
 }
@@ -1684,6 +1707,9 @@ pub(crate) fn update_managed_guarded(
     operation: (Author, &OperationKey),
     valid: &dyn Fn() -> bool,
 ) -> Result<OperationReceipt, Error> {
+    if value.kind == Kind::CharacterProfile {
+        return Err(Error::Invalid("specialized_target_editor_required"));
+    }
     let request = Update {
         id,
         expected_revision,
@@ -1719,6 +1745,7 @@ pub(crate) fn update_managed_guarded(
             return Ok(receipt);
         }
         let change_id = format!("lc_{}", hash_json(&(id, key)));
+        super::super::characters::profiles::validate_association_in(store, tx, &request.value)?;
         let after = update_in(tx, request, &key.id, change_id)?;
         if after.value.status.usable() && !entry_eligible_in(store, tx, &after, now())? {
             return Err(Error::Revoked);
@@ -1738,6 +1765,18 @@ pub(crate) fn update_managed_guarded(
     })
 }
 
+pub(crate) fn update_typed_in(
+    tx: &Transaction<'_>,
+    expected_revision: u64,
+    value: Value,
+    evidence: Vec<Evidence>,
+    operation: &OperationKey,
+) -> Result<Entry, Error> {
+    let id = value.identity();
+    let change_id = format!("lc_{}", hash_json(&(&id, operation)));
+    update_in(tx, Update { id: &id, expected_revision, value, evidence, author: Author::Operator }, &operation.id, change_id)
+}
+
 fn update_in(
     tx: &Transaction<'_>,
     request: Update<'_>,
@@ -1752,6 +1791,12 @@ fn update_in(
         author,
     } = request;
     validate_value(&value)?;
+    if value.kind == Kind::CharacterProfile
+        && (id != value.identity()
+            || !lifecycle_state_in(tx)?.is_some_and(|state| state.characters_initialized))
+    {
+        return Err(Error::Invalid("character_profile_identity"));
+    }
     if value.kind == Kind::AdminRule && (value.valid_from.is_some() || value.expires_at.is_some()) {
         return Err(Error::Invalid("timed_admin_rule"));
     }
@@ -1964,6 +2009,9 @@ fn revert_in(
         return Err(Error::Invalid("operation_id"));
     }
     let original = read_change(tx, id)?;
+    if original.after.value.kind == Kind::CharacterProfile {
+        return Err(Error::Invalid("specialized_target_editor_required"));
+    }
     let change_id = format!("lc_{}", hash_json(&(id, operation_id)));
     if let Some(Record::Change(change)) = load(tx, &change_id)? {
         return if change.reverts.as_deref() == Some(id) && change.revert_fields.is_empty() {
@@ -2148,7 +2196,10 @@ pub(crate) fn context_stamp(store: &Store, audience: &Audience) -> Result<String
     }
     let at = now();
     let mut heads = ReadHeads::new(store, &tx);
-    let mut entries = records(&tx, "entry", MAX_ENTRIES)?
+    let mut statement = tx.prepare("SELECT body FROM learning_records INDEXED BY learning_typed_entry WHERE kind='entry' AND json_extract(body,'$.value.data.value.kind')!='character_profile' LIMIT ?1")?;
+    let records = statement.query_map([MAX_ENTRIES as i64], |row| row.get::<_, String>(0))?
+        .map(|row| decode(&row?)).collect::<Result<Vec<_>, Error>>()?;
+    let mut entries = records
         .into_iter()
         .filter_map(|record| match record {
             Record::Entry(entry)
@@ -2174,7 +2225,9 @@ pub(crate) fn context_stamp(store: &Store, audience: &Audience) -> Result<String
             return Err(Error::Revoked);
         }
     }
-    Ok(hash_json(&(audience, head, entries)))
+    let profiles = super::super::characters::profiles::inventory_in(&tx)?;
+    let initialized = lifecycle_state_in(&tx)?.is_some_and(|state| state.characters_initialized);
+    Ok(hash_json(&(audience, head, entries, profiles, initialized)))
 }
 
 pub(crate) fn evidence(store: &Store, id: &str) -> Result<Evidence, Error> {
@@ -2190,6 +2243,17 @@ pub(crate) fn recall(
     query: &str,
     audience: &Audience,
     at: u64,
+    limit: usize,
+) -> Result<Vec<Entry>, Error> {
+    recall_kinds(store, query, audience, at, &[], limit)
+}
+
+pub(crate) fn recall_kinds(
+    store: &Store,
+    query: &str,
+    audience: &Audience,
+    at: u64,
+    kinds: &[Kind],
     limit: usize,
 ) -> Result<Vec<Entry>, Error> {
     let raw_query = query.trim();
@@ -2209,14 +2273,19 @@ pub(crate) fn recall(
     }
     let sql = if query.is_empty() {
         "SELECT body FROM learning_records WHERE kind='entry' AND audience IN (SELECT value FROM json_each(?2))
+         AND json_extract(body,'$.value.data.value.kind')!='character_profile'
          AND (topic=?1 COLLATE NOCASE OR json_extract(body,'$.value.data.value.predicate')=?1 COLLATE NOCASE)
          AND json_extract(body,'$.value.data.value.status') IN ('observed','user_confirmed','public_source')
+         AND (json_array_length(?4)=0 OR json_extract(body,'$.value.data.value.kind') IN (SELECT value FROM json_each(?4)))
          AND (json_extract(body,'$.value.data.value.valid_from') IS NULL OR json_extract(body,'$.value.data.value.valid_from')<=?3)
          AND (json_extract(body,'$.value.data.value.expires_at') IS NULL OR json_extract(body,'$.value.data.value.expires_at')>?3)
          ORDER BY updated_at DESC,id DESC LIMIT 32"
     } else {
         "SELECT record.body FROM learning_fts JOIN learning_records record ON record.id='learning_'||learning_fts.entry_id
          WHERE learning_fts MATCH ?1 AND record.audience IN (SELECT value FROM json_each(?2))
+         AND json_extract(record.body,'$.value.data.value.kind')!='character_profile'
+         AND json_extract(record.body,'$.value.data.value.status') IN ('observed','user_confirmed','public_source')
+         AND (json_array_length(?4)=0 OR json_extract(record.body,'$.value.data.value.kind') IN (SELECT value FROM json_each(?4)))
          AND (json_extract(record.body,'$.value.data.value.valid_from') IS NULL OR json_extract(record.body,'$.value.data.value.valid_from')<=?3)
          AND (json_extract(record.body,'$.value.data.value.expires_at') IS NULL OR json_extract(record.body,'$.value.data.value.expires_at')>?3)
          ORDER BY learning_fts.rank LIMIT 32"
@@ -2226,31 +2295,93 @@ pub(crate) fn recall(
         params![
             if query.is_empty() { raw_query } else { &query },
             json(&allowed)?,
-            at
+            at,
+            json(&kinds)?
         ],
         |row| row.get::<_, String>(0),
     )?;
-    let mut entries = Vec::new();
-    for row in rows {
-        let Record::Entry(entry) = decode(&row?)? else {
-            return Err(Error::Invalid("entry_index"));
-        };
-        if entry.value.status.usable()
-            && entry_sources_current(&conn, &entry, &pending, at, &mut heads)
+    let mut eligible = |entry: &Entry| {
+        entry.value.status.usable()
+            && entry.value.kind != Kind::CharacterProfile
+            && (kinds.is_empty() || kinds.contains(&entry.value.kind))
             && entry.value.audience.permits(audience)
             && entry.value.valid_from.is_none_or(|start| start <= at)
             && entry.value.expires_at.is_none_or(|end| end > at)
-        {
+            && entry_sources_current(&conn, entry, &pending, at, &mut heads)
+    };
+    let mut read = 0;
+    let mut entries = Vec::new();
+    for row in rows {
+        read += 1;
+        let Record::Entry(entry) = decode(&row?)? else {
+            return Err(Error::Invalid("entry_index"));
+        };
+        if eligible(&entry) {
             entries.push(entry);
         }
         if entries.len() >= limit.min(8) {
             break;
         }
     }
+    if entries.is_empty() && read < 32 {
+        let normalized_query = super::super::identities::normalized(raw_query);
+        let matching = topic_anchor_ids(&conn, &normalized_query, &allowed, kinds, at, 32 - read)?;
+        let mut statement = conn.prepare("SELECT body FROM learning_records WHERE id=?1")?;
+        for id in matching {
+            let Some(body) = statement.query_row([id], |row| row.get::<_, String>(0)).optional()? else {
+                continue;
+            };
+            let Record::Entry(entry) = decode(&body)? else {
+                return Err(Error::Invalid("entry_index"));
+            };
+            if matches!(entry.value.kind, Kind::Knowledge | Kind::Glossary)
+                && topic_anchor_matches(&normalized_query, &entry.value.topic)
+                && eligible(&entry)
+            {
+                entries.push(entry);
+            }
+            if entries.len() >= limit.min(8) {
+                break;
+            }
+        }
+    }
     if !heads.unchanged() {
         return Err(Error::Revoked);
     }
     Ok(entries)
+}
+
+fn topic_anchor_matches(normalized_query: &str, topic: &str) -> bool {
+    let topic = super::super::identities::normalized(topic);
+    topic.chars().count() >= 2
+        && super::super::identities::contains_name(normalized_query, &topic)
+}
+
+fn topic_anchor_ids(conn: &Connection, query: &str, allowed: &[String], kinds: &[Kind], at: u64, limit: usize) -> Result<Vec<String>, Error> {
+    let mut statement = conn.prepare(
+        "SELECT id,topic FROM learning_records WHERE kind='entry'
+         AND audience IN (SELECT value FROM json_each(?1))
+         AND json_extract(body,'$.value.data.value.kind') IN ('knowledge','glossary')
+         AND (json_array_length(?2)=0 OR json_extract(body,'$.value.data.value.kind') IN (SELECT value FROM json_each(?2)))
+         AND json_extract(body,'$.value.data.value.status') IN ('observed','user_confirmed','public_source')
+         AND (json_extract(body,'$.value.data.value.valid_from') IS NULL OR json_extract(body,'$.value.data.value.valid_from')<=?3)
+         AND (json_extract(body,'$.value.data.value.expires_at') IS NULL OR json_extract(body,'$.value.data.value.expires_at')>?3)
+         ORDER BY updated_at DESC,id DESC LIMIT ?4"
+    )?;
+    let rows = statement.query_map(params![json(&allowed)?,json(&kinds)?,at,MAX_ENTRIES as i64], |row| {
+        Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?))
+    })?;
+    let mut matching = Vec::new();
+    for row in rows {
+        let (id, topic) = row?;
+        if topic_anchor_matches(query, &topic) {
+            matching.push(id);
+            if matching.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(matching)
 }
 
 pub(crate) fn comparison_candidates(
@@ -2268,21 +2399,45 @@ pub(crate) fn comparison_candidates(
     let mut heads = ReadHeads::new(store, &conn);
     let allowed = audiences.iter().map(json).collect::<Result<Vec<_>, _>>()?;
     let mut statement = conn.prepare(
-        "SELECT body FROM learning_records WHERE kind='entry'
+        "SELECT id,topic FROM learning_records WHERE kind='entry'
          AND audience IN (SELECT value FROM json_each(?1))
          AND json_extract(body,'$.value.data.value.status')='candidate'
          AND (json_extract(body,'$.value.data.value.valid_from') IS NULL OR json_extract(body,'$.value.data.value.valid_from')<=?2)
          AND (json_extract(body,'$.value.data.value.expires_at') IS NULL OR json_extract(body,'$.value.data.value.expires_at')>?2)
-         ORDER BY updated_at DESC,id DESC LIMIT 32",
+         ORDER BY updated_at DESC,id DESC LIMIT ?3",
     )?;
-    let rows = statement.query_map(params![json(&allowed)?, at], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(params![json(&allowed)?, at, MAX_ENTRIES as i64], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     let query = query.to_lowercase();
-    let mut entries = Vec::new();
+    let mut matching = Vec::new();
     for row in rows {
-        let Record::Entry(entry) = decode(&row?)? else {
+        let (id, topic) = row?;
+        if query.contains(&topic.to_lowercase()) {
+            matching.push(id);
+        }
+        if matching.len() == 32 {
+            break;
+        }
+    }
+    drop(statement);
+    let mut statement = conn.prepare("SELECT body FROM learning_records WHERE id=?1")?;
+    let mut entries = Vec::new();
+    for id in matching {
+        let Some(body) = statement
+            .query_row([id], |row| row.get::<_, String>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        let Record::Entry(entry) = decode(&body)? else {
             return Err(Error::Invalid("entry_index"));
         };
-        if query.contains(&entry.value.topic.to_lowercase())
+        if entry.value.status == Status::Candidate
+            && audiences.contains(&entry.value.audience)
+            && entry.value.valid_from.is_none_or(|start| start <= at)
+            && entry.value.expires_at.is_none_or(|end| end > at)
+            && query.contains(&entry.value.topic.to_lowercase())
             && entry_sources_current(&conn, &entry, &pending, at, &mut heads)
         {
             entries.push(entry);
@@ -3074,6 +3229,7 @@ pub(crate) fn restore(
 fn validate_entry(entry: &Entry) -> Result<(), Error> {
     validate_value(&entry.value)?;
     if !valid_id(&entry.id)
+        || entry.value.kind == Kind::CharacterProfile && entry.id != entry.value.identity()
         || !entry.id.starts_with("le_")
         || entry.revision == 0
         || entry.revision > i64::MAX as u64
@@ -3173,6 +3329,7 @@ fn validate_record(record: &Record) -> Result<(), Error> {
 
 pub(crate) fn validate_replica(conn: &Connection) -> Result<(), Error> {
     enforce_caps(conn)?;
+    super::super::characters::profiles::validate_inventory_in(conn)?;
     lifecycle::validate_inventory(conn)?;
     knowledge::lineage::validate_corpus(conn)?;
     let mut statement = conn.prepare("SELECT body FROM learning_records")?;

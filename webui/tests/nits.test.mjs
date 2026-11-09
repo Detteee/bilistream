@@ -64,6 +64,7 @@ test('N3: events-only reloads refresh W15/W16', async () => {
     AbortController, mergeRetention, mounted: true, eventsController: null, view: { range: {} },
     $: id => {
       if (id === 'analytics-event-filter') return { addEventListener: (_event, fn) => { change = fn; } };
+      if (id === 'analytics-event-window') return { addEventListener() {} };
       if (!notices.has(id)) notices.set(id, { textContent: '', hidden: true });
       return notices.get(id);
     },

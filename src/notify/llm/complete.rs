@@ -457,6 +457,16 @@ pub(crate) async fn describe_with(
     image: Image,
     instruction: &str,
 ) -> Result<String, Fail> {
+    describe_with_measured(http, route, image, instruction, Vec::new()).await
+}
+
+pub(crate) async fn describe_with_measured(
+    http: &reqwest::Client,
+    route: &Route,
+    image: Image,
+    instruction: &str,
+    omissions: Vec<crate::ai_usage::Omission>,
+) -> Result<String, Fail> {
     let (url, headers) = route.wire().ok_or(Fail::NoRoute)?;
     let mut route = route.clone();
     route.model.max_tokens = route.model.max_tokens.clamp(256, 1024);
@@ -472,7 +482,7 @@ pub(crate) async fn describe_with(
     match super::usage::stage(
         crate::ai_usage::Purpose::Vision,
         crate::ai_usage::Stage::ImageFacts,
-        send(http, &url, &headers, &route, &round),
+        super::usage::with_omissions(omissions, send(http, &url, &headers, &route, &round)),
     )
     .await?
     {
@@ -507,7 +517,7 @@ async fn talk(
         }
         if !image {
             if let Some(live) = &mut state.live {
-                live.bridge(http, current).await;
+                Box::pin(live.bridge(http, current)).await;
             }
         }
         if !state.is_current(current) {
@@ -818,6 +828,8 @@ async fn send(
         .json(&body)
         .build()
         .map_err(|_| Fail::BadRequest)?;
+    #[cfg(test)]
+    flow_probe::record_request(route.protocol, &body)?;
     let images_removed = if round.image {
         0
     } else {
@@ -891,6 +903,8 @@ async fn send(
         metered.observe_response(&value);
     }
     let result = route.protocol.parse_reply(&bytes);
+    #[cfg(test)]
+    flow_probe::record_reply(&result);
     metered.finish(
         if result.is_ok() {
             crate::ai_usage::Outcome::Success
@@ -1257,14 +1271,13 @@ fn effort_of(model: &LlmModel) -> Option<&Effort> {
 }
 
 fn image_content(message: &Message, image: bool) -> Cow<'_, str> {
-    if !image
-        && message
-            .image
-            .as_ref()
-            .is_some_and(|image| matches!(image.picture, super::Picture::Video(_)))
-    {
+    if let Some(picture) = message.image.as_ref().filter(|_| !image) {
+        let missing = match picture.picture {
+            super::Picture::Video(_) => "本次请求没有视频画面，只能使用实际列出的文字证据或Image View描述。",
+            _ => "本次请求未提供图片像素，只能使用实际列出的文字证据或Image View描述；角色候选和布局说明不能证明当前画面。",
+        };
         return Cow::Owned(format!(
-            "{}\n\n【本次视觉输入】本次请求没有视频画面，只能使用实际列出的文字证据或Image View描述。",
+            "{}\n\n【本次视觉输入】{missing}",
             message.content,
         ));
     }
@@ -1527,6 +1540,8 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod flow_probe;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

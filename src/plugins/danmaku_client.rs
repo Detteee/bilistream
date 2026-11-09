@@ -1876,6 +1876,7 @@ mod tests {
     fn decoded_counts_keep_observation_identity_when_writer_has_already_started_next_session() {
         use crate::history::event::Event;
         use crate::history::{EndReason, EventKind};
+        let started_at = crate::storage::now().saturating_sub(10);
         let client = client_for_messages();
         let frame = packet(
             PROTOCOL_COMMAND,
@@ -1886,10 +1887,10 @@ mod tests {
         let mut rx = bus.register("captured", 8, |_| true);
         bus.seal();
         crate::events::with_sync_test_bus(bus, || {
-            client.record_history_messages(&messages, Some(7), 101, Instant::now(), 5);
+            client.record_history_messages(&messages, Some(7), started_at + 1, Instant::now(), 5);
         });
         let observation = rx.try_recv().unwrap();
-        assert_eq!(observation.at, 101);
+        assert_eq!(observation.at, started_at + 1);
         assert!(matches!(
             observation.kind,
             EventKind::BiliCounts {
@@ -1915,18 +1916,18 @@ mod tests {
         writer
             .commit(&[
                 Event {
-                    at: 100,
+                    at: started_at,
                     kind: start(7),
                 },
                 Event {
-                    at: 105,
+                    at: started_at + 5,
                     kind: EventKind::SessionEnded {
                         seq: 7,
                         reason: EndReason::SourceEnded,
                     },
                 },
                 Event {
-                    at: 105,
+                    at: started_at + 5,
                     kind: start(8),
                 },
             ])
@@ -1938,7 +1939,7 @@ mod tests {
         assert_eq!((seq, room, watched), (7, 1, 77.0));
         writer
             .apply(&Event {
-                at: 106,
+                at: started_at + 6,
                 kind: EventKind::BiliCounts {
                     seq: 8,
                     room: 2,

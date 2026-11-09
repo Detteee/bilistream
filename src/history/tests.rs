@@ -27,6 +27,12 @@ mod performance;
 #[path = "notification_bucket_tests.rs"]
 mod notification_buckets;
 
+#[path = "retention_tier_tests.rs"]
+mod retention_tiers;
+
+#[path = "summary_range_tests.rs"]
+mod summary_ranges;
+
 fn tmp(name: &str) -> std::path::PathBuf {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -269,7 +275,12 @@ fn a_corrupt_file_keeps_its_wal_beside_the_aside() {
     let path = crash_left_wal(
         "corrupt-wal",
         true,
-        "PRAGMA user_version=6;",
+        &format!(
+            "CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at);
+             {} ALTER TABLE events ADD COLUMN payload TEXT;
+             CREATE INDEX events_kind_time ON events(kind,at); PRAGMA user_version=9;",
+            retention_tiers::FLOOR_NINE_USAGE,
+        ),
         "INSERT INTO meta(key,value) VALUES ('synthetic_wal_row','1');",
         false,
     );
@@ -313,14 +324,14 @@ fn read_path_indexes_exist_after_migration() {
 }
 
 #[test]
-fn a_fresh_database_is_v9_without_the_dead_rollup_table() {
-    let dir = tmp("fresh-v9");
+fn a_fresh_database_has_all_four_current_rollup_tables() {
+    let dir = tmp("fresh-tiers");
     let conn = schema::open_rw(&dir.join("history.sqlite")).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 9);
-    for table in ["samples_1h", "bili_lives_v6"] {
+    assert_eq!(version, schema::SCHEMA_VERSION);
+    for table in ["samples_1m", "samples_5m", "samples_15m", "samples_1h"] {
         let count: i64 = conn
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name=?1",
@@ -328,7 +339,7 @@ fn a_fresh_database_is_v9_without_the_dead_rollup_table() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(count, 0, "{table} is not part of the baseline");
+        assert_eq!(count, 1, "{table} is part of the current schema");
     }
     let columns: String = conn
         .query_row(
@@ -364,6 +375,12 @@ const V6_FIXTURE: &[u8] = include_bytes!("fixtures/history-v6-28a20792.sqlite");
 fn v6_fixture(name: &str) -> std::path::PathBuf {
     let path = tmp(name).join("history.sqlite");
     std::fs::write(&path, V6_FIXTURE).unwrap();
+    path
+}
+
+fn v9_fixture(name: &str) -> std::path::PathBuf {
+    let path = tmp(name).join("history.sqlite");
+    retention_tiers::floor_nine(&path);
     path
 }
 
@@ -427,33 +444,19 @@ fn schema_shape(conn: &rusqlite::Connection) -> Vec<String> {
 
 /// Every stored row of every table (views excluded), in a stable order.
 fn contents(conn: &rusqlite::Connection) -> Vec<String> {
-    contents_with_projection(conn, false)
-}
-
-fn legacy_contents(conn: &rusqlite::Connection) -> Vec<String> {
-    contents_with_projection(conn, true)
-}
-
-fn contents_with_projection(conn: &rusqlite::Connection, legacy: bool) -> Vec<String> {
     let mut out = Vec::new();
     for table in rows(
         conn,
         "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
     ) {
         let table = table.trim_start_matches("Text(\"").trim_end_matches("\")");
-        if legacy && matches!(table, "ai_attempts" | "ai_usage_state") {
-            continue;
-        }
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
             .unwrap()
             .query_map([table], |row| row.get::<_, String>(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-            .into_iter()
-            .filter(|name| !(legacy && table == "events" && name == "payload"))
-            .collect();
+            .unwrap();
         let order = (1..=columns.len())
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
@@ -505,28 +508,30 @@ fn the_v6_fixture_is_what_28a20792_wrote() {
 }
 
 #[test]
-fn a_fresh_v9_database_has_exactly_the_schema_of_a_bumped_28a20792_v6() {
+fn a_fresh_database_has_exactly_the_schema_of_a_bumped_floor_nine() {
     let fresh = schema::open_rw(&tmp("fresh-shape").join("history.sqlite")).unwrap();
-    let bumped = schema::open_rw(&v6_fixture("bumped-shape")).unwrap();
+    let bumped = schema::open_rw(&v9_fixture("bumped-shape")).unwrap();
     let (fresh, bumped) = (schema_shape(&fresh), schema_shape(&bumped));
     assert!(fresh.iter().any(|row| row.contains("sample_frames")));
-    assert!(fresh.contains(&"user_version=[\"Integer(9)\"]".to_string()));
+    assert!(fresh.contains(&format!(
+        "user_version=[\"Integer({})\"]",
+        schema::SCHEMA_VERSION
+    )));
     assert!(fresh.contains(&"auto_vacuum=[\"Integer(2)\"]".to_string()));
     assert_eq!(fresh, bumped);
 }
 
 #[test]
-fn the_v6_to_v9_bump_adds_usage_and_keeps_every_legacy_row() {
-    let path = v6_fixture("bump-rows");
+fn the_v9_bump_adds_tiers_and_keeps_every_recorded_row() {
+    let path = v9_fixture("bump-rows");
     let before = contents(&rusqlite::Connection::open(&path).unwrap());
     assert!(before.len() > 30, "{} rows", before.len());
     let conn = schema::open_rw(&path).unwrap();
-    assert_eq!(legacy_contents(&conn), before);
-    assert_usage_migration(&conn);
+    assert_eq!(contents(&conn), before);
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, schema::SCHEMA_VERSION);
     let indexed: i64 = conn
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bili_lives_room_started'",
@@ -540,70 +545,6 @@ fn the_v6_to_v9_bump_adds_usage_and_keeps_every_legacy_row() {
     assert_eq!(contents(&schema::open_rw(&path).unwrap()), upgraded);
 }
 
-/// v0.8.0 shipped v7 files, which are the v6 schema with a different
-/// `user_version`. They take the same in-place path: index added, no row touched.
-#[test]
-fn a_shipped_v7_file_gains_the_prune_index_without_rewriting_rows() {
-    let path = v6_fixture("v7-upgrade");
-    {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", 7).unwrap();
-    }
-    let before = contents(&rusqlite::Connection::open(&path).unwrap());
-    let conn = schema::open_rw(&path).unwrap();
-    assert_eq!(legacy_contents(&conn), before);
-    assert_usage_migration(&conn);
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(version, 9);
-    let indexed: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='bili_lives_room_started'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(indexed, 1);
-}
-
-fn assert_usage_migration(conn: &rusqlite::Connection) {
-    assert_eq!(
-        rows(conn, "SELECT count(*) FROM ai_attempts"),
-        ["Integer(0)"]
-    );
-    assert_eq!(rows(conn, "SELECT count(*) FROM ai_usage_state WHERE id=1 AND recording_since IS NULL AND clear_meter_boot IS NULL AND loss_count=0"), ["Integer(1)"]);
-    assert_eq!(
-        rows(
-            conn,
-            "SELECT count(*) FROM events WHERE payload IS NOT NULL"
-        ),
-        ["Integer(0)"]
-    );
-    assert_eq!(
-        rows(
-            conn,
-            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='events_kind_time'"
-        ),
-        ["Integer(1)"]
-    );
-}
-
-#[test]
-fn a_shipped_v8_file_gains_usage_without_changing_legacy_rows() {
-    let path = v6_fixture("v8-upgrade");
-    let before = {
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at); PRAGMA user_version=8;").unwrap();
-        contents(&conn)
-    };
-    let conn = schema::open_rw(&path).unwrap();
-    assert_eq!(legacy_contents(&conn), before);
-    assert_usage_migration(&conn);
-    let fresh = schema::open_rw(&tmp("fresh-v8-upgrade-shape").join("history.sqlite")).unwrap();
-    assert_eq!(schema_shape(&conn), schema_shape(&fresh));
-}
-
 /// The prune's per-row question is "did a newer live start in this room?".
 /// Without the v8 index SQLite answers it with a full scan of `bili_lives` for
 /// every candidate row: 760 ms at 20k rows on the writer connection, inside the
@@ -611,24 +552,36 @@ fn a_shipped_v8_file_gains_usage_without_changing_legacy_rows() {
 #[test]
 fn the_prune_asks_about_newer_lives_through_an_index() {
     let conn = schema::open_rw(&tmp("prune-plan").join("history.sqlite")).unwrap();
-    let plan = rows(
-        &conn,
+    let mut statement = conn.prepare(
         "EXPLAIN QUERY PLAN SELECT b.live_key,coalesce(b.ended_at,b.started_at) FROM bili_lives b
-         WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.live_key=b.live_key AND s.ended_at IS NULL)
+         WHERE NOT EXISTS(SELECT 1 FROM sessions s WHERE s.live_key=b.live_key)
          AND (b.ended_at IS NOT NULL OR EXISTS(SELECT 1 FROM bili_lives n WHERE n.room=b.room AND n.started_at>b.started_at))
-         ORDER BY coalesce(b.ended_at,b.started_at),b.live_key LIMIT 500",
-    )
-    .join("\n");
+         AND coalesce(b.ended_at,b.started_at)<?1
+         ORDER BY coalesce(b.ended_at,b.started_at),b.live_key LIMIT ?2",
+    ).unwrap();
+    let plan = statement
+        .query_map(rusqlite::params![T0 - 730 * DAY, maintain::BATCH], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("\n");
     assert!(
         plan.contains("SEARCH n USING COVERING INDEX bili_lives_room_started"),
         "{plan}"
     );
     assert!(!plan.contains("SCAN n"), "{plan}");
+    assert!(
+        plan.contains("SEARCH s USING COVERING INDEX sessions_live_key"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN s"), "{plan}");
 }
 
 #[test]
-fn a_bumped_28a20792_database_is_written_and_read_through_the_normal_apis() {
-    let path = v6_fixture("bumped-use");
+fn a_bumped_floor_nine_database_is_written_and_read_through_the_normal_apis() {
+    let path = v9_fixture("bumped-use");
     let conn = schema::open_rw(&path).unwrap();
     let mut w = Writer::new(conn, "fixture-a", 4);
     w.apply(&ev(T0 + 900, EventKind::ProcessStarted { version: "test" }))
@@ -692,8 +645,8 @@ fn assert_refused(path: &std::path::Path, needle: &str) {
 }
 
 #[test]
-fn versions_one_to_five_are_refused_and_left_untouched() {
-    for version in 1..=5 {
+fn versions_one_to_eight_are_refused_and_left_untouched() {
+    for version in 1..=8 {
         let path = v6_fixture(&format!("refuse-v{version}"));
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
@@ -849,12 +802,18 @@ fn a_refused_file_with_a_crash_left_wal_is_left_byte_identical() {
 }
 
 #[test]
-fn a_v6_file_with_a_crash_left_wal_upgrades_with_the_wal_applied() {
+fn a_v9_file_with_a_crash_left_wal_upgrades_with_the_wal_applied() {
     for shm in [false, true] {
         let tail = "INSERT INTO meta(key,value) VALUES ('synthetic_wal_row','1');";
-        let path = crash_left_wal(&format!("upgrade-wal-{shm}"), true, "", tail, shm);
+        let setup = format!(
+            "CREATE INDEX bili_lives_room_started ON bili_lives(room, started_at);
+             {} ALTER TABLE events ADD COLUMN payload TEXT;
+             CREATE INDEX events_kind_time ON events(kind,at); PRAGMA user_version=9;",
+            retention_tiers::FLOOR_NINE_USAGE,
+        );
+        let path = crash_left_wal(&format!("upgrade-wal-{shm}"), true, &setup, tail, shm);
         let expected = {
-            let staging = v6_fixture(&format!("upgrade-wal-{shm}-expected"));
+            let staging = v9_fixture(&format!("upgrade-wal-{shm}-expected"));
             let conn = rusqlite::Connection::open(&staging).unwrap();
             conn.execute_batch(tail).unwrap();
             contents(&conn)
@@ -863,11 +822,10 @@ fn a_v6_file_with_a_crash_left_wal_upgrades_with_the_wal_applied() {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
-        let got = legacy_contents(&conn);
+        assert_eq!(version, schema::SCHEMA_VERSION);
+        let got = contents(&conn);
         assert!(got.iter().any(|row| row.contains("synthetic_wal_row")));
         assert_eq!(got, expected);
-        assert_usage_migration(&conn);
     }
 }
 
@@ -1492,7 +1450,8 @@ fn rollups_and_events_expire_at_their_edges() {
         ..Default::default()
     };
     let now = T0;
-    for (bucket, v) in [(now - 90 * DAY - 60, 1.0), (now - 90 * DAY, 2.0)] {
+    let expiry = (now - 730 * DAY).div_euclid(3600) * 3600;
+    for (bucket, v) in [(expiry - 60, 1.0), (expiry, 2.0)] {
         w.conn
             .execute(
                 "INSERT INTO samples_1m (metric,node,bucket,min,max,sum,count) VALUES (1,'local',?1,?2,?2,?2,1)",
@@ -1511,7 +1470,7 @@ fn rollups_and_events_expire_at_their_edges() {
     w.conn
         .execute(
             "INSERT INTO events (eid,at,node,kind,severity,title,detail) VALUES ('old',?1,'local','x','info','t','')",
-            [now - 181 * DAY],
+            [now - 731 * DAY],
         )
         .unwrap();
     maintain::tick(&w.conn, now, &r).unwrap();
@@ -1519,15 +1478,22 @@ fn rollups_and_events_expire_at_their_edges() {
         .conn
         .query_row("SELECT min(bucket) FROM samples_1m", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(left, now - 90 * DAY, "exactly 90 d kept, older dropped");
-    assert_eq!(count(&w, "events"), 3, "age first, then the row cap");
+    assert_eq!(
+        left, expiry,
+        "the bucket spanning the 730-day edge survives"
+    );
+    assert_eq!(
+        count(&w, "events"),
+        5,
+        "the row cap cannot evict retained facts"
+    );
     let oldest: String = w
         .conn
         .query_row("SELECT eid FROM events ORDER BY id LIMIT 1", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(oldest, "e2");
+    assert_eq!(oldest, "e0");
 }
 
 // ------------------------------------------------------------- queries
@@ -2050,6 +2016,8 @@ async fn cluster_scope_merges_peers_and_reports_missing_nodes() {
             stuck: 0,
             gaps: vec![],
             median_bitrate_kbps: None,
+            median_bitrate_unavailable: None,
+            median_bitrate_basis: None,
             source_id: None,
             end_warning_stop: false,
             broadcast_id: String::new(),
@@ -2477,12 +2445,12 @@ fn peer_body_must_be_a_valid_history_query() {
         r.name = name.into();
         assert!(api::check_peer_request(&mut r, &cfg, now).is_ok(), "{name}");
     }
-    // Revision 2: a range longer than this node's rollup_days is clamped,
-    // not refused.
     let mut long = good();
     long.query.from = long.query.to - 400 * DAY;
-    assert_eq!(api::check_peer_request(&mut long, &cfg, now), Ok(Some(90)));
-    assert_eq!(long.query.to - long.query.from, 90 * DAY);
+    assert_eq!(api::check_peer_request(&mut long, &cfg, now), Ok(None));
+    assert_eq!(long.query.to - long.query.from, 400 * DAY);
+    long.query.from = long.query.to - 731 * DAY;
+    assert!(api::check_peer_request(&mut long, &cfg, now).is_err());
     let mut cases: Vec<PeerRequest> = Vec::new();
     for name in ["status", "delete", "rollup", "", "sessions;DROP"] {
         let mut r = good();
@@ -2625,7 +2593,7 @@ fn peer_parts_are_read_only_and_expose_nothing_beyond_the_admin_view() {
 }
 
 #[test]
-fn retention_deletes_old_rows_and_repeated_ticks_keep_the_db_bounded() {
+fn legacy_short_retention_keeps_protected_history_while_raw_stabilizes() {
     let (w, path) = writer("bounded");
     let r = HistoryRetention {
         raw_days: 1,
@@ -2634,7 +2602,8 @@ fn retention_deletes_old_rows_and_repeated_ticks_keep_the_db_bounded() {
         event_rows: 500,
         ..Default::default()
     };
-    let mut peaks: Vec<(i64, i64, i64)> = Vec::new();
+    let effective = r.effective();
+    let mut raw_counts = Vec::new();
     for day in 0..12i64 {
         let base = T0 + day * DAY;
         for i in 0..288 {
@@ -2666,43 +2635,23 @@ fn retention_deletes_old_rows_and_repeated_ticks_keep_the_db_bounded() {
             .query_row("SELECT min(at) FROM events", [], |r| r.get(0))
             .unwrap();
         assert!(
-            min_raw.unwrap() >= now - r.raw_days as i64 * DAY,
+            min_raw.unwrap() >= now - effective.raw_days as i64 * DAY,
             "day {day}: raw past raw_days"
         );
         assert!(
-            min_1m.unwrap() >= now - r.rollup_days as i64 * DAY,
+            min_1m.unwrap() >= now - effective.rollup_days as i64 * DAY,
             "day {day}: 1m past rollup_days"
         );
         assert!(
-            min_ev.unwrap() >= now - r.event_days as i64 * DAY,
+            min_ev.unwrap() >= now - effective.event_days as i64 * DAY,
             "day {day}: events past event_days"
         );
-        let pages: i64 = w
-            .conn
-            .query_row("PRAGMA page_count", [], |r| r.get(0))
-            .unwrap();
-        peaks.push((
-            count(&w, "samples_raw") + count(&w, "samples_1m"),
-            count(&w, "events"),
-            pages,
-        ));
+        raw_counts.push(count(&w, "samples_raw"));
+        assert_eq!(count(&w, "events"), (day + 1) * 40);
+        assert_eq!(count(&w, "samples_1m"), (day + 1) * 288);
     }
-    // After the longest horizon (event_days) the counts and file stop growing.
-    let steady = &peaks[6..];
-    let (rows0, ev0, pages0) = steady[0];
-    for (i, (rows, ev, pages)) in steady.iter().enumerate() {
-        assert!(
-            *rows <= rows0 + 288,
-            "step {i}: sample rows keep growing {peaks:?}"
-        );
-        assert!(
-            *ev <= ev0.max(r.event_rows as i64),
-            "step {i}: events keep growing"
-        );
-        assert!(
-            *pages <= pages0 + pages0 / 10 + 8,
-            "step {i}: file keeps growing {peaks:?}"
-        );
+    for count in &raw_counts[6..] {
+        assert_eq!(*count, 7 * 288, "raw coverage stabilizes after seven days");
     }
     drop(w);
     assert!(std::fs::metadata(&path).unwrap().len() > 0);
@@ -2745,7 +2694,7 @@ fn mixed(offline: Vec<&'static str>, now: i64) -> (MixedPeers, LocalConn) {
     session(&mut w, 1, T0, None);
     end(&mut w, 1, T0 + 600, EndReason::SourceEnded);
     drop(w);
-    let (mut p, ppath) = writer("mixed-peer");
+    let (mut p, ppath) = writer_node("mixed-peer", "tokyo-1");
     session(&mut p, 1, T0 + 700, None);
     drop(p);
     let mut small_cfg = cluster_cfg();
@@ -2772,46 +2721,36 @@ fn missing_ids(data: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn smaller_retention_peer_is_partial_not_missing_on_every_route() {
+async fn legacy_short_retention_settings_keep_accessible_peer_history_on_every_route() {
     let now = T0 + 1000;
     let (peers, local) = mixed(vec!["sg-3"], now);
     let cfg = cluster_cfg();
-    assert_eq!(cfg.history.retention.rollup_days, 90);
+    assert_eq!(cfg.history.retention.effective().rollup_days, 730);
     let to = now.to_string();
-    // 400 d: both clamp. 60 d: only the peer clamps. 10 d: nobody does.
-    let cases = [
-        ((now - 400 * DAY).to_string(), Some(90), true),
-        ((now - 60 * DAY).to_string(), None, true),
-        ((now - 10 * DAY).to_string(), None, false),
-    ];
-    for (from, local_clamp, peer_clamps) in &cases {
-        let window = params(&[("from", from), ("to", &to)]);
+    for days in [730, 400, 60, 10] {
+        let from = (now - days * DAY).to_string();
+        let window = params(&[("from", &from), ("to", &to)]);
         for name in ["summary", "sessions", "events", "stats"] {
             let data = api::answer(&cfg, name, &window, &peers, &local, now)
                 .await
                 .unwrap();
-            assert_eq!(
-                data["clamped_to_days"],
-                json!(local_clamp),
-                "{name} {from}: local only"
-            );
-            if *peer_clamps {
-                assert_eq!(
-                    data["partial_nodes"],
-                    json!([{"node": "tokyo-1", "clamped_to_days": 30}]),
-                    "{name} {from}"
-                );
-            } else {
-                assert!(
-                    data.get("partial_nodes").is_none(),
-                    "{name} {from}: no clamp, no key"
-                );
-            }
+            assert!(data.get("clamped_to_days").is_none(), "{name} {from}");
+            assert!(data.get("partial_nodes").is_none(), "{name} {from}");
             assert_eq!(
                 missing_ids(&data),
                 vec!["sg-3"],
-                "{name} {from}: partial peer not missing"
+                "{name} {from}: available peer is included"
             );
+            match name {
+                "summary" => {
+                    assert_eq!(data["kpis"]["live_secs"], 900);
+                    assert!(data["coverage"]["from"].as_i64().unwrap() > now - days * DAY);
+                }
+                "sessions" => assert_eq!(data["items"].as_array().unwrap().len(), 2),
+                "events" => assert!(!data["items"].as_array().unwrap().is_empty()),
+                "stats" => assert_eq!(data["requested_range"]["from"], now - days * DAY),
+                _ => unreachable!(),
+            }
         }
     }
 }
@@ -2828,7 +2767,7 @@ async fn offline_smaller_peer_is_only_in_missing_nodes() {
             .await
             .unwrap();
         assert!(data.get("partial_nodes").is_none(), "{name}");
-        assert_eq!(data["clamped_to_days"], json!(90), "{name}");
+        assert_eq!(data["clamped_to_days"], json!(730), "{name}");
         assert_eq!(missing_ids(&data), vec!["tokyo-1", "sg-3"], "{name}");
     }
 }
@@ -3177,6 +3116,15 @@ async fn mixed_retention_keeps_peer_samples_on_the_coordinator_grid() {
     for (at, value) in [(recent, 987.0), (expired, 123.0)] {
         w.conn.execute("INSERT INTO samples_1m (metric,node,bucket,min,max,sum,count) VALUES (1,'tokyo-1',?1,?2,?2,?2,1)", rusqlite::params![at, value]).unwrap();
     }
+    w.conn
+        .execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)",
+            rusqlite::params![
+                super::tiers::RAW_WATERMARK,
+                (now.div_euclid(60) * 60).to_string()
+            ],
+        )
+        .unwrap();
     drop(w);
     let mut cfg = cluster_cfg();
     cfg.cluster.peers.truncate(1);
@@ -3197,21 +3145,21 @@ async fn mixed_retention_keeps_peer_samples_on_the_coordinator_grid() {
     let stats = api::answer(&cfg, "stats", &window, &peer, &NoLocalHistory, now)
         .await
         .unwrap();
-    let (step, _) = query::stats_layout(from, now, "1m", 1000);
-    let i = ((recent - from) / step) as usize;
-    assert_eq!(stats["ts"][i], from + i as i64 * step);
-    assert_eq!(stats["series"]["bitrate"]["mean"][i], 987.0);
+    let step = stats["step"].as_i64().unwrap();
+    let start = stats["ts"][0].as_i64().unwrap();
+    let index = ((recent - start) / step) as usize;
+    assert_eq!(start.rem_euclid(step), 0);
+    assert_eq!(stats["ts"][index], start + index as i64 * step);
+    assert_eq!(stats["series"]["bitrate"]["mean"][index], 987.0);
     assert!(
-        !stats["series"]["bitrate"]["mean"]
+        stats["series"]["bitrate"]["mean"]
             .as_array()
             .unwrap()
             .contains(&json!(123.0)),
-        "policy still clamps SQL reads"
+        "legacy settings cannot hide retained history"
     );
-    assert_eq!(
-        stats["partial_nodes"],
-        json!([{"node":"tokyo-1","clamped_to_days":30}])
-    );
+    assert!(stats.get("partial_nodes").is_none());
+    assert_eq!(stats["resolution"], "1m");
     assert_eq!(stats["missing_nodes"], json!([]));
 }
 
@@ -3237,18 +3185,24 @@ async fn shorter_raw_retention_uses_rollups_and_a_nonduplicated_raw_tail() {
         offline: vec![],
     };
     let from = now - 2 * DAY;
-    let window = params(&[("from", &from.to_string()), ("to", &now.to_string())]);
+    let window = params(&[
+        ("from", &from.to_string()),
+        ("to", &now.to_string()),
+        ("max_points", "961"),
+    ]);
     let data = api::answer(&cfg, "stats", &window, &peer, &NoLocalHistory, now)
         .await
         .unwrap();
-    let (step, _) = query::stats_layout(from, now, "raw", 1000);
+    let step = data["step"].as_i64().unwrap();
+    let start = data["ts"][0].as_i64().unwrap();
+    assert_eq!(step % 60, 0);
     assert_eq!(data["resolution"], "1m");
     assert_eq!(
-        data["series"]["bitrate"]["mean"][((old - from) / step) as usize],
+        data["series"]["bitrate"]["mean"][((old - start) / step) as usize],
         17.0
     );
     assert_eq!(
-        data["series"]["bitrate"]["mean"][((recent - from) / step) as usize],
+        data["series"]["bitrate"]["mean"][((recent - start) / step) as usize],
         29.0
     );
     assert_eq!(data["missing_nodes"], json!([]));
@@ -3261,6 +3215,7 @@ async fn shorter_raw_retention_uses_rollups_and_a_nonduplicated_raw_tail() {
         query: q(from, now),
     };
     req.query.tier = Some("raw".into());
+    req.query.max_points = 961;
     api::check_peer_request(&mut req, &peer.small_cfg, now).unwrap();
     let parts = query::stats(&peer.small.lock().unwrap(), &req.query, "raw", None).unwrap();
     assert_eq!(
@@ -3275,16 +3230,20 @@ async fn shorter_raw_retention_uses_rollups_and_a_nonduplicated_raw_tail() {
 }
 
 #[test]
-fn empty_stats_parts_never_define_the_merge_grid() {
+fn empty_stats_parts_keep_a_versioned_grid_and_reject_unversioned_sources() {
     let (w, _) = writer("empty-stats-order");
     raw(&w, T0, 123.0);
-    let part = query::stats(&w.conn, &q(T0, T0 + 60), "raw", None).unwrap();
-    for parts in [
-        vec![query::StatsParts::default(), part.clone()],
-        vec![part.clone(), query::StatsParts::default()],
-    ] {
+    let query = q(T0, T0 + 60);
+    let part = query::stats(&w.conn, &query, "raw", None).unwrap();
+    let empty = query::empty_stats(&query, "raw");
+    for parts in [vec![empty.clone(), part.clone()], vec![part.clone(), empty]] {
         assert_eq!(query::merge_stats(parts), Some(part.clone()));
     }
+    assert!(!query::stats_matches_query(
+        &query::StatsParts::default(),
+        &query
+    ));
+    assert!(query::merge_stats(vec![query::StatsParts::default(), part]).is_none());
 }
 
 #[tokio::test]
@@ -3435,7 +3394,7 @@ async fn short_coordinator_retention_does_not_truncate_a_longer_peer() {
             .unwrap();
         assert_eq!(
             summary["kpis"]["live_secs"],
-            if scope == "cluster" { 900 } else { 600 }
+            if scope == "cluster" { 1800 } else { 600 }
         );
         assert!(
             summary["buckets"]
@@ -3450,7 +3409,7 @@ async fn short_coordinator_retention_does_not_truncate_a_longer_peer() {
             .unwrap();
         assert_eq!(
             sessions["items"].as_array().unwrap().len(),
-            if scope == "cluster" { 2 } else { 1 }
+            if scope == "cluster" { 3 } else { 1 }
         );
         assert!(sessions["items"]
             .as_array()
@@ -3464,20 +3423,14 @@ async fn short_coordinator_retention_does_not_truncate_a_longer_peer() {
             .as_array()
             .unwrap()
             .contains(&json!(987.0)));
-        assert_eq!(stats["ts"][0], now - 7 * DAY);
+        let step = stats["step"].as_i64().unwrap();
+        assert_eq!(stats["ts"][0], (now - 7 * DAY).div_euclid(step) * step);
+        assert_eq!(stats["requested_range"]["from"], now - 7 * DAY);
         for data in [summary, sessions, stats] {
             assert_eq!(data["missing_nodes"], json!([]));
             assert!(data.get("partial_nodes").is_none());
-            if scope == "cluster" {
-                assert_eq!(data["clamped_to_days"], 1);
-                assert_eq!(data["clamp_scope"], "local");
-            } else {
-                assert!(
-                    data.get("clamped_to_days").is_none(),
-                    "remote scope never inherits local retention metadata"
-                );
-                assert!(data.get("clamp_scope").is_none());
-            }
+            assert!(data.get("clamped_to_days").is_none());
+            assert!(data.get("clamp_scope").is_none());
         }
     }
 }
@@ -3485,12 +3438,15 @@ async fn short_coordinator_retention_does_not_truncate_a_longer_peer() {
 // --------------------------------------------------------- clear history
 
 /// Every table the operator can see through the 统计 view, children first.
-const CLEARED: [&str; 9] = [
+const CLEARED: [&str; 12] = [
     "runs",
     "events",
     "notify_sends",
     "node_segments",
     "samples_1m",
+    "samples_5m",
+    "samples_15m",
+    "samples_1h",
     "sample_frames",
     "bili_lives",
     "sessions",
@@ -3545,8 +3501,15 @@ fn clear_empties_every_recorded_table_but_keeps_the_process_book() {
     let rows = maintain::clear(&w.conn).unwrap();
     assert_eq!(rows, before as u64, "the count covers every deleted row");
     for table in CLEARED {
-        assert_eq!(count(&w, table), 0, "{table} still has rows");
+        assert_eq!(
+            count(&w, table),
+            i64::from(table == "meta"),
+            "{table} retains only the sample clear fence"
+        );
     }
+    assert!(maintain::watermark(&w.conn, super::tiers::CLEAR_FLOOR)
+        .unwrap()
+        .is_some());
     assert_eq!(count(&w, "boots"), 1, "boots is process bookkeeping");
 
     // The writer's in-memory maps must forget the deleted ids, and session ids

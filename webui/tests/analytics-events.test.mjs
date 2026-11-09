@@ -76,6 +76,14 @@ test('eventParams asks for a buffer first, then five rows per cursor page', () =
   assert.equal(eventParams(range, 'all', null).limit, EVENT_FIRST_LIMIT);
 });
 
+test('whole-range events keep the original selected interval and bounded cursor pages', () => {
+  const range = { from: TO - 730 * DAY + 17, to: TO - 4 };
+  assert.deepEqual(eventWindow(range, 'range'), range);
+  assert.deepEqual(eventParams(range, 'anomaly', null, 'range'), { ...range, limit: EVENT_FIRST_LIMIT, group: 'anomaly' });
+  assert.deepEqual(eventParams(range, 'anomaly', 'older-page', 'range'), { ...range, limit: EVENT_FIRST_LIMIT, group: 'anomaly', cursor: 'older-page' });
+  assert.equal(eventWindow(range).from, range.to - DAY);
+});
+
 test('each filter produces exactly the documented request parameters', () => {
   const range = { from: TO - DAY, to: TO };
   const expected = {
@@ -212,7 +220,7 @@ test('renderEvents paints five rows of the last 24 h and resets on a new key', (
   assert.match(render, /paintEvents\(\)/);
   assert.match(render, /eventFooter\(\)/);
   const paint = js.slice(js.indexOf('function paintEvents('), js.indexOf('function renderEvents('));
-  assert.match(paint, /if \(!feed\.items\.length\) return setEmpty\('events', EVENTS_WINDOW_EMPTY\)/);
+  assert.match(paint, /EVENTS_WINDOW_EMPTY/, 'recent mode retains the 24-hour empty label');
   assert.match(paint, /feed\.items\.slice\(0, feed\.shown\)/);
   assert.match(paint, /ol\.append\(\.\.\.feed\.items/);
 });

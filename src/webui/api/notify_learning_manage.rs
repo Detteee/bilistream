@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::notify::reply;
+use super::notify_learning::view;
 use super::notify_resources::{ResourcePermit, ResourceReadPermit};
 use super::notify_shared::Mutation;
 use crate::notify::llm::{
@@ -12,7 +13,7 @@ use crate::notify::llm::{
     memory, memory_binding,
 };
 
-fn error(problem: Error) -> Response {
+pub(super) fn error(problem: Error) -> Response {
     if let Error::Knowledge(problem) = problem {
         return super::notify_knowledge::error_reply(problem);
     }
@@ -208,47 +209,106 @@ fn entry_view(store: &crate::storage::Store, detail: learning::EntryDetail) -> s
     let binding = management_binding(store, &detail.entry.value.audience);
     let identities =
         crate::notify::llm::identities::configured_for_topic(store, &detail.entry.value.topic);
-    let mut data = json!(detail);
+    let mut data = json!(&detail);
+    data["member_display"] = json!(view::Presentation::new(store).member(&detail.entry.value.audience));
     data["configured_identities"] = identities.unwrap_or(serde_json::Value::Null);
     data["management_binding"] = json!(binding);
     if binding.is_none() {
         data["management_unavailable"] = json!("scope_authority_unavailable");
     }
-    if let Some(sources) = data["evidence"].as_array_mut() {
-        for source in sources {
-            let raw = source["source"].clone();
-            if raw["kind"] == "message" {
-                source["source_scope"] = match raw["origin"]["kind"].as_str() {
-                    Some("qq_group") => {
-                        json!({"kind":"qq_group","local_id":raw["origin"]["local_id"]})
-                    }
-                    Some("bili_room") => {
-                        json!({"kind":"bili_room","room_id":raw["origin"]["room_id"]})
-                    }
-                    Some("direct") => json!({"kind":"direct"}),
-                    _ => serde_json::Value::Null,
-                };
-            }
-            source["label"] = json!(match raw["kind"].as_str() {
-                Some("message") => "收到的消息",
-                Some("runtime") => "运行事实",
-                Some("stream") => "直播资料",
-                Some("web") => "公开检索",
-                Some("administrator") => "管理员纠正",
-                Some("projection") => "公开内容整理",
-                _ => "已有知识",
-            });
-            if raw["kind"] == "web" {
-                for field in ["url", "query", "provider", "page"] {
-                    source[field] = raw[field].clone();
-                }
-            }
-            if let Some(source) = source.as_object_mut() {
-                source.remove("source");
-            }
+    data["evidence"] = json!(detail.evidence.iter().map(view::evidence).collect::<Vec<_>>());
+    data
+}
+
+fn catalogue_view(store: &crate::storage::Store, page: &learning::CataloguePage) -> serde_json::Value {
+    let mut presentation = view::Presentation::new(store);
+    let mut data = json!(page);
+    if let Some(items) = data["items"].as_array_mut() {
+        for (item, source) in items.iter_mut().zip(&page.items) {
+            item["member_display"] = json!(presentation.member(&source.entry.value.audience));
         }
     }
     data
+}
+
+fn history_view(store: &crate::storage::Store, page: &learning::HistoryPage) -> Result<serde_json::Value, Error> {
+    let changes = page.items.iter().map(|item| item.change.clone()).collect::<Vec<_>>();
+    let contexts = learning::change_contexts(store, &changes)?;
+    let mut presentation = view::Presentation::new(store);
+    let mut data = json!(page);
+    if let Some(items) = data["items"].as_array_mut() {
+        for ((item, change), context) in items.iter_mut().zip(&changes).zip(&contexts) {
+            view::extend(item, presentation.change(change, context));
+        }
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    use crate::notify::llm::learning::{Author, Evidence, Kind, Source, Status};
+
+    #[test]
+    fn current_history_and_detail_use_saved_bili_name_without_rewriting_claims() {
+        let fixture = crate::notify::test_support::TestStore::new("learning-member-presentation");
+        let store = &fixture.1;
+        memory::bilibili::observe_member(
+            store, 42, "synthetic-private-uid",
+            memory::ObservedName::new("合成观众名", memory::names::NameSource::Bilibili, 10).unwrap(),
+            "holder", Arc::new(|| true),
+        ).unwrap();
+        let members = memory::bilibili::view(store, 42).unwrap();
+        let origin = memory_binding::origin_for_scope(store, memory::Scope::Bilibili(42)).unwrap();
+        let audience = Audience::Member {
+            domain:Domain::BiliRoom { room_id:42 }, origin:origin.clone(), key:members["members"][0]["key"].as_str().unwrap().into(),
+        };
+        let value = learning::Value {
+            kind:Kind::MemberNote, topic:"成员#1".into(), predicate:"interaction_preference".into(),
+            text:"希望回复先给结论".into(), context:"本人明确提出".into(), audience:audience.clone(), status:Status::Observed,
+            evidence_ids:vec!["member_source".into()], valid_from:None, expires_at:None,
+        };
+        let source = Evidence {
+            id:"member_source".into(), source:Source::Message { origin, generation:1, message_id:"synthetic-private-message".into(), speaker_key:Some("synthetic-private-speaker".into()) },
+            audience, public_topic:false, observed_at:crate::storage::now(), occurred_at:None, excerpt:"请先给结论".into(),
+        };
+        let saved = learning::update(store, &value.identity(), 0, value, vec![source.clone()], Author::Operator, "member_seed").unwrap();
+        crate::notify::llm::knowledge::replication::edit_with(store, learning::activate_in).unwrap();
+        let detail = entry_view(store, learning::entry_detail(store, &saved.id).unwrap());
+        assert_eq!(detail["member_display"], "合成观众名");
+        assert_eq!(detail["entry"]["value"]["topic"], "成员#1");
+        assert_eq!(detail["evidence"][0]["label"], "B站弹幕");
+        assert!(!detail["evidence"].to_string().contains("synthetic-private"));
+        let page = learning::catalogue(store, "test-namespace", &learning::CatalogueQuery::default()).unwrap();
+        assert_eq!(catalogue_view(store, &page)["items"][0]["member_display"], "合成观众名");
+        let before = learning::history_page(store, &learning::HistoryQuery::default()).unwrap();
+        let digest = before.items[0].digest.clone();
+        let history = history_view(store, &before).unwrap();
+        assert_eq!(history["items"][0]["member_display"], "合成观众名");
+        assert_eq!(history["items"][0]["digest"], digest);
+        assert_eq!(history["items"][0]["current_target"]["status"], "observed");
+        let preview = learning::delete_preview(store, &[learning::Target {
+            id:saved.id.clone(), expected_revision:saved.revision,
+        }]).unwrap();
+        learning::delete_entries(store, &learning::DeleteRequest {
+            operation:learning::OperationKey { epoch:preview.operation_epoch, id:"member_retract".into() },
+            targets:preview.targets, impact_digest:preview.impact_digest,
+        }, &|| true).unwrap();
+        let page = learning::history_page(store, &learning::HistoryQuery::default()).unwrap();
+        let history = history_view(store, &page).unwrap();
+        let items = history["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["group_key"], items[1]["group_key"]);
+        for item in items {
+            assert_eq!(item["current_target"]["status"], "retracted");
+            assert_eq!(item["current_target"]["usable"], false);
+            assert_eq!(item["member_display"], "合成观众名");
+        }
+        let original = items.iter().find(|item| item["change"]["id"] == saved.change_id).unwrap();
+        assert_eq!(original["digest"], digest);
+        assert_eq!(original["change"]["after"]["value"]["topic"], "成员#1");
+        assert_eq!(original["change"]["after"]["value"]["status"], "observed");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,7 +518,10 @@ pub(crate) async fn catalogue(
             let result = namespace(&auth)
                 .and_then(|namespace| learning::catalogue(&auth.store(), &namespace, &query));
             match result {
-                Ok(data) if auth.current() => reply(StatusCode::OK, Some(json!(data)), ""),
+                Ok(data) if auth.current() => {
+                    let store = auth.store();
+                    reply(StatusCode::OK, Some(catalogue_view(&store, &data)), "")
+                },
                 Ok(_) => error(Error::Revoked),
                 Err(problem) => error(problem),
             }
@@ -494,7 +557,13 @@ pub(crate) async fn history(
                 return error(Error::Revoked);
             }
             match learning::history_page(&auth.store(), &query) {
-                Ok(data) if auth.current() => reply(StatusCode::OK, Some(json!(data)), ""),
+                Ok(data) if auth.current() => {
+                    let store = auth.store();
+                    match history_view(&store, &data) {
+                        Ok(projected) => reply(StatusCode::OK, Some(projected), ""),
+                        Err(problem) => error(problem),
+                    }
+                },
                 Ok(_) => error(Error::Revoked),
                 Err(problem) => error(problem),
             }

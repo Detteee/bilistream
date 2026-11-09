@@ -367,6 +367,7 @@ pub(crate) fn local_parts(
     let value = match req.name.as_str() {
         "summary" => serde_json::to_value(query::summary(&snapshot, q, node, now)?),
         "sessions" => serde_json::to_value(query::sessions(&snapshot, q, now)?),
+        "session_bounds" => serde_json::to_value(query::session_bounds(&snapshot, q)?),
         "events" => serde_json::to_value(query::events(&snapshot, q)?),
         "stats" => {
             let tier = q.tier.clone().unwrap_or_else(|| "raw".into());
@@ -381,6 +382,7 @@ pub(crate) fn local_parts(
 pub(crate) fn empty_parts(req: &PeerRequest, node: &str) -> Value {
     match req.name.as_str() {
         "summary" => serde_json::to_value(SummaryParts {
+            version: 2,
             per_node: vec![query::NodeParts {
                 node_id: node.into(),
                 ..Default::default()
@@ -388,6 +390,7 @@ pub(crate) fn empty_parts(req: &PeerRequest, node: &str) -> Value {
             ..Default::default()
         }),
         "sessions" => serde_json::to_value(SessionsPage::default()),
+        "session_bounds" => serde_json::to_value(Vec::<query::SessionBounds>::new()),
         "events" => serde_json::to_value(EventsPage::default()),
         _ => serde_json::to_value(query::empty_stats(
             &req.query,
@@ -468,6 +471,39 @@ pub(crate) async fn gather(
     for (node, result) in targets.iter().zip(remote) {
         match result {
             Ok(mut v) => {
+                if req.name == "summary" && v.get("version").and_then(Value::as_u64) != Some(2) {
+                    missing_nodes.push(missing(
+                        node,
+                        "version",
+                        "unsupported history summary version",
+                    ));
+                    continue;
+                }
+                if req.name == "session_bounds" {
+                    let expected: std::collections::BTreeSet<_> = req
+                        .query
+                        .id
+                        .as_deref()
+                        .unwrap_or_default()
+                        .split(',')
+                        .collect();
+                    let valid = serde_json::from_value::<Vec<query::SessionBounds>>(v.clone())
+                        .is_ok_and(|rows| {
+                            let unique: std::collections::BTreeSet<_> =
+                                rows.iter().map(|row| row.id.as_str()).collect();
+                            rows.len() <= 32
+                                && unique.len() == rows.len()
+                                && rows.iter().all(|row| {
+                                    row.node == *node
+                                        && expected.contains(row.id.as_str())
+                                        && row.ended_at.is_none_or(|end| end >= row.started_at)
+                                })
+                        });
+                    if !valid {
+                        missing_nodes.push(missing(node, "error", "invalid session bounds"));
+                        continue;
+                    }
+                }
                 if req.name == "stats"
                     && !serde_json::from_value::<StatsParts>(v.clone())
                         .is_ok_and(|p| query::stats_matches_query(&p, &req.query))
@@ -520,7 +556,7 @@ pub(crate) async fn answer(
     now: i64,
 ) -> Result<Value, (StatusCode, String)> {
     let bad = |e: BadRequest| (StatusCode::BAD_REQUEST, e.0);
-    let retention = cfg.history.retention.clone();
+    let retention = cfg.history.retention.effective();
     let default_limit = if name == "sessions" { 50 } else { 20 };
     // Validate one caller range before choosing sources. A coordinator's
     // shorter retention can limit its own SQL window, never its peers'.
@@ -580,7 +616,7 @@ async fn answer_inner(
         partial,
     } = *sources;
     let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
-    let retention = cfg.history.retention.clone();
+    let retention = cfg.history.retention.effective();
     let node = local_node(cfg);
     let run = |req: PeerRequest, scope: Scope| async move {
         gather(cfg, &scope, peers, &req, local, partial, now).await
@@ -631,12 +667,12 @@ async fn answer_inner(
                 lookup.session = None;
                 lookup.limit = 500;
                 let req = PeerRequest {
-                    name: "sessions".into(),
+                    name: "session_bounds".into(),
                     query: lookup,
                 };
                 let (parts, mut m) = run(req, scope.clone()).await.map_err(internal)?;
-                let pages: Vec<SessionsPage> = decode(parts, &mut m);
-                let members: Vec<_> = pages.into_iter().flat_map(|p| p.items).collect();
+                let pages: Vec<Vec<query::SessionBounds>> = decode(parts, &mut m);
+                let members: Vec<_> = pages.into_iter().flatten().collect();
                 if members.is_empty() {
                     return Ok(
                         json!({ "resolution": "raw", "ts": [], "series": {}, "missing_nodes": m }),
@@ -875,11 +911,18 @@ pub(crate) fn status_value(cfg: &Config) -> Value {
         cluster_nodes.sort();
         cluster_nodes.dedup();
     }
-    let retention = &cfg.history.retention;
+    let retention_upgrade_pending = cfg.history.retention.upgrade_pending();
+    let retention = cfg.history.retention.effective();
     let retention = json!({
         "raw_days": retention.raw_days, "rollup_days": retention.rollup_days,
         "event_days": retention.event_days, "event_rows": retention.event_rows,
         "max_mb":retention.max_mb,
+        "tiers": [
+            {"from_days":0,"to_days":30,"step_seconds":60},
+            {"from_days":30,"to_days":90,"step_seconds":300},
+            {"from_days":90,"to_days":365,"step_seconds":900},
+            {"from_days":365,"to_days":730,"step_seconds":3600}
+        ],
     });
     let recorder = crate::notify::recorder_status();
     let mut dropped: std::collections::BTreeMap<&str, u64> =
@@ -887,32 +930,38 @@ pub(crate) fn status_value(cfg: &Config) -> Value {
     *dropped.entry("notify").or_default() +=
         crate::notify::dropped()["commands"].as_u64().unwrap_or(0);
     dropped.entry("history").or_default();
+    dropped.insert("expired_samples", crate::history::writer::expired_samples());
     let Some(shared) = crate::history::shared() else {
         return json!({
             "node_id": node, "cluster_nodes": cluster_nodes,
             "enabled": cfg.history.enabled, "schema_version": crate::history::schema::SCHEMA_VERSION, "oldest_at": null,
             "configured_enabled":cfg.history.enabled,"restart_required":false,
             "recording_since": null, "db_bytes": 0,
-            "rows": {"sessions": 0, "runs": 0, "events": 0, "samples_raw": 0, "samples_1m": 0, "notify_sends": 0},
+            "rows": {"sessions": 0, "runs": 0, "events": 0, "samples_raw": 0, "samples_1m": 0, "samples_5m":0, "samples_15m":0, "samples_1h":0, "notify_sends": 0},
             "dropped": dropped,
             "writer": {"state": "stopped", "last_batch_at": null, "last_error": null},
-            "retention": retention, "recorder": recorder, "missing_nodes": [],
+            "retention": retention, "retention_upgrade_pending":retention_upgrade_pending,
+            "recorder": recorder, "missing_nodes": [],
         });
     };
     let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
     let wal = shared.path.with_extension("sqlite-wal");
-    let (rows, oldest, partial_before) = match crate::history::schema::open_ro(&shared.path)
-        .and_then(|conn| {
+    let (rows, oldest, partial_before, compaction_deferred) =
+        match crate::history::schema::open_ro(&shared.path).and_then(|conn| {
             install_query_deadline(&conn, std::time::Instant::now() + QUERY_TIMEOUT)?;
             Ok(conn)
         }) {
-        Ok(conn) => (
-            query::status_rows(&conn).unwrap_or(Value::Null),
-            query::oldest_at(&conn).ok().and_then(|o| o.0),
-            query::retention_floor(&conn).ok().flatten(),
-        ),
-        Err(_) => (Value::Null, None, None),
-    };
+            Ok(conn) => (
+                query::status_rows(&conn).unwrap_or(Value::Null),
+                query::oldest_at(&conn).ok().and_then(|o| o.0),
+                query::retention_floor(&conn).ok().flatten(),
+                crate::history::maintain::watermark(&conn, "compaction_deferred")
+                    .ok()
+                    .flatten()
+                    == Some(1),
+            ),
+            Err(_) => (Value::Null, None, None, false),
+        };
     let writer = shared
         .status
         .lock()
@@ -932,12 +981,14 @@ pub(crate) fn status_value(cfg: &Config) -> Value {
         "wal_bytes":size(&wal),
         "space_pressure": db_bytes>=cfg.history.retention.max_mb.max(1).saturating_mul(1024*1024),
         "partial_before":partial_before,
+        "compaction_deferred":compaction_deferred,
         "rows": rows,
         "dropped": dropped,
         // Writer errors are SQLite messages; never paths or secrets.
         "writer": {"state": writer.state, "last_batch_at": writer.last_batch_at,
                    "last_error": writer.last_error.map(|e| crate::logging::safe_text(&e, 120))},
         "retention": retention,
+        "retention_upgrade_pending":retention_upgrade_pending,
         "recorder": recorder,
         "missing_nodes": [],
     })
@@ -1039,19 +1090,26 @@ pub(crate) fn check_peer_request(
 ) -> Result<Option<u64>, BadRequest> {
     if !matches!(
         req.name.as_str(),
-        "summary" | "sessions" | "events" | "stats"
+        "summary" | "sessions" | "events" | "stats" | "session_bounds"
     ) {
         return Err(BadRequest("未知统计查询".into()));
     }
     crate::history::query::validate_peer(&req.query, now)
         .map_err(|e| BadRequest(format!("统计查询无效：{}", e.0)))?;
+    if req.name == "session_bounds" && req.query.id.is_none() {
+        return Err(BadRequest("场次定位缺少身份".into()));
+    }
     if req.name == "stats" {
-        let cutoff = now - cfg.history.retention.raw_days as i64 * 86_400;
+        let cutoff = now - cfg.history.retention.effective().raw_days as i64 * 86_400;
         req.query.raw_from = (req.query.from < cutoff).then(|| (cutoff + 59).div_euclid(60) * 60);
     }
     Ok(crate::history::query::clamp_peer(
         &mut req.query,
-        cfg.history.retention.rollup_days,
+        if req.name == "stats" {
+            cfg.history.retention.effective().rollup_days
+        } else {
+            cfg.history.retention.effective().event_days
+        },
     ))
 }
 

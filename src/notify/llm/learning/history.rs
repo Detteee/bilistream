@@ -318,6 +318,57 @@ pub(crate) struct HistoryPage {
     pub history_stamp: String,
 }
 
+pub(crate) struct ChangeContext {
+    pub current: Option<Entry>,
+    pub qualification: Option<catalogue::Qualification>,
+    pub usage_batch_id: Option<String>,
+    pub evidence: Vec<Evidence>,
+}
+
+pub(crate) fn change_contexts(store: &Store, changes: &[Change]) -> Result<Vec<ChangeContext>, Error> {
+    use std::collections::btree_map::Entry as MapEntry;
+    if changes.len() > 100 {
+        return Err(Error::Invalid("history_context_limit"));
+    }
+    let mut conn = knowledge::open(store)?;
+    let tx = conn.transaction()?;
+    let mut eligibility = catalogue::Eligibility::new(store, &tx)?;
+    let mut current = std::collections::BTreeMap::new();
+    let mut batches = std::collections::BTreeMap::new();
+    let mut evidence = std::collections::BTreeMap::new();
+    let at = now();
+    let mut result = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let MapEntry::Vacant(slot) = current.entry(change.target_id.clone()) {
+            let entry = read_entry(&tx, &change.target_id)?;
+            let qualification = entry.as_ref().map(|entry| eligibility.qualification(entry, at)).transpose()?;
+            slot.insert((entry, qualification));
+        }
+        if let MapEntry::Vacant(slot) = batches.entry(change.batch_id.clone()) {
+            let usage_batch_id = match load(&tx, &change.batch_id)? {
+                Some(Record::Batch(batch)) => batch.draft.usage_batch_id,
+                _ => None,
+            };
+            slot.insert(usage_batch_id);
+        }
+        let evidence_key = hash_json(&change.after.value.evidence_ids);
+        if let MapEntry::Vacant(slot) = evidence.entry(evidence_key.clone()) {
+            slot.insert(lifecycle::entry_evidence_in(&tx, &change.after)?);
+        }
+        let (entry, qualification) = current.get(&change.target_id).ok_or(Error::Invalid("history_context"))?;
+        result.push(ChangeContext {
+            current: entry.clone(),
+            qualification: qualification.clone(),
+            usage_batch_id: batches.get(&change.batch_id).cloned().flatten(),
+            evidence: evidence.get(&evidence_key).cloned().unwrap_or_default(),
+        });
+    }
+    if !eligibility.unchanged(store) {
+        return Err(Error::CatalogueChanged);
+    }
+    Ok(result)
+}
+
 pub(crate) fn history_page(store: &Store, query: &HistoryQuery) -> Result<HistoryPage, Error> {
     let mut conn = knowledge::open(store)?;
     let tx = conn.transaction()?;

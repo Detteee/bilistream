@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 
 use super::knowledge;
 
-pub(crate) use storage::catalogue::{catalogue, entry_detail, CatalogueQuery, EntryDetail};
+pub(crate) use storage::catalogue::{catalogue, entry_detail, CataloguePage, CatalogueQuery, EntryDetail};
 pub(crate) use storage::history::{
-    clear_history, clear_preview, history_page, revert_managed, review_managed, ClearRequest,
-    HistoryQuery, RevertRequest, ReviewRequest,
+    change_contexts, clear_history, clear_preview, history_page, revert_managed, review_managed, ChangeContext, ClearRequest,
+    HistoryPage, HistoryQuery, RevertRequest, ReviewRequest,
 };
 pub(crate) use storage::lifecycle::{
     activate_in, audit_snapshot, edit_entry, ensure_operation_capacity, entry_eligible_in,
@@ -20,11 +20,12 @@ pub(crate) use storage::lifecycle::{
     operation_begin_in, operation_finish_in, operation_receipt, publication_in,
     publication_origin_in, publications_in, remove_publication_in, retirement_epoch,
     save_publication_in, validate_audit, validate_lifecycle_transition, ClearReceipt, EditRequest,
-    LifecycleState, OperationKey, OperationReceipt, OperationResult, RetiredEntry,
+    LifecycleState, OperationKey, OperationReceipt, OperationResult, RetiredEntry, EntryVersion,
+    initialize_characters_in,
 };
 pub(crate) use storage::record_usage;
 pub(crate) use storage::retirement::{
-    delete_entries, delete_preview, merge_entries, DeleteRequest, MergeRequest, Target,
+    delete_entries, delete_preview, merge_entries, DeleteRequest, MergeRequest, Target, retire_character_in,
 };
 pub(crate) use storage::{
     apply_deletion, clear_head, compact_guarded, context_stamp, domain_entries, evidence,
@@ -34,8 +35,9 @@ pub(crate) use storage::{
 pub(crate) use storage::{
     batch, batches, behavior_index, changes, close_workflow, commit_guarded, comparison_candidates,
     entry, export_public, finish_unapplied, finish_usage, freeze_guarded, generation, kind_entries,
-    mark_reviewed_guarded, pending, recall, reserve_attempt_guarded, retained_batches,
+    mark_reviewed_guarded, pending, recall, recall_kinds, reserve_attempt_guarded, retained_batches,
     revert_guarded, revert_preview, rules, update_guarded, update_managed_guarded, AttemptKind,
+    update_typed_in,
 };
 #[cfg(test)]
 pub(crate) use storage::{
@@ -179,6 +181,7 @@ pub(crate) enum Kind {
     MemberNote,
     Style,
     CharacterAssociation,
+    CharacterProfile,
     AdminRule,
 }
 
@@ -675,6 +678,9 @@ pub(crate) fn validate_value(value: &Value) -> Result<(), Error> {
             || super::expression::parse(&value.text).is_none())
     {
         return Err(Error::Invalid("expression_sample"));
+    }
+    if value.kind == Kind::CharacterProfile {
+        super::characters::profiles::validate_value(value)?;
     }
     Ok(())
 }

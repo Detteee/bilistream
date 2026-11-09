@@ -105,14 +105,14 @@ fn notification_buckets_cover_empty_and_automatic_windows() {
 #[test]
 fn notification_bucket_cap_keeps_whole_range_kpis_with_dense_sends() {
     let (w, _) = writer("notify-dense-buckets");
-    let mut request = q(0, 500 * 3600);
+    let mut request = q(0, (query::MAX_BUCKETS as i64 + 100) * 3600);
     request.bucket = Some("hour".into());
     let mut sends: Vec<_> = (0..80_000)
         .map(|i| ((i * 23) % request.to, i % 7 != 0))
         .collect();
     sends.extend([
-        (400 * 3600 - 1, true),
-        (400 * 3600, false),
+        (query::MAX_BUCKETS as i64 * 3600 - 1, true),
+        (query::MAX_BUCKETS as i64 * 3600, false),
         (request.to - 1, false),
         (request.to, false),
     ]);
@@ -131,6 +131,6 @@ fn notification_bucket_cap_keeps_whole_range_kpis_with_dense_sends() {
     let displayed: i64 = result.buckets.iter().map(|b| b.notify_sent).sum();
     assert!(
         displayed < result.kpis.notify_sent,
-        "sends after bucket 400 remain in the range KPI"
+        "sends beyond the displayed bucket budget remain in the range KPI"
     );
 }

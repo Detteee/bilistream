@@ -5,9 +5,9 @@ import { publishNotifyScope } from './notify-scope-status.js';
 import { formatUtc8 } from './notify-state.js';
 import { openContent } from './notify-content.js';
 import { operationKey, receiptMatches } from './notify-content-state.js';
+import { historyChange, learningGroups, learningRowView, learningTitle, LEARNING_AUTHORS as AUTHORS } from './notify-learning-view.js';
 
-export const LEARNING_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', admin_rule:'管理员约束' };
-const AUTHORS = { learning:'AI 整理', operator:'人工编辑', administrator:'管理员纠正' };
+export const LEARNING_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', character_profile:'角色资料', admin_rule:'管理员约束' };
 export const LEARNING_STATUS = { observed:'有来源的观察', user_confirmed:'用户已确认', public_source:'公开来源支持', candidate:'待核对', retracted:'已撤销', disabled:'已停用' };
 const REVERT_FIELDS = {text:'内容',context:'适用语境',status:'内容状态',valid_from:'开始时间',expires_at:'到期时间'};
 const LEARNING_REASONS = {
@@ -18,6 +18,7 @@ const LEARNING_REASONS = {
   legacy_comparison_missing:'原批次缺少资料比较保证，剩余步骤已结束',
   comparison_context_changed:'资料或授权已变化，剩余步骤已结束', external_gap_mismatch:'外部补充不对应本轮缺口，已省略',
   authorization_changed:'提交时授权已变化', source_rejected:'来源已失效', batch_expired:'批次已过期',
+  scoped_overlap:'同批已保留局部内容，暂不重复公开',
 };
 
 export function learningDiagnosticLine(diagnostic) {
@@ -53,7 +54,7 @@ export function filterChanges(changes, { kind = '', state = '', query = '' } = {
   const term = query.trim().toLowerCase();
   return changes.filter(change => (!kind || change.kind === kind)
     && (!state || state === 'unread' && !change.reviewed_at || state === 'read' && Boolean(change.reviewed_at) || state === change.status)
-    && (!term || `${change.topic} ${change.predicate} ${change.context}`.toLowerCase().includes(term)));
+    && (!term || `${change.member_display || ''} ${change.topic} ${change.predicate} ${change.context} ${change.text || ''}`.toLowerCase().includes(term)));
 }
 
 export function changeDiff(before = '', after = '') {
@@ -103,7 +104,7 @@ export function batchUsageTarget(batch, now = Math.floor(Date.now() / 1000)) {
   if (typeof batchId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(batchId)) return null;
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(batch.at) || batch.at < 0 || batch.at > now) return null;
   const to = now + 1;
-  return { batchId, from: Math.max(batch.at, to - 90 * 86400), to, scope: 'cluster' };
+  return { batchId, from: Math.max(batch.at, to - 730 * 86400), to, scope: 'cluster' };
 }
 
 export function createReviewState() {
@@ -122,6 +123,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
   state.history={items:[],total:0,next:null,pages:[null],page:0,target:null,epoch:0,selected:new Set()};
   let clearPreview=null;
   const rowNodes=new Map();
+  const groupNodes=new Map();
   let detailSignature='';
   const element=id=>doc.getElementById(`notify-learning-${id}`);
   const node=(tag,text,className)=>{ const value=doc.createElement(tag); if(text!=null)value.textContent=text; if(className)value.className=className; return value; };
@@ -150,22 +152,37 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
       state.select(null,null);
       message('原选中变化已不在当前结果中；编辑草稿仍保留。');
     }
-    const buttons=rows.map(change=>{
+    const groups=learningGroups(rows);
+    function changeRow(change) {
       let button=rowNodes.get(change.id);
       if(!button){button=node('button',null,'notify-learning-row');button.type='button';button.id=`notify-learning-change-${change.id}`;button.addEventListener('click',()=>open(change.id));rowNodes.set(change.id,button);}
       button.setAttribute('aria-pressed',String(change.id===state.selected));
       const signature=JSON.stringify(change);
-      if(button.dataset.signature!==signature)button.replaceChildren(node('strong',change.topic || '学习变化'),node('span',`${change.kind==='style'&&change.predicate==='expression_sample'?'表达样本':LEARNING_KINDS[change.kind] || change.kind} · ${AUTHORS[change.author] || change.author}`),
-        node('small',`${formatUtc8(change.at)} · ${change.reviewed_at ? '已看' : '未看'} · 当次：${LEARNING_STATUS[change.status] || change.status}${change.reverts ? change.revert_fields?.length ? ' · 部分撤销' : ' · 撤销修订' : ''}`));
+      const view=learningRowView(change);
+      if(button.dataset.signature!==signature)button.replaceChildren(node('strong',view.title),node('span',view.preview,'notify-learning-preview'),node('span',`${view.meta} · ${view.scope}`),node('small',view.state,'notify-learning-state'),node('small',view.time));
       button.dataset.signature=signature;
-      return button;
+      if(!element('history-select'))return button;
+      const row=node('div',null,'notify-history-row');const check=node('input');check.type='checkbox';check.id=`notify-learning-select-${change.id}`;check.checked=state.history.selected.has(change.id);check.dataset.learningSelect=change.id;check.setAttribute('aria-label',`选择变更：${view.title} · ${formatUtc8(change.at)}`);check.addEventListener('change',()=>{if(check.checked)state.history.selected.add(change.id);else state.history.selected.delete(change.id);element('history-select').textContent=`已选 ${state.history.selected.size} 条本页记录`;});row.append(check,button);return row;
+    }
+    const displayed=groups.map(group=>{
+      if(group.changes.length===1)return changeRow(group.changes[0]);
+      let details=groupNodes.get(group.key);
+      if(!details){details=node('details',null,'notify-learning-group');details.dataset.learningGroup=group.key;groupNodes.set(group.key,details);}
+      if(group.changes.some(change=>change.id===state.selected))details.open=true;
+      const view=learningRowView(group.changes[0]);
+      const summary=node('summary',null,'notify-learning-group-summary');
+      summary.id=`notify-learning-group-${group.changes[0].id}`;
+      summary.append(node('strong',view.title),node('span',view.preview,'notify-learning-preview'),node('span',`${view.meta} · ${view.scope}`),node('small',view.state,'notify-learning-state'),node('small',`${group.kind==='projection'?'同一次公开整理':'同一条内容'} · ${group.changes.length} 条变化 · 展开逐条查看与选择`));
+      const children=node('div',null,'notify-learning-group-changes');children.append(...group.changes.map(changeRow));
+      details.replaceChildren(summary,children);
+      return details;
     });
     if(list){
-      const displayed=element('history-select')?buttons.map((button,index)=>{const row=node('div',null,'notify-history-row');const check=node('input');check.type='checkbox';check.checked=state.history.selected.has(rows[index].id);check.setAttribute('aria-label',`选择变更：${rows[index].topic}`);check.addEventListener('change',()=>{if(check.checked)state.history.selected.add(rows[index].id);else state.history.selected.delete(rows[index].id);if(element('history-select'))element('history-select').textContent=`已选 ${state.history.selected.size} 条本页记录`;});row.append(check,button);return row;}):buttons;
       const old=[...list.children];if(old.length!==displayed.length||old.some((button,index)=>button!==displayed[index]))list.replaceChildren(...displayed);list.scrollTop=scrollTop;
     }
     if(focused)doc.getElementById(focused)?.focus?.({preventScroll:true});
     for(const id of rowNodes.keys())if(!state.changes.some(change=>change.id===id))rowNodes.delete(id);
+    for(const key of groupNodes.keys())if(!groups.some(group=>group.key===key))groupNodes.delete(key);
     if(element('empty')){
       element('empty').hidden=rows.length>0;
       element('empty').textContent=!state.loaded?state.busy?'正在读取最近学习变化…':state.error?'学习记录读取失败，请重新读取。':'尚未读取学习记录。':!state.changes.length?'本次读取的历史中没有学习变化。':'本页变化中没有匹配项，可清除筛选或翻页。';
@@ -176,7 +193,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     if(element('overview'))element('overview').textContent=summary;
     const overview=doc.getElementById('notify-overview-learning-state');if(overview)overview.textContent=summary;
     const filters=[state.filter.kind?`类型：${LEARNING_KINDS[state.filter.kind] || state.filter.kind}`:'',state.filter.state?`状态：${{read:'已看',unread:'未看'}[state.filter.state] || LEARNING_STATUS[state.filter.state] || state.filter.state}`:'',state.filter.query?`关键词：${state.filter.query}`:''].filter(Boolean);
-    if(element('filter-summary'))element('filter-summary').textContent=`服务器历史共 ${state.history.total} 条 · 第 ${state.history.page+1} 页 · 筛选仅针对本页摘要${filters.length?` · ${filters.join('；')}`:''}${state.history.target?' · 当前条目的变化':''}`;
+    if(element('filter-summary'))element('filter-summary').textContent=`服务器历史共 ${state.history.total} 条 · 第 ${state.history.page+1} 页 · 本页显示 ${groups.length} 组 / ${rows.length} 条变化${groups.some(group=>group.changes.length>1)?' · 同一内容或公开整理的变化已折叠':''} · 筛选仅针对本页${filters.length?` · ${filters.join('；')}`:''}${state.history.target?' · 当前条目的变化':''}`;
     if(element('history-prev'))element('history-prev').disabled=state.busy||state.history.page===0;
     if(element('history-next'))element('history-next').disabled=state.busy||!state.history.next;
     if(element('history-reset'))element('history-reset').hidden=!state.history.target;
@@ -198,7 +215,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
           if(detail)doc.dispatchEvent(new CustomEvent('bilistream:open-ai-usage',{detail}));
         });
         row.append(action);
-        if(target.from>batch.at)row.append(node('p','仅查看最近 90 天的本批次记录，更早用量不在本次范围内。','settings-help-text'));
+        if(target.from>batch.at)row.append(node('p','仅查看最近 730 天的本批次记录，更早用量不在本次范围内。','settings-help-text'));
       }else row.append(node('p',batch.usage_batch_id?'批次时间或统计标识不可用。':'此记录未关联 Token 统计。','settings-help-text'));
       return row;
     }));
@@ -230,7 +247,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     container.hidden=!detail;
     if(!detail){ container.replaceChildren(); return; }
     const change=detail.change;
-    const heading=node('h4',change.after.value.topic); heading.tabIndex=-1;
+    const heading=node('h4',learningTitle(change.after.value,detail.member_display)); heading.tabIndex=-1;
     const metadata=node('p',`${LEARNING_KINDS[change.after.value.kind]} · ${AUTHORS[change.author]} · 修订 ${change.before?.revision || 0} → ${change.after.revision} · ${audienceLabel(change.after.value.audience)}`,'settings-help-text');
     const currentStatus=node('p',detail.current ? `当前修订 ${detail.current.revision} · ${LEARNING_STATUS[detail.current.value.status] || detail.current.value.status} · ${audienceLabel(detail.current.value.audience)}` : '当前对象已不存在','settings-help-text');
     const diff=node('div',null,'notify-learning-diff');
@@ -263,6 +280,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     actions.append(currentLink,review,revert,close);
     const hint=node('p',canWrite() ? '' : writeHint(),'settings-help-text');hint.dataset.learningAccess='';
     container.replaceChildren(heading,metadata,currentStatus,diff,sources,actions,hint);
+    if(change.after.value.kind==='member_note'&&detail.member_display)metadata.append(node('span',` · 历史主题：${change.after.value.topic}`));
     sources.dataset.learningSection='evidence';
     if(change.reverts)container.append(node('p',change.revert_fields?.length ? `部分撤销：${change.revert_fields.map(field=>REVERT_FIELDS[field] || field).join('、')}` : '此修订撤销了一次先前变化','settings-help-text'));
     if(!detail.can_revert){
@@ -312,7 +330,7 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
       const history=await result(read('learning_history',query,sharedBinding(overview)));
       state.history.items=history.items;state.history.total=history.total;state.history.next=history.next_sequence;state.history.page=page;state.history.epoch=history.operation_epoch;state.history.pages[page+1]=history.next_sequence;state.history.pages.length=page+2;state.history.selected.clear();
       state.history.stamp=history.history_stamp;
-      const changes=history.items.map(({change})=>({...change,...change.after.value}));
+      const changes=history.items.map(historyChange);
       state.receive({...overview,changes});if(state.pending)state.pending.checkedBinding=state.binding;paintList();
       if(selected&&state.selected===selected&&state.selectionVersion===selectionVersion){
         const detail=await result(read('learning_detail',{id:selected},state.binding));

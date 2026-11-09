@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
 import { clampNoticeText, historyQuery, mergeRetention, partialNodesText, EVENTS_EMPTY } from '../src/js/analytics-format.js';
 import { EVENT_LEVELS, EVENTS_WINDOW_EMPTY } from '../src/js/analytics-events.js';
 import { historyRoute, CLAMP_DAYS, PARTIAL_NODES } from '../mock/history-fixtures.mjs';
@@ -43,7 +44,18 @@ test('W15 then W16 in the markup, neutral, after the missing/error notice', asyn
   assert.match(html, /id="analytics-clamp-notice" data-tone="info" role="status" hidden/);
   assert.match(html, /id="analytics-partial-notice" data-tone="info" role="status" hidden/);
   const js = await src('js/analytics.js');
-  assert.match(js, /\[\['analytics-clamp-notice', clamped\], \['analytics-partial-notice', partial\]\]/);
+  const notices = new Map(['analytics-clamp-notice', 'analytics-partial-notice'].map(id => [id, { textContent: '', hidden: true }]));
+  const responses = [];
+  const noticeSource = js.slice(js.indexOf('function applyRetention('), js.indexOf('\n// Events-only reload'));
+  const paint = vm.runInNewContext(`${noticeSource}\napplyRetention`, { mergeRetention, retentionSeen: responses, $: id => notices.get(id) });
+  paint({ clamped_to_days: 90, partial_nodes: [{ node: 'tokyo-1', clamped_to_days: 30 }], buckets_truncated: true });
+  assert.equal(notices.get('analytics-clamp-notice').textContent, '所选范围超出保留期，仅显示最近 90 天');
+  assert.match(notices.get('analytics-partial-notice').textContent, /部分节点保留期较短：tokyo-1 仅含最近 30 天/);
+  assert.match(notices.get('analytics-partial-notice').textContent, /推流时长图仅展示部分时间桶/);
+  assert.ok([...notices.values()].every(notice => !notice.hidden), 'both supported notice elements receive their response metadata');
+  responses.length = 0;
+  paint(null);
+  assert.ok([...notices.values()].every(notice => notice.hidden && !notice.textContent), 'reset clears both notice elements');
   assert.ok(!/innerHTML/.test(js));
 });
 
@@ -52,9 +64,8 @@ test('empty 最近事件 reads 最近 24 小时没有事件, never 运行正常'
   assert.equal(EVENTS_WINDOW_EMPTY, '最近 24 小时没有事件');
   const all = (await src('js/analytics.js')) + (await src('index.html'));
   assert.ok(!all.includes('运行正常'));
-  assert.ok(!all.includes('此时间范围内没有事件'));
   // R3.5: the 24 h panel says why it is empty, not the generic panel text.
-  assert.match(all, /setEmpty\('events', EVENTS_WINDOW_EMPTY\)/);
+  assert.match(all, /view\.eventWindow === 'range' \? '此时间范围内没有事件' : EVENTS_WINDOW_EMPTY/, 'whole-range and recent views explain their own interval');
   assert.match(all, /data-module="events" data-empty="暂无事件记录"/);
   assert.equal(call('events', range, 'empty').items.length, 0);
 });

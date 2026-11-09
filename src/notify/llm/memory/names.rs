@@ -159,6 +159,72 @@ impl MemberNames {
     }
 }
 
+pub(crate) fn display_for_audience(
+    store: &crate::storage::Store,
+    audience: &crate::notify::llm::learning::Audience,
+) -> Option<String> {
+    use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+    let Audience::Member { domain, origin, key } = audience else {
+        return None;
+    };
+    let scope = match domain {
+        Domain::QqGroup { local_id, .. } => super::Scope::Group(*local_id),
+        Domain::BiliRoom { room_id } => super::Scope::Bilibili(*room_id),
+    };
+    let expected = memory_binding::origin_for_scope(store, scope).ok();
+    let found = match domain {
+        Domain::QqGroup { local_id, binding } => {
+            let domain_origin = Origin::QqGroup { local_id: *local_id, binding: binding.clone() };
+            if expected.as_ref() != Some(&domain_origin) {
+                None
+            } else {
+                super::load_members(store).ok().and_then(|members| {
+                    members.into_iter().find(|member| {
+                        member.local_id == *local_id
+                            && member.key == *key
+                            && member.origin.as_ref() == Some(origin)
+                    }).map(|member| display_for_origin(&member.names, &member.label, key, origin))
+                })
+            }
+        }
+        Domain::BiliRoom { room_id } if expected.as_ref() == Some(origin) => {
+            super::bilibili::member_display(store, *room_id, key).ok().flatten()
+        }
+        Domain::BiliRoom { .. } => None,
+    };
+    Some(found.unwrap_or_else(|| anonymous(key, origin)))
+}
+
+pub(super) fn display_for_origin(
+    names: &MemberNames,
+    learned: &str,
+    key: &str,
+    origin: &crate::notify::llm::learning::Origin,
+) -> String {
+    names.preferred.as_ref()
+        .map(|name| name.value.clone())
+        .or_else(|| (!learned.trim().is_empty() && !anonymous_label(learned)).then(|| learned.to_owned()))
+        .or_else(|| names.observed.as_ref().map(|name| name.value.clone()))
+        .unwrap_or_else(|| anonymous(key, origin))
+}
+
+fn anonymous_label(label: &str) -> bool {
+    ["成员#", "观众#", "群友#"].iter().any(|prefix| {
+        label.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.len() <= 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    })
+}
+
+fn anonymous(key: &str, origin: &crate::notify::llm::learning::Origin) -> String {
+    let role = if matches!(origin, crate::notify::llm::learning::Origin::BiliRoom { .. }) {
+        "观众"
+    } else {
+        "成员"
+    };
+    format!("{role}#{}", key.chars().take(8).collect::<String>())
+}
+
 pub(super) fn trim_aliases<'a>(names: impl Iterator<Item = &'a mut MemberNames>) -> bool {
     let mut names: Vec<_> = names.collect();
     loop {
@@ -187,6 +253,89 @@ mod tests {
 
     fn observed(value: &str, at: u64) -> ObservedName {
         ObservedName::new(value, NameSource::QqNickname, at).unwrap()
+    }
+
+    #[test]
+    fn member_display_resolves_exact_bilibili_origin_and_keeps_preferred_name() {
+        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        let temporary = TestStore::new("display-bili-exact-origin");
+        bilibili::observe_member(
+            &temporary.1, 42, "synthetic-private-id",
+            ObservedName::new("实际观众名", NameSource::Bilibili, 10).unwrap(),
+            "holder", Arc::new(|| true),
+        ).unwrap();
+        let projected = bilibili::view(&temporary.1, 42).unwrap();
+        let key = projected["members"][0]["key"].as_str().unwrap().to_owned();
+        let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Bilibili(42)).unwrap();
+        assert_eq!(projected["members"][0]["origin"], json!(&origin));
+        let audience = Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: origin.clone(), key: key.clone() };
+        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("实际观众名"));
+        let before = serde_json::to_value(temporary.1.read(bilibili::RECORD).unwrap()).unwrap();
+        for wrong in [
+            Audience::Member { domain: Domain::BiliRoom { room_id:43 }, origin: origin.clone(), key:key.clone() },
+            Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: Origin::BiliRoom { room_id:42, binding:"old-binding".into() }, key:key.clone() },
+            Audience::Member { domain: Domain::BiliRoom { room_id:42 }, origin: origin.clone(), key:"other-key".into() },
+        ] {
+            let label = display_for_audience(&temporary.1, &wrong).unwrap();
+            assert!(label.starts_with("观众#"));
+            assert_ne!(label, "实际观众名");
+        }
+        assert_eq!(serde_json::to_value(temporary.1.read(bilibili::RECORD).unwrap()).unwrap(), before);
+        bilibili::set_member_name(&temporary.1, 42, &key, 1, "人工称呼", "holder", Arc::new(|| true)).unwrap();
+        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("人工称呼"));
+        let names = MemberNames { observed: Some(ObservedName::new("平台名", NameSource::Bilibili, 10).unwrap()), ..Default::default() };
+        assert_eq!(display_for_origin(&names, "成员#abc", &key, &origin), "平台名");
+        assert_eq!(display_for_origin(&names, "群友#0c8", &key, &origin), "平台名");
+        assert_eq!(display_for_origin(&names, "成员#真正昵称", &key, &origin), "成员#真正昵称");
+        assert_eq!(display_for_origin(&names, "真实旧称呼", &key, &origin), "真实旧称呼");
+    }
+
+    #[test]
+    fn member_display_keeps_linked_bilibili_names_separate_from_qq_binding() {
+        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        let temporary = TestStore::new("display-linked-origin");
+        let mut config = crate::notify::config::NotifyConfig::default();
+        config.qq.app_id = "123456789".into();
+        crate::notify::store::save_config(&temporary.1, &config, None).unwrap();
+        crate::notify::groups::discovered(&temporary.1, "private-group-id", 1, "writer").unwrap();
+        let qq = memory_binding::origin_for_scope(&temporary.1, Scope::Group(1)).unwrap();
+        let Origin::QqGroup { binding, .. } = &qq else { panic!("group"); };
+        let domain = Domain::QqGroup { local_id:1, binding:binding.clone() };
+        let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Bilibili(42)).unwrap();
+        observe_member_from(&temporary.1, 1, Scope::Bilibili(42), "synthetic-private-id", ObservedName::new("关联观众名", NameSource::Bilibili, 10).unwrap(), Arc::new(|| true)).unwrap();
+        observe_member_from(&temporary.1, 1, Scope::Group(1), "synthetic-private-id", observed("群友名", 11), Arc::new(|| true)).unwrap();
+        let rows = load_members(&temporary.1).unwrap();
+        let bili = rows.iter().find(|member| member.origin.as_ref() == Some(&origin)).unwrap();
+        let audience = Audience::Member { domain:domain.clone(), origin:origin.clone(), key:bili.key.clone() };
+        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("关联观众名"));
+        let wrong_origin = Audience::Member { domain, origin:qq, key:bili.key.clone() };
+        assert!(display_for_audience(&temporary.1, &wrong_origin).unwrap().starts_with("成员#"));
+        let wrong_binding = Audience::Member { domain:Domain::QqGroup { local_id:1, binding:"old-binding".into() }, origin, key:bili.key.clone() };
+        assert!(display_for_audience(&temporary.1, &wrong_binding).unwrap().starts_with("观众#"));
+        assert_eq!(display_for_audience(&temporary.1, &Audience::Global), None);
+    }
+
+    #[test]
+    fn unbound_legacy_name_does_not_acquire_the_current_qq_origin() {
+        use crate::notify::llm::{learning::{Audience, Domain, Origin}, memory_binding};
+        let temporary = TestStore::new("display-unproven-legacy-origin");
+        let mut config = crate::notify::config::NotifyConfig::default();
+        config.qq.app_id = "123456789".into();
+        crate::notify::store::save_config(&temporary.1, &config, None).unwrap();
+        crate::notify::groups::discovered(&temporary.1, "synthetic-current-group", 1, "writer").unwrap();
+        observe_member_from(&temporary.1, 1, Scope::Group(1), "synthetic-person", observed("当前明确来源名", 10), Arc::new(|| true)).unwrap();
+        let row = load_members(&temporary.1).unwrap().remove(0);
+        let origin = memory_binding::origin_for_scope(&temporary.1, Scope::Group(1)).unwrap();
+        let Origin::QqGroup { binding, .. } = &origin else { panic!("group"); };
+        let audience = Audience::Member { domain:Domain::QqGroup { local_id:1, binding:binding.clone() }, origin:origin.clone(), key:row.key.clone() };
+        assert_eq!(display_for_audience(&temporary.1, &audience).as_deref(), Some("当前明确来源名"));
+        for legacy in [None, Some(Origin::QqGroup { local_id:1, binding:"0".repeat(64) })] {
+            let mut record = temporary.1.read(MEMORY_RECORD).unwrap().unwrap().value;
+            record["members"][0]["origin"] = json!(legacy);
+            temporary.1.write(MEMORY_RECORD, record.clone()).unwrap();
+            assert!(display_for_audience(&temporary.1, &audience).unwrap().starts_with("成员#"));
+            assert_eq!(temporary.1.read(MEMORY_RECORD).unwrap().unwrap().value, record);
+        }
     }
 
     #[test]

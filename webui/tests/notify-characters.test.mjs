@@ -1,104 +1,282 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { controllerDocument, deferred } from './helpers/controller-dom.mjs';
+import { createLearningFixture } from '../mock/learning-fixtures.mjs';
+import { createCharacterFixture } from '../mock/character-fixtures.mjs';
 
-if(!globalThis.document)globalThis.document={addEventListener(){}};
-const {createCharacterEditor,characterSaveMatches}=await import('../src/js/notify-llm-characters.js');
+globalThis.document ??= {addEventListener(){}};
+const {createCharacterEditor,characterSaveMatches} = await import('../src/js/notify-llm-characters.js');
+const {validateCharacterProfile,characterUrl} = await import('../src/js/notify-character-profile.js');
+const binding = {writer:'ny',namespace:'a'.repeat(64)};
+const metadata = {version:1,writable:true,writer:'ny',binding};
+const changedMetadata = {version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
+const descendants = node => node.children.flatMap(child => [child,...descendants(child)]);
 
-class Element {
-  constructor(){this.value='';this.checked=false;this.children=[];this.listeners=new Map();}
-  replaceChildren(...children){this.children=children;}
-  addEventListener(type,listener){this.listeners.set(type,listener);}
-  dispatch(type){return this.listeners.get(type)?.({target:this});}
-}
-
-const binding={writer:'ny',namespace:'a'.repeat(64)};
-const metadata={version:1,writable:true,writer:'ny',binding};
-const fixture=publication=>({shared_edit:metadata,publication,identity:'character-a',cards:[{id:'character-a',name:'角色 A',aliases:[],description:'',source:'',version:'1'}],assets:[{file:'sample.png',name:'素材'}],associations:[]});
-const response=(status,body)=>({status,ok:status<300,text:async()=>JSON.stringify({...body,shared_edit:metadata})});
-
-async function withEditor(run){
-  const original={document:globalThis.document,window:globalThis.window,fetch:globalThis.fetch};
-  const nodes=new Map(['panel','type','persona','asset','character','depicted','variant','source','reference','enabled','save','refresh','message','access','catalog','persona-fields','asset-fields','preview'].map(id=>[`notify-character-${id}`,new Element()]));
-  const events=[];const calls=[];let next=()=>response(200,{success:true,data:fixture('current')});
-  const doc={getElementById:id=>nodes.get(id),createElement:()=>new Element(),dispatchEvent:event=>events.push(event)};
-  globalThis.document=doc;globalThis.window={confirm:()=>true};
-  globalThis.fetch=async(path,init={})=>{
-    const body=JSON.parse(init.body||'{}');
-    if(body.operation==='character_asset')return response(200,{success:true,data:{content_type:'image/png',base64:'AA=='}});
-    calls.push({path,method:init.method||'GET',body});return next();
+function characterDocument() {
+  const doc = controllerDocument(); const create = doc.createElement;
+  const matches = (node,selector) => {
+    if (selector === 'input:not([readonly])') return node.tagName === 'INPUT' && !node.readOnly;
+    const attribute = selector.match(/^\[data-([\w-]+)(?:="([^"]*)")?\]$/);
+    if (attribute) {
+      const key = attribute[1].replace(/-([a-z])/g,(_,letter) => letter.toUpperCase());
+      return Object.hasOwn(node.dataset,key) && (attribute[2] == null || node.dataset[key] === attribute[2]);
+    }
+    return node.tagName.toLowerCase() === selector;
   };
-  const element=id=>nodes.get(`notify-character-${id}`);
-  element('type').value='asset';
-  const view={sharedEdit:metadata,personas:{cards:[]}};
-  const editor=createCharacterEditor({doc,getView:()=>view,canWrite:()=>true,writeHint:()=>''});
-  editor.wire();await element('refresh').dispatch('click');
-  try{await run({doc,element,editor,view,events,calls,respond:callback=>{next=callback;},scope:()=>events.findLast(event=>event.detail.id==='characters')?.detail});}
-  finally{globalThis.document=original.document;globalThis.fetch=original.fetch;if(original.window===undefined)delete globalThis.window;else globalThis.window=original.window;}
+  doc.createElement = tag => {
+    const node = create(tag);
+    node.prepend = (...children) => { for (const child of [...children].reverse()) node.insertBefore(child,node.firstElementChild); };
+    node.querySelectorAll = selector => descendants(node).filter(child => selector.split(',').some(part => matches(child,part.trim())));
+    node.querySelector = selector => node.querySelectorAll(selector)[0] || null;
+    node.showModal = () => {node.open=true;}; node.close = () => {node.open=false;};
+    return node;
+  };
+  for (const id of ['panel','type','persona','asset','character','depicted','variant','source','reference','enabled','save','refresh','message','access','persona-fields','asset-fields','preview',
+    'saved','draft-state','add-person','browse','browse-count','browser','browser-title','browser-close','query','status','list','directory-summary','empty','prev','next','new','initialize','directory-refresh',
+    'detail','detail-body','detail-actions','profile-editor','profile-form','profile-baseline','profile-save','profile-discard','choose','back','confirmation','browser-message','recover','profile-end-wait','publication']) doc.node(`notify-character-${id}`);
+  return doc;
 }
 
-test('character draft scope updates without repaint and clears only after confirmed object discard',async()=>{
-  await withEditor(async({doc,element,events,calls,scope})=>{
-    const input=element('source');doc.activeElement=input;input.value='private source draft';input.dispatch('input');
-    assert.equal(scope().state,'dirty');assert.equal(scope().target,'notify-character-panel');
-    assert.equal(element('source'),input);assert.equal(doc.activeElement,input);
-    assert.ok(!JSON.stringify(events).includes('private source draft'));
-    element('panel').open=false;element('panel').dispatch('toggle');assert.equal(scope().state,'dirty');
-    globalThis.window.confirm=()=>false;element('type').value='persona';element('type').dispatch('change');
-    assert.equal(element('type').value,'asset');assert.equal(scope().state,'dirty');
-    globalThis.window.confirm=()=>true;element('type').value='persona';await element('type').dispatch('change');
-    assert.equal(scope().state,'clean');assert.equal(calls.length,1);
+function harness() {
+  const doc = characterDocument(); const element = id => doc.getElementById(`notify-character-${id}`);
+  const learning = createLearningFixture(); const fixture = createCharacterFixture(learning.characters); const calls = [];
+  const view = {sharedEdit:metadata,personas:{builtin:{name:'内置人格'},cards:[]}};
+  let writable = true; let readHook = null; let writeHook = null;
+  const response = answer => {
+    if (!answer) throw new Error('missing fixture');
+    if (answer[0] >= 400) throw Object.assign(new Error(answer[1].message),{status:answer[0],body:answer[1]});
+    return {success:true,data:{...structuredClone(answer[1].data),shared_edit:view.sharedEdit},shared_edit:view.sharedEdit};
+  };
+  const readDefault = (action,payload) => {
+    if (action === 'characters') return response([200,{data:fixture.overlay(learning.characters())}]);
+    if (action === 'settings') return response([200,{data:{llm:{personas:view.personas}}}]);
+    if (action === 'character_asset') return response([200,{data:{content_type:'image/png',base64:'AA=='}}]);
+    return response(fixture.route(action,payload));
+  };
+  const read = async (action,payload={},expected=null) => { calls.push({kind:'read',action,payload:structuredClone(payload),binding:expected}); return readHook ? readHook(action,payload,expected,() => readDefault(action,payload)) : readDefault(action,payload); };
+  const writeDefault = (action,payload) => response(action === 'character_save' ? learning.route('PUT','/api/notify/llm/learning/characters',payload) : fixture.route(action,payload));
+  const write = async (action,payload,expected) => { calls.push({kind:'write',action,payload:structuredClone(payload),binding:expected}); return writeHook ? writeHook(action,payload,expected,() => writeDefault(action,payload)) : writeDefault(action,payload); };
+  element('type').value='persona'; element('status').value='usable'; element('enabled').checked=true;
+  const editor = createCharacterEditor({doc,getView:()=>view,canWrite:()=>writable,writeHint:()=> '只读浏览',read,write}); editor.wire();
+  return {doc,element,editor,fixture,learning,view,calls,browser:editor.browser,
+    readonly:()=>{writable=false;editor.availabilityChanged();},onRead:hook=>{readHook=hook;},onWrite:hook=>{writeHook=hook;},
+    writes:()=>calls.filter(call=>call.kind==='write'),find:(host,text)=>descendants(element(host)).find(node=>node.tagName==='BUTTON'&&node.textContent===text)};
+}
+
+async function withEditor(run) {
+  const original = globalThis.window; globalThis.window = {confirm:()=>true}; const env = harness();
+  try { await env.editor.refresh(); await run(env); }
+  finally {env.browser.close(); if (original === undefined) delete globalThis.window; else globalThis.window=original;}
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+async function selectRole(env,id,asset=false) {
+  await env.element(asset?'add-person':'character').dispatch('click'); await settle();
+  await env.browser.openDetail(id); await env.element('choose').dispatch('click');
+}
+
+test('unbound persona remains unbound; directory reads cannot rebase an association draft or save it',async()=>{
+  await withEditor(async env=>{
+    assert.match(env.element('saved').textContent,/当前保存：未关联/); assert.equal(env.element('character').textContent,'选择人格角色');
+    await selectRole(env,'vspo:kurumi_noah'); assert.match(env.element('character').textContent,/胡桃/); assert.match(env.element('saved').textContent,/未关联/);
+    env.learning.characters().associations=[{association:{type:'persona',persona_id:'builtin',character_id:'gpt.dragon'},entry:{revision:3,value:{status:'user_confirmed'}}}];
+    env.browser.open(); await settle(); await env.browser.refresh(); assert.match(env.element('character').textContent,/胡桃/); assert.equal(env.writes().length,0);
+    env.browser.close(); await env.editor.save(); assert.equal(env.writes()[0].payload.expected_revision,0); assert.match(env.element('message').textContent,/草稿保留/);
   });
 });
 
-test('committed and unknown character writes stay pending through navigation and failed reads',async()=>{
-  for(const outcome of ['committed','unknown'])await withEditor(async({element,editor,calls,respond,scope})=>{
-    element('depicted').value='character-a | left | actor';element('depicted').dispatch('input');
-    respond(()=>{if(outcome==='unknown')throw new TypeError('network unavailable');return response(503,{success:false,data:{outcome:'committed'}});});
-    await element('save').dispatch('click');
-    assert.equal(scope().state,'pending');assert.equal(element('save').disabled,true);
-    element('panel').open=false;element('panel').dispatch('toggle');editor.availabilityChanged();
-    assert.equal(scope().state,'pending');await element('save').dispatch('click');assert.equal(calls.length,2);
-    await element('refresh').dispatch('click');assert.equal(scope().state,'pending');
-    respond(()=>response(200,{success:true,data:fixture('pending')}));
-    await element('refresh').dispatch('click');assert.equal(scope().state,'pending');
-    const saved=calls.find(call=>call.body.operation==='character_save').body.payload;
-    const landed={...fixture('current'),associations:[{file:saved.file,association:{...saved},entry:{revision:1,value:{status:'user_confirmed'}}}]};
-    respond(()=>response(200,{success:true,data:landed}));
-    await element('refresh').dispatch('click');assert.equal(scope().state,'clean');
-    assert.equal(calls.filter(call=>call.body.operation==='character_save').length,1);
+test('structured people keep stable targets, exact IDs, positions and a four-person cap',async()=>{
+  await withEditor(async env=>{
+    env.element('type').value='asset'; await env.element('type').dispatch('change');
+    for (const id of ['deepseek.whale','vspo:kurumi_noah','gpt.dragon','gemini.cat']) await selectRole(env,id,true);
+    assert.equal(env.element('depicted').children.length,4); assert.equal(env.element('add-person').disabled,true);
+    const first = env.element('depicted').children[0]; const position = first.querySelector('[data-character-part="region"]'); position.value='左侧'; await position.dispatch('input');
+    const action = first.querySelector('[data-character-part="role"]'); action.value='递零食的人'; await action.dispatch('input');
+    await env.editor.save(); const body = env.writes()[0].payload; assert.equal(body.depicted.length,4);
+    assert.deepEqual(body.depicted[0],{character_id:'deepseek.whale',region:'左侧',role:'递零食的人'}); assert.equal(body.depicted[1].character_id,'vspo:kurumi_noah'); assert.equal(env.writes().length,1);
   });
 });
 
-test('character conflict remains visible until explicit accepted reread',async()=>{
-  await withEditor(async({element,calls,respond,scope})=>{
-    element('variant').value='local variant';element('variant').dispatch('input');
-    respond(()=>response(409,{success:false,message:'conflict'}));await element('save').dispatch('click');
-    assert.equal(scope().state,'conflict');assert.equal(element('variant').value,'local variant');
-    globalThis.window.confirm=()=>false;await element('refresh').dispatch('click');
-    assert.equal(scope().state,'conflict');assert.equal(calls.length,2);
-    globalThis.window.confirm=()=>true;respond(()=>response(200,{success:true,data:fixture('current')}));
-    await element('refresh').dispatch('click');assert.equal(scope().state,'clean');
+test('association target and draft version invalidate an older picker intent',async()=>{
+  await withEditor(async env=>{
+    await env.element('character').dispatch('click'); await settle(); await env.browser.openDetail('gpt.dragon');
+    env.element('enabled').checked=false; await env.element('enabled').dispatch('change'); await env.element('choose').dispatch('click');
+    assert.equal(env.element('character').textContent,'选择人格角色'); assert.match(env.element('browser-message').textContent,/目标或草稿已变化/);
+    env.browser.close(); env.element('type').value='asset'; await env.element('type').dispatch('change'); await selectRole(env,'deepseek.whale',true);
+    const row = env.element('depicted').children[0]; await row.querySelector('[data-character-pick]').dispatch('click'); await settle(); await env.browser.openDetail('gpt.dragon');
+    await row.querySelector('[data-character-remove]').dispatch('click'); await env.element('choose').dispatch('click');
+    assert.equal(env.element('depicted').children.length,0); assert.equal(env.writes().length,0);
   });
 });
 
-test('character draft and its write retain the loaded writer after another editor changes namespace',async()=>{
-  await withEditor(async({element,view,calls,respond,scope})=>{
-    element('variant').value='retained original';element('variant').dispatch('input');
-    view.sharedEdit={version:1,writable:true,writer:'jp',binding:{writer:'jp',namespace:'b'.repeat(64)}};
-    respond(()=>response(409,{success:false,data:{code:'shared_binding_changed',outcome:'not_sent'},message:'writer changed'}));
-    await element('save').dispatch('click');
-    const sent=calls.find(call=>call.body.operation==='character_save');
-    assert.deepEqual(sent.body.binding,binding);
-    assert.equal(sent.body.payload.variant,'retained original');
-    assert.equal(scope().state,'conflict');assert.equal(element('variant').value,'retained original');
+test('all-directory search and page25 leave a referenced role173 visible independently of the current page',async()=>{
+  await withEditor(async env=>{
+    env.fixture.control({count:200,selected:'fixture.role.173'}); await env.editor.refresh(); assert.match(env.element('saved').textContent,/示例角色 173/);
+    env.browser.open(); await settle(); assert.equal(env.browser.state.items.length,25); assert.equal(env.browser.state.total,200);
+    await env.browser.refresh(1); assert.match(env.calls.at(-1).payload.cursor,/:25$/);
+    env.browser.state.query='远页别名173'; await env.browser.refresh(); assert.deepEqual(env.browser.state.items.map(row=>row.id),['fixture.role.173']);
+    assert.match(env.element('saved').textContent,/示例角色 173/); assert.equal(env.writes().length,0);
   });
 });
 
-test('character pending verification needs matching namespace, revision and exact association',()=>{
+test('read-only and empty directories remain browseable without mutations',async()=>{
+  await withEditor(async env=>{
+    env.fixture.control({count:0}); env.readonly(); env.browser.open(); await settle();
+    assert.equal(env.browser.state.total,0); assert.equal(env.element('new').disabled,true); assert.match(env.element('empty').textContent,/没有匹配/);
+    env.fixture.control({count:9}); await env.browser.refresh(); await env.browser.openDetail('deepseek.whale');
+    assert.match(env.element('detail-body').textContent,/普通鲸鱼/); assert.equal(env.element('browse').disabled,false); assert.equal(env.writes().length,0);
+  });
+});
+
+test('known publication from the association snapshot blocks writes without extra reads or changing association CAS',async()=>{
+  await withEditor(async env=>{
+    env.fixture.control({count:200,selected:'fixture.role.173',publication:'pending'});await env.editor.refresh();
+    const before=env.calls.length;await env.browser.open();
+    assert.deepEqual(env.calls.slice(before).map(call=>call.action),['character_catalogue']);
+    assert.equal(env.element('new').disabled,true);assert.equal(env.element('publication').hidden,false);
+    await env.browser.refresh(1);assert.equal(env.browser.state.page,1);
+    await env.browser.openDetail('fixture.role.173');assert.equal(env.find('detail-actions','编辑此资料').disabled,true);
+    await env.find('detail-actions','编辑此资料').dispatch('click');await env.element('new').dispatch('click');await env.element('profile-save').dispatch('click');
+    assert.equal(env.writes().length,0);assert.equal(env.browser.state.drafts.size,0);
+    await env.element('back').dispatch('click');await env.browser.refresh();assert.equal(env.element('new').disabled,true);
+    env.fixture.control({publication:'current'});await env.browser.openDetail('fixture.role.173');assert.equal(env.element('new').disabled,false);
+    env.browser.close();await env.element('character').dispatch('click');await settle();await env.browser.openDetail('fixture.role.174');
+    assert.equal(env.element('save').disabled,true);assert.match(env.element('saved').textContent,/示例角色 173/);
+    await env.editor.refresh();env.element('enabled').checked=false;await env.element('enabled').dispatch('change');await env.editor.save();
+    assert.equal(env.writes().length,1);assert.equal(env.writes()[0].payload.expected_revision,7);assert.equal(env.writes()[0].payload.character_id,'fixture.role.173');
+  });
+});
+
+test('pending detail remains blocked after return and reopens its original draft only after current readback',async()=>{
+  await withEditor(async env=>{
+    await env.browser.open();await env.browser.openDetail('gpt.dragon');await env.find('detail-actions','编辑此资料').dispatch('click');
+    const input=env.element('profile-form').querySelector('[data-character-field="description"]');input.value='等待发布时保留的资料草稿';await input.dispatch('input');
+    const original=env.browser.state.drafts.get('gpt.dragon');
+    env.fixture.control({publication:'pending'});await env.browser.openDetail('gemini.cat');
+    assert.equal(env.element('new').disabled,true);await env.element('back').dispatch('click');await env.element('profile-save').dispatch('click');
+    assert.equal(env.writes().length,0);assert.equal(env.element('new').disabled,true);
+    env.browser.close();await env.browser.open();assert.equal(env.element('new').disabled,true,'old association current snapshot cannot clear a newer pending detail');
+    env.fixture.control({publication:'current'});await env.browser.openDetail('gpt.dragon');await env.find('detail-actions','编辑此资料').dispatch('click');
+    assert.equal(env.browser.state.drafts.get('gpt.dragon'),original);assert.equal(original.revision,1);assert.equal(input.value,'等待发布时保留的资料草稿');
+    assert.equal(env.element('profile-save').disabled,false);assert.equal(env.element('publication').hidden,true);
+    await env.element('profile-save').dispatch('click');assert.equal(env.writes().length,1);assert.equal(env.writes()[0].payload.expected_revision,1);
+  });
+});
+
+test('late detail, closed reads and writer changes cannot replace newer directory or select a role',async()=>{
+  await withEditor(async env=>{
+    env.browser.open(); await settle(); const held=deferred(); env.onRead((action,payload,expected,next)=>action==='character_detail'&&payload.id==='gpt.dragon'?held.promise:next());
+    const older=env.browser.openDetail('gpt.dragon'); await env.browser.openDetail('gemini.cat'); held.resolve({success:true,data:{profile:{id:'gpt.dragon'},shared_edit:metadata}}); await older;
+    assert.equal(env.browser.state.detail.profile.id,'gemini.cat');
+    const late=deferred(); env.onRead((action,payload,expected,next)=>action==='character_catalogue'?late.promise:next()); const loading=env.browser.refresh(); env.browser.close();
+    late.resolve({data:{items:[],total:0,shared_edit:metadata}}); await loading; assert.equal(env.browser.state.total,9);
+    env.onRead(null); await env.element('character').dispatch('click'); await settle(); await env.browser.openDetail('gemini.cat');
+    env.view.sharedEdit=changedMetadata; env.editor.availabilityChanged(); await env.element('choose').dispatch('click');
+    assert.equal(env.element('character').textContent,'选择人格角色'); assert.equal(env.element('save').disabled,true); assert.equal(env.writes().length,0);
+  });
+});
+
+test('association unknown and committed-pending results retain original operation and require exact readback',async()=>{
+  for (const outcome of ['unknown','committed']) await withEditor(async env=>{
+    await selectRole(env,'gpt.dragon'); env.onWrite((action,payload,expected,next)=>{next();throw Object.assign(new Error('response lost'),{status:503,body:{data:{outcome}}});});
+    await env.editor.save(); assert.equal(env.element('save').disabled,true); await env.editor.save(); assert.equal(env.writes().length,1);
+    env.fixture.control({publication:'pending'}); await env.editor.refresh(); assert.equal(env.element('save').disabled,true);
+    env.fixture.control({publication:'current'}); await env.editor.refresh(); assert.equal(env.element('save').disabled,false); assert.equal(env.writes().length,1); assert.match(env.element('saved').textContent,/GPT/);
+  });
+});
+
+test('profile unknown outcome keeps its CAS, original receipt and sibling association draft',async()=>{
+  await withEditor(async env=>{
+    await selectRole(env,'gpt.dragon'); env.browser.open(); await settle(); await env.browser.openDetail('gemini.cat'); await env.find('detail-actions','编辑此资料').dispatch('click');
+    const input=env.element('profile-form').querySelector('[data-character-field="description"]'); input.value+=' 人工补充'; await input.dispatch('input');
+    env.onWrite((action,payload,expected,next)=>{next();throw new TypeError('response lost');}); await env.element('profile-save').dispatch('click');
+    const pending=env.browser.state.pending; assert.ok(pending); assert.equal(pending.payload.expected_revision,1);
+    assert.equal(env.browser.state.drafts.get('gemini.cat').profile.description.endsWith('人工补充'),true);
+    await env.element('profile-save').dispatch('click'); assert.equal(env.writes().length,1);
+    env.fixture.control({publication:'pending'}); await env.browser.recover(); assert.equal(env.browser.state.pending,pending);
+    env.fixture.control({publication:'current'}); await env.browser.recover(); assert.equal(env.browser.state.pending,null);
+    assert.equal(env.browser.state.detail.revision,2); assert.equal(env.writes().length,1); assert.match(env.element('character').textContent,/GPT/); assert.match(env.element('saved').textContent,/未关联/);
+    const recovered=env.calls.filter(call=>call.action==='learning_operation'); assert.ok(recovered.every(call=>call.payload.id===pending.operation.id&&call.binding.namespace===binding.namespace));
+  });
+});
+
+test('profile conflict preserves fields and cannot rebase on another writer detail read',async()=>{
+  await withEditor(async env=>{
+    env.browser.open(); await settle(); await env.browser.openDetail('gpt.dragon'); await env.find('detail-actions','编辑此资料').dispatch('click');
+    const name=env.element('profile-form').querySelector('[data-character-field="name"]'); name.value='自己的名字'; await name.dispatch('input');
+    env.fixture.control({conflict:true}); await env.element('profile-save').dispatch('click'); assert.equal(env.browser.state.drafts.get('gpt.dragon').profile.name,'自己的名字');
+    assert.equal(env.element('profile-save').disabled,true); assert.match(env.element('browser-message').textContent,/草稿保留/);
+    env.view.sharedEdit=changedMetadata; env.editor.availabilityChanged(); await env.browser.refresh(); await env.browser.openDetail('gpt.dragon'); await env.find('detail-actions','编辑此资料').dispatch('click');
+    assert.equal(env.browser.state.drafts.get('gpt.dragon').binding.namespace,binding.namespace); assert.equal(env.element('profile-save').disabled,true); assert.equal(env.writes().length,1);
+  });
+});
+
+test('acknowledged profile commit followed by writer read refusal remains pending without replay',async()=>{
+  await withEditor(async env=>{
+    await env.browser.open();await env.browser.openDetail('gpt.dragon');await env.find('detail-actions','编辑此资料').dispatch('click');
+    env.onRead((action,payload,expected,next)=>{if(action==='characters')throw Object.assign(new Error('writer moved'),{status:409,body:{data:{outcome:'not_sent'}}});return next();});
+    await env.element('profile-save').dispatch('click');assert.ok(env.browser.state.pending);assert.equal(env.browser.state.pending.payload.expected_revision,1);
+    await env.element('profile-save').dispatch('click');assert.equal(env.writes().length,1);assert.equal(env.element('recover').hidden,false);
+  });
+});
+
+test('disable and delete show current impact; invalid association can be disabled without a replacement',async()=>{
+  await withEditor(async env=>{
+    env.fixture.control({selected:'gpt.dragon'}); await env.editor.refresh(); env.browser.open(); await settle(); await env.browser.openDetail('gpt.dragon');
+    await env.find('detail-actions','停用此资料').dispatch('click'); assert.match(env.element('confirmation').textContent,/影响 1 条/);
+    await env.find('confirmation','确认停用此资料').dispatch('click'); assert.equal(env.writes()[0].payload.enabled,false); assert.equal(env.writes()[0].payload.impact_hash.length,64);
+    assert.match(env.element('saved').textContent,/已停用/); env.browser.close(); env.element('enabled').checked=false; await env.element('enabled').dispatch('change'); await env.editor.save();
+    assert.equal(env.writes()[1].payload.character_id,'gpt.dragon'); assert.equal(env.writes()[1].payload.expected_revision,7);
+    env.browser.open(); await settle(); await env.browser.openDetail('gpt.dragon'); await env.find('detail-actions','删除此资料').dispatch('click'); await env.find('confirmation','确认删除此资料').dispatch('click');
+    assert.equal(env.writes()[2].action,'character_profile_delete'); assert.equal(env.browser.state.detail.status,'retracted');
+  });
+});
+
+test('seed initialization requires explicit preview and one operation',async()=>{
+  await withEditor(async env=>{
+    env.fixture.control({initialized:false}); env.browser.open(); await settle(); await env.element('initialize').dispatch('click');
+    assert.match(env.element('confirmation').textContent,/原有 9 条/); assert.equal(env.writes().length,0);
+    await env.find('confirmation','确认初始化角色资料').dispatch('click'); await settle();
+    assert.equal(env.writes().length,1); assert.equal(env.writes()[0].action,'character_initialize'); assert.equal(env.browser.state.initialized,true);
+  });
+});
+
+test('new profile saves typed sources and version fields without modifying the association',async()=>{
+  await withEditor(async env=>{
+    await env.browser.open();await env.element('new').dispatch('click');
+    for(const [field,value] of [['id','custom.role'],['name','新角色'],['description','普通外观并不自动证明身份。']]){
+      const input=env.element('profile-form').querySelector(`[data-character-field="${field}"]`);input.value=value;await input.dispatch('input');
+    }
+    await env.find('profile-form','添加来源').dispatch('click');
+    const source=env.element('profile-form').querySelector('fieldset');
+    for(const [field,value] of [['id','source_one'],['url','https://example.com/source'],['version','确认于 2026-11-09']]){
+      const input=source.querySelector(`[data-character-field="${field}"]`);input.value=value;await input.dispatch('input');
+    }
+    await env.element('profile-save').dispatch('click');
+    assert.equal(env.writes().length,1);assert.equal(env.writes()[0].action,'character_profile_save');assert.equal(env.writes()[0].payload.expected_revision,0);
+    assert.deepEqual(env.writes()[0].payload.profile.sources,[{id:'source_one',url:'https://example.com/source',version:'确认于 2026-11-09'}]);
+    assert.equal(env.browser.state.detail.profile.id,'custom.role');assert.match(env.element('saved').textContent,/未关联/);
+  });
+});
+
+test('asset preview releases old URLs on leave and reloads the writer image on resources/persona return',async()=>{
+  await withEditor(async env=>{
+    env.element('type').value='asset'; await env.element('type').dispatch('change'); assert.equal(env.element('preview').hidden,false); const original=env.element('preview').src;
+    env.doc.dispatch('bilistream:notify-page-change',{detail:{page:'resources/knowledge'}}); assert.equal(env.element('preview').hidden,true);
+    env.doc.dispatch('bilistream:notify-page-change',{detail:{page:'resources/persona'}}); await settle(); assert.equal(env.element('preview').hidden,false);
+    assert.notEqual(env.element('preview').src,original); assert.equal(env.calls.filter(call=>call.action==='character_asset').length,2);
+  });
+});
+
+test('profile validation preserves oversized drafts and source links admit only HTTP(S)',()=>{
+  const profile={id:'valid',name:'name',aliases:[],context_aliases:[],description:'x'.repeat(8192),sources:[],variants:[]};
+  assert.throws(()=>validateCharacterProfile(profile),/8 KiB/); assert.equal(profile.description.length,8192);
+  assert.equal(characterUrl('javascript:alert(1)'),null); assert.equal(characterUrl('data:image/png;base64,AA=='),null); assert.equal(characterUrl('https://example.com/source'),'https://example.com/source');
+});
+
+test('association verification requires exact namespace, publication, revision and every typed field',()=>{
   const body={type:'asset',file:'sample.png',expected_revision:0,enabled:true,depicted:[],variant:'blue',source:'source',reference:false};
-  const data={...fixture('current'),associations:[{file:body.file,association:{...body},entry:{revision:1,value:{status:'user_confirmed'}}}]};
-  assert.equal(characterSaveMatches(data,{body,binding}),true);
-  assert.equal(characterSaveMatches({...data,shared_edit:{...metadata,binding:{writer:'ny',namespace:'b'.repeat(64)}}},{body,binding}),false);
+  const data={shared_edit:metadata,publication:'current',associations:[{file:body.file,association:{...body},entry:{revision:1,value:{status:'user_confirmed'}}}]};
+  assert.equal(characterSaveMatches(data,{body,binding}),true); assert.equal(characterSaveMatches({...data,shared_edit:changedMetadata},{body,binding}),false);
   assert.equal(characterSaveMatches({...data,publication:'pending'},{body,binding}),false);
   assert.equal(characterSaveMatches({...data,associations:[{...data.associations[0],association:{...body,variant:'other'}}]},{body,binding}),false);
 });

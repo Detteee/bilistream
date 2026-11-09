@@ -8,7 +8,9 @@ const call = (name, query = {}, mode = 'populated') => historyRoute(`/api/histor
 
 test('history fixtures follow the contract shapes', () => {
   const [, status] = call('status');
-  assert.deepEqual(Object.keys(status.data.retention), ['raw_days', 'rollup_days', 'event_days', 'event_rows']);
+  assert.deepEqual(Object.keys(status.data.retention), ['raw_days', 'rollup_days', 'event_days', 'tiers']);
+  assert.equal(status.data.retention.rollup_days, 730);
+  assert.deepEqual(status.data.retention.tiers.map(tier => tier.step_seconds), [60, 300, 900, 3600]);
   const [, summary] = call('summary', { from: NOW - 7 * 86400, to: NOW, bucket: '6h' });
   assert.equal(summary.data.buckets.length, 28);
   assert.deepEqual(Object.keys(summary.data.buckets[0].live_secs), ['YT', 'TW', 'NC']);
@@ -24,6 +26,11 @@ test('history fixtures follow the contract shapes', () => {
   const [, year] = call('stats', { from: NOW - 365 * 86400, to: NOW, max_points: 2000 });
   assert.ok(year.data.ts.length <= 2000, 'never more than max_points');
   assert.equal(stats.data.series.bitrate.mean.length, stats.data.ts.length);
+  for (const payload of [stats.data, year.data]) {
+    const precision = payload.resolution === 'raw' ? 10 : 60;
+    assert.equal(payload.step % precision, 0);
+    assert.ok(payload.ts.every(timestamp => timestamp % payload.step === 0));
+  }
 });
 
 test('history fixtures page events by keyset cursor, newest first', () => {
@@ -32,6 +39,51 @@ test('history fixtures page events by keyset cursor, newest first', () => {
   const all = [...first.data.items, ...second.data.items];
   assert.equal(new Set(all.map(e => e.id)).size, 8);
   assert.ok(all.every((e, i) => i === 0 || all[i - 1].at >= e.at));
+});
+
+test('history coverage follows the generated archive and local status agrees with its node', () => {
+  const previousDays = process.env.MOCK_HISTORY_DAYS;
+  try {
+    for (const days of [21, 730]) {
+      process.env.MOCK_HISTORY_DAYS = String(days);
+      const range = { from: NOW - 730 * 86400, to: NOW, limit: 500 };
+      const sessions = [];
+      let cursor;
+      do {
+        const response = call('sessions', { ...range, ...(cursor ? { cursor } : {}) })[1].data;
+        sessions.push(...response.items);
+        cursor = response.next_cursor;
+      } while (cursor);
+      const summary = call('summary', { ...range, bucket: 'day' })[1].data;
+      const status = call('status')[1].data;
+      assert.equal(summary.coverage.from, Math.min(...sessions.map(session => session.started_at)));
+      assert.ok(NOW - summary.coverage.from > (days - 2) * 86400);
+      assert.ok(NOW - summary.coverage.from < days * 86400);
+      for (const node of ['local', 'tokyo-1']) {
+        assert.equal(summary.coverage.per_node[node], Math.min(...sessions.filter(session => session.node === node).map(session => session.started_at)));
+      }
+      assert.equal(status.oldest_at, summary.coverage.per_node.local);
+      assert.equal(status.recording_since, status.oldest_at);
+      assert.equal(status.rows.sessions, sessions.filter(session => session.node === 'local').length);
+    }
+  } finally {
+    if (previousDays === undefined) delete process.env.MOCK_HISTORY_DAYS;
+    else process.env.MOCK_HISTORY_DAYS = previousDays;
+  }
+});
+
+test('an explicit hourly two-year fixture reports bounded buckets without truncating totals', () => {
+  const range = { from: NOW - 730 * 86400, to: NOW };
+  const hourly = call('summary', { ...range, bucket: 'hour' })[1].data;
+  const daily = call('summary', { ...range, bucket: 'day' })[1].data;
+  assert.equal(hourly.buckets.length, 731);
+  assert.equal(hourly.buckets_truncated, true);
+  assert.equal(daily.buckets.length, 730);
+  assert.equal(daily.buckets_truncated, undefined);
+  assert.equal(daily.prev_available, false);
+  assert.equal(daily.prev_kpis, null);
+  assert.deepEqual(hourly.kpis, daily.kpis);
+  assert.deepEqual(hourly.rankings, daily.rankings);
 });
 
 test('history fixtures group events the way the server does', () => {
@@ -71,7 +123,8 @@ test('empty mode summary counts nothing and never goes negative', () => {
   const d = body.data;
   assert.equal(d.kpis.sessions, 0);
   assert.equal(d.kpis.live_secs, 0);
-  assert.equal(d.prev_kpis.sessions, 0);
+  assert.equal(d.prev_available, false);
+  assert.equal(d.prev_kpis, null);
   assert.deepEqual(d.buckets, []);
   assert.deepEqual(d.per_node, []);
   assert.equal(d.reliability.clean, 0);

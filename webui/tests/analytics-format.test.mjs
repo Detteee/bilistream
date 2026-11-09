@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
-  formatOffset, formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine,
+  formatOffset, formatDelta, resolutionLabel, displayStepLabel, precisionLine, bucketFor, presetRange, customRange, HISTORY_MAX_DAYS, retentionLine, retentionTierRows, coverageLine,
   stripCells, sparkPath, ringArcs, endReasonLabel, sessionEnd,
   relaySecs, channelShareKey, channelRankKey, areaShareKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel,
   bandRange, plotX, REASON_MAX, reasonLabel, reasonRows, letterMark, photoIndex, photoFor,
@@ -47,7 +47,8 @@ test('offset label and coverage line', () => {
   assert.equal(formatOffset(-5), '(UTC−5)');
   assert.equal(formatOffset(0), '(UTC+0)');
   assert.equal(coverageLine(null, NOW), '尚未开始记录');
-  assert.equal(coverageLine(at(2026, 9, 1, 0, 0), NOW, 'tokyo-1', 8), '10-01 00:00 ～ 10-11 16:30 (UTC+8) · tokyo-1');
+  assert.equal(coverageLine(at(2026, 9, 1, 0, 0), NOW, 'tokyo-1', 8), '现存覆盖：2026-10-01 00:00 ～ 2026-10-11 16:30 (UTC+8) · tokyo-1');
+  assert.equal(coverageLine(at(2024, 9, 11, 16, 30), NOW, '全部节点', 8), '现存覆盖：2024-10-11 16:30 ～ 2026-10-11 16:30 (UTC+8) · 全部节点');
 });
 
 test('formatDelta signs and tones', () => {
@@ -58,22 +59,82 @@ test('formatDelta signs and tones', () => {
   assert.deepEqual(formatDelta(null), { text: DASH, tone: '' });
 });
 
-test('resolution, buckets and preset ranges follow the W9 table', () => {
-  assert.equal(resolutionLabel('raw'), '原始采样');
-  assert.equal(resolutionLabel('1m'), '每分钟汇总');
+test('resolution labels distinguish all retained tiers and unknown inputs', () => {
+  for (const [resolution, label] of [['raw', '原始采样'], ['1m', '每分钟汇总'], ['5m', '每 5 分钟汇总'], ['15m', '每 15 分钟汇总'], ['1h', '每小时汇总']]) {
+    assert.equal(resolutionLabel(resolution), label);
+  }
+  for (const unknown of [null, undefined, '', 'mixed', 'day', 60, 'toString']) assert.equal(resolutionLabel(unknown), '未知');
+});
+
+test('display steps are separate from the returned source resolution', () => {
+  for (const [step, label] of [[10, '每 10 秒'], [60, '每 1 分钟'], [90, '每 90 秒'], [300, '每 5 分钟'], [900, '每 15 分钟'], [3600, '每 1 小时'], [21600, '每 6 小时'], [86400, '每 1 天'], [172800, '每 2 天']]) {
+    assert.equal(displayStepLabel(step), label);
+  }
+  for (const invalid of [null, undefined, '3600', 0, -1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) assert.equal(displayStepLabel(invalid), '未知');
+  assert.equal(precisionLine({ resolution: '5m', step: 21600 }), '显示步长：每 6 小时 · 数据精度：每 5 分钟汇总');
+  assert.equal(precisionLine({ resolution: '1m', step: 86400 }), '显示步长：每 1 天 · 数据精度：每分钟汇总');
+  assert.equal(precisionLine({ resolution: '1h' }), '显示步长：未知 · 数据精度：每小时汇总');
+  assert.equal(precisionLine({ step: 60 }), '显示步长：每 1 分钟 · 数据精度：未知');
+  assert.equal(precisionLine(null), '显示步长：未知 · 数据精度：未知');
+});
+
+test('range presets retain short buckets and support fixed 365-day and 730-day years', () => {
   assert.equal(bucketFor({ preset: '24h' }).bucket, 'hour');
   assert.equal(bucketFor({ preset: '7d' }).bucket, '6h');
-  assert.equal(bucketFor({ preset: '30d' }).bucket, 'day');
+  for (const preset of ['30d', '90d', '1y', '2y']) assert.equal(bucketFor({ preset }).bucket, 'day');
   assert.equal(bucketFor({ preset: 'custom', from: 0, to: 3 * 86400 }).bucket, 'hour');
   assert.equal(bucketFor({ preset: 'custom', from: 0, to: 3 * 86400 + 1 }).bucket, 'day');
-  assert.deepEqual(presetRange('7d', 1_000_000), { preset: '7d', from: 1_000_000 - 7 * 86400, to: 1_000_000 });
-  assert.throws(() => presetRange('1y'));
+  for (const [preset, days] of [['24h', 1], ['7d', 7], ['30d', 30], ['90d', 90], ['1y', 365], ['2y', 730]]) {
+    assert.deepEqual(presetRange(preset, NOW), { preset, from: NOW - days * 86400, to: NOW });
+  }
+  assert.equal(HISTORY_MAX_DAYS, 730);
+  for (const unknown of ['3y', 'custom', 'toString', undefined]) assert.throws(() => presetRange(unknown));
+});
+
+test('custom ranges use the shared 730-day bound regardless of local retention', () => {
+  const now = at(2026, 10, 8);
+  for (const localRetention of [1, 90, 730, 1000, undefined]) {
+    assert.deepEqual(customRange('2024-11-08', '2026-11-07', localRetention, now), { preset: 'custom', from: now - 730 * 86400, to: now });
+    assert.ok(customRange('2024-11-07', '2026-11-07', localRetention, now).error);
+    assert.ok(customRange('2024-11-07', '2024-11-07', localRetention, now).error, 'a short range beyond the age bound is rejected');
+  }
+  assert.deepEqual(customRange('2025-02-01', '2025-02-01', 1, now), { preset: 'custom', from: at(2025, 1, 1), to: at(2025, 1, 2) });
+  for (const invalid of ['', '2025-02-29', '2026-02-30', '2026-13-01', '2026-00-01', '2026-11-00', '2026-11-32']) {
+    assert.ok(customRange(invalid, '2026-11-07', 730, now).error);
+    assert.ok(customRange('2025-01-01', invalid, 730, now).error);
+  }
+});
+
+test('inclusive custom end dates follow local calendar days across DST', () => {
+  const previous = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    const now = at(2026, 10, 8);
+    const spring = customRange('2026-03-08', '2026-03-08', undefined, now);
+    const autumn = customRange('2026-11-01', '2026-11-01', undefined, now);
+    assert.equal(spring.from, at(2026, 2, 8));
+    assert.equal(spring.to, at(2026, 2, 9));
+    assert.equal(spring.to - spring.from, 23 * 3600);
+    assert.equal(autumn.to, at(2026, 10, 2));
+    assert.equal(autumn.to - autumn.from, 25 * 3600);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
 });
 
 test('retention line reads the API values', () => {
-  const line = '保留期限：原始采样 7 天 · 每分钟汇总 90 天 · 事件 180 天（最多 200,000 条）。';
+  const line = '本节点生效保留：原始采样 7 天 · 指标 90 天 · 逐条明细 180 天。';
   assert.equal(retentionLine({ raw_days: 7, rollup_days: 90, event_days: 180, event_rows: 200000 }), line);
   assert.match(retentionLine(null), /原始采样 -- 天/);
+  assert.deepEqual(retentionTierRows({ tiers: [
+    { from_days: 0, to_days: 30, step_seconds: 60 }, { from_days: 30, to_days: 90, step_seconds: 300 },
+    { from_days: 90, to_days: 365, step_seconds: 900 }, { from_days: 365, to_days: 730, step_seconds: 3600 },
+  ] }), [
+    { age: '0–30 天', precision: '每 1 分钟' }, { age: '30–90 天', precision: '每 5 分钟' },
+    { age: '90–365 天', precision: '每 15 分钟' }, { age: '365–730 天', precision: '每 1 小时' },
+  ]);
+  assert.deepEqual(retentionTierRows(null), []);
 });
 
 test('stripCells paints worst state per cell and hatches before coverage', () => {

@@ -46,10 +46,10 @@ export function formatClockShort(sec) {
 }
 
 // `MM-DD HH:mm`, with the year in front once it is more than a year old.
-export function formatAbsolute(sec, nowSec = Date.now() / 1000) {
+export function formatAbsolute(sec, nowSec = Date.now() / 1000, withYear = nowSec - sec > 365 * 86400) {
   if (!isNum(sec)) return DASH;
   const base = `${formatMonthDay(sec)} ${formatClockShort(sec)}`;
-  return nowSec - sec > 365 * 86400 ? `${new Date(sec * 1000).getFullYear()}-${base}` : base;
+  return withYear ? `${new Date(sec * 1000).getFullYear()}-${base}` : base;
 }
 
 export function formatRelative(sec, nowSec = Date.now() / 1000) {
@@ -81,33 +81,59 @@ export function formatDelta(value, unit = '', invert = false) {
 }
 
 export function resolutionLabel(resolution) {
-  return resolution === 'raw' ? '原始采样' : '每分钟汇总';
+  switch (resolution) {
+    case 'raw': return '原始采样';
+    case '1m': return '每分钟汇总';
+    case '5m': return '每 5 分钟汇总';
+    case '15m': return '每 15 分钟汇总';
+    case '1h': return '每小时汇总';
+    default: return '未知';
+  }
 }
 
 const DAY = 86400;
-// W9 table. `range` is { preset: '24h' | '7d' | '30d' | 'custom', from, to }.
+export const HISTORY_MAX_DAYS = 730;
+const PRESET_DAYS = Object.freeze({ '24h': 1, '7d': 7, '30d': 30, '90d': 90, '1y': 365, '2y': HISTORY_MAX_DAYS });
+
+export function displayStepLabel(step) {
+  if (!Number.isSafeInteger(step) || step <= 0) return '未知';
+  for (const [seconds, unit] of [[DAY, '天'], [3600, '小时'], [60, '分钟'], [1, '秒']]) {
+    if (step % seconds === 0) return `每 ${formatCount(step / seconds)} ${unit}`;
+  }
+}
+
+export function precisionLine(stats) {
+  return `显示步长：${displayStepLabel(stats?.step)} · 数据精度：${resolutionLabel(stats?.resolution)}`;
+}
+
 export function bucketFor(range) {
   if (range?.preset === '24h') return { bucket: 'hour', label: '每小时' };
   if (range?.preset === '7d') return { bucket: '6h', label: '每 6 小时' };
-  if (range?.preset === '30d') return { bucket: 'day', label: '每天' };
+  if (['30d', '90d', '1y', '2y'].includes(range?.preset)) return { bucket: 'day', label: '每天' };
   return isNum(range?.to) && isNum(range?.from) && range.to - range.from > 3 * DAY ? { bucket: 'day', label: '每天' } : { bucket: 'hour', label: '每小时' };
 }
 
 export function presetRange(preset, nowSec = Math.floor(Date.now() / 1000)) {
-  const span = { '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY }[preset];
-  if (!span) throw new Error(`unknown range preset: ${preset}`);
+  if (!Object.hasOwn(PRESET_DAYS, preset)) throw new Error(`unknown range preset: ${preset}`);
+  const span = PRESET_DAYS[preset] * DAY;
   return { preset, from: nowSec - span, to: nowSec };
 }
 
 // Retention copy from /api/history/status `retention`.
 export function retentionLine(retention) {
   const r = retention || {};
-  return `保留期限：原始采样 ${orDash(r.raw_days)} 天 · 每分钟汇总 ${orDash(r.rollup_days)} 天 · 事件 ${orDash(r.event_days)} 天（最多 ${orDash(r.event_rows)} 条）。`;
+  return `本节点生效保留：原始采样 ${orDash(r.raw_days)} 天 · 指标 ${orDash(r.rollup_days)} 天 · 逐条明细 ${orDash(r.event_days)} 天。`;
+}
+
+export function retentionTierRows(retention) {
+  return (Array.isArray(retention?.tiers) ? retention.tiers : [])
+    .filter(tier => isNum(tier?.from_days) && isNum(tier.to_days) && tier.from_days >= 0 && tier.to_days > tier.from_days)
+    .map(tier => ({ age: `${formatCount(tier.from_days)}–${formatCount(tier.to_days)} 天`, precision: displayStepLabel(tier.step_seconds) }));
 }
 
 export function coverageLine(from, to, scopeLabel = '全部节点', offset = localHourOffset(), nowSec = to) {
   if (!isNum(from)) return '尚未开始记录';
-  return `${formatRange(from, to, nowSec)} ${formatOffset(offset)} · ${scopeLabel}`;
+  return `现存覆盖：${formatAbsolute(from, nowSec, true)} ～ ${formatAbsolute(to, nowSec, true)} ${formatOffset(offset)} · ${scopeLabel}`;
 }
 
 // Relay health strip (W8/W9). Worst state per cell wins:
@@ -322,10 +348,8 @@ export function formatSessionDuration(secs) {
   return `${total} 秒`;
 }
 
-// Tier the server should answer with (design §9, W3): raw only when the range
-// is ≤ 3 days AND lies entirely inside retention.raw_days; otherwise 1-minute
-// rollups. Used for the caption until stats.resolution arrives, and to flag a
-// server answer that disagrees.
+// Legacy raw-versus-minute rule retained for the synthetic baseline tests.
+// Display captions use only the returned stats.resolution and stats.step.
 export function expectedResolution(from, to, retention, nowSec = Date.now() / 1000) {
   const rawDays = retention?.raw_days;
   if (!isNum(from) || !isNum(to) || !isNum(rawDays) || !(to > from)) return '1m';
@@ -334,18 +358,24 @@ export function expectedResolution(from, to, retention, nowSec = Date.now() / 10
 
 // Custom range from two <input type="date"> values (local days, end day
 // inclusive). Errors use the W5 copy.
-export function customRange(fromDate, toDate, rollupDays, nowSec = Math.floor(Date.now() / 1000)) {
+export function customRange(fromDate, toDate, _localRetentionDays, nowSec = Math.floor(Date.now() / 1000)) {
   const parse = text => {
-    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text || '');
-    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime() / 1000 : NaN;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text || '');
+    if (!match) return NaN;
+    const year = Number(match[1]);
+    const month = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    const date = new Date(year, month, day);
+    return date.getFullYear() === year && date.getMonth() === month && date.getDate() === day ? date.getTime() / 1000 : NaN;
   };
   const from = parse(fromDate);
   const endDay = parse(toDate);
   if (!isNum(from) || !isNum(endDay)) return { error: '请选择开始日期和结束日期' };
-  const to = Math.min(nowSec, endDay + DAY);
+  const end = new Date(endDay * 1000);
+  end.setDate(end.getDate() + 1);
+  const to = Math.min(nowSec, end.getTime() / 1000);
   if (!(to > from)) return { error: '开始日期须早于结束日期' };
-  const limit = isNum(rollupDays) ? rollupDays : 90;
-  if (to - from > limit * DAY || from < nowSec - limit * DAY) return { error: `最长 ${limit} 天（按当前保留设置）` };
+  if (to - from > HISTORY_MAX_DAYS * DAY || from < nowSec - HISTORY_MAX_DAYS * DAY) return { error: `仅可查询最近 ${HISTORY_MAX_DAYS} 天` };
   return { preset: 'custom', from, to };
 }
 

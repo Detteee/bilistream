@@ -2,6 +2,9 @@
 use super::*;
 use tokio::sync::{mpsc, Notify};
 
+#[path = "character_profiles.rs"]
+mod character_profiles;
+
 const NEW_ADMIN: &str = "SYNTHETICNEWADMIN000000000000001";
 const OLD_HISTORY: &str = "旧管理员独有的合成私聊记录";
 
@@ -254,9 +257,12 @@ impl BarrierServer {
         }
     }
     async fn request(&mut self) -> String {
+        self.request_with_diagnostics(|| Value::Null).await
+    }
+    async fn request_with_diagnostics(&mut self, diagnose: impl FnOnce() -> Value) -> String {
         tokio::time::timeout(Duration::from_secs(3), self.observed.recv())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("barrier request must arrive: {error}; {}", diagnose()))
             .unwrap()
     }
 }
@@ -299,13 +305,17 @@ fn group_mode(store: &Store, mode: crate::notify::config::AssistantMode) {
 }
 
 async fn group_done(worker: &Worker) {
+    group_done_with_diagnostics(worker, || Value::Null).await;
+}
+
+async fn group_done_with_diagnostics(worker: &Worker, diagnose: impl FnOnce() -> Value) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while memory::Memory::scope_busy(&worker.llm_memory, memory::Scope::Group(1)) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
     .await
-    .expect("group reply must finish");
+    .unwrap_or_else(|error| panic!("group reply must finish: {error}; {}", diagnose()));
 }
 
 async fn install_forbidden(store: &Arc<Store>, text: &str, operation: &str) {
@@ -782,8 +792,19 @@ async fn learned_interaction_preference_reaches_only_its_real_author_in_generati
             now + index as u64 * 5,
         )
         .unwrap();
+        let started = (
+            std::time::Instant::now(),
+            mock.state.lock().unwrap().token_calls,
+        );
         worker.handle_gateway_event(event).await;
-        group_done(&worker).await;
+        group_done_with_diagnostics(&worker, || {
+            worker_wait_diagnostics(&worker, &relay, &mock, started)
+        })
+        .await;
+        eprintln!(
+            "worker_wait learned_preference turn={index} {}",
+            worker_wait_diagnostics(&worker, &relay, &mock, started)
+        );
     }
     assert_eq!(mock.messages().len(), 2);
     let requests = relay.requests();
@@ -983,12 +1004,28 @@ async fn model_failure_fallback_waiting_for_token_keeps_the_semantic_context_gua
         now,
     )
     .unwrap();
+    let started = (
+        std::time::Instant::now(),
+        mock.state.lock().unwrap().token_calls,
+    );
     worker.handle_gateway_event(event).await;
-    assert_eq!(barrier.request().await, "/app/getAppAccessToken");
+    assert_eq!(
+        barrier
+            .request_with_diagnostics(|| worker_wait_diagnostics(&worker, &relay, &mock, started))
+            .await,
+        "/app/getAppAccessToken"
+    );
+    eprintln!(
+        "worker_wait fallback_token_arrived {}",
+        worker_wait_diagnostics(&worker, &relay, &mock, started)
+    );
     assert_eq!(relay.calls(), 1);
     learning::revert(&store, &entry.change_id, entry.revision, "fallback_revert").unwrap();
     barrier.release.notify_one();
-    group_done(&worker).await;
+    group_done_with_diagnostics(&worker, || {
+        worker_wait_diagnostics(&worker, &relay, &mock, started)
+    })
+    .await;
     assert!(barrier.observed.try_recv().is_err());
     assert!(mock.messages().is_empty());
 }

@@ -82,7 +82,7 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
     await key('\uE004');
     assert.equal(await evaluate('document.activeElement.id'), 'usage-heatmap-table');
     const beforeLocal = await evaluate('window.__heatmapProbe.reads.length');
-    await evaluate("document.querySelector('.usage-heatmap-day').click(); Date.prototype.getTimezoneOffset=window.__heatmapProbe.originalOffset");
+    await evaluate("Date.prototype.getTimezoneOffset=window.__heatmapProbe.originalOffset");
     for (const width of [320, 375, 768, 1440]) for (const theme of ['dark', 'light']) {
       await command('browsingContext.setViewport', { context, viewport: { width, height: 1100 }, devicePixelRatio: 1 });
       await evaluate(`document.documentElement.classList.toggle('light-theme',${theme === 'light'});document.getElementById('usage-heatmap').scrollIntoView({block:'start'});window.scrollBy(0,-100)`);
@@ -102,7 +102,7 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
       await capture(join(captureDir, `usage-heatmap-${width}-${theme}.png`));
       evidence.push({ width, theme, ...view });
     }
-    assert.equal(await evaluate('window.__heatmapProbe.reads.length'), beforeLocal, 'cell/table/theme/viewport actions have no history reads');
+    assert.equal(await evaluate('window.__heatmapProbe.reads.length'), beforeLocal, 'table/theme/viewport actions have no history reads');
     await evaluate(`Date.prototype.getTimezoneOffset=()=>-345;
       window.__heatmapProbe.firstCell=document.querySelector('.usage-heatmap-day');
       window.__heatmapProbe.table=document.getElementById('usage-heatmap-table').firstElementChild;

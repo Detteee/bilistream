@@ -193,7 +193,7 @@ test('coverage surfaces missing nodes, disabled local history, loss and retained
   assert.ok(notes.some(note => note === '3 条历史事件未保存，计量覆盖可能不完整。'));
   assert.ok(notes.some(note => note.includes('不代表全部消耗')));
   assert.ok(notes.some(note => note.includes('现存记录')));
-  assert.equal(coverageNotes(null, { enabled: false }, '').length, 0, 'local disabled does not describe every cluster node');
+  assert.deepEqual(coverageNotes(null, { enabled: false }, ''), ['本节点记录已关闭，已有历史仍可读取。'], 'recorder metadata explicitly describes only this node');
 });
 
 test('context query keeps the exact source and strips unrelated filters', () => {

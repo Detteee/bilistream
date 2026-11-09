@@ -1,5 +1,5 @@
 import uPlot from 'uplot';
-import { formatCount, formatPercent, formatAbsolute, formatRange, formatMonthDay, formatClockShort } from './analytics-format.js';
+import { formatCount, formatPercent, formatAbsolute, formatMonthDay, formatClockShort, customRange } from './analytics-format.js';
 import {
   PURPOSES, SCENES, compactTokens, exactTokens, tokenNumber, purposeName, purposeOf, sceneName,
   outcomeName, usageStateName, modelPair, parseModelPair, modelSettingsTarget, summaryMetrics, activityCounts, totalValue, trendRows,
@@ -8,6 +8,7 @@ import {
 } from './analytics-usage-format.js';
 import { createUsageData } from './analytics-usage-data.js';
 import { dailyUsage, dailyUsageText, dailyUsageDescription } from './analytics-usage-heatmap.js';
+import { calendarDate, calendarRangeLabel, rangeInputValues, calendarNavigation, bindCalendarKeys } from './analytics-calendar.js';
 
 const STAGES = {
   initial: '首次请求', tool_continuation: '工具续轮', fallback: '回退重试', image_facts: '图片识别',
@@ -100,6 +101,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   const get = id => container.querySelector(`#usage-${id}`);
   const filters = { days: '7', scene: '', display_group: '', pair: '', scope: '', extra: {} };
   let range = null;
+  const timezone = -new Date().getTimezoneOffset();
   let active = false;
   let tab = 'overview';
   let selected = null;
@@ -112,6 +114,9 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   let trendIndex = 0;
   let daily = null;
   let dayRange = '';
+  let calendarSelection = {};
+  let navigationVersion = 0;
+  const rangeReturns = [];
   const dayCells = new Map();
   const signatures = new Map();
   const modelOptions = new Map();
@@ -149,11 +154,12 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   const heatmapInfo = note('');
   heatmapInfo.id = 'usage-heatmap-info';
   const heatmapFigure = element('figure', 'usage-heatmap-figure');
+  const heatmapNavigation = element('div');
   const heatmapScroll = element('div', 'usage-heatmap-scroll');
   const heatmapMonths = element('div', 'usage-heatmap-months');
   const heatmapGrid = element('div', 'usage-heatmap-grid');
-  heatmapScroll.setAttribute('aria-hidden', 'true');
   heatmapScroll.append(heatmapMonths, heatmapGrid);
+  bindCalendarKeys(heatmapGrid);
   const heatmapLegend = element('figcaption', 'usage-heatmap-legend');
   const heatmapScale = element('span', 'usage-heatmap-scale');
   heatmapLegend.append(heatmapScale);
@@ -184,7 +190,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   heatmapTable.setAttribute('role', 'region');
   heatmapTable.setAttribute('aria-label', '每日已知 Token 与请求记录');
   heatmapData.append(heatmapTable);
-  heatmap.body.append(heatmapStatus, heatmapInfo, heatmapFigure, heatmapData);
+  heatmap.body.append(heatmapStatus, heatmapInfo, heatmapNavigation, heatmapFigure, heatmapData);
   const purposes = panel('按用途', '当前筛选内的用量分布');
   purposes.box.id = 'usage-purposes';
   const models = panel('提供商与模型', '按实际请求模型统计');
@@ -221,7 +227,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       range = { from: to - Number(filters.days) * 86400, to };
     }
     return {
-      ...range, tz_offset_min: -new Date().getTimezoneOffset(), limit: 25,
+      from: range.from, to: range.to, tz_offset_min: timezone, limit: 25,
       ...(filters.scope ? { scope: filters.scope } : {}),
       ...(filters.scene ? { scene: filters.scene } : {}),
       ...(filters.display_group ? { display_group: filters.display_group } : {}),
@@ -230,17 +236,79 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   }
   function refresh(force = false) {
     if (!visible()) return;
-    get('range-label').textContent = formatRange(query().from, query().to);
+    const version = ++navigationVersion;
+    get('range-label').textContent = calendarRangeLabel(query().from, query().to);
     return data.refresh(query(), { force }).then(() => {
-      if (tab === 'context' && visible()) ensureContext(true);
+      if (version === navigationVersion && tab === 'context' && visible()) ensureContext(true);
     });
   }
+  function syncRangeControls() {
+    get('range').value = filters.days;
+    get('custom').hidden = filters.days !== 'custom';
+    const values = rangeInputValues(query());
+    get('from').value = values.from;
+    get('to').value = values.to;
+    get('range-back').hidden = !rangeReturns.length;
+    for (const [id, field] of [['purpose', 'display_group'], ['scene', 'scene'], ['model', 'pair'], ['scope', 'scope']]) get(id).value = filters[field];
+  }
+  function rememberRange(focusId = document.activeElement?.id) {
+    const current = query();
+    rangeReturns.push({ filters: { ...filters, extra: { ...filters.extra } }, range: { from: current.from, to: current.to, fixed: true },
+      calendar: { ...calendarSelection }, tab, selected, scroll: window.scrollY, focusId,
+      tableOpen: heatmapData.open, tableScroll: heatmapTable.scrollTop });
+    if (rangeReturns.length > 8) rangeReturns.shift();
+  }
+  async function openDay(day, focusId) {
+    rememberRange(focusId);
+    filters.days = 'custom';
+    range = { from: day.from, to: day.to };
+    selected = null;
+    calendarSelection = {};
+    syncRangeControls();
+    const pending = refresh();
+    const version = navigationVersion;
+    switchTab('overview');
+    await pending;
+    if (!visible() || version !== navigationVersion) return;
+    requestCount.tabIndex = -1;
+    requestCount.focus({ preventScroll: true });
+    requestPanel.box.scrollIntoView({ block: 'start' });
+  }
+  async function restoreRange() {
+    const snapshot = rangeReturns.pop();
+    if (!snapshot) return;
+    Object.assign(filters, snapshot.filters);
+    range = snapshot.range;
+    calendarSelection = snapshot.calendar;
+    selected = snapshot.selected;
+    if (filters.days === 'batch' && !get('range').querySelector('option[value="batch"]')) get('range').append(new Option('批次时间范围', 'batch'));
+    syncRangeControls();
+    const pending = refresh();
+    const version = navigationVersion;
+    switchTab(snapshot.tab);
+    await pending;
+    if (!visible() || version !== navigationVersion) return;
+    heatmapData.open = snapshot.tableOpen;
+    heatmapTable.scrollTop = snapshot.tableScroll;
+    document.getElementById(snapshot.focusId)?.focus({ preventScroll: true });
+    window.scrollTo({ top: snapshot.scroll, behavior: 'instant' });
+  }
   function changeFilter(name, value) {
+    if (name === 'days' && value === 'custom') {
+      const current = query();
+      range = { from: current.from, to: current.to };
+      filters.days = value;
+      syncRangeControls();
+      return;
+    }
     filters[name] = value;
     if (name === 'days') {
       range = null;
       filters.extra = {};
+      calendarSelection = {};
+      rangeReturns.length = 0;
       get('range').querySelector('option[value="batch"]')?.remove();
+      syncRangeControls();
     }
     selected = null;
     if (name !== 'extra' && !filters.extra.batch_id) filters.extra = {};
@@ -282,10 +350,12 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     if (target) document.dispatchEvent(new CustomEvent(target.event, { detail: target.detail }));
   }
   function sameOperation(request) {
+    rememberRange();
     get('detail').close();
     filters.extra = { operation_id: request.started.attribution.operation_id };
     filters.display_group = filters.pair = filters.scene = '';
     get('purpose').value = get('model').value = get('scene').value = '';
+    syncRangeControls();
     switchTab('overview');
     refresh();
   }
@@ -297,9 +367,13 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     const controls = element('div', 'usage-actions');
     controls.append(button('查看上下文', () => openContext(request)), button('同流程请求', () => sameOperation(request)), button(modelSettingsTarget(request)?.label || '模型设置', () => openModel(request)));
     if (attribution.batch_id) controls.append(button('同学习批次', () => {
+      rememberRange();
+      syncRangeControls();
       get('detail').close(); changeFilter('extra', { batch_id: attribution.batch_id });
     }));
     if (attribution.memory_domain_ref) controls.append(button('同记忆域', () => {
+      rememberRange();
+      syncRangeControls();
       get('detail').close(); changeFilter('extra', { memory_domain_ref: attribution.memory_domain_ref });
     }));
     get('detail-body').replaceChildren(
@@ -446,11 +520,19 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   }
   function paintHeatmap(payload) {
     daily = dailyUsage(payload);
-    heatmapFigure.hidden = heatmapData.hidden = heatmapInfo.hidden = !daily.available;
+    heatmapFigure.hidden = heatmapData.hidden = heatmapInfo.hidden = heatmapNavigation.hidden = !daily.available;
     if (!daily.available) return;
-    const { days, timezone, maxTokens, overflow } = daily;
-    heatmapInfo.textContent = `按查询时区 ${timezone} 分日 · ${days[0].date} 至 ${days.at(-1).date} · ${days.length} 个自然日${days.some(day => day.partial) ? '，边界日仅含查询区间' : ''}。仅显示已记录的已知量；节点与记录覆盖见来源覆盖。`;
-    const key = `${days[0].at}:${days.at(-1).at}:${timezone}`;
+    const { timezone, maxTokens, overflow } = daily;
+    const navigation = calendarNavigation(daily.days, calendarSelection, (selection, focusId) => {
+      calendarSelection = selection;
+      paintHeatmap(payload);
+      document.getElementById(focusId)?.focus({ preventScroll: true });
+    }, { prefix: 'usage-calendar' });
+    const days = navigation.window.days;
+    calendarSelection = { year: navigation.window.year, month: navigation.window.month };
+    replaceKeepingFocus(heatmapNavigation, [navigation.node]);
+    heatmapInfo.textContent = `按查询时区 ${timezone} 分日 · ${days[0].date} 至 ${days.at(-1).date} · 显示 ${days.length} / ${daily.days.length} 个自然日${days.some(day => day.partial) ? '，边界日仅含查询区间' : ''}。仅显示已记录的已知量；节点与记录覆盖见来源覆盖。`;
+    const key = `${payload.query.from}:${payload.query.to}:${days[0].at}:${days.at(-1).at}:${timezone}`;
     if (dayRange !== key) {
       dayRange = key;
       dayCells.clear();
@@ -464,11 +546,12 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       for (let week = 0; week < weeks; week++) {
         const day = days[Math.max(0, week * 7 - pad)];
         const month = day.date.slice(0, 7);
-        months.push(element('span', 'usage-heatmap-month', month !== previousMonth ? `${Number(day.date.slice(5, 7))}月` : ''));
+        months.push(element('span', 'usage-heatmap-month', month !== previousMonth ? month : ''));
         previousMonth = month;
       }
       for (const day of days) {
-        const cell = element('span', 'usage-heatmap-day');
+        const cell = button('', () => openDay(day, `usage-calendar-day-${day.date}`), 'usage-heatmap-day');
+        cell.id = `usage-calendar-day-${day.date}`;
         cell.dataset.day = day.date;
         dayCells.set(day.at, cell);
         cells.push(cell);
@@ -484,6 +567,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       cell.toggleAttribute('data-partial', day.partial);
       cell.toggleAttribute('data-unknown', day.state !== 'unknown' && day.totals.unknown_total_attempts > 0);
       cell.title = dailyUsageDescription(day);
+      cell.setAttribute('aria-label', `${cell.title} · 查看当日请求`);
     }
     const scale = [];
     if (maxTokens > 0) {
@@ -497,15 +581,16 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       scale.push(element('span', '', `多 · 当前范围内相对量级，单日最高 ${exactTokens(maxTokens)} Token`));
     } else scale.push(element('span', '', overflow ? '计数超出可靠显示范围，暂不划分量级。' : '当前范围没有已知正值，暂不划分量级。'));
     heatmapScale.replaceChildren(...scale);
-    const rows = days.map(day => [
-      `${day.date} · 周${'一二三四五六日'[day.weekday]}`,
+    const rows = days.map(day => {
+      const choice = button(`${day.date} · 周${'一二三四五六日'[day.weekday]}`, () => openDay(day, `usage-calendar-table-${day.date}`), 'usage-link');
+      choice.id = `usage-calendar-table-${day.date}`;
+      return [choice,
       `${day.interval}${day.partial ? ' · 部分日' : ''}`,
       dailyUsageText(day),
       ...['attempts', 'unknown_total_attempts', 'pending_attempts', 'failed_attempts'].map(field => day.state === 'overflow' ? '无法可靠合计' : exactTokens(day.totals[field])),
-    ]);
-    const scrollTop = heatmapTable.scrollTop;
-    heatmapTable.replaceChildren(table(['日期', '查询交集（左含右不含）', '已知用量', '请求数', '总量未知', '进行中', '未成功'], rows));
-    heatmapTable.scrollTop = scrollTop;
+      ];
+    });
+    replaceKeepingFocus(heatmapTable, [table(['日期', '查询交集（左含右不含）', '已知用量', '请求数', '总量未知', '进行中', '未成功'], rows)]);
   }
   function chartData() {
     return [trend.map(row => row.at), ...['total', 'output', 'input'].map(key => trend.map(row => !row.known ? null : key === 'output' ? row.input + row.output : row[key]))];
@@ -536,7 +621,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       axes: [
         { stroke: color('--text-mute'), grid: { show: false }, ticks: { show: false }, font: '11px system-ui', size: 32,
           splits: plot => trend.filter((row, index) => index % Math.max(1, Math.ceil(trend.length / Math.max(2, plot.width / 85))) === 0).map(row => row.at),
-          values: (plot, values) => values.map(value => step >= 86400 ? formatMonthDay(value) : `${formatMonthDay(value)} ${formatClockShort(value)}`) },
+          values: (plot, values) => values.map(value => step >= 86400 ? calendarDate(value, data.state.summary?.query?.tz_offset_min) : `${formatMonthDay(value)} ${formatClockShort(value)}`) },
         { stroke: color('--text-mute'), grid: { stroke: color('--line'), width: 1 }, ticks: { show: false }, font: '11px system-ui', size: 46, values: (plot, values) => values.map(compactTokens) },
       ],
       series: [{}, series('已知总量', color('--warn')), series('输入与输出', color('--brand')), series('输入', color('--teal'))],
@@ -646,17 +731,29 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
 
   for (const [id, field] of [['range', 'days'], ['purpose', 'display_group'], ['scene', 'scene'], ['model', 'pair'], ['scope', 'scope']]) get(id).addEventListener('change', event => changeFilter(field, event.target.value));
   for (const name of ['overview', 'context']) get(`tab-${name}`).addEventListener('click', () => switchTab(name));
-  get('refresh').addEventListener('click', () => { if (filters.days !== 'batch') range = null; refresh(true); });
+  get('apply').addEventListener('click', () => {
+    const result = customRange(get('from').value, get('to').value);
+    get('custom-error').textContent = result.error || '';
+    if (result.error) return;
+    range = { from: result.from, to: result.to };
+    filters.days = 'custom';
+    calendarSelection = {};
+    rangeReturns.length = 0;
+    selected = null;
+    syncRangeControls();
+    refresh();
+  });
+  get('range-back').addEventListener('click', restoreRange);
+  get('refresh').addEventListener('click', () => { if (!['batch', 'custom'].includes(filters.days) && !range?.fixed) range = null; refresh(true); });
   get('reset').addEventListener('click', () => {
     if (filters.days === 'batch') {
-      filters.days = '7';
-      range = null;
+      filters.days = 'custom';
       get('range').querySelector('option[value="batch"]')?.remove();
-      get('range').value = '7';
     }
     Object.assign(filters, { scene: '', display_group: '', pair: '', scope: '', extra: {} });
     for (const id of ['scene', 'purpose', 'model', 'scope']) get(id).value = '';
     selected = null;
+    syncRangeControls();
     refresh();
   });
   get('context-select').addEventListener('change', event => {
@@ -682,11 +779,14 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       themeObserver = new MutationObserver(() => { destroyChart(); drawChart(); });
       themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
       if (target) {
+        if (data.state.query) rememberRange();
         Object.assign(filters, { days: 'batch', scene: '', display_group: '', pair: '', scope: target.scope, extra: { batch_id: target.batch_id } });
         range = { from: target.from, to: target.to };
         selected = null;
+        calendarSelection = {};
         if (!get('range').querySelector('option[value="batch"]')) get('range').append(new Option('批次时间范围', 'batch'));
         get('range').value = 'batch';
+        syncRangeControls();
         for (const id of ['scene', 'purpose', 'model']) get(id).value = '';
         switchTab('overview');
         refresh();

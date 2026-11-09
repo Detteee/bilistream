@@ -174,16 +174,14 @@ pub(crate) fn clear(
     Ok(removed)
 }
 
-pub(crate) fn prune(conn: &Connection, before: i64, cap: u64) -> rusqlite::Result<usize> {
-    let count: i64 = conn.query_row("SELECT count(*) FROM ai_attempts", [], |row| row.get(0))?;
-    let mut over = count.saturating_sub(cap.min(i64::MAX as u64) as i64).max(0);
+pub(crate) fn prune(conn: &Connection, before: i64) -> rusqlite::Result<usize> {
     let mut removed = 0;
     for _ in 0..4 {
         if !super::super::maintain::admit_maintenance(conn)? {
             break;
         }
         let transaction = conn.unchecked_transaction()?;
-        let mut rows = {
+        let rows = {
             let mut statement = transaction.prepare(
                 "SELECT started_at,attempt_id FROM ai_attempts WHERE started_at<?1 ORDER BY started_at,attempt_id LIMIT ?2",
             )?;
@@ -194,14 +192,6 @@ pub(crate) fn prune(conn: &Connection, before: i64, cap: u64) -> rusqlite::Resul
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             selected
         };
-        if rows.is_empty() && over > 0 {
-            let mut statement = transaction.prepare("SELECT started_at,attempt_id FROM ai_attempts ORDER BY started_at,attempt_id LIMIT ?1")?;
-            rows = statement
-                .query_map([over.min(super::super::maintain::BATCH)], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-        }
         let mut fence = (before, String::new());
         for (at, id) in &rows {
             transaction.execute("DELETE FROM ai_attempts WHERE attempt_id=?1", [id])?;
@@ -216,7 +206,6 @@ pub(crate) fn prune(conn: &Connection, before: i64, cap: u64) -> rusqlite::Resul
         )?;
         transaction.commit()?;
         removed += rows.len();
-        over = over.saturating_sub(rows.len() as i64);
         if rows.is_empty() {
             break;
         }

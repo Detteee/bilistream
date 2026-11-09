@@ -15,7 +15,7 @@ export function usageNavigationTarget(detail, now = Math.floor(Date.now() / 1000
   if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null;
   const { batchId, from, to, scope = 'cluster' } = detail;
   if (typeof batchId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(batchId) || scope !== 'cluster') return null;
-  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || from >= to || to > now + 60 || to - from > 90 * 86400) return null;
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || from >= to || to > now + 60 || to - from > 730 * 86400) return null;
   return { batch_id: batchId, from, to, scope: 'cluster' };
 }
 

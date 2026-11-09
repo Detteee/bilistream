@@ -40,6 +40,14 @@ async fn accept_judgement(worker: &mut Worker) {
 }
 
 async fn terminal(worker: &Worker, id: &str) -> participation::DecisionOutcome {
+    terminal_with_diagnostics(worker, id, || Value::Null).await
+}
+
+async fn terminal_with_diagnostics(
+    worker: &Worker,
+    id: &str,
+    diagnose: impl FnOnce() -> Value,
+) -> participation::DecisionOutcome {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let result = worker
@@ -62,7 +70,12 @@ async fn terminal(worker: &Worker, id: &str) -> participation::DecisionOutcome {
         }
     })
     .await
-    .expect("reply/decline must finish and release its slot")
+    .unwrap_or_else(|error| {
+        panic!(
+            "reply/decline must finish and release its slot: {error}; {}",
+            diagnose()
+        )
+    })
 }
 
 #[tokio::test]
@@ -491,12 +504,23 @@ async fn a_partially_delivered_reply_adds_pressure_once_and_records_only_its_sen
         tick_the_assistant(&store);
         tune(&store, 0, None);
         let (mut worker, now) = worker_with(&store).await;
+        let started = (
+            std::time::Instant::now(),
+            mock.state.lock().unwrap().token_calls,
+        );
         worker
             .handle_gateway_event(at("<@!BOTID> 请详细回答", "chunked", now))
             .await;
         assert_eq!(
-            terminal(&worker, "chunked").await,
+            terminal_with_diagnostics(&worker, "chunked", || {
+                worker_wait_diagnostics(&worker, &relay, &mock, started)
+            })
+            .await,
             participation::DecisionOutcome::Sent
+        );
+        eprintln!(
+            "worker_wait partial_reply later_fails={later_fails} {}",
+            worker_wait_diagnostics(&worker, &relay, &mock, started)
         );
         assert_eq!(relay.calls(), 1);
         assert_eq!(mock.messages().len(), 2);

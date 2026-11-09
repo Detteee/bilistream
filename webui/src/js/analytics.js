@@ -12,23 +12,24 @@
 import uPlot from 'uplot';
 import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
-  formatDelta, resolutionLabel, bucketFor, presetRange, retentionLine, coverageLine, stripCells, sparkPath,
+  formatDelta, precisionLine, bucketFor, presetRange, retentionLine, retentionTierRows, coverageLine, stripCells, sparkPath,
   ringArcs, biliStateLabel, rangeAudience, watchedSourceLabel, formatSessionDuration,
-  expectedResolution, customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
+  customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
   mergeRetention, isolatedPointIndices, cleanNotice, broadcastShape, interruptionMarks,
-  channelShareKey, channelRankKey, areaShareKey, areaBucketKey, activityRank, durationRank, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange, plotX,
+  channelShareKey, channelRankKey, areaShareKey, rankRows, rankTotal, treemapTiles, ringSlices, areaLabel, areaLabelTip, bandRange, plotX,
   channelAvatar, channelIdIndex, letterMark, photoIndex, youtubeChannelIds,
   stripStateLabel, stripCellName, stripScrollLabel, stripChannelSummary, hoursFigureSummary, calendarFigureSummary, rangeKey,
 } from './analytics-format.js';
 import { STRIP_CELLS, aggregateCells, stripCellTitle, stripRuns, stripUptime, summaryText, toggleLabel } from './analytics-strip.js';
-import { createHistoryClient, historyStateNotice, localHistoryScope } from './analytics-history.js';
+import { createHistoryClient, historyStateNotice, localHistoryScope, recorderNotes } from './analytics-history.js';
 import {
   EVENT_PAGE, EVENTS_ALL_LOADED, EVENTS_WINDOW_EMPTY, eventFilter, eventParams as eventsParams,
   eventWindow, levelOf, mergeFeed, pageState, takeMore, withinWindow,
 } from './analytics-events.js';
 import { SHARE_MAX, mergeSharesByName, shareBuckets } from './analytics-share.js';
 import { createUsagePanel } from './analytics-usage.js';
+import { calendarDate, calendarRangeLabel, rangeInputValues, calendarNavigation, bindCalendarKeys } from './analytics-calendar.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DAY = 86400;
@@ -64,7 +65,9 @@ const charts = new Map();
 const figures = new Map();
 // Each payload in `view` remembers the range it was fetched for; a paint reads
 // it back only when the key still matches (R5, see renderAudience).
-const view = { status: null, sessions: [], sessionsKey: null, summary: null, summaryKey: null, stats: null, statsKey: null, range: null, eventFilter: 'all', events: null, stripOpen: false };
+const view = { status: null, sessions: [], sessionsKey: null, summary: null, summaryKey: null, stats: null, statsKey: null, range: null, eventFilter: 'all', eventWindow: 'recent', events: null, stripOpen: false };
+let calendarSelection = {};
+const rangeReturns = [];
 // Payload signatures of the last paint, per panel: a revalidation that returns
 // exactly what is already on screen repaints nothing (R3), while a new range
 // key or a different payload always repaints.
@@ -199,8 +202,8 @@ function valueWithUnit(className, value, unit) {
 // ---------- data ----------
 function resolvedRange() {
   const r = prefs.range;
-  if (r?.preset === 'custom' && Number.isFinite(r.from) && Number.isFinite(r.to)) return { ...r };
-  const preset = ['24h', '7d', '30d'].includes(r?.preset) ? r.preset : '7d';
+  if ((r?.preset === 'custom' || r?.fixed) && Number.isFinite(r.from) && Number.isFinite(r.to)) return { ...r };
+  const preset = ['24h', '7d', '30d', '90d', '1y', '2y'].includes(r?.preset) ? r.preset : '7d';
   // Minute alignment keeps rangeKey stable inside a minute, so a refresh that
   // brings the same payload repaints nothing (paintChanged dedupes) and the
   // events feed keeps the rows the reader opened instead of collapsing back to
@@ -252,7 +255,9 @@ function resetRetention() {
 function applyRetention(data) {
   if (data) retentionSeen.push(data);
   const { clamped, partial } = mergeRetention(retentionSeen);
-  for (const [id, text] of [['analytics-clamp-notice', clamped], ['analytics-partial-notice', partial]]) {
+  const bucketNotice = retentionSeen.some(response => response?.buckets_truncated === true)
+    ? '推流时长图仅展示部分时间桶，范围累计仍按完整所选范围统计；可缩短范围查看。' : '';
+  for (const [id, text] of [['analytics-clamp-notice', clamped], ['analytics-partial-notice', [partial, bucketNotice].filter(Boolean).join(' ')]]) {
     const n = $(id);
     if (!n) continue;
     n.textContent = text || '';
@@ -693,7 +698,7 @@ function renderDurationRank(r) {
   const channels = shareBuckets(mergeSharesByName(summary?.channel_shares), SHARE_MAX);
   const areas = shareBuckets(summary?.area_shares, SHARE_MAX);
   if (!paintChanged('duration-rank', key, [summary, broadcasts, shareView, photoVersion])) return;
-  if (!channels.length && !areas.length && !broadcasts.length) {
+  if (!channels.length && !areas.length && !broadcasts.length && !summary?.rankings) {
     return setEmpty('duration-rank', (panel && panel.dataset.empty) || '暂无记录。');
   }
 
@@ -704,23 +709,22 @@ function renderDurationRank(r) {
   $('analytics-duration-rank-sub').textContent = sub.length ? `本范围 ${sub.join(' · ')}` : '暂无时长记录';
 
   const labels = shareLabels(summary, broadcasts);
-  // The summary lists exactly the 分区 the catalogue resolved, so it decides
-  // which ids keep their own row and which share the merged bucket.
-  const areaKnown = new Set((summary?.area_shares || []).map(row => String(row.key)));
   const children = [];
   if (channels.length || areas.length) {
     const shares = el('div', 'analytics-shares');
     shares.append(shareMap('频道时长', channels, 'brand'), shareMap('分区时长', areas, 'teal'));
     children.push(shares);
   }
-  if (broadcasts.length) {
+  if (summary?.rankings) {
+    for (const rank of Object.values(summary.rankings)) {
+      for (const row of [...(rank.channels || []), ...(rank.areas || [])]) if (row.label) labels.set(row.key, row.label);
+    }
     children.push(
-      // 转播时长 first: it is the headline metric and every value is exact.
-      activitySection('转播时长排行', durationRank, '小时', broadcasts, labels, r, 'ok', { fmt: formatHours, areaKnown }),
-      activitySection('弹幕排行', 'danmu', '条', broadcasts, labels, r, 'brand', { areaKnown }),
-      activitySection('新增粉丝排行', 'add_fans', '人', broadcasts, labels, r, 'teal', { areaKnown }),
+      activitySection('转播时长排行', summary.rankings.duration, '小时', labels, 'ok', { fmt: formatHours }),
+      activitySection('弹幕排行', summary.rankings.danmu, '条', labels, 'brand'),
+      activitySection('新增粉丝排行', summary.rankings.add_fans, '人', labels, 'teal'),
     );
-  }
+  } else children.push(el('p', 'settings-help-text', '范围排行暂不可用；需要节点返回完整范围汇总。'));
   setBody('duration-rank', ...children);
   markLoaded('duration-rank');
 }
@@ -881,22 +885,20 @@ function shareTile(tile, i) {
 // (channel columns only), then gradient heatbars; a hatched bar means the value
 // was apportioned. Area columns have no avatar source, so they stay a ranked
 // list with the same tier colours on the top badges (R8/R9) ----
-function activitySection(title, field, unit, broadcasts, labels, r, tone, { fmt = null, areaKnown = null } = {}) {
+function activitySection(title, ranks, unit, labels, tone, { fmt = null } = {}) {
   const section = el('section', 'analytics-activity');
   const head = el('div', 'analytics-activity-head');
   // No key line under the title (R4b): shares are readable from the rows, and
   // the "apportioned by relay time" caveat lives in each row's title / aria.
   head.append(el('h3', 'analytics-share-title', title));
-  const channelKeys = segment => channelRankKey(segmentFirst(segment));
-  // 分区 ids the catalogue never resolved fold into one bucket, exactly like the
-  // backend's `unknown-ids` share row, so the list cannot grow one bar per id.
-  const areaKeys = segment => areaBucketKey(areaShareKey(segmentFirst(segment)), areaKnown);
-  // `field` is a session metric name for 弹幕/新增粉丝, or a whole rank builder
-  // (转播时长 sums each segment's own clip, so nothing is apportioned).
-  const rankOf = keyOf => (typeof field === 'function' ? field(broadcasts, keyOf, r) : activityRank(broadcasts, field, keyOf, r));
   const grid = el('div', 'analytics-rank-grid');
-  const channelRank = rankOf(channelKeys);
-  const areaRank = rankOf(areaKeys);
+  if (!ranks) {
+    grid.append(el('p', 'settings-help-text', '此项范围排行暂不可用。'));
+    section.append(head, grid);
+    return section;
+  }
+  const channelRank = new Map((ranks?.channels || []).map(row => [row.key, { value: row.value, estimated: row.estimated === true }]));
+  const areaRank = new Map((ranks?.areas || []).map(row => [row.key, { value: row.value, estimated: row.estimated === true }]));
   const areaLabelOf = key => labels.get(key) || areaLabel(key);
   // Only a fallback label needs explaining: a real 分区 name does not. The
   // summary's own fallback rows (未知分区（N 个）, 未记录分区) qualify too.
@@ -1217,7 +1219,7 @@ function renderAudience(stats, r) {
   if (!paintChanged('audience', key, [stats, view.sessions, view.summaryKey === key ? view.summary : null, keep])) return;
   const broadcasts = broadcastGroups(view.sessions);
   const summary = view.summaryKey === key ? view.summary : null;
-  select.replaceChildren(new Option('全部场次（本范围）', ''));
+  select.replaceChildren(new Option('本范围合计', ''));
   for (const b of broadcasts) {
     // 10-17 20:00 频道甲 频道乙 — every channel this broadcast carried.
     const who = b.channels.join(' ') || DASH;
@@ -1225,7 +1227,7 @@ function renderAudience(stats, r) {
   }
   select.value = broadcasts.some(b => b.id === keep) ? keep : '';
   syncDetailButton();
-  if (!broadcasts.length) return setEmpty('audience', '此时间范围内没有转播。', thirtyDaysButton());
+  if (!broadcasts.length && !stats?.ts?.length && !(summary?.kpis?.live_secs > 0)) return setEmpty('audience', '此时间范围内没有转播。', thirtyDaysButton());
   let totals = null;
   let sub = '';
   const chosen = broadcasts.find(b => b.id === select.value);
@@ -1239,7 +1241,7 @@ function renderAudience(stats, r) {
   const online = stats?.series?.online;
   const watched = stats?.series?.watched;
   if (stats?.ts?.length && (online || watched)) {
-    const caption = `${formatRange(r.from, r.to)} · ${resolutionLabel(stats.resolution || expectedResolution(r.from, r.to, view.status?.retention))}`;
+    const caption = `${calendarRangeLabel(r.from, r.to)} · ${precisionLine(stats)}`;
     const broadcastBand = chosen ? { from: chosen.started_at, to: chosen.ended_at ?? r.to } : null;
     children.push(chartFigure('audience', caption, stats, [
       { key: 'online', label: '在线', tone: '--brand' },
@@ -1256,9 +1258,51 @@ function renderAudience(stats, r) {
   mountPendingCharts(bodyOf('audience'));
 }
 
+function paintSessionPage() {
+  const page = view.sessionsPage;
+  const busy = !page || page.loading || $('analytics-refresh-btn').disabled;
+  $('analytics-session-prev').disabled = busy || !page.previous.length;
+  $('analytics-session-next').disabled = busy || !page.next || page.missing;
+  $('analytics-session-page-note').textContent = !page ? '正在读取场次…'
+    : page.error || `第 ${page.previous.length + 1} 页 · ${view.sessions.length} 条转播记录${page.missing ? ' · 部分节点缺失，暂不能继续翻页' : page.next ? ' · 尚有更多' : ' · 已到末页'}。场次选择与状态条仅含当前页，范围合计保持完整查询。`;
+}
+async function loadSessionPage(direction) {
+  const page = view.sessionsPage;
+  if (!page || page.loading || direction === 'next' && page.missing) return;
+  const cursor = direction === 'next' ? page.next : page.previous.at(-1);
+  if (cursor === undefined || direction === 'next' && !cursor) return;
+  const epoch = generation;
+  page.loading = true;
+  page.error = '';
+  paintSessionPage();
+  try {
+    const data = await history('sessions', { from: view.range.from, to: view.range.to, limit: 50, ...(cursor ? { cursor } : {}), ...scopeParam() }, { signal: refreshController?.signal });
+    if (!mounted || epoch !== generation || page !== view.sessionsPage) return;
+    if (direction === 'next') page.previous.push(page.cursor);
+    else page.previous.pop();
+    page.cursor = cursor;
+    page.next = data?.next_cursor || null;
+    page.missing = Boolean(data?.missing_nodes?.length);
+    view.sessions = data?.items || [];
+    view.sessionsKey = rangeKey(view.range);
+    renderStrips(view.sessions, view.range, view.summary?.coverage?.from);
+    renderDurationRank(view.range);
+    renderAudience(view.stats, view.range);
+    applyMissing(data?.missing_nodes);
+    applyRetention(data);
+  } catch (error) {
+    if (epoch === generation && error?.name !== 'AbortError') page.error = `场次读取失败：${errorText(error)}。`;
+  } finally {
+    if (epoch === generation && page === view.sessionsPage) { page.loading = false; paintSessionPage(); }
+  }
+}
+
 function syncDetailButton() {
   const button = $('analytics-aud-detail');
-  if (button) button.hidden = !selectedBroadcast();
+  if (button) {
+    button.hidden = !selectedBroadcast();
+    button.textContent = view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing ? '查看已加载记录' : '查看本场详情';
+  }
 }
 
 // ---------- uPlot ----------
@@ -1286,6 +1330,7 @@ function chartFigure(id, caption, stats, series, span, summary, marks = [], broa
     if (cap) cap.replaceChildren(document.createTextNode(caption), chartLegend(series, marks, broadcastBand));
     const sr = prior.querySelector('.sr-only');
     if (sr) sr.textContent = summary;
+    paintChartCoverage(prior, stats);
     setChartData(host, spec);
     return prior;
   }
@@ -1301,12 +1346,59 @@ function chartFigure(id, caption, stats, series, span, summary, marks = [], broa
   const sr = el('p', 'sr-only', summary);
   sr.id = `analytics-${id}-sum`;
   fresh.setAttribute('aria-describedby', sr.id);
-  const live = el('p', 'sr-only');
+  const live = el('p', 'analytics-caption analytics-chart-readout');
   live.setAttribute('aria-live', 'polite');
   fresh._pending = { ...spec, live };
   fig.append(cap, fresh, sr, live);
+  if (id === 'audience' || id === 'quality') {
+    const interval = el('button', 'btn-secondary compact-btn analytics-interval-open', '查看所选时间段');
+    interval.type = 'button';
+    interval.hidden = true;
+    interval.addEventListener('click', () => {
+      if (fresh._interval) drillRange(fresh._interval, interval.id);
+    });
+    interval.id = `analytics-${id}-interval`;
+    fig.append(interval);
+    fresh._intervalButton = interval;
+  }
+  paintChartCoverage(fig, stats);
   figures.set(id, fig);
   return fig;
+}
+function paintChartCoverage(figure, stats) {
+  const effective = stats?.effective_range;
+  const requested = stats?.requested_range;
+  let note = figure.querySelector('.analytics-effective-range');
+  const differs = [effective?.from, effective?.to, requested?.from, requested?.to].every(Number.isFinite)
+    && (effective.from !== requested.from || effective.to !== requested.to);
+  if (!differs) { note?.remove(); return; }
+  if (!note) {
+    note = el('p', 'settings-help-text analytics-effective-range');
+    figure.append(note);
+  }
+  note.textContent = `图表汇总覆盖：${calendarRangeLabel(effective.from, effective.to)}。所选范围保持 ${calendarRangeLabel(requested.from, requested.to)}，事件与请求按所选范围查询。`;
+}
+function chartReadout(spec, index) {
+  const timestamp = spec?.stats?.ts?.[index];
+  if (!Number.isFinite(timestamp) || !spec.live) return;
+  const start = Math.max(timestamp, spec.stats.effective_range?.from ?? timestamp);
+  const step = spec.stats.step;
+  const end = Number.isSafeInteger(step) && step > 0 ? Math.min(timestamp + step, spec.stats.effective_range?.to ?? timestamp + step) : null;
+  const time = end > start ? calendarRangeLabel(start, end) : `${calendarDate(start)} ${formatClockShort(start)}`;
+  spec.live.textContent = `${time}：${spec.series.map(series => {
+    const values = spec.stats.series?.[series.key];
+    const bounds = Number.isFinite(values?.min?.[index]) && Number.isFinite(values?.max?.[index]) ? `（最小 ${orDash(values.min[index])}，最大 ${orDash(values.max[index])}）` : '';
+    return `${series.label} 均值 ${orDash(values?.mean?.[index])}${bounds}`;
+  }).join('；')}`;
+}
+function selectChartInterval(host, chart) {
+  if (!host._intervalButton || !view.range) return;
+  const from = Math.max(view.range.from, Math.ceil(chart.scales.x.min));
+  const to = Math.min(view.range.to, Math.floor(chart.scales.x.max));
+  const selected = to > from && (from > view.range.from || to < view.range.to);
+  host._interval = selected ? { from, to } : null;
+  host._intervalButton.hidden = !selected;
+  host._intervalButton.title = selected ? calendarRangeLabel(from, to) : '';
 }
 // A 段 switch is a gap in the samples, so mark it with one dashed warn line.
 // The word lives in the figure legend, not on every line: a label per mark
@@ -1378,11 +1470,20 @@ function mountPendingCharts(container) {
 function uplotOptions(series, span, width, host) {
   const font = `11px ${cssVar('--font-sans') || 'sans-serif'}`;
   const axis = { stroke: cssVar('--text-mute'), grid: { stroke: cssVar('--line'), width: 1 }, ticks: { stroke: cssVar('--line') }, font };
-  const timeFmt = (u, splits) => splits.map(s => (span <= DAY ? formatClockShort(s) : formatMonthDay(s)));
+  const timeFmt = (plot, splits) => {
+    const visibleSpan = plot.scales?.x?.max - plot.scales?.x?.min || span;
+    let previous = '';
+    return splits.map(timestamp => {
+      const label = visibleSpan <= DAY ? formatClockShort(timestamp) : visibleSpan > 90 * DAY ? calendarDate(timestamp).slice(0, 7) : formatMonthDay(timestamp);
+      const repeated = label === previous;
+      previous = label;
+      return repeated ? '' : label;
+    });
+  };
   const scales = { x: { time: true } };
   const uSeries = [{}];
   const bands = [];
-  const axes = [{ ...axis, values: timeFmt }];
+  const axes = [{ ...axis, values: timeFmt, space: 80 }];
   series.forEach((s, index) => {
     const color = cssVar(s.tone) || cssVar('--brand');
     const scale = index === 0 ? 'y' : `y${index}`;
@@ -1408,6 +1509,9 @@ function uplotOptions(series, span, width, host) {
     hooks: {
       drawClear: [u => drawBroadcastBand(u, host._spec?.broadcastBand ?? null)],
       draw: [u => drawInterrupts(u, host._spec?.marks)],
+      setCursor: [plot => chartReadout(host._spec, plot.cursor.idx)],
+      setSelect: [plot => { if (plot.select.width > 0) host._selectedInterval = true; }],
+      setScale: [(plot, scale) => { if (scale === 'x' && host._selectedInterval) selectChartInterval(host, plot); }],
     },
   };
 }
@@ -1434,7 +1538,7 @@ function bindChartKeys(host) {
     chart.setCursor({ left: chart.valToPos(spec.stats.ts[idx], 'x'), top: 10 });
     clearTimeout(announce);
     announce = setTimeout(() => {
-      if (spec.live) spec.live.textContent = `${formatAbsolute(spec.stats.ts[idx])}：${spec.series.map(s => `${s.label} ${orDash(spec.stats.series?.[s.key]?.mean?.[idx])}`).join('，')}`;
+      chartReadout(spec, idx);
     }, 250);
   };
 }
@@ -1443,6 +1547,8 @@ function bindChartKeys(host) {
 function setChartData(host, spec) {
   const entry = charts.get(host);
   const next = { ...spec, live: host._spec?.live || null };
+  host._selectedInterval = false;
+  if (host._intervalButton) host._intervalButton.hidden = true;
   host._spec = next;
   if (!entry) {
     host._pending = next;
@@ -1501,9 +1607,9 @@ function rebuildCharts() {
 function renderQualityRange(stats, r) {
   // Same samples for the same range: keep the plot as it is (R3).
   if (!paintChanged('quality', rangeKey(r), [stats])) return;
-  $('analytics-quality-sub').textContent = resolutionLabel(stats?.resolution || expectedResolution(r.from, r.to, view.status?.retention));
+  $('analytics-quality-sub').textContent = precisionLine(stats);
   if (!stats?.ts?.length || !stats.series?.bitrate) return setEmpty('quality', '此时间范围内没有推流采样。');
-  const fig = chartFigure('quality', `${formatRange(r.from, r.to)} · ${resolutionLabel(stats.resolution)}`, stats, [
+  const fig = chartFigure('quality', `${calendarRangeLabel(r.from, r.to)} · ${precisionLine(stats)}`, stats, [
     { key: 'bitrate', label: '码率 (kbps)', tone: '--brand', band: true },
     { key: 'fps', label: '帧率', tone: '--teal' },
   ], r.to - r.from, '本范围推流码率与帧率，最小–最大值以浅色带显示。');
@@ -1608,18 +1714,28 @@ function renderReliability(summary) {
 
 // ---------- 7 开播日历 ----------
 function renderCalendar(summary) {
-  // Keyed by the range the summary was fetched for (R3/R5).
-  if (!paintChanged('calendar', view.summaryKey, [summary])) return;
-  const days = Array.isArray(summary?.calendar) ? summary.calendar : [];
-  if (!days.length) return setEmpty('calendar', '记录满一天后显示开播日历。');
+  if (!paintChanged('calendar', view.summaryKey, [summary, calendarSelection])) return;
+  const allDays = (Array.isArray(summary?.calendar) ? summary.calendar : []).map(day => ({ ...day, date: calendarDate(day.day, view.tzOffsetMin) }));
+  if (!allDays.length) return setEmpty('calendar', '此时间范围内没有日历记录。');
+  const navigation = calendarNavigation(allDays, calendarSelection, (selection, focusId) => {
+    calendarSelection = selection;
+    renderCalendar(summary);
+    $(focusId)?.focus({ preventScroll: true });
+  }, { prefix: 'analytics-calendar' });
+  const days = navigation.window.days;
+  calendarSelection = { year: navigation.window.year, month: navigation.window.month };
+  $('analytics-calendar-sub').textContent = `${days[0].date} ～ ${days.at(-1).date} · 每日推流时长`;
   const coverage = summary?.coverage?.from;
-  const pad = (new Date(days[0].day * 1000).getDay() + 6) % 7; // rows Monday..Sunday
+  const pad = (new Date(`${days[0].date}T00:00:00Z`).getUTCDay() + 6) % 7;
   const grid = el('div', 'analytics-heatmap');
   grid.style.setProperty('--weeks', String(Math.ceil((days.length + pad) / 7)));
   for (const label of ['一', '', '三', '', '五', '', '日']) grid.append(el('span', 'analytics-heat-day', label));
   for (let i = 0; i < pad; i++) grid.append(el('span'));
   for (const d of days) {
-    const cell = el('span', 'analytics-heat');
+    const cell = el('button', 'analytics-heat');
+    cell.type = 'button';
+    cell.id = `analytics-calendar-day-${d.date}`;
+    cell.dataset.day = d.date;
     const gap = Number.isFinite(coverage) && d.day + DAY <= coverage;
     const heat = streamHeat(d.live_secs);
     if (gap) cell.dataset.gap = '';
@@ -1628,9 +1744,13 @@ function renderCalendar(summary) {
       cell.style.backgroundColor = spectrumColor(heat);
     }
     if (d.failures > 0) cell.dataset.fail = '';
-    cell.title = `${formatMonthDay(d.day)} · ${formatHours(d.live_secs)} 小时${d.failures > 0 ? ` · 异常 ${d.failures} 次` : ''}`;
+    const partial = d.day < view.range.from || d.day + DAY > view.range.to;
+    cell.title = `${d.date} · ${gap ? '未记录' : `${formatHours(d.live_secs)} 小时`}${d.failures > 0 ? ` · 异常 ${d.failures} 次` : ''}${partial ? ' · 部分日' : ''}`;
+    cell.setAttribute('aria-label', `${cell.title} · 查看当日场次`);
+    cell.addEventListener('click', () => drillCalendarDay(d, cell.id));
     grid.append(cell);
   }
+  bindCalendarKeys(grid);
   const wrap = el('div', 'analytics-heatmap-wrap');
   wrap.append(grid);
   const legend = el('ul', 'analytics-legend');
@@ -1652,8 +1772,71 @@ function renderCalendar(summary) {
   fig.setAttribute('role', 'group');
   fig.setAttribute('aria-label', calendarFigureSummary(days, pad));
   fig.append(wrap, legend);
-  setBody('calendar', fig);
+  const details = el('details', 'usage-data');
+  details.append(el('summary', '', '查看每日数据表'));
+  const table = el('table', 'analytics-table');
+  const head = el('tr');
+  for (const title of ['日期', '推流时长', '异常']) head.append(el('th', '', title));
+  const thead = el('thead');
+  thead.append(head);
+  const tbody = el('tbody');
+  for (const day of days) {
+    const row = el('tr');
+    const date = el('td');
+    const choice = el('button', 'btn-ghost compact-btn', day.date);
+    choice.type = 'button';
+    choice.id = `analytics-calendar-table-${day.date}`;
+    choice.addEventListener('click', () => drillCalendarDay(day, choice.id));
+    date.append(choice);
+    const gap = Number.isFinite(coverage) && day.day + DAY <= coverage;
+    row.append(date, el('td', '', gap ? '未记录' : `${formatHours(day.live_secs)} 小时`), el('td', '', gap ? DASH : orDash(day.failures)));
+    tbody.append(row);
+  }
+  table.append(thead, tbody);
+  details.append(table);
+  setBody('calendar', navigation.node, fig, details);
   markLoaded('calendar');
+}
+async function drillRange(interval, focusId) {
+  const from = Math.max(view.range.from, interval.from);
+  const to = Math.min(view.range.to, interval.to);
+  if (!(to > from)) return;
+  rangeReturns.push({ range: { ...view.range, fixed: true }, scope: prefs.scope, eventFilter: view.eventFilter, eventWindow: view.eventWindow,
+    calendar: { ...calendarSelection }, scroll: window.scrollY, focusId,
+    tableOpen: Boolean(bodyOf('calendar')?.querySelector('details')?.open) });
+  if (rangeReturns.length > 8) rangeReturns.shift();
+  const pending = selectRange({ preset: 'custom', from, to }, true);
+  const epoch = generation;
+  await pending;
+  if (!mounted || epoch !== generation) return;
+  $('analytics-aud-session')?.focus({ preventScroll: true });
+  moduleEl('audience')?.scrollIntoView({ block: 'start' });
+}
+function drillCalendarDay(day, focusId) {
+  return drillRange({ from: day.day, to: day.day + DAY }, focusId);
+}
+async function restoreRange() {
+  const snapshot = rangeReturns.pop();
+  if (!snapshot) return;
+  prefs.range = snapshot.range;
+  prefs.scope = snapshot.scope;
+  view.eventFilter = snapshot.eventFilter;
+  view.eventWindow = snapshot.eventWindow || 'recent';
+  calendarSelection = snapshot.calendar;
+  $('analytics-event-filter').value = snapshot.eventFilter;
+  $('analytics-event-window').value = view.eventWindow;
+  $('analytics-scope').value = snapshot.scope;
+  writePref('analyticsRange', prefs.range);
+  writePref('analyticsScope', prefs.scope);
+  syncRangeControls();
+  const pending = refresh();
+  const epoch = generation;
+  await pending;
+  if (!mounted || epoch !== generation) return;
+  const table = bodyOf('calendar')?.querySelector('details');
+  if (table) table.open = snapshot.tableOpen;
+  $(snapshot.focusId)?.focus({ preventScroll: true });
+  window.scrollTo({ top: snapshot.scroll, behavior: 'instant' });
 }
 
 // ---------- 8 节点对比 ----------
@@ -1725,7 +1908,7 @@ function renderNodes(summary) {
 // `key` which view (range identity + filter) the buffer belongs to — a new key
 // replaces the buffer instead of appending to the previous feed (R3.3).
 function eventParams(r, cursor) {
-  return { ...eventsParams(roundedRange(r), view.eventFilter, cursor), ...scopeParam() };
+  return { ...eventsParams(r, view.eventFilter, cursor, view.eventWindow), ...scopeParam() };
 }
 function eventFeed() {
   if (!view.events) view.events = { key: null, items: [], cursor: null, done: false, shown: 0, error: '' };
@@ -1737,6 +1920,7 @@ function eventFeed() {
 // beyond its bounds, so it keeps them.
 function eventKey() {
   const head = `${eventFilter(view.eventFilter).id}:${scopeParam().scope || 'all'}`;
+  if (view.eventWindow === 'range') return `${head}:range:${view.range?.from}:${view.range?.to}`;
   const preset = view.range?.preset;
   return preset && preset !== 'custom'
     ? `${head}:${preset}`
@@ -1748,7 +1932,7 @@ function eventList() {
 // The server already pages inside the window; trimming again keeps a cached
 // or mocked response honest about "last 24 h" (R3.1).
 function eventWindowRows(items) {
-  const { from, to } = eventWindow(view.range);
+  const { from, to } = eventWindow(view.range, view.eventWindow);
   return withinWindow(items, to, from);
 }
 function eventRow(ev) {
@@ -1782,6 +1966,7 @@ function eventFooter() {
   const body = bodyOf('events');
   if (!body) return;
   const feed = eventFeed();
+  if (view.eventWindow === 'range') return rangeEventFooter();
   body.querySelector('.analytics-more')?.remove();
   body.querySelector('.analytics-events-error')?.remove();
   body.querySelector('.analytics-events-done')?.remove();
@@ -1871,7 +2056,7 @@ async function loadMoreEvents() {
 // 加载更多 reuses this when its first page was empty (R3.2).
 function paintEvents() {
   const feed = eventFeed();
-  if (!feed.items.length) return setEmpty('events', EVENTS_WINDOW_EMPTY);
+  if (!feed.items.length) return setEmpty('events', view.eventWindow === 'range' ? '此时间范围内没有事件' : EVENTS_WINDOW_EMPTY);
   const ol = el('ol', 'analytics-events');
   ol.id = 'analytics-event-list';
   ol.append(...feed.items.slice(0, feed.shown).map(eventRow));
@@ -1881,6 +2066,24 @@ function renderEvents(data) {
   const page = pageState(data);
   const key = eventKey();
   const feed = eventFeed();
+  const window = eventWindow(view.range, view.eventWindow);
+  $('analytics-events-title').textContent = view.eventWindow === 'range' ? '所选范围事件' : '最近事件';
+  $('analytics-events-sub').textContent = calendarRangeLabel(window.from, window.to);
+  if (view.eventWindow === 'range') {
+    feed.key = key;
+    feed.items = eventWindowRows(page.items);
+    feed.shown = feed.items.length;
+    feed.cursor = page.cursor;
+    feed.done = page.done;
+    feed.missing = Boolean(data?.missing_nodes?.length);
+    feed.previous ||= [];
+    feed.currentCursor ||= null;
+    feed.error = '';
+    paintEvents();
+    markLoaded('events');
+    rangeEventFooter();
+    return;
+  }
   const fresh = feed.key !== key;
   // A non-append repaint of the same page of events changes nothing (R3).
   if (!fresh && !paintChanged('events', rangeKey(view.range), [data])) return;
@@ -1901,6 +2104,50 @@ function renderEvents(data) {
   eventFooter();
 }
 
+function rangeEventFooter() {
+  const feed = eventFeed();
+  const body = bodyOf('events');
+  body.querySelector('.analytics-event-pages')?.remove();
+  const footer = el('div', 'usage-footer analytics-event-pages');
+  const previous = el('button', 'btn-secondary compact-btn', '上一页事件');
+  previous.type = 'button';
+  previous.id = 'analytics-event-prev';
+  previous.disabled = feed.loading || !feed.previous?.length;
+  previous.addEventListener('click', () => loadEventPage('previous'));
+  const next = el('button', 'btn-secondary compact-btn', '下一页事件');
+  next.type = 'button';
+  next.id = 'analytics-event-next';
+  next.disabled = feed.loading || feed.done || feed.missing;
+  next.addEventListener('click', () => loadEventPage('next'));
+  footer.append(previous, el('span', 'settings-help-text', feed.error || `第 ${(feed.previous?.length || 0) + 1} 页 · ${feed.items.length} 条${feed.missing ? ' · 部分节点缺失，暂不能继续翻页' : feed.done ? ' · 已到末页' : ''}`), next);
+  body.append(footer);
+}
+async function loadEventPage(direction) {
+  const feed = eventFeed();
+  if (feed.loading || direction === 'next' && feed.missing) return;
+  const cursor = direction === 'next' ? feed.cursor : feed.previous?.at(-1);
+  if (cursor === undefined || direction === 'next' && !cursor) return;
+  const controller = eventsController;
+  feed.loading = true;
+  rangeEventFooter();
+  try {
+    const data = await history('events', eventParams(view.range, cursor), { signal: controller?.signal });
+    if (!mounted || controller !== eventsController || feed !== view.events) return;
+    if (direction === 'next') feed.previous.push(feed.currentCursor);
+    else feed.previous.pop();
+    feed.currentCursor = cursor;
+    reloadEventsRetention(data);
+    renderEvents(data);
+  } catch (error) {
+    if (controller === eventsController && error?.name !== 'AbortError') feed.error = `事件读取失败：${errorText(error)}。`;
+  } finally {
+    if (controller === eventsController && feed === view.events) {
+      feed.loading = false;
+      rangeEventFooter();
+    }
+  }
+}
+
 // ---------- 本场详情 ----------
 // A 场 is one Bilibili live and a 段 is one channel stretch inside it. The
 // dialog shows the whole 场: audience totals belong to the live, and the
@@ -1909,6 +2156,7 @@ function renderEvents(data) {
 // pages that hide the shape of the night.
 function openBroadcast(group) {
   if (!group?.segments?.length) return;
+  group = { ...group, partialMembers: Boolean(view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing) };
   const dialog = $('analytics-detail');
   if (!dialog.open) dialog.showModal?.();
   $('analytics-detail-title').focus();
@@ -1958,7 +2206,7 @@ async function showBroadcast(group) {
   const controller = detailController = new AbortController();
   const body = $('analytics-detail-body');
   destroyChartsIn(body);
-  $('analytics-detail-title').textContent = '本场详情';
+  $('analytics-detail-title').textContent = group.partialMembers ? '已加载转播记录' : '本场详情';
   const segments = group.segments;
   const last = segments[segments.length - 1];
   const end = last.end;
@@ -1990,6 +2238,7 @@ async function showBroadcast(group) {
     el('h3', 'analytics-caption analytics-section', '在线与推流'),
     charts,
   );
+  if (group.partialMembers) body.prepend(el('p', 'settings-help-text', '当前页仅包含部分转播记录，本场其他分段可能在相邻页；此处时间与采样按已加载记录展示。完整范围累计见总览。'));
   try {
     // One query for every 段: the route resolves the member sessions itself
     // and takes the span from them, so the series arrive already stitched.
@@ -2001,10 +2250,10 @@ async function showBroadcast(group) {
     if (!mounted || controller !== detailController) return;
     if (stats?.ts?.length) {
       const span = groupSpan(group) || DAY;
-      charts.append(chartFigure('detail-aud', resolutionLabel(stats.resolution), stats, [
+      charts.append(chartFigure('detail-aud', precisionLine(stats), stats, [
         { key: 'online', label: '在线', tone: '--brand' }, { key: 'watched', label: '看过（累计）', tone: '--teal' },
       ], span, '本场在线人数与看过人数；黄色虚线是频道中断。', marks));
-      charts.append(chartFigure('detail-q', resolutionLabel(stats.resolution), stats, [
+      charts.append(chartFigure('detail-q', precisionLine(stats), stats, [
         { key: 'bitrate', label: '码率 (kbps)', tone: '--brand', band: true }, { key: 'fps', label: '帧率', tone: '--teal' },
       ], span, '本场推流码率与帧率；黄色虚线是频道中断。', marks));
       mountPendingCharts(charts);
@@ -2086,7 +2335,11 @@ async function refresh({ force = false } = {}) {
   // read it back while the key still matches.
   const currentKey = rangeKey(r);
   view.range = r;
+  $('analytics-range-label').textContent = `所选范围：${calendarRangeLabel(r.from, r.to)}`;
   view.sessions = [];
+  view.sessionsPage = null;
+  paintSessionPage();
+  if (view.eventWindow === 'range') view.events = null;
   view.sessionsKey = null;
   view.summary = null;
   view.summaryKey = null;
@@ -2098,6 +2351,7 @@ async function refresh({ force = false } = {}) {
   const done = () => {
     if (gen !== generation) return;
     button.disabled = false;
+    paintSessionPage();
     clearTimeout(cue);
     // Whatever the timer raised is finished as well: an ended round leaves no
     // loading line behind, painted or failed.
@@ -2136,21 +2390,27 @@ async function refresh({ force = false } = {}) {
   if (!live()) return;
   view.status = status;
   $('analytics-retention').textContent = retentionLine(status?.retention);
+  $('analytics-retention-tiers').replaceChildren(...retentionTierRows(status?.retention).map(tier => el('p', 'settings-help-text', `${tier.age}：${tier.precision}`)));
+  const recorder = $('analytics-recorder-status');
+  recorder.textContent = recorderNotes(status).join(' ');
+  recorder.hidden = !recorder.textContent;
+  recorder.dataset.tone = status?.space_pressure || status?.writer?.state && status.writer.state !== 'running' ? 'warn' : '';
   const scopeLabel = prefs.scope || '全部节点';
   // /status describes only this node. Always request the selected scope,
   // including on a new standby or a node whose local recording is disabled.
   restoreOrder();
   let oldest = localHistoryScope(status, prefs.scope) ? status?.oldest_at : null;
   const paintCoverage = () => {
-    $('analytics-coverage').textContent = Number.isFinite(oldest)
+    $('analytics-coverage').textContent = Number.isFinite(oldest) && oldest < r.to
       ? coverageLine(Math.max(r.from, oldest), r.to, scopeLabel, localHourOffset())
-      : '此范围暂无记录';
+      : `此范围暂无记录${Number.isFinite(oldest) ? ` · 最早记录 ${calendarDate(oldest)}` : ''} · ${scopeLabel}`;
   };
   paintCoverage();
-  const span = roundedRange(r);
+  const span = { from: r.from, to: r.to };
   const bucket = bucketFor(r).bucket;
   const width = Math.min(2000, Math.max(240, Math.round(bodyOf('audience')?.clientWidth || 800)));
   const tz = -new Date().getTimezoneOffset();
+  view.tzOffsetMin = tz;
   let failures = 0;
   let hasData = false;
   let hasMissing = false;
@@ -2193,13 +2453,15 @@ async function refresh({ force = false } = {}) {
     meta('summary', summary);
     if (scopedSessions) {
       renderStrips(scopedSessions, r, oldest);
-      renderDurationRank(r);
     }
+    renderDurationRank(r);
     if (scopedStats) renderAudience(scopedStats, r);
   };
   const paintSessions = data => {
     if (!live()) return;
     view.sessions = Array.isArray(data?.items) ? data.items : [];
+    view.sessionsPage = { cursor: null, next: data?.next_cursor || null, previous: [], loading: false, missing: Boolean(data?.missing_nodes?.length), error: '' };
+    paintSessionPage();
     scopedSessions = view.sessions;
     view.sessionsKey = currentKey;
     renderStrips(view.sessions, r, oldest);
@@ -2242,7 +2504,7 @@ async function refresh({ force = false } = {}) {
   };
   await Promise.allSettled([
     load('summary', { ...span, bucket, tz_offset_min: tz, calendar: 1, ...scopeParam() }, ['hours', 'reliability', 'calendar', 'nodes'], paintSummary),
-    load('sessions', { ...span, limit: 500, ...scopeParam() }, ['strip', 'duration-rank'], paintSessions),
+    load('sessions', { ...span, limit: 50, ...scopeParam() }, ['strip'], paintSessions),
     load('stats', { ...span, metrics: 'bitrate,fps,speed,online,watched', max_points: width, ...scopeParam() }, ['audience', ...(prefs.quality === 'range' ? ['quality'] : [])], paintStats),
     load('events', eventParams(r), ['events'], data => {
       eventsRetention = data;
@@ -2260,12 +2522,23 @@ async function refresh({ force = false } = {}) {
   }
 }
 
-function selectRange(range) {
+function syncRangeControls() {
+  const range = prefs.range || { preset: '7d' };
+  for (const input of root.querySelectorAll('input[name="analytics-range"]')) input.checked = input.value === range.preset;
+  $('analytics-long-range').value = ['90d', '1y', '2y'].includes(range.preset) ? range.preset : '';
+  $('analytics-custom').hidden = range.preset !== 'custom';
+  const inputs = rangeInputValues(resolvedRange());
+  $('analytics-from').value = inputs.from;
+  $('analytics-to').value = inputs.to;
+  $('analytics-range-back').hidden = !rangeReturns.length;
+}
+function selectRange(range, keepReturn = false) {
+  if (!keepReturn) rangeReturns.length = 0;
+  calendarSelection = {};
   prefs.range = range;
   writePref('analyticsRange', range);
-  for (const input of root.querySelectorAll('input[name="analytics-range"]')) input.checked = input.value === range.preset;
-  $('analytics-custom').hidden = range.preset !== 'custom';
-  refresh();
+  syncRangeControls();
+  return refresh();
 }
 
 function startAutoRefresh() {
@@ -2283,28 +2556,29 @@ function startAutoRefresh() {
   paintStale();
 }
 
-function toDateInput(sec) {
-  const d = new Date(sec * 1000);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 function bindControls() {
   for (const input of root.querySelectorAll('input[name="analytics-range"]')) {
     input.checked = input.value === (prefs.range?.preset || '7d');
     input.addEventListener('change', () => {
       if (input.value === 'custom') {
         $('analytics-custom').hidden = false;
-        const r = resolvedRange();
-        $('analytics-from').value ||= toDateInput(r.from);
-        $('analytics-to').value ||= toDateInput(r.to);
+        const inputs = rangeInputValues(resolvedRange());
+        $('analytics-from').value = inputs.from;
+        $('analytics-to').value = inputs.to;
         return;
       }
       selectRange({ preset: input.value });
     });
   }
-  $('analytics-custom').hidden = prefs.range?.preset !== 'custom';
+  syncRangeControls();
+  $('analytics-long-range').addEventListener('change', event => {
+    if (event.target.value) selectRange({ preset: event.target.value });
+  });
+  $('analytics-range-back').addEventListener('click', restoreRange);
+  $('analytics-session-prev').addEventListener('click', () => loadSessionPage('previous'));
+  $('analytics-session-next').addEventListener('click', () => loadSessionPage('next'));
   $('analytics-apply').addEventListener('click', () => {
-    const result = customRange($('analytics-from').value, $('analytics-to').value, view.status?.retention?.rollup_days);
+    const result = customRange($('analytics-from').value, $('analytics-to').value);
     $('analytics-custom-error').textContent = result.error || '';
     if (!result.error) selectRange(result);
   });
@@ -2362,6 +2636,10 @@ function bindControls() {
     } catch (error) {
       if (mounted && controller === eventsController && error?.name !== 'AbortError') setError('events', error);
     }
+  });
+  $('analytics-event-window').addEventListener('change', () => {
+    view.eventWindow = $('analytics-event-window').value;
+    $('analytics-event-filter').dispatchEvent(new Event('change'));
   });
   for (const input of root.querySelectorAll('input[name="analytics-quality"]')) {
     input.checked = input.value === prefs.quality;

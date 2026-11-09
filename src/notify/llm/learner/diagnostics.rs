@@ -17,6 +17,7 @@ pub(super) enum Reason {
     ContextChanged,
     LegacyComparisonMissing,
     ExternalGapMismatch,
+    ScopedOverlap,
 }
 
 #[derive(Clone, serde::Serialize)]

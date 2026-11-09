@@ -2,8 +2,8 @@ import { sharedRead, sharedWrite, sharedBinding, sameSharedBinding, sharedOutcom
 import { activateNotifyPage, revealNotifyTarget } from './notify-navigation.js';
 import { publishNotifyScope } from './notify-scope-status.js';
 import { formatUtc8 } from './notify-state.js';
-import { CONTENT_KINDS, CONTENT_STATUS, CONTENT_REASONS, CONTENT_USES, contentAudience, contentExpression,
-  sourceScope, contentQuery, currentEntry, entryPublishable, contentRetention, operationKey, receiptMatches, createContentState } from './notify-content-state.js';
+import { CONTENT_KINDS, CONTENT_STATUS, CONTENT_REASONS, CONTENT_USES, contentAudience, contentTitle, contentExpression,
+  sourceScope, contentQuery, currentEntry, entryPublishable, contentRetention, contentCharacterProfile, contentExcerpt, operationKey, receiptMatches, createContentState } from './notify-content-state.js';
 
 export function openContent(detail = {}, doc = document) {
   const EventType = doc.defaultView?.CustomEvent || globalThis.CustomEvent;
@@ -60,11 +60,11 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     list.replaceChildren(...state.items.map(entry => {
       const row = make('div', null, 'notify-content-row');
       const check = make('input'); check.type = 'checkbox'; check.checked = state.selected.has(entry.id);
-      check.id = `notify-content-check-${entry.id}`; check.setAttribute('aria-label', `选择 ${entry.value.topic || '未命名内容'}`);
+      check.id = `notify-content-check-${entry.id}`; check.setAttribute('aria-label', `选择 ${contentTitle(entry.value,entry.member_display)}`);
       check.disabled = !writable(); check.addEventListener('change', () => { if (check.checked) state.selected.add(entry.id); else state.selected.delete(entry.id); paintActions(); });
       const open = button('', () => openEntry(entry.id), 'notify-content-open'); open.id = `notify-content-entry-${entry.id}`;
       open.setAttribute('aria-pressed', String(state.selectedId === entry.id));
-      open.append(make('strong',entry.value.topic || '未命名内容'), make('span',entry.value.text,'notify-content-excerpt'),
+      open.append(make('strong',contentTitle(entry.value,entry.member_display)), make('span',contentExcerpt(entry.value),'notify-content-excerpt'),
         make('small',`${CONTENT_KINDS[entry.value.kind]} · ${contentAudience(entry.value.audience)} · ${CONTENT_REASONS[entry.qualification?.reason] || '资格待核验'}`));
       row.append(check,open); return row;
     }));
@@ -81,7 +81,8 @@ export function createContentManager({ doc = document, read = sharedRead, write 
   function paintActions() {
     if (element('selected')) element('selected').textContent = `已选 ${state.selected.size} 项（仅当前页）`;
     if (element('select-page')) { element('select-page').checked = state.items.length > 0 && state.selected.size === state.items.length; element('select-page').disabled = !writable(); }
-    for (const name of ['delete','merge','publish']) if (element(name)) element(name).disabled = !writable() || !state.selected.size || name === 'merge' && state.selected.size < 2
+    for (const name of ['delete','merge','publish']) if (element(name)) element(name).disabled = !writable() || !state.selected.size
+      || state.items.some(entry => state.selected.has(entry.id) && entry.value.kind === 'character_profile') || name === 'merge' && state.selected.size < 2
       || name === 'publish' && !state.items.filter(entry => state.selected.has(entry.id)).every(entryPublishable);
     for (const node of element('detail')?.querySelectorAll('[data-content-mutation]') || []) node.disabled = !writable() || !state.detail?.management_binding || node.dataset.conflict === 'true' || node.dataset.blocked==='true';
     for (const node of element('detail')?.querySelectorAll('input, select, textarea') || []) node.disabled=state.busy||Boolean(state.pending);
@@ -108,9 +109,19 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     element('browser')?.classList.toggle('has-detail', Boolean(detail));
     if (!detail) { host.replaceChildren(); return; }
     const entry = detail.entry; const value = entry.value;
-    const heading = make('h3',value.topic || '未命名内容'); heading.tabIndex = -1;
+    const heading = make('h3',contentTitle(value,detail.member_display || entry.member_display)); heading.tabIndex = -1;
     const back = button('返回目录', closeDetail, 'btn-ghost'); back.id = 'notify-content-back';
     const badges = make('p',`${CONTENT_KINDS[value.kind]} · 修订 ${entry.revision} · ${CONTENT_STATUS[value.status] || '状态待核验'}`,'settings-help-text');
+    if (value.kind === 'character_profile') {
+      const profile = contentCharacterProfile(value);
+      const open = button('打开此角色资料',() => {
+        revealNotifyTarget('notify-character-panel',{doc});
+        const EventType = doc.defaultView?.CustomEvent || globalThis.CustomEvent;
+        if (EventType) doc.dispatchEvent(new EventType('bilistream:open-character',{detail:{id:profile?.id || ''}}));
+      });
+      host.replaceChildren(back,heading,badges,make('p',contentExcerpt(value)),make('p','角色资料的编辑、停用与删除在专用目录中进行；人格和素材关联分别保存。','settings-help-text'),open);
+      paintActions(); publish(); return;
+    }
     const content = make('div',null,'notify-content-body'); const sample = contentExpression(value);
     if (sample) content.append(make('strong','场景'),make('blockquote',sample.cue),make('strong','回应'),make('blockquote',sample.response));
     else content.append(make('p',value.text));
@@ -118,6 +129,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
     for (const [label,text] of [['用途',value.predicate],['范围',contentAudience(value.audience)],['当前资格',CONTENT_REASONS[detail.qualification?.reason] || '待核验'],
       ['适用语境',value.context || '未指定'],['有效时间',`${value.valid_from ? formatUtc8(value.valid_from) : '未指定开始'} → ${value.expires_at ? formatUtc8(value.expires_at) : '无指定到期时间'}`],
       ['创建 / 更新',`${formatUtc8(entry.created_at)} / ${formatUtc8(entry.updated_at)}`]]) facts.append(make('dt',label),make('dd',text));
+    if(value.kind==='member_note')facts.append(make('dt','原记录主题'),make('dd',value.topic || '未指定'));
     const use = make('section'); use.append(make('h4','保留与使用'),make('p',(detail.qualification?.consumers || []).map(name => CONTENT_USES[name] || '专用参考').join('、') || '尚无可用消费者'),
       make('p','可供参考表示具备采用资格；实际使用还取决于问题、授权和上下文预算。','settings-help-text'),make('p',contentRetention(entry,getView()?.memoryKnobs?.fresh_half_days || 14),'settings-help-text'));
     const evidence = make('details'); evidence.append(make('summary',`来源与时间（${detail.evidence?.length || 0}）`),...sourceNodes(detail.evidence));
@@ -269,6 +281,7 @@ export function createContentManager({ doc = document, read = sharedRead, write 
 
   async function prepareTargets(kind, entries = state.items.filter(entry => state.selected.has(entry.id))) {
     if (!writable() || !entries.length) return;
+    if (entries.some(entry => entry.value.kind === 'character_profile')) { message('请在角色资料目录中管理角色资料。',true); return; }
     const binding = state.binding; state.busy = true; paintActions(); message('正在读取精确范围及影响…');
     try {
       const details = [];

@@ -4,13 +4,19 @@ import {controllerDocument,deferred} from './helpers/controller-dom.mjs';
 import {createContentFixture} from '../mock/content-fixtures.mjs';
 
 globalThis.document ??= {addEventListener(){}};
-const {createContentState,contentQuery,contentRetention,contentAudience,sourceScope,entryPublishable,receiptMatches} = await import('../src/js/notify-content-state.js');
+const {createContentState,contentQuery,contentRetention,contentAudience,contentTitle,contentExcerpt,sourceScope,entryPublishable,receiptMatches} = await import('../src/js/notify-content-state.js');
 const {createContentManager} = await import('../src/js/notify-content.js');
 const {publicationRequest,publicationZip,createKnowledgePublication} = await import('../src/js/notify-knowledge-publish.js');
 const binding={writer:'ny',namespace:'a'.repeat(64)};
 const shared_edit={version:1,writable:true,writer:'ny',binding};
 const ok=data=>({success:true,data:{...data,shared_edit},shared_edit});
 const entry={id:'le_one',revision:2,value:{kind:'knowledge',status:'observed',topic:'主题',text:'当前事实',context:'限定',audience:{kind:'global'},evidence_ids:['ls_one'],valid_from:null,expires_at:null},qualification:{usable:true,reason:'eligible',consumers:['reply_knowledge']}};
+
+test('member content titles use a trusted display label while ordinary topics remain unchanged',()=>{
+  const value={kind:'member_note',topic:'Bili观众'};
+  assert.equal(contentTitle(value,'示例观众001'),'示例观众001');assert.equal(value.topic,'Bili观众');
+  assert.equal(contentTitle(value,null),'成员备注');assert.equal(contentTitle(entry.value,'不适用'),'主题');
+});
 
 test('catalogue query sends only bounded typed server filters and preserves exact domain',()=>{
   const domain={kind:'qq_group',local_id:7,binding:'b'.repeat(64)};
@@ -92,6 +98,23 @@ test('controller reads a server page and searches old content without loading al
   const {manager,calls}=harness();await manager.refresh();assert.equal(manager.state.items.length,25);assert.equal(manager.state.total,131);
   await manager.refresh(1);assert.equal(calls.at(-1).payload.cursor,'3:25');
   manager.state.filters.q='示例主题 120';await manager.refresh();assert.equal(manager.state.items.length,1);assert.equal(manager.state.items[0].id,'le_content_120');
+});
+
+test('typed character profiles open their exact dedicated detail and refuse generic management',async()=>{
+  const profile={...entry,value:{...entry.value,kind:'character_profile',topic:'角色资料',text:JSON.stringify({id:'fixture.role.173',description:'固定身份边界'})}};
+  const {manager,doc,calls}=harness(async action=>ok(action==='learning_lifecycle'?{active:true}:action==='learning_entry'
+    ?{entry:profile,management_binding:{kind:'global'},operation_epoch:2,qualification:profile.qualification}
+    :{items:[profile],total:1,operation_epoch:2}));
+  const events=[];doc.dispatchEvent=event=>events.push(event);
+  await manager.refresh();await manager.openEntry(profile.id);
+  const host=doc.getElementById('notify-content-detail');
+  assert.equal(contentExcerpt(profile.value),'固定身份边界');assert.ok(!host.textContent.includes('"id"'));
+  assert.equal(entryPublishable(profile),false);
+  assert.ok(!host.textContent.includes('删除当前内容'));assert.ok(!host.textContent.includes('保存当前修订'));
+  const open=host.children.find(node=>node.tagName==='BUTTON'&&node.textContent==='打开此角色资料');await open.dispatch('click');
+  assert.deepEqual(events.find(event=>event.type==='bilistream:open-character').detail,{id:'fixture.role.173'});
+  const before=calls.length;await manager.prepareTargets('delete',[profile]);await manager.prepareTargets('merge',[profile,entry]);
+  assert.equal(calls.length,before);assert.match(doc.getElementById('notify-content-message').textContent,/角色资料目录/);
 });
 
 test('late catalogue response cannot replace the latest filter and failed refresh retains readable content',async()=>{

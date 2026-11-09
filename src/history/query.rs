@@ -12,12 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const DAY: i64 = 86_400;
 pub(crate) const MAX_POINTS: usize = 2000;
-pub(crate) const MAX_RANGE_DAYS: u64 = 90;
+pub(crate) const MAX_RANGE_DAYS: u64 = 730;
 /// Upper bound on the returned spectrum length. Hitting it used to stop the
 /// series silently while `kpis` still totalled the whole range; the response now
 /// carries `buckets_truncated` so a caller can tell a short series from a
 /// truncated one.
-pub(crate) const MAX_BUCKETS: usize = 400;
+pub(crate) const MAX_BUCKETS: usize = 731;
 const DEFAULT_POINTS: usize = 1000;
 
 /// Half-open overlap between a relay session and the queried window.
@@ -147,12 +147,15 @@ pub(crate) fn parse(
     rollup_days: u64,
     default_limit: usize,
 ) -> Result<Query, BadRequest> {
-    let to = int(params, "to")?.unwrap_or(now).min(now + 60);
-    let mut from = int(params, "from")?.unwrap_or(to - DAY);
+    let to = int(params, "to")?
+        .unwrap_or(now)
+        .min(now.saturating_add(60));
+    let mut from = int(params, "from")?.unwrap_or(to.saturating_sub(DAY));
     if from >= to {
         return Err(BadRequest("from 必须早于 to".into()));
     }
-    let floor = to - rollup_days.max(1) as i64 * DAY;
+    let days = rollup_days.clamp(1, MAX_RANGE_DAYS);
+    let floor = to.saturating_sub(days as i64 * DAY);
     let clamped_to_days = (from < floor).then_some(rollup_days.max(1));
     from = from.max(floor);
     let tz_offset_min = int(params, "tz_offset_min")?.unwrap_or(0);
@@ -229,8 +232,8 @@ pub(crate) fn parse(
 /// Design §11 (e3797697): a peer whose own `rollup_days` is smaller than the
 /// coordinator's cuts the range to it and reports how far it clamped.
 pub(crate) fn clamp_peer(q: &mut Query, rollup_days: u64) -> Option<u64> {
-    let days = rollup_days.max(1);
-    let floor = q.to - days as i64 * DAY;
+    let days = rollup_days.clamp(1, MAX_RANGE_DAYS);
+    let floor = q.to.saturating_sub(days as i64 * DAY);
     q.query_from.get_or_insert(q.from);
     q.retained_from = Some(floor);
     (q.from < floor).then(|| {
@@ -265,7 +268,12 @@ fn id_json(list: &str) -> String {
 /// before the database is opened.
 pub(crate) fn validate_peer(q: &Query, now: i64) -> Result<(), BadRequest> {
     let bad = |m: &str| Err(BadRequest(m.into()));
-    if q.from >= q.to || q.to > now + 600 || q.to.checked_sub(q.from).is_none() {
+    if q.from >= q.to
+        || q.to > now.saturating_add(600)
+        || q.to
+            .checked_sub(q.from)
+            .is_none_or(|span| span > MAX_RANGE_DAYS as i64 * DAY)
+    {
         return bad("range");
     }
     if !(-720..=840).contains(&q.tz_offset_min) {
@@ -285,7 +293,7 @@ pub(crate) fn validate_peer(q: &Query, now: i64) -> Result<(), BadRequest> {
     }
     if q.tier
         .as_deref()
-        .is_some_and(|t| !matches!(t, "raw" | "1m"))
+        .is_some_and(|t| !matches!(t, "raw" | "1m" | "5m" | "15m" | "1h"))
     {
         return bad("tier");
     }
@@ -327,6 +335,12 @@ pub(crate) fn validate_peer(q: &Query, now: i64) -> Result<(), BadRequest> {
 pub(crate) fn choose_tier(from: i64, to: i64, now: i64, raw_days: u64) -> &'static str {
     if to - from <= 3 * DAY && from >= now - raw_days as i64 * DAY {
         "raw"
+    } else if from < now.saturating_sub(365 * DAY) {
+        "1h"
+    } else if from < now.saturating_sub(90 * DAY) {
+        "15m"
+    } else if from < now.saturating_sub(30 * DAY) {
+        "5m"
     } else {
         "1m"
     }
@@ -371,6 +385,10 @@ pub(crate) struct SessionItem {
     pub stuck: i64,
     pub gaps: Vec<(i64, i64, String)>,
     pub median_bitrate_kbps: Option<f64>,
+    #[serde(default)]
+    pub median_bitrate_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_bitrate_unavailable: Option<String>,
     /// Public source broadcast id (YouTube video, Twitch stream, Niconico program).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
@@ -568,35 +586,50 @@ fn median_bitrate(
     session: i64,
     from: i64,
     to: i64,
-) -> rusqlite::Result<Option<f64>> {
-    let mut values: Vec<f64> = Vec::new();
-    for (table, col) in [("samples_raw", "ts"), ("samples_1m", "bucket")] {
-        let sql = if table == "samples_raw" {
-            "SELECT b_sum/b_count FROM sample_frames WHERE session_id=?1 AND b_count>0 AND ts>=?2 AND ts<=?3".to_string()
-        } else {
-            format!("SELECT sum/count FROM {table} WHERE metric=1 AND session_id=?1 AND count>0 AND {col}>=?2 AND {col}<=?3")
-        };
-        let mut stmt = conn.prepare_cached(&sql)?;
-        values = stmt
-            .query_map(params![session, from.div_euclid(60) * 60, to], |r| {
-                r.get::<_, f64>(0)
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        if !values.is_empty() {
-            break;
-        }
+    now: i64,
+) -> rusqlite::Result<(Option<f64>, Option<&'static str>)> {
+    let ranges = super::tiers::ranges(conn)?;
+    let sample_floor =
+        super::maintain::watermark(conn, "samples_pruned_before")?.unwrap_or(i64::MIN);
+    if from < ranges[0].from || from < sample_floor {
+        return Ok((None, None));
+    }
+    let raw_floor = super::maintain::watermark(conn, "raw_pruned_before")?
+        .unwrap_or(i64::MIN)
+        .max(now.saturating_sub(super::tiers::RAW_DAYS * DAY));
+    let (sql, lower, basis) = if from >= raw_floor {
+        (
+            "SELECT b_sum/b_count FROM sample_frames WHERE session_id=?1 AND b_count>0 AND ts>=?2 AND ts<=?3",
+            from,
+            "raw_frames",
+        )
+    } else if to < ranges[0].to {
+        (
+            "SELECT sum/count FROM samples_1m WHERE metric=1 AND session_id=?1 AND count>0 AND bucket>=?2 AND bucket<=?3",
+            from.div_euclid(60) * 60,
+            "minute_means",
+        )
+    } else {
+        return Ok((None, None));
+    };
+    let mut statement = conn.prepare_cached(sql)?;
+    let mut values: Vec<f64> = statement
+        .query_map(params![session, lower, to], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(rusqlite::Error::InvalidQuery);
     }
     if values.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
     values.sort_by(|a, b| a.total_cmp(b));
     let mid = values.len() / 2;
     let m = if values.len().is_multiple_of(2) {
-        (values[mid - 1] + values[mid]) / 2.0
+        values[mid - 1] / 2.0 + values[mid] / 2.0
     } else {
         values[mid]
     };
-    Ok(Some(m.round()))
+    Ok((Some(m.round()), Some(basis)))
 }
 
 fn online_peak(
@@ -605,13 +638,138 @@ fn online_peak(
     from: i64,
     to: i64,
 ) -> rusqlite::Result<Option<f64>> {
-    conn.query_row(
-        "SELECT max(m) FROM (SELECT max(coalesce(o_max,o_sum/o_count)) AS m FROM sample_frames WHERE o_count IS NOT NULL AND session_id=?1 AND ts>=?2 AND ts<?3
-         UNION ALL SELECT max(max) FROM samples_1m WHERE metric=10 AND session_id=?1 AND bucket>=?2 AND bucket<?3)",
-        params![session, from, to],
-        |r| r.get(0),
-    )
+    if super::maintain::watermark(conn, "samples_pruned_before")?.is_some_and(|floor| from < floor)
+    {
+        return Ok(None);
+    }
+    let query = Query {
+        from,
+        to,
+        ..Default::default()
+    };
+    let mut peak: Option<f64> = None;
+    for source in stats_sources(conn, &query, false)? {
+        let value: Option<f64> = conn.query_row(
+            &format!(
+                "SELECT max(max) FROM {} WHERE metric=10 AND session_id=?1
+                 AND {}>=?2 AND {}<?3 AND count>0",
+                source.table, source.column, source.column,
+            ),
+            params![session, source.from, source.to],
+            |row| row.get(0),
+        )?;
+        if let Some(value) = value {
+            peak = Some(peak.map_or(value, |previous| previous.max(value)));
+        }
+    }
+    Ok(peak)
 }
+
+#[derive(Default)]
+struct OnlinePeak {
+    value: Option<f64>,
+    unavailable: Option<String>,
+}
+
+fn range_online_peaks(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    now: i64,
+) -> rusqlite::Result<HashMap<i64, OnlinePeak>> {
+    let mut peaks = HashMap::<i64, OnlinePeak>::new();
+    if from >= to {
+        return Ok(peaks);
+    }
+    let raw_floor = super::maintain::watermark(conn, "raw_pruned_before")?
+        .unwrap_or(i64::MIN)
+        .max(now.saturating_sub(super::tiers::RAW_DAYS * DAY))
+        .max(super::tiers::ranges(conn)?[0].from);
+    let query = Query {
+        from,
+        to,
+        raw_from: Some(raw_floor),
+        ..Default::default()
+    };
+    let sources = if from >= raw_floor {
+        vec![StatsSource {
+            table: "samples_raw",
+            column: "ts",
+            resolution: "raw",
+            seconds: 10,
+            from,
+            to,
+        }]
+    } else {
+        stats_sources(conn, &query, true)?
+    };
+    for source in sources {
+        let StatsSource {
+            table,
+            column,
+            seconds,
+            ..
+        } = source;
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT sample.session_id,max(sample.max),
+               max(?7 AND ((sample.{column}<?4 AND session.started_at<?4)
+                 OR (sample.{column}+?5>?6 AND coalesce(session.ended_at,?3)>?6)))
+             FROM {table} sample JOIN sessions session ON session.id=sample.session_id
+             WHERE sample.{column}>=?1 AND sample.{column}<?2 AND sample.metric=10
+             AND sample.count>0 AND session.pruned=0
+             AND session.started_at<?6 AND coalesce(session.ended_at,?3)>?4
+             AND sample.{column}>=max(?4,session.started_at)-(max(?4,session.started_at)%?5+?5)%?5
+             AND sample.{column}<min(?6,coalesce(session.ended_at,?3)+1)
+             GROUP BY sample.session_id"
+        ))?;
+        let aggregate = column == "bucket";
+        let interval = if aggregate { seconds } else { 1 };
+        let rows = statement.query_map(
+            params![source.from, source.to, now, from, interval, to, aggregate],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (session, value, clipped) = row?;
+            let peak = peaks.entry(session).or_default();
+            if clipped {
+                peak.unavailable = Some("聚合桶跨越所选时间边界".into());
+                peak.value = None;
+            } else if peak.unavailable.is_none() {
+                peak.value = Some(peak.value.map_or(value, |previous| previous.max(value)));
+            }
+        }
+    }
+    if let Some(floor) =
+        super::maintain::watermark(conn, "samples_pruned_before")?.filter(|floor| *floor > from)
+    {
+        let mut statement = conn.prepare_cached(
+            "SELECT id FROM sessions WHERE pruned=0 AND started_at<?2
+             AND coalesce(ended_at,?3)>?1 AND started_at<?4",
+        )?;
+        let rows =
+            statement.query_map(params![from, to, now, floor], |row| row.get::<_, i64>(0))?;
+        for session in rows {
+            peaks.insert(
+                session?,
+                OnlinePeak {
+                    value: None,
+                    unavailable: Some("采样保留范围不完整".into()),
+                },
+            );
+        }
+    }
+    Ok(peaks)
+}
+
+#[cfg(test)]
+#[path = "stat_precision_tests.rs"]
+mod stat_precision_tests;
 
 pub(crate) struct LiveRow {
     pub state: String,
@@ -654,7 +812,7 @@ fn bili_item(conn: &Connection, row: &Row, now: i64) -> rusqlite::Result<BiliIte
     let online_peak = online_peak(
         conn,
         row.id,
-        row.started_at.div_euclid(60) * 60,
+        row.started_at,
         row.ended_at.unwrap_or(now).saturating_add(1),
     )?;
     let mut item = BiliItem {
@@ -797,15 +955,21 @@ fn item(
     )?;
     let bili = Some(bili_item(conn, &row, now)?);
     let broadcast_id = broadcast_id(&row.platform, &row.live_key, &row.source_id, &row.eid);
+    let (median_bitrate_kbps, median_bitrate_basis) = median_bitrate(
+        conn,
+        row.id,
+        row.started_at,
+        row.ended_at.unwrap_or(now),
+        now,
+    )?;
     Ok(SessionItem {
         id: row.eid.clone(),
         gaps: gaps(&runs, row.ended_at),
-        median_bitrate_kbps: median_bitrate(
-            conn,
-            row.id,
-            row.started_at,
-            row.ended_at.unwrap_or(now),
-        )?,
+        median_bitrate_kbps,
+        median_bitrate_basis: median_bitrate_basis.map(str::to_string),
+        median_bitrate_unavailable: median_bitrate_kbps
+            .is_none()
+            .then(|| "未保留完整细粒度采样".into()),
         duration_secs: (row.ended_at.unwrap_or(now) - row.started_at).max(0),
         end_reason: row
             .end_reason
@@ -894,6 +1058,33 @@ pub(crate) fn sessions(conn: &Connection, q: &Query, now: i64) -> rusqlite::Resu
         more,
         ..Default::default()
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SessionBounds {
+    pub id: String,
+    pub node: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+pub(crate) fn session_bounds(conn: &Connection, q: &Query) -> rusqlite::Result<Vec<SessionBounds>> {
+    let Some(ids) = q.id.as_deref() else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT eid,node,started_at,ended_at FROM sessions WHERE pruned=0
+         AND eid IN (SELECT value FROM json_each(?1)) ORDER BY started_at,eid LIMIT 32",
+    )?;
+    let selected = statement.query_map([id_json(ids)], |row| {
+        Ok(SessionBounds {
+            id: row.get(0)?,
+            node: row.get(1)?,
+            started_at: row.get(2)?,
+            ended_at: row.get(3)?,
+        })
+    })?;
+    selected.collect()
 }
 
 /// Lists: union by eid, newest first, `limit` after the merge.
@@ -1003,12 +1194,24 @@ fn kind_matches(kinds: &[String], kind: &str) -> bool {
     kinds.is_empty() || kinds.iter().any(|k| kind_is(k, kind))
 }
 
+fn event_source_matches(query: &Query, outcomes: &[(&str, &str)]) -> bool {
+    outcomes.iter().any(|(kind, severity)| {
+        kind_matches(&query.kinds, kind)
+            && (query.severities.is_empty()
+                || query
+                    .severities
+                    .iter()
+                    .any(|requested| requested.as_str() == *severity))
+    })
+}
+
 /// The feed's `group` filter, an OR over the named groups and an AND with
 /// `kind`/`severity`. `anomaly`/`normal` read the row's level; `bili`, `conn`
 /// and `infra` classify by kind. `bili` also claims the two B站 end reasons,
 /// whose only trace on a derived `stream.ended` row is its detail label.
 /// Unknown tokens narrow nothing, mirroring `group_list` when they arrive in a
 /// peer's body.
+#[cfg(test)]
 fn group_matches(groups: &[String], e: &EventItem) -> bool {
     let mut known = false;
     for group in groups {
@@ -1035,228 +1238,277 @@ fn group_matches(groups: &[String], e: &EventItem) -> bool {
     !known
 }
 
-pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPage> {
-    let mut all: Vec<EventItem> = Vec::new();
-    // Stored events.
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT e.eid,e.at,e.node,e.kind,s.eid,e.title,e.detail,e.severity,e.subject FROM events e
-             LEFT JOIN sessions s ON s.id=e.session_id WHERE e.at>=?1 AND e.at<=?2",
-        )?;
-        let rows = stmt.query_map(params![q.from, q.to], |r| {
-            Ok((
-                EventItem {
-                    id: r.get(0)?,
-                    eid: r.get(0)?,
-                    at: r.get(1)?,
-                    node: r.get(2)?,
-                    kind: r.get(3)?,
-                    session_id: r.get(4)?,
-                    title: r.get(5)?,
-                    detail: r.get(6)?,
-                    severity: r.get(7)?,
-                    notify: None,
-                },
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })?;
-        for row in rows {
-            let (ev, subject) = row?;
-            if q.subject.is_some() && subject != q.subject {
-                continue;
-            }
-            all.push(ev);
-        }
+const EVENT_PAGE_SELECT: &str = "
+SELECT * FROM candidates
+ WHERE at>=?1 AND at<=?2
+   AND (?4 IS NULL OR at<?4 OR (at=?4 AND eid<?5 COLLATE BINARY))
+   AND (json_array_length(?6)=0 OR EXISTS (
+       SELECT 1 FROM json_each(?6) requested
+        WHERE kind=requested.value COLLATE BINARY
+           OR substr(CAST(kind AS BLOB),1,length(CAST(requested.value AS BLOB))+1)
+              =CAST(requested.value||'.' AS BLOB)))
+   AND (json_array_length(?7)=0 OR severity IN (SELECT value FROM json_each(?7)))
+   AND (json_array_length(?8)=0 OR EXISTS (
+       SELECT 1 FROM json_each(?8) requested WHERE
+          (requested.value='anomaly' AND severity IN ('warn','error'))
+       OR (requested.value='normal' AND severity='info')
+       OR (requested.value='bili' AND (kind='bili' OR instr(kind,'bili.')=1 OR bili_end))
+       OR (requested.value='conn' AND (kind IN ('stream.failed','stream.reconnecting','ffmpeg')
+           OR instr(kind,'stream.failed.')=1 OR instr(kind,'stream.reconnecting.')=1
+           OR instr(kind,'ffmpeg.')=1))
+       OR (requested.value='infra' AND (kind='cluster' OR instr(kind,'cluster.')=1
+           OR kind='notify.sent'))))
+ ORDER BY at DESC,eid COLLATE BINARY DESC LIMIT ?12";
+
+fn event_branch(
+    conn: &Connection,
+    query: &Query,
+    source: &str,
+    render: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<EventItem>,
+) -> rusqlite::Result<Vec<EventItem>> {
+    let groups: Vec<_> = query
+        .groups
+        .iter()
+        .filter(|group| EVENT_GROUPS.contains(&group.as_str()))
+        .collect();
+    let mut statement = conn.prepare_cached(&format!("{source} {EVENT_PAGE_SELECT}"))?;
+    let rows = statement.query_map(
+        params![
+            query.from,
+            query.to,
+            query.subject,
+            query.cursor.as_ref().map(|cursor| cursor.0),
+            query.cursor.as_ref().map(|cursor| cursor.1.as_str()),
+            serde_json::json!(&query.kinds).to_string(),
+            serde_json::json!(&query.severities).to_string(),
+            serde_json::json!(groups).to_string(),
+            CUT_OFF_END_LABEL,
+            WARNING_STOP_END_LABEL,
+            WARNING_STOP_WINDOW_SECS,
+            (query.limit + 1) as i64,
+            query
+                .to
+                .min(query.cursor.as_ref().map_or(query.to, |cursor| cursor.0)),
+        ],
+        render,
+    )?;
+    rows.collect()
+}
+
+fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventItem> {
+    Ok(EventItem {
+        id: row.get(0)?,
+        eid: row.get(0)?,
+        at: row.get(1)?,
+        node: row.get(2)?,
+        kind: row.get(3)?,
+        session_id: row.get(4)?,
+        title: row.get(5)?,
+        detail: row.get(6)?,
+        severity: row.get(7)?,
+        notify: None,
+    })
+}
+
+fn event_candidates(conn: &Connection, query: &Query) -> rusqlite::Result<Vec<EventItem>> {
+    let mut candidates = event_branch(
+        conn,
+        query,
+        "WITH candidates AS (
+            SELECT e.eid,e.at,e.node,e.kind,s.eid AS session_eid,e.title,e.detail,e.severity,
+              (e.kind='stream.ended' AND (
+                 substr(CAST(e.detail AS BLOB),-length(CAST(?9 AS BLOB)))=CAST(?9 AS BLOB)
+                 OR substr(CAST(e.detail AS BLOB),-length(CAST(?10 AS BLOB)))=CAST(?10 AS BLOB)
+              )) AS bili_end
+            FROM events e LEFT JOIN sessions s ON s.id=e.session_id
+            WHERE e.at>=?1 AND e.at<=?13 AND (?3 IS NULL OR e.subject=?3 COLLATE BINARY)
+        )",
+        event_row,
+    )?;
+    if event_source_matches(query, &[("stream.started", "info")]) {
+        candidates.extend(event_branch(
+            conn,
+            query,
+            "WITH candidates AS (
+            SELECT s.eid||'/start' AS eid,s.started_at AS at,s.node,'stream.started' AS kind,
+              s.eid AS session_eid,s.channel_name,coalesce(s.title,'') AS detail,
+              'info' AS severity,0 AS bili_end
+            FROM sessions s WHERE s.pruned=0 AND s.started_at>=?1 AND s.started_at<=?13
+              AND (?3 IS NULL OR s.channel_id=?3 COLLATE BINARY OR s.node=?3 COLLATE BINARY)
+        )",
+            |row| {
+                let mut event = event_row(row)?;
+                event.title = format!("开始转播：{}", event.title);
+                Ok(event)
+            },
+        )?);
     }
-    // Relay lifecycle, derived from sessions and runs (not stored twice).
-    {
-        let mut stmt = conn.prepare_cached(
-            "SELECT id,eid,node,channel_id,channel_name,title,started_at,ended_at,end_reason FROM sessions
-             WHERE pruned=0 AND ((started_at>=?1 AND started_at<=?2) OR (ended_at>=?1 AND ended_at<=?2)
-                OR (started_at<?1 AND (ended_at IS NULL OR ended_at>?2)))",
-        )?;
-        type S = (
-            i64,
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            i64,
-            Option<i64>,
-            Option<String>,
-        );
-        let rows: Vec<S> = stmt
-            .query_map(params![q.from, q.to], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        for (id, eid, node, channel_id, name, title, started, ended, reason) in rows {
-            if q.subject
-                .as_ref()
-                .is_some_and(|s| *s != channel_id && *s != node)
-            {
-                continue;
-            }
-            let base =
-                |suffix: &str, at: i64, kind: &str, title: String, detail: String, sev: &str| {
-                    EventItem {
-                        id: format!("{eid}/{suffix}"),
-                        eid: format!("{eid}/{suffix}"),
-                        at,
-                        node: node.clone(),
-                        kind: kind.into(),
-                        session_id: Some(eid.clone()),
-                        title,
-                        detail,
-                        severity: sev.into(),
-                        notify: None,
-                    }
-                };
-            // The third arm above also selects relay sessions that span the
-            // whole window; `ended_at IS NULL` keeps a still-running session in
-            // that set. Their bookends lie outside `[from,to]` and would be
-            // dropped by the retain at the end of this function, so only emit
-            // them when they are in range. Their in-window ffmpeg-run events
-            // are still reported below, and those are the ones a reader wants
-            // for a long-running stream.
-            let in_window = |at: i64| at >= q.from && at <= q.to;
-            if in_window(started) {
-                all.push(base(
-                    "start",
-                    started,
-                    "stream.started",
-                    format!("开始转播：{name}"),
-                    title.clone().unwrap_or_default(),
-                    "info",
-                ));
-            }
-            if let Some(end) = ended.filter(|end| in_window(*end)) {
-                let code = reason.clone().unwrap_or_default();
-                let (cut_off, warning_stop, _) =
-                    session_end_state(conn, id, &node, started, Some(end), Some(&code))?;
+    if event_source_matches(
+        query,
+        &[
+            ("stream.ended", "info"),
+            ("stream.ended", "warn"),
+            ("stream.ended", "error"),
+        ],
+    ) {
+        candidates.extend(event_branch(
+            conn,
+            query,
+            "WITH ended AS (
+            SELECT s.eid,s.node,s.channel_name,s.started_at,s.ended_at,s.end_reason,
+              CASE WHEN s.end_reason='bili_stopped' THEN EXISTS (
+                SELECT 1 FROM events evidence WHERE evidence.kind='bili.cut_off'
+                  AND (evidence.session_id=s.id OR (evidence.node=s.node
+                    AND evidence.at>=s.started_at AND evidence.at<=s.ended_at))
+              ) ELSE 0 END AS cut_off,
+              CASE WHEN s.end_reason='bili_stopped' THEN EXISTS (
+                SELECT 1 FROM events evidence WHERE evidence.kind='bili.warning.stop'
+                  AND evidence.at>=s.ended_at-?11
+                  AND (evidence.session_id=s.id OR (evidence.node=s.node
+                    AND evidence.at>=s.started_at AND evidence.at<=s.ended_at))
+              ) ELSE 0 END AS warning_stop
+            FROM sessions s WHERE s.pruned=0 AND s.ended_at>=?1 AND s.ended_at<=?13
+              AND (?3 IS NULL OR s.channel_id=?3 COLLATE BINARY OR s.node=?3 COLLATE BINARY)
+        ), candidates AS (
+            SELECT eid||'/end' AS eid,ended_at AS at,node,'stream.ended' AS kind,
+              eid AS session_eid,channel_name,'' AS detail,
+              CASE WHEN cut_off THEN 'warn' WHEN warning_stop THEN 'error'
+                WHEN end_reason IN ('aborted','process_restart') THEN 'warn'
+                ELSE 'info' END AS severity,
+              (cut_off OR warning_stop) AS bili_end,started_at,end_reason,cut_off,warning_stop
+            FROM ended
+        )",
+            |row| {
+                let mut event = event_row(row)?;
+                let started_at: i64 = row.get(9)?;
+                let reason: Option<String> = row.get(10)?;
+                let cut_off: bool = row.get(11)?;
+                let warning_stop: bool = row.get(12)?;
                 let label = if cut_off {
                     CUT_OFF_END_LABEL
                 } else if warning_stop {
                     WARNING_STOP_END_LABEL
                 } else {
-                    end_reason_label(&code)
+                    end_reason_label(reason.as_deref().unwrap_or_default())
                 };
-                all.push(base(
-                    "end",
-                    end,
-                    "stream.ended",
-                    format!("转播结束：{name}"),
-                    format!("时长 {} 分钟 · {}", (end - started).max(0) / 60, label),
-                    end_event_level(&code, cut_off, warning_stop),
-                ));
-            }
-            let runs = runs_of(conn, id)?;
-            for (i, run) in runs.iter().enumerate() {
-                let Some(end) = run.ended_at else { continue };
-                let last = i + 1 == runs.len();
-                if last && !run.counted_failure {
-                    continue;
-                }
-                let detail = run
-                    .diagnostic
-                    .clone()
-                    .unwrap_or_else(|| "ffmpeg 退出".into());
-                let ev = if run.counted_failure {
-                    base(
-                        &format!("run{i}"),
-                        end,
-                        "stream.failed",
-                        format!("转播失败：{name}"),
-                        detail,
-                        "error",
-                    )
-                } else {
-                    base(
-                        &format!("run{i}"),
-                        end,
-                        "stream.reconnecting",
-                        format!("重新连接：{name}"),
-                        detail,
-                        "warn",
-                    )
-                };
-                all.push(ev);
-            }
-        }
+                event.title = format!("转播结束：{}", event.title);
+                event.severity =
+                    end_event_level(reason.as_deref().unwrap_or_default(), cut_off, warning_stop)
+                        .into();
+                event.detail = format!(
+                    "时长 {} 分钟 · {}",
+                    (event.at - started_at).max(0) / 60,
+                    label
+                );
+                Ok(event)
+            },
+        )?);
     }
-    // QQ sends.
+    if event_source_matches(
+        query,
+        &[("stream.failed", "error"), ("stream.reconnecting", "warn")],
+    ) {
+        candidates.extend(event_branch(
+            conn,
+            query,
+            "WITH candidates AS (
+            SELECT s.eid||'/run'||(SELECT count(*) FROM runs earlier
+                WHERE earlier.session_id=r.session_id
+                  AND (earlier.started_at,earlier.id)<(r.started_at,r.id)) AS eid,
+              r.ended_at AS at,s.node,
+              CASE WHEN coalesce(r.counted_failure,0)<>0 THEN 'stream.failed'
+                ELSE 'stream.reconnecting' END AS kind,
+              s.eid AS session_eid,s.channel_name,coalesce(r.diagnostic,'ffmpeg 退出') AS detail,
+              CASE WHEN coalesce(r.counted_failure,0)<>0 THEN 'error' ELSE 'warn' END AS severity,
+              0 AS bili_end
+            FROM runs r JOIN sessions s ON s.id=r.session_id
+            WHERE s.pruned=0 AND r.ended_at>=?1 AND r.ended_at<=?13
+              AND ((s.started_at>=?1 AND s.started_at<=?2)
+                OR (s.ended_at>=?1 AND s.ended_at<=?2)
+                OR (s.started_at<?1 AND (s.ended_at IS NULL OR s.ended_at>?2)))
+              AND (?3 IS NULL OR s.channel_id=?3 COLLATE BINARY OR s.node=?3 COLLATE BINARY)
+              AND (coalesce(r.counted_failure,0)<>0 OR EXISTS (
+                SELECT 1 FROM runs later WHERE later.session_id=r.session_id
+                  AND (later.started_at,later.id)>(r.started_at,r.id)))
+        )",
+            |row| {
+                let mut event = event_row(row)?;
+                event.title = if event.kind == "stream.failed" {
+                    format!("转播失败：{}", event.title)
+                } else {
+                    format!("重新连接：{}", event.title)
+                };
+                Ok(event)
+            },
+        )?);
+    }
+    if query.subject.is_none()
+        && event_source_matches(query, &[("notify.sent", "info"), ("notify.sent", "warn")])
     {
-        let mut stmt = conn.prepare_cached(
-            "SELECT eid,at,node,event_key,ok,code,dedup_key,phase,mode,trace_id,test,suppressed,undelivered FROM notify_sends WHERE at>=?1 AND at<=?2",
-        )?;
-        let rows = stmt.query_map(params![q.from, q.to], |r| {
-            let ok: bool = r.get(4)?;
-            let code: Option<i64> = r.get(5)?;
-            let key: String = r.get(3)?;
-            Ok(EventItem {
-                id: r.get(0)?,
-                eid: r.get(0)?,
-                at: r.get(1)?,
-                node: r.get(2)?,
-                kind: "notify.sent".into(),
-                session_id: None,
-                title: if ok {
-                    format!(
-                        "QQ 通知已送达：{}",
-                        crate::notify::labels::event_label(&key)
-                    )
-                } else {
-                    format!(
-                        "QQ 通知未送达：{}（错误码 {}）",
-                        crate::notify::labels::event_label(&key),
-                        code.map_or("--".into(), |c| c.to_string())
-                    )
-                },
-                detail: String::new(),
-                severity: if ok { "info" } else { "warn" }.into(),
-                notify: Some(NotifyAttempt {
-                    event_key: key,
-                    dedup_key: r.get(6)?,
-                    phase: r.get(7)?,
-                    mode: r.get(8)?,
-                    ok,
-                    code,
-                    trace_id: r.get(9)?,
-                    test: r.get(10)?,
-                    suppressed: r.get(11)?,
-                    undelivered: r.get(12)?,
-                }),
-            })
-        })?;
-        if q.subject.is_none() {
-            for row in rows {
-                all.push(row?);
-            }
-        }
+        candidates.extend(event_branch(
+            conn,
+            query,
+            "WITH candidates AS (
+                SELECT eid,at,node,event_key,ok,code,dedup_key,phase,mode,trace_id,test,
+                  suppressed,undelivered,'notify.sent' AS kind,
+                  CASE WHEN ok<>0 THEN 'info' ELSE 'warn' END AS severity,0 AS bili_end
+                FROM notify_sends WHERE at>=?1 AND at<=?13
+            )",
+            |row| {
+                let ok: bool = row.get(4)?;
+                let code: Option<i64> = row.get(5)?;
+                let key: String = row.get(3)?;
+                Ok(EventItem {
+                    id: row.get(0)?,
+                    eid: row.get(0)?,
+                    at: row.get(1)?,
+                    node: row.get(2)?,
+                    kind: "notify.sent".into(),
+                    session_id: None,
+                    title: if ok {
+                        format!(
+                            "QQ 通知已送达：{}",
+                            crate::notify::labels::event_label(&key)
+                        )
+                    } else {
+                        format!(
+                            "QQ 通知未送达：{}（错误码 {}）",
+                            crate::notify::labels::event_label(&key),
+                            code.map_or("--".into(), |value| value.to_string())
+                        )
+                    },
+                    detail: String::new(),
+                    severity: if ok { "info" } else { "warn" }.into(),
+                    notify: Some(NotifyAttempt {
+                        event_key: key,
+                        dedup_key: row.get(6)?,
+                        phase: row.get(7)?,
+                        mode: row.get(8)?,
+                        ok,
+                        code,
+                        trace_id: row.get(9)?,
+                        test: row.get(10)?,
+                        suppressed: row.get(11)?,
+                        undelivered: row.get(12)?,
+                    }),
+                })
+            },
+        )?);
     }
-    all.retain(|e| {
-        e.at >= q.from
-            && e.at <= q.to
-            && kind_matches(&q.kinds, &e.kind)
-            && (q.severities.is_empty() || q.severities.contains(&e.severity))
-            && group_matches(&q.groups, e)
-            && q.cursor
-                .as_ref()
-                .is_none_or(|(at, eid)| (e.at, &e.eid) < (*at, eid))
-    });
-    Ok(page_events(all, q.limit))
+    Ok(candidates)
 }
+
+pub(crate) fn events(conn: &Connection, q: &Query) -> rusqlite::Result<EventsPage> {
+    Ok(page_events(event_candidates(conn, q)?, q.limit))
+}
+
+#[cfg(test)]
+#[path = "event_query_tests.rs"]
+mod event_query_tests;
+
+#[cfg(test)]
+#[path = "query_cost_tests.rs"]
+mod query_cost_tests;
 
 fn page_events(mut all: Vec<EventItem>, limit: usize) -> EventsPage {
     all.sort_by(|a, b| (b.at, &b.eid).cmp(&(a.at, &a.eid)));
@@ -1296,6 +1548,16 @@ pub(crate) type Cell = (f64, f64, f64, i64);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StatsParts {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub requested_from: i64,
+    #[serde(default)]
+    pub requested_to: i64,
+    #[serde(default)]
+    pub effective_from: i64,
+    #[serde(default)]
+    pub effective_to: i64,
     pub resolution: String,
     pub start: i64,
     pub step: i64,
@@ -1306,18 +1568,50 @@ pub(crate) struct StatsParts {
     pub partial_before: Option<i64>,
 }
 
-pub(crate) fn stats_layout(from: i64, to: i64, tier: &str, max_points: usize) -> (i64, usize) {
-    let base = if tier == "raw" { 10 } else { 60 };
+fn stats_resolution_seconds(resolution: &str) -> Option<i64> {
+    if resolution == "raw" {
+        Some(10)
+    } else {
+        super::tiers::TIERS
+            .iter()
+            .find(|tier| tier.resolution == resolution)
+            .map(|tier| tier.seconds)
+    }
+}
+
+fn stats_floor(timestamp: i64, seconds: i64) -> i64 {
+    timestamp.saturating_sub(timestamp.rem_euclid(seconds))
+}
+
+fn stats_ceil(timestamp: i64, seconds: i64) -> i64 {
+    let remainder = timestamp.rem_euclid(seconds);
+    if remainder == 0 {
+        timestamp
+    } else {
+        timestamp.saturating_add(seconds - remainder)
+    }
+}
+
+fn stats_grid(from: i64, to: i64, tier: &str, max_points: usize) -> (i64, i64, usize) {
+    let base = stats_resolution_seconds(tier).unwrap_or(60);
     let points = max_points.clamp(2, MAX_POINTS) as i64;
     let span = to.saturating_sub(from).max(1);
-    let step = base.max(span.saturating_add(points - 2) / (points - 1));
-    let n = (span / step + 1).min(points) as usize;
-    (step, n)
+    let desired = span.saturating_add(points - 2) / (points - 1);
+    let step = stats_ceil(desired.max(base), base);
+    let start = stats_floor(from, step);
+    let cells = to.saturating_sub(start).saturating_add(step - 1) / step;
+    (start, step, cells.clamp(1, points) as usize)
+}
+
+pub(crate) fn stats_layout(from: i64, to: i64, tier: &str, max_points: usize) -> (i64, usize) {
+    let (_, step, count) = stats_grid(from, to, tier, max_points);
+    (step, count)
 }
 
 pub(crate) fn empty_stats(q: &Query, tier: &str) -> StatsParts {
-    let start = q.query_from.unwrap_or(q.from);
-    let (step, n) = stats_layout(start, q.to, tier, q.max_points);
+    let requested_from = q.query_from.unwrap_or(q.from);
+    let (step, n) = stats_layout(requested_from, q.to, tier, q.max_points);
+    let start = stats_floor(requested_from, step);
     let metrics: Vec<String> = if q.metrics.is_empty() {
         super::event::METRICS
             .iter()
@@ -1327,7 +1621,12 @@ pub(crate) fn empty_stats(q: &Query, tier: &str) -> StatsParts {
         q.metrics.clone()
     };
     StatsParts {
-        resolution: tier.into(),
+        version: 2,
+        requested_from,
+        requested_to: q.to,
+        effective_from: requested_from,
+        effective_to: q.to,
+        resolution: "raw".into(),
         start,
         step,
         n,
@@ -1339,20 +1638,116 @@ pub(crate) fn empty_stats(q: &Query, tier: &str) -> StatsParts {
     }
 }
 
-/// Old peers may send an absent store as a default part. It has no grid
-/// and must never become the layout for populated nodes.
-pub(crate) fn stats_matches_query(p: &StatsParts, q: &Query) -> bool {
-    if p.n == 0 {
-        return p.series.is_empty();
+fn stats_cell_valid(cell: &Cell) -> bool {
+    cell.0.is_finite() && cell.1.is_finite() && cell.2.is_finite() && cell.0 <= cell.1 && cell.3 > 0
+}
+
+fn stats_part_valid(part: &StatsParts) -> bool {
+    let Some(seconds) = stats_resolution_seconds(&part.resolution) else {
+        return false;
+    };
+    let Some(grid_end) = part
+        .step
+        .checked_mul(part.n as i64)
+        .and_then(|span| part.start.checked_add(span))
+    else {
+        return false;
+    };
+    let edge_seconds = if part.resolution == "raw" { 1 } else { seconds };
+    part.version == 2
+        && part.requested_from < part.requested_to
+        && part.step > 0
+        && part.step % seconds == 0
+        && part.start.rem_euclid(part.step) == 0
+        && (1..=MAX_POINTS).contains(&part.n)
+        && part.start <= part.effective_from
+        && part.effective_from <= part.requested_from
+        && part.effective_to >= part.requested_to
+        && part.effective_to <= grid_end
+        && part.requested_from.saturating_sub(part.effective_from) < edge_seconds
+        && part.effective_to.saturating_sub(part.requested_to) < edge_seconds
+        && !part.series.is_empty()
+        && part.series.iter().all(|(metric, cells)| {
+            metric_id(metric).is_some()
+                && cells.len() == part.n
+                && cells.iter().flatten().all(stats_cell_valid)
+        })
+        && (part.resolution == "raw" || part.series.values().flatten().any(Option::is_some))
+}
+
+pub(crate) fn stats_matches_query(part: &StatsParts, query: &Query) -> bool {
+    let tier = query.tier.as_deref().unwrap_or("raw");
+    if stats_resolution_seconds(tier).is_none() || !stats_part_valid(part) {
+        return false;
     }
-    let tier = q.tier.as_deref().unwrap_or("raw");
-    let start = q.query_from.unwrap_or(q.from);
-    let (step, n) = stats_layout(start, q.to, tier, q.max_points);
-    matches!(p.resolution.as_str(), "raw" | "1m")
-        && p.start == start
-        && p.step == step
-        && p.n == n
-        && p.series.values().all(|v| v.len() == n)
+    let expected = empty_stats(query, tier);
+    part.requested_from == expected.requested_from
+        && part.requested_to == expected.requested_to
+        && part.start == expected.start
+        && part.step == expected.step
+        && part.n == expected.n
+        && part.series.keys().eq(expected.series.keys())
+}
+
+struct StatsSource {
+    table: &'static str,
+    column: &'static str,
+    resolution: &'static str,
+    seconds: i64,
+    from: i64,
+    to: i64,
+}
+
+fn stats_sources(
+    conn: &Connection,
+    query: &Query,
+    raw: bool,
+) -> rusqlite::Result<Vec<StatsSource>> {
+    let ranges = super::tiers::ranges(conn)?;
+    let minute = ranges[0];
+    let raw_boundary = if raw {
+        let retained = super::maintain::watermark(conn, "raw_pruned_before")?
+            .into_iter()
+            .chain(query.raw_from)
+            .max()
+            .map(|timestamp| stats_ceil(timestamp, 60))
+            .unwrap_or(i64::MIN);
+        retained.max(minute.from).min(minute.to)
+    } else {
+        minute.to
+    };
+    let mut sources = Vec::with_capacity(5);
+    for range in ranges {
+        let upper = if range.tier.resolution == "1m" {
+            range.to.min(raw_boundary)
+        } else {
+            range.to
+        };
+        let from = stats_floor(query.from, range.tier.seconds).max(range.from);
+        let to = stats_ceil(query.to, range.tier.seconds).min(upper);
+        if from < to {
+            sources.push(StatsSource {
+                table: range.tier.table,
+                column: "bucket",
+                resolution: range.tier.resolution,
+                seconds: range.tier.seconds,
+                from,
+                to,
+            });
+        }
+    }
+    let from = query.from.max(raw_boundary);
+    if from < query.to {
+        sources.push(StatsSource {
+            table: "samples_raw",
+            column: "ts",
+            resolution: "raw",
+            seconds: 10,
+            from,
+            to: query.to,
+        });
+    }
+    Ok(sources)
 }
 
 pub(crate) fn stats(
@@ -1361,6 +1756,14 @@ pub(crate) fn stats(
     tier: &str,
     node: Option<&str>,
 ) -> rusqlite::Result<StatsParts> {
+    if stats_resolution_seconds(tier).is_none() || q.from >= q.to {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let snapshot = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
     let mut out = empty_stats(q, tier);
     out.partial_before = super::maintain::watermark(conn, "samples_pruned_before")?;
     if q.session.is_some() {
@@ -1368,36 +1771,7 @@ pub(crate) fn stats(
             super::maintain::watermark(conn, "legacy_unattributed_before")?.filter(|v| *v > 0),
         );
     }
-    let stored_raw_floor = super::maintain::watermark(conn, "raw_pruned_before")?
-        .map(|v| (v + 59).div_euclid(60) * 60);
-    let ranges = if tier == "raw" {
-        let raw_from = q
-            .raw_from
-            .unwrap_or(q.from)
-            .max(stored_raw_floor.unwrap_or(q.from))
-            .max(q.from)
-            .min(q.to);
-        if raw_from > q.from {
-            out.resolution = "1m".into();
-        }
-        vec![
-            ("samples_1m", "bucket", q.from, raw_from),
-            ("samples_raw", "ts", raw_from, q.to),
-        ]
-    } else {
-        let wm = super::maintain::watermark(conn, "rollup_1m_watermark")?
-            .unwrap_or(conn.query_row(
-                "SELECT coalesce(max(bucket)+60,?1) FROM samples_1m",
-                [q.from],
-                |r| r.get(0),
-            )?)
-            .max(q.from)
-            .min(q.to);
-        vec![
-            ("samples_1m", "bucket", q.from, wm),
-            ("samples_raw", "ts", wm, q.to),
-        ]
-    };
+    let sources = stats_sources(conn, q, tier == "raw")?;
     // Scan each retained interval once and return only the requested chart
     // cells. Pulling every metric row across the SQLite boundary scales with
     // months of samples even when the caller asks for a thousand points.
@@ -1409,15 +1783,21 @@ pub(crate) fn stats(
         .collect::<Vec<_>>()
         .join(",");
     if metrics.is_empty() {
-        return Ok(out);
+        return Err(rusqlite::Error::InvalidQuery);
     }
-    for &(table, col, from, to) in &ranges {
-        if from >= to {
-            continue;
-        }
+    for source in sources {
+        let StatsSource {
+            table,
+            column,
+            from,
+            to,
+            ..
+        } = source;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT metric,({col}-?5)/?6 AS slot,min(min),max(max),sum(sum),sum(count)
-             FROM {table} WHERE metric IN ({metrics}) AND {col}>=?1 AND {col}<?2 AND (?3 IS NULL OR node=?3)
+            "SELECT metric,({column}-?5)/?6 AS slot,min(min),max(max),sum(sum),sum(count),
+                    min({column}),max({column})
+             FROM {table} WHERE metric IN ({metrics}) AND {column}>=?1 AND {column}<?2
+             AND count>0 AND (?3 IS NULL OR node=?3)
              AND (?4 IS NULL OR session_id IN (
                    SELECT id FROM sessions WHERE pruned=0 AND eid IN (SELECT value FROM json_each(?4))
                  ))
@@ -1440,55 +1820,101 @@ pub(crate) fn stats(
                     r.get::<_, f64>(3)?,
                     r.get::<_, f64>(4)?,
                     r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             },
         )?;
         for row in rows {
-            let (metric, slot, min, max, sum, count) = row?;
-            let Some((name, _)) = METRICS.iter().find(|(_, id)| *id == metric) else {
-                continue;
-            };
-            let Some(col_data) = out.series.get_mut(*name) else {
-                continue;
-            };
-            let Ok(i) = usize::try_from(slot) else {
-                continue;
-            };
-            if i >= out.n {
-                continue;
+            let (metric, slot, min, max, sum, count, first, last) = row?;
+            if out.step % source.seconds != 0 || out.start.rem_euclid(source.seconds) != 0 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+                    Some(format!(
+                        "统计指标精度为 {}，请求网格过细",
+                        source.resolution
+                    )),
+                ));
             }
-            col_data[i] = Some(match col_data[i] {
+            let name = METRICS
+                .iter()
+                .find(|(_, id)| *id == metric)
+                .map(|(name, _)| *name)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let col_data = out
+                .series
+                .get_mut(name)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let index = usize::try_from(slot).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let target = col_data
+                .get_mut(index)
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            let combined = match *target {
                 None => (min, max, sum, count),
-                Some((a, b, c, d)) => (a.min(min), b.max(max), c + sum, d + count),
-            });
+                Some((current_min, current_max, current_sum, current_count)) => (
+                    current_min.min(min),
+                    current_max.max(max),
+                    current_sum + sum,
+                    current_count
+                        .checked_add(count)
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                ),
+            };
+            if !stats_cell_valid(&combined) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            *target = Some(combined);
+            if source.seconds > stats_resolution_seconds(&out.resolution).unwrap_or(0) {
+                out.resolution = source.resolution.into();
+            }
+            if column == "bucket" {
+                out.effective_from = out.effective_from.min(first);
+                out.effective_to = out.effective_to.max(last.saturating_add(source.seconds));
+            }
         }
+    }
+    if !stats_part_valid(&out) {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    if let Some(snapshot) = snapshot {
+        snapshot.commit()?;
     }
     Ok(out)
 }
 
 pub(crate) fn merge_stats(parts: Vec<StatsParts>) -> Option<StatsParts> {
-    let mut iter = parts.into_iter().filter(|p| p.n > 0);
+    if parts.iter().any(|part| !stats_part_valid(part)) {
+        return None;
+    }
+    let mut iter = parts.into_iter();
     let mut out = iter.next()?;
     for p in iter {
-        if p.step != out.step || p.start != out.start || p.n != out.n {
-            // The coordinator validates each source first and reports it in
-            // missing_nodes. Never claim a mismatched part was merged.
+        if p.step != out.step
+            || p.start != out.start
+            || p.n != out.n
+            || p.requested_from != out.requested_from
+            || p.requested_to != out.requested_to
+            || !p.series.keys().eq(out.series.keys())
+        {
             return None;
         }
-        if p.resolution == "1m" {
+        if stats_resolution_seconds(&p.resolution)? > stats_resolution_seconds(&out.resolution)? {
             out.resolution = p.resolution;
         }
+        out.effective_from = out.effective_from.min(p.effective_from);
+        out.effective_to = out.effective_to.max(p.effective_to);
         out.partial_before = out.partial_before.max(p.partial_before);
         for (name, col) in p.series {
-            let mine = out
-                .series
-                .entry(name)
-                .or_insert_with(|| vec![None; col.len()]);
+            let mine = out.series.get_mut(&name)?;
             for (a, b) in mine.iter_mut().zip(col) {
                 *a = match (*a, b) {
                     (None, x) | (x, None) => x,
                     (Some((a1, b1, c1, d1)), Some((a2, b2, c2, d2))) => {
-                        Some((a1.min(a2), b1.max(b2), c1 + c2, d1 + d2))
+                        let combined = (a1.min(a2), b1.max(b2), c1 + c2, d1.checked_add(d2)?);
+                        if !stats_cell_valid(&combined) {
+                            return None;
+                        }
+                        Some(combined)
                     }
                 };
             }
@@ -1498,7 +1924,11 @@ pub(crate) fn merge_stats(parts: Vec<StatsParts>) -> Option<StatsParts> {
 }
 
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    if v.abs() > f64::MAX / 100.0 {
+        v
+    } else {
+        (v * 100.0).round() / 100.0
+    }
 }
 
 /// uPlot column layout; gaps are null.
@@ -1522,8 +1952,25 @@ pub(crate) fn render_stats(parts: &StatsParts) -> serde_json::Value {
             }),
         );
     }
-    serde_json::json!({ "resolution": parts.resolution, "ts": ts, "series": series, "coverage": {"partial_before":parts.partial_before} })
+    serde_json::json!({
+        "version": parts.version,
+        "resolution": parts.resolution,
+        "step": parts.step,
+        "requested_range": {"from": parts.requested_from, "to": parts.requested_to},
+        "effective_range": {"from": parts.effective_from, "to": parts.effective_to},
+        "ts": ts,
+        "series": series,
+        "coverage": {"partial_before":parts.partial_before},
+    })
 }
+
+#[cfg(test)]
+#[path = "stat_tier_tests.rs"]
+mod stat_tier_tests;
+
+#[cfg(test)]
+#[path = "tier_capacity_tests.rs"]
+mod tier_capacity_tests;
 
 // ----------------------------------------------------------------- summary
 
@@ -1559,6 +2006,8 @@ pub(crate) struct KpiParts {
     pub notify_sent: i64,
     pub notify_failed: i64,
     pub online_peak: Option<f64>,
+    #[serde(default)]
+    pub online_peak_unavailable: Option<String>,
     /// Valid B站 summaries keyed by a short hash of the live key, so a live
     /// session relayed by two nodes counts once. The key itself never leaves.
     pub lives: BTreeMap<String, LiveTotals>,
@@ -1610,6 +2059,8 @@ pub(crate) struct NodeSegment {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SummaryParts {
     #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
     pub source: Option<String>,
     pub buckets: Vec<BucketParts>,
     /// True when the spectrum stopped at [`MAX_BUCKETS`] before covering the
@@ -1618,6 +2069,8 @@ pub(crate) struct SummaryParts {
     pub buckets_truncated: bool,
     pub kpis: KpiParts,
     pub prev_kpis: KpiParts,
+    #[serde(default)]
+    pub prev_available: bool,
     pub calendar: Vec<(i64, i64, i64)>,
     pub clean: i64,
     pub planned: i64,
@@ -1631,6 +2084,102 @@ pub(crate) struct SummaryParts {
     pub channel_shares: Vec<ShareParts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub area_shares: Vec<ShareParts>,
+    #[serde(default)]
+    pub audience_shares: BTreeMap<String, AudienceShare>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AudienceShare {
+    pub danmu: Option<i64>,
+    pub add_fans: Option<i64>,
+    pub channels: BTreeMap<String, i64>,
+    pub areas: BTreeMap<String, i64>,
+}
+
+fn audience_shares(
+    list: &[SumSession],
+    from: i64,
+    to: i64,
+    now: i64,
+) -> BTreeMap<String, AudienceShare> {
+    let labels = crate::plugins::areas::display_area_names();
+    let mut shares = BTreeMap::<String, AudienceShare>::new();
+    for session in list {
+        let seconds = clip(session.started, session.ended.unwrap_or(now), from, to);
+        if seconds == 0 {
+            continue;
+        }
+        let share = shares.entry(session.broadcast.clone()).or_default();
+        share.danmu = share.danmu.max(session.totals.danmu);
+        share.add_fans = share.add_fans.max(session.totals.add_fans);
+        let channel = if session.channel_name.is_empty() {
+            &session.channel_id
+        } else {
+            &session.channel_name
+        };
+        *share.channels.entry(channel.clone()).or_default() += seconds;
+        let (area, _) = area_share_identity(session.area_v2, &labels);
+        *share.areas.entry(area).or_default() += seconds;
+    }
+    shares
+}
+
+fn rankings(parts: &SummaryParts) -> serde_json::Value {
+    let mut duration_channels = BTreeMap::<String, (f64, bool)>::new();
+    let mut duration_areas = BTreeMap::<String, (f64, bool)>::new();
+    for share in &parts.channel_shares {
+        duration_channels.entry(share.label.clone()).or_default().0 += share.seconds as f64;
+    }
+    for share in &parts.area_shares {
+        duration_areas.entry(share.key.clone()).or_default().0 += share.seconds as f64;
+    }
+    let rows = |values: BTreeMap<String, (f64, bool)>, areas: bool| -> Vec<serde_json::Value> {
+        values
+            .into_iter()
+            .filter(|(_, (value, _))| *value > 0.0)
+            .map(|(key, (value, estimated))| {
+                let label = if areas {
+                    parts
+                        .area_shares
+                        .iter()
+                        .find(|row| row.key == key)
+                        .map(|row| row.label.clone())
+                        .unwrap_or_else(|| key.clone())
+                } else {
+                    key.clone()
+                };
+                serde_json::json!({"key":key,"label":label,"value":value,"estimated":estimated})
+            })
+            .collect()
+    };
+    let activity = |fans: bool| {
+        let mut channels = BTreeMap::<String, (f64, bool)>::new();
+        let mut areas = BTreeMap::<String, (f64, bool)>::new();
+        for share in parts.audience_shares.values() {
+            let Some(total) =
+                (if fans { share.add_fans } else { share.danmu }).filter(|value| *value > 0)
+            else {
+                continue;
+            };
+            for (weights, target) in [(&share.channels, &mut channels), (&share.areas, &mut areas)]
+            {
+                let sum: i64 = weights.values().sum();
+                if sum <= 0 {
+                    continue;
+                }
+                for (key, weight) in weights {
+                    let row = target.entry(key.clone()).or_default();
+                    row.0 += total as f64 * (*weight as f64 / sum as f64);
+                    row.1 |= weights.len() > 1;
+                }
+            }
+        }
+        serde_json::json!({"channels":rows(channels,false),"areas":rows(areas,true)})
+    };
+    serde_json::json!({
+        "duration":{"channels":rows(duration_channels,false),"areas":rows(duration_areas,true)},
+        "danmu":activity(false),"add_fans":activity(true),
+    })
 }
 
 /// One duration-share row: `key` groups sessions, `label` is display-ready.
@@ -1666,7 +2215,6 @@ fn clip(a: i64, b: i64, from: i64, to: i64) -> i64 {
 }
 
 pub(crate) struct SumSession {
-    id: i64,
     eid: String,
     platform: String,
     channel_id: String,
@@ -1683,7 +2231,50 @@ pub(crate) struct SumSession {
     /// Reconnects, restarts and failovers keep the id, so 开播场次 counts
     /// broadcasts instead of ffmpeg pushes.
     broadcast: String,
-    online_peak: Option<f64>,
+    online_peak: OnlinePeak,
+    totals: LiveTotals,
+}
+
+fn range_live_totals(
+    conn: &Connection,
+    from: i64,
+    to: i64,
+    now: i64,
+) -> rusqlite::Result<HashMap<i64, LiveTotals>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT session.id,book.summary_phase,book.watched_count,book.danmu_num,book.add_fans,
+         book.new_fans_club,book.max_online,session.watched_count,session.watched_at
+         FROM sessions session LEFT JOIN bili_lives book ON book.live_key=session.live_key
+         WHERE session.pruned=0 AND session.started_at<?2 AND coalesce(session.ended_at,?3)>?1",
+    )?;
+    let rows = statement.query_map(params![from, to, now], |row| {
+        let phase: Option<String> = row.get(1)?;
+        let mut totals = if phase.as_deref() == Some("done") {
+            let watched: Option<i64> = row.get(2)?;
+            LiveTotals {
+                watched,
+                watched_source: watched.map(|_| "summary".into()),
+                watched_at: None,
+                danmu: row.get(3)?,
+                add_fans: row.get(4)?,
+                new_fans_club: row.get(5)?,
+                max_online: row.get(6)?,
+            }
+        } else {
+            LiveTotals::default()
+        };
+        if totals.watched.is_none() {
+            let sampled: Option<i64> = row.get(7)?;
+            let at: Option<i64> = row.get(8)?;
+            if let (Some(value), Some(at)) = (sampled, at) {
+                totals.watched = Some(value);
+                totals.watched_at = Some(at);
+                totals.watched_source = Some("sample".into());
+            }
+        }
+        Ok((row.get::<_, i64>(0)?, totals))
+    })?;
+    rows.collect()
 }
 
 pub(crate) fn load_sessions(
@@ -1699,29 +2290,22 @@ pub(crate) fn load_sessions(
         .query_map(params![from, to, now], row)?
         .collect::<rusqlite::Result<_>>()?;
     let mut runs_by_session = runs_for_range(conn, from, to, now)?;
+    let mut peaks = range_online_peaks(conn, from, to, now)?;
+    let mut totals = range_live_totals(conn, from, to, now)?;
     let mut out = Vec::new();
     for r in rows {
         let runs = runs_by_session.remove(&r.id).unwrap_or_default();
         let broadcast = broadcast_id(&r.platform, &r.live_key, &r.source_id, &r.eid);
         out.push(SumSession {
             broadcast,
-            id: r.id,
             eid: r.eid,
             fails: runs
                 .iter()
                 .filter(|x| x.counted_failure)
                 .filter_map(|x| x.ended_at.map(|e| (e, x.diagnostic.clone())))
                 .collect(),
-            online_peak: online_peak(
-                conn,
-                r.id,
-                if from <= r.started_at {
-                    r.started_at.div_euclid(60) * 60
-                } else {
-                    from
-                },
-                to.min(r.ended_at.unwrap_or(now).saturating_add(1)),
-            )?,
+            online_peak: peaks.remove(&r.id).unwrap_or_default(),
+            totals: totals.remove(&r.id).unwrap_or_default(),
             runs,
             platform: r.platform,
             channel_id: r.channel_id,
@@ -1818,32 +2402,17 @@ fn kpis(
                 k.recover_n += 1;
             }
         }
-        if let Some(p) = s.online_peak {
+        if let Some(reason) = &s.online_peak.unavailable {
+            k.online_peak_unavailable = Some(reason.clone());
+            k.online_peak = None;
+        } else if let Some(p) = s
+            .online_peak
+            .value
+            .filter(|_| k.online_peak_unavailable.is_none())
+        {
             k.online_peak = Some(k.online_peak.map_or(p, |c: f64| c.max(p)));
         }
-        let mut totals = LiveTotals::default();
-        if let Some(key) = &s.live_key {
-            if let Some(live) = live_row(conn, key)? {
-                if live.state == "ok" {
-                    totals = LiveTotals {
-                        watched: live.watched,
-                        watched_source: live.watched.map(|_| "summary".into()),
-                        watched_at: None,
-                        danmu: live.danmu,
-                        add_fans: live.add_fans,
-                        new_fans_club: live.new_fans_club,
-                        max_online: live.max_online,
-                    };
-                }
-            }
-        }
-        if totals.watched.is_none() {
-            if let Some((at, value)) = watched_sample(conn, s.id)? {
-                totals.watched = Some(value);
-                totals.watched_source = Some("sample".into());
-                totals.watched_at = Some(at);
-            }
-        }
+        let totals = s.totals.clone();
         if totals != LiveTotals::default() {
             let key = s
                 .live_key
@@ -2031,7 +2600,8 @@ pub(crate) fn summary(
     let k = kpis(conn, &list, q.from, q.to, now)?;
     let prev_to = q.query_from.unwrap_or(q.from);
     let span = q.to - prev_to;
-    let prev_from = (prev_to - span).max(q.retained_from.unwrap_or(i64::MIN));
+    let requested_prev_from = prev_to.saturating_sub(span);
+    let prev_from = requested_prev_from.max(q.retained_from.unwrap_or(i64::MIN));
     let prev_list = if prev_from < prev_to {
         load_sessions(conn, prev_from, prev_to, now)?
     } else {
@@ -2052,21 +2622,22 @@ pub(crate) fn summary(
     let planned = list.iter().map(|s| completed_runs(s, q.from, q.to).1).sum();
     let mut calendar = Vec::new();
     if q.calendar || q.bucket.as_deref() == Some("day") {
-        let today = align(now, DAY, off);
-        let first = today - 90 * DAY;
-        let cal = load_sessions(conn, first, today + DAY, now)?;
-        for i in 0..91 {
+        let first = align(q.from, DAY, off);
+        let count = ((q.to - first + DAY - 1) / DAY).min(731);
+        for i in 0..count {
             let day = first + i * DAY;
-            let live: i64 = cal
+            let day_from = day.max(q.from);
+            let day_to = (day + DAY).min(q.to);
+            let live: i64 = list
                 .iter()
-                .map(|s| clip(s.started, s.ended.unwrap_or(now), day, day + DAY))
+                .map(|s| clip(s.started, s.ended.unwrap_or(now), day_from, day_to))
                 .sum();
-            let fails: i64 = cal
+            let fails: i64 = list
                 .iter()
                 .map(|s| {
                     s.fails
                         .iter()
-                        .filter(|(at, _)| *at >= day && *at < day + DAY)
+                        .filter(|(at, _)| *at >= day_from && *at < day_to)
                         .count() as i64
                 })
                 .sum();
@@ -2080,6 +2651,9 @@ pub(crate) fn summary(
     )?;
     let partial_before = retention_floor(conn)?;
     let retained_oldest = oldest_at(conn)?.0.or(oldest);
+    let prev_available = prev_from == requested_prev_from
+        && retained_oldest.is_some_and(|oldest| oldest <= requested_prev_from)
+        && partial_before.is_none_or(|floor| floor <= requested_prev_from);
     let per_node = vec![NodeParts {
         node_id: node.to_string(),
         live_secs: k.live_secs,
@@ -2097,11 +2671,13 @@ pub(crate) fn summary(
     }];
     let buckets_truncated = start < q.to;
     let mut parts = SummaryParts {
+        version: 2,
         source: Some(node.to_string()),
         buckets,
         buckets_truncated,
         kpis: k,
         prev_kpis,
+        prev_available,
         calendar,
         clean,
         planned,
@@ -2110,6 +2686,7 @@ pub(crate) fn summary(
         node_segments: node_segments(conn, q)?,
         channel_shares,
         area_shares,
+        audience_shares: audience_shares(&list, q.from, q.to, now),
     };
     fill_node_downtime(&mut parts);
     Ok(parts)
@@ -2220,9 +2797,17 @@ fn merge_kpis(into: &mut KpiParts, k: KpiParts) {
     into.recover_n += k.recover_n;
     into.notify_sent += k.notify_sent;
     into.notify_failed += k.notify_failed;
-    into.online_peak = match (into.online_peak, k.online_peak) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
+    into.online_peak_unavailable = into
+        .online_peak_unavailable
+        .take()
+        .or(k.online_peak_unavailable);
+    into.online_peak = if into.online_peak_unavailable.is_some() {
+        None
+    } else {
+        match (into.online_peak, k.online_peak) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
     };
     for (key, live) in k.lives {
         merge_live(into.lives.entry(key).or_default(), live);
@@ -2230,7 +2815,11 @@ fn merge_kpis(into: &mut KpiParts, k: KpiParts) {
 }
 
 pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
-    let mut out = SummaryParts::default();
+    let mut out = SummaryParts {
+        version: 2,
+        prev_available: !parts.is_empty(),
+        ..Default::default()
+    };
     let mut buckets: BTreeMap<i64, BucketParts> = BTreeMap::new();
     let mut cal: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
     let mut sources = std::collections::HashSet::new();
@@ -2239,7 +2828,6 @@ pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
     let mut channels: BTreeMap<String, ShareParts> = BTreeMap::new();
     let mut area_rows: BTreeMap<String, ShareParts> = BTreeMap::new();
     for p in parts {
-        out.buckets_truncated |= p.buckets_truncated;
         if let Some(source) = p
             .source
             .clone()
@@ -2247,6 +2835,21 @@ pub(crate) fn merge_summary(parts: Vec<SummaryParts>) -> SummaryParts {
         {
             if !sources.insert(source) {
                 continue;
+            }
+        }
+        out.buckets_truncated |= p.buckets_truncated;
+        out.prev_available &= p.prev_available;
+        for (identity, share) in p.audience_shares {
+            let target = out.audience_shares.entry(identity).or_default();
+            target.danmu = target.danmu.max(share.danmu);
+            target.add_fans = target.add_fans.max(share.add_fans);
+            for (weights, into) in [
+                (share.channels, &mut target.channels),
+                (share.areas, &mut target.areas),
+            ] {
+                for (key, seconds) in weights {
+                    *into.entry(key).or_default() += seconds;
+                }
             }
         }
         for b in p.buckets {
@@ -2373,6 +2976,7 @@ fn render_kpis(k: &KpiParts) -> serde_json::Value {
         "watched": sum(|l| l.watched),
         "watched_source":watched_source,
         "online_peak": k.online_peak,
+        "online_peak_unavailable": k.online_peak_unavailable,
         "danmu": sum(|l| l.danmu),
         "add_fans": sum(|l| l.add_fans),
         "new_fans_club": sum(|l| l.new_fans_club),
@@ -2424,8 +3028,10 @@ pub(crate) fn render_summary(
     let share_row = |s: &ShareParts| serde_json::json!({"key": s.key, "label": s.label, "platform": s.platform, "seconds": s.seconds});
     serde_json::json!({
         "buckets": buckets,
+        "buckets_truncated": p.buckets_truncated,
         "kpis": render_kpis(&p.kpis),
-        "prev_kpis": render_kpis(&p.prev_kpis),
+        "prev_kpis": if p.prev_available && missing.is_empty() { render_kpis(&p.prev_kpis) } else { serde_json::Value::Null },
+        "prev_available": p.prev_available && missing.is_empty(),
         "calendar": calendar,
         "reliability": {"clean": p.clean, "counted_failures": p.kpis.failures, "planned": p.planned, "reasons": reasons},
         "per_node": per_node,
@@ -2434,6 +3040,7 @@ pub(crate) fn render_summary(
         "node_segments_more": p.node_segments.len()>500,
         "channel_shares": p.channel_shares.iter().map(share_row).collect::<Vec<_>>(),
         "area_shares": p.area_shares.iter().map(share_row).collect::<Vec<_>>(),
+        "rankings": rankings(p),
         "missing_nodes": missing,
     })
 }
@@ -2453,6 +3060,7 @@ pub(crate) fn status_rows(conn: &Connection) -> rusqlite::Result<serde_json::Val
     Ok(serde_json::json!({
         "sessions": count("sessions")?, "runs": count("runs")?, "events": count("events")?,
         "samples_raw": raw, "samples_1m": count("samples_1m")?, "notify_sends": count("notify_sends")?,
+        "samples_5m": count("samples_5m")?, "samples_15m": count("samples_15m")?, "samples_1h": count("samples_1h")?,
         "node_segments": count("node_segments")?, "bili_lives":count("bili_lives")?, "boots":count("boots")?,
     }))
 }
@@ -2460,7 +3068,9 @@ pub(crate) fn status_rows(conn: &Connection) -> rusqlite::Result<serde_json::Val
 pub(crate) fn oldest_at(conn: &Connection) -> rusqlite::Result<(Option<i64>, Option<i64>)> {
     conn.query_row(
         "SELECT (SELECT min(m) FROM (SELECT min(started_at) m FROM sessions WHERE pruned=0 UNION ALL SELECT min(ts) FROM sample_frames
-                 UNION ALL SELECT min(bucket) FROM samples_1m UNION ALL SELECT min(at) FROM events UNION ALL SELECT min(at) FROM notify_sends UNION ALL SELECT min(started_at) FROM node_segments)),
+                 UNION ALL SELECT min(bucket) FROM samples_1m UNION ALL SELECT min(bucket) FROM samples_5m
+                 UNION ALL SELECT min(bucket) FROM samples_15m UNION ALL SELECT min(bucket) FROM samples_1h
+                 UNION ALL SELECT min(at) FROM events UNION ALL SELECT min(at) FROM notify_sends UNION ALL SELECT min(started_at) FROM node_segments)),
                 (SELECT min(started_at) FROM boots)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),

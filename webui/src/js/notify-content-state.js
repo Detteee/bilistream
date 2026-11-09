@@ -1,9 +1,25 @@
 import { sharedBinding, sameSharedBinding } from './notify-shared.js';
 
-export const CONTENT_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', admin_rule:'管理员约束' };
+export const CONTENT_KINDS = { knowledge:'知识', glossary:'术语与梗', episode:'事件记忆', member_note:'成员备注', style:'表达风格', character_association:'角色关联', character_profile:'角色资料', admin_rule:'管理员约束' };
 export const CONTENT_STATUS = { observed:'有来源的观察', user_confirmed:'用户已确认', public_source:'公开来源支持', candidate:'待核对', retracted:'已撤销', disabled:'已停用' };
 export const CONTENT_REASONS = { eligible:'可供参考', candidate:'待核对', disabled:'已停用', retracted:'已撤销', not_yet_valid:'尚未生效', expired:'已到期', source_unavailable:'来源或适用范围已失效' };
 export const CONTENT_USES = { event_recall:'事件记忆', member_context:'成员备注', reply_knowledge:'相关回复的知识参考', knowledge_tool:'知识检索工具', learning_comparison:'后续学习的已有内容比较', reply_correction:'原会话的已确认纠正', approved_expression_sample:'批准后的原会话表达示例', expression_style:'表达风格参考', administrator_rule:'管理员约束', character_association:'角色关联' };
+
+export function contentTitle(value, memberDisplay) {
+  return value?.kind === 'member_note' ? memberDisplay || '成员备注' : value?.topic || '学习变化';
+}
+
+export function contentCharacterProfile(value) {
+  if (value?.kind !== 'character_profile') return null;
+  try {
+    const profile = JSON.parse(value.text);
+    return typeof profile?.id === 'string' && typeof profile.description === 'string' ? profile : null;
+  } catch { return null; }
+}
+
+export function contentExcerpt(value) {
+  return value?.kind === 'character_profile' ? contentCharacterProfile(value)?.description || '请在角色资料目录中读取。' : value?.text || '';
+}
 
 export function contentAudience(audience) {
   if (audience?.kind === 'global') return '相关公共话题';

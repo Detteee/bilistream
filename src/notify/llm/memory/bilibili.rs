@@ -317,15 +317,25 @@ pub(crate) fn profile(store: &Store, room: u64, identity: &str) -> Option<String
 
 pub(crate) fn view(store: &Store, room: u64) -> io::Result<serde_json::Value> {
     let record = load(store)?.unwrap_or_default();
+    let origin = super::super::memory_binding::origin_for_scope(store, Scope::Bilibili(room))?;
     Ok(serde_json::json!({
         "episodes": record.episodes.iter().filter(|row| row.room_id == room).collect::<Vec<_>>(),
         "members": record.members.iter().filter(|row| row.room_id == room).map(|row| serde_json::json!({
             "room_id": row.room_id, "key": row.key, "label": row.label,
-            "display_name": row.names.display(&row.label, &row.key), "names": row.names,
+            "display_name": names::display_for_origin(&row.names, &row.label, &row.key, &origin), "names": row.names,
+            "origin": origin,
             "facts": row.facts, "at": row.at,
         })).collect::<Vec<_>>(),
         "revision": record.stamp.revision,
         "names_limited": record.names_limited,
+    }))
+}
+
+pub(super) fn member_display(store: &Store, room: u64, key: &str) -> io::Result<Option<String>> {
+    let origin = super::super::memory_binding::origin_for_scope(store, Scope::Bilibili(room))?;
+    Ok(load(store)?.and_then(|record| {
+        record.members.iter().find(|member| member.room_id == room && member.key == key)
+            .map(|member| names::display_for_origin(&member.names, &member.label, key, &origin))
     }))
 }
 

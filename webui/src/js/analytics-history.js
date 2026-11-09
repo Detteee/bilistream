@@ -127,9 +127,24 @@ export function localHistoryScope(status, scope) {
 export function historyStateNotice(status, scope, hasData) {
   const local = localHistoryScope(status, scope);
   if (local && status?.enabled === false) return { text: '本节点统计已关闭。', tone: '' };
+  if (local && status?.space_pressure) return { text: '本节点历史空间不足，记录可能暂停；已有历史仍可读取。请释放空间或调整预算后查看日志。', tone: 'warn' };
   if (local && status?.writer?.state && status.writer.state !== 'running') {
     return { text: '本节点统计记录已暂停，请查看日志。已有历史仍可读取。', tone: 'warn' };
   }
   if (!hasData) return { text: '此时间范围内暂无历史数据。', tone: '' };
   return null;
+}
+
+export function recorderNotes(status) {
+  if (!status) return [];
+  const notes = [];
+  if (status.enabled === false) notes.push('本节点记录已关闭，已有历史仍可读取。');
+  else if (status.space_pressure) notes.push('本节点历史空间不足，记录可能暂停；已有历史与其他节点仍可读取。');
+  else if (status.writer?.state && status.writer.state !== 'running') notes.push('本节点记录已暂停，已有历史仍可读取。');
+  if (status.retention_upgrade_pending) notes.push('保留设置尚待更新，当前使用升级保护政策。');
+  if (status.compaction_deferred) notes.push('汇总暂缓，保留较细数据；图表以实际返回精度为准。');
+  const budget = status.retention?.max_mb ?? status.max_mb;
+  if (Number.isFinite(status.db_bytes)) notes.push(`本节点占用（含 WAL）${(status.db_bytes / 1048576).toFixed(1)} MiB${Number.isFinite(budget) ? ` / ${budget} MiB` : ''}${Number.isFinite(status.wal_bytes) ? `，WAL ${(status.wal_bytes / 1048576).toFixed(1)} MiB` : ''}。`);
+  if (status.dropped?.expired_samples > 0) notes.push(`${status.dropped.expired_samples} 条超期采样未保存。`);
+  return notes;
 }

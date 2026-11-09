@@ -13,10 +13,10 @@ export function createLearningFixture() {
   let diagnostics=[{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'covered',count:2},{at:LEARNING_USAGE_FIXTURE_AT,scope:'bili_room:370627',batch_id:LEARNING_USAGE_FIXTURE_ID,reason:'comparison_limited',count:1}];
   const characters={operation_epoch:1,cards:[
     {id:'deepseek.whale',name:'DeepSeek 鲸鱼',aliases:['鲸鱼'],description:'示例审核资料中的角色形象',source:'示例来源',version:'1'},
-    {id:'vspo.noah',name:'胡桃のあ',aliases:['胡桃诺娅'],description:'示例第三方角色',source:'示例人物资料',version:'1'},
+    {id:'vspo:kurumi_noah',name:'胡桃のあ',aliases:['胡桃诺娅'],description:'示例第三方角色',source:'示例人物资料',version:'1'},
   ],identity:'deepseek.whale',assets:[{file:`${createHash('sha256').update(readFileSync(new URL('../src/icon.png',import.meta.url))).digest('hex').slice(0,32)}.png`,name:'示例角色素材'}],associations:[]};
   const ok=data=>[200,{success:true,data:structuredClone(data)}];
-  return {route(method,path,body={}){
+  return {characters:()=>characters,route(method,path,body={}){
     if(path==='/mock/learning-stats')return ok(calls);
     if(path==='/mock/learning-control'){
       pending=body.pending===true;conflict=body.conflict===true;characterConflict=body.character_conflict===true;

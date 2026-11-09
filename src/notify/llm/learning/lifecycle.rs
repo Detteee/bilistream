@@ -13,6 +13,8 @@ pub(crate) struct LifecycleState {
     pub operation_epoch: u64,
     pub last_clear: Option<ClearReceipt>,
     pub publication_origin_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub characters_initialized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,7 +113,7 @@ pub(crate) fn edit_entry(
         let entry = read_entry(tx, &request.id)?.ok_or(Error::NotFound)?;
         if matches!(
             entry.value.kind,
-            Kind::AdminRule | Kind::CharacterAssociation
+            Kind::AdminRule | Kind::CharacterAssociation | Kind::CharacterProfile
         ) {
             return Err(Error::Invalid("specialized_target_editor_required"));
         }
@@ -446,6 +448,7 @@ pub(crate) fn activate_in(tx: &Transaction<'_>) -> Result<LifecycleState, Error>
         operation_epoch: 1,
         last_clear: None,
         publication_origin_id: origin.iter().map(|byte| format!("{byte:02x}")).collect(),
+        characters_initialized: false,
     };
     write(tx, Record::Lifecycle(state.clone()))?;
     for mut record in records {
@@ -463,6 +466,13 @@ pub(crate) fn activate_in(tx: &Transaction<'_>) -> Result<LifecycleState, Error>
     validate_inventory(tx)?;
     enforce_caps(tx)?;
     Ok(state)
+}
+
+pub(crate) fn initialize_characters_in(tx: &Transaction<'_>) -> Result<(), Error> {
+    let mut state = lifecycle_state_in(tx)?.ok_or(Error::LifecycleInactive)?;
+    state.characters_initialized = true;
+    state.revision = advance(state.revision)?;
+    write(tx, Record::Lifecycle(state))
 }
 
 pub(crate) fn validate_state(state: &LifecycleState) -> Result<(), Error> {
@@ -674,6 +684,7 @@ pub(crate) fn validate_lifecycle_transition(
             || current.last_change_sequence < old.last_change_sequence
             || current.cleared_through < old.cleared_through
             || current.publication_origin_id != old.publication_origin_id
+            || old.characters_initialized && !current.characters_initialized
             || current.revision == old.revision && current != *old
             || old.last_clear.as_ref().is_some_and(|clear| {
                 current
@@ -743,6 +754,7 @@ pub(crate) fn validate_audit(conn: &Connection, before: &AuditSnapshot) -> Resul
             if current.retirement_epoch == old.retirement_epoch
                 && current.last_change_sequence == old.last_change_sequence
                 && current.publication_origin_id == old.publication_origin_id
+                && current.characters_initialized == old.characters_initialized
                 && current.revision >= old.revision
                 && current.operation_epoch >= old.operation_epoch
                 && current.cleared_through >= old.cleared_through => {}

@@ -1,7 +1,7 @@
 //! Complete-text document editing and indexes committed in one transaction.
 use std::collections::BTreeMap;
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -51,61 +51,7 @@ pub struct Document {
     pub body: String,
 }
 
-pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Error> {
-    let columns: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(docs)").map_err(Error::Db)?;
-        let rows = stmt.query_map([], |row| row.get(1)).map_err(Error::Db)?;
-        rows.collect::<Result<_, _>>().map_err(Error::Db)?
-    };
-    if ["kind", "revision", "updated_at", "publication_ref"]
-        .iter()
-        .any(|name| !columns.iter().any(|held| held == name))
-    {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(Error::Db)?;
-        let present: Vec<String> = {
-            let mut stmt = tx.prepare("PRAGMA table_info(docs)").map_err(Error::Db)?;
-            let rows = stmt.query_map([], |row| row.get(1)).map_err(Error::Db)?;
-            rows.collect::<Result<_, _>>().map_err(Error::Db)?
-        };
-        for (name, declaration) in [
-            ("kind", "TEXT NOT NULL DEFAULT 'document'"),
-            ("revision", "INTEGER NOT NULL DEFAULT 1"),
-            ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
-            ("publication_ref", "TEXT"),
-        ] {
-            if !present.iter().any(|held| held == name) {
-                tx.execute_batch(&format!("ALTER TABLE docs ADD COLUMN {name} {declaration}"))
-                    .map_err(Error::Db)?;
-            }
-        }
-        tx.commit().map_err(Error::Db)?;
-    }
-    let has_block: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='block_id')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(Error::Db)?;
-    if !has_block {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(Error::Db)?;
-        let present: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='block_id')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(Error::Db)?;
-        if !present {
-            tx.execute_batch("ALTER TABLE chunks ADD COLUMN block_id TEXT")
-                .map_err(Error::Db)?;
-        }
-        tx.commit().map_err(Error::Db)?;
-    }
+pub(super) fn initialize(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS knowledge_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS glossary_entries (
@@ -116,8 +62,7 @@ pub(super) fn initialize(store: &Store, conn: &mut Connection) -> Result<(), Err
          );
          CREATE INDEX IF NOT EXISTS glossary_term_norm ON glossary_entries(term_norm);"
     ).map_err(Error::Db)?;
-    replication::initialize_schema(conn)?;
-    migrate_glossary(store, conn)
+    replication::initialize_schema(conn)
 }
 
 fn validate(draft: &DocDraft) -> Result<Vec<meme::ParsedEntry>, Error> {
@@ -507,117 +452,6 @@ fn write_indexed(
     replication::record_document(tx, meta, body)
 }
 
-fn migrate_glossary(store: &Store, conn: &mut Connection) -> Result<(), Error> {
-    let path = store.data_dir().join("notify-meme-glossary.sqlite");
-    if !path.is_file() {
-        return Ok(());
-    }
-    let done: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_meta WHERE name='legacy_glossary_v1')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(Error::Db)?;
-    if done {
-        return Ok(());
-    }
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(Error::Db)?;
-    let done: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM knowledge_meta WHERE name='legacy_glossary_v1')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(Error::Db)?;
-    if done {
-        return Ok(());
-    }
-    let source = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(Error::Db)?;
-    let present: Vec<String> = {
-        let mut stmt = source
-            .prepare("PRAGMA table_info(memes)")
-            .map_err(Error::Db)?;
-        let rows = stmt.query_map([], |row| row.get(1)).map_err(Error::Db)?;
-        rows.collect::<Result<_, _>>().map_err(Error::Db)?
-    };
-    let hits = if present.iter().any(|name| name == "hit_count") {
-        "hit_count"
-    } else {
-        "0"
-    };
-    let last = if present.iter().any(|name| name == "last_hit_at") {
-        "last_hit_at"
-    } else {
-        "0"
-    };
-    let mut stmt = source.prepare(&format!("SELECT term,meaning,how_to_reply,scope_json,enabled,{hits},{last} FROM memes ORDER BY updated_at DESC,id")).map_err(Error::Db)?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })
-        .map_err(Error::Db)?;
-    let mut grouped: BTreeMap<String, Vec<_>> = BTreeMap::new();
-    for row in rows {
-        let (term, meaning, how, raw, enabled, hits, last) = row.map_err(Error::Db)?;
-        let scope: Scope =
-            serde_json::from_str(&raw).unwrap_or_else(|_| Scope::local_ids(Vec::new()));
-        let canonical = match scope {
-            Scope::Local { mut local_ids } => {
-                local_ids.sort_unstable();
-                local_ids.dedup();
-                Scope::local_ids(local_ids)
-            }
-            all => all,
-        };
-        grouped
-            .entry(serde_json::to_string(&canonical).map_err(|_| Error::BadScope)?)
-            .or_default()
-            .push((term, meaning, how, enabled != 0, hits.max(0), last.max(0)));
-    }
-    for (raw, entries) in grouped {
-        let scope = serde_json::from_str(&raw).map_err(|_| Error::BadScope)?;
-        let mut body = String::from("# 群聊梗词\n\n");
-        for (term, meaning, how, enabled, _, _) in &entries {
-            body.push_str(&meme::entry_line(term, meaning, how, *enabled));
-            body.push('\n');
-        }
-        let draft = DocDraft {
-            title: "群聊梗词".into(),
-            filename: "群聊梗词.md".into(),
-            body,
-            scope,
-            kind: DocKind::Glossary,
-        };
-        let id = new_id();
-        write(&tx, &id, None, &draft, &PackMeta::default())?;
-        let mut seen = std::collections::HashSet::new();
-        for (term, _, _, _, hits, last) in entries {
-            let norm = meme::normalize_term(&term);
-            if seen.insert(norm.clone()) {
-                tx.execute("UPDATE glossary_entries SET hit_count=?1,last_hit_at=?2 WHERE doc_id=?3 AND term_norm=?4",params![hits,last,id,norm]).map_err(Error::Db)?;
-            }
-        }
-    }
-    tx.execute(
-        "INSERT INTO knowledge_meta(name,value) VALUES ('legacy_glossary_v1','done')",
-        [],
-    )
-    .map_err(Error::Db)?;
-    tx.commit().map_err(Error::Db)
-}
-
 pub(crate) fn edit_glossary_guarded<F>(store: &Store, scope: &Scope, current: &dyn Fn() -> bool, edit: F) -> Result<DocMeta, Error>
 where
     F: FnOnce(&mut String) -> Result<(), Error>,
@@ -833,6 +667,42 @@ mod tests {
             scope: Scope::all(),
             kind,
         }
+    }
+
+    #[test]
+    fn duplicate_exact_definitions_do_not_reopen_partial_scan_budget() {
+        let temporary = Temp::new();
+        replication::edit(&temporary.1, |transaction| {
+            let exact = draft("月桥 = 夜间协作计划\n", DocKind::Glossary);
+            for index in 0..1000 {
+                write(
+                    transaction,
+                    &format!("k{index:016x}"),
+                    None,
+                    &exact,
+                    &PackMeta::default(),
+                )?;
+            }
+            write(
+                transaction,
+                "k00000000000003e8",
+                None,
+                &draft("月桥协作 = 另一个前缀词条\n", DocKind::Glossary),
+                &PackMeta::default(),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let matches = meme::local_lookup_with_sources(
+            &temporary.1,
+            "月桥",
+            None,
+            &super::super::SourcePlan::default(),
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].term, "月桥");
+        assert_eq!(matches[0].meaning, "夜间协作计划");
     }
 
     #[test]

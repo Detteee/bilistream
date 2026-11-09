@@ -305,7 +305,7 @@ fn failed_batch_rolls_back_rows_and_writer_identity_maps() {
 #[test]
 fn delayed_counts_use_captured_session_and_late_samples_update_one_rollup() {
     let (mut w, _) = writer("late-capture");
-    let base = T0.div_euclid(60) * 60;
+    let base = (crate::storage::now() as i64 - 3600).div_euclid(60) * 60;
     session(&mut w, 1, base, None);
     w.commit(&[ev(
         base + 10,
@@ -386,8 +386,8 @@ fn delayed_counts_use_captured_session_and_late_samples_update_one_rollup() {
 #[test]
 fn retention_hides_incomplete_groups_preserves_actives_and_never_reuses_ids() {
     let (mut w, _) = writer("retained-groups");
-    session(&mut w, 1, T0 - 20 * DAY, None);
-    end(&mut w, 1, T0 - 19 * DAY, EndReason::SourceEnded);
+    session(&mut w, 1, T0 - 740 * DAY, None);
+    end(&mut w, 1, T0 - 739 * DAY, EndReason::SourceEnded);
     w.conn
         .execute_batch(
             "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<10000)
@@ -421,7 +421,7 @@ fn retention_hides_incomplete_groups_preserves_actives_and_never_reuses_ids() {
     assert_eq!(count(&w, "sessions"), 1);
     assert_eq!(count(&w, "runs"), 1);
     end(&mut w, 2, T0 + 1, EndReason::UserStop);
-    maintain::tick(&w.conn, T0 + 10 * DAY, &retention).unwrap();
+    maintain::tick(&w.conn, T0 + 731 * DAY, &retention).unwrap();
     assert_eq!(count(&w, "sessions"), 0);
     session(&mut w, 3, T0 + 11 * DAY, None);
     assert_eq!(
@@ -466,8 +466,8 @@ fn event_book_boot_and_reserved_rollup_retention_is_bounded() {
                 |r| r.get::<_, i64>(0)
             )
             .unwrap(),
-        0,
-        "the never-written rollup table is not in the schema"
+        1,
+        "the hourly tier is part of the current schema"
     );
     let keys: Vec<String> = w
         .conn
@@ -546,7 +546,7 @@ fn pinned_reader_bounds_wal_across_a_complete_maintenance_tick() {
         let events: Vec<_> = (0..200)
             .map(|offset| {
                 ev(
-                    T0 - 200 * DAY + batch * 200 + offset,
+                    T0 - 800 * DAY + batch * 200 + offset,
                     EventKind::LocalFault {
                         reason: "d".repeat(480),
                         latched: true,
@@ -558,7 +558,7 @@ fn pinned_reader_bounds_wal_across_a_complete_maintenance_tick() {
         let attempts: Vec<_> = (0..200)
             .map(|offset| {
                 ev(
-                    T0 - 200 * DAY + batch * 200 + offset,
+                    T0 - 800 * DAY + batch * 200 + offset,
                     EventKind::NotifySent {
                         key: "k".repeat(120),
                         dedup: "d".repeat(240),
@@ -991,7 +991,11 @@ fn clear_control_refuses_an_open_relay_and_deletes_what_it_drained() {
     );
     assert!(rx.is_empty());
     for table in CLEARED {
-        assert_eq!(count(&w, table), 0, "{table} still has rows");
+        assert_eq!(
+            count(&w, table),
+            i64::from(table == "meta"),
+            "{table} retains only the sample clear fence"
+        );
     }
     assert_eq!(count(&w, "boots"), 1);
     let status = shared.status.lock().unwrap();

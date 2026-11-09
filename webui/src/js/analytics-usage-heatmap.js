@@ -1,4 +1,4 @@
-import { formatCount } from './analytics-format.js';
+import { formatCount, HISTORY_MAX_DAYS } from './analytics-format.js';
 
 const DAY = 86400;
 const FIELDS = ['total_tokens', 'attempts', 'known_total_attempts', 'unknown_total_attempts', 'pending_attempts', 'failed_attempts'];
@@ -10,7 +10,7 @@ const clock = (at, offset) => new Date((at + offset) * 1000).toISOString().slice
 export function dailyUsage(summary) {
   if (!summary) return unavailable('尚未读取用量记录。');
   const { from, to, tz_offset_min: offsetMinutes } = summary.query || {};
-  if (!safeCount(from) || !safeCount(to) || from >= to || to - from > 90 * DAY
+  if (!safeCount(from) || !safeCount(to) || from >= to || to - from > HISTORY_MAX_DAYS * DAY
     || !Number.isInteger(offsetMinutes) || offsetMinutes < -720 || offsetMinutes > 840) return unavailable('查询区间或时区不可用，暂不能按日展示。');
   const offset = offsetMinutes * 60;
   if (!Number.isFinite(new Date((to + offset) * 1000).getTime())) return unavailable('查询日期超出可显示范围。');

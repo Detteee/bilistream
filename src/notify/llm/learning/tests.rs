@@ -8,6 +8,7 @@ use crate::storage::Store;
 mod quality;
 mod policy;
 mod channels;
+mod selection;
 
 struct Temp(PathBuf);
 

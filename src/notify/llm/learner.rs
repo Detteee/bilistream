@@ -17,6 +17,25 @@ use crate::storage::Store;
 
 pub(crate) type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 
+fn json_response(raw: &str) -> Result<&str, &'static str> {
+    if raw.len() > 32 * 1024 {
+        return Err("invalid");
+    }
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("```") {
+        return Ok(trimmed);
+    }
+    let (opening, remainder) = trimmed.split_once('\n').ok_or("invalid")?;
+    if !matches!(opening.trim_end_matches('\r'), "```" | "```json") {
+        return Err("invalid");
+    }
+    let (body, closing) = remainder.rsplit_once('\n').ok_or("invalid")?;
+    if closing != "```" || body.lines().any(|line| line.trim().starts_with("```")) {
+        return Err("invalid");
+    }
+    Ok(body.trim())
+}
+
 pub(crate) struct Request<'a> {
     pub store: Arc<Store>,
     pub memory: &'a Arc<std::sync::Mutex<memory::Memory>>,
@@ -256,6 +275,7 @@ async fn session(
         let origin = memory_binding::origin_for_scope(&store, binding.source_scope)
             .map_err(|_| "binding")?;
         let permissions = learning::hash_json(&(
+            extract::POLICY_REVISION,
             config,
             episodes,
             members,
