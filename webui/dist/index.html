@@ -1838,9 +1838,6 @@
                 <figcaption class="hours-chart-title">上传列表按开播时段分配</figcaption>
                 <div class="hours-chart-plots"></div>
                 <p class="hours-chart-summary settings-help-text"></p>
-                <details class="hours-chart-table disclosure-panel disclosure-panel--detail">
-                  <summary>逐小时数据</summary>
-                </details>
               </figure>
             </div>
             <div class="control-group settings-lol">
@@ -2398,11 +2395,6 @@
           <div class="panel__body" id="analytics-audience-body" aria-busy="true">
             <div class="empty-state">正在加载…</div>
           </div>
-          <div class="usage-footer analytics-session-pagination">
-            <button type="button" class="btn-secondary compact-btn" id="analytics-session-prev" disabled>上一页场次</button>
-            <span class="settings-help-text" id="analytics-session-page-note" role="status"></span>
-            <button type="button" class="btn-secondary compact-btn" id="analytics-session-next" disabled>下一页场次</button>
-          </div>
         </section>
         <!-- ②b 开播日历 · 与观众同行 -->
         <section class="panel analytics-span-4" data-module="calendar" data-empty="记录满一天后显示开播日历。" aria-labelledby="analytics-calendar-title">
@@ -2498,7 +2490,16 @@
                 <button class="btn-ghost compact-btn analytics-detail-close" type="button" id="analytics-detail-close">关闭</button>
               </div>
             </div>
+            <div class="analytics-detail-navigation" id="analytics-detail-navigation" hidden>
+              <label for="analytics-detail-records">本页场次</label>
+              <select id="analytics-detail-records" aria-label="选择本页场次"></select>
+            </div>
             <div class="panel__body" id="analytics-detail-body"></div>
+            <div class="analytics-session-pagination" id="analytics-detail-pagination" hidden>
+              <button type="button" class="btn-secondary compact-btn" id="analytics-session-prev" disabled>上一页记录</button>
+              <span class="settings-help-text" id="analytics-session-page-note" role="status"></span>
+              <button type="button" class="btn-secondary compact-btn" id="analytics-session-next" disabled>下一页记录</button>
+            </div>
           </section>
         </dialog>
       </section>

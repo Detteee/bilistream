@@ -531,7 +531,10 @@ async function loadYoutubeKeyStatus() {
 }
 // Two small charts on one local-hour axis: the roster's go-live share, and
 // the uploads-playlist polls per channel the budget gives each hour.
+let hoursChartObserver = null;
 function renderHoursChart(playlist) {
+  hoursChartObserver?.disconnect();
+  hoursChartObserver = null;
   const figure = document.getElementById('youtube-hours-chart');
   if (!figure) return;
   const rows = goliveHourRows(playlist);
@@ -541,27 +544,31 @@ function renderHoursChart(playlist) {
   }
   const tip = el('div', 'hours-chart-tip');
   tip.hidden = true;
+  const tipState = { col: null, row: null };
   const maxShare = Math.max(...rows.map(row => row.share));
   const maxPolls = Math.max(...rows.map(row => row.pollsPerHour));
   const plots = figure.querySelector('.hours-chart-plots');
   plots.replaceChildren(
-    hoursPlot(rows, '开播占比', maxShare ? `${Math.round(maxShare * 100)}%` : '', row => (maxShare ? row.share / maxShare : 0), tip, figure),
-    hoursPlot(rows, '每频道每小时轮询', maxPolls ? `${Math.round(maxPolls)} 次` : '', row => (maxPolls ? row.pollsPerHour / maxPolls : 0), tip, figure),
+    hoursPlot(rows, '开播占比', maxShare ? `${Math.round(maxShare * 100)}%` : '', row => (maxShare ? row.share / maxShare : 0), tip, figure, tipState),
+    hoursPlot(rows, '每频道每小时轮询', maxPolls ? `${Math.round(maxPolls)} 次` : '', row => (maxPolls ? row.pollsPerHour / maxPolls : 0), tip, figure, tipState),
     hoursAxis(rows),
     tip,
   );
   figure.querySelector('.hours-chart-summary').textContent = formatGoliveSummary(playlist, rows);
-  const details = figure.querySelector('.hours-chart-table');
-  details.querySelector('table')?.remove();
-  details.append(hoursTable(rows));
   figure.hidden = false;
+  if (typeof ResizeObserver !== 'undefined') {
+    hoursChartObserver = new ResizeObserver(() => {
+      if (!tip.hidden && tipState.col) showHourTip(tip, figure, tipState.col, tipState.row);
+    });
+    hoursChartObserver.observe(figure);
+  }
 }
 function hourTipText(row) {
   const share = `${Math.round(row.share * 100)}%`;
   const pace = row.intervalSecs ? `每 ${row.intervalSecs}s` : '暂停';
   return [`${row.hour}:00`, `开播 ${share}`, `轮询 ${pace}`];
 }
-function hoursPlot(rows, title, max, height, tip, figure) {
+function hoursPlot(rows, title, max, height, tip, figure, tipState) {
   const plot = el('div', 'hours-chart-plot');
   const head = el('div', 'hours-chart-plot-head');
   head.append(el('span', null, title), el('span', null, max));
@@ -573,7 +580,7 @@ function hoursPlot(rows, title, max, height, tip, figure) {
     const bar = el('div', 'hours-chart-bar');
     bar.style.height = `${Math.max(0, Math.min(1, height(row))) * 100}%`;
     col.append(bar);
-    const show = () => showHourTip(tip, figure, col, row);
+    const show = () => { tipState.col = col; tipState.row = row; showHourTip(tip, figure, col, row); };
     col.addEventListener('pointerenter', show);
     col.addEventListener('focus', show);
     col.addEventListener('pointerleave', () => { tip.hidden = true; });
@@ -587,11 +594,13 @@ function showHourTip(tip, figure, col, row) {
   const [hour, share, pace] = hourTipText(row);
   const value = el('strong', null, pace);
   tip.replaceChildren(document.createTextNode(`${hour} · ${share} · `), value);
+  tip.style.left = '0px';
+  tip.hidden = false;
   const box = figure.getBoundingClientRect();
   const at = col.getBoundingClientRect();
-  tip.style.left = `${Math.min(Math.max(at.left - box.left + at.width / 2, 60), box.width - 60)}px`;
-  tip.style.top = `${at.top - box.top - 26}px`;
-  tip.hidden = false;
+  const halfWidth = tip.getBoundingClientRect().width / 2;
+  tip.style.left = `${Math.min(Math.max(at.left - box.left + at.width / 2, halfWidth), box.width - halfWidth)}px`;
+  tip.style.top = `${at.top - box.top - tip.getBoundingClientRect().height - 6}px`;
 }
 function hoursAxis(rows) {
   const axis = el('div', 'hours-chart-axis');
@@ -600,22 +609,6 @@ function hoursAxis(rows) {
     axis.append(el('span', row.current ? 'is-current' : null, label));
   }
   return axis;
-}
-function hoursTable(rows) {
-  const table = el('table');
-  const head = el('tr');
-  for (const name of ['时', '开播占比', '轮询间隔']) head.append(el('th', null, name));
-  table.append(head);
-  for (const row of rows) {
-    const tr = el('tr');
-    tr.append(
-      el('td', null, `${row.hour}:00`),
-      el('td', null, `${Math.round(row.share * 100)}%`),
-      el('td', null, row.intervalSecs ? `${row.intervalSecs}s` : '—'),
-    );
-    table.append(tr);
-  }
-  return table;
 }
 function el(tag, className, text) {
   const node = document.createElement(tag);

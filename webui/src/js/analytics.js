@@ -56,6 +56,8 @@ let themeObserver = null;
 let historyClient = null;
 let refreshController = null;
 let detailController = null;
+let sessionPageController = null;
+let detailState = null;
 let eventsController = null;
 let usagePanel = null;
 let analyticsSection = 'relay';
@@ -1310,8 +1312,12 @@ function paintSessionPage() {
   const busy = !page || page.loading || $('analytics-refresh-btn').disabled;
   $('analytics-session-prev').disabled = busy || !page.previous.length;
   $('analytics-session-next').disabled = busy || !page.next || page.missing;
+  const records = $('analytics-detail-records');
+  records.disabled = busy || !view.sessions.length;
+  $('analytics-detail-pagination').setAttribute('aria-busy', String(busy));
   $('analytics-session-page-note').textContent = !page ? '正在读取场次…'
-    : page.error || `第 ${page.previous.length + 1} 页 · ${view.sessions.length} 条转播记录${page.missing ? ' · 部分节点缺失，暂不能继续翻页' : page.next ? ' · 尚有更多' : ' · 已到末页'}。场次选择与状态条仅含当前页，范围合计保持完整查询。`;
+    : page.loading ? '正在读取记录…'
+    : page.error || `第 ${page.previous.length + 1} 页 · ${view.sessions.length} 条记录${page.missing ? ' · 部分节点缺失' : page.next ? ' · 尚有更多' : ' · 已到末页'}`;
 }
 function failSessionPage() {
   const page = view.sessionsPage;
@@ -1325,16 +1331,19 @@ function failSessionPage() {
 }
 async function loadSessionPage(direction) {
   const page = view.sessionsPage;
-  if (!page || page.loading || direction === 'next' && page.missing) return;
+  const context = detailState;
+  if (!page || page.loading || !context || context.mode !== 'range' || !$('analytics-detail').open || direction === 'next' && page.missing) return;
   const cursor = direction === 'next' ? page.next : page.previous.at(-1);
   if (cursor === undefined || direction === 'next' && !cursor) return;
   const epoch = generation;
+  sessionPageController?.abort();
+  const controller = sessionPageController = new AbortController();
   page.loading = true;
   page.error = '';
   paintSessionPage();
   try {
-    const data = await history('sessions', { from: view.range.from, to: view.range.to, limit: 50, ...(cursor ? { cursor } : {}), ...scopeParam() }, { signal: refreshController?.signal });
-    if (!mounted || epoch !== generation || page !== view.sessionsPage) return;
+    const data = await history('sessions', { from: view.range.from, to: view.range.to, limit: 50, ...(cursor ? { cursor } : {}), ...scopeParam() }, { signal: controller.signal });
+    if (!mounted || epoch !== generation || page !== view.sessionsPage || context !== detailState || !$('analytics-detail').open || controller.signal.aborted) return;
     if (direction === 'next') page.previous.push(page.cursor);
     else page.previous.pop();
     page.cursor = cursor;
@@ -1347,18 +1356,22 @@ async function loadSessionPage(direction) {
     renderAudience(view.stats, view.range);
     applyMissing(data?.missing_nodes);
     applyRetention(data);
+    renderRangeDetail();
   } catch (error) {
-    if (epoch === generation && error?.name !== 'AbortError') page.error = `场次读取失败：${errorText(error)}。`;
+    if (epoch === generation && context === detailState && sessionPageController === controller && !controller.signal.aborted && error?.name !== 'AbortError') page.error = `记录读取失败，可重试。${errorText(error)}`;
   } finally {
-    if (epoch === generation && page === view.sessionsPage) { page.loading = false; paintSessionPage(); }
+    if (sessionPageController === controller) {
+      sessionPageController = null;
+      if (epoch === generation && page === view.sessionsPage && context === detailState) { page.loading = false; paintSessionPage(); }
+    }
   }
 }
 
 function syncDetailButton() {
   const button = $('analytics-aud-detail');
   if (button) {
-    button.hidden = !selectedBroadcast();
-    button.textContent = view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing ? '查看已加载记录' : '查看本场详情';
+    button.hidden = !view.sessions.length && !view.sessionsPage?.previous?.length && !view.sessionsPage?.next;
+    button.textContent = !selectedBroadcast() || view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing ? '查看已加载记录' : '查看本场详情';
   }
 }
 
@@ -2219,35 +2232,79 @@ async function loadEventPage(direction) {
 // per-channel samples are concatenated into one chart with a yellow 中断 mark
 // at each switch, so A→B→A reads as one 场 with two breaks instead of three
 // pages that hide the shape of the night.
+function clearDetailState() {
+  detailController?.abort();
+  detailController = null;
+  sessionPageController?.abort();
+  sessionPageController = null;
+  if (view.sessionsPage) view.sessionsPage.loading = false;
+  detailState = null;
+  destroyChartsIn($('analytics-detail-body'));
+}
+
+function renderRangeDetail() {
+  const context = detailState;
+  if (!context || context.mode !== 'range' || !$('analytics-detail').open || view.sessionsKey !== context.key) return;
+  const groups = broadcastGroups(view.sessions);
+  const group = groups.find(row => row.id === context.id) || groups[0];
+  const select = $('analytics-detail-records');
+  select.replaceChildren(...groups.map(row => new Option(`${formatAbsolute(row.started_at)} ${row.channels.join(' ') || DASH}`, row.id)));
+  context.id = group?.id || null;
+  select.value = context.id || '';
+  $('analytics-detail-navigation').hidden = false;
+  $('analytics-detail-pagination').hidden = false;
+  paintSessionPage();
+  if (!group) {
+    detailController?.abort();
+    context.signature = '';
+    const body = $('analytics-detail-body');
+    destroyChartsIn(body);
+    $('analytics-detail-title').textContent = '已加载转播记录';
+    body.replaceChildren(el('div', 'empty-state', '本页没有转播记录。'));
+    return;
+  }
+  const selected = { ...group, partialMembers: Boolean(view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing) };
+  const signature = JSON.stringify(selected);
+  if (context.signature === signature) return;
+  context.signature = signature;
+  showBroadcast(selected);
+}
+
 function openBroadcast(group) {
-  if (!group?.segments?.length) return;
-  group = { ...group, partialMembers: Boolean(view.sessionsPage?.cursor || view.sessionsPage?.next || view.sessionsPage?.missing) };
+  if (!view.sessionsPage) return;
+  clearDetailState();
+  detailState = { mode: 'range', id: group?.id || null, key: rangeKey(view.range), scope: prefs.scope, signature: '' };
   const dialog = $('analytics-detail');
   if (!dialog.open) dialog.showModal?.();
+  renderRangeDetail();
   $('analytics-detail-title').focus();
-  showBroadcast(group);
 }
 
 function openSessionDetail(id) {
   const group = broadcastOfSession(id);
   if (group) return openBroadcast(group);
   // Older than the loaded range: read that one session and show it alone.
-  detailController?.abort();
+  clearDetailState();
+  detailState = { mode: 'detached', id };
   const controller = detailController = new AbortController();
   const dialog = $('analytics-detail');
+  $('analytics-detail-navigation').hidden = true;
+  $('analytics-detail-pagination').hidden = true;
+  $('analytics-detail-title').textContent = '本场详情';
   if (!dialog.open) dialog.showModal?.();
+  $('analytics-detail-title').focus();
   const body = $('analytics-detail-body');
   destroyChartsIn(body);
   body.replaceChildren(el('div', 'empty-state', '正在加载…'));
   history('sessions', { id, ...scopeParam() }, { signal: controller.signal })
     .then(res => {
-      if (!mounted || controller !== detailController) return;
+      if (!mounted || controller !== detailController || !dialog.open) return;
       const [group] = broadcastGroups(res?.items || []);
-      if (group) showBroadcast(group);
+      if (group) showBroadcast({ ...group, partialMembers: true });
       else body.replaceChildren(el('div', 'empty-state', '未找到该场转播。'));
     })
     .catch(error => {
-      if (!mounted || controller !== detailController || error?.name === 'AbortError') return;
+      if (!mounted || controller !== detailController || !dialog.open || error?.name === 'AbortError') return;
       body.replaceChildren(el('div', 'empty-state', `加载失败：${errorText(error)}`));
     });
 }
@@ -2303,7 +2360,9 @@ async function showBroadcast(group) {
     el('h3', 'analytics-caption analytics-section', '在线与推流'),
     charts,
   );
-  if (group.partialMembers) body.prepend(el('p', 'settings-help-text', '当前页仅包含部分转播记录，本场其他分段可能在相邻页；此处时间与采样按已加载记录展示。完整范围累计见总览。'));
+  if (group.partialMembers) body.prepend(el('p', 'settings-help-text', detailState?.mode === 'detached'
+    ? '仅展示已加载记录，可能未包含本场全部分段。'
+    : '仅展示已加载记录；本场其他分段可能在相邻页，范围合计保持完整。'));
   try {
     // One query for every 段: the route resolves the member sessions itself
     // and takes the span from them, so the series arrive already stitched.
@@ -2312,7 +2371,7 @@ async function showBroadcast(group) {
       metrics: 'bitrate,fps,speed,online,watched',
       max_points: Math.min(2000, Math.max(240, body.clientWidth || 600)), ...scopeParam(),
     }, { signal: controller.signal });
-    if (!mounted || controller !== detailController) return;
+    if (!mounted || controller !== detailController || !$('analytics-detail').open) return;
     if (stats?.ts?.length) {
       const span = groupSpan(group) || DAY;
       charts.append(chartFigure('detail-aud', precisionLine(stats), stats, [
@@ -2327,7 +2386,7 @@ async function showBroadcast(group) {
     }
     charts.append(el('small', 'settings-help-text', AUDIENCE_HINT));
   } catch (error) {
-    if (!mounted || controller !== detailController || error?.name === 'AbortError') return;
+    if (!mounted || controller !== detailController || !$('analytics-detail').open || error?.name === 'AbortError') return;
     charts.append(el('div', 'empty-state', `采样加载失败：${errorText(error)}`));
   }
 }
@@ -2439,13 +2498,26 @@ async function refresh({ force = false } = {}) {
   // Every payload remembers the range it was fetched for (R5): a paint may only
   // read it back while the key still matches.
   const currentKey = rangeKey(r);
+  const retainedPage = detailState?.mode === 'range' && detailState.key === currentKey && detailState.scope === prefs.scope
+    ? view.sessionsPage : null;
+  sessionPageController?.abort();
+  sessionPageController = null;
+  if (detailState && (detailState.mode !== 'range' || detailState.key !== currentKey || detailState.scope !== prefs.scope)) {
+    clearDetailState();
+    if ($('analytics-detail').open) $('analytics-detail').close();
+  }
   view.range = r;
   $('analytics-range-label').textContent = `所选范围：${calendarRangeLabel(r.from, r.to)}`;
-  view.sessions = [];
-  view.sessionsPage = null;
+  if (retainedPage) {
+    retainedPage.loading = true;
+    retainedPage.error = '';
+  } else {
+    view.sessions = [];
+    view.sessionsPage = null;
+    view.sessionsKey = null;
+  }
   paintSessionPage();
   if (view.eventWindow === 'range') view.events = null;
-  view.sessionsKey = null;
   view.summary = null;
   view.summaryKey = null;
   view.stats = null;
@@ -2565,7 +2637,7 @@ async function refresh({ force = false } = {}) {
   const paintSessions = data => {
     if (!live()) return;
     view.sessions = Array.isArray(data?.items) ? data.items : [];
-    view.sessionsPage = { cursor: null, next: data?.next_cursor || null, previous: [], loading: false, missing: Boolean(data?.missing_nodes?.length), error: '' };
+    view.sessionsPage = { cursor: retainedPage?.cursor || null, next: data?.next_cursor || null, previous: retainedPage?.previous.slice() || [], loading: false, missing: Boolean(data?.missing_nodes?.length), error: '' };
     paintSessionPage();
     scopedSessions = view.sessions;
     view.sessionsKey = currentKey;
@@ -2573,6 +2645,8 @@ async function refresh({ force = false } = {}) {
     renderDurationRank(r);
     meta('sessions', data);
     if (scopedStats) renderAudience(scopedStats, r);
+    syncDetailButton();
+    renderRangeDetail();
   };
   const load = (name, params, keys, paint, signal = controller.signal) => {
     const current = () => live() && !signal.aborted;
@@ -2613,7 +2687,7 @@ async function refresh({ force = false } = {}) {
   };
   await Promise.allSettled([
     load('summary', { ...span, bucket, tz_offset_min: tz, calendar: 1, ...scopeParam() }, ['hours', 'reliability', 'calendar', 'nodes'], paintSummary),
-    load('sessions', { ...span, limit: 50, ...scopeParam() }, ['strip'], paintSessions),
+    load('sessions', { ...span, limit: 50, ...(retainedPage?.cursor ? { cursor: retainedPage.cursor } : {}), ...scopeParam() }, ['strip'], paintSessions),
     load('stats', { ...span, metrics: 'bitrate,fps,speed,online,watched', max_points: width, ...scopeParam() }, ['audience', ...(prefs.quality === 'range' ? ['quality'] : [])], paintStats),
     load('events', eventParams(r), ['events'], data => {
       eventsRetention = data;
@@ -2734,7 +2808,12 @@ function bindControls() {
   // Keyboard path to 单场详情 (W2, W10): a real button next to the select.
   $('analytics-aud-detail').addEventListener('click', () => {
     const broadcast = selectedBroadcast();
-    if (broadcast) openBroadcast(broadcast, 0);
+    openBroadcast(broadcast);
+  });
+  $('analytics-detail-records').addEventListener('change', event => {
+    if (detailState?.mode !== 'range' || view.sessionsPage?.loading) return;
+    detailState.id = event.target.value;
+    renderRangeDetail();
   });
   $('analytics-event-filter').addEventListener('change', async () => {
     // R3.3: the group is a server-side filter, so the local buffer, the cursor
@@ -2783,9 +2862,7 @@ function bindControls() {
     // `close()` queues this event, so a reopen in the same task (programmatic
     // close → open) would otherwise tear down the 场 that just started.
     if (dialog.open) return;
-    detailController?.abort();
-    detailController = null;
-    destroyChartsIn($('analytics-detail-body'));
+    clearDetailState();
   });
   dialog.addEventListener('keydown', event => {
     if (event.target.closest?.('.analytics-uplot')) return;
@@ -2830,6 +2907,7 @@ function selectAnalyticsSection(section, usageTarget = null) {
   $('analytics-tab-usage').setAttribute('aria-pressed', String(usage));
   $('analytics-usage').hidden = !usage;
   if (usage) {
+    clearDetailState();
     generation++;
     refreshController?.abort();
     eventsController?.abort();
@@ -2870,6 +2948,7 @@ export function mountAnalytics(container, injected, usageTarget = null, workspac
 export function unmountAnalytics() {
   if (!mounted) return;
   mounted = false;
+  clearDetailState();
   usagePanel?.unmount();
   generation++;
   refreshController?.abort();

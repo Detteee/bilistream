@@ -133,6 +133,7 @@ export async function checkSurfaceRedesign({ context, command, evaluate, waitFor
 
   await evaluate(`(${installSurfaceProbe})()`);
   try {
+    await evaluate("localStorage.setItem('analyticsQuality',JSON.stringify('range'))");
     await click('tab-analytics');
     await waitFor("!document.getElementById('analytics-refresh-btn').disabled && /失败|不可用/.test(document.getElementById('analytics-session-page-note').textContent)");
     await waitFor("document.querySelector('#analytics-audience-body .analytics-error') && document.getElementById('analytics-audience-body').getAttribute('aria-busy')==='false'");

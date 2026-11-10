@@ -434,13 +434,15 @@ test('B3: 段 switches are 中断 marks in one 场 chart, not paging', async () 
   assert.doesNotMatch(format, /neighbourLabel/);
 });
 
-test('B1: 查看本场详情 button beside the 观众 select opens the selected session', async () => {
+test('B1: audience detail entry and record paging are wired into the detail dialog', async () => {
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   assert.match(html, /id="analytics-aud-session"[^]*?<button class="[^"]*analytics-detail-open[^"]*" type="button" id="analytics-aud-detail" hidden>查看本场详情<\/button>/);
   const css = await readFile(new URL('../src/styles.css', import.meta.url), 'utf8');
   assert.match(css, /\.analytics \.analytics-detail-open \{ min-height: 44px; \}/);
-  const view = await readFile(new URL('../src/js/analytics.js', import.meta.url), 'utf8');
-  assert.match(view, /\$\('analytics-aud-detail'\)\.addEventListener\('click', \(\) => \{\s*const broadcast = selectedBroadcast\(\);\s*if \(broadcast\) openBroadcast\(broadcast, 0\);/);
+  const audience = html.slice(html.indexOf('data-module="audience"'), html.indexOf('data-module="calendar"'));
+  assert.doesNotMatch(audience, /analytics-session-(prev|next|page-note)/, 'record paging is no longer mounted in the audience card');
+  const dialog = html.slice(html.indexOf('<dialog class="analytics-detail-dialog"'), html.indexOf('</dialog>', html.indexOf('<dialog class="analytics-detail-dialog"')));
+  for (const id of ['analytics-detail-records', 'analytics-session-prev', 'analytics-session-next', 'analytics-session-page-note']) assert.ok(dialog.includes(`id="${id}"`), `${id} is mounted in the record dialog`);
 });
 
 test('B2: 查看日志 and dialog 关闭 get 44px targets at ≤560px', async () => {
@@ -1211,6 +1213,7 @@ test('AI statistics stops relay work and its source charts before starting share
     root: { classList: { toggle: (...args) => calls.push(['class', ...args]) } }, $: get,
     refreshController: { abort: () => calls.push('cancel-refresh') }, eventsController: { abort: () => calls.push('cancel-events') },
     detailController: { abort: () => calls.push('cancel-detail') }, photoController: { abort: () => calls.push('cancel-photos') },
+    clearDetailState: () => calls.push('clear-detail-state'),
     clearInterval: timer => calls.push(['stop-timer', timer]), destroyAllCharts: () => calls.push('destroy'),
     usagePanel: { mount: () => calls.push('usage-mount'), unmount: () => calls.push('usage-unmount') },
     startLive: () => calls.push('live'), startAutoRefresh: () => calls.push('auto'), loadChannelPhotos: () => calls.push('photos'), refresh: () => calls.push('refresh'),

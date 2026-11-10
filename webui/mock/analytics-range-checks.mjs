@@ -3,7 +3,10 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export async function checkAnalyticsRanges({ context, command, evaluate, waitFor, capture, captureDir, headerOnly = false }) {
-  const click = id => evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+  const click = async id => {
+    assert.equal(await evaluate(`document.getElementById(${JSON.stringify(id)})?.checkVisibility()`), true, `visible control ${id}`);
+    await evaluate(`document.getElementById(${JSON.stringify(id)}).click()`);
+  };
   const choose = (id, value) => evaluate(`document.getElementById(${JSON.stringify(id)}).value=${JSON.stringify(value)};document.getElementById(${JSON.stringify(id)}).dispatchEvent(new Event('change',{bubbles:true}))`);
   const relayIdle = () => waitFor("!document.getElementById('analytics-refresh-btn').disabled && !document.getElementById('analytics-aud-session').disabled && document.querySelector('#analytics-calendar-body button[data-day]')");
   const usageIdle = () => waitFor("document.getElementById('analytics-usage').getAttribute('aria-busy')==='false' && !document.getElementById('usage-refresh').disabled");
@@ -76,13 +79,18 @@ export async function checkAnalyticsRanges({ context, command, evaluate, waitFor
     assert.match(rankText, /转播时长排行/);
     assert.equal(await evaluate('window.__rangeProbe.summaries.at(-1).kpis.sessions>500'), true);
     assert.equal(await evaluate('window.__rangeProbe.sessionPages.at(-1).items.length'), 50);
+    assert.equal(await evaluate("document.querySelector('[data-module=audience] .analytics-session-pagination')===null"), true, 'record paging belongs to the dialog');
+    await click('analytics-aud-detail');
+    await waitFor("document.getElementById('analytics-detail').open && document.getElementById('analytics-detail-records').options.length>0");
     assert.equal(await evaluate("document.getElementById('analytics-session-next').disabled"), false);
+    assert.equal(await evaluate("document.getElementById('analytics-session-next').closest('dialog').id"), 'analytics-detail');
     await click('analytics-session-next');
     await waitFor("document.getElementById('analytics-session-page-note').textContent.startsWith('第 2 页') && !document.getElementById('analytics-session-prev').disabled");
     assert.equal((await latest('sessions')).searchParams.has('cursor'), true);
     assert.equal(await evaluate("document.querySelector('[data-module=duration-rank]').textContent"), rankText, 'rankings do not depend on the visible session page');
     await click('analytics-session-prev');
     await waitFor("document.getElementById('analytics-session-page-note').textContent.startsWith('第 1 页')");
+    await click('analytics-detail-close');
     await evaluate("const select=document.getElementById('analytics-aud-session');select.selectedIndex=1;select.dispatchEvent(new Event('change',{bubbles:true}))");
     await click('analytics-aud-detail');
     await waitFor("document.getElementById('analytics-detail').open && document.getElementById('analytics-detail-title').textContent==='已加载转播记录'");

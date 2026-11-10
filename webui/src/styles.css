@@ -1223,7 +1223,8 @@
   background: var(--surface-4);
   color: var(--text-dim);
   font-size: var(--fs-xs);
-  white-space: nowrap;
+  max-width: calc(100% - 2 * var(--sp-2));
+  overflow-wrap: anywhere;
   pointer-events: none;
   transform: translateX(-50%);
 }
@@ -1236,18 +1237,6 @@
 }
 .hours-chart-summary {
   margin: 0;
-}
-.hours-chart-table table {
-  margin-top: var(--sp-2);
-  border-collapse: collapse;
-  font-size: var(--fs-xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-dim);
-}
-.hours-chart-table th,
-.hours-chart-table td {
-  padding: 1px var(--sp-3) 1px 0;
-  text-align: right;
 }
 .discovery-tiles {
   display: grid;
@@ -4146,9 +4135,10 @@ html.light-theme .analytics {
 .analytics .analytics-heatmap { grid-template-columns: auto repeat(var(--weeks), 24px); grid-template-rows: repeat(7, 24px); gap: 4px; }
 .analytics .analytics-heatmap button.analytics-heat { width: 24px; height: 24px; }
 .analytics .usage-heatmap .usage-heatmap-scroll { --heat-cell: 24px; --heat-gap: 4px; }
-.analytics .analytics-session-pagination { padding: 0 var(--sp-5) var(--sp-4); flex-wrap: wrap; }
+.analytics .analytics-session-pagination { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); border-top: 1px solid var(--line); }
+.analytics .analytics-session-pagination[hidden] { display: none; }
 .analytics :is(.analytics-event-pages, .analytics-session-pagination) button { min-height: 44px; }
-.analytics :is(.analytics-event-pages, .analytics-session-pagination) .settings-help-text { flex: 1 1 12rem; }
+.analytics .analytics-event-pages .settings-help-text { flex: 1 1 12rem; }
 
 /* Success ring + legend. */
 .analytics .analytics-rate {
@@ -4281,7 +4271,6 @@ html.light-theme .analytics {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent);
 }
 
-/* Data-table fallback under every chart (pattern: .hours-chart-table). */
 .analytics .analytics-data table {
   margin-top: var(--sp-2);
   border-collapse: collapse;
@@ -4953,10 +4942,23 @@ html.light-theme .analytics {
   border-radius: var(--r-md);
   background: var(--surface-2);
   color: var(--text);
-  overflow: auto;
+  overflow: hidden;
 }
 .analytics .analytics-detail-dialog::backdrop { background: color-mix(in srgb, #000 55%, transparent); }
-.analytics .analytics-detail-dialog > .panel { border: 0; }
+.analytics .analytics-detail-dialog > .panel { display: flex; flex-direction: column; max-height: calc(100vh - 2 * var(--sp-4)); min-height: 0; margin: 0; border: 0; }
+.analytics .analytics-detail-dialog .panel__head { flex: 0 0 auto; }
+.analytics .analytics-detail-dialog #analytics-detail-body { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.analytics .analytics-detail-navigation { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); border-bottom: 1px solid var(--line); }
+.analytics .analytics-detail-navigation[hidden] { display: none; }
+.analytics .analytics-detail-navigation label { flex: 0 0 auto; color: var(--text-mute); font-size: var(--fs-sm); }
+.analytics .analytics-detail-navigation select { min-width: 0; min-height: 44px; width: 100%; }
+.analytics .analytics-detail-navigation, .analytics .analytics-detail-dialog .analytics-session-pagination { flex: 0 0 auto; }
+.analytics .analytics-session-pagination .settings-help-text { text-align: center; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .analytics .analytics-detail-dialog .analytics-session-pagination { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-2); padding: var(--sp-3); }
+  .analytics .analytics-session-pagination .settings-help-text { grid-column: 1 / -1; grid-row: 1; }
+  .analytics .analytics-detail-navigation { padding-inline: var(--sp-3); }
+}
 /* 单场详情 结束原因 (R5/warning-stop): the shared label/value classes give the
    muted, wrapping value column; only the 48px label slot, the tone and the
    muted reason line are detail-specific. */

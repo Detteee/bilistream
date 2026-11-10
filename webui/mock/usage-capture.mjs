@@ -12,11 +12,13 @@ import { checkUsageHeatmap } from './usage-heatmap-checks.mjs';
 import { checkSharedSettings } from './shared-checks.mjs';
 import { checkAnalyticsRanges } from './analytics-range-checks.mjs';
 import { checkSurfaceRedesign } from './surface-redesign-checks.mjs';
+import { checkHourlyDialog } from './hourly-dialog-checks.mjs';
 
 const headerOnly = process.argv.includes('--history-header');
 const rangesOnly = process.argv.includes('--history-range') || headerOnly;
 const surfacesOnly = process.env.MOCK_CHECKS === 'surface-redesign';
-if (rangesOnly || surfacesOnly) process.env.MOCK_HISTORY_DAYS = '730';
+const hourlyDialogOnly = process.env.MOCK_CHECKS === 'hourly-dialog';
+if (rangesOnly || surfacesOnly || hourlyDialogOnly) process.env.MOCK_HISTORY_DAYS = '730';
 const server = createMockServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const base = `http://127.0.0.1:${server.address().port}`;
@@ -112,7 +114,8 @@ try {
   const learningUsageOnly = process.env.MOCK_CHECKS === 'learning-usage';
   const heatmapOnly = process.argv.includes('--heatmap') || process.env.MOCK_CHECKS === 'usage-heatmap';
   const sharedOnly = process.argv.includes('--shared') || process.env.MOCK_CHECKS === 'shared-settings';
-  if (surfacesOnly) await checkSurfaceRedesign(tools);
+  if (hourlyDialogOnly) await checkHourlyDialog(tools);
+  else if (surfacesOnly) await checkSurfaceRedesign(tools);
   else if (rangesOnly) await checkAnalyticsRanges({ ...tools, headerOnly });
   else if (sharedOnly) await checkSharedSettings(tools);
   else if (heatmapOnly) await checkUsageHeatmap(tools);
@@ -124,7 +127,7 @@ try {
     await checkUsageDashboard(tools);
     await checkProviderSettings(tools);
   }
-  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: surfacesOnly ? ['surface-redesign'] : headerOnly ? ['history-header'] : rangesOnly ? ['history-range'] : sharedOnly ? ['shared-settings'] : heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : providersOnly ? ['providers'] : ['usage', 'providers'], widths: headerOnly ? [320, 1440] : surfacesOnly || rangesOnly || heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: headerOnly ? ['dark'] : ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
+  await writeFile(join(captureDir, 'result.json'), JSON.stringify({ passed: true, suites: hourlyDialogOnly ? ['hourly-dialog'] : surfacesOnly ? ['surface-redesign'] : headerOnly ? ['history-header'] : rangesOnly ? ['history-range'] : sharedOnly ? ['shared-settings'] : heatmapOnly ? ['usage-heatmap'] : trendOnly ? ['usage-trend'] : navigationOnly ? ['usage-navigation'] : learningUsageOnly ? ['learning-usage'] : providersOnly ? ['providers'] : ['usage', 'providers'], widths: headerOnly ? [320, 1440] : hourlyDialogOnly || surfacesOnly || rangesOnly || heatmapOnly ? [320, 375, 768, 1440] : [375, 1440], themes: headerOnly ? ['dark'] : ['dark', 'light'], reducedMotion, browserErrors, externalRequestsStubbed, screenshots: (await readdir(captureDir)).filter(name => name.endsWith('.png') && name !== 'failure.png') }, null, 2));
   if (browserErrors.length) throw new Error(`Browser JavaScript errors: ${browserErrors.join('; ')}`);
   console.log(`Compiled browser validation passed: ${captureDir}`);
 } catch (error) {

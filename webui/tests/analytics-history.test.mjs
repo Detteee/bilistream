@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import { createHistoryClient, historyStateNotice, localHistoryScope, recorderNotes } from '../src/js/analytics-history.js';
 import { calendarRangeLabel } from '../src/js/analytics-calendar.js';
 import * as format from '../src/js/analytics-format.js';
+import { controllerDocument } from './helpers/controller-dom.mjs';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {
@@ -300,6 +301,173 @@ test('a delayed refresh can repaint an identical empty calendar after its loadin
 });
 const NOW = 1_790_000_000;
 
+function dialogHarness(reply = async () => ({ ts: [] })) {
+  const doc = controllerDocument();
+  const ids = ['analytics-detail', 'analytics-detail-title', 'analytics-detail-body', 'analytics-detail-navigation',
+    'analytics-detail-pagination', 'analytics-detail-records', 'analytics-session-prev', 'analytics-session-next',
+    'analytics-session-page-note', 'analytics-refresh-btn', 'analytics-aud-session', 'analytics-aud-detail'];
+  for (const id of ids) {
+    const node = doc.node(id, id.includes('records') || id === 'analytics-aud-session' ? 'select' : 'div');
+    node.focus = () => { doc.activeElement = node; };
+    node.prepend = child => node.insertBefore(child, node.firstElementChild);
+    node.clientWidth = 600;
+  }
+  const dialog = doc.getElementById('analytics-detail');
+  dialog.open = false;
+  dialog.showModal = () => { dialog.open = true; };
+  const range = { from: NOW - 86400, to: NOW };
+  const session = (id, hour = 1) => ({ id, broadcast_id: `broadcast-${id}`, platform: 'YT', channel_id: `channel-${id}`,
+    channel_name: `示例频道 ${id}`, node: 'ny', started_at: NOW - hour * 3600, ended_at: NOW - hour * 3600 + 600 });
+  const calls = [];
+  const paints = [];
+  const element = (tag, className = '', text) => {
+    const node = doc.createElement(tag);
+    node.className = className;
+    if (text != null) node.textContent = text;
+    return node;
+  };
+  const context = vm.createContext({ ...format, AbortController, DAY: 86400, mounted: true, generation: 1,
+    detailController: null, sessionPageController: null, detailState: null, prefs: { scope: 'ny' },
+    view: { range, sessions: [session('001')], sessionsKey: format.rangeKey(range), summary: { kpis: { live_secs: 12345 } },
+      sessionsPage: { cursor: null, next: 'page-2', previous: [], loading: false, missing: false, error: '' } },
+    $: id => doc.getElementById(id), el: element,
+    Option: function (label, value) { const node = element('option', '', label);node.value = value;return node; },
+    scopeParam: () => ({ scope: 'ny' }), AUDIENCE_HINT: '观众说明', destroyChartsIn() {}, mountPendingCharts() {},
+    audienceTiles: () => element('div'), errorText: error => error.message,
+    chartFigure: (_id, _caption, stats) => element('figure', '', stats.marker),
+    renderStrips() {}, renderDurationRank() { paints.push('rank'); }, renderAudience() { paints.push('audience'); },
+    applyMissing() {}, applyRetention() {},
+    history: async (name, params, options) => { calls.push({ name, params, options });return reply(name, params, options); },
+  });
+  const selected = source.slice(source.indexOf('function selectedBroadcast('), source.indexOf('function renderAudience('));
+  const pages = source.slice(source.indexOf('function paintSessionPage('), source.indexOf('// ---------- uPlot'));
+  const details = source.slice(source.indexOf('function clearDetailState('), source.indexOf('// ---------- orchestration'));
+  vm.runInContext(`${selected}\n${pages}\n${details}`, context);
+  return { context, doc, calls, paints, session };
+}
+
+test('dialog paging updates the displayed record and keeps range totals independent', async () => {
+  let harness;
+  harness = dialogHarness(async (name, params) => name === 'sessions'
+    ? { items: params.cursor ? [harness.session('002', 2)] : [harness.session('001')], next_cursor: params.cursor ? null : 'page-2' }
+    : { ts: [], marker: params.session });
+  const { context, doc, calls } = harness;
+  context.syncDetailButton();
+  assert.equal(doc.getElementById('analytics-aud-detail').hidden, false, 'aggregate view retains access to records');
+  context.openBroadcast(null);
+  await tick();
+  assert.equal(doc.getElementById('analytics-detail-records').value, 'broadcast-001');
+  assert.match(doc.getElementById('analytics-detail-body').textContent, /示例频道 001/);
+  await context.loadSessionPage('next');
+  await tick();
+  assert.equal(doc.getElementById('analytics-detail-records').value, 'broadcast-002');
+  assert.match(doc.getElementById('analytics-detail-body').textContent, /示例频道 002/);
+  assert.doesNotMatch(doc.getElementById('analytics-detail-body').textContent, /示例频道 001/);
+  assert.match(doc.getElementById('analytics-session-page-note').textContent, /第 2 页/);
+  assert.equal(doc.getElementById('analytics-session-next').disabled, true);
+  assert.equal(context.view.summary.kpis.live_secs, 12345);
+  const query = calls.find(call => call.name === 'sessions').params;
+  assert.equal(query.limit, 50);
+  assert.equal(query.cursor, 'page-2');
+  assert.equal(query.scope, 'ny');
+  await context.loadSessionPage('previous');
+  assert.equal(doc.getElementById('analytics-detail-records').value, 'broadcast-001');
+  assert.equal(doc.getElementById('analytics-session-prev').disabled, true);
+});
+
+test('failed, empty and missing-node dialog pages keep honest accepted state', async () => {
+  let mode = 'failure';
+  const { context, doc, session } = dialogHarness(async name => {
+    if (name !== 'sessions') return { ts: [] };
+    if (mode === 'failure') throw new Error('offline');
+    return { items: mode === 'empty' ? [] : [session('002')], next_cursor: 'page-3', missing_nodes: mode === 'missing' ? [{ node_id: 'peer' }] : [] };
+  });
+  context.openBroadcast(null);
+  await context.loadSessionPage('next');
+  assert.equal(context.view.sessionsPage.cursor, null);
+  assert.equal(doc.getElementById('analytics-detail-records').value, 'broadcast-001');
+  assert.match(doc.getElementById('analytics-detail-body').textContent, /示例频道 001/);
+  assert.match(doc.getElementById('analytics-session-page-note').textContent, /读取失败/);
+  mode = 'empty';
+  await context.loadSessionPage('next');
+  assert.equal(doc.getElementById('analytics-detail-records').disabled, true);
+  assert.match(doc.getElementById('analytics-detail-body').textContent, /本页没有转播记录/);
+  assert.equal(doc.getElementById('analytics-session-prev').disabled, false);
+  context.clearDetailState();
+  doc.getElementById('analytics-detail').open = false;
+  context.syncDetailButton();
+  assert.equal(doc.getElementById('analytics-aud-detail').hidden, false);
+  context.openBroadcast(null);
+  assert.equal(doc.getElementById('analytics-session-prev').disabled, false);
+  mode = 'missing';
+  await context.loadSessionPage('next');
+  assert.equal(doc.getElementById('analytics-session-next').disabled, true);
+  assert.match(doc.getElementById('analytics-session-page-note').textContent, /部分节点缺失/);
+});
+
+test('closed dialog and newer record selection reject late page and stats responses', async () => {
+  const page = deferred();
+  const oldStats = deferred();
+  const harness = dialogHarness(async (name, params) => name === 'sessions' ? page.promise
+    : params.session === '001' ? oldStats.promise : { ts: [NOW], marker: 'current record' });
+  const { context, doc, session } = harness;
+  context.view.sessions.push(session('002', 2));
+  context.openBroadcast(null);
+  context.detailState.id = 'broadcast-002';
+  context.renderRangeDetail();
+  await tick();
+  oldStats.resolve({ ts: [NOW], marker: 'obsolete record' });
+  await tick();
+  assert.match(doc.getElementById('analytics-detail-body').textContent, /current record/);
+  assert.doesNotMatch(doc.getElementById('analytics-detail-body').textContent, /obsolete record/);
+  const loading = context.loadSessionPage('next');
+  const signal = harness.calls.find(call => call.name === 'sessions').options.signal;
+  doc.getElementById('analytics-detail').open = false;
+  context.clearDetailState();
+  assert.equal(signal.aborted, true);
+  page.resolve({ items: [session('003', 3)], next_cursor: null });
+  await loading;
+  assert.equal(context.view.sessionsPage.cursor, null);
+  assert.equal(context.view.sessions[0].id, '001');
+  assert.equal(doc.getElementById('analytics-detail').open, false);
+});
+
+test('detached record lookup hides the range navigator and cannot reopen after close', async () => {
+  const pending = deferred();
+  const { context, doc, session } = dialogHarness(async name => name === 'sessions' ? pending.promise : { ts: [] });
+  context.openSessionDetail('outside');
+  assert.equal(doc.getElementById('analytics-detail-navigation').hidden, true);
+  assert.equal(doc.getElementById('analytics-detail-pagination').hidden, true);
+  doc.getElementById('analytics-detail').open = false;
+  context.clearDetailState();
+  pending.resolve({ items: [session('outside')] });
+  await tick();
+  assert.equal(doc.getElementById('analytics-detail').open, false);
+  assert.doesNotMatch(doc.getElementById('analytics-detail-body').textContent, /示例频道 outside/);
+});
+
+test('an aborted older page cannot settle the busy state of a reopened dialog', async () => {
+  const oldPage = deferred();
+  const newPage = deferred();
+  let pages = 0;
+  const { context, doc, session } = dialogHarness(async name => name === 'sessions'
+    ? (++pages === 1 ? oldPage.promise : newPage.promise) : { ts: [] });
+  context.openBroadcast(null);
+  const oldRequest = context.loadSessionPage('next');
+  doc.getElementById('analytics-detail').open = false;
+  context.clearDetailState();
+  context.openBroadcast(null);
+  const newRequest = context.loadSessionPage('next');
+  oldPage.reject(Object.assign(new Error('old aborted request'), { name: 'AbortError' }));
+  await oldRequest;
+  assert.equal(context.view.sessionsPage.loading, true);
+  assert.equal(doc.getElementById('analytics-session-next').disabled, true);
+  newPage.resolve({ items: [session('002')], next_cursor: null });
+  await newRequest;
+  assert.equal(context.view.sessionsPage.loading, false);
+  assert.equal(doc.getElementById('analytics-detail-records').value, 'broadcast-002');
+});
+
 test('node availability uses recorded coverage and leaves zero or unknown coverage empty', () => {
   const nodeSource = source.slice(source.indexOf('function renderNodes('), source.indexOf('// ---------- 9 最近事件'));
   const rendered = [];
@@ -357,7 +525,7 @@ function refreshHarness(getJson, statusScope = '', range = { from: NOW - 600, to
   };
   const ctx = vm.createContext({
     ...format, calendarRangeLabel, AbortController, createHistoryClient, historyStateNotice, localHistoryScope, recorderNotes,
-    mounted: true, generation: 0, refreshController: null, eventsController: null, analyticsSection: 'relay',
+    mounted: true, generation: 0, refreshController: null, eventsController: null, sessionPageController: null, detailState: null, analyticsSection: 'relay',
     historyClient: createHistoryClient(getJson), prefs: { scope: statusScope, quality: 'range' },
     view: { sessions: [], stats: null },
     // R3: a push only marks the view stale and the deferred cue needs a timer;
@@ -379,7 +547,7 @@ function refreshHarness(getJson, statusScope = '', range = { from: NOW - 600, to
     emptyAll: text => { painted.empty = text; },
     renderKpis: summary => { painted.summaries.push(summary); }, renderRetention() {},
     failSessionPage() { ctx.view.sessionsPage = { previous: [], error: '场次暂不可用', loading: false }; },
-    renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {}, paintSessionPage() {},
+    renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {}, paintSessionPage() {}, syncDetailButton() {}, renderRangeDetail() {},
     renderStrips: sessions => { painted.sessions.push(sessions); },
     // paintSessions paints both panels; a missing stub here is a hole the round
     // no longer swallows, so it must exist even though this suite watches the
@@ -436,6 +604,50 @@ test('a late summary repaint cannot erase a failed stats revalidation notice', a
   assert.equal(presentation.node('audience').attributes['aria-busy'],'false');
   assert.equal(presentation.node('audience').children[1].children[1].className,'btn-secondary compact-btn analytics-module-retry');
   assert.equal(harness.elements.get('analytics-refresh-btn').disabled,false);
+});
+
+test('same-range refresh retains an open records dialog page and selection', async () => {
+  const requests = [];
+  const harness = refreshHarness(async path => {
+    const url = new URL(path, 'http://test');
+    const route = url.pathname.split('/').pop();
+    requests.push(url);
+    if (route === 'status') return { data: { enabled: true, node_id: 'local', writer: { state: 'running' } } };
+    return { data: route === 'sessions' ? { ...peerData.sessions, next_cursor: 'page-3' } : peerData[route] };
+  });
+  await harness.refresh();
+  harness.ctx.view.sessionsPage = { cursor: 'page-2', previous: [null], next: 'page-3', loading: false, missing: false, error: '' };
+  harness.ctx.detailState = { mode: 'range', key: format.rangeKey(harness.ctx.view.range), scope: '', id: 'selected-broadcast' };
+  await harness.refresh({ force: true });
+  const query = requests.filter(url => url.pathname.endsWith('/sessions')).at(-1).searchParams;
+  assert.equal(query.get('cursor'), 'page-2');
+  assert.equal(harness.ctx.view.sessionsPage.cursor, 'page-2');
+  assert.equal(harness.ctx.view.sessionsPage.previous.length, 1);
+  assert.equal(harness.ctx.detailState.id, 'selected-broadcast');
+});
+
+test('failed same-range refresh keeps the dialog accepted page and back stack', async () => {
+  let failing = false;
+  const harness = refreshHarness(async path => {
+    const route = new URL(path, 'http://test').pathname.split('/').pop();
+    if (route === 'status') return { data: { enabled: true, node_id: 'local', writer: { state: 'running' } } };
+    if (route === 'sessions' && failing) throw new Error('page refresh offline');
+    return { data: peerData[route] };
+  });
+  await harness.refresh();
+  const acceptedRows = harness.ctx.view.sessions;
+  harness.ctx.view.sessionsPage = { cursor: 'page-2', previous: [null], next: 'page-3', loading: false, missing: false, error: '' };
+  harness.ctx.detailState = { mode: 'range', key: format.rangeKey(harness.ctx.view.range), scope: '', id: 'selected-broadcast' };
+  const failSource = source.slice(source.indexOf('function failSessionPage('), source.indexOf('async function loadSessionPage('));
+  vm.runInContext(failSource, harness.ctx);
+  failing = true;
+  await harness.refresh({ force: true });
+  assert.equal(harness.ctx.view.sessions, acceptedRows);
+  assert.equal(harness.ctx.view.sessionsPage.cursor, 'page-2');
+  assert.equal(harness.ctx.view.sessionsPage.previous.length, 1);
+  assert.equal(harness.ctx.view.sessionsPage.loading, false);
+  assert.match(harness.ctx.view.sessionsPage.error, /显示缓存记录/);
+  assert.equal(harness.ctx.detailState.id, 'selected-broadcast');
 });
 
 test('failed sessions settle both the audience dependency and pagination, then recover', async () => {
