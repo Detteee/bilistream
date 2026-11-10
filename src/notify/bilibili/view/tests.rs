@@ -298,7 +298,7 @@ async fn adopted_source_retired_during_pacing_prevents_later_physical_fragments(
             },
             transport::send_ai(
                 snapshot,
-                "123456789012345678901234567890123456789012345",
+                &"x".repeat(crate::danmaku_bot::text::UNKNOWN_LENGTH + 1),
                 Instant::now() + Duration::from_secs(6),
                 guard,
                 transport::AiOptions {

@@ -363,7 +363,9 @@ pub(crate) async fn preview(
         .ok()
         .flatten()
         .map(|snapshot| transport::length(&snapshot));
-    let limit = capability.as_ref().map_or(20, |c| c.units);
+    let limit = capability
+        .as_ref()
+        .map_or(crate::danmaku_bot::text::UNKNOWN_LENGTH, |c| c.units);
     match permit
         .run(move || {
             let mut result = crate::notify::bilibili::preview(&store, room, &body.text)?;

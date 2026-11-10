@@ -1052,6 +1052,10 @@ impl BilibiliDanmakuClient {
             if started.elapsed()>=Duration::from_secs(60) {failures=0;}
             failures=failures.saturating_add(1);
             if let Err(error)=result {
+                if let Some(reason) = error.downcast_ref::<ReceiverRefresh>() {
+                    info!("弹幕连接更新：{reason}");
+                    return Ok(());
+                }
                 if failures==1 {warn!("弹幕连接重连：{}",safe_diagnostic(&error.to_string()));}
             }
             let delay=Duration::from_secs((failures*2).min(60));
@@ -1194,7 +1198,11 @@ impl BilibiliDanmakuClient {
 
     async fn handle_message(&self, data: &[u8]) -> Result<()> {
         if self.selected.as_ref().is_some_and(|selected|!selected.is_current(&self.app_config)) {
-            return Err(anyhow!("弹幕账号已变化"));
+            let current = crate::config::load_config_snapshot().ok();
+            let same_account = current.as_ref().map(|cfg| {
+                self.selected.as_ref().is_some_and(|selected| selected.is_current(cfg))
+            });
+            return Err(ReceiverRefresh::from_account_check(same_account).into());
         }
         // A preceding command in this frame can await remote work. Capture
         // every sample first so it cannot inherit a later relay's identity.
@@ -1565,6 +1573,35 @@ fn event_is_broadcaster(event:&crate::danmaku_bot::events::ChatEvent,cfg:&Config
     owner.is_some() && event.uid==owner
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiverRefresh {
+    Configuration,
+    Account,
+    Unavailable,
+}
+
+impl ReceiverRefresh {
+    fn from_account_check(same_account: Option<bool>) -> Self {
+        match same_account {
+            Some(true) => Self::Configuration,
+            Some(false) => Self::Account,
+            None => Self::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Display for ReceiverRefresh {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Configuration => "配置已更新，重新建立弹幕连接",
+            Self::Account => "发送账号、凭据或房间已变化，重新建立弹幕连接",
+            Self::Unavailable => "连接状态暂不可用，重新读取后连接",
+        })
+    }
+}
+
+impl std::error::Error for ReceiverRefresh {}
+
 type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Shared socket/heartbeat pump for both active and conversation consumers.
@@ -1753,6 +1790,50 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tracing::instrument::WithSubscriber;
+
+    #[test]
+    fn receiver_refresh_distinguishes_stale_configuration_from_account_changes() {
+        let unchanged = ReceiverRefresh::from_account_check(Some(true));
+        assert_eq!(unchanged, ReceiverRefresh::Configuration);
+        assert!(unchanged.to_string().contains("配置已更新"));
+        assert!(!unchanged.to_string().contains("账号"));
+        let changed = ReceiverRefresh::from_account_check(Some(false));
+        assert_eq!(changed, ReceiverRefresh::Account);
+        assert!(changed.to_string().contains("凭据或房间已变化"));
+        assert_eq!(ReceiverRefresh::from_account_check(None), ReceiverRefresh::Unavailable);
+        let error: anyhow::Error = unchanged.into();
+        assert_eq!(error.downcast_ref::<ReceiverRefresh>(), Some(&ReceiverRefresh::Configuration));
+    }
+
+    #[test]
+    fn starting_the_room_preserves_main_identity_but_a_cookie_revision_retires_it() {
+        let temporary = crate::notify::test_support::TestStore::new("danmaku-receiver-reason");
+        let mut cfg = crate::test_support::config("jp", 1);
+        cfg.cluster.enabled = false;
+        cfg.bililive.room = 777;
+        cfg.bililive.credentials = crate::config::Credentials {
+            sessdata: "synthetic-main".into(),
+            bili_jct: "synthetic-csrf".into(),
+            dede_user_id: "111".into(),
+            ..Default::default()
+        };
+        temporary.1.write("config.json", serde_json::to_value(&cfg).unwrap()).unwrap();
+        temporary.1.write("cookies.json", serde_json::json!({"revision":1})).unwrap();
+        let account = crate::danmaku_bot::account::snapshot_from(&temporary.1, &cfg).unwrap().unwrap();
+        let mut started = cfg;
+        started.bililive.bili_rtmp_url = "rtmp://synthetic.invalid/live".into();
+        started.bililive.bili_rtmp_key = "synthetic-new-stream".into();
+        temporary.1.write("config.json", serde_json::to_value(&started).unwrap()).unwrap();
+        assert_eq!(
+            ReceiverRefresh::from_account_check(Some(account.is_current_in(&temporary.1, &started))),
+            ReceiverRefresh::Configuration,
+        );
+        temporary.1.write("cookies.json", serde_json::json!({"revision":2})).unwrap();
+        assert_eq!(
+            ReceiverRefresh::from_account_check(Some(account.is_current_in(&temporary.1, &started))),
+            ReceiverRefresh::Account,
+        );
+    }
 
     #[test]
     fn danmaku_config_debug_never_contains_cookie_values() {

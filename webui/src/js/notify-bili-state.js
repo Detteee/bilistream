@@ -200,7 +200,7 @@ export function accountLine(account = {}) {
 }
 
 export function lengthLine(capability) {
-  if (!capability?.confirmed) return `长度未确认，暂按 ${capability?.units || 20} 单位处理`;
+  if (!capability?.confirmed) return `长度未确认，暂按 ${capability?.units || 80} 单位尝试；明确超长时按 80 → 60 → 40 降级`;
   return `每条最多 ${capability.units} 单位`;
 }
 

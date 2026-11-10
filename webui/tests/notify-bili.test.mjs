@@ -94,7 +94,9 @@ test('main Learn account readiness stays separate from runtime learning and AI s
 });
 
 test('unknown length stays unconfirmed and grants never expand to every QQ source', () => {
-  assert.match(lengthLine({units:20,confirmed:false}),/长度未确认/);
+  assert.match(lengthLine(), /暂按 80 单位尝试.*80 → 60 → 40/);
+  assert.match(lengthLine({units:40,confirmed:false}), /暂按 40 单位尝试/);
+  assert.equal(lengthLine({units:80,confirmed:true}), '每条最多 80 单位');
   assert.equal(lengthLine({units:40,confirmed:true}),'每条最多 40 单位');
   const docs=[{id:'a',title:'VSPO'},{id:'b',title:'QQ private'}];
   assert.deepEqual(sourceRows(docs,{a:{reply:'search',caption:false}}).map(r=>r.reply),['search','off']);

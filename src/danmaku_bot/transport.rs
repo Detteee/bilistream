@@ -76,19 +76,40 @@ struct Capability {
     value: LengthCapability,
     at: Instant,
 }
-static CAPABILITY: Mutex<Option<Capability>> = Mutex::new(None);
-static CAPABILITY_FETCH: Semaphore = Semaphore::const_new(1);
+struct CapabilityCache {
+    entry: Mutex<Option<Capability>>,
+    fetch: Semaphore,
+}
+impl Default for CapabilityCache {
+    fn default() -> Self {
+        Self {
+            entry: Mutex::new(None),
+            fetch: Semaphore::new(1),
+        }
+    }
+}
+static CAPABILITY: LazyLock<Arc<CapabilityCache>> =
+    LazyLock::new(|| Arc::new(CapabilityCache::default()));
+
+fn capability_cache() -> Arc<CapabilityCache> {
+    #[cfg(test)]
+    if let Ok(cache) = TEST_CAPABILITY.try_with(|fixture| Arc::clone(&fixture.cache)) {
+        return cache;
+    }
+    Arc::clone(&CAPABILITY)
+}
 
 pub(crate) fn length(snapshot: &AccountSnapshot) -> LengthCapability {
     #[cfg(test)]
     if let Ok(length) = TEST_LENGTH.try_with(|length| *length) {
         return length;
     }
-    CAPABILITY
+    capability_cache()
+        .entry
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|entry| entry.key == Key::of(snapshot) && entry.at.elapsed() < CAPABILITY_TTL)
+        .filter(|entry| entry.key == Key::of(snapshot))
         .map(|entry| entry.value)
         .unwrap_or_default()
 }
@@ -98,34 +119,53 @@ fn parsed_length(value: &Value) -> Option<usize> {
         return None;
     }
     let n = value.pointer("/data/property/danmu/length")?.as_u64()?;
-    (1..=1000).contains(&n).then_some(n as usize)
+    (40..=1000).contains(&n).then_some(n as usize)
 }
 
 /// Read-only discovery, fenced against delayed responses from a previous binding.
 pub(crate) async fn refresh_length(snapshot: &AccountSnapshot) -> LengthCapability {
-    {
-        let cache = CAPABILITY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = cache
+    #[cfg(test)]
+    if let Ok(value) = TEST_LENGTH.try_with(|value| *value) {
+        return value;
+    }
+    #[cfg(test)]
+    if TEST_REQUEST.try_with(|_| ()).is_ok() && TEST_CAPABILITY.try_with(|_| ()).is_err() {
+        return length(snapshot);
+    }
+    let cache = capability_cache();
+    let cached = || {
+        let entry = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
+        entry
             .as_ref()
             .filter(|entry| entry.key == Key::of(snapshot))
-        {
-            let ttl = if entry.value.confirmed {
-                CAPABILITY_TTL
-            } else {
-                Duration::from_secs(30)
-            };
-            if entry.at.elapsed() < ttl {
-                return entry.value;
-            }
-        }
+            .filter(|entry| {
+                let ttl = if entry.value.confirmed {
+                    CAPABILITY_TTL
+                } else {
+                    Duration::from_secs(30)
+                };
+                entry.at.elapsed() < ttl
+            })
+            .map(|entry| entry.value)
+    };
+    if let Some(value) = cached() {
+        return value;
     }
-    let Ok(_permit) = CAPABILITY_FETCH.try_acquire() else {
+    let Ok(_permit) = cache.fetch.acquire().await else {
         return length(snapshot);
     };
+    if let Some(value) = cached() {
+        return value;
+    }
     let result: Result<Value, DanmakuError> = async {
-        let mut url = reqwest::Url::parse(
-            "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser",
-        )?;
+        let endpoint = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser";
+        #[cfg(test)]
+        let endpoint = TEST_CAPABILITY
+            .try_with(|fixture| fixture.url.clone())
+            .unwrap_or_else(|_| endpoint.to_owned());
+        #[cfg(test)]
+        let endpoint = endpoint.as_str();
+        let mut url = reqwest::Url::parse(endpoint)?;
         url.query_pairs_mut()
             .append_pair("room_id", &snapshot.room_id.to_string())
             .append_pair("from", "0");
@@ -154,26 +194,60 @@ pub(crate) async fn refresh_length(snapshot: &AccountSnapshot) -> LengthCapabili
             confirmed: true,
         })
         .unwrap_or_default();
-    let current = crate::config::load_config()
-        .await
-        .ok()
-        .is_some_and(|cfg| snapshot.is_current(&cfg));
+    let current = attempt_account_current(snapshot).await;
     if current {
-        let mut cache = CAPABILITY.lock().unwrap_or_else(|e| e.into_inner());
-        // A failed refresh never erases a still-fresh confirmed allowance.
+        let mut entry = cache.entry.lock().unwrap_or_else(|e| e.into_inner());
         if value.confirmed
-            || cache.as_ref().is_none_or(|entry| {
-                entry.key != Key::of(snapshot) || entry.at.elapsed() >= CAPABILITY_TTL
-            })
+            || entry
+                .as_ref()
+                .is_none_or(|entry| entry.key != Key::of(snapshot))
         {
-            *cache = Some(Capability {
+            *entry = Some(Capability {
                 key: Key::of(snapshot),
                 value,
                 at: Instant::now(),
             });
+        } else if let Some(entry) = entry.as_mut() {
+            entry.at = if entry.value.confirmed {
+                Instant::now() - CAPABILITY_TTL + Duration::from_secs(30)
+            } else {
+                Instant::now()
+            };
         }
     }
     length(snapshot)
+}
+
+async fn prepare_length(snapshot: &AccountSnapshot, deadline: Instant, guard: &Guard) {
+    if guard() && Instant::now() < deadline {
+        let _ = tokio::time::timeout_at(deadline, refresh_length(snapshot)).await;
+    }
+}
+
+fn remember_lower_length(snapshot: &AccountSnapshot, rejected: usize, text: &str) -> Option<usize> {
+    let cache = capability_cache();
+    let mut entry = cache.entry.lock().unwrap_or_else(|error| error.into_inner());
+    if entry
+        .as_ref()
+        .is_some_and(|entry| entry.key != Key::of(snapshot))
+    {
+        return None;
+    }
+    let lower = [80, 60, 40]
+        .into_iter()
+        .find(|limit| *limit < rejected && text::units(text) > *limit)?;
+    let lower = entry
+        .as_ref()
+        .map_or(lower, |entry| lower.min(entry.value.units));
+    *entry = Some(Capability {
+        key: Key::of(snapshot),
+        value: LengthCapability {
+            units: lower,
+            confirmed: false,
+        },
+        at: Instant::now(),
+    });
+    Some(lower)
 }
 
 /// The backend's existing maintenance tick renews the allowance even while a
@@ -265,6 +339,13 @@ tokio::task_local! {
     static TEST_STATUS: SendStatus;
     static TEST_LENGTH: LengthCapability;
     static TEST_ADMISSION: Arc<Semaphore>;
+    static TEST_CAPABILITY: TestCapability;
+}
+
+#[cfg(test)]
+struct TestCapability {
+    cache: Arc<CapabilityCache>,
+    url: String,
 }
 
 fn last_send() -> SendStatus {
@@ -452,6 +533,7 @@ async fn attempt(
         text,
         native,
         guard,
+        ..
     } = fragment;
     paced_attempt(pace, deadline, guard, || async {
         if !attempt_account_current(snapshot).await || !guard() {
@@ -555,6 +637,7 @@ struct WireFragment {
     text: String,
     native: bool,
     guard: Guard,
+    length_limit: Option<usize>,
 }
 
 fn fragments(
@@ -563,11 +646,8 @@ fn fragments(
     options: &AiOptions,
     guard: &Guard,
 ) -> Vec<WireFragment> {
-    let mut parts = if snapshot.dedicated || snapshot.generation > 0 {
-        text::render(text, length(snapshot).units)
-    } else {
-        vec![text.to_owned()]
-    };
+    let limit = length(snapshot).units;
+    let mut parts = text::render(text, limit);
     if options.native.is_some() {
         parts.truncate(text::MAX_FRAGMENTS - 1);
     }
@@ -577,6 +657,7 @@ fn fragments(
             text,
             native: false,
             guard: Arc::clone(guard),
+            length_limit: Some(limit),
         })
         .collect();
     if let Some((native, store)) = &options.native {
@@ -590,6 +671,7 @@ fn fragments(
             text,
             native: true,
             guard,
+            length_limit: None,
         });
     }
     result
@@ -608,6 +690,7 @@ async fn send(
         let error = receipt.reject_local(DeliveryCause::LocalPayload);
         return (receipt.finish(), None, Some(error));
     }
+    prepare_length(&snapshot, deadline, &guard).await;
     let fragments = fragments(&snapshot, text, &options, &guard);
     send_prepared(
         snapshot,
@@ -647,7 +730,9 @@ async fn send_prepared(
     }
     let pace = pace(snapshot.uid);
     let mut last = None;
-    for fragment in fragments {
+    let mut pending = VecDeque::from(fragments);
+    let mut accepted_count = 0;
+    while let Some(fragment) = pending.pop_front() {
         if !(fragment.guard)() || Instant::now() >= deadline {
             let cause = if Instant::now() >= deadline {
                 DeliveryCause::DeadlineExpired
@@ -693,10 +778,48 @@ async fn send_prepared(
                     origin,
                 }));
                 last = Some(value);
+                accepted_count += 1;
             }
             Err(error) => {
                 receipt.finish_fragment(None);
                 let code = bilibili::danmaku_rejection_code(error.as_ref());
+                if code == Some(1003212)
+                    && !fragment.native
+                    && guard()
+                    && attempt_account_current(&snapshot).await
+                {
+                    if let Some(lower) = fragment.length_limit.and_then(|limit| {
+                        remember_lower_length(&snapshot, limit, &fragment.text)
+                    }) {
+                        let mut unsent = fragment.text.clone();
+                        while pending
+                            .front()
+                            .is_some_and(|part| part.length_limit.is_some() && !part.native)
+                        {
+                            if let Some(part) = pending.pop_front() {
+                                unsent.push_str(&part.text);
+                            }
+                        }
+                        let remaining =
+                            text::MAX_FRAGMENTS.saturating_sub(accepted_count + pending.len());
+                        let replacements = text::render(&unsent, lower)
+                            .into_iter()
+                            .take(remaining)
+                            .map(|text| WireFragment {
+                                text,
+                                native: false,
+                                guard: Arc::clone(&fragment.guard),
+                                length_limit: Some(lower),
+                            })
+                            .collect::<Vec<_>>();
+                        if !replacements.is_empty() {
+                            for replacement in replacements.into_iter().rev() {
+                                pending.push_front(replacement);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let report = receipt.finish();
                 if code == Some(-101) {
                     let _ = account::mark_invalid(&snapshot).await;
@@ -813,12 +936,14 @@ async fn mechanical_send(
     #[cfg(not(test))]
     let store = crate::storage::global()?;
     let snapshot = account::snapshot_from(&store, &captured)?.ok_or("弹幕账号尚未就绪")?;
+    let epoch = crate::cluster::execution_epoch();
+    let deadline = Instant::now() + SEND_DEADLINE;
+    prepare_length(&snapshot, deadline, &current).await;
     let selected = snapshot.clone();
     let advert = public_status
         .then(|| text::status_advert(&captured.cluster.public_status, length(&snapshot).units))
         .flatten();
     let captured_advert = advert.clone();
-    let epoch = crate::cluster::execution_epoch();
     let guard: Guard = Arc::new(move || {
         current()
             && crate::cluster::execution_epoch() == epoch
@@ -831,7 +956,6 @@ async fn mechanical_send(
                             == captured_advert)
             })
     });
-    let deadline = Instant::now() + SEND_DEADLINE;
     Ok(match message {
         MechanicalMessage::Text(text) => {
             send(
@@ -851,6 +975,7 @@ async fn mechanical_send(
                     text,
                     native: false,
                     guard: Arc::clone(&guard),
+                    length_limit: None,
                 })
                 .collect();
             send_prepared(
@@ -882,6 +1007,7 @@ fn watch_fragment(
         // A confirmed allowance may expire while pacing. Refuse an obsolete
         // larger payload rather than splitting this single-notice contract.
         guard: Arc::new(move || current() && width <= length(&selected).units),
+        length_limit: None,
     })
 }
 
@@ -907,6 +1033,8 @@ async fn send_watch(
     info: &crate::notify::event::LiveInfo,
     guard: Guard,
 ) -> (SendReport, bool) {
+    let deadline = Instant::now() + SEND_DEADLINE;
+    prepare_length(&snapshot, deadline, &guard).await;
     let fragments = watch_fragment(&snapshot, info, &guard)
         .into_iter()
         .collect();
@@ -914,7 +1042,7 @@ async fn send_watch(
     let (report, _, _) = send_prepared(
         snapshot,
         fragments,
-        Instant::now() + SEND_DEADLINE,
+        deadline,
         guard,
         Origin::Mechanical,
         None,
@@ -1078,7 +1206,7 @@ mod tests {
     }
     #[test]
     fn allowance_requires_positive_bounded_real_field() {
-        for value in [0, 1001] {
+        for value in [0, 20, 39, 1001] {
             assert_eq!(
                 parsed_length(
                     &serde_json::json!({"code":0,"data":{"property":{"danmu":{"length":value}}}})
@@ -1093,7 +1221,7 @@ mod tests {
             Some(80)
         );
         assert_eq!(parsed_length(&serde_json::json!({"code":-101})), None);
-        assert_eq!(LengthCapability::default().units, 20);
+        assert_eq!(LengthCapability::default().units, 80);
     }
     #[test]
     fn native_plus_text_reserves_one_of_three_fragments_and_standalone_is_valid() {
@@ -1110,7 +1238,7 @@ mod tests {
         let mut selected = account::snapshot_from(&tmp.1, &cfg).unwrap().unwrap();
         selected.dedicated = true;
         let guard: Guard = Arc::new(|| true);
-        let plain = fragments(&selected, &"中".repeat(60), &AiOptions::default(), &guard);
+        let plain = fragments(&selected, &"中".repeat(120), &AiOptions::default(), &guard);
         assert_eq!(plain.len(), 3);
         assert!(plain.iter().all(|part| !part.native));
         // The real candidate constructor is covered with catalog HTTP tests;
@@ -1121,7 +1249,7 @@ mod tests {
             native: Some((native, tmp.1.clone())),
             accepted: None,
         };
-        let mixed = fragments(&selected, &"中".repeat(60), &options, &guard);
+        let mixed = fragments(&selected, &"中".repeat(120), &options, &guard);
         assert_eq!(mixed.len(), 3);
         assert_eq!(mixed[2].text, "room_youtube_https_abcdef");
         assert!(mixed[2].native);
@@ -1226,7 +1354,7 @@ mod tests {
         assert!(attempted);
         assert_eq!(report.failure, None);
         assert_eq!(report.accepted.len(), 1);
-        assert_eq!(report.accepted[0].text, "YT A 开播：YT TW A…");
+        assert_eq!(report.accepted[0].text, "YT A 开播：YT TW APEX 新赛季");
         assert_eq!(report.accepted[0].message_id.as_deref(), Some("wire-id"));
         let rows = seen.lock().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1235,9 +1363,9 @@ mod tests {
             serde_urlencoded::from_str(&rows[0].2).unwrap();
         assert_eq!(form["roomid"], "77");
         assert_eq!(form["csrf"], "watch-csrf");
-        assert_eq!(form["msg"], "YT A 开播：YT TW A…");
+        assert_eq!(form["msg"], "YT A 开播：YT TW APEX 新赛季");
         assert!(!form.contains_key("dm_type"));
-        assert_eq!(text::units(&form["msg"]), 20);
+        assert!(text::units(&form["msg"]) <= text::UNKNOWN_LENGTH);
         server.abort();
     }
 
@@ -1286,9 +1414,10 @@ mod tests {
             let current = Arc::new(AtomicBool::new(true));
             let capture = current.clone();
             let guard: Guard = Arc::new(move || capture.load(Ordering::Acquire));
+            let cache = Arc::new(CapabilityCache::default());
             if change == "allowance" {
                 info.title = Some("标题".repeat(20));
-                *CAPABILITY.lock().unwrap() = Some(Capability {
+                *cache.entry.lock().unwrap() = Some(Capability {
                     key: Key::of(&snapshot),
                     value: LengthCapability {
                         units: 80,
@@ -1304,6 +1433,10 @@ mod tests {
                 url,
             };
             let sending = TEST_REQUEST.scope(request, send_watch(snapshot, &info, guard));
+            let fixture = TestCapability {
+                cache: Arc::clone(&cache),
+                url: "http://127.0.0.1:1/unused".into(),
+            };
             let retire = async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 match change {
@@ -1311,12 +1444,17 @@ mod tests {
                         tmp.1.write("cookies.json", serde_json::json!({})).unwrap();
                     }
                     "allowance" => {
-                        *CAPABILITY.lock().unwrap() = None;
+                        cache.entry.lock().unwrap().as_mut().unwrap().value = LengthCapability {
+                            units: 40,
+                            confirmed: true,
+                        };
                     }
                     _ => current.store(false, Ordering::Release),
                 }
             };
-            let ((report, attempted), ()) = tokio::join!(sending, retire);
+            let ((report, attempted), ()) = TEST_CAPABILITY
+                .scope(fixture, async { tokio::join!(sending, retire) })
+                .await;
             assert!(!attempted, "{change}");
             assert_eq!(report.failure, Some(DeliveryState::Retired), "{change}");
             assert!(report.accepted.is_empty());

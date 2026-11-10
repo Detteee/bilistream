@@ -3,7 +3,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) const UNKNOWN_LENGTH: usize = 20;
+pub(crate) const UNKNOWN_LENGTH: usize = 80;
 pub(crate) const MAX_FRAGMENTS: usize = 3;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 static URL: LazyLock<Regex> = LazyLock::new(|| {
@@ -198,7 +198,7 @@ mod tests {
         );
         assert_eq!(
             status_advert(&public, UNKNOWN_LENGTH).as_deref(),
-            Some("status.detteee.xyz")
+            Some("网页详情：status.detteee.xyz")
         );
         assert_eq!(status_advert(&public, 16), None);
         assert_eq!(
