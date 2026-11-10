@@ -9,8 +9,7 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
   const snapshot = async () => JSON.parse(await evaluate(`JSON.stringify({
     info: document.getElementById('usage-heatmap-info').textContent,
     status: document.getElementById('usage-heatmap-status').textContent,
-    cells: [...document.querySelectorAll('.usage-heatmap-day')].map(cell => ({date:cell.dataset.day,state:cell.dataset.state,level:cell.dataset.level,title:cell.title})),
-    rows: [...document.querySelectorAll('#usage-heatmap-table tbody tr')].map(row=>[...row.cells].map(cell=>cell.textContent)),
+    cells: [...document.querySelectorAll('.usage-heatmap-day')].map(cell => ({date:cell.dataset.day,state:cell.dataset.state,level:cell.dataset.level,title:cell.title,label:cell.getAttribute('aria-label')})),
     queries: window.__heatmapProbe.reads,
   })`));
   await evaluate(`(() => {
@@ -65,7 +64,11 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
     assert.match(initial.info, /UTC\+05:45/);
     assert.deepEqual(initial.cells.slice(0, 5).map(cell => cell.state), ['empty', 'unknown', 'zero', 'known', 'known']);
     assert.deepEqual(initial.cells.slice(0, 5).map(cell => cell.level), ['', '', '', '1', '4']);
-    assert.deepEqual(initial.rows.slice(0, 5).map(row => row[2]), ['未记录请求', '总量未知', '已知 0 Token', '已知 100 Token', '已知 400 Token']);
+    for (const [index, label] of ['未记录请求', '总量未知', '已知 0 Token', '已知 100 Token', '已知 400 Token'].entries()) {
+      assert.ok(initial.cells[index].title.includes(label));
+      assert.equal(initial.cells[index].label, `${initial.cells[index].title} · 查看当日请求`);
+    }
+    assert.equal(await evaluate("document.querySelector('#usage-heatmap table, #usage-heatmap details')===null"), true);
     assert.match(initial.cells[1].title, /1 次进行中/);
     assert.match(initial.cells[3].title, /1 次总量未知 · 1 次未成功/);
     assert.equal(await evaluate("Boolean(document.querySelector('#usage-chart canvas')) && document.querySelectorAll('#usage-request-rows tbody tr').length===25"), true);
@@ -74,13 +77,12 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
     assert.equal(await evaluate("document.querySelectorAll('.usage-heatmap-padding[data-state]').length"), 0);
     const accepted = JSON.parse(await evaluate('JSON.stringify(window.__heatmapProbe.payload)'));
     assert.equal(initial.cells[0].date, new Date((accepted.buckets[0].at + 345 * 60) * 1000).toISOString().slice(0, 10));
-    assert.equal(initial.rows.reduce((total, row) => total + Number(row[3]), 0), accepted.totals.attempts);
-    assert.equal(initial.rows.reduce((total, row) => total + Number(row[4]), 0), accepted.totals.unknown_total_attempts);
-    await evaluate("document.querySelector('#usage-heatmap-data > summary').focus()");
-    await key('\uE007');
-    assert.equal(await evaluate("document.getElementById('usage-heatmap-data').open"), true);
-    await key('\uE004');
-    assert.equal(await evaluate('document.activeElement.id'), 'usage-heatmap-table');
+    assert.equal(initial.cells.reduce((total, cell) => total + Number(cell.title.match(/(\d+) 次请求/)?.[1] || 0), 0), accepted.totals.attempts);
+    assert.equal(initial.cells.reduce((total, cell) => total + Number(cell.title.match(/(\d+) 次总量未知/)?.[1] || 0), 0), accepted.totals.unknown_total_attempts);
+    await evaluate("document.querySelector('.usage-heatmap-day').focus()");
+    await key('\uE015');
+    const focusId = await evaluate("document.querySelectorAll('.usage-heatmap-day')[1].id");
+    assert.equal(await evaluate('document.activeElement.id'), focusId);
     const beforeLocal = await evaluate('window.__heatmapProbe.reads.length');
     await evaluate("Date.prototype.getTimezoneOffset=window.__heatmapProbe.originalOffset");
     for (const width of [320, 375, 768, 1440]) for (const theme of ['dark', 'light']) {
@@ -89,28 +91,26 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
       await waitFor("Boolean(document.querySelector('#usage-chart canvas'))");
       const view = JSON.parse(await evaluate(`JSON.stringify({
         overflow:document.documentElement.scrollWidth>innerWidth+1,
-        focus:document.activeElement.id,open:document.getElementById('usage-heatmap-data').open,
-        summaryHeight:document.querySelector('#usage-heatmap-data > summary').getBoundingClientRect().height,
+        focus:document.activeElement.id,
+        dayHeight:document.querySelector('.usage-heatmap-day').getBoundingClientRect().height,
         colors:[...document.querySelectorAll('.usage-heatmap-day')].slice(0,5).map(cell=>({background:getComputedStyle(cell).backgroundColor,border:getComputedStyle(cell).borderStyle})),
       })`));
       assert.equal(view.overflow, false, `${width}/${theme} page width`);
-      assert.equal(view.open, true);
-      assert.equal(view.focus, 'usage-heatmap-table');
-      assert.ok(view.summaryHeight >= 44, `${width}/${theme} daily table target`);
+      assert.equal(view.focus, focusId);
+      assert.ok(view.dayHeight >= 24, `${width}/${theme} calendar day target`);
       assert.notEqual(view.colors[2].background, view.colors[4].background, `${width}/${theme} zero/positive tones`);
       assert.deepEqual((await snapshot()).cells, initial.cells, 'theme and machine offset changes preserve accepted values');
       await capture(join(captureDir, `usage-heatmap-${width}-${theme}.png`));
       evidence.push({ width, theme, ...view });
     }
-    assert.equal(await evaluate('window.__heatmapProbe.reads.length'), beforeLocal, 'table/theme/viewport actions have no history reads');
+    assert.equal(await evaluate('window.__heatmapProbe.reads.length'), beforeLocal, 'calendar/theme/viewport actions have no history reads');
     await evaluate(`Date.prototype.getTimezoneOffset=()=>-345;
       window.__heatmapProbe.firstCell=document.querySelector('.usage-heatmap-day');
-      window.__heatmapProbe.table=document.getElementById('usage-heatmap-table').firstElementChild;
-      document.getElementById('usage-heatmap-table').focus();`);
+      window.__heatmapProbe.focusId=document.activeElement.id;`);
     await click('usage-refresh');
     await idle();
-    assert.equal(await evaluate("window.__heatmapProbe.firstCell===document.querySelector('.usage-heatmap-day') && window.__heatmapProbe.table===document.getElementById('usage-heatmap-table').firstElementChild"), true, 'identical summary preserves day cells and table');
-    assert.equal(await evaluate("document.getElementById('usage-heatmap-data').open && document.activeElement.id==='usage-heatmap-table'"), true);
+    assert.equal(await evaluate("window.__heatmapProbe.firstCell===document.querySelector('.usage-heatmap-day')"), true, 'identical summary preserves day cells');
+    assert.equal(await evaluate("document.activeElement.id===window.__heatmapProbe.focusId"), true);
     await evaluate("window.__heatmapProbe.mode='error'");
     await click('usage-refresh');
     await idle();
@@ -119,7 +119,7 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
     await evaluate("document.getElementById('usage-purpose').value='vision';document.getElementById('usage-purpose').dispatchEvent(new Event('change',{bubbles:true}))");
     await idle();
     assert.match((await snapshot()).status, /读取失败，请刷新/);
-    assert.equal(await evaluate("document.querySelector('.usage-heatmap-figure').hidden && document.getElementById('usage-heatmap-data').hidden"), true, 'new-query failure does not show a zero grid');
+    assert.equal(await evaluate("document.querySelector('.usage-heatmap-figure').hidden"), true, 'new-query failure does not show a zero grid');
     for (const mode of ['overflow', 'unsupported']) {
       await evaluate(`window.__heatmapProbe.mode=${JSON.stringify(mode)}`);
       await click('usage-refresh');
@@ -135,7 +135,7 @@ export async function checkUsageHeatmap({ context, command, evaluate, waitFor, c
       assert.equal(await evaluate("Boolean(document.querySelector('#usage-chart canvas')) && Boolean(document.querySelector('#usage-request-rows tbody tr'))"), true, `${mode} keeps original trend/details`);
     }
     await writeFile(join(captureDir, 'heatmap-validation.json'), JSON.stringify({ passed: true, query: accepted.query, states: initial, layouts: evidence, noExtraReads: true, retainedSamePayload: true, staleAndError: true, overflow: true, unsupported: true }, null, 2));
-    console.log('Daily usage heatmap: accepted offset, receipt states, query bounds, accessible table, retained DOM/focus, zero local-action reads and 320/375/768/1440 themes passed.');
+    console.log('Daily usage heatmap: accepted offset, receipt states, query bounds, accessible day details, retained DOM/focus, zero local-action reads and 320/375/768/1440 themes passed.');
   } finally {
     await evaluate("window.fetch=window.__heatmapProbe.originalFetch;Date.prototype.getTimezoneOffset=window.__heatmapProbe.originalOffset;Date.now=window.__heatmapProbe.originalNow;delete window.__heatmapProbe");
   }

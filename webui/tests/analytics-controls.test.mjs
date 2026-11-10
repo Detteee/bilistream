@@ -113,11 +113,13 @@ test('real usage controls query 730 days, navigate a historical month and restor
   view.get('calendar-month').value = `${oldYear}-02`;
   await view.get('calendar-month').dispatch('change');
   assert.equal(view.requests.length, callsBeforeNavigation, 'year/month navigation reuses accepted daily summary');
-  const choice = view.get('calendar-table-' + oldYear + '-02-01');
+  const choice = view.get('calendar-day-' + oldYear + '-02-01');
   assert.ok(choice, 'historical day is reachable from the native controls');
+  assert.match(choice.title, new RegExp(`${oldYear}-02-01`));
+  assert.equal(choice.getAttribute('aria-label'), `${choice.title} · 查看当日请求`);
+  assert.equal(view.get('heatmap-data'), null, 'daily data stays on calendar cells without a duplicate table');
   choice.focus();
   view.window.scrollY = 812;
-  view.get('heatmap-data').open = true;
   await choice.dispatch('click');
   await view.idle();
   assert.equal(calendar.calendarDate(Number(view.query().get('from')), -new Date().getTimezoneOffset()), `${oldYear}-02-01`);
@@ -133,7 +135,6 @@ test('real usage controls query 730 days, navigate a historical month and restor
   assert.equal(view.get('calendar-month').value, `${oldYear}-02`);
   assert.equal(view.window.scrollY, 812);
   assert.equal(view.doc.activeElement.id, choice.id);
-  assert.equal(view.get('heatmap-data').open, true);
   assert.equal(view.peak(), 2);
 });
 
@@ -180,7 +181,9 @@ test('late 730-day usage responses cannot replace the newly selected custom date
   await view.idle();
   assert.equal(view.get('range').value, 'custom');
   assert.match(view.get('heatmap-info').textContent, new RegExp(`${year}-02-01`));
-  assert.equal(view.get('heatmap-table').querySelectorAll('tr').length, 2);
+  const cells = view.doc.body.querySelectorAll('.usage-heatmap-day');
+  assert.equal(cells.length, 1);
+  assert.equal(cells[0].dataset.day, `${year}-02-01`);
   assert.equal(view.peak(), 2);
 });
 

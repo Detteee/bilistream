@@ -1842,34 +1842,7 @@ function renderCalendar(summary) {
   fig.setAttribute('role', 'group');
   fig.setAttribute('aria-label', calendarFigureSummary(days, pad));
   fig.append(wrap, legend);
-  const details = el('details', 'usage-data disclosure-panel disclosure-panel--detail');
-  details.append(el('summary', '', '查看每日数据表'));
-  const table = el('table', 'analytics-table');
-  const head = el('tr');
-  for (const title of ['日期', '推流时长', '异常']) head.append(el('th', '', title));
-  const thead = el('thead');
-  thead.append(head);
-  const tbody = el('tbody');
-  for (const day of days) {
-    const row = el('tr');
-    const date = el('td');
-    const choice = el('button', 'btn-ghost compact-btn', day.date);
-    choice.type = 'button';
-    choice.id = `analytics-calendar-table-${day.date}`;
-    choice.addEventListener('click', () => drillCalendarDay(day, choice.id));
-    date.append(choice);
-    const gap = Number.isFinite(coverage) && day.day + DAY <= coverage;
-    row.append(date, el('td', '', gap ? '未记录' : `${formatHours(day.live_secs)} 小时`), el('td', '', gap ? DASH : orDash(day.failures)));
-    tbody.append(row);
-  }
-  table.append(thead, tbody);
-  const tableScroll = el('div', 'analytics-calendar-table-scroll');
-  tableScroll.tabIndex = 0;
-  tableScroll.setAttribute('role', 'region');
-  tableScroll.setAttribute('aria-label', '每日推流数据');
-  tableScroll.append(table);
-  details.append(tableScroll);
-  setBody('calendar', navigation.node, fig, details);
+  setBody('calendar', navigation.node, fig);
   markLoaded('calendar');
 }
 async function drillRange(interval, focusId) {
@@ -1877,9 +1850,7 @@ async function drillRange(interval, focusId) {
   const to = Math.min(view.range.to, interval.to);
   if (!(to > from)) return;
   rangeReturns.push({ range: { ...view.range, fixed: true }, scope: prefs.scope, eventFilter: view.eventFilter, eventWindow: view.eventWindow,
-    calendar: { ...calendarSelection }, scroll: window.scrollY, focusId,
-    tableOpen: Boolean(bodyOf('calendar')?.querySelector(':scope > details')?.open),
-    tableScroll: bodyOf('calendar')?.querySelector('.analytics-calendar-table-scroll')?.scrollTop || 0 });
+    calendar: { ...calendarSelection }, scroll: window.scrollY, focusId });
   if (rangeReturns.length > 8) rangeReturns.shift();
   const pending = selectRange({ preset: 'custom', from, to }, true);
   const epoch = generation;
@@ -1909,10 +1880,6 @@ async function restoreRange() {
   const epoch = generation;
   await pending;
   if (!mounted || epoch !== generation) return;
-  const table = bodyOf('calendar')?.querySelector(':scope > details');
-  if (table) table.open = snapshot.tableOpen;
-  const tableScroll = bodyOf('calendar')?.querySelector('.analytics-calendar-table-scroll');
-  if (tableScroll) tableScroll.scrollTop = snapshot.tableScroll;
   $(snapshot.focusId)?.focus({ preventScroll: true });
   window.scrollTo({ top: snapshot.scroll, behavior: 'instant' });
 }

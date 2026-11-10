@@ -106,28 +106,17 @@ export async function checkSurfaceRedesign({ context, command, evaluate, waitFor
     }
   };
   const calendarGeometry = async label => {
-    const details = '#analytics-calendar-body > details';
-    await disclosure(details, false);
-    const closed = await evaluate("document.querySelector('[data-module=audience]').getBoundingClientRect().height");
-    await disclosure(details, true, true);
-    const opened = await evaluate("document.querySelector('[data-module=audience]').getBoundingClientRect().height");
-    assert.ok(Math.abs(opened - closed) < 1, `${label}: expanding calendar must not stretch the audience card (${closed} → ${opened})`);
-    const region = await json(`(${regionMetrics})('.analytics-calendar-table-scroll')`);
-    assert.ok(region.height <= 440 && region.scrollHeight > region.clientHeight, `${label}: bounded table scroll region ${JSON.stringify(region)}`);
-    assert.equal(region.tabIndex, 0);
-    assert.equal(region.role, 'region');
-    assert.ok(region.label);
-    assert.match(region.overflowY, /auto|scroll/);
-    assert.equal(await evaluate("getComputedStyle(document.querySelector('.analytics-calendar-table-scroll thead')).position==='sticky'||getComputedStyle(document.querySelector('.analytics-calendar-table-scroll th')).position==='sticky'"), true);
-    await evaluate("document.querySelector('.analytics-calendar-table-scroll').focus()");
-    await key('\uE00F');
-    await waitFor("document.querySelector('.analytics-calendar-table-scroll').scrollTop>0");
-    const last = await evaluate("document.querySelector('.analytics-calendar-table-scroll tbody tr:last-child button').id");
-    await evaluate(`document.getElementById(${JSON.stringify(last)}).focus()`);
+    assert.equal(await evaluate("document.querySelector('#analytics-calendar-body table, #analytics-calendar-body > details')===null"), true, 'calendar details stay on day cells without a duplicate table');
+    const audience = await evaluate("document.querySelector('[data-module=audience]').getBoundingClientRect().height");
+    const region = await json(`(${regionMetrics})('#analytics-calendar-body')`);
+    assert.ok(region.height <= 440, `${label}: compact calendar ${JSON.stringify(region)}`);
+    await evaluate("document.querySelector('#analytics-calendar-body button[data-day]').focus()");
+    await key('\uE010');
+    const last = await evaluate("[...document.querySelectorAll('#analytics-calendar-body button[data-day]')].at(-1).id");
     assert.equal(await evaluate(`document.activeElement.id===${JSON.stringify(last)}`), true);
-    assert.equal(await evaluate("(()=>{const region=document.querySelector('.analytics-calendar-table-scroll').getBoundingClientRect(),last=document.activeElement.getBoundingClientRect();return last.top>=region.top&&last.bottom<=region.bottom+1;})()"), true, 'last date remains reachable by keyboard');
-    evidence.geometry.push({ label, audienceClosed: closed, audienceOpened: opened, region, last });
-    await evaluate("document.querySelector('.analytics-calendar-table-scroll').scrollTop=0");
+    assert.equal(await evaluate(`document.getElementById(${JSON.stringify(last)}).getAttribute('aria-label').startsWith(document.getElementById(${JSON.stringify(last)}).title)`), true, 'day tooltip and accessible detail agree');
+    assert.ok(Math.abs(await evaluate("document.querySelector('[data-module=audience]').getBoundingClientRect().height") - audience) < 1, 'calendar navigation does not stretch the audience card');
+    evidence.geometry.push({ label, audienceHeight: audience, region, last });
     return last;
   };
 
@@ -163,13 +152,12 @@ export async function checkSurfaceRedesign({ context, command, evaluate, waitFor
     await evaluate("document.querySelector('input[name=analytics-range][value=\"30d\"]').click()");
     await relayIdle();
     await setViewport(1440, 'dark');
-    await calendarGeometry('30-day table');
+    await calendarGeometry('30-day calendar');
     await matrix('audience-calendar', '[data-module=audience]', async () => {
-      const region = await json(`(${regionMetrics})('.analytics-calendar-table-scroll')`);
-      assert.ok(region.height <= 440 && region.scrollHeight > region.clientHeight);
-      assert.ok(await evaluate("Math.min(...[...document.querySelectorAll('.analytics-calendar-table-scroll tbody button')].map(button=>button.getBoundingClientRect().height))>=44"));
+      assert.equal(await evaluate("document.querySelector('#analytics-calendar-body table, #analytics-calendar-body > details')===null"), true);
+      assert.ok(await evaluate("Math.min(...[...document.querySelectorAll('#analytics-calendar-body button[data-day]')].map(button=>button.getBoundingClientRect().height))>=24"));
     });
-    await matrix('calendar-details', '[data-module=calendar]');
+    await matrix('calendar', '[data-module=calendar]');
     await matrix('retention', '[data-module=overview]', async () => {
       await disclosure('.analytics-retention', true);
       const facts = await json("[...document.querySelectorAll('#analytics-retention-facts > div')].map(row=>({label:row.querySelector('dt').textContent,value:row.querySelector('dd').textContent}))");
@@ -199,18 +187,16 @@ export async function checkSurfaceRedesign({ context, command, evaluate, waitFor
     await choose('analytics-calendar-year', year);
     await choose('analytics-calendar-month', '');
     await setViewport(1440, 'dark');
-    assert.ok(await evaluate("document.querySelectorAll('.analytics-calendar-table-scroll tbody tr').length>300"));
-    const returnId = await calendarGeometry('year table');
+    assert.ok(await evaluate("document.querySelectorAll('#analytics-calendar-body button[data-day]').length>300"));
+    const returnId = await calendarGeometry('year calendar');
     await evaluate(`document.getElementById(${JSON.stringify(returnId)}).focus()`);
-    const tableScrollBefore = await evaluate("document.querySelector('.analytics-calendar-table-scroll').scrollTop");
     const previous = await json("({scope:document.getElementById('analytics-scope').value,year:document.getElementById('analytics-calendar-year').value,month:document.getElementById('analytics-calendar-month').value,range:document.getElementById('analytics-range-label').textContent})");
     await click(returnId);
     await relayIdle();
     await click('analytics-range-back');
     await relayIdle();
     await waitFor(`document.activeElement.id===${JSON.stringify(returnId)}`);
-    assert.equal(await evaluate("document.querySelector('#analytics-calendar-body > details').open"), true);
-    assert.ok(Math.abs(await evaluate("document.querySelector('.analytics-calendar-table-scroll').scrollTop") - tableScrollBefore) < 2, 'calendar return preserves the bounded table position');
+    assert.equal(await evaluate("document.querySelector('#analytics-calendar-body table, #analytics-calendar-body > details')===null"), true);
     assert.deepEqual(await json("({scope:document.getElementById('analytics-scope').value,year:document.getElementById('analytics-calendar-year').value,month:document.getElementById('analytics-calendar-month').value,range:document.getElementById('analytics-range-label').textContent})"), previous);
 
     await evaluate("window.__surfaceAudienceChart=document.getElementById('analytics-audience-chart');window.__surfaceProbe.historyFailure='all'");

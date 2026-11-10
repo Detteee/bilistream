@@ -7,7 +7,7 @@ import {
   omissionRows, cacheInfo,
 } from './analytics-usage-format.js';
 import { createUsageData } from './analytics-usage-data.js';
-import { dailyUsage, dailyUsageText, dailyUsageDescription } from './analytics-usage-heatmap.js';
+import { dailyUsage, dailyUsageDescription } from './analytics-usage-heatmap.js';
 import { calendarDate, calendarRangeLabel, rangeInputValues, calendarNavigation, bindCalendarKeys } from './analytics-calendar.js';
 
 const STAGES = {
@@ -181,16 +181,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     heatmapLegend.append(key);
   }
   heatmapFigure.append(heatmapScroll, heatmapLegend);
-  const heatmapData = element('details', 'usage-data disclosure-panel disclosure-panel--detail');
-  heatmapData.id = 'usage-heatmap-data';
-  heatmapData.append(element('summary', '', '查看每日数据表'));
-  const heatmapTable = element('div', 'usage-table-wrap');
-  heatmapTable.id = 'usage-heatmap-table';
-  heatmapTable.tabIndex = 0;
-  heatmapTable.setAttribute('role', 'region');
-  heatmapTable.setAttribute('aria-label', '每日已知 Token 与请求记录');
-  heatmapData.append(heatmapTable);
-  heatmap.body.append(heatmapStatus, heatmapInfo, heatmapNavigation, heatmapFigure, heatmapData);
+  heatmap.body.append(heatmapStatus, heatmapInfo, heatmapNavigation, heatmapFigure);
   const purposes = panel('按用途', '当前筛选内的用量分布');
   purposes.box.id = 'usage-purposes';
   const models = panel('提供商与模型', '按实际请求模型统计');
@@ -254,8 +245,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   function rememberRange(focusId = document.activeElement?.id) {
     const current = query();
     rangeReturns.push({ filters: { ...filters, extra: { ...filters.extra } }, range: { from: current.from, to: current.to, fixed: true },
-      calendar: { ...calendarSelection }, tab, selected, scroll: window.scrollY, focusId,
-      tableOpen: heatmapData.open, tableScroll: heatmapTable.scrollTop });
+      calendar: { ...calendarSelection }, tab, selected, scroll: window.scrollY, focusId });
     if (rangeReturns.length > 8) rangeReturns.shift();
   }
   async function openDay(day, focusId) {
@@ -288,8 +278,6 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
     switchTab(snapshot.tab);
     await pending;
     if (!visible() || version !== navigationVersion) return;
-    heatmapData.open = snapshot.tableOpen;
-    heatmapTable.scrollTop = snapshot.tableScroll;
     document.getElementById(snapshot.focusId)?.focus({ preventScroll: true });
     window.scrollTo({ top: snapshot.scroll, behavior: 'instant' });
   }
@@ -521,7 +509,7 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
   }
   function paintHeatmap(payload) {
     daily = dailyUsage(payload);
-    heatmapFigure.hidden = heatmapData.hidden = heatmapInfo.hidden = heatmapNavigation.hidden = !daily.available;
+    heatmapFigure.hidden = heatmapInfo.hidden = heatmapNavigation.hidden = !daily.available;
     if (!daily.available) return;
     const { timezone, maxTokens, overflow } = daily;
     const navigation = calendarNavigation(daily.days, calendarSelection, (selection, focusId) => {
@@ -582,16 +570,6 @@ export function createUsagePanel(container, { historyClient, isVisible }) {
       scale.push(element('span', '', `多 · 当前范围内相对量级，单日最高 ${exactTokens(maxTokens)} Token`));
     } else scale.push(element('span', '', overflow ? '计数超出可靠显示范围，暂不划分量级。' : '当前范围没有已知正值，暂不划分量级。'));
     heatmapScale.replaceChildren(...scale);
-    const rows = days.map(day => {
-      const choice = button(`${day.date} · 周${'一二三四五六日'[day.weekday]}`, () => openDay(day, `usage-calendar-table-${day.date}`), 'usage-link');
-      choice.id = `usage-calendar-table-${day.date}`;
-      return [choice,
-      `${day.interval}${day.partial ? ' · 部分日' : ''}`,
-      dailyUsageText(day),
-      ...['attempts', 'unknown_total_attempts', 'pending_attempts', 'failed_attempts'].map(field => day.state === 'overflow' ? '无法可靠合计' : exactTokens(day.totals[field])),
-      ];
-    });
-    replaceKeepingFocus(heatmapTable, [table(['日期', '查询交集（左含右不含）', '已知用量', '请求数', '总量未知', '进行中', '未成功'], rows)]);
   }
   function chartData() {
     return [trend.map(row => row.at), ...['total', 'output', 'input'].map(key => trend.map(row => !row.known ? null : key === 'output' ? row.input + row.output : row[key]))];

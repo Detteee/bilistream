@@ -172,8 +172,7 @@ export async function checkAnalyticsRanges({ context, command, evaluate, waitFor
     assert.equal(await evaluate("document.querySelectorAll('.usage-heatmap-day').length<=31"), true);
     await choose('usage-calendar-year', year);
     await choose('usage-calendar-month', `${year}-02`);
-    await evaluate("document.getElementById('usage-heatmap-data').open=true");
-    const usageDay = `usage-calendar-table-${year}-02-01`;
+    const usageDay = `usage-calendar-day-${year}-02-01`;
     await evaluate(`document.getElementById(${JSON.stringify(usageDay)}).focus()`);
     await command('input.performActions', { context, actions: [{ type: 'key', id: 'date-keyboard', actions: [{ type: 'keyDown', value: '\uE007' }, { type: 'keyUp', value: '\uE007' }] }] });
     await usageIdle();

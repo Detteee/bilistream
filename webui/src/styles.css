@@ -4101,18 +4101,8 @@ html.light-theme .analytics {
 .analytics .usage-heatmap-legend { display: flex; flex: 0 1 32rem; flex-wrap: wrap; align-items: center; gap: var(--sp-3) var(--sp-4); color: var(--text-mute); font-size: var(--fs-sm); }
 .analytics .usage-heatmap-scale { flex-basis: 100%; flex-wrap: wrap; }
 .analytics .usage-heatmap-key, .analytics .usage-heatmap-scale { display: inline-flex; align-items: center; gap: var(--sp-1); }
-.analytics #usage-heatmap-table { max-width: 100%; overflow-x: auto; }
-.analytics #usage-heatmap-table .usage-table { min-width: 52rem; }
-.analytics #usage-heatmap-table :is(th, td):nth-child(-n+2) { white-space: nowrap; overflow-wrap: normal; }
 .analytics .analytics-calendar-navigation { margin-bottom: var(--sp-3); }
 .analytics .analytics-calendar-navigation select { min-height: 44px; }
-.analytics .analytics-calendar-table-scroll { max-height: min(20rem, 60vh); overflow: auto; scrollbar-gutter: stable; border: 1px solid var(--line); border-radius: var(--r-sm); }
-.analytics .analytics-calendar-table-scroll:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
-.analytics .analytics-calendar-table-scroll table { margin: 0; }
-.analytics .analytics-calendar-table-scroll thead { position: sticky; top: 0; z-index: 1; background: var(--surface-2); }
-.analytics .analytics-calendar-table-scroll th { background: var(--surface-2); }
-.analytics .analytics-calendar-table-scroll :is(th, td) { padding-inline: var(--sp-2); }
-.analytics .analytics-calendar-table-scroll td:first-child { white-space: nowrap; }
 .analytics .analytics-error { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; column-gap: var(--sp-3); padding: var(--sp-3); border-radius: var(--r-sm); background: var(--surface-1); }
 .analytics .analytics-error-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--text-mute); background: var(--surface-3); }
 .analytics .analytics-error-icon svg { width: 18px; height: 18px; fill: currentColor; }
@@ -4129,7 +4119,6 @@ html.light-theme .analytics {
 .analytics :is(button.analytics-heat, button.usage-heatmap-day) { min-width: 0; min-height: 0; padding: 0; cursor: pointer; }
 .analytics button.analytics-heat { border: 0; }
 .analytics :is(button.analytics-heat, button.usage-heatmap-day):focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.analytics :is(#analytics-calendar-body, #usage-heatmap-table) :is(.compact-btn, .usage-link) { min-height: 44px; }
 .analytics .analytics-chart-readout { min-height: 2.4em; font-variant-numeric: tabular-nums; }
 .analytics .analytics-calendar-navigation label { max-width: 100%; }
 .analytics .analytics-heatmap { grid-template-columns: auto repeat(var(--weeks), 24px); grid-template-rows: repeat(7, 24px); gap: 4px; }
