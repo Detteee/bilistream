@@ -12,7 +12,7 @@
 import uPlot from 'uplot';
 import {
   DASH, orDash, formatCount, formatHours, formatPercent, formatAbsolute, formatRelative, formatRange,
-  formatDelta, precisionLine, bucketFor, presetRange, retentionLine, retentionTierRows, coverageLine, stripCells, sparkPath,
+  formatDelta, precisionLine, bucketFor, presetRange, retentionTierRows, coverageLine, stripCells, sparkPath,
   ringArcs, biliStateLabel, rangeAudience, watchedSourceLabel, formatSessionDuration,
   customRange, missingNodeText, streamHeat, spectrumColor, broadcastGroups, platformKey, platformName, reasonRows,
   formatMonthDay, formatClockShort, localHourOffset,
@@ -115,6 +115,7 @@ function svg(tag, attrs = {}) {
 const $ = id => root.querySelector(`#${id}`);
 const moduleEl = key => root.querySelector(`[data-module="${key}"]`);
 const bodyOf = key => moduleEl(key)?.querySelector('.panel__body');
+const moduleRangeKey = () => JSON.stringify([view.range?.from, view.range?.to, prefs.scope]);
 
 function setBody(key, ...children) {
   const body = bodyOf(key);
@@ -130,6 +131,12 @@ function setEmpty(key, text, action) {
   const box = el('div', 'empty-state', text);
   if (action) box.append(action);
   setBody(key, box);
+  const body = bodyOf(key);
+  if (body) {
+    delete body.dataset.loaded;
+    delete body.dataset.loadedKey;
+    delete body.dataset.failedGeneration;
+  }
   // The strip's 显示更多 button lives in the panel head, outside the body, so
   // an empty/error body has to close it explicitly — there is no list to open.
   if (key === 'strip') {
@@ -140,17 +147,20 @@ function setEmpty(key, text, action) {
 function setLoading(key) {
   const body = bodyOf(key);
   if (!body || body.dataset.loaded) return; // keep loaded data during refresh (R11)
+  if (body.dataset.failedGeneration === String(generation)) return;
+  painted.delete(key);
   body.setAttribute('aria-busy', 'true');
   body.replaceChildren(el('div', 'empty-state', '正在加载…'));
 }
 // Silent loading (R1): cached content stays legible while a refresh is in
 // flight; the cue is a 2px line drawn by CSS outside the flow, never a badge
-// over the data. A failed refresh keeps the same shape in the error tone and
-// leaves one screen-reader sentence behind, since there is no visible label.
+// over the data.
 function setPending(key, tone = '') {
   const body = bodyOf(key);
   if (!body) return;
   if (!body.dataset.loaded) {
+    if (body.dataset.failedGeneration === String(generation)) return;
+    painted.delete(key);
     body.setAttribute('aria-busy', 'true');
     body.replaceChildren(el('div', 'empty-state', '正在加载…'));
     return;
@@ -163,7 +173,7 @@ function setPending(key, tone = '') {
   if (tone === 'error') {
     if (note) note.textContent = '刷新失败，显示缓存数据';
     else {
-      const fresh = el('p', 'sr-only', '刷新失败，显示缓存数据');
+      const fresh = el('div', 'analytics-refresh-note', '刷新失败，显示缓存数据');
       fresh.dataset.pendingNote = '';
       body.append(fresh);
     }
@@ -183,15 +193,52 @@ function clearPending(key) {
 function errorText(error) {
   return (error && error.message) || '未知错误';
 }
+function errorDetails(error) {
+  const details = el('details', 'analytics-error-details disclosure-panel disclosure-panel--detail');
+  details.append(el('summary', '', '技术详情'), el('pre', '', errorText(error)));
+  return details;
+}
 function setError(key, error) {
   const retry = el('button', 'btn-secondary compact-btn analytics-module-retry', '重试');
   retry.type = 'button';
   retry.addEventListener('click', () => refresh({ force: true }));
-  setEmpty(key, `加载失败：${errorText(error)}`, retry);
+  const body = bodyOf(key);
+  if (body) body.dataset.failedGeneration = String(generation);
+  painted.delete(key);
+  if (body?.dataset.loadedKey === moduleRangeKey()) {
+    setPending(key, 'error');
+    const note = body.querySelector(':scope > [data-pending-note]');
+    note.replaceChildren(el('span', '', '刷新失败，显示缓存数据'), retry, errorDetails(error));
+    body.setAttribute('aria-busy', 'false');
+    return;
+  }
+  const box = el('div', 'analytics-error');
+  const icon = el('span', 'analytics-error-icon');
+  const graphic = svg('svg', { 'aria-hidden': 'true', viewBox: '0 0 24 24' });
+  graphic.append(svg('use', { href: '#i-plug' }));
+  icon.append(graphic);
+  const message = el('div', 'analytics-error-message');
+  message.append(el('strong', '', '暂时无法加载'), el('p', '', '未能读取统计数据，请稍后重试。'));
+  const actions = el('div', 'analytics-error-actions');
+  actions.append(retry);
+  box.append(icon, message, actions, errorDetails(error));
+  setBody(key, box);
+  if (body) {
+    delete body.dataset.loaded;
+    delete body.dataset.loadedKey;
+  }
+  if (key === 'strip') {
+    view.stripOpen = false;
+    applyStripToggle();
+  }
 }
 function markLoaded(key) {
   const body = bodyOf(key);
-  if (body) body.dataset.loaded = '1';
+  if (body) {
+    body.dataset.loaded = '1';
+    body.dataset.loadedKey = moduleRangeKey();
+    delete body.dataset.failedGeneration;
+  }
 }
 function valueWithUnit(className, value, unit) {
   const node = el('span', className, value);
@@ -1266,6 +1313,16 @@ function paintSessionPage() {
   $('analytics-session-page-note').textContent = !page ? '正在读取场次…'
     : page.error || `第 ${page.previous.length + 1} 页 · ${view.sessions.length} 条转播记录${page.missing ? ' · 部分节点缺失，暂不能继续翻页' : page.next ? ' · 尚有更多' : ' · 已到末页'}。场次选择与状态条仅含当前页，范围合计保持完整查询。`;
 }
+function failSessionPage() {
+  const page = view.sessionsPage;
+  view.sessionsPage = {
+    cursor: null, next: null, previous: [], missing: false,
+    ...page,
+    loading: false,
+    error: page ? '场次刷新失败，显示缓存记录。' : '场次暂不可用，请重试统计。',
+  };
+  paintSessionPage();
+}
 async function loadSessionPage(direction) {
   const page = view.sessionsPage;
   if (!page || page.loading || direction === 'next' && page.missing) return;
@@ -1793,7 +1850,12 @@ function renderCalendar(summary) {
     tbody.append(row);
   }
   table.append(thead, tbody);
-  details.append(table);
+  const tableScroll = el('div', 'analytics-calendar-table-scroll');
+  tableScroll.tabIndex = 0;
+  tableScroll.setAttribute('role', 'region');
+  tableScroll.setAttribute('aria-label', '每日推流数据');
+  tableScroll.append(table);
+  details.append(tableScroll);
   setBody('calendar', navigation.node, fig, details);
   markLoaded('calendar');
 }
@@ -1803,7 +1865,8 @@ async function drillRange(interval, focusId) {
   if (!(to > from)) return;
   rangeReturns.push({ range: { ...view.range, fixed: true }, scope: prefs.scope, eventFilter: view.eventFilter, eventWindow: view.eventWindow,
     calendar: { ...calendarSelection }, scroll: window.scrollY, focusId,
-    tableOpen: Boolean(bodyOf('calendar')?.querySelector('details')?.open) });
+    tableOpen: Boolean(bodyOf('calendar')?.querySelector(':scope > details')?.open),
+    tableScroll: bodyOf('calendar')?.querySelector('.analytics-calendar-table-scroll')?.scrollTop || 0 });
   if (rangeReturns.length > 8) rangeReturns.shift();
   const pending = selectRange({ preset: 'custom', from, to }, true);
   const epoch = generation;
@@ -1833,8 +1896,10 @@ async function restoreRange() {
   const epoch = generation;
   await pending;
   if (!mounted || epoch !== generation) return;
-  const table = bodyOf('calendar')?.querySelector('details');
+  const table = bodyOf('calendar')?.querySelector(':scope > details');
   if (table) table.open = snapshot.tableOpen;
+  const tableScroll = bodyOf('calendar')?.querySelector('.analytics-calendar-table-scroll');
+  if (tableScroll) tableScroll.scrollTop = snapshot.tableScroll;
   $(snapshot.focusId)?.focus({ preventScroll: true });
   window.scrollTo({ top: snapshot.scroll, behavior: 'instant' });
 }
@@ -2318,6 +2383,46 @@ function paintStale() {
   if (refreshLabel.label) button.setAttribute('aria-label', refreshLabel.label);
 }
 
+function renderRetention(status) {
+  $('analytics-retention-facts').replaceChildren(...[
+    ['原始采样', 'raw_days'], ['指标', 'rollup_days'], ['逐条明细', 'event_days'],
+  ].map(([label, key]) => {
+    const fact = el('div');
+    const value = el('dd', '', orDash(status?.retention?.[key]));
+    value.append(el('small', '', '天'));
+    fact.append(el('dt', '', label), value);
+    return fact;
+  }));
+  const tiers = retentionTierRows(status?.retention);
+  const head = el('thead');
+  const labels = el('tr');
+  for (const title of ['保留区间', '采样精度']) {
+    const label = el('th', '', title);
+    label.setAttribute('scope', 'col');
+    labels.append(label);
+  }
+  head.append(labels);
+  const rows = el('tbody');
+  for (const tier of tiers) {
+    const row = el('tr');
+    row.append(el('td', '', tier.age), el('td', '', tier.precision));
+    rows.append(row);
+  }
+  if (!tiers.length) {
+    const row = el('tr');
+    const empty = el('td', '', '暂未提供精度分层');
+    empty.colSpan = 2;
+    row.append(empty);
+    rows.append(row);
+  }
+  $('analytics-retention-tiers').replaceChildren(head, rows);
+  const recorder = $('analytics-recorder-status');
+  const notes = recorderNotes(status);
+  recorder.replaceChildren(...notes.map(note => el('span', '', note)));
+  recorder.hidden = !notes.length;
+  recorder.dataset.tone = status?.space_pressure || status?.writer?.state && status.writer.state !== 'running' ? 'warn' : '';
+}
+
 async function refresh({ force = false } = {}) {
   if (!mounted || analyticsSection !== 'relay') return;
   // A round is the freshest data there is: whatever push marked the view stale
@@ -2355,7 +2460,11 @@ async function refresh({ force = false } = {}) {
     clearTimeout(cue);
     // Whatever the timer raised is finished as well: an ended round leaves no
     // loading line behind, painted or failed.
-    for (const key of roundKeys) clearPending(key);
+    for (const key of roundKeys) {
+      const body = bodyOf(key);
+      if (body?.dataset.pendingTone === 'error') body.setAttribute('aria-busy', 'false');
+      else clearPending(key);
+    }
   };
   // Panels already on screen keep their content and only get the out-of-flow
   // refresh badge (R4); the empty ones get the loading line.
@@ -2377,24 +2486,20 @@ async function refresh({ force = false } = {}) {
     status = await history('status', {}, { signal: controller.signal });
   } catch (error) {
     if (!live()) return;
+    failSessionPage();
     done();
     if (error instanceof NotSupported) { emptyAll(NOT_SUPPORTED); return; }
-    showNotice(`无法读取统计数据：${errorText(error)}。实时数据不受影响。`, 'danger');
+    showNotice('暂时无法读取统计数据，请稍后重试。实时数据不受影响。', 'danger');
     const logs = el('button', 'btn-secondary compact-btn analytics-logs-btn', '查看日志');
     logs.type = 'button';
     logs.addEventListener('click', () => document.getElementById('tab-logs')?.click());
     $('analytics-notice').append(document.createTextNode(' '), logs);
-    for (const key of ['strip', 'hours', 'audience', 'reliability', 'calendar', 'events']) setError(key, error);
+    for (const key of roundKeys) setError(key, error);
     return;
   }
   if (!live()) return;
   view.status = status;
-  $('analytics-retention').textContent = retentionLine(status?.retention);
-  $('analytics-retention-tiers').replaceChildren(...retentionTierRows(status?.retention).map(tier => el('p', 'settings-help-text', `${tier.age}：${tier.precision}`)));
-  const recorder = $('analytics-recorder-status');
-  recorder.textContent = recorderNotes(status).join(' ');
-  recorder.hidden = !recorder.textContent;
-  recorder.dataset.tone = status?.space_pressure || status?.writer?.state && status.writer.state !== 'running' ? 'warn' : '';
+  renderRetention(status);
   const scopeLabel = prefs.scope || '全部节点';
   // /status describes only this node. Always request the selected scope,
   // including on a new standby or a node whose local recording is disabled.
@@ -2411,11 +2516,11 @@ async function refresh({ force = false } = {}) {
   const width = Math.min(2000, Math.max(240, Math.round(bodyOf('audience')?.clientWidth || 800)));
   const tz = -new Date().getTimezoneOffset();
   view.tzOffsetMin = tz;
-  let failures = 0;
   let hasData = false;
   let hasMissing = false;
   let scopedStats = null;
   let scopedSessions = null;
+  const failedModules = new Map();
   const responses = new Map();
   const stale = new Set();
   const meta = (name, data) => {
@@ -2472,6 +2577,12 @@ async function refresh({ force = false } = {}) {
   const load = (name, params, keys, paint, signal = controller.signal) => {
     const current = () => live() && !signal.aborted;
     const pending = tone => { for (const key of keys) setPending(key, tone); };
+    const fail = error => {
+      const failedKeys = name === 'sessions' ? [...keys, 'audience'] : keys;
+      failedModules.set(name, { keys: failedKeys, error });
+      for (const key of failedKeys) setError(key, error);
+      if (name === 'sessions') failSessionPage();
+    };
     // A renderer that throws must not leave its panel on 正在加载… forever: the
     // round's allSettled would swallow the rejection, paintChanged has already
     // stored the payload signature, so no later round would retry the paint.
@@ -2479,9 +2590,9 @@ async function refresh({ force = false } = {}) {
     const render = data => {
       try {
         paint(data);
+        failedModules.delete(name);
       } catch (error) {
-        failures++;
-        for (const key of keys) setError(key, error);
+        fail(error);
         console.error(`统计渲染失败：${name}`, error);
       }
     };
@@ -2496,9 +2607,7 @@ async function refresh({ force = false } = {}) {
       render(data);
     }, error => {
       if (!current() || error?.name === 'AbortError') return;
-      failures++;
-      if (stale.has(name)) pending('error');
-      else keys.forEach(key => setError(key, error));
+      fail(error);
       if (name === 'summary' && !stale.has(name)) renderKpis(null, r, true);
     });
   };
@@ -2513,7 +2622,11 @@ async function refresh({ force = false } = {}) {
     }, eventController.signal),
   ]);
   if (live()) {
+    for (const { keys, error } of failedModules.values()) {
+      for (const key of keys) setError(key, error);
+    }
     done();
+    const failures = failedModules.size;
     if (failures >= 3) showNotice('无法读取统计数据：多个模块加载失败。实时数据不受影响。', 'danger');
     else if (!failures && !hasMissing) {
       const notice = historyStateNotice(status, prefs.scope, hasData);

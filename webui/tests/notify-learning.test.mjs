@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.document ??= { addEventListener() {} };
-const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchLine, batchUsageTarget, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
+const { changeDiff, filterChanges, createReviewState, createLearningReview, audienceLabel, changeText, expressionSample, batchView, batchLine, batchUsageTarget, learningDiagnosticLine, LEARNING_STATUS } = await import('../src/js/notify-llm-learning.js');
 const { normalizeLearning, learningProblem, llmPatch, llmPatchMatches, memoryRows } = await import('../src/js/notify-llm-view.js');
 import { createBiliDraft, policyMode, memoryLinkLine, biliMemoryRows } from '../src/js/notify-bili-state.js';
 const {historyChange,learningGroups,learningRowView,learningStateLine} = await import('../src/js/notify-learning-view.js');
@@ -200,6 +200,24 @@ test('candidate state uses the API enum and batch outcomes retain partial failur
   assert.match(batchLine({at:200,finished_at:201,usage_complete:true,usage:{model_attempts:1,processed:2,received:20,retained:20},results:[]}),/本次无新增/);
 });
 
+test('structured batches preserve zero, unknown, result counts and incomplete outcomes', () => {
+  const batch={at:200,finished_at:300,usage_complete:true,usage:{received:20,retained:19,processed:0,lost:1,model_attempts:1,search_requests:0},results:[]};
+  const view=batchView(batch);
+  assert.equal(view.outcome,'整理未完成，没有有效结果');
+  assert.equal(view.tone,'warn');
+  assert.equal(view.complete,true);
+  assert.deepEqual(view.groups[0].facts,[['已完成',0],['冲突',0],['作废',0]]);
+  assert.deepEqual(view.groups[1].facts,[['收到',20],['保留',19],['处理',0],['丢失',1]]);
+  assert.deepEqual(view.groups[2].facts,[['模型',1],['搜索',0],['读页','未知'],['缓存','未知']]);
+  assert.equal(view.groups[2].unit,'次');
+  const partial=batchView({...batch,usage_complete:false,results:[{status:'applied'},{status:'unchanged'},{status:'conflict'},{status:'rejected'}]});
+  assert.deepEqual(partial.groups[0].facts,[['已完成',2],['冲突',1],['作废',1]]);
+  assert.equal(partial.complete,false);
+  assert.equal(partial.tone,'warn');
+  assert.equal(batchView({...batch,usage:{processed:2}}).outcome,'本次无新增');
+  assert.equal(batchView({at:200}).outcome,'处理中');
+});
+
 test('bounded runtime learning explanations remain separate from durable results and drafts',async()=>{
   const held={at:200,scope:'bili_room:370627',batch_id:'lb_shared',reason:'covered',count:2};
   assert.match(learningDiagnosticLine(held),/Bili 直播间 370627.*已有资料覆盖.*2/);
@@ -272,8 +290,10 @@ test('read-only learning review can open canonical usage without writes', async 
   const now=Math.floor(Date.now()/1000);
   const review=createLearningReview({doc,canWrite:()=>false,write:()=>{throw new Error('navigation must not save');},read:async operation=>ok(operation==='learning_history'?{items:[],total:0,operation_epoch:1}:{batches:[{id:'local_record',usage_batch_id:'canonical_001',at:now-120*86400},{id:'review_record',usage_batch_id:'canonical_001',at:now-120*86400},{id:'legacy_record',usage_batch_id:null,at:now-100},{id:'expired_record',usage_batch_id:'canonical_expired',at:now-731*86400}]})});
   await review.refresh();
-  const rows=ids.get('notify-learning-batches').children;
-  const buttons=rows.flatMap(row=>row.children).filter(child=>child.tagName==='button');
+  const content=ids.get('notify-learning-batches').children;
+  const rows=content[0].children;
+  const descendants=element=>element.children.flatMap(child=>[child,...descendants(child)]);
+  const buttons=descendants(content[0]).filter(child=>child.tagName==='button');
   assert.equal(buttons.length,3);
   assert.equal(buttons[0].disabled,undefined);
   buttons[0].click();buttons[1].click();
@@ -283,9 +303,9 @@ test('read-only learning review can open canonical usage without writes', async 
   assert.deepEqual(usageEvents[0].detail,usageEvents[1].detail);
   assert.equal(usageEvents[0].detail.from,now-120*86400);
   assert.equal(usageNavigationTarget(usageEvents[0].detail,now+1).batch_id,'canonical_001');
-  assert.equal(rows[2].children.some(child=>child.tagName==='button'),false);
+  assert.equal(descendants(rows[2]).some(child=>child.tagName==='button'),false);
   assert.ok(rows[3].children.some(child=>/仅查看最近 730 天/.test(child.textContent)));
-  assert.match(rows[4].textContent,/多个入口不会重复计数/);
+  assert.match(content[1].textContent,/多个入口不会重复计数/);
 });
 
 test('history delegates current editing to the shared Entry reader',async()=>{

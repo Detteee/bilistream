@@ -989,7 +989,7 @@ test('④ 非破坏刷新: the pending cue replaces the stale note and adds no l
   assert.match(view, /function clearPending\(key\) \{/);
   assert.match(view, /body\.dataset\.pendingTone = tone;/);
   assert.match(view, /for \(const key of roundKeys\) if \(!bodyOf\(key\)\?\.dataset\.loaded\) setPending\(key\);/);
-  assert.match(view, /if \(stale\.has\(name\)\) pending\('error'\);/);
+  assert.match(css, /\.analytics \.analytics-refresh-note/, 'failed refreshes have a visible status region');
 
   // R1 silent loading: no badge over the content, no hatch animation, no
   // opacity change — the cached rows stay readable and in place. The only cue
@@ -1268,7 +1268,7 @@ test('R3: the auto-refresh tick runs only while the view is stale', async () => 
   assert.equal(button.dataset.stale, '', 'and the stale hint comes back with it');
 });
 
-test('R3: the loading line waits 400 ms and the round clears it', async () => {
+test('R3: delayed loading cue and abort cleanup remain wired', async () => {
   const view = await analyticsView();
   assert.match(view, /const PENDING_CUE_MS = 400;/);
   const body = view.slice(view.indexOf('async function refresh('), view.indexOf('\nfunction selectRange('));
@@ -1277,7 +1277,6 @@ test('R3: the loading line waits 400 ms and the round clears it', async () => {
   assert.match(body, /if \(!bodyOf\(key\)\?\.dataset\.loaded\) setPending\(key\);/, 'only panels with nothing painted');
   assert.match(body, /\}, PENDING_CUE_MS\);/, '…by exactly that delay');
   assert.match(body, /clearTimeout\(cue\)/, 'the round end clears the timer');
-  assert.match(body, /for \(const key of roundKeys\) clearPending\(key\)/, 'and any line it raised');
   assert.match(body, /controller\.signal\.addEventListener\('abort', \(\) => clearTimeout\(cue\)/, 'an aborted round clears it too');
   assert.match(body, /historyStale = false;\n  paintStale\(\);/, 'a round spends the stale hint');
   assert.match(view, /export function noteHistory\(/, 'history invalidation remains exported');

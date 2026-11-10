@@ -916,6 +916,9 @@
   align-items: start;
 }
 
+#view-settings .session-check-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+#view-settings .session-check-actions > button { min-height: 44px; }
+
 /* ==========================================================================
    12a. Settings layout (single-column panels)
    ========================================================================== */
@@ -3041,6 +3044,29 @@ html:not(.app-ready) #main-page {
 .notify-learning-settings input, .notify-learning-settings select, .notify-learning-settings textarea, .notify-learning-filters input, .notify-learning-filters select { max-width: 100%; min-width: 0; }
 .notify-learning-review { display: grid; grid-template-columns: minmax(15rem, 1fr) minmax(0, 2fr); gap: var(--sp-4); margin-top: var(--sp-3); align-items: start; }
 .notify-learning-list { display: grid; gap: var(--sp-2); max-height: 48rem; overflow-y: auto; }
+.notify-learning-batch-list { max-height: min(36rem, 64vh); overflow: auto; scrollbar-gutter: stable; border-block: 1px solid var(--line); }
+.notify-learning-batch-list:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+.notify-learning-batch-row { padding: var(--sp-3) var(--sp-2); min-width: 0; }
+.notify-learning-batch-row + .notify-learning-batch-row { border-top: 1px solid var(--line); }
+.notify-learning-batch-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-2); }
+.notify-learning-batch-time { color: var(--text); font-size: var(--fs-base); font-weight: 600; font-variant-numeric: tabular-nums; }
+.notify-learning-batch-outcome { max-width: 100%; padding: 3px var(--sp-2); border-radius: var(--r-sm); background: var(--surface-3); color: var(--text-dim); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.notify-learning-batch-outcome[data-tone="warn"] { color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); }
+.notify-learning-batch-outcome[data-tone="pending"] { color: var(--brand-hi); }
+#view-notify .notify-learning-batch-head .notify-learning-batch-usage { margin-inline-start: auto; min-height: 44px; padding-inline: var(--sp-2); border-color: transparent; background: transparent; box-shadow: none; color: var(--brand-hi); font-weight: 500; white-space: normal; }
+#view-notify .notify-learning-batch-head .notify-learning-batch-usage:hover:not(:disabled) { border-color: transparent; background: var(--surface-3); color: var(--brand-hi); text-decoration: underline; text-underline-offset: 3px; }
+#view-notify .notify-learning-batch-head .notify-learning-batch-usage:active:not(:disabled) { box-shadow: none; }
+.notify-learning-batch-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
+.notify-learning-batch-metrics { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-3); margin: 0; }
+.notify-learning-batch-metrics > div { display: flex; align-items: baseline; gap: var(--sp-1); }
+.notify-learning-batch-metrics dt, .notify-learning-batch-metrics small { color: var(--text-mute); font-size: var(--fs-sm); font-weight: 400; }
+.notify-learning-batch-metrics dd { margin: 0; color: var(--text); font-size: var(--fs-base); font-weight: 500; font-variant-numeric: tabular-nums; }
+.notify-learning-batch-note { margin: var(--sp-2) 0 0; color: var(--text-mute); font-size: var(--fs-sm); line-height: 1.6; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .notify-learning-batch-facts { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+  .notify-learning-batch-head { column-gap: var(--sp-2); }
+  #view-notify .notify-learning-batch-head .notify-learning-batch-usage { margin-inline-start: 0; }
+}
 .notify-learning-row { display: grid; gap: var(--sp-1); padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-1); color: var(--text); text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .notify-learning-row[aria-pressed="true"] { border-color: var(--brand); box-shadow: inset 3px 0 var(--brand); }
 .notify-learning-row small, .notify-learning-row span { color: var(--text-mute); }
@@ -3841,6 +3867,7 @@ html.light-theme .analytics {
 .analytics .analytics-wide { grid-column: 1 / -1; }
 .analytics .analytics-span-8 { grid-column: span 8; }
 .analytics .analytics-span-4 { grid-column: span 4; }
+.analytics > .panel:is([data-module="audience"], [data-module="calendar"]) { align-self: start; }
 .analytics > .panel,
 .analytics .panel__body,
 .analytics figure { min-width: 0; }
@@ -4090,6 +4117,26 @@ html.light-theme .analytics {
 .analytics #usage-heatmap-table :is(th, td):nth-child(-n+2) { white-space: nowrap; overflow-wrap: normal; }
 .analytics .analytics-calendar-navigation { margin-bottom: var(--sp-3); }
 .analytics .analytics-calendar-navigation select { min-height: 44px; }
+.analytics .analytics-calendar-table-scroll { max-height: min(20rem, 60vh); overflow: auto; scrollbar-gutter: stable; border: 1px solid var(--line); border-radius: var(--r-sm); }
+.analytics .analytics-calendar-table-scroll:focus-visible { outline: 2px solid var(--brand); outline-offset: 3px; }
+.analytics .analytics-calendar-table-scroll table { margin: 0; }
+.analytics .analytics-calendar-table-scroll thead { position: sticky; top: 0; z-index: 1; background: var(--surface-2); }
+.analytics .analytics-calendar-table-scroll th { background: var(--surface-2); }
+.analytics .analytics-calendar-table-scroll :is(th, td) { padding-inline: var(--sp-2); }
+.analytics .analytics-calendar-table-scroll td:first-child { white-space: nowrap; }
+.analytics .analytics-error { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto; align-items: start; column-gap: var(--sp-3); padding: var(--sp-3); border-radius: var(--r-sm); background: var(--surface-1); }
+.analytics .analytics-error-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; color: var(--text-mute); background: var(--surface-3); }
+.analytics .analytics-error-icon svg { width: 18px; height: 18px; fill: currentColor; }
+.analytics .analytics-error-message { min-width: 0; }
+.analytics .analytics-error-message strong { color: var(--text); font-size: var(--fs-base); font-weight: 600; }
+.analytics .analytics-error-message p { margin: var(--sp-1) 0 0; color: var(--text-mute); font-size: var(--fs-sm); line-height: 1.6; }
+.analytics .analytics-error-actions { grid-column: 3; grid-row: 1; display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.analytics .analytics-module-retry { min-height: 44px; }
+.analytics .analytics-error-details { grid-column: 2 / -1; margin: 0; }
+.analytics .analytics-error-details > summary { font-size: var(--fs-xs); }
+.analytics .analytics-error-details pre { margin: 0; padding: var(--sp-3); background: var(--surface-3); border-radius: var(--r-sm); color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: var(--fs-xs); }
+.analytics .analytics-refresh-note { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin: var(--sp-3) 0 0; padding-block-start: var(--sp-2); border-top: 1px solid var(--line); color: var(--warn); font-size: var(--fs-sm); }
+.analytics .analytics-refresh-note .analytics-error-details { flex-basis: 100%; color: var(--text-dim); }
 .analytics :is(button.analytics-heat, button.usage-heatmap-day) { min-width: 0; min-height: 0; padding: 0; cursor: pointer; }
 .analytics button.analytics-heat { border: 0; }
 .analytics :is(button.analytics-heat, button.usage-heatmap-day):focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
@@ -4824,6 +4871,26 @@ html.light-theme .analytics {
 .analytics .analytics-stat-value small { margin-left: 2px; color: var(--text-mute); font-size: var(--fs-xs); font-weight: 600; }
 .analytics .analytics-caption { color: var(--text-mute); font-size: var(--fs-xs); }
 .analytics .analytics-retention { display: block; margin-top: var(--sp-3); }
+.analytics .analytics-retention-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); max-width: 42rem; margin: 0 0 var(--sp-4); }
+.analytics .analytics-retention-facts > div { padding: var(--sp-3); border-inline-start: 2px solid var(--line-strong); background: var(--surface-1); }
+.analytics .analytics-retention-facts dt { color: var(--text-mute); font-size: var(--fs-sm); }
+.analytics .analytics-retention-facts dd { margin: var(--sp-1) 0 0; color: var(--text); font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.analytics .analytics-retention-facts dd small { margin-inline-start: var(--sp-1); color: var(--text-mute); font-size: var(--fs-sm); font-weight: 400; }
+.analytics .analytics-retention-tiers { width: 100%; max-width: 42rem; border-collapse: collapse; text-align: left; font-size: var(--fs-sm); }
+.analytics .analytics-retention-tiers :is(th, td) { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--line); }
+.analytics .analytics-retention-tiers th { color: var(--text-mute); font-size: var(--fs-xs); font-weight: 500; }
+.analytics .analytics-retention-tiers td { font-variant-numeric: tabular-nums; }
+.analytics .analytics-retention-tiers td:last-child { color: var(--text-dim); }
+.analytics .analytics-recorder-status { display: grid; gap: var(--sp-2); margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: 1px solid var(--line); color: var(--text-mute); font-size: var(--fs-xs); line-height: 1.6; }
+.analytics .analytics-recorder-status[hidden] { display: none; }
+.analytics .analytics-recorder-status[data-tone="warn"] { color: var(--warn); }
+@media (max-width: 560px) {
+  .analytics .analytics-error { grid-template-columns: 36px minmax(0, 1fr); row-gap: var(--sp-2); }
+  .analytics .analytics-error-actions { grid-column: 2; grid-row: auto; }
+  .analytics .analytics-retention-facts { gap: var(--sp-2); }
+  .analytics .analytics-retention-facts > div { padding: var(--sp-2); }
+  .analytics .analytics-retention-facts dt { font-size: var(--fs-xs); }
+}
 /* 清理历史 is destructive and rare, so it sits apart from the range and
    refresh controls in the panel head, as quiet as the 裁剪 clear icons until
    hovered; the confirm dialog carries the copy. */

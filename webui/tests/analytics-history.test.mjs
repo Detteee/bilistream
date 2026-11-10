@@ -200,6 +200,104 @@ const source = await readFile(new URL('../src/js/analytics.js', import.meta.url)
 const refreshSource = source.slice(source.indexOf('async function refresh('), source.indexOf('\nfunction selectRange('));
 const historySource = source.slice(source.indexOf('async function history('), source.indexOf('\nfunction roundedRange('));
 const retentionSource = source.slice(source.indexOf('let retentionSeen ='), source.indexOf('\nfunction applyMissing('));
+
+function presentationHarness() {
+  class Element {
+    constructor(tag='div', className='', text='') { this.tagName=tag;this.className=className;this.value=text;this.children=[];this.dataset={};this.attributes={};this.classList={add(){},remove(){}}; }
+    get textContent() { return this.value+this.children.map(child=>child.textContent).join(''); }
+    set textContent(value) { this.value=String(value);this.children=[]; }
+    append(...children) { children.forEach(child=>{child.parent=this;this.children.push(child);}); }
+    replaceChildren(...children) { this.value='';this.children=[];this.append(...children); }
+    setAttribute(key,value) { this.attributes[key]=String(value); }
+    addEventListener(key,listener) { this[key]=listener; }
+    querySelector() { return this.children.find(child=>Object.hasOwn(child.dataset,'pendingNote')) || null; }
+    contains(node) { return this.children.some(child=>child===node||child.contains(node)); }
+    remove() { this.parent.children=this.parent.children.filter(child=>child!==this); }
+  }
+  const nodes=new Map();
+  const node=key=>{if(!nodes.has(key))nodes.set(key,new Element());return nodes.get(key);};
+  const values={...format,generation:0,view:{range:{from:1,to:2}},prefs:{scope:''},charts:new Map(),painted:new Map(),refresh(){values.retries++;},retries:0,
+    bodyOf:node,$:node,el:(tag,className,text)=>new Element(tag,className,text),svg:tag=>new Element(tag),applyStripToggle(){},destroyChart(){}};
+  const context=vm.createContext(values);
+  const helpers=source.slice(source.indexOf('function setBody('),source.indexOf('function valueWithUnit('));
+  const rangeKeySource=source.slice(source.indexOf('const moduleRangeKey ='),source.indexOf('\nfunction setBody('));
+  const retention=source.slice(source.indexOf('function renderRetention('),source.indexOf('async function refresh('));
+  vm.runInContext(`${rangeKeySource}\n${helpers}\n${retention}`,context);
+  return {context,node,Element};
+}
+
+test('module errors separate technical details and retain only matching cached data', () => {
+  const {context,node,Element}=presentationHarness();
+  const raw='NetworkError: <script>untrusted detail</script>';
+  context.setError('audience',new Error(raw));
+  const card=node('audience').children[0];
+  assert.equal(card.className,'analytics-error');
+  assert.match(card.children[1].textContent,/暂时无法加载/);
+  assert.ok(!card.children[1].textContent.includes(raw));
+  assert.equal(card.children.at(-1).tagName,'details');
+  assert.equal(card.children.at(-1).children[1].textContent,raw);
+  card.children[2].children[0].click();
+  assert.equal(context.retries,1);
+  assert.equal(node('audience').attributes['aria-busy'],'false');
+  context.setPending('audience');
+  assert.equal(node('audience').children[0],card,'a delayed sibling cannot overwrite a settled failure');
+  context.generation++;
+  context.setPending('audience');
+  assert.match(node('audience').textContent,/正在加载/);
+  const chart=new Element('figure','','retained chart');
+  node('audience').replaceChildren(chart);
+  context.markLoaded('audience');
+  context.setError('audience',new Error(raw));
+  assert.equal(node('audience').children[0],chart);
+  const note=node('audience').children[1];
+  assert.match(note.textContent,/刷新失败，显示缓存数据/);
+  assert.equal(note.children.at(-1).children[1].textContent,raw);
+  assert.equal(node('audience').dataset.pendingTone,'error');
+  context.clearPending('audience');
+  assert.deepEqual(node('audience').children,[chart]);
+  context.prefs.scope='peer';
+  context.setError('audience',new Error(raw));
+  assert.equal(node('audience').children[0].className,'analytics-error');
+  assert.equal(node('audience').dataset.loaded,undefined);
+  context.markLoaded('audience');
+  context.setEmpty('audience','没有记录');
+  assert.equal(node('audience').dataset.loadedKey,undefined);
+});
+
+test('retention presentation keeps actual durations, tier values and recorder warnings separate', () => {
+  const {context,node}=presentationHarness();
+  context.recorderNotes=recorderNotes;
+  context.renderRetention({space_pressure:true,compaction_deferred:true,db_bytes:10485760,wal_bytes:1048576,retention:{raw_days:7,rollup_days:90,event_days:180,max_mb:512,tiers:[{from_days:0,to_days:90,step_seconds:300}]}});
+  assert.deepEqual(node('analytics-retention-facts').children.map(fact=>fact.children.map(item=>item.textContent)),[['原始采样','7天'],['指标','90天'],['逐条明细','180天']]);
+  assert.equal(node('analytics-retention-tiers').children[1].textContent,'0–90 天每 5 分钟');
+  const notes=node('analytics-recorder-status');
+  assert.equal(notes.children.length,3);
+  assert.match(notes.children[0].textContent,/本节点历史空间不足/);
+  assert.match(notes.children[1].textContent,/汇总暂缓，保留较细数据/);
+  assert.match(notes.children[2].textContent,/10.0 MiB \/ 512 MiB，WAL 1.0 MiB/);
+  assert.equal(notes.dataset.tone,'warn');
+  context.renderRetention(null);
+  assert.ok(node('analytics-retention-facts').children.every(fact=>fact.children[1].textContent==='--天'));
+  assert.match(node('analytics-retention-tiers').textContent,/暂未提供精度分层/);
+  assert.equal(notes.hidden,true);
+});
+
+test('a delayed refresh can repaint an identical empty calendar after its loading state', () => {
+  const {context,node}=presentationHarness();
+  const calendarSource=source.slice(source.indexOf('function renderCalendar('),source.indexOf('async function drillRange('));
+  const signatureSource=source.slice(source.indexOf('function paintChanged('),source.indexOf('\nconst prefs ='));
+  context.calendarSelection={};
+  context.view.summaryKey='same-range';
+  vm.runInContext(`${signatureSource}\n${calendarSource}`,context);
+  context.renderCalendar({calendar:[]});
+  assert.match(node('calendar').textContent,/没有日历记录/);
+  context.setPending('calendar');
+  assert.match(node('calendar').textContent,/正在加载/);
+  context.renderCalendar({calendar:[]});
+  context.clearPending('calendar');
+  assert.match(node('calendar').textContent,/没有日历记录/);
+  assert.equal(node('calendar').attributes['aria-busy'],'false');
+});
 const NOW = 1_790_000_000;
 
 test('node availability uses recorded coverage and leaves zero or unknown coverage empty', () => {
@@ -279,7 +377,8 @@ function refreshHarness(getJson, statusScope = '', range = { from: NOW - 600, to
     applyMissing: missing => { painted.missing = missing; },
     setError: (key, error) => { painted.errors.push({ key, message: error.message }); },
     emptyAll: text => { painted.empty = text; },
-    renderKpis: summary => { painted.summaries.push(summary); },
+    renderKpis: summary => { painted.summaries.push(summary); }, renderRetention() {},
+    failSessionPage() { ctx.view.sessionsPage = { previous: [], error: '场次暂不可用', loading: false }; },
     renderHours() {}, renderReliability() {}, renderCalendar() {}, renderNodes() {}, paintSessionPage() {},
     renderStrips: sessions => { painted.sessions.push(sessions); },
     // paintSessions paints both panels; a missing stub here is a hole the round
@@ -301,6 +400,61 @@ const peerData = {
   stats: { ts: [NOW - 100], series: { bitrate: { mean: [456] } }, missing_nodes: [] },
   events: { items: [], missing_nodes: [] },
 };
+
+test('a late summary repaint cannot erase a failed stats revalidation notice', async () => {
+  let clock=0;
+  let failing=false;
+  const summary=deferred();
+  const getJson=async path=>{
+    const route=new URL(path,'http://test').pathname.split('/').pop();
+    if(route==='status')return {data:{enabled:true,node_id:'local',writer:{state:'running'}}};
+    if(failing&&route==='stats')throw new Error('stats offline');
+    if(failing&&route==='summary')return summary.promise;
+    return {data:peerData[route]};
+  };
+  const harness=refreshHarness(getJson);
+  harness.ctx.historyClient=createHistoryClient(getJson,{now:()=>clock});
+  const presentation=presentationHarness();
+  presentation.context.view=harness.ctx.view;
+  presentation.context.prefs=harness.ctx.prefs;
+  for(const name of ['setError','setPending','clearPending'])harness.ctx[name]=presentation.context[name];
+  harness.ctx.bodyOf=presentation.node;
+  const chart=new presentation.Element('figure','','audience chart');
+  harness.ctx.renderAudience=()=>{
+    presentation.context.setBody('audience',chart);
+    presentation.context.markLoaded('audience');
+  };
+  await harness.refresh();
+  clock=31000;failing=true;
+  const pending=harness.refresh();
+  await tick();await tick();
+  assert.match(presentation.node('audience').textContent,/刷新失败，显示缓存数据/);
+  summary.resolve({data:peerData.summary});
+  await pending;
+  assert.equal(presentation.node('audience').children[0],chart);
+  assert.match(presentation.node('audience').textContent,/刷新失败，显示缓存数据/);
+  assert.equal(presentation.node('audience').attributes['aria-busy'],'false');
+  assert.equal(presentation.node('audience').children[1].children[1].className,'btn-secondary compact-btn analytics-module-retry');
+  assert.equal(harness.elements.get('analytics-refresh-btn').disabled,false);
+});
+
+test('failed sessions settle both the audience dependency and pagination, then recover', async () => {
+  let failing=true;
+  const harness=refreshHarness(async path=>{
+    const route=new URL(path,'http://test').pathname.split('/').pop();
+    if(route==='status')return {data:{enabled:true,node_id:'local',writer:{state:'running'}}};
+    if(route==='sessions'&&failing)throw new Error('sessions offline');
+    return {data:peerData[route]};
+  });
+  await harness.refresh();
+  assert.ok(harness.painted.errors.some(error=>error.key==='audience'&&error.message==='sessions offline'));
+  assert.equal(harness.ctx.view.sessionsPage.loading,false);
+  assert.match(harness.ctx.view.sessionsPage.error,/场次暂不可用/);
+  failing=false;
+  await harness.refresh({force:true});
+  assert.equal(harness.ctx.view.sessionsPage.error,'');
+  assert.equal(harness.ctx.view.sessions.length,1);
+});
 
 test('empty or disabled local status never hides populated cluster and remote history', async () => {
   for (const scope of ['', 'ny']) for (const enabled of [true, false]) {

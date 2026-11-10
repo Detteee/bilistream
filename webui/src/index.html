@@ -2380,11 +2380,12 @@
               <div class="empty-state">正在加载…</div>
             </div>
             <details class="analytics-retention usage-data disclosure-panel disclosure-panel--detail">
-              <summary id="analytics-retention"></summary>
-              <div id="analytics-retention-tiers"></div>
+              <summary id="analytics-retention">本节点历史保留</summary>
+              <dl id="analytics-retention-facts" class="analytics-retention-facts"></dl>
+              <table id="analytics-retention-tiers" class="analytics-retention-tiers" aria-label="采样精度分层"></table>
               <p class="settings-help-text">保留政策与实际覆盖分开显示；历史覆盖取决于开始记录时间、节点与已保存的数据。</p>
             </details>
-            <p class="settings-help-text" id="analytics-recorder-status" role="status"></p>
+            <div class="analytics-recorder-status" id="analytics-recorder-status" role="status"></div>
           </div>
         </section>
         <!-- ② 观众 -->

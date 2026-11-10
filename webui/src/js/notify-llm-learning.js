@@ -88,7 +88,7 @@ export function changeText(entry) {
     `适用时间：${value.valid_from ? formatUtc8(value.valid_from) : '未指定'} → ${value.expires_at ? formatUtc8(value.expires_at) : '未指定'}`].join('\n');
 }
 
-export function batchLine(batch) {
+export function batchView(batch) {
   const usage=batch.usage || {};
   const count=key=>Number.isSafeInteger(usage[key]) ? usage[key] : '未知';
   const results=batch.results || [];
@@ -96,7 +96,21 @@ export function batchLine(batch) {
   const conflicts=results.filter(result=>result.status==='conflict').length;
   const rejected=results.filter(result=>result.status==='rejected').length;
   const outcome=batch.usage_complete&&usage.model_attempts>0&&usage.processed===0&&!results.length?'整理未完成，没有有效结果':batch.usage_complete&&usage.processed>0&&!results.length?'本次无新增':batch.finished_at?'处理结束':'处理中';
-  return `${formatUtc8(batch.at)} · ${outcome} · 已完成 ${applied} / 冲突 ${conflicts} / 作废 ${rejected} · 收到 ${count('received')} / 保留 ${count('retained')} / 处理 ${count('processed')} / 丢失 ${count('lost')} · 模型 ${count('model_attempts')} 次 / 搜索 ${count('search_requests')} 次 / 读页 ${count('page_requests')} 次 / 缓存 ${count('cache_hits')} 次${batch.usage_complete!==true?' · 用量尚未完成核对':''}`;
+  return {
+    time:formatUtc8(batch.at),outcome,
+    tone:outcome==='整理未完成，没有有效结果'||conflicts||rejected?'warn':!batch.finished_at?'pending':'neutral',
+    complete:batch.usage_complete===true,
+    groups:[
+      {label:'结果',facts:[['已完成',applied],['冲突',conflicts],['作废',rejected]]},
+      {label:'输入',facts:[['收到',count('received')],['保留',count('retained')],['处理',count('processed')],['丢失',count('lost')]]},
+      {label:'工具',unit:'次',facts:[['模型',count('model_attempts')],['搜索',count('search_requests')],['读页',count('page_requests')],['缓存',count('cache_hits')]]},
+    ],
+  };
+}
+
+export function batchLine(batch) {
+  const view=batchView(batch);
+  return [view.time,view.outcome,...view.groups.map(group=>group.facts.map(([label,value])=>`${label} ${value}${group.unit?` ${group.unit}`:''}`).join(' / ')),...view.complete?[]:['用量尚未完成核对']].join(' · ');
 }
 
 export function batchUsageTarget(batch, now = Math.floor(Date.now() / 1000)) {
@@ -200,25 +214,57 @@ export function createLearningReview({ doc=document, read=sharedRead, write=shar
     if(element('history-select'))element('history-select').textContent=state.history.selected.size?`已选 ${state.history.selected.size} 条本页记录`:'选择本页记录';
     if(element('filter-clear'))element('filter-clear').hidden=!filters.length;
     const batches=state.batches.slice(0,20);
-    element('batches')?.replaceChildren(...batches.map(batch=>{
-      const row=node('div');
-      row.append(node('p',batchLine(batch),'settings-help-text'));
+    const batchesContainer=element('batches');
+    const priorBatchList=batchesContainer?.querySelector?.('.notify-learning-batch-list');
+    const batchScrollTop=priorBatchList?.scrollTop || 0;
+    const batchFocus=batchesContainer?.contains?.(doc.activeElement)?doc.activeElement?.id:null;
+    const batchList=node('div',null,'notify-learning-batch-list');
+    batchList.id='notify-learning-batch-list';
+    batchList.tabIndex=0;
+    batchList.setAttribute('role','region');
+    batchList.setAttribute('aria-label','执行批次');
+    batchList.append(...batches.map(batch=>{
+      const view=batchView(batch);
+      const row=node('article',null,'notify-learning-batch-row');
+      const head=node('div',null,'notify-learning-batch-head');
+      const outcome=node('span',view.outcome,'notify-learning-batch-outcome');
+      outcome.dataset.tone=view.tone;
+      head.append(node('span',view.time,'notify-learning-batch-time'),outcome);
+      const facts=node('div',null,'notify-learning-batch-facts');
+      for(const group of view.groups){
+        const metrics=node('dl',null,'notify-learning-batch-metrics');
+        metrics.setAttribute('aria-label',group.label);
+        for(const [label,value] of group.facts){
+          const metric=node('div');
+          const count=node('dd',String(value));
+          if(group.unit)count.append(node('small',` ${group.unit}`));
+          metric.append(node('dt',label),count);
+          metrics.append(metric);
+        }
+        facts.append(metrics);
+      }
+      row.append(head,facts);
+      if(!view.complete)row.append(node('p','用量尚未完成核对','notify-learning-batch-note'));
       const reasons=[...new Set((batch.results || []).filter(result=>result.status==='rejected').map(result=>LEARNING_REASONS[result.reason] || '该步骤未采用'))];
-      if(reasons.length)row.append(node('p',`已保存的步骤结果：${reasons.join('；')}`,'settings-help-text'));
+      if(reasons.length)row.append(node('p',`已保存的步骤结果：${reasons.join('；')}`,'notify-learning-batch-note'));
       const target=batchUsageTarget(batch);
       if(target){
-        const action=node('button','查看 Token 用量','btn-secondary compact-btn');action.type='button';
+        const action=node('button','查看 Token 用量','btn-ghost compact-btn notify-learning-batch-usage');action.type='button';
+        action.id=`notify-learning-usage-${batch.id}`;
         action.dataset.learningUsage=target.batchId;
         action.dataset.learningBatch=batch.id;
         action.addEventListener('click',()=>{
           const detail=batchUsageTarget(batch);
           if(detail)doc.dispatchEvent(new CustomEvent('bilistream:open-ai-usage',{detail}));
         });
-        row.append(action);
-        if(target.from>batch.at)row.append(node('p','仅查看最近 730 天的本批次记录，更早用量不在本次范围内。','settings-help-text'));
-      }else row.append(node('p',batch.usage_batch_id?'批次时间或统计标识不可用。':'此记录未关联 Token 统计。','settings-help-text'));
+        head.append(action);
+        if(target.from>batch.at)row.append(node('p','仅查看最近 730 天的本批次记录，更早用量不在本次范围内。','notify-learning-batch-note'));
+      }else row.append(node('p',batch.usage_batch_id?'批次时间或统计标识不可用。':'此记录未关联 Token 统计。','notify-learning-batch-note'));
       return row;
     }));
+    batchesContainer?.replaceChildren(...batches.length?[batchList]:[]);
+    batchList.scrollTop=batchScrollTop;
+    if(batchFocus)doc.getElementById(batchFocus)?.focus?.({preventScroll:true});
     if(batches.some(batch=>batchUsageTarget(batch)))element('batches')?.append(node('p','本批次各阶段共用一份 Token 统计，多个入口不会重复计数；查询包含点击时已记录的后续复核。','settings-help-text'));
     if(state.loaded){
       const diagnostics=node('div');diagnostics.dataset.learningDiagnostics='';
